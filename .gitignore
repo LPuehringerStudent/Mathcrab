@@ -1,0 +1,20 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local env / secrets
+.env
+.env.*
+.claude/settings.local.json
+
+# Proprietary files: never commit PTC Mathcad worksheets you don't have rights to share
+*.mcdx
+*.xmcd

@@ -1,0 +1,9 @@
+# Example worksheet: one statement per line.
+# `:=` defines a variable, a trailing `=` evaluates.
+mass := 75 kg
+g := 9.81 m/s^2
+F := mass * g
+F =
+h := 3 m
+E := F * h
+E =

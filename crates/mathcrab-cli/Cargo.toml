@@ -1,0 +1,20 @@
+[package]
+name = "mathcrab-cli"
+description = "Command-line worksheet evaluator for Mathcrab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mathcrab"
+path = "src/main.rs"
+
+[dependencies]
+mathcrab-core.workspace = true
+mathcrab-parser.workspace = true
+
+[lints]
+workspace = true

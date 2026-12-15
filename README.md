@@ -1,0 +1,74 @@
+# Mathcrab 🦀
+
+**An open-source engineering calculation worksheet, written in Rust.**
+
+Mathcrab aims to be a free, cross-platform alternative to PTC Mathcad Prime:
+write math the way it looks on paper, with live evaluation and real units,
+on a free-form page that doubles as documentation.
+
+> **Status: early development.** Nothing here is usable for real engineering work yet.
+> Contributions and ideas are very welcome. See [`docs/roadmap.md`](docs/roadmap.md).
+
+## Goals
+
+- **Live math worksheets** – free-form page of math, text and plot regions, evaluated top-to-bottom, left-to-right
+- **First-class units** – dimensional analysis on every operation (`3 kg * 9.81 m/s^2 → 29.43 N`)
+- **Natural notation** – fractions, roots, subscripts, matrices, summations rendered as typeset math
+- **Fast and portable** – native on Linux, Windows and macOS; a WebAssembly build later
+- **Open file format** – human-readable, diff-friendly worksheets
+
+## Try it
+
+The CLI already evaluates plain-text worksheets:
+
+```sh
+cargo run -p mathcrab-cli -- examples/worksheets/newton.mcrab
+cargo run -p mathcrab-cli -- -e "2 kg * 3 m/s^2 ="
+```
+
+## Repository layout
+
+| Crate | Purpose |
+|---|---|
+| [`mathcrab-units`](crates/mathcrab-units) | Dimensions, quantities, unit lookup |
+| [`mathcrab-core`](crates/mathcrab-core) | Expression AST and evaluation engine |
+| [`mathcrab-parser`](crates/mathcrab-parser) | Text input → AST |
+| [`mathcrab-document`](crates/mathcrab-document) | Worksheet model (regions, layout, evaluation order) |
+| [`mathcrab-render`](crates/mathcrab-render) | Math typesetting |
+| [`mathcrab-cli`](crates/mathcrab-cli) | `mathcrab` command-line evaluator |
+| [`mathcrab-app`](crates/mathcrab-app) | Desktop GUI |
+
+See [`docs/architecture.md`](docs/architecture.md) for how they fit together.
+
+## Building
+
+Requires a stable Rust toolchain (see `rust-toolchain.toml`).
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+```
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first. By participating you agree to the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in this work, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
+
+## Disclaimer
+
+Mathcrab is an independent project. It is not affiliated with, endorsed by, or
+sponsored by PTC Inc. Mathcad and PTC are trademarks of PTC Inc. Mathcrab
+contains no PTC code; see [CONTRIBUTING.md](CONTRIBUTING.md#clean-room-policy).
