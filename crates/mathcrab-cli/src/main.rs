@@ -1,8 +1,9 @@
 //! `mathcrab` — evaluate a plain-text worksheet line by line.
 //!
-//! Usage:
-//!   mathcrab <file>       evaluate each non-empty line of <file>
-//!   mathcrab -e "<expr>"  evaluate a single expression
+//! ```text
+//! mathcrab <file>       evaluate each non-empty line of <file>
+//! mathcrab -e "<expr>"  evaluate a single expression
+//! ```
 
 use std::process::ExitCode;
 
