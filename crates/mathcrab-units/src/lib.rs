@@ -1,8 +1,18 @@
-//! Dimensional analysis for Mathcrab.
+//! Dimensional analysis and unit definitions for Mathcrab.
 //!
 //! Every quantity carries a [`Dimension`]: the exponents of the seven SI base
 //! dimensions. Values are always stored in SI base units internally; display
-//! units are a presentation concern handled elsewhere.
+//! units are a presentation concern. [`lookup_unit`] resolves a unit symbol
+//! (including SI-prefixed metric units) to its SI value and dimension, and
+//! [`Quantity::to_unit`] / [`convert`] handle explicit unit conversion.
+//!
+//! # Temperature units
+//! [`Quantity`] is purely multiplicative (no offset). `°C`/`degC` and
+//! `°F`/`degF` are therefore provided only as **scale-only** factors (useful
+//! for temperature *differences* and for parsing the symbol); converting an
+//! absolute Celsius/Fahrenheit reading requires a dedicated affine-aware
+//! conversion API, which is planned with the value-model RFC. Kelvin and
+//! Rankine are absolute-scale units and work directly.
 
 use std::fmt;
 use std::ops::{Div, Mul};
@@ -85,37 +95,841 @@ impl Quantity {
     pub fn scalar(value: f64) -> Self {
         Self::new(value, Dimension::DIMENSIONLESS)
     }
+
+    /// Build a quantity from a value expressed in `symbol` units.
+    ///
+    /// Returns [`UnitError::UnknownUnit`] if the symbol is unknown.
+    pub fn from_unit(value: f64, symbol: &str) -> Result<Self, UnitError> {
+        let unit = lookup_unit_info(symbol).ok_or_else(|| UnitError::UnknownUnit(symbol.into()))?;
+        Ok(Self::new(value * unit.factor, unit.dimension))
+    }
+
+    /// Express this quantity as a number in `symbol` units.
+    ///
+    /// Returns [`UnitError::UnknownUnit`] for an unknown symbol or
+    /// [`UnitError::IncompatibleDimensions`] when the dimensions do not match.
+    pub fn to_unit(self, symbol: &str) -> Result<f64, UnitError> {
+        let unit = lookup_unit_info(symbol).ok_or_else(|| UnitError::UnknownUnit(symbol.into()))?;
+        if unit.dimension != self.dim {
+            return Err(UnitError::IncompatibleDimensions {
+                expected: self.dim,
+                found: unit.dimension,
+            });
+        }
+        Ok(self.value / unit.factor)
+    }
 }
 
-/// Look up a built-in unit symbol, returning its value in SI base units.
-pub fn lookup_unit(symbol: &str) -> Option<Quantity> {
-    use Dimension as D;
-    let q = |v, d| Some(Quantity::new(v, d));
-    match symbol {
-        "m" => q(1.0, D::LENGTH),
-        "cm" => q(0.01, D::LENGTH),
-        "mm" => q(0.001, D::LENGTH),
-        "km" => q(1000.0, D::LENGTH),
-        "kg" => q(1.0, D::MASS),
-        "g" => q(0.001, D::MASS),
-        "s" => q(1.0, D::TIME),
-        "min" => q(60.0, D::TIME),
-        "hr" => q(3600.0, D::TIME),
-        "A" => q(1.0, D::CURRENT),
-        "K" => q(1.0, D::TEMPERATURE),
-        "mol" => q(1.0, D::AMOUNT),
-        "cd" => q(1.0, D::LUMINOSITY),
-        "N" => q(1.0, D::MASS * D::LENGTH / D::TIME.powi(2)),
-        "Pa" => q(1.0, D::MASS / D::LENGTH / D::TIME.powi(2)),
-        "J" => q(1.0, D::MASS * D::LENGTH.powi(2) / D::TIME.powi(2)),
-        "W" => q(1.0, D::MASS * D::LENGTH.powi(2) / D::TIME.powi(3)),
-        _ => None,
+/// Errors from looking up or converting units.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnitError {
+    /// The unit symbol is not in the library.
+    UnknownUnit(String),
+    /// The source and target units have different physical dimensions.
+    IncompatibleDimensions {
+        expected: Dimension,
+        found: Dimension,
+    },
+}
+
+impl fmt::Display for UnitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownUnit(symbol) => write!(f, "unknown unit: {symbol}"),
+            Self::IncompatibleDimensions { expected, found } => {
+                write!(
+                    f,
+                    "incompatible units: cannot convert {expected} to {found}"
+                )
+            }
+        }
     }
+}
+
+impl std::error::Error for UnitError {}
+
+/// Convert a value from one unit symbol to another.
+///
+/// Equivalent to parsing with [`Quantity::from_unit`] and formatting with
+/// [`Quantity::to_unit`].
+pub fn convert(value: f64, from: &str, to: &str) -> Result<f64, UnitError> {
+    Quantity::from_unit(value, from)?.to_unit(to)
+}
+
+/// Metadata for a resolved unit symbol.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitInfo {
+    /// The requested symbol (including any metric prefix).
+    pub symbol: String,
+    /// Human-readable name (scale-only temperature names carry a note).
+    pub name: String,
+    /// Value of one unit in SI base units.
+    pub factor: f64,
+    /// Physical dimension of the unit.
+    pub dimension: Dimension,
+    /// True when the unit is an affine temperature scale whose absolute
+    /// conversion needs an offset (`°C`, `degC`, `°F`, `degF`); `factor` is
+    /// then the scale factor per kelvin only.
+    pub affine: bool,
+}
+
+#[derive(Clone, Copy)]
+struct UnitDef {
+    symbol: &'static str,
+    name: &'static str,
+    factor: f64,
+    dim: Dimension,
+    prefixable: bool,
+    affine: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PrefixDef {
+    symbol: &'static str,
+    name: &'static str,
+    factor: f64,
+}
+
+const fn dim(l: i8, m: i8, t: i8, i: i8, th: i8, n: i8, j: i8) -> Dimension {
+    Dimension([l, m, t, i, th, n, j])
+}
+
+const PREFIXES: &[PrefixDef] = &[
+    PrefixDef {
+        symbol: "da",
+        name: "deca",
+        factor: 1e1,
+    },
+    PrefixDef {
+        symbol: "Y",
+        name: "yotta",
+        factor: 1e24,
+    },
+    PrefixDef {
+        symbol: "Z",
+        name: "zetta",
+        factor: 1e21,
+    },
+    PrefixDef {
+        symbol: "E",
+        name: "exa",
+        factor: 1e18,
+    },
+    PrefixDef {
+        symbol: "P",
+        name: "peta",
+        factor: 1e15,
+    },
+    PrefixDef {
+        symbol: "T",
+        name: "tera",
+        factor: 1e12,
+    },
+    PrefixDef {
+        symbol: "G",
+        name: "giga",
+        factor: 1e9,
+    },
+    PrefixDef {
+        symbol: "M",
+        name: "mega",
+        factor: 1e6,
+    },
+    PrefixDef {
+        symbol: "k",
+        name: "kilo",
+        factor: 1e3,
+    },
+    PrefixDef {
+        symbol: "h",
+        name: "hecto",
+        factor: 1e2,
+    },
+    PrefixDef {
+        symbol: "d",
+        name: "deci",
+        factor: 1e-1,
+    },
+    PrefixDef {
+        symbol: "c",
+        name: "centi",
+        factor: 1e-2,
+    },
+    PrefixDef {
+        symbol: "m",
+        name: "milli",
+        factor: 1e-3,
+    },
+    PrefixDef {
+        symbol: "µ",
+        name: "micro",
+        factor: 1e-6,
+    },
+    PrefixDef {
+        symbol: "μ",
+        name: "micro",
+        factor: 1e-6,
+    },
+    PrefixDef {
+        symbol: "u",
+        name: "micro",
+        factor: 1e-6,
+    },
+    PrefixDef {
+        symbol: "n",
+        name: "nano",
+        factor: 1e-9,
+    },
+    PrefixDef {
+        symbol: "p",
+        name: "pico",
+        factor: 1e-12,
+    },
+    PrefixDef {
+        symbol: "f",
+        name: "femto",
+        factor: 1e-15,
+    },
+    PrefixDef {
+        symbol: "a",
+        name: "atto",
+        factor: 1e-18,
+    },
+    PrefixDef {
+        symbol: "z",
+        name: "zepto",
+        factor: 1e-21,
+    },
+    PrefixDef {
+        symbol: "y",
+        name: "yocto",
+        factor: 1e-24,
+    },
+];
+
+const UNITS: &[UnitDef] = &[
+    // --- SI base units -------------------------------------------------
+    UnitDef {
+        symbol: "m",
+        name: "metre",
+        factor: 1.0,
+        dim: Dimension::LENGTH,
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "kg",
+        name: "kilogram",
+        factor: 1.0,
+        dim: Dimension::MASS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "g",
+        name: "gram",
+        factor: 1e-3,
+        dim: Dimension::MASS,
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "s",
+        name: "second",
+        factor: 1.0,
+        dim: Dimension::TIME,
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "A",
+        name: "ampere",
+        factor: 1.0,
+        dim: Dimension::CURRENT,
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "K",
+        name: "kelvin",
+        factor: 1.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "mol",
+        name: "mole",
+        factor: 1.0,
+        dim: Dimension::AMOUNT,
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "cd",
+        name: "candela",
+        factor: 1.0,
+        dim: Dimension::LUMINOSITY,
+        prefixable: true,
+        affine: false,
+    },
+    // --- SI derived units ---------------------------------------------
+    UnitDef {
+        symbol: "Hz",
+        name: "hertz",
+        factor: 1.0,
+        dim: dim(0, 0, -1, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "N",
+        name: "newton",
+        factor: 1.0,
+        dim: dim(1, 1, -2, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Pa",
+        name: "pascal",
+        factor: 1.0,
+        dim: dim(-1, 1, -2, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "J",
+        name: "joule",
+        factor: 1.0,
+        dim: dim(2, 1, -2, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "W",
+        name: "watt",
+        factor: 1.0,
+        dim: dim(2, 1, -3, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "C",
+        name: "coulomb",
+        factor: 1.0,
+        dim: dim(0, 0, 1, 1, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "V",
+        name: "volt",
+        factor: 1.0,
+        dim: dim(2, 1, -3, -1, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "F",
+        name: "farad",
+        factor: 1.0,
+        dim: dim(-2, -1, 4, 2, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Ω",
+        name: "ohm",
+        factor: 1.0,
+        dim: dim(2, 1, -3, -2, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "ohm",
+        name: "ohm",
+        factor: 1.0,
+        dim: dim(2, 1, -3, -2, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "S",
+        name: "siemens",
+        factor: 1.0,
+        dim: dim(-2, -1, 3, 2, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Wb",
+        name: "weber",
+        factor: 1.0,
+        dim: dim(2, 1, -2, -1, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "T",
+        name: "tesla",
+        factor: 1.0,
+        dim: dim(0, 1, -2, -1, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "H",
+        name: "henry",
+        factor: 1.0,
+        dim: dim(2, 1, -2, -2, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "lm",
+        name: "lumen",
+        factor: 1.0,
+        dim: Dimension::LUMINOSITY,
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "lx",
+        name: "lux",
+        factor: 1.0,
+        dim: dim(-2, 0, 0, 0, 0, 0, 1),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Bq",
+        name: "becquerel",
+        factor: 1.0,
+        dim: dim(0, 0, -1, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Gy",
+        name: "gray",
+        factor: 1.0,
+        dim: dim(2, 0, -2, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Sv",
+        name: "sievert",
+        factor: 1.0,
+        dim: dim(2, 0, -2, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "kat",
+        name: "katal",
+        factor: 1.0,
+        dim: dim(0, 0, -1, 0, 0, 1, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "L",
+        name: "litre",
+        factor: 1e-3,
+        dim: dim(3, 0, 0, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "l",
+        name: "litre",
+        factor: 1e-3,
+        dim: dim(3, 0, 0, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "bar",
+        name: "bar",
+        factor: 1e5,
+        dim: dim(-1, 1, -2, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    // --- time and angle ----------------------------------------------
+    UnitDef {
+        symbol: "min",
+        name: "minute",
+        factor: 60.0,
+        dim: Dimension::TIME,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "hr",
+        name: "hour",
+        factor: 3600.0,
+        dim: Dimension::TIME,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "rad",
+        name: "radian",
+        factor: 1.0,
+        dim: Dimension::DIMENSIONLESS,
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "sr",
+        name: "steradian",
+        factor: 1.0,
+        dim: Dimension::DIMENSIONLESS,
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "deg",
+        name: "degree",
+        factor: std::f64::consts::PI / 180.0,
+        dim: Dimension::DIMENSIONLESS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "°",
+        name: "degree",
+        factor: std::f64::consts::PI / 180.0,
+        dim: Dimension::DIMENSIONLESS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "grad",
+        name: "gradian",
+        factor: std::f64::consts::PI / 200.0,
+        dim: Dimension::DIMENSIONLESS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "rev",
+        name: "revolution",
+        factor: std::f64::consts::TAU,
+        dim: Dimension::DIMENSIONLESS,
+        prefixable: false,
+        affine: false,
+    },
+    // --- imperial / US customary -------------------------------------
+    UnitDef {
+        symbol: "in",
+        name: "inch",
+        factor: 0.0254,
+        dim: Dimension::LENGTH,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "ft",
+        name: "foot",
+        factor: 0.3048,
+        dim: Dimension::LENGTH,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "yd",
+        name: "yard",
+        factor: 0.9144,
+        dim: Dimension::LENGTH,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "mi",
+        name: "mile",
+        factor: 1609.344,
+        dim: Dimension::LENGTH,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "nmi",
+        name: "nautical mile",
+        factor: 1852.0,
+        dim: Dimension::LENGTH,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "lb",
+        name: "pound mass",
+        factor: 0.45359237,
+        dim: Dimension::MASS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "lbm",
+        name: "pound mass",
+        factor: 0.45359237,
+        dim: Dimension::MASS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "oz",
+        name: "ounce",
+        factor: 0.45359237 / 16.0,
+        dim: Dimension::MASS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "slug",
+        name: "slug",
+        factor: 14.593_902_937_2,
+        dim: Dimension::MASS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "ton",
+        name: "short ton",
+        factor: 907.18474,
+        dim: Dimension::MASS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "tonne",
+        name: "metric tonne",
+        factor: 1000.0,
+        dim: Dimension::MASS,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "lbf",
+        name: "pound-force",
+        factor: 4.448_221_615_260_5,
+        dim: dim(1, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "psi",
+        name: "pound per square inch",
+        factor: 6_894.757_293_168,
+        dim: dim(-1, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "psf",
+        name: "pound per square foot",
+        factor: 47.880_258_980_3,
+        dim: dim(-1, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "BTU",
+        name: "British thermal unit",
+        factor: 1_055.055_852_62,
+        dim: dim(2, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "hp",
+        name: "horsepower",
+        factor: 745.699_871_582_3,
+        dim: dim(2, 1, -3, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "gal",
+        name: "US liquid gallon",
+        factor: 0.003_785_411_784,
+        dim: dim(3, 0, 0, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "fl_oz",
+        name: "US fluid ounce",
+        factor: 0.003_785_411_784 / 128.0,
+        dim: dim(3, 0, 0, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    // Scale-only temperature symbols (see module docs: no affine offsets yet).
+    UnitDef {
+        symbol: "degC",
+        name: "degree Celsius (scale-only)",
+        factor: 1.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: true,
+    },
+    UnitDef {
+        symbol: "°C",
+        name: "degree Celsius (scale-only)",
+        factor: 1.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: true,
+    },
+    UnitDef {
+        symbol: "degF",
+        name: "degree Fahrenheit (scale-only)",
+        factor: 5.0 / 9.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: true,
+    },
+    UnitDef {
+        symbol: "°F",
+        name: "degree Fahrenheit (scale-only)",
+        factor: 5.0 / 9.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: true,
+    },
+    UnitDef {
+        symbol: "degR",
+        name: "degree Rankine",
+        factor: 5.0 / 9.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "°R",
+        name: "degree Rankine",
+        factor: 5.0 / 9.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: false,
+    },
+    // --- CGS -----------------------------------------------------------
+    UnitDef {
+        symbol: "dyn",
+        name: "dyne",
+        factor: 1e-5,
+        dim: dim(1, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "erg",
+        name: "erg",
+        factor: 1e-7,
+        dim: dim(2, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Gal",
+        name: "galileo",
+        factor: 0.01,
+        dim: dim(1, 0, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Ba",
+        name: "barye",
+        factor: 0.1,
+        dim: dim(-1, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "P",
+        name: "poise",
+        factor: 0.1,
+        dim: dim(-1, 1, -1, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "St",
+        name: "stokes",
+        factor: 1e-4,
+        dim: dim(2, 0, -1, 0, 0, 0, 0),
+        prefixable: true,
+        affine: false,
+    },
+];
+
+fn find_base(symbol: &str) -> Option<&'static UnitDef> {
+    UNITS.iter().find(|u| u.symbol == symbol)
+}
+
+/// Return metadata for a unit symbol or a metric-prefixed unit symbol.
+///
+/// Exact symbols take precedence over prefix splits (`m` is metre, `min` is
+/// minute, `Pa` is pascal, `T` is tesla, `cd` is candela). Prefixes are tried
+/// longest-first and apply only to prefixable units.
+pub fn lookup_unit_info(symbol: &str) -> Option<UnitInfo> {
+    if let Some(unit) = find_base(symbol) {
+        return Some(UnitInfo {
+            symbol: symbol.to_string(),
+            name: unit.name.to_string(),
+            factor: unit.factor,
+            dimension: unit.dim,
+            affine: unit.affine,
+        });
+    }
+    for prefix in PREFIXES {
+        let Some(rest) = symbol.strip_prefix(prefix.symbol) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let Some(unit) = find_base(rest) else {
+            continue;
+        };
+        if !unit.prefixable {
+            continue;
+        }
+        return Some(UnitInfo {
+            symbol: symbol.to_string(),
+            name: format!("{}{}", prefix.name, unit.name),
+            factor: prefix.factor * unit.factor,
+            dimension: unit.dim,
+            affine: false,
+        });
+    }
+    None
+}
+
+/// Look up a unit symbol (including metric prefixes), returning its SI value.
+pub fn lookup_unit(symbol: &str) -> Option<Quantity> {
+    lookup_unit_info(symbol).map(|unit| Quantity::new(unit.factor, unit.dimension))
+}
+
+/// List all canonical, unprefixed unit symbols.
+pub fn unit_symbols() -> Vec<&'static str> {
+    UNITS.iter().map(|u| u.symbol).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::{PI, TAU};
+
+    fn assert_close(a: f64, b: f64, rel: f64) {
+        let tol = rel * a.abs().max(b.abs()).max(1.0);
+        assert!((a - b).abs() <= tol, "{a} != {b}");
+    }
 
     #[test]
     fn newton_is_kg_m_per_s2() {
@@ -126,5 +940,117 @@ mod tests {
     #[test]
     fn dimension_display() {
         assert_eq!(lookup_unit("N").unwrap().dim.to_string(), "m·kg·s^-2");
+    }
+
+    #[test]
+    fn si_derived_units() {
+        let hz = lookup_unit("Hz").unwrap();
+        assert_eq!(hz.dim, Dimension([0, 0, -1, 0, 0, 0, 0]));
+        let volt = lookup_unit("V").unwrap();
+        assert_eq!(volt.dim, Dimension([2, 1, -3, -1, 0, 0, 0]));
+        let ohm = lookup_unit("Ω").unwrap();
+        assert_eq!(ohm.dim, volt.dim / lookup_unit("A").unwrap().dim);
+        assert_eq!(ohm, lookup_unit("ohm").unwrap());
+        assert_eq!(
+            lookup_unit("F").unwrap().dim * volt.dim,
+            lookup_unit("C").unwrap().dim
+        );
+        assert_eq!(lookup_unit("Wb").unwrap().dim, volt.dim * Dimension::TIME);
+        assert_eq!(
+            lookup_unit("T").unwrap().dim,
+            lookup_unit("Wb").unwrap().dim / Dimension::LENGTH.powi(2)
+        );
+        assert_eq!(
+            lookup_unit("H").unwrap().dim,
+            lookup_unit("Wb").unwrap().dim / Dimension::CURRENT
+        );
+        assert_eq!(
+            lookup_unit("J").unwrap().dim,
+            lookup_unit("N").unwrap().dim * Dimension::LENGTH
+        );
+        assert_eq!(lookup_unit("L").unwrap().value, 1e-3);
+        assert_eq!(
+            lookup_unit("bar").unwrap().dim,
+            lookup_unit("Pa").unwrap().dim
+        );
+        assert_eq!(lookup_unit("bar").unwrap().value, 1e5);
+    }
+
+    #[test]
+    fn metric_prefixes() {
+        assert_close(lookup_unit("km").unwrap().value, 1000.0, 1e-15);
+        assert_close(lookup_unit("mm").unwrap().value, 1e-3, 1e-15);
+        assert_close(lookup_unit("kPa").unwrap().value, 1000.0, 1e-15);
+        assert_close(lookup_unit("MHz").unwrap().value, 1e6, 1e-15);
+        assert_close(lookup_unit("µs").unwrap().value, 1e-6, 1e-15);
+        assert_close(lookup_unit("us").unwrap().value, 1e-6, 1e-15);
+        assert_close(lookup_unit("daN").unwrap().value, 10.0, 1e-15);
+        assert_eq!(lookup_unit("km").unwrap().dim, Dimension::LENGTH);
+        assert_eq!(lookup_unit("kg").unwrap().value, 1.0);
+        assert!(lookup_unit("kmin").is_none());
+        assert!(lookup_unit("kkg").is_none());
+        // Exact symbols win over prefix splits.
+        assert_eq!(lookup_unit("m").unwrap().value, 1.0);
+        assert_eq!(lookup_unit("min").unwrap().value, 60.0);
+        assert_eq!(
+            lookup_unit("Pa").unwrap().dim,
+            lookup_unit("N").unwrap().dim / Dimension::LENGTH.powi(2)
+        );
+        assert_eq!(
+            lookup_unit("T").unwrap().dim,
+            lookup_unit("Wb").unwrap().dim / Dimension::LENGTH.powi(2)
+        );
+    }
+
+    #[test]
+    fn angles_are_dimensionless_scale() {
+        assert_eq!(lookup_unit("rad").unwrap().dim, Dimension::DIMENSIONLESS);
+        assert_close(lookup_unit("deg").unwrap().value, PI / 180.0, 1e-15);
+        assert_eq!(lookup_unit("°").unwrap(), lookup_unit("deg").unwrap());
+        assert_close(lookup_unit("grad").unwrap().value, PI / 200.0, 1e-15);
+        assert_close(lookup_unit("rev").unwrap().value, TAU, 1e-15);
+    }
+
+    #[test]
+    fn imperial_and_cgs_units() {
+        assert_close(convert(1.0, "in", "cm").unwrap(), 2.54, 1e-12);
+        assert_close(convert(1.0, "ft", "in").unwrap(), 12.0, 1e-12);
+        assert_close(convert(1.0, "yd", "ft").unwrap(), 3.0, 1e-12);
+        assert_close(convert(1.0, "mi", "ft").unwrap(), 5280.0, 1e-12);
+        assert_close(convert(1.0, "nmi", "m").unwrap(), 1852.0, 1e-12);
+        assert_close(convert(1.0, "lb", "kg").unwrap(), 0.45359237, 1e-15);
+        assert_close(convert(16.0, "oz", "lb").unwrap(), 1.0, 1e-15);
+        assert_close(convert(1.0, "lbf", "N").unwrap(), 4.4482216152605, 1e-12);
+        assert_close(convert(1.0, "psi", "Pa").unwrap(), 6894.757293168, 1e-12);
+        assert_close(convert(1.0, "BTU", "J").unwrap(), 1055.05585262, 1e-12);
+        assert_close(convert(1.0, "gal", "fl_oz").unwrap(), 128.0, 1e-12);
+        assert_close(convert(1.0, "dyn", "N").unwrap(), 1e-5, 1e-15);
+        assert_close(convert(1.0, "erg", "J").unwrap(), 1e-7, 1e-15);
+        let gal = lookup_unit("Gal").unwrap();
+        assert_close(gal.value, 0.01, 1e-15);
+        assert_eq!(gal.dim, Dimension::LENGTH / Dimension::TIME.powi(2));
+    }
+
+    #[test]
+    fn quantity_conversion_helpers() {
+        let q = Quantity::from_unit(1.0, "km").unwrap();
+        assert_close(q.to_unit("m").unwrap(), 1000.0, 1e-15);
+        assert_close(q.to_unit("in").unwrap(), 1000.0 / 0.0254, 1e-12);
+        let err = q.to_unit("s").unwrap_err();
+        assert!(matches!(err, UnitError::IncompatibleDimensions { .. }));
+        assert!(matches!(
+            Quantity::from_unit(1.0, "bogus").unwrap_err(),
+            UnitError::UnknownUnit(_)
+        ));
+        assert!(matches!(
+            convert(1.0, "m", "bogus").unwrap_err(),
+            UnitError::UnknownUnit(_)
+        ));
+        let temp = lookup_unit_info("degF").unwrap();
+        assert!(temp.affine);
+        assert_close(temp.factor, 5.0 / 9.0, 1e-15);
+        let rankine = lookup_unit_info("°R").unwrap();
+        assert!(!rankine.affine);
+        assert_close(rankine.factor, 5.0 / 9.0, 1e-15);
     }
 }
