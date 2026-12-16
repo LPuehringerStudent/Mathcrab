@@ -48,7 +48,8 @@ assets into this repository.
    new dependencies justified in the PR body (few, well-maintained, minimal features).
 8. **Tests are part of the build.** Every behaviour change adds/updates tests; use
    synthetic fixtures in-repo, never proprietary `.mcdx` worksheets or assets.
-9. **Shared/coordinator files** — do not edit unless your issue explicitly lists them:
+9. **Toolchain/dependency policy:** the workspace tracks latest stable Rust (`rust-toolchain.toml` = `stable`) and prefers the **latest compatible crate versions** even when they raise MSRV. Workspace MSRV is currently **1.96** (required by the RFC 0003 GUI/text stack: egui 0.38 needs 1.95; parley/fontique 0.14 needs 1.96); bump it only when a chosen dependency requires it and record the reason in the PR. Keep `Cargo.lock` committed and review dependency additions.
+10. **Shared/coordinator files** — do not edit unless your issue explicitly lists them:
    `Cargo.toml` (workspace root), `Cargo.lock`, `README.md`, `CONTRIBUTING.md`,
    `CHANGELOG.md`, `docs/roadmap.md`, `docs/architecture.md`, `docs/plan.md`,
    `docs/rfcs/README.md`, `.github/**`, `tools/**`. If a new workspace member/dependency
