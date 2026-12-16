@@ -1,5 +1,8 @@
 # Architecture
 
+Implementation sequencing and work-package ownership live in [`plan.md`](plan.md);
+design decisions are recorded as RFCs in [`rfcs/`](rfcs/README.md).
+
 ```
             ┌──────────────┐
             │ mathcrab-app │  desktop GUI (toolkit TBD)

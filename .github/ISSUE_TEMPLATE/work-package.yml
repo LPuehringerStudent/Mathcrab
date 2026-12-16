@@ -1,0 +1,52 @@
+name: Work package
+description: Claimable Rust implementation slice (coordinates via tools/agent_coord.py)
+title: "WP-XX: <short title>"
+labels: ["work-package"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read [`docs/plan.md`](../docs/plan.md) first. Workers must use an isolated git
+        worktree and claim the issue with
+        `python3 tools/agent_coord.py start <issue> --agent <agent-id>`.
+  - type: input
+    id: owned-paths
+    attributes:
+      label: Owned paths
+      description: Exact files/globs this work package may edit (must not overlap another active WP)
+      placeholder: crates/mathcrab-units/**
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies / blockers
+      description: Issue numbers, RFCs, or "none" (must be merged before status:ready)
+      placeholder: "Depends on #2 (PR) — backlog until merged"
+    validations:
+      required: true
+  - type: textarea
+    id: deliverables
+    attributes:
+      label: Deliverables
+      description: Concrete behaviour/API/tests to deliver
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      value: |
+        - [ ] Changes confined to owned paths
+        - [ ] Tests added/updated; no unsafe; docs for public APIs
+        - [ ] cargo fmt --all --check
+        - [ ] cargo clippy --workspace --all-targets -- -D warnings
+        - [ ] cargo test --workspace
+        - [ ] PR links "Closes #<issue>", reviewed and merged
+    validations:
+      required: true
+  - type: input
+    id: agent-protocol
+    attributes:
+      label: Agent protocol
+      value: "Claim via tools/agent_coord.py start; progress every ~2h; submit with PR URL"
