@@ -5,6 +5,10 @@ pub enum Expr {
     Number(f64),
     Ident(String),
     Neg(Box<Expr>),
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
     Binary {
         op: BinOp,
         lhs: Box<Expr>,
