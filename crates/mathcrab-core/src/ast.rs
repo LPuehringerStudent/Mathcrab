@@ -126,7 +126,63 @@ pub enum LogicalOp {
     Or,
 }
 
-/// A single math region: either a definition (`x := ...`) or an evaluation (`x =`).
+/// True when `name` uses the identifier spelling accepted by the parser
+/// lexer for function and parameter names.
+///
+/// Identifiers start with a letter, `_`, or `°` and continue with
+/// alphanumeric characters, `_`, or `°`.
+pub fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_' || first == '°') {
+        return false;
+    }
+    chars.all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '°')
+}
+
+/// True for language keywords and operator spellings that cannot be used as
+/// function names or parameter names.
+///
+/// The parser rejects these at parse time; the evaluator also validates
+/// manually constructed AST nodes so malformed definitions never bind.
+pub fn is_reserved_name(name: &str) -> bool {
+    name.is_empty()
+        || matches!(
+            name,
+            "true"
+                | "false"
+                | "if"
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "^"
+                | "="
+                | ":="
+                | "=="
+                | "!="
+                | "<"
+                | "<="
+                | ">"
+                | ">="
+                | "&&"
+                | "||"
+                | "!"
+                | ","
+                | ";"
+                | "."
+                | ".."
+                | "("
+                | ")"
+                | "["
+                | "]"
+        )
+}
+
+/// A single math region: a variable definition (`x := ...`), a function
+/// definition (`f(x, y) := ...`), or an evaluation (`x =`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     /// Bind a name to an expression's value.
@@ -135,6 +191,17 @@ pub enum Statement {
         name: String,
         /// Expression to evaluate eagerly.
         expr: Expr,
+    },
+    /// Define a user function with lexical capture at this worksheet point.
+    DefineFunction {
+        /// Function name bound in the environment.
+        name: String,
+        /// Parameter names in declaration order; must be unique and not
+        /// reserved language names.
+        params: Vec<String>,
+        /// Single-expression body evaluated in a parameter frame plus the
+        /// captured lexical snapshot.
+        body: Expr,
     },
     /// Evaluate an expression without changing the environment.
     Evaluate(Expr),

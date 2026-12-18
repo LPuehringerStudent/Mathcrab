@@ -2,7 +2,9 @@
 //!
 //! Grammar (precedence low → high):
 //! ```text
-//! statement  := ident ":=" expr | expr ["="]
+//! statement  := ident ":=" expr
+//!             | ident "(" [param ("," param)*] ")" ":=" expr
+//!             | expr ["="]
 //! expr       := logical_or
 //! logical_or := logical_and ("||" logical_and)*
 //! logical_and := comparison ("&&" comparison)*
@@ -28,10 +30,18 @@
 //! affine literals such as `20 °C` are recognised at atom level when the unit
 //! symbol resolves to an affine temperature scale. Unit symbols may contain
 //! Unicode characters (for example `°C` or `Ω`).
+//!
+//! Function definitions use `f(x, y) := expr`. Parameters must be unique
+//! identifiers and cannot be reserved language names; the parameter list may
+//! be empty (`f() := expr`). Definition bodies are single expressions (local
+//! `:=` blocks and lambdas are deferred, see RFC 0001).
 
+use std::collections::HashSet;
 use std::fmt;
 
-use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement, is_affine_unit};
+use mathcrab_core::{
+    BinOp, CompareOp, Expr, LogicalOp, Statement, is_affine_unit, is_reserved_name,
+};
 
 /// Parse failure with character position and human-readable message.
 #[derive(Debug, Clone, PartialEq)]
@@ -563,9 +573,118 @@ impl Parser {
     }
 }
 
+fn matching_paren(toks: &[(usize, Tok)]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, (_, tok)) in toks.iter().enumerate().skip(1) {
+        match tok {
+            Tok::Op('(') => depth += 1,
+            Tok::Op(')') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Detect a function-definition header `name '(' params ')' ':='`.
+///
+/// Returns `(name, params, index_after_define)` when the token stream starts
+/// with a well-formed header. If the leading tokens look like a call followed
+/// by something other than `:=` (for example `f(x) =`), returns `None` so the
+/// regular expression parser handles it. Malformed headers that do end in
+/// `:=` produce a `ParseError` instead of a confusing expression error.
+fn try_function_header(
+    toks: &[(usize, Tok)],
+) -> Result<Option<(String, Vec<String>, usize)>, ParseError> {
+    let Some((_, Tok::Ident(name))) = toks.first() else {
+        return Ok(None);
+    };
+    if !matches!(toks.get(1), Some((_, Tok::Op('(')))) {
+        return Ok(None);
+    }
+    let Some(close) = matching_paren(toks) else {
+        return Ok(None);
+    };
+    if !matches!(toks.get(close + 1), Some((_, Tok::Define))) {
+        return Ok(None);
+    }
+    let name = name.clone();
+    let name_pos = toks[0].0;
+    if is_reserved_name(&name) {
+        return Err(ParseError {
+            pos: name_pos,
+            message: format!("reserved name cannot be used as a function name: {name}"),
+        });
+    }
+    let inner = &toks[2..close];
+    let mut params = Vec::new();
+    let mut seen = HashSet::new();
+    let mut idx = 0;
+    while idx < inner.len() {
+        let (pos, tok) = &inner[idx];
+        let Tok::Ident(param) = tok else {
+            return Err(ParseError {
+                pos: *pos,
+                message: "function parameters must be identifiers".into(),
+            });
+        };
+        if is_reserved_name(param) {
+            return Err(ParseError {
+                pos: *pos,
+                message: format!("reserved name cannot be used as a parameter: {param}"),
+            });
+        }
+        if !seen.insert(param.clone()) {
+            return Err(ParseError {
+                pos: *pos,
+                message: format!("duplicate parameter name: {param}"),
+            });
+        }
+        params.push(param.clone());
+        idx += 1;
+        if idx == inner.len() {
+            break;
+        }
+        match &inner[idx].1 {
+            Tok::Op(',') => {
+                idx += 1;
+                if idx == inner.len() {
+                    return Err(ParseError {
+                        pos: inner[idx - 1].0,
+                        message: "expected a parameter after ','".into(),
+                    });
+                }
+            }
+            _ => {
+                return Err(ParseError {
+                    pos: inner[idx].0,
+                    message: "expected ',' between function parameters".into(),
+                });
+            }
+        }
+    }
+    Ok(Some((name, params, close + 2)))
+}
+
 /// Parse one math region.
 pub fn parse_statement(src: &str) -> Result<Statement, ParseError> {
     let toks = lex(src)?;
+    if let Some((name, params, after_define)) = try_function_header(&toks)? {
+        let mut p = Parser {
+            toks,
+            i: after_define,
+            end: src.len(),
+        };
+        let body = p.expr()?;
+        if p.i != p.toks.len() {
+            return p.err("unexpected input after expression");
+        }
+        return Ok(Statement::DefineFunction { name, params, body });
+    }
     let mut p = Parser {
         toks,
         i: 0,

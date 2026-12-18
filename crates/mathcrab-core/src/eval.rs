@@ -1,21 +1,44 @@
 //! Evaluation of expressions against an environment of definitions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{E, PI};
+use std::sync::Arc;
 
 use mathcrab_units::{Dimension, Quantity, UnitError, UnitScale, lookup_unit_info};
 
-use crate::ast::{BinOp, Expr, LogicalOp, Statement};
+use crate::ast::{BinOp, Expr, LogicalOp, Statement, is_reserved_name, is_valid_identifier};
 pub use crate::error::{EvalError, ValueError};
 use crate::numeric::{
     Number, RoundMode, checked_atan2, checked_rem, checked_round, polar_components, real_sign,
 };
 use crate::ops::{compare_values, logical_not, matrix_transpose, sentinel_single, validate_matrix};
-use crate::value::{MAX_RANGE_LEN, QuantityValue, RangeValue, Value, ValueKind};
+use crate::value::{
+    FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, QuantityValue, RangeValue, Value, ValueKind,
+};
 
 enum EvaluatedSequence {
     Values(Vec<Value>),
     Sentinel(Value),
+}
+
+/// Active user-function call frame: parameter bindings plus the function
+/// whose lexical capture and self-binding are in effect.
+struct CallFrame {
+    function: Arc<FunctionValue>,
+    params: HashMap<String, Value>,
+}
+
+/// Evaluation context carrying the active function frame and call depth.
+#[derive(Clone, Copy, Default)]
+struct EvalContext<'a> {
+    frame: Option<&'a CallFrame>,
+    depth: usize,
+}
+
+impl EvalContext<'_> {
+    fn top_level() -> Self {
+        Self::default()
+    }
 }
 
 /// Variables defined so far. Worksheets are evaluated top-to-bottom,
@@ -39,46 +62,90 @@ impl Environment {
                 self.vars.insert(name.clone(), value.clone());
                 Ok(value)
             }
+            Statement::DefineFunction { name, params, body } => {
+                validate_function_signature(name, params)?;
+                let mut captured = self.vars.clone();
+                captured.remove(name);
+                let function = FunctionValue::new(
+                    Some(name.clone()),
+                    params.clone(),
+                    Arc::new(body.clone()),
+                    Arc::new(captured),
+                );
+                let value = Value::Function(Arc::new(function));
+                self.vars.insert(name.clone(), value.clone());
+                Ok(value)
+            }
             Statement::Evaluate(expr) => self.eval(expr),
         }
     }
 
     /// Evaluate an expression without mutating the environment.
     pub fn eval(&self, expr: &Expr) -> Result<Value, ValueError> {
+        self.eval_in(expr, &EvalContext::top_level())
+    }
+
+    fn eval_in(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
         match expr {
             Expr::Number(n) => Number::real(*n).map(Value::Number),
             Expr::Bool(flag) => Ok(Value::Bool(*flag)),
             Expr::String(text) => Ok(Value::String(text.clone())),
             Expr::AffineQuantity { value, unit } => eval_affine_literal(*value, unit),
-            Expr::Ident(name) => self.lookup_ident(name),
-            Expr::Neg(inner) => self.eval(inner)?.checked_neg(),
-            Expr::Not(inner) => {
-                let value = self.eval(inner)?;
-                logical_not(&value)
-            }
-            Expr::Call { name, args } => self.eval_call(name, args),
-            Expr::Binary { op, lhs, rhs } => {
-                let left = self.eval(lhs)?;
-                let right = self.eval(rhs)?;
-                match op {
-                    BinOp::Add => left.checked_add(&right),
-                    BinOp::Sub => left.checked_sub(&right),
-                    BinOp::Mul => left.checked_mul(&right),
-                    BinOp::Div => left.checked_div(&right),
-                    BinOp::Pow => left.checked_pow(&right),
-                }
-            }
-            Expr::Compare { op, lhs, rhs } => {
-                let left = self.eval(lhs)?;
-                let right = self.eval(rhs)?;
-                compare_values(*op, &left, &right)
-            }
-            Expr::Logical { op, lhs, rhs } => self.eval_logical(*op, lhs, rhs),
-            Expr::Vector(elements) => self.eval_vector(elements),
-            Expr::Matrix { rows, cols, data } => self.eval_matrix(*rows, *cols, data),
-            Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end),
-            Expr::Index { target, indices } => self.eval_index(target, indices),
+            Expr::Ident(name) => self.lookup_ident(name, ctx),
+            Expr::Neg(inner) => self.eval_neg(inner, ctx),
+            Expr::Not(inner) => self.eval_not(inner, ctx),
+            Expr::Call { name, args } => self.eval_call(name, args, ctx),
+            Expr::Binary { op, lhs, rhs } => self.eval_binary(*op, lhs, rhs, ctx),
+            Expr::Compare { op, lhs, rhs } => self.eval_compare(*op, lhs, rhs, ctx),
+            Expr::Logical { op, lhs, rhs } => self.eval_logical(*op, lhs, rhs, ctx),
+            Expr::Vector(elements) => self.eval_vector(elements, ctx),
+            Expr::Matrix { rows, cols, data } => self.eval_matrix(*rows, *cols, data, ctx),
+            Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end, ctx),
+            Expr::Index { target, indices } => self.eval_index(target, indices, ctx),
         }
+    }
+
+    #[inline(never)]
+    fn eval_neg(&self, inner: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        self.eval_in(inner, ctx)?.checked_neg()
+    }
+
+    #[inline(never)]
+    fn eval_not(&self, inner: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        let value = self.eval_in(inner, ctx)?;
+        logical_not(&value)
+    }
+
+    #[inline(never)]
+    fn eval_binary(
+        &self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let left = self.eval_in(lhs, ctx)?;
+        let right = self.eval_in(rhs, ctx)?;
+        match op {
+            BinOp::Add => left.checked_add(&right),
+            BinOp::Sub => left.checked_sub(&right),
+            BinOp::Mul => left.checked_mul(&right),
+            BinOp::Div => left.checked_div(&right),
+            BinOp::Pow => left.checked_pow(&right),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_compare(
+        &self,
+        op: crate::ast::CompareOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let left = self.eval_in(lhs, ctx)?;
+        let right = self.eval_in(rhs, ctx)?;
+        compare_values(op, &left, &right)
     }
 
     /// Compatibility adapter: execute a statement and convert to a legacy
@@ -95,7 +162,7 @@ impl Environment {
         value_to_quantity(&value)
     }
 
-    /// Look up a variable by name.
+    /// Look up a top-level variable or function by name.
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.vars.get(name)
     }
@@ -105,51 +172,48 @@ impl Environment {
         self.vars.insert(name.into(), value);
     }
 
-    fn lookup_ident(&self, name: &str) -> Result<Value, ValueError> {
-        if let Some(value) = self.vars.get(name) {
-            return Ok(value.clone());
+    fn lookup_ident(&self, name: &str, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        if let Some(value) = lookup_scoped(name, ctx) {
+            return Ok(value);
         }
-        match name {
-            "pi" | "π" => return Number::real(PI).map(Value::Number),
-            "e" => return Number::real(E).map(Value::Number),
-            "i" | "j" => return Number::complex(0.0, 1.0).map(Value::Number),
-            _ => {}
-        }
-        if let Some(info) = lookup_unit_info(name) {
-            if info.scale.is_affine() {
-                return Err(ValueError::InvalidArgument(
-                    "affine unit requires a temperature value".into(),
-                ));
+        if ctx.frame.is_none() {
+            if let Some(value) = self.vars.get(name) {
+                return Ok(value.clone());
             }
-            let factor = info.scale.scale_factor();
-            if info.dim.is_dimensionless() {
-                return Number::real(factor).map(Value::Number);
-            }
-            return Value::quantity(Number::real(factor)?, info.dim, Some(name.to_string()));
         }
-        Err(ValueError::UndefinedVariable(name.to_string()))
+        lookup_constant_or_unit(name)
     }
 
-    fn eval_vector(&self, elements: &[Expr]) -> Result<Value, ValueError> {
-        match self.eval_sequence(elements)? {
+    fn eval_vector(&self, elements: &[Expr], ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        match self.eval_sequence(elements, ctx)? {
             EvaluatedSequence::Values(values) => Value::vector(values),
             EvaluatedSequence::Sentinel(sentinel) => Ok(sentinel),
         }
     }
 
-    fn eval_matrix(&self, rows: usize, cols: usize, data: &[Expr]) -> Result<Value, ValueError> {
-        match self.eval_sequence(data)? {
+    fn eval_matrix(
+        &self,
+        rows: usize,
+        cols: usize,
+        data: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        match self.eval_sequence(data, ctx)? {
             EvaluatedSequence::Values(values) => Value::matrix(rows, cols, values),
             EvaluatedSequence::Sentinel(sentinel) => Ok(sentinel),
         }
     }
 
-    fn eval_sequence(&self, exprs: &[Expr]) -> Result<EvaluatedSequence, ValueError> {
+    fn eval_sequence(
+        &self,
+        exprs: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<EvaluatedSequence, ValueError> {
         let mut values = Vec::with_capacity(exprs.len());
         let mut first_error: Option<Value> = None;
         let mut has_undefined = false;
         for expr in exprs {
-            let value = self.eval(expr)?;
+            let value = self.eval_in(expr, ctx)?;
             match &value {
                 Value::Error(_) => {
                     if first_error.is_none() {
@@ -174,13 +238,14 @@ impl Environment {
         start: &Expr,
         next: Option<&Expr>,
         end: &Expr,
+        ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
-        let start_value = self.eval(start)?;
+        let start_value = self.eval_in(start, ctx)?;
         let next_value = match next {
-            Some(expr) => Some(self.eval(expr)?),
+            Some(expr) => Some(self.eval_in(expr, ctx)?),
             None => None,
         };
-        let end_value = self.eval(end)?;
+        let end_value = self.eval_in(end, ctx)?;
         let mut refs = vec![&start_value, &end_value];
         if let Some(value) = &next_value {
             refs.push(value);
@@ -227,14 +292,19 @@ impl Environment {
         RangeValue::new(start_ep.si, step, end_ep.si, start_ep.dim, display).map(Value::Range)
     }
 
-    fn eval_index(&self, target: &Expr, indices: &[Expr]) -> Result<Value, ValueError> {
-        let target_value = self.eval(target)?;
+    fn eval_index(
+        &self,
+        target: &Expr,
+        indices: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let target_value = self.eval_in(target, ctx)?;
         if let Some(sentinel) = sentinel_single(&target_value) {
             return Ok(sentinel);
         }
         let mut index_values = Vec::with_capacity(indices.len());
         for index in indices {
-            index_values.push(self.eval(index)?);
+            index_values.push(self.eval_in(index, ctx)?);
         }
         if let Some(sentinel) = sentinel_many(index_values.iter()) {
             return Ok(sentinel);
@@ -290,8 +360,14 @@ impl Environment {
         }
     }
 
-    fn eval_logical(&self, op: LogicalOp, lhs: &Expr, rhs: &Expr) -> Result<Value, ValueError> {
-        let left = self.eval(lhs)?;
+    fn eval_logical(
+        &self,
+        op: LogicalOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let left = self.eval_in(lhs, ctx)?;
         if let Some(sentinel) = sentinel_single(&left) {
             return Ok(sentinel);
         }
@@ -309,7 +385,7 @@ impl Environment {
             LogicalOp::Or if left_bool => return Ok(Value::Bool(true)),
             _ => {}
         }
-        let right = self.eval(rhs)?;
+        let right = self.eval_in(rhs, ctx)?;
         if let Some(sentinel) = sentinel_single(&right) {
             return Ok(sentinel);
         }
@@ -322,56 +398,90 @@ impl Environment {
         }
     }
 
-    fn eval_call(&self, name: &str, args: &[Expr]) -> Result<Value, ValueError> {
+    fn eval_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
         let lowered = name.to_ascii_lowercase();
         if lowered == "if" {
-            return self.eval_if(args);
+            return self.eval_if(args, ctx);
         }
-        if let Some(bound) = self.vars.get(name) {
-            if let Some(sentinel) = sentinel_single(bound) {
-                return Ok(sentinel);
-            }
-            return match bound {
-                Value::Function(_) => Err(ValueError::InvalidArgument(
-                    "user-defined functions are implemented in a later work package".into(),
-                )),
-                other => Err(ValueError::TypeMismatch {
-                    expected: "a function",
-                    found: other.kind(),
-                }),
-            };
+        if let Some(bound) = lookup_callable(name, ctx, &self.vars) {
+            return self.eval_bound_call(name, bound, args, ctx);
         }
-
-        let mut values = Vec::with_capacity(args.len());
-        let mut first_error: Option<Value> = None;
-        let mut has_undefined = false;
-        for arg in args {
-            let value = self.eval(arg)?;
-            match &value {
-                Value::Error(_) => {
-                    if first_error.is_none() {
-                        first_error = Some(value.clone());
-                    }
-                }
-                Value::Undefined => has_undefined = true,
-                _ => {}
-            }
-            values.push(value);
-        }
-        if let Some(error) = first_error {
-            return Ok(error);
-        }
-        if has_undefined {
-            return Ok(Value::Undefined);
-        }
-        self.dispatch_builtin(name, &lowered, &values)
+        self.eval_builtin_call(name, &lowered, args, ctx)
     }
 
-    fn eval_if(&self, args: &[Expr]) -> Result<Value, ValueError> {
+    #[inline(never)]
+    fn eval_bound_call(
+        &self,
+        name: &str,
+        bound: Value,
+        args: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let function = match bound_callable(bound)? {
+            BoundCallable::Sentinel(sentinel) => return Ok(sentinel),
+            BoundCallable::Function(function) => function,
+        };
+        let values = match self.eval_call_args(args, ctx)? {
+            EvaluatedSequence::Values(values) => values,
+            EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
+        };
+        self.call_function(name, function, values, ctx)
+    }
+
+    #[inline(never)]
+    fn eval_builtin_call(
+        &self,
+        name: &str,
+        lowered: &str,
+        args: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let values = match self.eval_call_args(args, ctx)? {
+            EvaluatedSequence::Values(values) => values,
+            EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
+        };
+        self.dispatch_builtin(name, lowered, &values)
+    }
+
+    #[inline(never)]
+    fn eval_call_args(
+        &self,
+        args: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<EvaluatedSequence, ValueError> {
+        // Builtin and user calls both evaluate arguments eagerly left-to-right
+        // and propagate worksheet sentinels Error-before-Undefined.
+        self.eval_sequence(args, ctx)
+    }
+
+    #[inline(never)]
+    fn call_function(
+        &self,
+        call_name: &str,
+        function: Arc<FunctionValue>,
+        args: Vec<Value>,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        check_call(&function, call_name, args.len(), ctx.depth)?;
+        let frame = build_call_frame(&function, args);
+        let body = Arc::clone(&function.body);
+        let inner = EvalContext {
+            frame: Some(&frame),
+            depth: ctx.depth + 1,
+        };
+        self.eval_in(&body, &inner)
+    }
+
+    fn eval_if(&self, args: &[Expr], ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
         if args.len() != 3 {
             return Err(wrong_arity("if", "3", args.len()));
         }
-        let condition = self.eval(&args[0])?;
+        let condition = self.eval_in(&args[0], ctx)?;
         if let Some(sentinel) = sentinel_single(&condition) {
             return Ok(sentinel);
         }
@@ -385,9 +495,9 @@ impl Environment {
             }
         };
         if flag {
-            self.eval(&args[1])
+            self.eval_in(&args[1], ctx)
         } else {
-            self.eval(&args[2])
+            self.eval_in(&args[2], ctx)
         }
     }
 
@@ -440,8 +550,174 @@ impl Environment {
             "values" => builtin_values(args),
             "sum" => builtin_sum_product(name, args, false),
             "product" => builtin_sum_product(name, args, true),
-            _ => Err(ValueError::UnknownFunction(original.to_string())),
+            _ => {
+                if let Some(kind) = constant_or_unit_kind(original) {
+                    Err(ValueError::TypeMismatch {
+                        expected: "a function",
+                        found: kind,
+                    })
+                } else {
+                    Err(ValueError::UnknownFunction(original.to_string()))
+                }
+            }
         }
+    }
+}
+
+fn validate_function_signature(name: &str, params: &[String]) -> Result<(), ValueError> {
+    if !is_valid_identifier(name) || is_reserved_name(name) {
+        return Err(ValueError::InvalidArgument(format!(
+            "invalid function name: {name}"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(params.len());
+    for param in params {
+        if !is_valid_identifier(param) || is_reserved_name(param) {
+            return Err(ValueError::InvalidArgument(format!(
+                "invalid parameter name: {param}"
+            )));
+        }
+        if !seen.insert(param.as_str()) {
+            return Err(ValueError::InvalidArgument(format!(
+                "duplicate parameter name: {param}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+const ARITY_LABELS: [&str; 33] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+];
+
+fn arity_label(count: usize) -> &'static str {
+    ARITY_LABELS
+        .get(count)
+        .copied()
+        .unwrap_or("a different number of")
+}
+
+enum BoundCallable {
+    Sentinel(Value),
+    Function(Arc<FunctionValue>),
+}
+
+fn bound_callable(bound: Value) -> Result<BoundCallable, ValueError> {
+    if let Some(sentinel) = sentinel_single(&bound) {
+        return Ok(BoundCallable::Sentinel(sentinel));
+    }
+    match bound {
+        Value::Function(function) => Ok(BoundCallable::Function(function)),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a function",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn function_display_name(function: &FunctionValue, call_name: &str) -> String {
+    function
+        .name
+        .clone()
+        .unwrap_or_else(|| call_name.to_string())
+}
+
+#[inline(never)]
+fn check_call(
+    function: &FunctionValue,
+    call_name: &str,
+    got: usize,
+    depth: usize,
+) -> Result<(), ValueError> {
+    if got != function.params.len() {
+        return Err(ValueError::WrongArity {
+            name: function_display_name(function, call_name),
+            expected: arity_label(function.params.len()),
+            got,
+        });
+    }
+    if depth >= MAX_CALL_DEPTH {
+        return Err(ValueError::RecursionLimitExceeded {
+            name: function_display_name(function, call_name),
+            limit: MAX_CALL_DEPTH,
+        });
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn build_call_frame(function: &Arc<FunctionValue>, args: Vec<Value>) -> CallFrame {
+    let mut params = HashMap::with_capacity(function.params.len());
+    for (param, value) in function.params.iter().zip(args) {
+        params.insert(param.clone(), value);
+    }
+    CallFrame {
+        function: Arc::clone(function),
+        params,
+    }
+}
+
+/// Look up a bound name in the active call frame (parameters, captured
+/// snapshot, implicit self-binding) or, at top level, the global map.
+fn lookup_callable(
+    name: &str,
+    ctx: &EvalContext<'_>,
+    globals: &HashMap<String, Value>,
+) -> Option<Value> {
+    if ctx.frame.is_some() {
+        lookup_scoped(name, ctx)
+    } else {
+        globals.get(name).cloned()
+    }
+}
+
+fn lookup_scoped(name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
+    let frame = ctx.frame?;
+    if let Some(value) = frame.params.get(name) {
+        return Some(value.clone());
+    }
+    if let Some(value) = frame.function.captured.get(name) {
+        return Some(value.clone());
+    }
+    if frame.function.name.as_deref() == Some(name) {
+        return Some(Value::Function(Arc::clone(&frame.function)));
+    }
+    None
+}
+
+fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
+    match name {
+        "pi" | "π" => return Number::real(PI).map(Value::Number),
+        "e" => return Number::real(E).map(Value::Number),
+        "i" | "j" => return Number::complex(0.0, 1.0).map(Value::Number),
+        _ => {}
+    }
+    if let Some(info) = lookup_unit_info(name) {
+        if info.scale.is_affine() {
+            return Err(ValueError::InvalidArgument(
+                "affine unit requires a temperature value".into(),
+            ));
+        }
+        let factor = info.scale.scale_factor();
+        if info.dim.is_dimensionless() {
+            return Number::real(factor).map(Value::Number);
+        }
+        return Value::quantity(Number::real(factor)?, info.dim, Some(name.to_string()));
+    }
+    Err(ValueError::UndefinedVariable(name.to_string()))
+}
+
+fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {
+    match name {
+        "pi" | "π" | "e" | "i" | "j" => Some(ValueKind::Number),
+        _ => lookup_unit_info(name).map(|info| {
+            if info.dim.is_dimensionless() {
+                ValueKind::Number
+            } else {
+                ValueKind::Quantity
+            }
+        }),
     }
 }
 

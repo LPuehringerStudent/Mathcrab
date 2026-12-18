@@ -7,7 +7,9 @@ mod numeric;
 mod ops;
 pub mod value;
 
-pub use ast::{BinOp, CompareOp, Expr, LogicalOp, Statement};
+pub use ast::{
+    BinOp, CompareOp, Expr, LogicalOp, Statement, is_reserved_name, is_valid_identifier,
+};
 pub use error::{EvalError, ValueError};
 pub use eval::Environment;
 pub use mathcrab_units::{

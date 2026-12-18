@@ -80,6 +80,52 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_user_functions_closures_recursion_and_reports_errors() {
+        let mut env = Environment::new();
+        assert_eq!(
+            evaluate_line(&mut env, "f(x, y) := x^2 + y^2").unwrap(),
+            "f(x, y)"
+        );
+        assert_eq!(evaluate_line(&mut env, "f(3, 4)").unwrap(), "25");
+        assert_eq!(evaluate_line(&mut env, "f(3 m, 4 m)").unwrap(), "25 m^2");
+
+        assert_eq!(evaluate_line(&mut env, "a := 2").unwrap(), "2");
+        assert_eq!(evaluate_line(&mut env, "g(x) := a * x").unwrap(), "g(x)");
+        assert_eq!(evaluate_line(&mut env, "a := 10").unwrap(), "10");
+        assert_eq!(evaluate_line(&mut env, "g(3)").unwrap(), "6");
+
+        assert_eq!(
+            evaluate_line(&mut env, "fact(n) := if(n <= 1, 1, n * fact(n - 1))").unwrap(),
+            "fact(n)"
+        );
+        assert_eq!(evaluate_line(&mut env, "fact(5)").unwrap(), "120");
+        assert_eq!(
+            evaluate_line(&mut env, "fact(100000)").unwrap_err(),
+            "recursion limit of 256 exceeded while calling fact"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "f(1)").unwrap_err(),
+            "function f expects 2 argument(s), got 1"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "f(1 m, 1 s)").unwrap_err(),
+            "the units in this expression do not match"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "missing(1)").unwrap_err(),
+            "this function is undefined: missing"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "f(1, 1, 1)").unwrap_err(),
+            "function f expects 2 argument(s), got 3"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "f(x, x) := x").unwrap_err(),
+            "parse error at 5: duplicate parameter name: x"
+        );
+    }
+
+    #[test]
     fn reports_new_error_variants() {
         let mut env = Environment::new();
         assert_eq!(
