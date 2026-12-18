@@ -17,6 +17,11 @@ roxmltree = "0.21.3"
 # `deflate-flate2-zlib-rs` reads OPC deflate entries without pulling zip's
 # default encryption or extra codec features.
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Strict JSON parsing with duplicate-key rejection, exact float parsing, and
+# explicit nesting limits (`unbounded_depth` lets this crate enforce
+# `MAX_JSON_DEPTH` itself).
+serde = { version = "1.0", default-features = false, features = ["std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std", "unbounded_depth", "float_roundtrip"] }
 
 [lints]
 workspace = true
