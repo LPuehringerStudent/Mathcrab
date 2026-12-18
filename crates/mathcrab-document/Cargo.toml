@@ -13,6 +13,10 @@ authors.workspace = true
 
 [dependencies]
 mathcrab-core.workspace = true
+roxmltree = "0.21.3"
+# `deflate-flate2-zlib-rs` reads OPC deflate entries without pulling zip's
+# default encryption or extra codec features.
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [lints]
 workspace = true

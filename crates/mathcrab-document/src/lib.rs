@@ -5,6 +5,10 @@
 
 use mathcrab_core::Statement;
 
+pub mod mcdx;
+
+pub use mcdx::{McdxError, read_mcdx_bytes, read_mcdx_path, read_mcdx_reader};
+
 /// Position of a region on the page, in points from the top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Position {
