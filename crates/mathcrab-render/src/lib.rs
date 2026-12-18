@@ -47,6 +47,31 @@ pub fn to_text(expr: &Expr) -> String {
             };
             format!("({}{op}{})", to_text(lhs), to_text(rhs))
         }
+        Expr::Vector(items) => {
+            let parts: Vec<String> = items.iter().map(to_text).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Expr::Matrix { rows, cols, data } => {
+            let rendered: Vec<String> = data.iter().map(to_text).collect();
+            let expected = rows.checked_mul(*cols);
+            if *rows == 0 || *cols == 0 || expected != Some(rendered.len()) {
+                return format!("[{}]", rendered.join(", "));
+            }
+            let mut row_strings = Vec::with_capacity(*rows);
+            for row in 0..*rows {
+                let start = row * *cols;
+                row_strings.push(rendered[start..start + *cols].join(", "));
+            }
+            format!("[{}]", row_strings.join("; "))
+        }
+        Expr::Range { start, next, end } => match next {
+            Some(next) => format!("{}, {} .. {}", to_text(start), to_text(next), to_text(end)),
+            None => format!("{}..{}", to_text(start), to_text(end)),
+        },
+        Expr::Index { target, indices } => {
+            let parts: Vec<String> = indices.iter().map(to_text).collect();
+            format!("{}[{}]", to_text(target), parts.join(", "))
+        }
     }
 }
 
@@ -90,5 +115,59 @@ mod tests {
             rhs: Box::new(Expr::Not(Box::new(Expr::Bool(false)))),
         };
         assert_eq!(to_text(&logical), "(true && !false)");
+    }
+
+    #[test]
+    fn renders_arrays_ranges_and_indexing() {
+        let vector = Expr::Vector(vec![
+            Expr::Number(1.0),
+            Expr::Number(2.0),
+            Expr::Number(3.0),
+        ]);
+        assert_eq!(to_text(&vector), "[1, 2, 3]");
+
+        let matrix = Expr::Matrix {
+            rows: 2,
+            cols: 2,
+            data: vec![
+                Expr::Number(1.0),
+                Expr::Number(2.0),
+                Expr::Number(3.0),
+                Expr::Number(4.0),
+            ],
+        };
+        assert_eq!(to_text(&matrix), "[1, 2; 3, 4]");
+
+        let range = Expr::Range {
+            start: Box::new(Expr::Number(0.0)),
+            next: None,
+            end: Box::new(Expr::Number(10.0)),
+        };
+        assert_eq!(to_text(&range), "0..10");
+        let stepped = Expr::Range {
+            start: Box::new(Expr::Number(0.0)),
+            next: Some(Box::new(Expr::Number(2.0))),
+            end: Box::new(Expr::Number(10.0)),
+        };
+        assert_eq!(to_text(&stepped), "0, 2 .. 10");
+
+        let index = Expr::Index {
+            target: Box::new(Expr::Ident("A".into())),
+            indices: vec![Expr::Number(0.0), Expr::Number(1.0)],
+        };
+        assert_eq!(to_text(&index), "A[0, 1]");
+        let range_index = Expr::Index {
+            target: Box::new(Expr::Ident("r".into())),
+            indices: vec![Expr::Number(3.0)],
+        };
+        assert_eq!(to_text(&range_index), "r[3]");
+
+        // Malformed manual AST does not panic on matrix rendering.
+        let malformed = Expr::Matrix {
+            rows: 2,
+            cols: 2,
+            data: vec![Expr::Number(1.0)],
+        };
+        assert_eq!(to_text(&malformed), "[1]");
     }
 }

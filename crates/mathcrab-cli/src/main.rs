@@ -95,4 +95,79 @@ mod tests {
             "expected a number or quantity, found a string"
         );
     }
+
+    #[test]
+    fn formats_vectors_matrices_ranges_and_their_errors() {
+        let mut env = Environment::new();
+        assert_eq!(
+            evaluate_line(&mut env, "v := [1, 2, 3]").unwrap(),
+            "[1, 2, 3]"
+        );
+        assert_eq!(evaluate_line(&mut env, "v[1]").unwrap(), "2");
+        assert_eq!(evaluate_line(&mut env, "v * 2").unwrap(), "[2, 4, 6]");
+        assert_eq!(
+            evaluate_line(&mut env, "A := [1, 2; 3, 4]").unwrap(),
+            "[1, 2; 3, 4]"
+        );
+        assert_eq!(evaluate_line(&mut env, "A * [5, 6]").unwrap(), "[17, 39]");
+        assert_eq!(evaluate_line(&mut env, "rows(A)").unwrap(), "2");
+        assert_eq!(evaluate_line(&mut env, "cols(A)").unwrap(), "2");
+        assert_eq!(
+            evaluate_line(&mut env, "r := 0, 2 .. 10").unwrap(),
+            "0, 2 .. 10"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "values(r)").unwrap(),
+            "[0, 2, 4, 6, 8, 10]"
+        );
+        assert_eq!(evaluate_line(&mut env, "length(r)").unwrap(), "6");
+        assert_eq!(evaluate_line(&mut env, "sum(r)").unwrap(), "30");
+        assert_eq!(
+            evaluate_line(&mut env, "q := 0 cm..10 cm").unwrap(),
+            "0, 1 .. 10 cm"
+        );
+        assert_eq!(evaluate_line(&mut env, "values(q)[2]").unwrap(), "2 cm");
+        assert_eq!(
+            evaluate_line(&mut env, "u := [1 m, 25 cm]").unwrap(),
+            "[1 m, 25 cm]"
+        );
+        assert_eq!(evaluate_line(&mut env, "u[0]").unwrap(), "1 m");
+
+        assert_eq!(
+            evaluate_line(&mut env, "v[3]").unwrap_err(),
+            "index 3 out of bounds for index (length 3)"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "v[-1]").unwrap_err(),
+            "negative index out of bounds for index (length 3)"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "A[2, 0]").unwrap_err(),
+            "index 2 out of bounds for row (length 2)"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "A[0, 2]").unwrap_err(),
+            "index 2 out of bounds for column (length 2)"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "0, 0 .. 5").unwrap_err(),
+            "invalid range: step must be non-zero"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "0..2000000").unwrap_err(),
+            "range exceeds maximum length of 1000000"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "r[6]").unwrap_err(),
+            "index 6 out of bounds for index (length 6)"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "[1, 2] * [3, 4]").unwrap_err(),
+            "expected a matrix or scalar for vector multiplication, found a vector"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "[1, 2; 3]").unwrap_err(),
+            "parse error at 9: matrix rows must have the same number of columns"
+        );
+    }
 }

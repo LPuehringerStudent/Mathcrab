@@ -5,7 +5,10 @@ use mathcrab_units::Dimension;
 use crate::ast::CompareOp;
 use crate::error::ValueError;
 use crate::numeric::Number;
-use crate::value::{QuantityValue, Value, ValueKind};
+use crate::value::{Matrix, QuantityValue, Value, ValueKind};
+
+/// Largest magnitude accepted for a matrix exponent (exact `f64` integer range).
+const MAX_MATRIX_EXPONENT: f64 = 9_007_199_254_740_992.0;
 
 pub(crate) fn sentinel_single(value: &Value) -> Option<Value> {
     match value {
@@ -47,9 +50,257 @@ fn type_mismatch(expected: &'static str, found: ValueKind) -> ValueError {
     ValueError::TypeMismatch { expected, found }
 }
 
+fn invalid_argument(message: impl Into<String>) -> ValueError {
+    ValueError::InvalidArgument(message.into())
+}
+
+/// Verify that a matrix's public shape fields are consistent before indexing.
+pub(crate) fn validate_matrix(matrix: &Matrix) -> Result<(), ValueError> {
+    if matrix.rows == 0 || matrix.cols == 0 {
+        return Err(invalid_argument("matrix dimensions must be non-zero"));
+    }
+    let expected = matrix
+        .rows
+        .checked_mul(matrix.cols)
+        .ok_or_else(|| invalid_argument("matrix shape overflows element count"))?;
+    if matrix.data.len() != expected {
+        return Err(invalid_argument(
+            "matrix data length does not match its shape",
+        ));
+    }
+    Ok(())
+}
+
+/// Multiply two matrices using scalar dimension rules for each product/sum.
+pub(crate) fn matrix_product(lhs: &Matrix, rhs: &Matrix) -> Result<Matrix, ValueError> {
+    validate_matrix(lhs)?;
+    validate_matrix(rhs)?;
+    if lhs.cols != rhs.rows {
+        return Err(invalid_argument(format!(
+            "matrix dimensions {}x{} and {}x{} do not allow multiplication",
+            lhs.rows, lhs.cols, rhs.rows, rhs.cols
+        )));
+    }
+    let capacity = lhs
+        .rows
+        .checked_mul(rhs.cols)
+        .ok_or_else(|| invalid_argument("matrix product shape overflows"))?;
+    let mut data = Vec::with_capacity(capacity);
+    for row in 0..lhs.rows {
+        for col in 0..rhs.cols {
+            let mut acc: Option<Value> = None;
+            for inner in 0..lhs.cols {
+                let left = &lhs.data[row * lhs.cols + inner];
+                let right = &rhs.data[inner * rhs.cols + col];
+                let product = left.checked_mul(right)?;
+                acc = Some(match acc {
+                    Some(previous) => previous.checked_add(&product)?,
+                    None => product,
+                });
+            }
+            let element =
+                acc.ok_or_else(|| invalid_argument("matrix inner dimension must be non-zero"))?;
+            data.push(element);
+        }
+    }
+    Matrix::new(lhs.rows, rhs.cols, data)
+}
+
+fn matrix_vector_product(matrix: &Matrix, vector: &[Value]) -> Result<Value, ValueError> {
+    validate_matrix(matrix)?;
+    if vector.len() != matrix.cols {
+        return Err(invalid_argument(format!(
+            "matrix has {} columns but vector has {} elements",
+            matrix.cols,
+            vector.len()
+        )));
+    }
+    let mut data = Vec::with_capacity(matrix.rows);
+    for row in 0..matrix.rows {
+        let mut acc: Option<Value> = None;
+        for col in 0..matrix.cols {
+            let product = matrix.data[row * matrix.cols + col].checked_mul(&vector[col])?;
+            acc = Some(match acc {
+                Some(previous) => previous.checked_add(&product)?,
+                None => product,
+            });
+        }
+        data.push(acc.ok_or_else(|| invalid_argument("matrix row must be non-empty"))?);
+    }
+    Value::vector(data)
+}
+
+fn vector_matrix_product(vector: &[Value], matrix: &Matrix) -> Result<Value, ValueError> {
+    validate_matrix(matrix)?;
+    if vector.len() != matrix.rows {
+        return Err(invalid_argument(format!(
+            "vector has {} elements but matrix has {} rows",
+            vector.len(),
+            matrix.rows
+        )));
+    }
+    let mut data = Vec::with_capacity(matrix.cols);
+    for col in 0..matrix.cols {
+        let mut acc: Option<Value> = None;
+        for row in 0..matrix.rows {
+            let product = vector[row].checked_mul(&matrix.data[row * matrix.cols + col])?;
+            acc = Some(match acc {
+                Some(previous) => previous.checked_add(&product)?,
+                None => product,
+            });
+        }
+        data.push(acc.ok_or_else(|| invalid_argument("matrix column must be non-empty"))?);
+    }
+    Value::vector(data)
+}
+
+/// Transpose a validated matrix.
+pub(crate) fn matrix_transpose(matrix: &Matrix) -> Result<Matrix, ValueError> {
+    validate_matrix(matrix)?;
+    let mut data = Vec::with_capacity(matrix.data.len());
+    for col in 0..matrix.cols {
+        for row in 0..matrix.rows {
+            data.push(matrix.data[row * matrix.cols + col].clone());
+        }
+    }
+    Matrix::new(matrix.cols, matrix.rows, data)
+}
+
+fn matrix_pow(matrix: &Matrix, exponent: &Value) -> Result<Value, ValueError> {
+    validate_matrix(matrix)?;
+    let power = match exponent {
+        Value::Number(Number::Real(x)) => {
+            if *x < 0.0 || x.fract() != 0.0 || *x > MAX_MATRIX_EXPONENT {
+                return Err(type_mismatch(
+                    "a non-negative integer exponent",
+                    ValueKind::Number,
+                ));
+            }
+            *x as u64
+        }
+        other => {
+            return Err(type_mismatch(
+                "a non-negative integer exponent",
+                other.kind(),
+            ));
+        }
+    };
+    if matrix.rows != matrix.cols {
+        return Err(type_mismatch(
+            "a square matrix for matrix exponentiation",
+            ValueKind::Matrix,
+        ));
+    }
+    if power == 0 {
+        let mut data = Vec::with_capacity(matrix.rows * matrix.cols);
+        for row in 0..matrix.rows {
+            for col in 0..matrix.cols {
+                data.push(Value::Number(Number::Real(if row == col {
+                    1.0
+                } else {
+                    0.0
+                })));
+            }
+        }
+        return Matrix::new(matrix.rows, matrix.cols, data).map(Value::Matrix);
+    }
+    let mut result: Option<Matrix> = None;
+    let mut base = matrix.clone();
+    let mut remaining = power;
+    while remaining > 0 {
+        if remaining & 1 == 1 {
+            result = Some(match &result {
+                Some(acc) => matrix_product(acc, &base)?,
+                None => base.clone(),
+            });
+        }
+        remaining >>= 1;
+        if remaining > 0 {
+            base = matrix_product(&base, &base)?;
+        }
+    }
+    result
+        .map(Value::Matrix)
+        .ok_or_else(|| invalid_argument("matrix exponentiation produced no result"))
+}
+
+fn add_sub_vectors(lhs: &[Value], rhs: &[Value], subtract: bool) -> Result<Value, ValueError> {
+    if lhs.len() != rhs.len() {
+        return Err(invalid_argument(format!(
+            "vector length {} does not match length {}",
+            lhs.len(),
+            rhs.len()
+        )));
+    }
+    let mut data = Vec::with_capacity(lhs.len());
+    for (left, right) in lhs.iter().zip(rhs) {
+        data.push(if subtract {
+            left.checked_sub(right)?
+        } else {
+            left.checked_add(right)?
+        });
+    }
+    Value::vector(data)
+}
+
+fn add_sub_matrices(lhs: &Matrix, rhs: &Matrix, subtract: bool) -> Result<Value, ValueError> {
+    validate_matrix(lhs)?;
+    validate_matrix(rhs)?;
+    if lhs.rows != rhs.rows || lhs.cols != rhs.cols {
+        return Err(invalid_argument(format!(
+            "matrix shape {}x{} does not match {}x{}",
+            lhs.rows, lhs.cols, rhs.rows, rhs.cols
+        )));
+    }
+    let mut data = Vec::with_capacity(lhs.data.len());
+    for (left, right) in lhs.data.iter().zip(&rhs.data) {
+        data.push(if subtract {
+            left.checked_sub(right)?
+        } else {
+            left.checked_add(right)?
+        });
+    }
+    Value::matrix(lhs.rows, lhs.cols, data)
+}
+
+fn scale_vector(items: &[Value], scalar: &Value) -> Result<Value, ValueError> {
+    let mut data = Vec::with_capacity(items.len());
+    for item in items {
+        data.push(item.checked_mul(scalar)?);
+    }
+    Value::vector(data)
+}
+
+fn scale_matrix(matrix: &Matrix, scalar: &Value) -> Result<Value, ValueError> {
+    validate_matrix(matrix)?;
+    let mut data = Vec::with_capacity(matrix.data.len());
+    for item in &matrix.data {
+        data.push(item.checked_mul(scalar)?);
+    }
+    Value::matrix(matrix.rows, matrix.cols, data)
+}
+
+fn divide_vector(items: &[Value], scalar: &Value) -> Result<Value, ValueError> {
+    let mut data = Vec::with_capacity(items.len());
+    for item in items {
+        data.push(item.checked_div(scalar)?);
+    }
+    Value::vector(data)
+}
+
+fn divide_matrix(matrix: &Matrix, scalar: &Value) -> Result<Value, ValueError> {
+    validate_matrix(matrix)?;
+    let mut data = Vec::with_capacity(matrix.data.len());
+    for item in &matrix.data {
+        data.push(item.checked_div(scalar)?);
+    }
+    Value::matrix(matrix.rows, matrix.cols, data)
+}
+
 impl Value {
     /// Checked addition. Numbers promote to complex; quantities require equal
-    /// dimensions and obey affine temperature point/delta rules.
+    /// dimensions and obey affine temperature point/delta rules; same-shape
+    /// vectors and matrices add element-wise using scalar rules.
     pub fn checked_add(&self, rhs: &Value) -> Result<Value, ValueError> {
         if let Some(sentinel) = sentinel_pair(self, rhs) {
             return Ok(sentinel);
@@ -63,6 +314,8 @@ impl Value {
                 joined.push_str(b);
                 Ok(Value::String(joined))
             }
+            (Value::Vector(a), Value::Vector(b)) => add_sub_vectors(a, b, false),
+            (Value::Matrix(a), Value::Matrix(b)) => add_sub_matrices(a, b, false),
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::DimensionMismatch),
             (a, b) => Err(type_mismatch(
                 "a number or quantity",
@@ -71,8 +324,8 @@ impl Value {
         }
     }
 
-    /// Checked subtraction with the same dimension and temperature rules as
-    /// [`Value::checked_add`].
+    /// Checked subtraction with the same dimension, temperature, and
+    /// same-shape element-wise rules as [`Value::checked_add`].
     pub fn checked_sub(&self, rhs: &Value) -> Result<Value, ValueError> {
         if let Some(sentinel) = sentinel_pair(self, rhs) {
             return Ok(sentinel);
@@ -80,6 +333,8 @@ impl Value {
         match (self, rhs) {
             (Value::Number(a), Value::Number(b)) => a.checked_sub(*b).map(Value::Number),
             (Value::Quantity(a), Value::Quantity(b)) => add_sub_quantities(a, b, true),
+            (Value::Vector(a), Value::Vector(b)) => add_sub_vectors(a, b, true),
+            (Value::Matrix(a), Value::Matrix(b)) => add_sub_matrices(a, b, true),
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::DimensionMismatch),
             (a, b) => Err(type_mismatch(
                 "a number or quantity",
@@ -88,8 +343,8 @@ impl Value {
         }
     }
 
-    /// Checked multiplication, including scalar scaling of quantities and
-    /// complex quantities.
+    /// Checked multiplication: scalar products, scalar scaling of vectors and
+    /// matrices, and standard matrix/vector linear algebra shapes.
     pub fn checked_mul(&self, rhs: &Value) -> Result<Value, ValueError> {
         if let Some(sentinel) = sentinel_pair(self, rhs) {
             return Ok(sentinel);
@@ -115,6 +370,17 @@ impl Value {
                 let value = a.value.checked_mul(b.value)?;
                 Value::quantity(value, dim, None)
             }
+            (Value::Vector(items), scalar) if is_numeric(scalar) => scale_vector(items, scalar),
+            (scalar, Value::Vector(items)) if is_numeric(scalar) => scale_vector(items, scalar),
+            (Value::Matrix(matrix), scalar) if is_numeric(scalar) => scale_matrix(matrix, scalar),
+            (scalar, Value::Matrix(matrix)) if is_numeric(scalar) => scale_matrix(matrix, scalar),
+            (Value::Matrix(a), Value::Matrix(b)) => matrix_product(a, b).map(Value::Matrix),
+            (Value::Matrix(a), Value::Vector(b)) => matrix_vector_product(a, b),
+            (Value::Vector(a), Value::Matrix(b)) => vector_matrix_product(a, b),
+            (Value::Vector(_), Value::Vector(_)) => Err(type_mismatch(
+                "a matrix or scalar for vector multiplication",
+                ValueKind::Vector,
+            )),
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::DimensionMismatch),
             (a, b) => Err(type_mismatch(
                 "a number or quantity",
@@ -123,7 +389,8 @@ impl Value {
         }
     }
 
-    /// Checked division with zero-divisor and dimension-overflow detection.
+    /// Checked division with zero-divisor, dimension-overflow, and scalar
+    /// array-scaling rules. Matrix-by-matrix division is rejected.
     pub fn checked_div(&self, rhs: &Value) -> Result<Value, ValueError> {
         if let Some(sentinel) = sentinel_pair(self, rhs) {
             return Ok(sentinel);
@@ -152,6 +419,14 @@ impl Value {
                     .ok_or(ValueError::DimensionOverflow)?;
                 Value::quantity(value, dim, None)
             }
+            (Value::Vector(items), scalar) if is_numeric(scalar) => divide_vector(items, scalar),
+            (Value::Matrix(matrix), scalar) if is_numeric(scalar) => divide_matrix(matrix, scalar),
+            (Value::Matrix(_), Value::Matrix(_)) => {
+                Err(type_mismatch("a scalar divisor", ValueKind::Matrix))
+            }
+            (Value::Vector(_), Value::Vector(_)) => {
+                Err(type_mismatch("a scalar divisor", ValueKind::Vector))
+            }
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::DimensionMismatch),
             (a, b) => Err(type_mismatch(
                 "a number or quantity",
@@ -161,7 +436,8 @@ impl Value {
     }
 
     /// Checked exponentiation. Dimensionless bases accept real and complex
-    /// exponents; dimensioned bases require an `i8` integer real exponent.
+    /// exponents; dimensioned bases require an `i8` integer real exponent;
+    /// square matrices accept a non-negative integer exponent.
     pub fn checked_pow(&self, rhs: &Value) -> Result<Value, ValueError> {
         if let Some(sentinel) = sentinel_pair(self, rhs) {
             return Ok(sentinel);
@@ -183,6 +459,7 @@ impl Value {
                 let value = q.value.checked_pow(Number::Real(exp))?;
                 Value::quantity(value, dim, None)
             }
+            (Value::Matrix(matrix), exponent) => matrix_pow(matrix, exponent),
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::NonScalarExponent),
             (a, b) => Err(type_mismatch(
                 "a number or quantity",
@@ -192,7 +469,7 @@ impl Value {
     }
 
     /// Checked arithmetic negation, preserving quantity display for linear
-    /// quantities.
+    /// quantities and element-wise shape for vectors/matrices.
     pub fn checked_neg(&self) -> Result<Value, ValueError> {
         if let Some(sentinel) = sentinel_single(self) {
             return Ok(sentinel);
@@ -205,6 +482,21 @@ impl Value {
                 }
                 let value = q.value.checked_neg()?;
                 Value::quantity(value, q.dim, q.display.clone())
+            }
+            Value::Vector(items) => {
+                let mut data = Vec::with_capacity(items.len());
+                for item in items {
+                    data.push(item.checked_neg()?);
+                }
+                Value::vector(data)
+            }
+            Value::Matrix(matrix) => {
+                validate_matrix(matrix)?;
+                let mut data = Vec::with_capacity(matrix.data.len());
+                for item in &matrix.data {
+                    data.push(item.checked_neg()?);
+                }
+                Value::matrix(matrix.rows, matrix.cols, data)
             }
             other => Err(type_mismatch("a number or quantity", other.kind())),
         }

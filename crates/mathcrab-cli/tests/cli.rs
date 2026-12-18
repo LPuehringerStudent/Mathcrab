@@ -48,6 +48,68 @@ fn reports_errors_with_line_numbers_and_failure_exit() {
 }
 
 #[test]
+fn prints_vectors_matrices_and_ranges() {
+    let cases = [
+        ("[1, 2, 3]", "[1, 2, 3]"),
+        ("[1, 2; 3, 4] * [5, 6]", "[17, 39]"),
+        ("transpose([1, 2, 3; 4, 5, 6])", "[1, 4; 2, 5; 3, 6]"),
+        ("dot([1, 2, 3], [4, 5, 6])", "32"),
+        ("cross([1, 2, 3], [4, 5, 6])", "[-3, 6, -3]"),
+        ("values(0, 2..10)", "[0, 2, 4, 6, 8, 10]"),
+        ("sum(0, 2..10)", "30"),
+        ("product(1, 2..7)", "5040"),
+        ("0 cm..10 cm", "0, 1 .. 10 cm"),
+        ("[1 m, 25 cm]", "[1 m, 25 cm]"),
+        ("[20 °C, 30 °C] + [5 K, 0 K]", "[25 °C, 30 °C]"),
+    ];
+    for (expr, expected) in cases {
+        let output = Command::new(binary())
+            .args(["-e", expr])
+            .output()
+            .expect("run mathcrab");
+        assert!(
+            output.status.success(),
+            "expr: {expr}, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("utf8");
+        assert!(stdout.contains(expected), "expr: {expr}, stdout: {stdout}");
+    }
+}
+
+#[test]
+fn reports_array_and_range_errors() {
+    let cases = [
+        (
+            "[1, 2, 3][3]",
+            "line 1: index 3 out of bounds for index (length 3)",
+        ),
+        (
+            "[1, 2; 3, 4][2, 0]",
+            "line 1: index 2 out of bounds for row (length 2)",
+        ),
+        ("0, 0 .. 5", "line 1: invalid range: step must be non-zero"),
+        (
+            "0..2000000",
+            "line 1: range exceeds maximum length of 1000000",
+        ),
+        (
+            "[1, 2] * [3, 4]",
+            "line 1: expected a matrix or scalar for vector multiplication, found a vector",
+        ),
+    ];
+    for (expr, expected) in cases {
+        let output = Command::new(binary())
+            .args(["-e", expr])
+            .output()
+            .expect("run mathcrab");
+        assert!(!output.status.success(), "expr: {expr}");
+        let stderr = String::from_utf8(output.stderr).expect("utf8");
+        assert!(stderr.contains(expected), "expr: {expr}, stderr: {stderr}");
+    }
+}
+
+#[test]
 fn prints_new_value_kinds() {
     let cases = [
         ("20 °C + 5 K", "25 °C"),

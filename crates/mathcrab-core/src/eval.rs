@@ -10,8 +10,13 @@ pub use crate::error::{EvalError, ValueError};
 use crate::numeric::{
     Number, RoundMode, checked_atan2, checked_rem, checked_round, polar_components, real_sign,
 };
-use crate::ops::{compare_values, logical_not, sentinel_single};
-use crate::value::{QuantityValue, Value, ValueKind};
+use crate::ops::{compare_values, logical_not, matrix_transpose, sentinel_single, validate_matrix};
+use crate::value::{MAX_RANGE_LEN, QuantityValue, RangeValue, Value, ValueKind};
+
+enum EvaluatedSequence {
+    Values(Vec<Value>),
+    Sentinel(Value),
+}
 
 /// Variables defined so far. Worksheets are evaluated top-to-bottom,
 /// left-to-right, so a region only sees definitions above it.
@@ -69,6 +74,10 @@ impl Environment {
                 compare_values(*op, &left, &right)
             }
             Expr::Logical { op, lhs, rhs } => self.eval_logical(*op, lhs, rhs),
+            Expr::Vector(elements) => self.eval_vector(elements),
+            Expr::Matrix { rows, cols, data } => self.eval_matrix(*rows, *cols, data),
+            Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end),
+            Expr::Index { target, indices } => self.eval_index(target, indices),
         }
     }
 
@@ -119,6 +128,166 @@ impl Environment {
             return Value::quantity(Number::real(factor)?, info.dim, Some(name.to_string()));
         }
         Err(ValueError::UndefinedVariable(name.to_string()))
+    }
+
+    fn eval_vector(&self, elements: &[Expr]) -> Result<Value, ValueError> {
+        match self.eval_sequence(elements)? {
+            EvaluatedSequence::Values(values) => Value::vector(values),
+            EvaluatedSequence::Sentinel(sentinel) => Ok(sentinel),
+        }
+    }
+
+    fn eval_matrix(&self, rows: usize, cols: usize, data: &[Expr]) -> Result<Value, ValueError> {
+        match self.eval_sequence(data)? {
+            EvaluatedSequence::Values(values) => Value::matrix(rows, cols, values),
+            EvaluatedSequence::Sentinel(sentinel) => Ok(sentinel),
+        }
+    }
+
+    fn eval_sequence(&self, exprs: &[Expr]) -> Result<EvaluatedSequence, ValueError> {
+        let mut values = Vec::with_capacity(exprs.len());
+        let mut first_error: Option<Value> = None;
+        let mut has_undefined = false;
+        for expr in exprs {
+            let value = self.eval(expr)?;
+            match &value {
+                Value::Error(_) => {
+                    if first_error.is_none() {
+                        first_error = Some(value.clone());
+                    }
+                }
+                Value::Undefined => has_undefined = true,
+                _ => values.push(value),
+            }
+        }
+        if let Some(error) = first_error {
+            return Ok(EvaluatedSequence::Sentinel(error));
+        }
+        if has_undefined {
+            return Ok(EvaluatedSequence::Sentinel(Value::Undefined));
+        }
+        Ok(EvaluatedSequence::Values(values))
+    }
+
+    fn eval_range(
+        &self,
+        start: &Expr,
+        next: Option<&Expr>,
+        end: &Expr,
+    ) -> Result<Value, ValueError> {
+        let start_value = self.eval(start)?;
+        let next_value = match next {
+            Some(expr) => Some(self.eval(expr)?),
+            None => None,
+        };
+        let end_value = self.eval(end)?;
+        let mut refs = vec![&start_value, &end_value];
+        if let Some(value) = &next_value {
+            refs.push(value);
+        }
+        if let Some(sentinel) = sentinel_many(refs) {
+            return Ok(sentinel);
+        }
+        let start_ep = real_endpoint(&start_value)?;
+        let next_ep = match &next_value {
+            Some(value) => Some(real_endpoint(value)?),
+            None => None,
+        };
+        let end_ep = real_endpoint(&end_value)?;
+        if start_ep.dim != end_ep.dim {
+            return Err(ValueError::DimensionMismatch);
+        }
+        if let Some(next_ep) = &next_ep {
+            if next_ep.dim != start_ep.dim {
+                return Err(ValueError::DimensionMismatch);
+            }
+        }
+        let step = match &next_ep {
+            Some(next_ep) => next_ep.si - start_ep.si,
+            None => match &start_ep.display {
+                Some(symbol) => {
+                    let info = lookup_unit_info(symbol)
+                        .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(symbol.clone())))?;
+                    if info.dim != start_ep.dim {
+                        return Err(ValueError::DimensionMismatch);
+                    }
+                    if info.scale.is_affine() {
+                        return Err(ValueError::InvalidTemperatureOperation);
+                    }
+                    info.scale.scale_factor()
+                }
+                None => 1.0,
+            },
+        };
+        let display = start_ep
+            .display
+            .clone()
+            .or_else(|| next_ep.as_ref().and_then(|ep| ep.display.clone()))
+            .or_else(|| end_ep.display.clone());
+        RangeValue::new(start_ep.si, step, end_ep.si, start_ep.dim, display).map(Value::Range)
+    }
+
+    fn eval_index(&self, target: &Expr, indices: &[Expr]) -> Result<Value, ValueError> {
+        let target_value = self.eval(target)?;
+        if let Some(sentinel) = sentinel_single(&target_value) {
+            return Ok(sentinel);
+        }
+        let mut index_values = Vec::with_capacity(indices.len());
+        for index in indices {
+            index_values.push(self.eval(index)?);
+        }
+        if let Some(sentinel) = sentinel_many(index_values.iter()) {
+            return Ok(sentinel);
+        }
+        match target_value {
+            Value::Vector(items) => {
+                if index_values.len() != 1 {
+                    return Err(ValueError::InvalidArgument(format!(
+                        "vector indexing expects 1 index, got {}",
+                        index_values.len()
+                    )));
+                }
+                let index = checked_index(&index_values[0], "index", items.len())?;
+                items
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| ValueError::InvalidArgument("vector index out of range".into()))
+            }
+            Value::Matrix(matrix) => {
+                validate_matrix(&matrix)?;
+                if index_values.len() != 2 {
+                    return Err(ValueError::InvalidArgument(format!(
+                        "matrix indexing expects 2 indices, got {}",
+                        index_values.len()
+                    )));
+                }
+                let row = checked_index(&index_values[0], "row", matrix.rows)?;
+                let col = checked_index(&index_values[1], "column", matrix.cols)?;
+                matrix
+                    .data
+                    .get(row * matrix.cols + col)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ValueError::InvalidArgument(
+                            "matrix data length does not match its shape".into(),
+                        )
+                    })
+            }
+            Value::Range(range) => {
+                if index_values.len() != 1 {
+                    return Err(ValueError::InvalidArgument(format!(
+                        "range indexing expects 1 index, got {}",
+                        index_values.len()
+                    )));
+                }
+                let index = checked_index(&index_values[0], "index", range.len())?;
+                range.element(index)
+            }
+            other => Err(ValueError::TypeMismatch {
+                expected: "a vector, matrix or range",
+                found: other.kind(),
+            }),
+        }
     }
 
     fn eval_logical(&self, op: LogicalOp, lhs: &Expr, rhs: &Expr) -> Result<Value, ValueError> {
@@ -262,6 +431,15 @@ impl Environment {
             "mod" => builtin_mod(args),
             "min" => builtin_minmax(name, args, false),
             "max" => builtin_minmax(name, args, true),
+            "rows" => builtin_rows(args),
+            "cols" => builtin_cols(args),
+            "length" => builtin_length(args),
+            "transpose" => builtin_transpose(args),
+            "dot" => builtin_dot(args),
+            "cross" => builtin_cross(args),
+            "values" => builtin_values(args),
+            "sum" => builtin_sum_product(name, args, false),
+            "product" => builtin_sum_product(name, args, true),
             _ => Err(ValueError::UnknownFunction(original.to_string())),
         }
     }
@@ -771,6 +949,301 @@ fn choose(a: f64, b: f64, maximum: bool) -> f64 {
     } else {
         a
     }
+}
+
+fn sentinel_many<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<Value> {
+    let mut undefined = false;
+    for value in values {
+        match value {
+            Value::Error(_) => return Some(value.clone()),
+            Value::Undefined => undefined = true,
+            _ => {}
+        }
+    }
+    undefined.then_some(Value::Undefined)
+}
+
+struct RealEndpoint {
+    si: f64,
+    dim: Dimension,
+    display: Option<String>,
+}
+
+fn real_endpoint(value: &Value) -> Result<RealEndpoint, ValueError> {
+    match value {
+        Value::Number(Number::Real(x)) => Ok(RealEndpoint {
+            si: *x,
+            dim: Dimension::DIMENSIONLESS,
+            display: None,
+        }),
+        Value::Number(Number::Complex(_)) => Err(ValueError::TypeMismatch {
+            expected: "a real number",
+            found: ValueKind::Number,
+        }),
+        Value::Quantity(q) => {
+            if q.is_point() {
+                return Err(ValueError::InvalidTemperatureOperation);
+            }
+            let Number::Real(x) = q.value else {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a real quantity",
+                    found: ValueKind::Quantity,
+                });
+            };
+            Ok(RealEndpoint {
+                si: x,
+                dim: q.dim,
+                display: q.display.clone(),
+            })
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a number or quantity",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn checked_index(value: &Value, axis: &'static str, len: usize) -> Result<usize, ValueError> {
+    match value {
+        Value::Number(Number::Real(x)) => {
+            if x.fract() != 0.0 {
+                return Err(ValueError::TypeMismatch {
+                    expected: "an integer index",
+                    found: ValueKind::Number,
+                });
+            }
+            if *x < 0.0 {
+                // Negative indices are never wrapped; encode the rejection in
+                // the same out-of-bounds diagnostic variant.
+                return Err(ValueError::IndexOutOfBounds {
+                    axis,
+                    index: usize::MAX,
+                    len,
+                });
+            }
+            let index = *x as usize;
+            if index >= len {
+                return Err(ValueError::IndexOutOfBounds { axis, index, len });
+            }
+            Ok(index)
+        }
+        Value::Number(Number::Complex(_)) => Err(ValueError::TypeMismatch {
+            expected: "a real number",
+            found: ValueKind::Number,
+        }),
+        Value::Quantity(_) => Err(ValueError::DimensionMismatch),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a real number",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_rows(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("rows", args)?;
+    match value {
+        Value::Matrix(matrix) => {
+            validate_matrix(matrix)?;
+            Number::real(matrix.rows as f64).map(Value::Number)
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a matrix",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_cols(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("cols", args)?;
+    match value {
+        Value::Matrix(matrix) => {
+            validate_matrix(matrix)?;
+            Number::real(matrix.cols as f64).map(Value::Number)
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a matrix",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_length(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("length", args)?;
+    let len = match value {
+        Value::Vector(items) => items.len(),
+        Value::Range(range) => range.len(),
+        other => {
+            return Err(ValueError::TypeMismatch {
+                expected: "a vector or range",
+                found: other.kind(),
+            });
+        }
+    };
+    Number::real(len as f64).map(Value::Number)
+}
+
+fn builtin_transpose(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("transpose", args)?;
+    match value {
+        Value::Matrix(matrix) => matrix_transpose(matrix).map(Value::Matrix),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a matrix",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn vector_arg(value: &Value) -> Result<&[Value], ValueError> {
+    match value {
+        Value::Vector(items) => Ok(items),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a vector",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_dot(args: &[Value]) -> Result<Value, ValueError> {
+    if args.len() != 2 {
+        return Err(wrong_arity("dot", "2", args.len()));
+    }
+    let lhs = vector_arg(&args[0])?;
+    let rhs = vector_arg(&args[1])?;
+    if lhs.len() != rhs.len() {
+        return Err(ValueError::InvalidArgument(format!(
+            "dot product requires equal vector lengths, got {} and {}",
+            lhs.len(),
+            rhs.len()
+        )));
+    }
+    let mut acc: Option<Value> = None;
+    for (left, right) in lhs.iter().zip(rhs) {
+        let product = left.checked_mul(right)?;
+        acc = Some(match acc {
+            Some(previous) => previous.checked_add(&product)?,
+            None => product,
+        });
+    }
+    match acc {
+        Some(value) => Ok(value),
+        None => Number::real(0.0).map(Value::Number),
+    }
+}
+
+fn builtin_cross(args: &[Value]) -> Result<Value, ValueError> {
+    if args.len() != 2 {
+        return Err(wrong_arity("cross", "2", args.len()));
+    }
+    let lhs = vector_arg(&args[0])?;
+    let rhs = vector_arg(&args[1])?;
+    if lhs.len() != 3 || rhs.len() != 3 {
+        return Err(ValueError::InvalidArgument(
+            "cross product requires two 3-dimensional vectors".into(),
+        ));
+    }
+    let c0 = cross_component(&lhs[1], &rhs[2], &lhs[2], &rhs[1])?;
+    let c1 = cross_component(&lhs[2], &rhs[0], &lhs[0], &rhs[2])?;
+    let c2 = cross_component(&lhs[0], &rhs[1], &lhs[1], &rhs[0])?;
+    Value::vector(vec![c0, c1, c2])
+}
+
+fn cross_component(a: &Value, b: &Value, c: &Value, d: &Value) -> Result<Value, ValueError> {
+    let first = a.checked_mul(b)?;
+    let second = c.checked_mul(d)?;
+    first.checked_sub(&second)
+}
+
+fn builtin_values(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("values", args)?;
+    match value {
+        Value::Range(range) => materialise_range(range),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a range",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn materialise_range(range: &RangeValue) -> Result<Value, ValueError> {
+    let len = range.len();
+    if len > MAX_RANGE_LEN {
+        return Err(ValueError::RangeTooLong {
+            limit: MAX_RANGE_LEN,
+        });
+    }
+    let mut data = Vec::with_capacity(len);
+    for index in 0..len {
+        data.push(range.element(index)?);
+    }
+    Value::vector(data)
+}
+
+fn builtin_sum_product(name: &str, args: &[Value], product: bool) -> Result<Value, ValueError> {
+    let value = one_arg(name, args)?;
+    match value {
+        Value::Vector(items) => {
+            for item in items {
+                if !matches!(item, Value::Number(_) | Value::Quantity(_)) {
+                    return Err(ValueError::TypeMismatch {
+                        expected: "a number or quantity",
+                        found: item.kind(),
+                    });
+                }
+            }
+            fold_numeric(items.iter(), product)
+        }
+        Value::Range(range) => fold_range(range, product),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a range or vector",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn fold_numeric<'a>(
+    mut iter: impl Iterator<Item = &'a Value>,
+    product: bool,
+) -> Result<Value, ValueError> {
+    match iter.next() {
+        None => {
+            let identity = if product { 1.0 } else { 0.0 };
+            Number::real(identity).map(Value::Number)
+        }
+        Some(first) => {
+            let mut acc = first.clone();
+            for item in iter {
+                acc = if product {
+                    acc.checked_mul(item)?
+                } else {
+                    acc.checked_add(item)?
+                };
+            }
+            Ok(acc)
+        }
+    }
+}
+
+fn fold_range(range: &RangeValue, product: bool) -> Result<Value, ValueError> {
+    let len = range.len();
+    if len > MAX_RANGE_LEN {
+        return Err(ValueError::RangeTooLong {
+            limit: MAX_RANGE_LEN,
+        });
+    }
+    if len == 0 {
+        let identity = if product { 1.0 } else { 0.0 };
+        return Number::real(identity).map(Value::Number);
+    }
+    let mut acc = range.element(0)?;
+    for index in 1..len {
+        let element = range.element(index)?;
+        acc = if product {
+            acc.checked_mul(&element)?
+        } else {
+            acc.checked_add(&element)?
+        };
+    }
+    Ok(acc)
 }
 
 #[cfg(test)]
