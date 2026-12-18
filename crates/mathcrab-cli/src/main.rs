@@ -7,15 +7,13 @@
 
 use std::process::ExitCode;
 
-use mathcrab_core::{Environment, Quantity};
+use mathcrab_core::{Environment, FormatOptions, format_value};
 use mathcrab_parser::parse_statement;
 
-fn format_quantity(q: Quantity) -> String {
-    if q.dim.is_dimensionless() {
-        q.value.to_string()
-    } else {
-        format!("{} {}", q.value, q.dim)
-    }
+fn evaluate_line(env: &mut Environment, line: &str) -> Result<String, String> {
+    let statement = parse_statement(line).map_err(|e| e.to_string())?;
+    let value = env.exec(&statement).map_err(|e| e.to_string())?;
+    Ok(format_value(&value, &FormatOptions::default()))
 }
 
 fn run(src: &str) -> bool {
@@ -26,13 +24,10 @@ fn run(src: &str) -> bool {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match parse_statement(line)
-            .map_err(|e| e.to_string())
-            .and_then(|s| env.exec(&s).map_err(|e| e.to_string()))
-        {
-            Ok(v) => println!("{line:<40} → {}", format_quantity(v)),
-            Err(e) => {
-                eprintln!("line {}: {e}", n + 1);
+        match evaluate_line(&mut env, line) {
+            Ok(rendered) => println!("{line:<40} → {rendered}"),
+            Err(error) => {
+                eprintln!("line {}: {error}", n + 1);
                 ok = false;
             }
         }
@@ -60,5 +55,44 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_real_complex_bool_string_and_temperature_values() {
+        let mut env = Environment::new();
+        assert_eq!(evaluate_line(&mut env, "1 / 4").unwrap(), "0.25");
+        assert_eq!(evaluate_line(&mut env, "3 + 4i").unwrap(), "3 + 4i");
+        assert_eq!(evaluate_line(&mut env, "3 > 2").unwrap(), "true");
+        assert_eq!(
+            evaluate_line(&mut env, "\"hello\" + \" world\"").unwrap(),
+            "\"hello world\""
+        );
+        assert_eq!(evaluate_line(&mut env, "20 °C").unwrap(), "20 °C");
+        assert_eq!(
+            evaluate_line(&mut env, "to_unit(32 °F, \"°C\")").unwrap(),
+            "0 °C"
+        );
+    }
+
+    #[test]
+    fn reports_new_error_variants() {
+        let mut env = Environment::new();
+        assert_eq!(
+            evaluate_line(&mut env, "1 / 0").unwrap_err(),
+            "division by zero"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "20 °C * 2").unwrap_err(),
+            "temperature points do not support this operation"
+        );
+        assert_eq!(
+            evaluate_line(&mut env, "\"x\" + 1").unwrap_err(),
+            "expected a number or quantity, found a string"
+        );
     }
 }
