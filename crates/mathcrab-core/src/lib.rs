@@ -1,8 +1,27 @@
-//! Mathcrab core: expression AST, values and the evaluation engine.
+//! Mathcrab core: expression AST, runtime values, and the evaluation engine.
 
 pub mod ast;
+pub mod error;
 pub mod eval;
+mod numeric;
+mod ops;
+pub mod value;
 
-pub use ast::{BinOp, Expr, Statement};
-pub use eval::{Environment, EvalError};
-pub use mathcrab_units::{Dimension, Quantity};
+pub use ast::{BinOp, CompareOp, Expr, LogicalOp, Statement};
+pub use error::{EvalError, ValueError};
+pub use eval::Environment;
+pub use mathcrab_units::{
+    Dimension, Quantity, UnitError, UnitInfo, UnitScale, convert, lookup_unit, lookup_unit_info,
+};
+pub use value::{
+    Complex, ComplexForm, FormatOptions, FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix,
+    Number, QuantityValue, RangeValue, Value, ValueKind, format_value,
+};
+
+/// True when `symbol` is an affine temperature unit symbol.
+///
+/// Parsers use this to recognise literals such as `20 °C` at atom level before
+/// implicit multiplication would otherwise treat the symbol as a factor.
+pub fn is_affine_unit(symbol: &str) -> bool {
+    lookup_unit_info(symbol).is_some_and(|info| info.scale.is_affine())
+}

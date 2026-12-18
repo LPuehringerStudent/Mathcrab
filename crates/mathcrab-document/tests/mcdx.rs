@@ -173,7 +173,7 @@ fn parses_math_positions_and_statements() {
     let mut value = None;
     for region in worksheet.in_reading_order() {
         if let RegionKind::Math(statement) = &region.kind {
-            value = Some(env.exec(statement).unwrap().value);
+            value = Some(env.exec(statement).unwrap().as_quantity().unwrap().value);
         }
     }
     assert!((value.unwrap() - 3.0).abs() < 1e-12);

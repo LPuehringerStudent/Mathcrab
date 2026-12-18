@@ -2,7 +2,8 @@
 
 use std::fmt::Write as _;
 
-use crate::eval::{EvalReport, Failure, Location, SourceKind, Success, format_quantity};
+use crate::eval::{EvalReport, Failure, Location, SourceKind, Success, format_result};
+use mathcrab_core::{Number, Value};
 
 /// Render successful statement results in the legacy text format.
 pub(crate) fn render_successes_text(report: &EvalReport) -> String {
@@ -10,13 +11,13 @@ pub(crate) fn render_successes_text(report: &EvalReport) -> String {
     for success in &report.successes {
         match &success.location {
             Location::Line { input, .. } => {
-                let _ = writeln!(out, "{input:<40} → {}", format_quantity(success.quantity));
+                let _ = writeln!(out, "{input:<40} → {}", format_result(&success.value));
             }
             Location::Region { id, x, y } => {
                 let _ = writeln!(
                     out,
                     "region {id} ({x}, {y}) → {}",
-                    format_quantity(success.quantity)
+                    format_result(&success.value)
                 );
             }
         }
@@ -138,12 +139,23 @@ fn bool_str(value: bool) -> &'static str {
 fn push_success_json(out: &mut String, success: &Success) {
     out.push('{');
     push_location_fields(out, &success.location);
+    let (numeric, dimension) = match &success.value {
+        Value::Number(Number::Real(x)) => (Some(*x), String::new()),
+        Value::Quantity(q) => match q.value {
+            Number::Real(x) => (Some(x), q.dim.to_string()),
+            Number::Complex(_) => (None, q.dim.to_string()),
+        },
+        _ => (None, String::new()),
+    };
     out.push_str(",\"value\":");
-    push_json_f64(out, success.quantity.value);
+    match numeric {
+        Some(value) => push_json_f64(out, value),
+        None => out.push_str("null"),
+    }
     out.push_str(",\"dimension\":");
-    push_json_string(out, &success.quantity.dim.to_string());
+    push_json_string(out, &dimension);
     out.push_str(",\"display\":");
-    let display = format_quantity(success.quantity);
+    let display = format_result(&success.value);
     push_json_string(out, &display);
     out.push('}');
 }

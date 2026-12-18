@@ -2,17 +2,13 @@
 
 use std::path::Path;
 
-use mathcrab_core::{Environment, Quantity};
+use mathcrab_core::{Environment, FormatOptions, Value, format_value};
 use mathcrab_document::{RegionKind, Worksheet, read_mcdx_bytes};
 use mathcrab_parser::parse_statement;
 
-/// Format a quantity for human-readable output, preserving the legacy CLI style.
-pub(crate) fn format_quantity(q: Quantity) -> String {
-    if q.dim.is_dimensionless() {
-        q.value.to_string()
-    } else {
-        format!("{} {}", q.value, q.dim)
-    }
+/// Format an evaluated value for human-readable output.
+pub(crate) fn format_result(value: &Value) -> String {
+    format_value(value, &FormatOptions::default())
 }
 
 /// Which input format produced an evaluation report.
@@ -42,7 +38,7 @@ pub(crate) enum Location {
 #[derive(Debug, Clone)]
 pub(crate) struct Success {
     pub(crate) location: Location,
-    pub(crate) quantity: Quantity,
+    pub(crate) value: Value,
 }
 
 /// A failed parse or evaluation step.
@@ -102,7 +98,7 @@ pub(crate) fn read_mcdx_worksheet(path: &Path) -> Result<Worksheet, LoadError> {
 }
 
 /// Parse and execute one text line against an environment.
-pub(crate) fn eval_statement(env: &mut Environment, line: &str) -> Result<Quantity, String> {
+pub(crate) fn eval_statement(env: &mut Environment, line: &str) -> Result<Value, String> {
     let statement = parse_statement(line).map_err(|error| error.to_string())?;
     env.exec(&statement).map_err(|error| error.to_string())
 }
@@ -122,7 +118,7 @@ pub(crate) fn evaluate_text(src: &str) -> EvalReport {
         };
         report.checked += 1;
         match eval_statement(&mut env, line) {
-            Ok(quantity) => report.successes.push(Success { location, quantity }),
+            Ok(value) => report.successes.push(Success { location, value }),
             Err(message) => report.failures.push(Failure { location, message }),
         }
     }
@@ -144,7 +140,7 @@ pub(crate) fn evaluate_mcdx(worksheet: &Worksheet) -> EvalReport {
         };
         report.checked += 1;
         match env.exec(statement) {
-            Ok(quantity) => report.successes.push(Success { location, quantity }),
+            Ok(value) => report.successes.push(Success { location, value }),
             Err(error) => report.failures.push(Failure {
                 location,
                 message: error.to_string(),
@@ -157,6 +153,44 @@ pub(crate) fn evaluate_mcdx(worksheet: &Worksheet) -> EvalReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn eval_rendered(env: &mut Environment, line: &str) -> Result<String, String> {
+        eval_statement(env, line).map(|value| format_result(&value))
+    }
+
+    #[test]
+    fn formats_real_complex_bool_string_and_temperature_values() {
+        let mut env = Environment::new();
+        assert_eq!(eval_rendered(&mut env, "1 / 4").unwrap(), "0.25");
+        assert_eq!(eval_rendered(&mut env, "3 + 4i").unwrap(), "3 + 4i");
+        assert_eq!(eval_rendered(&mut env, "3 > 2").unwrap(), "true");
+        assert_eq!(
+            eval_rendered(&mut env, "\"hello\" + \" world\"").unwrap(),
+            "\"hello world\""
+        );
+        assert_eq!(eval_rendered(&mut env, "20 °C").unwrap(), "20 °C");
+        assert_eq!(
+            eval_rendered(&mut env, "to_unit(32 °F, \"°C\")").unwrap(),
+            "0 °C"
+        );
+    }
+
+    #[test]
+    fn reports_new_error_variants() {
+        let mut env = Environment::new();
+        assert_eq!(
+            eval_rendered(&mut env, "1 / 0").unwrap_err(),
+            "division by zero"
+        );
+        assert_eq!(
+            eval_rendered(&mut env, "20 °C * 2").unwrap_err(),
+            "temperature points do not support this operation"
+        );
+        assert_eq!(
+            eval_rendered(&mut env, "\"x\" + 1").unwrap_err(),
+            "expected a number or quantity, found a string"
+        );
+    }
 
     #[test]
     fn text_evaluation_skips_comments_and_collects_errors() {

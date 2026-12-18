@@ -1,6 +1,6 @@
 use std::io::Cursor;
 
-use mathcrab_core::{BinOp, Expr, Statement};
+use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
 use mathcrab_document::mcrab::{
     FORMAT_NAME, FORMAT_VERSION, MAX_AST_DEPTH, MAX_FILE_BYTES, MAX_JSON_DEPTH, MAX_METADATA_BYTES,
     MAX_PAGE_DIMENSION_PT, MAX_REGIONS, McrabError, from_mcrab_bytes, from_mcrab_str,
@@ -1361,4 +1361,134 @@ fn constant_metadata_matches_schema_header() {
         }
     );
     let _empty_metadata: Metadata = Metadata::new();
+}
+
+#[test]
+fn round_trips_bool_string_affine_not_compare_and_logical_ast_nodes() {
+    let mut worksheet = Worksheet::new("WP-09 AST variants");
+    let statements = vec![
+        Statement::Evaluate(Expr::Bool(true)),
+        Statement::Evaluate(Expr::String("café \"quoted\" \\ slash\nline".to_string())),
+        Statement::Evaluate(Expr::AffineQuantity {
+            value: 20.0,
+            unit: "°C".to_string(),
+        }),
+        Statement::Evaluate(Expr::Not(Box::new(Expr::Compare {
+            op: CompareOp::Eq,
+            lhs: Box::new(Expr::Ident("x".to_string())),
+            rhs: Box::new(Expr::Number(1.0)),
+        }))),
+        Statement::Define {
+            name: "flag".to_string(),
+            expr: Expr::Logical {
+                op: LogicalOp::And,
+                lhs: Box::new(Expr::Bool(true)),
+                rhs: Box::new(Expr::Logical {
+                    op: LogicalOp::Or,
+                    lhs: Box::new(Expr::Bool(false)),
+                    rhs: Box::new(Expr::Compare {
+                        op: CompareOp::Ge,
+                        lhs: Box::new(Expr::AffineQuantity {
+                            value: 68.0,
+                            unit: "°F".to_string(),
+                        }),
+                        rhs: Box::new(Expr::Number(273.15)),
+                    }),
+                }),
+            },
+        },
+        Statement::Evaluate(Expr::Compare {
+            op: CompareOp::Ne,
+            lhs: Box::new(Expr::Ident("a".to_string())),
+            rhs: Box::new(Expr::Ident("b".to_string())),
+        }),
+    ];
+    for statement in statements {
+        worksheet.add(Position::default(), RegionKind::Math(statement));
+    }
+
+    let canonical = to_mcrab_string(&worksheet).unwrap();
+    assert!(canonical.contains("\"kind\": \"bool\""));
+    assert!(canonical.contains("\"kind\": \"string\""));
+    assert!(canonical.contains("\"kind\": \"affine_quantity\""));
+    assert!(canonical.contains("\"kind\": \"not\""));
+    assert!(canonical.contains("\"kind\": \"compare\""));
+    assert!(canonical.contains("\"kind\": \"logical\""));
+    let loaded = from_mcrab_str(&canonical).unwrap();
+    assert_eq!(loaded, worksheet);
+    assert_eq!(to_mcrab_string(&loaded).unwrap(), canonical);
+}
+
+#[test]
+fn rejects_malformed_wp09_expression_nodes() {
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {"kind": "evaluate", "expr": {"kind": "bool", "value": 1}}
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.value",
+    );
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "evaluate",
+            "expr": {"kind": "affine_quantity", "value": 20.0, "unit": ""}
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.unit",
+    );
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "evaluate",
+            "expr": {
+                "kind": "compare",
+                "op": "approx",
+                "lhs": {"kind": "number", "value": 1.0},
+                "rhs": {"kind": "number", "value": 2.0}
+            }
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.op",
+    );
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "evaluate",
+            "expr": {
+                "kind": "logical",
+                "op": "xor",
+                "lhs": {"kind": "bool", "value": true},
+                "rhs": {"kind": "bool", "value": false}
+            }
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.op",
+    );
 }
