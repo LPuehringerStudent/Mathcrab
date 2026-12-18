@@ -46,6 +46,8 @@ use mathcrab_document::{Page, Worksheet};
 use mathcrab_render::LayoutStyle;
 
 use crate::document_io::write_bytes_atomic;
+use crate::page_setup::PageSetup;
+
 use crate::domain::{
     MATH_FONT_SIZE, REGION_PADDING, RESULT_FONT_SIZE, RegionDisplay, RegionDisplayKind,
     TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, evaluate_worksheet, evaluate_worksheet_with_editor,
@@ -502,9 +504,10 @@ fn draw_region(
     fonts: &PdfFonts,
     region: &RegionDisplay,
     budget: &mut ExportBudget,
+    content_offset: Point,
 ) -> Result<(), ExportError> {
-    let pos_x = finite_or_zero(region.pos.x);
-    let pos_y = finite_or_zero(region.pos.y);
+    let pos_x = finite_or_zero(region.pos.x) + content_offset.x;
+    let pos_y = finite_or_zero(region.pos.y) + content_offset.y;
     let content_origin = Point {
         x: pos_x + REGION_PADDING,
         y: pos_y + REGION_PADDING,
@@ -594,6 +597,34 @@ pub fn export_pdf_from_regions(
     regions: &[RegionDisplay],
     selection: PageSelection,
 ) -> Result<Vec<u8>, ExportError> {
+    export_pdf_from_regions_inner(title, pages, regions, selection, None)
+}
+
+/// Build a vector PDF using an explicit [`PageSetup`] for page size,
+/// orientation and margins.
+///
+/// The setup drives the PDF page box (Letter/A4, portrait/landscape) and
+/// offsets page-local region geometry by the sanitized left/top margins.
+/// Existing document pages are never mutated; callers decide whether the setup
+/// applies to the current export only. Passing [`PageSetup::default`] matches
+/// the document default geometry for US Letter pages with default margins.
+pub fn export_pdf_from_regions_with_setup(
+    title: &str,
+    pages: &[Page],
+    regions: &[RegionDisplay],
+    selection: PageSelection,
+    setup: &PageSetup,
+) -> Result<Vec<u8>, ExportError> {
+    export_pdf_from_regions_inner(title, pages, regions, selection, Some(setup))
+}
+
+fn export_pdf_from_regions_inner(
+    title: &str,
+    pages: &[Page],
+    regions: &[RegionDisplay],
+    selection: PageSelection,
+    setup: Option<&PageSetup>,
+) -> Result<Vec<u8>, ExportError> {
     let page_indices = selected_page_indices(pages.len(), selection)?;
     if regions.len() > MAX_EXPORT_REGIONS {
         return Err(ExportError::TooManyRegions {
@@ -618,13 +649,22 @@ pub fn export_pdf_from_regions(
             });
         }
     }
+    let sanitized_setup = setup.map(PageSetup::sanitized);
+    let setup_dimensions = sanitized_setup.map(|setup| setup.page_dimensions_pt());
+    let content_offset = sanitized_setup.map_or(Point::default(), |setup| Point {
+        x: setup.margins.left,
+        y: setup.margins.top,
+    });
     for &page_index in &page_indices {
-        let page = pages[page_index];
-        if !valid_page_dimension(page.width) || !valid_page_dimension(page.height) {
+        let (width, height) = match setup_dimensions {
+            Some((width, height)) => (width, height),
+            None => (pages[page_index].width, pages[page_index].height),
+        };
+        if !valid_page_dimension(width) || !valid_page_dimension(height) {
             return Err(ExportError::InvalidPage {
                 page: page_index,
-                width: page.width,
-                height: page.height,
+                width,
+                height,
             });
         }
     }
@@ -665,13 +705,15 @@ pub fn export_pdf_from_regions(
 
     let mut budget = ExportBudget::default();
     for page_index in page_indices {
-        let page = pages[page_index];
-        let settings =
-            PageSettings::from_wh(page.width, page.height).ok_or(ExportError::InvalidPage {
-                page: page_index,
-                width: page.width,
-                height: page.height,
-            })?;
+        let (width, height) = match setup_dimensions {
+            Some((width, height)) => (width, height),
+            None => (pages[page_index].width, pages[page_index].height),
+        };
+        let settings = PageSettings::from_wh(width, height).ok_or(ExportError::InvalidPage {
+            page: page_index,
+            width,
+            height,
+        })?;
         let mut page_writer = document.start_page_with(settings);
         let mut surface = page_writer.surface();
 
@@ -686,7 +728,7 @@ pub fn export_pdf_from_regions(
                 .then(a.id.cmp(&b.id))
         });
         for region in page_regions {
-            draw_region(&mut surface, &fonts, region, &mut budget)?;
+            draw_region(&mut surface, &fonts, region, &mut budget, content_offset)?;
         }
 
         surface.finish();
@@ -731,6 +773,27 @@ pub fn export_pdf_to_path(
 ) -> Result<ExportReport, ExportError> {
     let page_count = selected_page_count(pages.len(), selection)?;
     let bytes = export_pdf_from_regions(title, pages, regions, selection)?;
+    write_bytes_atomic(path, &bytes)?;
+    Ok(ExportReport {
+        page_count,
+        bytes: bytes.len(),
+    })
+}
+
+/// Build a PDF with an explicit [`PageSetup`] and write it atomically.
+///
+/// Equivalent to [`export_pdf_to_path`] but uses the supplied page size,
+/// orientation and margins for the PDF page box and layout offset.
+pub fn export_pdf_to_path_with_setup(
+    path: &Path,
+    title: &str,
+    pages: &[Page],
+    regions: &[RegionDisplay],
+    selection: PageSelection,
+    setup: &PageSetup,
+) -> Result<ExportReport, ExportError> {
+    let page_count = selected_page_count(pages.len(), selection)?;
+    let bytes = export_pdf_from_regions_with_setup(title, pages, regions, selection, setup)?;
     write_bytes_atomic(path, &bytes)?;
     Ok(ExportReport {
         page_count,
@@ -901,6 +964,58 @@ mod tests {
             budget.record_text("x"),
             Err(ExportError::TooMuchText { .. })
         ));
+    }
+
+    #[test]
+    fn explicit_page_setup_is_deterministic_and_does_not_mutate_pages() {
+        use crate::page_setup::{PageOrientation, PageSize};
+        let ws = sample_worksheet();
+        let regions = evaluate_worksheet(&ws);
+        let pages_before = ws.pages.clone();
+        let setup = PageSetup {
+            size: PageSize::A4,
+            orientation: PageOrientation::Landscape,
+            ..PageSetup::default()
+        };
+        let first = export_pdf_from_regions_with_setup(
+            &ws.title,
+            &ws.pages,
+            &regions,
+            PageSelection::AllPages,
+            &setup,
+        )
+        .unwrap();
+        let second = export_pdf_from_regions_with_setup(
+            &ws.title,
+            &ws.pages,
+            &regions,
+            PageSelection::AllPages,
+            &setup,
+        )
+        .unwrap();
+        assert!(first.starts_with(b"%PDF"));
+        assert_eq!(first, second, "setup export is deterministic");
+        assert_eq!(
+            ws.pages, pages_before,
+            "export never mutates document pages"
+        );
+
+        let no_margins = PageSetup {
+            margins: crate::page_setup::Margins::uniform(0.0),
+            ..setup
+        };
+        let with_margins = export_pdf_from_regions_with_setup(
+            &ws.title,
+            &ws.pages,
+            &regions,
+            PageSelection::AllPages,
+            &no_margins,
+        )
+        .unwrap();
+        assert_ne!(
+            with_margins, first,
+            "margins offset exported page-local geometry"
+        );
     }
 
     #[test]

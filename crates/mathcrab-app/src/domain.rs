@@ -409,7 +409,11 @@ impl RegionDisplay {
                 label
             }
             RegionDisplayKind::Text { text, .. } => {
-                format!("Text region {}: {}", self.id, text)
+                if text.trim().is_empty() {
+                    format!("Text region {}: (empty text region)", self.id)
+                } else {
+                    format!("Text region {}: {}", self.id, text)
+                }
             }
         }
     }

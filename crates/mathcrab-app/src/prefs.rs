@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::page_setup::{PageOrientation, PageSetup, PageSize};
 use crate::view_model::{DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM};
 
 /// File name used for preferences under the OS config directory.
@@ -76,6 +77,11 @@ pub struct Preferences {
     pub recent_files: Vec<PathBuf>,
     /// Whether periodic autosave recovery snapshots are written while dirty.
     pub autosave: bool,
+    /// Page size, orientation and margins used for new/blank pages and PDF
+    /// export.
+    pub page_setup: PageSetup,
+    /// Whether non-essential animations and smooth scrolling are disabled.
+    pub reduce_motion: bool,
 }
 
 impl Default for Preferences {
@@ -85,6 +91,8 @@ impl Default for Preferences {
             theme: ThemePreference::System,
             recent_files: Vec::new(),
             autosave: true,
+            page_setup: PageSetup::default(),
+            reduce_motion: false,
         }
     }
 }
@@ -153,6 +161,22 @@ pub fn load_preferences(path: &Path) -> Preferences {
     parse_preferences(&text)
 }
 
+/// Parse a preferences boolean token.
+fn parse_bool(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+fn parse_margin(value: &str, fallback: f32) -> f32 {
+    match value.trim().parse::<f32>() {
+        Ok(number) if number.is_finite() => number.clamp(0.0, crate::page_setup::MAX_MARGIN_PT),
+        _ => fallback,
+    }
+}
+
 /// Parse preferences text, ignoring unknown keys and malformed values.
 pub fn parse_preferences(text: &str) -> Preferences {
     let mut prefs = Preferences::default();
@@ -179,11 +203,32 @@ pub fn parse_preferences(text: &str) -> Preferences {
                     prefs.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
                 }
             }
-            "autosave" => match value.to_ascii_lowercase().as_str() {
-                "true" | "1" | "yes" | "on" => prefs.autosave = true,
-                "false" | "0" | "no" | "off" => prefs.autosave = false,
-                _ => {}
-            },
+            "autosave" => prefs.autosave = parse_bool(value, prefs.autosave),
+            "reduce_motion" => prefs.reduce_motion = parse_bool(value, prefs.reduce_motion),
+            "page_size" => {
+                if let Some(size) = PageSize::parse(value) {
+                    prefs.page_setup.size = size;
+                }
+            }
+            "orientation" => {
+                if let Some(orientation) = PageOrientation::parse(value) {
+                    prefs.page_setup.orientation = orientation;
+                }
+            }
+            "margin_top" => {
+                prefs.page_setup.margins.top = parse_margin(value, prefs.page_setup.margins.top);
+            }
+            "margin_right" => {
+                prefs.page_setup.margins.right =
+                    parse_margin(value, prefs.page_setup.margins.right);
+            }
+            "margin_bottom" => {
+                prefs.page_setup.margins.bottom =
+                    parse_margin(value, prefs.page_setup.margins.bottom);
+            }
+            "margin_left" => {
+                prefs.page_setup.margins.left = parse_margin(value, prefs.page_setup.margins.left);
+            }
             "recent" => {
                 let decoded = unescape_value(value);
                 if !decoded.is_empty() && prefs.recent_files.len() < MAX_RECENT_FILES {
@@ -193,6 +238,7 @@ pub fn parse_preferences(text: &str) -> Preferences {
             _ => {}
         }
     }
+    prefs.page_setup = prefs.page_setup.sanitized();
     prefs
 }
 
@@ -203,10 +249,19 @@ pub fn serialize_preferences(prefs: &Preferences) -> String {
     } else {
         DEFAULT_ZOOM
     };
+    let setup = prefs.page_setup.sanitized();
+    let margins = setup.margins;
     let mut out = format!(
-        "theme={}\nzoom={zoom}\nautosave={}\n",
+        "theme={}\nzoom={zoom}\nautosave={}\nreduce_motion={}\npage_size={}\norientation={}\nmargin_top={}\nmargin_right={}\nmargin_bottom={}\nmargin_left={}\n",
         prefs.theme.as_str(),
-        prefs.autosave
+        prefs.autosave,
+        prefs.reduce_motion,
+        setup.size.as_str(),
+        setup.orientation.as_str(),
+        margins.top,
+        margins.right,
+        margins.bottom,
+        margins.left
     );
     for recent in prefs.recent_files.iter().take(MAX_RECENT_FILES) {
         out.push_str("recent=");
@@ -241,6 +296,7 @@ pub fn save_preferences(path: &Path, prefs: &Preferences) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page_setup::Margins;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
@@ -265,6 +321,17 @@ mod tests {
                 PathBuf::from("/tmp/b c.mcrab"),
             ],
             autosave: false,
+            page_setup: PageSetup {
+                size: PageSize::A4,
+                orientation: PageOrientation::Landscape,
+                margins: Margins {
+                    top: 24.0,
+                    right: 30.0,
+                    bottom: 42.0,
+                    left: 48.0,
+                },
+            },
+            reduce_motion: true,
         };
         save_preferences(&path, &prefs).unwrap();
         assert_eq!(load_preferences(&path), prefs);
@@ -280,6 +347,45 @@ mod tests {
         assert_eq!(load_preferences(&path), Preferences::default());
         let parsed = parse_preferences("garbage\nzoom=NaN\ntheme=neon\nunknown=1\n");
         assert_eq!(parsed, Preferences::default());
+        let bad_margins = parse_preferences("margin_top=NaN\nmargin_left=-5\nmargin_right=9999\n");
+        assert_eq!(bad_margins.page_setup.margins.top, 36.0);
+        assert_eq!(bad_margins.page_setup.margins.left, 0.0);
+        assert_eq!(
+            bad_margins.page_setup.margins.right,
+            crate::page_setup::MAX_MARGIN_PT
+        );
+        assert!(!bad_margins.reduce_motion);
+    }
+
+    #[test]
+    fn page_setup_and_reduce_motion_round_trip_and_clamp() {
+        let mut prefs = Preferences::default();
+        prefs.page_setup.size = PageSize::A4;
+        prefs.page_setup.orientation = PageOrientation::Landscape;
+        prefs.page_setup.margins = Margins::uniform(72.0);
+        prefs.reduce_motion = true;
+        let text = serialize_preferences(&prefs);
+        assert!(text.contains("page_size=a4"));
+        assert!(text.contains("orientation=landscape"));
+        assert!(text.contains("reduce_motion=true"));
+        assert_eq!(parse_preferences(&text), prefs);
+
+        let clamps = parse_preferences(
+            "page_size=letter\norientation=portrait\nmargin_top=400\nmargin_left=18.5\n",
+        );
+        assert_eq!(clamps.page_setup.size, PageSize::Letter);
+        assert_eq!(clamps.page_setup.orientation, PageOrientation::Portrait);
+        assert_eq!(
+            clamps.page_setup.margins.top,
+            crate::page_setup::MAX_MARGIN_PT
+        );
+        assert_eq!(clamps.page_setup.margins.left, 18.5);
+
+        // Older preference files without page/display fields keep defaults.
+        let legacy = parse_preferences("theme=dark\nzoom=1.5\nautosave=true\n");
+        assert_eq!(legacy.theme, ThemePreference::Dark);
+        assert_eq!(legacy.page_setup, PageSetup::default());
+        assert!(!legacy.reduce_motion);
     }
 
     #[test]
