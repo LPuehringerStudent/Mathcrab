@@ -1,5 +1,8 @@
 # Roadmap
 
+See [`plan.md`](plan.md) for the detailed work-package map, ownership boundaries and
+agent/GitHub coordination protocol.
+
 Rough milestones; order and scope will change as the project evolves.
 
 ## 0.1 – Calculation engine
