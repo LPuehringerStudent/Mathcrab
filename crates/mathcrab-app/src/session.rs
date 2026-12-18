@@ -1,10 +1,12 @@
-//! Toolkit-free per-document math editing session.
+//! Toolkit-free per-document editing session for math and text regions.
 //!
-//! The session owns the linear source and caret/selection for every math
-//! region, parses source with `mathcrab-parser`, records source-dirty events
-//! and routes edits through the per-document [`EditHistory`]. It does not
-//! mutate the persisted `Worksheet` AST; evaluation consumes the session's
-//! parsed statements while saving remains an M4 concern.
+//! The session owns the linear source and caret/selection for every math and
+//! plain text region, parses math source with `mathcrab-parser`, records
+//! source-dirty events and routes edits through the per-document
+//! [`EditHistory`]. It does not mutate the persisted `Worksheet` AST;
+//! evaluation consumes the session's parsed statements and M4 saves
+//! materialise valid sources back into ASTs via
+//! [`materialize_worksheet_for_save`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -142,6 +144,7 @@ struct RegionEdit {
     parsed: ParseState,
     last_valid_statement: Option<Statement>,
     last_valid_source: String,
+    is_text: bool,
 }
 
 impl RegionEdit {
@@ -157,7 +160,48 @@ impl RegionEdit {
             parsed,
             last_valid_statement,
             last_valid_source,
+            is_text: false,
         }
+    }
+
+    fn from_text(text: &str) -> Self {
+        Self {
+            buffer: EditBuffer::from_source(text),
+            parsed: ParseState::Empty,
+            last_valid_statement: None,
+            last_valid_source: String::new(),
+            is_text: true,
+        }
+    }
+
+    fn empty_math() -> Self {
+        Self {
+            buffer: EditBuffer::from_source(""),
+            parsed: ParseState::Empty,
+            last_valid_statement: None,
+            last_valid_source: String::new(),
+            is_text: false,
+        }
+    }
+}
+
+/// Opaque snapshot of all tracked region sources, parse states, selections
+/// and the active region used by app-level structural undo transactions.
+#[derive(Debug, Clone, Default)]
+pub struct EditorContentSnapshot {
+    regions: BTreeMap<u64, RegionEdit>,
+    active: Option<u64>,
+}
+
+impl EditorContentSnapshot {
+    /// Approximate retained byte weight used by history bounds.
+    pub fn estimated_bytes(&self) -> usize {
+        let sources: usize = self
+            .regions
+            .values()
+            .map(|region| region.buffer.text().len())
+            .sum();
+        sources.saturating_add(self.regions.len().saturating_mul(96))
     }
 }
 
@@ -173,6 +217,7 @@ pub struct EditorSession {
     events: Vec<SourceEvent>,
     ime_preedit: String,
     now_ms: u64,
+    journal: Vec<EditTransaction>,
 }
 
 impl EditorSession {
@@ -181,17 +226,25 @@ impl EditorSession {
         Self::default()
     }
 
-    /// Build a session from all math regions in `worksheet`.
+    /// Build a session from all math and text regions in `worksheet`.
     ///
-    /// Linear source is derived from each statement, and each buffer starts
-    /// with its caret at the end of the source.
+    /// Math linear source is derived from each statement; text regions keep
+    /// their exact plain text. Each buffer starts with its caret at the end of
+    /// the source.
     pub fn from_worksheet(worksheet: &Worksheet) -> Self {
         let mut session = Self::default();
         for region in worksheet.regions() {
-            if let RegionKind::Math(statement) = &region.kind {
-                session
-                    .regions
-                    .insert(region.id, RegionEdit::from_statement(statement));
+            match &region.kind {
+                RegionKind::Math(statement) => {
+                    session
+                        .regions
+                        .insert(region.id, RegionEdit::from_statement(statement));
+                }
+                RegionKind::Text(text) => {
+                    session
+                        .regions
+                        .insert(region.id, RegionEdit::from_text(text));
+                }
             }
         }
         session
@@ -255,22 +308,41 @@ impl EditorSession {
         &self.ime_preedit
     }
 
-    /// Linear source of a tracked math region.
+    /// Linear source of a tracked math or text region.
     pub fn region_source(&self, region_id: u64) -> Option<&str> {
         self.regions
             .get(&region_id)
             .map(|region| region.buffer.text())
     }
 
-    /// Parse state of a tracked math region.
+    /// Exact plain text of a tracked text region, if it is a text region.
+    pub fn region_text_source(&self, region_id: u64) -> Option<&str> {
+        self.regions
+            .get(&region_id)
+            .filter(|region| region.is_text)
+            .map(|region| region.buffer.text())
+    }
+
+    /// Whether a tracked region is a plain text region.
+    pub fn region_is_text(&self, region_id: u64) -> bool {
+        self.regions
+            .get(&region_id)
+            .is_some_and(|region| region.is_text)
+    }
+
+    /// Parse state of a tracked math region (`None` for text regions).
     pub fn region_parse_state(&self, region_id: u64) -> Option<&ParseState> {
-        self.regions.get(&region_id).map(|region| &region.parsed)
+        self.regions
+            .get(&region_id)
+            .filter(|region| !region.is_text)
+            .map(|region| &region.parsed)
     }
 
     /// Last valid AST retained for stale display while source is invalid.
     pub fn region_last_valid_statement(&self, region_id: u64) -> Option<&Statement> {
         self.regions
             .get(&region_id)
+            .filter(|region| !region.is_text)
             .and_then(|region| region.last_valid_statement.as_ref())
     }
 
@@ -278,6 +350,7 @@ impl EditorSession {
     pub fn region_last_valid_source(&self, region_id: u64) -> Option<&str> {
         self.regions
             .get(&region_id)
+            .filter(|region| !region.is_text)
             .map(|region| region.last_valid_source.as_str())
     }
 
@@ -306,6 +379,33 @@ impl EditorSession {
         self.regions
             .entry(region_id)
             .or_insert_with(|| RegionEdit::from_statement(statement));
+        if self.active != Some(region_id) {
+            self.active = Some(region_id);
+            self.ime_preedit.clear();
+            self.history.break_coalescing();
+            self.push_event(SourceEvent::RegionOpened { region_id });
+        }
+        true
+    }
+
+    /// Enter edit mode for a plain text region in `worksheet`.
+    ///
+    /// Returns `false` when the region does not exist or is a math region.
+    /// Opening breaks typing coalescing and clears any active preedit.
+    pub fn open_text_region(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
+        let Some(region) = worksheet
+            .regions()
+            .iter()
+            .find(|region| region.id == region_id)
+        else {
+            return false;
+        };
+        let RegionKind::Text(text) = &region.kind else {
+            return false;
+        };
+        self.regions
+            .entry(region_id)
+            .or_insert_with(|| RegionEdit::from_text(text));
         if self.active != Some(region_id) {
             self.active = Some(region_id);
             self.ime_preedit.clear();
@@ -367,6 +467,115 @@ impl EditorSession {
     /// Drain and return queued source-dirty/edit-mode events.
     pub fn drain_events(&mut self) -> Vec<SourceEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Drain raw edit transactions recorded since the last drain.
+    ///
+    /// The app-level unified history records these so structural and text
+    /// operations share one undo stack; the session keeps its own bounded
+    /// editor history for standalone API use.
+    pub fn drain_journal(&mut self) -> Vec<EditTransaction> {
+        std::mem::take(&mut self.journal)
+    }
+
+    /// Capture all tracked region sources, parse states and selections.
+    pub fn snapshot_content(&self) -> EditorContentSnapshot {
+        EditorContentSnapshot {
+            regions: self.regions.clone(),
+            active: self.active,
+        }
+    }
+
+    /// Restore a content snapshot captured by [`Self::snapshot_content`].
+    ///
+    /// Used by app-level structural undo/redo. Clears pending IME preedit and
+    /// journal entries and increments the revision so views refresh.
+    pub fn restore_content(&mut self, snapshot: EditorContentSnapshot) {
+        self.regions = snapshot.regions;
+        self.active = snapshot.active;
+        self.ime_preedit.clear();
+        self.journal.clear();
+        self.revision = self.revision.saturating_add(1);
+        self.dirty = true;
+        self.history.break_coalescing();
+    }
+
+    /// Insert an empty math editor entry for a freshly created region.
+    pub fn register_empty_math_region(&mut self, region_id: u64) {
+        self.regions.insert(region_id, RegionEdit::empty_math());
+    }
+
+    /// Insert an empty text editor entry for a freshly created text region.
+    pub fn register_text_region(&mut self, region_id: u64, text: &str) {
+        self.regions.insert(region_id, RegionEdit::from_text(text));
+    }
+
+    /// Ensure a region exists in the session, deriving its source from the
+    /// worksheet when it is not already tracked (for example after redo of a
+    /// structural creation).
+    pub fn ensure_region_from_worksheet(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
+        let Some(region) = worksheet
+            .regions()
+            .iter()
+            .find(|region| region.id == region_id)
+        else {
+            return false;
+        };
+        if self.regions.contains_key(&region_id) {
+            return true;
+        }
+        let edit = match &region.kind {
+            RegionKind::Math(statement) => RegionEdit::from_statement(statement),
+            RegionKind::Text(text) => RegionEdit::from_text(text),
+        };
+        self.regions.insert(region_id, edit);
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    /// Clone the live source state of `source_id` onto `new_id`.
+    ///
+    /// Returns `false` when the source region is not tracked; callers fall
+    /// back to [`Self::ensure_region_from_worksheet`].
+    pub fn duplicate_region_source(&mut self, source_id: u64, new_id: u64) -> bool {
+        let Some(edit) = self.regions.get(&source_id).cloned() else {
+            return false;
+        };
+        let mut copy = edit;
+        let len = copy.buffer.text().len();
+        copy.buffer.set_caret(len);
+        self.regions.insert(new_id, copy);
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    /// Drop the tracked source for a region removed from the worksheet.
+    pub fn remove_region_source(&mut self, region_id: u64) -> bool {
+        let removed = self.regions.remove(&region_id).is_some();
+        if self.active == Some(region_id) {
+            self.active = None;
+            self.ime_preedit.clear();
+        }
+        if removed {
+            self.revision = self.revision.saturating_add(1);
+            self.history.break_coalescing();
+        }
+        removed
+    }
+
+    /// Restore a region's source and selection from app-level undo/redo.
+    ///
+    /// Unlike [`Self::undo`] this does not touch the session's internal
+    /// history; the app owns the unified transaction stack.
+    pub fn restore_region_source_for_history(
+        &mut self,
+        region_id: u64,
+        source: &str,
+        selection: Selection,
+        undo: bool,
+    ) -> bool {
+        self.apply_source_snapshot(region_id, source, selection, undo)
+            .is_some()
     }
 
     /// Prevent the next edit from coalescing with the previous transaction.
@@ -590,7 +799,7 @@ impl EditorSession {
             }
             let after_source = region.buffer.text().to_string();
             let after_selection = region.buffer.selection();
-            let parsed = if after_source == before_source {
+            let parsed = if region.is_text || after_source == before_source {
                 None
             } else {
                 Some(parse_source(&after_source))
@@ -605,23 +814,23 @@ impl EditorSession {
         };
 
         self.ime_preedit.clear();
-        let Some(parsed) = parsed else {
+        if after_source == before_source {
             self.history.break_coalescing();
             return true;
-        };
-
-        if let Some(region) = self.regions.get_mut(&region_id) {
+        }
+        if let Some(parsed) = parsed
+            && let Some(region) = self.regions.get_mut(&region_id)
+        {
             if let ParseState::Valid(statement) = &parsed {
                 region.last_valid_statement = Some(statement.clone());
                 region.last_valid_source = after_source.clone();
             }
             region.parsed = parsed;
         }
-
         self.revision = self.revision.saturating_add(1);
         self.dirty = true;
         let revision = self.revision;
-        self.history.record(EditTransaction {
+        let transaction = EditTransaction {
             region_id,
             kind,
             label: label.to_string(),
@@ -630,7 +839,9 @@ impl EditorSession {
             after_source,
             selection_before: before_selection,
             selection_after: after_selection,
-        });
+        };
+        self.history.record(transaction.clone());
+        self.journal.push(transaction);
         self.push_event(SourceEvent::SourceEdited {
             region_id,
             revision,
@@ -649,14 +860,29 @@ impl EditorSession {
         } else {
             (&transaction.after_source, transaction.selection_after)
         };
-        let parsed = parse_source(source);
+        self.apply_source_snapshot(region_id, source, selection, undo)
+    }
+
+    fn apply_source_snapshot(
+        &mut self,
+        region_id: u64,
+        source: &str,
+        selection: Selection,
+        undo: bool,
+    ) -> Option<u64> {
+        let (parsed, is_text) = {
+            let region = self.regions.get(&region_id)?;
+            (parse_source(source), region.is_text)
+        };
         let region = self.regions.get_mut(&region_id)?;
         region.buffer.restore(source, selection);
-        if let ParseState::Valid(statement) = &parsed {
-            region.last_valid_statement = Some(statement.clone());
-            region.last_valid_source = source.clone();
+        if !is_text {
+            if let ParseState::Valid(statement) = &parsed {
+                region.last_valid_statement = Some(statement.clone());
+                region.last_valid_source = source.to_string();
+            }
+            region.parsed = parsed;
         }
-        region.parsed = parsed;
         self.ime_preedit.clear();
         self.revision = self.revision.saturating_add(1);
         self.dirty = true;
@@ -669,6 +895,49 @@ impl EditorSession {
         });
         Some(region_id)
     }
+}
+
+/// Materialise an editor session's live sources into a clone of `worksheet`
+/// for canonical `.mcrab` saving.
+///
+/// Lossiness notes (the `.mcrab` schema stores ASTs and plain text, not math
+/// source strings):
+/// - Valid math sources are parsed to `Statement` ASTs before writing; source
+///   formatting, whitespace and redundant parentheses are not preserved and
+///   reopening canonicalises them through `mathcrab_render::to_text`.
+/// - Parse-invalid math sources are not persisted as invalid text: the last
+///   valid AST retained by the editor (or the region's existing AST when none
+///   exists) is written instead.
+/// - Empty math placeholders have no AST representation; their existing
+///   placeholder AST is kept.
+/// - Text regions are written verbatim as UTF-8 plain text; text styles and
+///   inline math are not part of the v0 schema.
+pub fn materialize_worksheet_for_save(worksheet: &Worksheet, editor: &EditorSession) -> Worksheet {
+    let mut materialized = worksheet.clone();
+    for region in worksheet.regions() {
+        match &region.kind {
+            RegionKind::Math(_) => {
+                let replacement = match editor.region_parse_state(region.id) {
+                    Some(ParseState::Valid(statement)) => Some(statement.clone()),
+                    Some(ParseState::Invalid(_)) => {
+                        editor.region_last_valid_statement(region.id).cloned()
+                    }
+                    Some(ParseState::Empty) | None => None,
+                };
+                if let Some(statement) = replacement {
+                    materialized.replace_region_kind(region.id, RegionKind::Math(statement));
+                }
+            }
+            RegionKind::Text(_) => {
+                if editor.region_is_text(region.id)
+                    && let Some(text) = editor.region_text_source(region.id)
+                {
+                    materialized.replace_region_kind(region.id, RegionKind::Text(text.to_string()));
+                }
+            }
+        }
+    }
+    materialized
 }
 
 #[cfg(test)]

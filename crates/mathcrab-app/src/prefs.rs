@@ -13,6 +13,9 @@ use crate::view_model::{DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM};
 /// File name used for preferences under the OS config directory.
 pub const PREFERENCES_FILE: &str = "preferences.conf";
 
+/// Maximum number of recent file entries retained.
+pub const MAX_RECENT_FILES: usize = 10;
+
 /// Selected appearance theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreference {
@@ -68,6 +71,11 @@ pub struct Preferences {
     pub zoom: f32,
     /// Appearance theme selection.
     pub theme: ThemePreference,
+    /// Most-recently-opened worksheet paths, newest first, bounded to
+    /// [`MAX_RECENT_FILES`].
+    pub recent_files: Vec<PathBuf>,
+    /// Whether periodic autosave recovery snapshots are written while dirty.
+    pub autosave: bool,
 }
 
 impl Default for Preferences {
@@ -75,8 +83,60 @@ impl Default for Preferences {
         Self {
             zoom: DEFAULT_ZOOM,
             theme: ThemePreference::System,
+            recent_files: Vec::new(),
+            autosave: true,
         }
     }
+}
+
+impl Preferences {
+    /// Record `path` at the front of the bounded recent-files list.
+    pub fn add_recent(&mut self, path: &Path) {
+        let path = path.to_path_buf();
+        self.recent_files.retain(|existing| existing != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+
+    /// Remove a recent path when it no longer exists.
+    pub fn prune_missing_recent(&mut self) {
+        self.recent_files.retain(|path| path.exists());
+    }
+}
+
+fn escape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Default preferences path under the OS config directory, if available.
@@ -119,6 +179,17 @@ pub fn parse_preferences(text: &str) -> Preferences {
                     prefs.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
                 }
             }
+            "autosave" => match value.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => prefs.autosave = true,
+                "false" | "0" | "no" | "off" => prefs.autosave = false,
+                _ => {}
+            },
+            "recent" => {
+                let decoded = unescape_value(value);
+                if !decoded.is_empty() && prefs.recent_files.len() < MAX_RECENT_FILES {
+                    prefs.recent_files.push(PathBuf::from(decoded));
+                }
+            }
             _ => {}
         }
     }
@@ -132,7 +203,17 @@ pub fn serialize_preferences(prefs: &Preferences) -> String {
     } else {
         DEFAULT_ZOOM
     };
-    format!("theme={}\nzoom={zoom}\n", prefs.theme.as_str())
+    let mut out = format!(
+        "theme={}\nzoom={zoom}\nautosave={}\n",
+        prefs.theme.as_str(),
+        prefs.autosave
+    );
+    for recent in prefs.recent_files.iter().take(MAX_RECENT_FILES) {
+        out.push_str("recent=");
+        out.push_str(&escape_value(&recent.to_string_lossy()));
+        out.push('\n');
+    }
+    out
 }
 
 /// Save preferences atomically (temp sibling then rename).
@@ -179,6 +260,11 @@ mod tests {
         let prefs = Preferences {
             zoom: 2.5,
             theme: ThemePreference::Dark,
+            recent_files: vec![
+                PathBuf::from("/tmp/a.mcrab"),
+                PathBuf::from("/tmp/b c.mcrab"),
+            ],
+            autosave: false,
         };
         save_preferences(&path, &prefs).unwrap();
         assert_eq!(load_preferences(&path), prefs);
@@ -201,5 +287,22 @@ mod tests {
         assert_eq!(ThemePreference::System.next(), ThemePreference::Light);
         assert_eq!(ThemePreference::Light.next(), ThemePreference::Dark);
         assert_eq!(ThemePreference::Dark.next(), ThemePreference::System);
+    }
+
+    #[test]
+    fn recent_files_are_bounded_deduplicated_and_round_trip() {
+        let mut prefs = Preferences::default();
+        assert!(prefs.autosave);
+        for index in 0..15 {
+            prefs.add_recent(Path::new(&format!("/tmp/sheet-{index}.mcrab")));
+        }
+        assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(prefs.recent_files[0], PathBuf::from("/tmp/sheet-14.mcrab"));
+        prefs.add_recent(Path::new("/tmp/sheet-10.mcrab"));
+        assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(prefs.recent_files[0], PathBuf::from("/tmp/sheet-10.mcrab"));
+        let text = serialize_preferences(&prefs);
+        assert_eq!(parse_preferences(&text), prefs);
+        assert!(!parse_preferences("autosave=false\n").autosave);
     }
 }
