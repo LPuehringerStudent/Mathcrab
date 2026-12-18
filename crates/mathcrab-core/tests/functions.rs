@@ -387,110 +387,124 @@ fn variable_shadowing_builtin_makes_call_a_type_error() {
 
 #[test]
 fn recursion_factorial_fibonacci_and_depth_cap() {
-    let mut env = Environment::new();
-    define_fn(&mut env, "fact", &["n"], factorial_expr("fact")).unwrap();
-    assert_eq!(
-        eval(&env, call("fact", vec![num(5.0)])).unwrap(),
-        real(120.0)
-    );
-    assert_eq!(eval(&env, call("fact", vec![num(0.0)])).unwrap(), real(1.0));
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut env = Environment::new();
+            define_fn(&mut env, "fact", &["n"], factorial_expr("fact")).unwrap();
+            assert_eq!(
+                eval(&env, call("fact", vec![num(5.0)])).unwrap(),
+                real(120.0)
+            );
+            assert_eq!(eval(&env, call("fact", vec![num(0.0)])).unwrap(), real(1.0));
 
-    define_fn(&mut env, "fib", &["n"], fibonacci_expr("fib")).unwrap();
-    assert_eq!(
-        eval(&env, call("fib", vec![num(10.0)])).unwrap(),
-        real(55.0)
-    );
+            define_fn(&mut env, "fib", &["n"], fibonacci_expr("fib")).unwrap();
+            assert_eq!(
+                eval(&env, call("fib", vec![num(10.0)])).unwrap(),
+                real(55.0)
+            );
 
-    // Recursive self-binding keeps working through an alias after redefinition.
-    define(&mut env, "old_fact", ident("fact")).unwrap();
-    define_fn(&mut env, "fact", &["n"], num(999.0)).unwrap();
-    assert_eq!(
-        eval(&env, call("fact", vec![num(3.0)])).unwrap(),
-        real(999.0)
-    );
-    assert_eq!(
-        eval(&env, call("old_fact", vec![num(5.0)])).unwrap(),
-        real(120.0)
-    );
+            // Recursive self-binding keeps working through an alias after redefinition.
+            define(&mut env, "old_fact", ident("fact")).unwrap();
+            define_fn(&mut env, "fact", &["n"], num(999.0)).unwrap();
+            assert_eq!(
+                eval(&env, call("fact", vec![num(3.0)])).unwrap(),
+                real(999.0)
+            );
+            assert_eq!(
+                eval(&env, call("old_fact", vec![num(5.0)])).unwrap(),
+                real(120.0)
+            );
 
-    let mut env = Environment::new();
-    define_fn(
-        &mut env,
-        "depth",
-        &["n"],
-        call(
-            "if",
-            vec![
-                compare(CompareOp::Le, ident("n"), num(0.0)),
-                num(0.0),
-                call("depth", vec![binary(BinOp::Sub, ident("n"), num(1.0))]),
-            ],
-        ),
-    )
-    .unwrap();
-    // depth(255) makes 256 nested calls, the maximum allowed.
-    assert_eq!(
-        eval(&env, call("depth", vec![num(255.0)])).unwrap(),
-        real(0.0)
-    );
-    assert_eq!(
-        eval(&env, call("depth", vec![num(256.0)])),
-        Err(ValueError::RecursionLimitExceeded {
-            name: "depth".into(),
-            limit: MAX_CALL_DEPTH
-        })
-    );
-    // A failed deep call does not leak depth into following computations.
-    assert_eq!(
-        eval(&env, call("depth", vec![num(1.0)])).unwrap(),
-        real(0.0)
-    );
-
-    // Nested recursive calls used as arguments stay under the depth cap.
-    define_fn(
-        &mut env,
-        "nested_arg",
-        &["n"],
-        call(
-            "if",
-            vec![
-                compare(CompareOp::Le, ident("n"), num(0.0)),
-                num(0.0),
+            let mut env = Environment::new();
+            define_fn(
+                &mut env,
+                "depth",
+                &["n"],
                 call(
-                    "nested_arg",
-                    vec![call(
-                        "nested_arg",
-                        vec![binary(BinOp::Sub, ident("n"), num(1.0))],
-                    )],
+                    "if",
+                    vec![
+                        compare(CompareOp::Le, ident("n"), num(0.0)),
+                        num(0.0),
+                        call("depth", vec![binary(BinOp::Sub, ident("n"), num(1.0))]),
+                    ],
                 ),
-            ],
-        ),
-    )
-    .unwrap();
-    assert_eq!(
-        eval(&env, call("nested_arg", vec![num(255.0)])).unwrap(),
-        real(0.0)
-    );
-    assert_eq!(
-        eval(&env, call("nested_arg", vec![num(256.0)])),
-        Err(ValueError::RecursionLimitExceeded {
-            name: "nested_arg".into(),
-            limit: MAX_CALL_DEPTH
+            )
+            .unwrap();
+            // depth(255) makes 256 nested calls, the maximum allowed.
+            assert_eq!(
+                eval(&env, call("depth", vec![num(255.0)])).unwrap(),
+                real(0.0)
+            );
+            assert_eq!(
+                eval(&env, call("depth", vec![num(256.0)])),
+                Err(ValueError::RecursionLimitExceeded {
+                    name: "depth".into(),
+                    limit: MAX_CALL_DEPTH
+                })
+            );
+            // A failed deep call does not leak depth into following computations.
+            assert_eq!(
+                eval(&env, call("depth", vec![num(1.0)])).unwrap(),
+                real(0.0)
+            );
+
+            // Nested recursive calls used as arguments stay under the depth cap.
+            define_fn(
+                &mut env,
+                "nested_arg",
+                &["n"],
+                call(
+                    "if",
+                    vec![
+                        compare(CompareOp::Le, ident("n"), num(0.0)),
+                        num(0.0),
+                        call(
+                            "nested_arg",
+                            vec![call(
+                                "nested_arg",
+                                vec![binary(BinOp::Sub, ident("n"), num(1.0))],
+                            )],
+                        ),
+                    ],
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                eval(&env, call("nested_arg", vec![num(255.0)])).unwrap(),
+                real(0.0)
+            );
+            assert_eq!(
+                eval(&env, call("nested_arg", vec![num(256.0)])),
+                Err(ValueError::RecursionLimitExceeded {
+                    name: "nested_arg".into(),
+                    limit: MAX_CALL_DEPTH
+                })
+            );
         })
-    );
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
 fn recursion_limit_reports_function_name() {
-    let mut env = Environment::new();
-    define_fn(&mut env, "fact", &["n"], factorial_expr("fact")).unwrap();
-    assert_eq!(
-        eval(&env, call("fact", vec![num(100_000.0)])),
-        Err(ValueError::RecursionLimitExceeded {
-            name: "fact".into(),
-            limit: MAX_CALL_DEPTH
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut env = Environment::new();
+            define_fn(&mut env, "fact", &["n"], factorial_expr("fact")).unwrap();
+            assert_eq!(
+                eval(&env, call("fact", vec![num(100_000.0)])),
+                Err(ValueError::RecursionLimitExceeded {
+                    name: "fact".into(),
+                    limit: MAX_CALL_DEPTH
+                })
+            );
         })
-    );
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

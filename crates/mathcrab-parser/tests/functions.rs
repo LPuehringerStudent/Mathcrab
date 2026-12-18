@@ -139,24 +139,31 @@ fn lexical_snapshot_redefinition_and_shadowing_through_parser() {
 
 #[test]
 fn recursion_through_parser_and_recursion_limit() {
-    assert_eq!(
-        formatted("fact(n) := if(n <= 1, 1, n * fact(n - 1))\nfact(5) ="),
-        "120"
-    );
-    assert_eq!(
-        formatted("fib(n) := if(n <= 1, n, fib(n - 1) + fib(n - 2))\nfib(10) ="),
-        "55"
-    );
-    assert_eq!(
-        run_lines(&[
-            "fact(n) := if(n <= 1, 1, n * fact(n - 1))",
-            "fact(100000) ="
-        ]),
-        Err(ValueError::RecursionLimitExceeded {
-            name: "fact".into(),
-            limit: mathcrab_core::MAX_CALL_DEPTH
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            assert_eq!(
+                formatted("fact(n) := if(n <= 1, 1, n * fact(n - 1))\nfact(5) ="),
+                "120"
+            );
+            assert_eq!(
+                formatted("fib(n) := if(n <= 1, n, fib(n - 1) + fib(n - 2))\nfib(10) ="),
+                "55"
+            );
+            assert_eq!(
+                run_lines(&[
+                    "fact(n) := if(n <= 1, 1, n * fact(n - 1))",
+                    "fact(100000) ="
+                ]),
+                Err(ValueError::RecursionLimitExceeded {
+                    name: "fact".into(),
+                    limit: mathcrab_core::MAX_CALL_DEPTH
+                })
+            );
         })
-    );
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
