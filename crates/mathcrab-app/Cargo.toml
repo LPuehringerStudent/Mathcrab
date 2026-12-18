@@ -35,11 +35,13 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "x11",
 ] }
 egui = "0.38.1"
+krilla = { version = "0.8.2", default-features = false, features = ["simple-text"] }
 rfd = "0.18.0"
 directories = "6.0.0"
 
 [dev-dependencies]
 egui_kittest = "0.38.1"
+flate2 = "1.1.0"
 
 [lints]
 workspace = true
