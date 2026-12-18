@@ -327,10 +327,12 @@ pub enum RegionDisplayKind {
         /// M3 evaluation lifecycle state attached to the region.
         eval_state: RegionState,
     },
-    /// A plain text region.
+    /// A plain text region (plain multiline text; no inline math yet).
     Text {
         /// Exact text content including newlines.
         text: String,
+        /// Whether this text region is currently in edit mode.
+        editing: bool,
     },
 }
 
@@ -406,7 +408,7 @@ impl RegionDisplay {
                 }
                 label
             }
-            RegionDisplayKind::Text { text } => {
+            RegionDisplayKind::Text { text, .. } => {
                 format!("Text region {}: {}", self.id, text)
             }
         }
@@ -576,19 +578,9 @@ fn text_region_width(
 }
 
 fn wrapped_line_count(text: &str, width: f32, font_size: f32) -> usize {
-    let usable_width = (finite_positive(width) - 2.0 * REGION_PADDING).max(1.0);
-    let char_width = (finite_positive(font_size) * 0.55).max(0.5);
-    let chars_per_line = (usable_width / char_width).floor().max(1.0) as usize;
-    let mut lines = 0usize;
-    for raw in text.split('\n') {
-        let chars = raw.chars().count();
-        lines += if chars == 0 {
-            1
-        } else {
-            chars.div_ceil(chars_per_line)
-        };
-    }
-    lines.max(1)
+    crate::text_layout::wrap_text(text, finite_positive(width).max(1.0), font_size)
+        .len()
+        .max(1)
 }
 
 fn placeholder_math_layout() -> MathLayout {
@@ -604,6 +596,7 @@ fn math_region_size(
     parse_error: Option<&ParseDiagnostic>,
     editing: bool,
     style: &LayoutStyle,
+    explicit_size: Option<mathcrab_document::Size>,
 ) -> Size {
     let mut width = layout.content_width(style);
     if editing {
@@ -627,9 +620,11 @@ fn math_region_size(
         parse_error.is_some(),
         outcome.is_some(),
     );
+    let explicit_width = explicit_size.map_or(0.0, |size| finite_positive(size.width));
+    let explicit_height = explicit_size.map_or(0.0, |size| finite_positive(size.height));
     Size {
-        width: (width + 2.0 * REGION_PADDING).max(24.0),
-        height: (lines.total_height + 2.0 * REGION_PADDING).max(20.0),
+        width: (width.max(explicit_width) + 2.0 * REGION_PADDING).max(24.0),
+        height: (lines.total_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
     }
 }
 
@@ -664,7 +659,13 @@ pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Ve
                 };
                 specs.push(spec);
             }
-            RegionKind::Text(text) => specs.push(RegionSpec::text(region.id, text.clone())),
+            RegionKind::Text(text) => {
+                let source = editor
+                    .and_then(|editor| editor.region_text_source(region.id))
+                    .unwrap_or(text)
+                    .to_string();
+                specs.push(RegionSpec::text(region.id, source));
+            }
         }
     }
     specs
@@ -780,6 +781,7 @@ pub fn evaluate_worksheet_with_evaluations(
                     parse_error.as_ref(),
                     editing,
                     &style,
+                    worksheet.region_size(region.id),
                 );
                 displays.push(RegionDisplay {
                     id: region.id,
@@ -797,10 +799,16 @@ pub fn evaluate_worksheet_with_evaluations(
                 });
             }
             RegionKind::Text(text) => {
+                let display_text = editor
+                    .and_then(|editor| editor.region_text_source(region.id))
+                    .unwrap_or(text)
+                    .to_string();
+                let editing =
+                    editor.is_some_and(|editor| editor.active_region() == Some(region.id));
                 let width = text_region_width(worksheet, region.id, page, region.pos);
                 let explicit = worksheet.region_size(region.id);
                 let content_width = explicit.map_or(width, |size| finite_positive(size.width));
-                let lines = wrapped_line_count(text, content_width, TEXT_FONT_SIZE);
+                let lines = wrapped_line_count(&display_text, content_width, TEXT_FONT_SIZE);
                 let content_height = lines as f32 * TEXT_LINE_HEIGHT;
                 let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
                 let bounds = Size {
@@ -812,7 +820,10 @@ pub fn evaluate_worksheet_with_evaluations(
                     page,
                     pos: region.pos,
                     bounds,
-                    kind: RegionDisplayKind::Text { text: text.clone() },
+                    kind: RegionDisplayKind::Text {
+                        text: display_text,
+                        editing,
+                    },
                 });
             }
         }

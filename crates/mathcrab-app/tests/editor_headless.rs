@@ -356,11 +356,18 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
 fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     let mut harness = build_harness(app_with_sample());
 
-    // Text regions stay read-only in M2.
+    // M4: text regions are editable as plain multiline text.
     harness.get_by_label_contains("Text region 5:").click();
     harness.run();
     assert_eq!(harness.state().view_model().selected_region, Some(5));
     harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(5));
+    assert_eq!(
+        harness.state().editor().active_source(),
+        Some("Synthetic Mathcrab worksheet\nSecond line of notes")
+    );
+    harness.key_press(egui::Key::Escape);
     harness.run();
     assert_eq!(harness.state().editing_region(), None);
 
