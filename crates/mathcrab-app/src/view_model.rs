@@ -7,8 +7,10 @@
 use mathcrab_document::Worksheet;
 
 use crate::domain::{
-    PageLayout, RegionDisplay, evaluate_worksheet, evaluate_worksheet_with_editor, page_layouts,
+    PageLayout, RegionDisplay, evaluate_worksheet, evaluate_worksheet_with_editor,
+    evaluate_worksheet_with_engine, page_layouts,
 };
+use crate::recalc::{IncrementalEngine, RegionState};
 use crate::render_bridge::{Point, Rect};
 use crate::session::EditorSession;
 
@@ -33,6 +35,21 @@ pub struct WorksheetView {
     pub regions: Vec<RegionDisplay>,
 }
 
+/// Counts of math-region evaluation states for status bars and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EvalStateSummary {
+    /// Fresh successful regions.
+    pub ok: usize,
+    /// Stale cached regions.
+    pub stale: usize,
+    /// Pending regions without a result.
+    pub pending: usize,
+    /// Evaluation/parse error regions.
+    pub errors: usize,
+    /// Empty or not-run math regions.
+    pub empty: usize,
+}
+
 impl WorksheetView {
     /// Build a display model from a worksheet.
     pub fn from_worksheet(worksheet: &Worksheet) -> Self {
@@ -48,6 +65,39 @@ impl WorksheetView {
             pages: page_layouts(&worksheet.pages),
             regions: evaluate_worksheet_with_editor(worksheet, editor),
         }
+    }
+
+    /// Build a display model from a persistent incremental evaluation engine.
+    ///
+    /// The engine is synced against the worksheet/editor first and its cached
+    /// outcomes are rendered, preserving unchanged independent region caches.
+    pub fn from_worksheet_with_engine(
+        worksheet: &Worksheet,
+        editor: &EditorSession,
+        engine: &mut IncrementalEngine,
+    ) -> Self {
+        Self {
+            pages: page_layouts(&worksheet.pages),
+            regions: evaluate_worksheet_with_engine(worksheet, editor, engine),
+        }
+    }
+
+    /// Count region evaluation states for status/accessibility summaries.
+    pub fn state_summary(&self) -> EvalStateSummary {
+        let mut summary = EvalStateSummary::default();
+        for region in &self.regions {
+            if matches!(region.kind, crate::domain::RegionDisplayKind::Text { .. }) {
+                continue;
+            }
+            match region.eval_state() {
+                RegionState::Ok => summary.ok += 1,
+                RegionState::Stale => summary.stale += 1,
+                RegionState::Pending => summary.pending += 1,
+                RegionState::Error => summary.errors += 1,
+                RegionState::Empty | RegionState::NotRun => summary.empty += 1,
+            }
+        }
+        summary
     }
 
     /// Origin of a page in stacked worksheet coordinates.

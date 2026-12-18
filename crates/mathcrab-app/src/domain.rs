@@ -4,14 +4,16 @@
 //! [`Document`] wraps `mathcrab_document::Worksheet` and derived region
 //! presentation data is rebuilt by [`evaluate_worksheet`].
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use mathcrab_core::{Environment, Expr, FormatOptions, Statement, Value, format_value};
+use mathcrab_core::{EvalError, Expr, FormatOptions, Statement, Value, format_value};
 use mathcrab_document::{McrabError, Page, Position, RegionKind, Worksheet, read_mcrab_path};
 use mathcrab_render::{LayoutBox, LayoutStyle, layout, to_text};
 
+use crate::dependency::RegionId;
+use crate::recalc::{IncrementalEngine, RegionEvaluation, RegionSpec, RegionState, full_recompute};
 use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
 
@@ -152,13 +154,16 @@ pub enum EvalOutcome {
     Value(String),
     /// An evaluation error diagnostic.
     Error(String),
-    /// A previous result retained while current source has a parse error.
+    /// A previous result retained while current source has a parse error or
+    /// while recalculation is pending/stale.
     Stale {
         /// Last formatted value or error text.
         text: String,
         /// Whether the retained text was an error.
         was_error: bool,
     },
+    /// Recalculation is queued/in flight and no previous result exists.
+    Pending,
 }
 
 impl EvalOutcome {
@@ -166,6 +171,7 @@ impl EvalOutcome {
     pub fn text(&self) -> &str {
         match self {
             Self::Value(text) | Self::Error(text) | Self::Stale { text, .. } => text,
+            Self::Pending => "pending",
         }
     }
 
@@ -177,6 +183,11 @@ impl EvalOutcome {
     /// True when the outcome is a stale previous result.
     pub fn is_stale(&self) -> bool {
         matches!(self, Self::Stale { .. })
+    }
+
+    /// True when recalculation is pending with no prior result.
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
     }
 
     /// Whether the retained stale text originally came from an error.
@@ -197,6 +208,7 @@ impl EvalOutcome {
             Self::Value(text) => format!("= {text}"),
             Self::Error(text) => text.clone(),
             Self::Stale { text, .. } => format!("stale: {text}"),
+            Self::Pending => "pending".to_string(),
         }
     }
 
@@ -211,6 +223,7 @@ impl EvalOutcome {
                 was_error: true,
             },
             stale @ Self::Stale { .. } => stale,
+            Self::Pending => Self::Pending,
         }
     }
 }
@@ -304,13 +317,15 @@ pub enum RegionDisplayKind {
         source: String,
         /// Structured layout data.
         layout: MathLayout,
-        /// Evaluation result, error or stale previous result; absent for
+        /// Evaluation result, error, stale or pending state; absent for
         /// successful definitions and empty regions.
         outcome: Option<EvalOutcome>,
         /// Inline parser diagnostic when source is currently invalid.
         parse_error: Option<ParseDiagnostic>,
         /// Whether this math region is currently in edit mode.
         editing: bool,
+        /// M3 evaluation lifecycle state attached to the region.
+        eval_state: RegionState,
     },
     /// A plain text region.
     Text {
@@ -351,6 +366,7 @@ impl RegionDisplay {
                 source,
                 outcome,
                 parse_error,
+                eval_state,
                 ..
             } => {
                 let mut label = if source.trim().is_empty() {
@@ -366,16 +382,41 @@ impl RegionDisplay {
                         EvalOutcome::Stale { text, .. } => {
                             label.push_str(&format!(" (stale: {text})"));
                         }
+                        EvalOutcome::Pending => {
+                            label.push_str(" (pending)");
+                        }
                         EvalOutcome::Value(_) | EvalOutcome::Error(_) => {
                             label.push_str(&format!(" = {}", outcome.text()));
                         }
                     }
+                }
+                if *eval_state == RegionState::Stale
+                    && !outcome.as_ref().is_some_and(EvalOutcome::is_stale)
+                {
+                    label.push_str(" (stale)");
+                } else if *eval_state == RegionState::Pending
+                    && !outcome.as_ref().is_some_and(EvalOutcome::is_pending)
+                {
+                    label.push_str(" (pending)");
+                } else if *eval_state == RegionState::Error
+                    && parse_error.is_none()
+                    && !outcome.as_ref().is_some_and(EvalOutcome::is_error)
+                {
+                    label.push_str(" (error)");
                 }
                 label
             }
             RegionDisplayKind::Text { text } => {
                 format!("Text region {}: {}", self.id, text)
             }
+        }
+    }
+
+    /// M3 evaluation lifecycle state for math regions.
+    pub fn eval_state(&self) -> RegionState {
+        match &self.kind {
+            RegionDisplayKind::Math { eval_state, .. } => *eval_state,
+            RegionDisplayKind::Text { .. } => RegionState::Empty,
         }
     }
 
@@ -471,20 +512,47 @@ fn format_options(worksheet: &Worksheet) -> FormatOptions {
     }
 }
 
-fn evaluate_math_statement(
-    env: &mut Environment,
-    statement: &Statement,
+fn base_outcome(
+    shows_result: bool,
+    result: &Result<Value, EvalError>,
     opts: &FormatOptions,
 ) -> Option<EvalOutcome> {
-    let shows_result = matches!(statement, Statement::Evaluate(_));
-    match env.exec(statement) {
-        Ok(value) => match &value {
+    match result {
+        Ok(value) => match value {
             Value::Error(error) => Some(EvalOutcome::Error(format!("error: {error}"))),
             Value::Undefined => Some(EvalOutcome::Value("undefined".to_string())),
-            _ if shows_result => Some(EvalOutcome::Value(format_value(&value, opts))),
+            _ if shows_result => Some(EvalOutcome::Value(format_value(value, opts))),
             _ => None,
         },
         Err(error) => Some(EvalOutcome::Error(format!("error: {error}"))),
+    }
+}
+
+fn outcome_from_evaluation(
+    shows_result: bool,
+    evaluation: Option<&RegionEvaluation>,
+    opts: &FormatOptions,
+) -> Option<EvalOutcome> {
+    let evaluation = evaluation?;
+    match evaluation.state {
+        RegionState::Empty | RegionState::NotRun => None,
+        RegionState::Pending => match &evaluation.result {
+            Some(result) => base_outcome(shows_result, result, opts).map(EvalOutcome::into_stale),
+            None => Some(EvalOutcome::Pending),
+        },
+        RegionState::Stale => evaluation
+            .result
+            .as_ref()
+            .and_then(|result| base_outcome(shows_result, result, opts))
+            .map(EvalOutcome::into_stale),
+        RegionState::Ok => evaluation
+            .result
+            .as_ref()
+            .and_then(|result| base_outcome(shows_result, result, opts)),
+        RegionState::Error => evaluation
+            .result
+            .as_ref()
+            .and_then(|result| base_outcome(shows_result, result, opts)),
     }
 }
 
@@ -565,6 +633,43 @@ fn math_region_size(
     }
 }
 
+/// Build normalized engine specs from a worksheet in reading order.
+///
+/// When an [`EditorSession`] is supplied, its live linear sources and parse
+/// states take precedence over the persisted worksheet AST. Parse-invalid
+/// sources retain the session's last valid statement as effective AST while
+/// marking the spec stale; empty math sources produce no statement.
+pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Vec<RegionSpec> {
+    let mut specs = Vec::with_capacity(worksheet.regions().len());
+    for region in worksheet.in_reading_order() {
+        match &region.kind {
+            RegionKind::Math(statement) => {
+                let spec = if let Some(editor) = editor
+                    && let Some(parse_state) = editor.region_parse_state(region.id)
+                {
+                    let source = editor.region_source(region.id).unwrap_or_default();
+                    match parse_state {
+                        ParseState::Empty => RegionSpec::empty_math(region.id, source),
+                        ParseState::Valid(parsed) => {
+                            RegionSpec::math(region.id, source, parsed.clone())
+                        }
+                        ParseState::Invalid(_) => RegionSpec::invalid_math(
+                            region.id,
+                            source,
+                            editor.region_last_valid_statement(region.id).cloned(),
+                        ),
+                    }
+                } else {
+                    RegionSpec::math(region.id, to_text(statement), statement.clone())
+                };
+                specs.push(spec);
+            }
+            RegionKind::Text(text) => specs.push(RegionSpec::text(region.id, text.clone())),
+        }
+    }
+    specs
+}
+
 /// Evaluate all regions of a worksheet in reading order and build display data.
 ///
 /// Definitions and evaluated expressions share one `mathcrab_core::Environment`
@@ -572,7 +677,9 @@ fn math_region_size(
 /// worksheet semantics. Parse/evaluation failures attach to the affected
 /// region only and never abort the pass.
 pub fn evaluate_worksheet(worksheet: &Worksheet) -> Vec<RegionDisplay> {
-    evaluate_worksheet_impl(worksheet, None)
+    let specs = region_specs(worksheet, None);
+    let evaluations = full_recompute(&specs);
+    evaluate_worksheet_with_evaluations(worksheet, None, &evaluations)
 }
 
 /// Evaluate a worksheet using an [`EditorSession`]'s live math sources.
@@ -585,70 +692,87 @@ pub fn evaluate_worksheet_with_editor(
     worksheet: &Worksheet,
     editor: &EditorSession,
 ) -> Vec<RegionDisplay> {
-    evaluate_worksheet_impl(worksheet, Some(editor))
+    let specs = region_specs(worksheet, Some(editor));
+    let evaluations = full_recompute(&specs);
+    evaluate_worksheet_with_evaluations(worksheet, Some(editor), &evaluations)
 }
 
-fn evaluate_worksheet_impl(
+/// Sync a persistent [`IncrementalEngine`] against the worksheet/editor and
+/// build display data from its cached evaluations.
+pub fn evaluate_worksheet_with_engine(
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+    engine: &mut IncrementalEngine,
+) -> Vec<RegionDisplay> {
+    let specs = region_specs(worksheet, Some(editor));
+    engine.sync(&specs);
+    let evaluations = engine.evaluations_snapshot();
+    evaluate_worksheet_with_evaluations(worksheet, Some(editor), &evaluations)
+}
+
+/// Build display data from precomputed engine evaluations.
+///
+/// Missing region evaluations are treated as `NotRun`; no evaluation is
+/// performed here, so callers can render staged pending/stale states.
+pub fn evaluate_worksheet_with_evaluations(
     worksheet: &Worksheet,
     editor: Option<&EditorSession>,
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
 ) -> Vec<RegionDisplay> {
     let style = layout_style();
     let opts = format_options(worksheet);
-    let mut env = Environment::new();
-    let mut outcomes: HashMap<u64, Option<EvalOutcome>> = HashMap::new();
-
-    for region in worksheet.in_reading_order() {
-        if let RegionKind::Math(statement) = &region.kind {
-            let outcome = match editor {
-                Some(editor) => match editor.region_parse_state(region.id) {
-                    Some(ParseState::Empty) => None,
-                    Some(ParseState::Valid(parsed)) => {
-                        evaluate_math_statement(&mut env, parsed, &opts)
-                    }
-                    Some(ParseState::Invalid(_)) => editor
-                        .region_last_valid_statement(region.id)
-                        .and_then(|last| evaluate_math_statement(&mut env, last, &opts))
-                        .map(EvalOutcome::into_stale),
-                    None => evaluate_math_statement(&mut env, statement, &opts),
-                },
-                None => evaluate_math_statement(&mut env, statement, &opts),
-            };
-            outcomes.insert(region.id, outcome);
-        }
-    }
 
     let mut displays = Vec::with_capacity(worksheet.regions().len());
     for region in worksheet.regions() {
         let page = worksheet.region_page(region.id).unwrap_or(0);
         match &region.kind {
             RegionKind::Math(statement) => {
-                let (source, layout, parse_error, editing, outcome) = if let Some(editor) = editor {
-                    let source = editor
-                        .region_source(region.id)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| to_text(statement));
-                    let parse_state = editor.region_parse_state(region.id);
-                    let parse_error = parse_state.and_then(ParseState::diagnostic).cloned();
-                    let editing = editor.active_region() == Some(region.id);
-                    let layout = match parse_state {
-                        Some(ParseState::Empty) => placeholder_math_layout(),
-                        Some(ParseState::Valid(parsed)) => math_layout(parsed),
-                        Some(ParseState::Invalid(_)) => {
-                            let last = editor
-                                .region_last_valid_statement(region.id)
-                                .unwrap_or(statement);
-                            math_layout(last)
-                        }
-                        None => math_layout(statement),
+                let evaluation = evaluations.get(&region.id);
+                let eval_state = evaluation.map_or(RegionState::NotRun, |item| item.state);
+                let (source, layout, parse_error, editing, shows_result) =
+                    if let Some(editor) = editor {
+                        let source = editor
+                            .region_source(region.id)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| to_text(statement));
+                        let parse_state = editor.region_parse_state(region.id);
+                        let parse_error = parse_state.and_then(ParseState::diagnostic).cloned();
+                        let editing = editor.active_region() == Some(region.id);
+                        let shows_result = match parse_state {
+                            Some(ParseState::Empty) => false,
+                            Some(ParseState::Valid(parsed)) => {
+                                matches!(parsed, Statement::Evaluate(_))
+                            }
+                            Some(ParseState::Invalid(_)) => matches!(
+                                editor.region_last_valid_statement(region.id),
+                                Some(Statement::Evaluate(_))
+                            ),
+                            None => matches!(statement, Statement::Evaluate(_)),
+                        };
+                        let layout = match parse_state {
+                            Some(ParseState::Empty) => placeholder_math_layout(),
+                            Some(ParseState::Valid(parsed)) => math_layout(parsed),
+                            Some(ParseState::Invalid(_)) => {
+                                let last = editor
+                                    .region_last_valid_statement(region.id)
+                                    .unwrap_or(statement);
+                                math_layout(last)
+                            }
+                            None => math_layout(statement),
+                        };
+                        (source, layout, parse_error, editing, shows_result)
+                    } else {
+                        let source = to_text(statement);
+                        let layout = math_layout(statement);
+                        (
+                            source,
+                            layout,
+                            None,
+                            false,
+                            matches!(statement, Statement::Evaluate(_)),
+                        )
                     };
-                    let outcome = outcomes.remove(&region.id).flatten();
-                    (source, layout, parse_error, editing, outcome)
-                } else {
-                    let source = to_text(statement);
-                    let layout = math_layout(statement);
-                    let outcome = outcomes.remove(&region.id).flatten();
-                    (source, layout, None, false, outcome)
-                };
+                let outcome = outcome_from_evaluation(shows_result, evaluation, &opts);
                 let bounds = math_region_size(
                     &layout,
                     &source,
@@ -668,6 +792,7 @@ fn evaluate_worksheet_impl(
                         outcome,
                         parse_error,
                         editing,
+                        eval_state,
                     },
                 });
             }
