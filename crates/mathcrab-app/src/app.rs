@@ -38,6 +38,7 @@ use crate::layout_map::MathGeometry;
 use crate::prefs::{
     Preferences, ThemePreference, default_preferences_path, load_preferences, save_preferences,
 };
+use crate::recalc::IncrementalEngine;
 use crate::render_bridge::{DrawOp, Point, Rect as DocRect, math_layout_to_draw_ops};
 use crate::session::EditorSession;
 use crate::startup::StartupOptions;
@@ -89,6 +90,7 @@ pub struct MathcrabApp {
     last_title: String,
     last_canvas_size: Vec2,
     editor: EditorSession,
+    evaluator: IncrementalEngine,
     last_sheet_revision: u64,
     last_sheet_active: Option<u64>,
     active_geometry: Option<ActiveGeometry>,
@@ -108,7 +110,9 @@ impl MathcrabApp {
             .map_or_else(Preferences::default, load_preferences);
         let blank = Document::new_blank();
         let editor = EditorSession::from_worksheet(&blank.worksheet);
-        let sheet = WorksheetView::from_worksheet_with_editor(&blank.worksheet, &editor);
+        let mut evaluator = IncrementalEngine::new();
+        let sheet =
+            WorksheetView::from_worksheet_with_engine(&blank.worksheet, &editor, &mut evaluator);
         let mut app = Self {
             document: blank,
             sheet,
@@ -119,6 +123,7 @@ impl MathcrabApp {
             last_title: String::new(),
             last_canvas_size: Vec2::new(800.0, 600.0),
             editor,
+            evaluator,
             last_sheet_revision: 0,
             last_sheet_active: None,
             active_geometry: None,
@@ -162,6 +167,11 @@ impl MathcrabApp {
         self.editor.active_region()
     }
 
+    /// Persistent incremental evaluation engine for the open document.
+    pub fn evaluator(&self) -> &IncrementalEngine {
+        &self.evaluator
+    }
+
     /// Current preferences.
     pub fn preferences(&self) -> &Preferences {
         &self.preferences
@@ -182,9 +192,11 @@ impl MathcrabApp {
             Ok(document) => {
                 self.document = document;
                 self.editor.reset_for_worksheet(&self.document.worksheet);
-                self.sheet = WorksheetView::from_worksheet_with_editor(
+                self.evaluator.reset();
+                self.sheet = WorksheetView::from_worksheet_with_engine(
                     &self.document.worksheet,
                     &self.editor,
+                    &mut self.evaluator,
                 );
                 self.model.selected_region = None;
                 self.model.view = ViewState::new(self.preferences.zoom, DEFAULT_PAN);
@@ -226,8 +238,12 @@ impl MathcrabApp {
     pub fn new_blank(&mut self) {
         self.document = Document::new_blank();
         self.editor.reset_for_worksheet(&self.document.worksheet);
-        self.sheet =
-            WorksheetView::from_worksheet_with_editor(&self.document.worksheet, &self.editor);
+        self.evaluator.reset();
+        self.sheet = WorksheetView::from_worksheet_with_engine(
+            &self.document.worksheet,
+            &self.editor,
+            &mut self.evaluator,
+        );
         self.model.selected_region = None;
         self.model.view = ViewState::new(self.preferences.zoom, DEFAULT_PAN);
         self.status_error = None;
@@ -273,8 +289,11 @@ impl MathcrabApp {
         }
         self.last_sheet_revision = revision;
         self.last_sheet_active = active;
-        self.sheet =
-            WorksheetView::from_worksheet_with_editor(&self.document.worksheet, &self.editor);
+        self.sheet = WorksheetView::from_worksheet_with_engine(
+            &self.document.worksheet,
+            &self.editor,
+            &mut self.evaluator,
+        );
         if self.editor.dirty() {
             self.document.mark_dirty();
         }
@@ -300,6 +319,7 @@ impl MathcrabApp {
             outcome,
             parse_error,
             editing,
+            ..
         } = &region.kind
         else {
             return;
@@ -497,6 +517,11 @@ impl MathcrabApp {
         let selected = self.model.selected_region;
         let active_region = self.editor.active_region();
         let zoom = self.model.view.zoom();
+        let state_summary = self.sheet.state_summary();
+        let eval_status = format!(
+            "{} ok · {} stale · {} pending · {} error(s)",
+            state_summary.ok, state_summary.stale, state_summary.pending, state_summary.errors
+        );
 
         egui::Panel::bottom("mathcrab_status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -507,14 +532,14 @@ impl MathcrabApp {
                     }
                 } else if let Some(region_id) = active_region {
                     ui.label(format!(
-                        "{document_name} · {region_count} region(s) · Editing region {region_id} (Esc to finish) · {:.0}%",
+                        "{document_name} · {region_count} region(s) · Editing region {region_id} (Esc to finish) · {eval_status} · {:.0}%",
                         zoom * 100.0
                     ));
                 } else {
                     let selection = selected
                         .map_or_else(|| "No selection".to_string(), |id| format!("Region {id}"));
                     ui.label(format!(
-                        "{document_name} · {region_count} region(s) · {selection} · {:.0}%",
+                        "{document_name} · {region_count} region(s) · {selection} · {eval_status} · {:.0}%",
                         zoom * 100.0
                     ));
                 }
@@ -1044,6 +1069,7 @@ impl MathcrabApp {
                 outcome,
                 parse_error,
                 editing,
+                ..
             } => {
                 let page_origin = self.sheet.page_origin(region.page);
                 let content_origin = Point {
@@ -1229,6 +1255,8 @@ impl MathcrabApp {
                     );
                     let color = if outcome.is_error() {
                         palette.error
+                    } else if outcome.is_pending() {
+                        palette.pending
                     } else if outcome.is_stale() {
                         palette.stale
                     } else {
@@ -1281,6 +1309,7 @@ struct Palette {
     caret: Color32,
     result: Color32,
     stale: Color32,
+    pending: Color32,
     error: Color32,
 }
 
@@ -1301,6 +1330,7 @@ impl Palette {
                 caret: Color32::from_rgb(20, 90, 200),
                 result: Color32::from_rgb(30, 100, 180),
                 stale: Color32::from_rgb(170, 110, 20),
+                pending: Color32::from_rgb(110, 90, 170),
                 error: Color32::from_rgb(190, 40, 40),
             }
         } else {
@@ -1318,6 +1348,7 @@ impl Palette {
                 caret: Color32::from_rgb(30, 90, 200),
                 result: Color32::from_rgb(20, 90, 170),
                 stale: Color32::from_rgb(160, 100, 20),
+                pending: Color32::from_rgb(100, 80, 160),
                 error: Color32::from_rgb(180, 30, 30),
             }
         }
