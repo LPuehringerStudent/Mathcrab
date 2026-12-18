@@ -36,6 +36,17 @@ fn run(src: &str) -> bool {
 }
 
 fn main() -> ExitCode {
+    // Deep user-function recursion at the RFC limit needs a larger stack in
+    // debug builds; the Windows main thread defaults to a small stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_cli)
+        .expect("spawn CLI thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn run_cli() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let src = match args.as_slice() {
         [flag, expr] if flag == "-e" => expr.clone(),
