@@ -1740,6 +1740,7 @@ dependencies = [
  "egui_kittest",
  "mathcrab-core",
  "mathcrab-document",
+ "mathcrab-parser",
  "mathcrab-render",
  "rfd",
 ]
