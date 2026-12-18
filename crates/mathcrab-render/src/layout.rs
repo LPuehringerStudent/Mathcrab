@@ -149,8 +149,10 @@ impl LayoutStyle {
 /// - `sqrt(x)` becomes a [`Radical`] without an index; all other calls,
 ///   including nested calls, become a [`Row`] of name, parentheses and
 ///   comma-separated arguments;
-/// - the current core AST has no matrix expression, so [`layout`] never emits
-///   [`Matrix`]; use [`layout_matrix`] to lay out a grid directly.
+/// - newer literal/operator/array AST variants (booleans, strings, affine
+///   quantities, comparisons, logical operators, vectors, matrices, ranges and
+///   indexing) fall back to a single [`Text`] box produced by
+///   [`crate::to_text`]; use [`layout_matrix`] to lay out a grid directly.
 pub fn layout(expr: &Expr, style: &LayoutStyle) -> LayoutBox {
     layout_with_shaper(expr, style, &DeterministicShaper::default())
 }
@@ -300,7 +302,11 @@ fn layout_expr(
         | Expr::AffineQuantity { .. }
         | Expr::Not(_)
         | Expr::Compare { .. }
-        | Expr::Logical { .. } => text_box(
+        | Expr::Logical { .. }
+        | Expr::Vector(_)
+        | Expr::Matrix { .. }
+        | Expr::Range { .. }
+        | Expr::Index { .. } => text_box(
             crate::to_text(expr),
             style.font_size,
             TextStyle::NORMAL,
@@ -369,7 +375,10 @@ fn precedence(expr: &Expr) -> u8 {
         | Expr::Bool(_)
         | Expr::String(_)
         | Expr::AffineQuantity { .. }
-        | Expr::Not(_) => 5,
+        | Expr::Not(_)
+        | Expr::Vector(_)
+        | Expr::Matrix { .. }
+        | Expr::Index { .. } => 5,
         Expr::Binary { op: BinOp::Pow, .. } => 4,
         Expr::Neg(_) => 3,
         Expr::Binary {
@@ -381,7 +390,8 @@ fn precedence(expr: &Expr) -> u8 {
             ..
         }
         | Expr::Compare { .. }
-        | Expr::Logical { .. } => 1,
+        | Expr::Logical { .. }
+        | Expr::Range { .. } => 1,
     }
 }
 
@@ -416,14 +426,21 @@ fn needs_parens(child: &Expr, parent: BinOp, side: Side) -> bool {
 fn needs_neg_parens(child: &Expr) -> bool {
     match child {
         Expr::Binary { op: BinOp::Pow, .. } => false,
-        Expr::Binary { .. } | Expr::Neg(_) | Expr::Compare { .. } | Expr::Logical { .. } => true,
+        Expr::Binary { .. }
+        | Expr::Neg(_)
+        | Expr::Compare { .. }
+        | Expr::Logical { .. }
+        | Expr::Range { .. } => true,
         Expr::Number(_)
         | Expr::Ident(_)
         | Expr::Call { .. }
         | Expr::Bool(_)
         | Expr::String(_)
         | Expr::AffineQuantity { .. }
-        | Expr::Not(_) => false,
+        | Expr::Not(_)
+        | Expr::Vector(_)
+        | Expr::Matrix { .. }
+        | Expr::Index { .. } => false,
     }
 }
 

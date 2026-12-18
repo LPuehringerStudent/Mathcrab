@@ -24,7 +24,9 @@
 //! - Expressions are tagged with `kind`: `number`, `bool`, `string`,
 //!   `affine_quantity`, `ident`, `neg`, `not`, `binary` (`op` one of `add`,
 //!   `sub`, `mul`, `div`, `pow`), `compare` (`op` one of `eq`, `ne`, `lt`,
-//!   `le`, `gt`, `ge`), `logical` (`op` one of `and`, `or`), and `call`:
+//!   `le`, `gt`, `ge`), `logical` (`op` one of `and`, `or`), `vector`
+//!   (`items`), `matrix` (`rows`, `cols`, `data`), `range` (`start`, optional
+//!   `next`, `end`), `index` (`target`, `indices`), and `call`:
 //!   `{"kind":"call","name":...,"args":[...]}`.
 //! - Text regions preserve the exact UTF-8 string, including newlines,
 //!   quotes, backslashes and non-ASCII characters. No trimming is performed.
@@ -891,6 +893,24 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
     }
 }
 
+fn parse_expr_list(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+    depth: usize,
+) -> Result<Vec<Expr>, McrabError> {
+    let list_path = child_path(path, key);
+    let value = require_field(object, key, path)?;
+    let array = value
+        .as_array()
+        .ok_or_else(|| validation(&list_path, "expected an array of expressions"))?;
+    let mut items = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        items.push(parse_expr(item, &index_path(&list_path, index), depth + 1)?);
+    }
+    Ok(items)
+}
+
 fn parse_expr(value: &Value, path: &str, depth: usize) -> Result<Expr, McrabError> {
     if depth > MAX_AST_DEPTH {
         return Err(validation(
@@ -1066,6 +1086,87 @@ fn parse_expr(value: &Value, path: &str, depth: usize) -> Result<Expr, McrabErro
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
+            })
+        }
+        "vector" => {
+            check_unknown_fields(object, &["kind", "items"], path)?;
+            let items = parse_expr_list(object, "items", path, depth)?;
+            Ok(Expr::Vector(items))
+        }
+        "matrix" => {
+            check_unknown_fields(object, &["kind", "rows", "cols", "data"], path)?;
+            let rows_path = child_path(path, "rows");
+            let rows = usize::try_from(require_u64(object, "rows", path)?)
+                .map_err(|_| validation(&rows_path, "row count does not fit in usize"))?;
+            let cols_path = child_path(path, "cols");
+            let cols = usize::try_from(require_u64(object, "cols", path)?)
+                .map_err(|_| validation(&cols_path, "column count does not fit in usize"))?;
+            if rows == 0 || cols == 0 {
+                return Err(validation(
+                    if rows == 0 { rows_path } else { cols_path },
+                    "matrix dimensions must be non-zero",
+                ));
+            }
+            let expected = rows.checked_mul(cols).ok_or_else(|| {
+                validation(child_path(path, "data"), "matrix dimensions overflow")
+            })?;
+            let data = parse_expr_list(object, "data", path, depth)?;
+            if data.len() != expected {
+                return Err(validation(
+                    child_path(path, "data"),
+                    format!(
+                        "matrix data length {} does not match {}x{}",
+                        data.len(),
+                        rows,
+                        cols
+                    ),
+                ));
+            }
+            Ok(Expr::Matrix { rows, cols, data })
+        }
+        "range" => {
+            check_unknown_fields(object, &["kind", "start", "next", "end"], path)?;
+            let start = parse_expr(
+                require_field(object, "start", path)?,
+                &child_path(path, "start"),
+                depth + 1,
+            )?;
+            let next = match object.get("next") {
+                Some(value) => Some(Box::new(parse_expr(
+                    value,
+                    &child_path(path, "next"),
+                    depth + 1,
+                )?)),
+                None => None,
+            };
+            let end = parse_expr(
+                require_field(object, "end", path)?,
+                &child_path(path, "end"),
+                depth + 1,
+            )?;
+            Ok(Expr::Range {
+                start: Box::new(start),
+                next,
+                end: Box::new(end),
+            })
+        }
+        "index" => {
+            check_unknown_fields(object, &["kind", "target", "indices"], path)?;
+            let target = parse_expr(
+                require_field(object, "target", path)?,
+                &child_path(path, "target"),
+                depth + 1,
+            )?;
+            let indices = parse_expr_list(object, "indices", path, depth)?;
+            if indices.is_empty() {
+                return Err(validation(
+                    child_path(path, "indices"),
+                    "index requires at least one index expression",
+                ));
+            }
+            Ok(Expr::Index {
+                target: Box::new(target),
+                indices,
             })
         }
         "call" => {
@@ -1687,6 +1788,125 @@ impl CanonicalWriter {
                 )?;
                 self.out.push('\n');
             }
+            Expr::Vector(items) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"vector\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"items\": ");
+                self.write_expr_list(
+                    items,
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    &child_path(path, "items"),
+                )?;
+                self.out.push('\n');
+            }
+            Expr::Matrix { rows, cols, data } => {
+                if *rows == 0 || *cols == 0 {
+                    return Err(validation(path, "matrix dimensions must be non-zero"));
+                }
+                let expected = rows.checked_mul(*cols).ok_or_else(|| {
+                    validation(child_path(path, "data"), "matrix dimensions overflow")
+                })?;
+                if data.len() != expected {
+                    return Err(validation(
+                        child_path(path, "data"),
+                        format!(
+                            "matrix data length {} does not match {}x{}",
+                            data.len(),
+                            rows,
+                            cols
+                        ),
+                    ));
+                }
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"matrix\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"rows\": ");
+                self.out.push_str(&rows.to_string());
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"cols\": ");
+                self.out.push_str(&cols.to_string());
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"data\": ");
+                self.write_expr_list(
+                    data,
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    &child_path(path, "data"),
+                )?;
+                self.out.push('\n');
+            }
+            Expr::Range { start, next, end } => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"range\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"start\": ");
+                self.write_expr(
+                    start,
+                    field_indent,
+                    json_depth + 1,
+                    ast_depth + 1,
+                    &child_path(path, "start"),
+                )?;
+                self.out.push_str(",\n");
+                if let Some(next) = next {
+                    self.push_indent(field_indent);
+                    self.out.push_str("\"next\": ");
+                    self.write_expr(
+                        next,
+                        field_indent,
+                        json_depth + 1,
+                        ast_depth + 1,
+                        &child_path(path, "next"),
+                    )?;
+                    self.out.push_str(",\n");
+                }
+                self.push_indent(field_indent);
+                self.out.push_str("\"end\": ");
+                self.write_expr(
+                    end,
+                    field_indent,
+                    json_depth + 1,
+                    ast_depth + 1,
+                    &child_path(path, "end"),
+                )?;
+                self.out.push('\n');
+            }
+            Expr::Index { target, indices } => {
+                if indices.is_empty() {
+                    return Err(validation(
+                        child_path(path, "indices"),
+                        "index requires at least one index expression",
+                    ));
+                }
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"index\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"target\": ");
+                self.write_expr(
+                    target,
+                    field_indent,
+                    json_depth + 1,
+                    ast_depth + 1,
+                    &child_path(path, "target"),
+                )?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"indices\": ");
+                self.write_expr_list(
+                    indices,
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    &child_path(path, "indices"),
+                )?;
+                self.out.push('\n');
+            }
             Expr::Call { name, args } => {
                 validate_identifier(name, &child_path(path, "name"))?;
                 self.push_indent(field_indent);
@@ -1761,6 +1981,40 @@ impl CanonicalWriter {
         }
         self.push_indent(indent);
         self.out.push('}');
+        Ok(())
+    }
+
+    fn write_expr_list(
+        &mut self,
+        items: &[Expr],
+        indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        let list_depth = json_depth + 1;
+        check_json_depth(list_depth, path)?;
+        if items.is_empty() {
+            self.out.push_str("[]");
+            return Ok(());
+        }
+        self.out.push_str("[\n");
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                self.out.push_str(",\n");
+            }
+            self.push_indent(indent + 1);
+            self.write_expr(
+                item,
+                indent + 1,
+                json_depth + 2,
+                ast_depth + 1,
+                &index_path(path, index),
+            )?;
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push(']');
         Ok(())
     }
 

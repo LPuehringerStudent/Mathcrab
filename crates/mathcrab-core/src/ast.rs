@@ -56,6 +56,33 @@ pub enum Expr {
         /// Right operand.
         rhs: Box<Expr>,
     },
+    /// One-dimensional vector literal such as `[a, b, c]`.
+    Vector(Vec<Expr>),
+    /// Two-dimensional row-major matrix literal such as `[a, b; c, d]`.
+    Matrix {
+        /// Number of rows; non-zero for parsed literals.
+        rows: usize,
+        /// Number of columns; non-zero for parsed literals.
+        cols: usize,
+        /// Row-major scalar element expressions, length `rows * cols`.
+        data: Vec<Expr>,
+    },
+    /// Inclusive range expression `start..end` or `start, next .. end`.
+    Range {
+        /// Inclusive first value.
+        start: Box<Expr>,
+        /// Optional second value; when present the step is `next - start`.
+        next: Option<Box<Expr>>,
+        /// Inclusive last value.
+        end: Box<Expr>,
+    },
+    /// Array or range indexing such as `v[i]` or `A[i, j]` (zero-based).
+    Index {
+        /// Indexed expression.
+        target: Box<Expr>,
+        /// Index expressions in source order (one for vectors/ranges, two for matrices).
+        indices: Vec<Expr>,
+    },
 }
 
 /// Arithmetic binary operators.

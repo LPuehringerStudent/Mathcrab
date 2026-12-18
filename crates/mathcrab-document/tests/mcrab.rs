@@ -762,7 +762,7 @@ fn rejects_unknown_fields_and_reserved_tags_with_paths() {
         "page": 0,
         "position": {"x": 1.0, "y": 2.0},
         "kind": "math",
-        "statement": {"kind": "evaluate", "expr": {"kind": "matrix", "rows": []}}
+        "statement": {"kind": "evaluate", "expr": {"kind": "tensor", "items": []}}
     }]);
     expect_unsupported_feature(
         parse_value(&doc).unwrap_err(),
@@ -1491,4 +1491,193 @@ fn rejects_malformed_wp09_expression_nodes() {
         parse_value(&doc).unwrap_err(),
         "regions[0].statement.expr.op",
     );
+}
+
+#[test]
+fn round_trips_vectors_matrices_ranges_and_index_ast_nodes() {
+    let mut worksheet = Worksheet::new("WP-10 AST variants");
+    let vector = Expr::Vector(vec![
+        Expr::Number(1.0),
+        Expr::Ident("m".to_string()),
+        Expr::Number(25.0),
+    ]);
+    let matrix = Expr::Matrix {
+        rows: 2,
+        cols: 2,
+        data: vec![
+            Expr::Number(1.0),
+            Expr::Number(2.0),
+            Expr::Number(3.0),
+            Expr::Number(4.0),
+        ],
+    };
+    let range = Expr::Range {
+        start: Box::new(Expr::Number(0.0)),
+        next: None,
+        end: Box::new(Expr::Number(10.0)),
+    };
+    let stepped = Expr::Range {
+        start: Box::new(Expr::Number(0.0)),
+        next: Some(Box::new(Expr::Number(2.0))),
+        end: Box::new(Expr::Number(10.0)),
+    };
+    let index = Expr::Index {
+        target: Box::new(Expr::Ident("A".to_string())),
+        indices: vec![Expr::Number(0.0), Expr::Number(1.0)],
+    };
+    let range_index = Expr::Index {
+        target: Box::new(Expr::Ident("r".to_string())),
+        indices: vec![Expr::Number(3.0)],
+    };
+    let statements = vec![
+        Statement::Define {
+            name: "v".to_string(),
+            expr: vector.clone(),
+        },
+        Statement::Evaluate(matrix.clone()),
+        Statement::Define {
+            name: "r".to_string(),
+            expr: range.clone(),
+        },
+        Statement::Evaluate(stepped),
+        Statement::Evaluate(index),
+        Statement::Evaluate(range_index),
+        Statement::Evaluate(Expr::Vector(vec![])),
+        Statement::Evaluate(Expr::Matrix {
+            rows: 1,
+            cols: 1,
+            data: vec![vector],
+        }),
+        Statement::Evaluate(matrix),
+    ];
+    for statement in statements {
+        worksheet.add(Position::default(), RegionKind::Math(statement));
+    }
+
+    let canonical = to_mcrab_string(&worksheet).unwrap();
+    assert!(canonical.contains("\"kind\": \"vector\""));
+    assert!(canonical.contains("\"kind\": \"matrix\""));
+    assert!(canonical.contains("\"kind\": \"range\""));
+    assert!(canonical.contains("\"kind\": \"index\""));
+    let loaded = from_mcrab_str(&canonical).unwrap();
+    assert_eq!(loaded, worksheet);
+    assert_eq!(to_mcrab_string(&loaded).unwrap(), canonical);
+    assert_eq!(
+        loaded.regions()[3].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Range {
+            start: Box::new(Expr::Number(0.0)),
+            next: Some(Box::new(Expr::Number(2.0))),
+            end: Box::new(Expr::Number(10.0)),
+        }))
+    );
+}
+
+#[test]
+fn rejects_malformed_wp10_expression_nodes() {
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "evaluate",
+            "expr": {"kind": "matrix", "rows": 0, "cols": 2, "data": []}
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.rows",
+    );
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "evaluate",
+            "expr": {
+                "kind": "matrix",
+                "rows": 2,
+                "cols": 2,
+                "data": [{"kind": "number", "value": 1.0}]
+            }
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.data",
+    );
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "evaluate",
+            "expr": {"kind": "vector", "items": "not an array"}
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.items",
+    );
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "evaluate",
+            "expr": {
+                "kind": "index",
+                "target": {"kind": "ident", "name": "v"},
+                "indices": []
+            }
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.indices",
+    );
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "evaluate",
+            "expr": {"kind": "range", "start": {"kind": "number", "value": 0.0}}
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.end",
+    );
+
+    // The writer fails closed on malformed manually constructed ASTs.
+    let mut worksheet = Worksheet::new("bad matrix");
+    worksheet.add(
+        Position::default(),
+        RegionKind::Math(Statement::Evaluate(Expr::Matrix {
+            rows: 2,
+            cols: 2,
+            data: vec![Expr::Number(1.0)],
+        })),
+    );
+    let error = to_mcrab_string(&worksheet).unwrap_err();
+    match error {
+        McrabError::Validation { path, .. } => {
+            assert_eq!(path, "regions[0].statement.expr.data");
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
 }

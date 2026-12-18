@@ -98,7 +98,7 @@ fn legacy_eval_reports_parse_and_eval_errors() {
     assert_eq!(stdout_text(&out), "");
     assert_eq!(
         stderr_text(&out),
-        "line 1: parse error at 3: expected a number, literal, name or '('\n"
+        "line 1: parse error at 3: expected a number, literal, name, '[' or '('\n"
     );
 }
 
@@ -186,7 +186,7 @@ fn run_text_reports_errors_in_text_and_json() {
     let path_str = utf8_path(&path);
     let expected_stderr = concat!(
         "line 2: this variable is undefined: nope\n",
-        "line 3: parse error at 5: expected a number, literal, name or '('\n"
+        "line 3: parse error at 5: expected a number, literal, name, '[' or '('\n"
     );
 
     let out = mathcrab(&["run", path_str]);
@@ -203,7 +203,7 @@ fn run_text_reports_errors_in_text_and_json() {
             "{\"line\":1,\"input\":\"1 + 2 =\",\"value\":3,\"dimension\":\"\",\"display\":\"3\"}",
             "],\"errors\":[",
             "{\"line\":2,\"input\":\"nope =\",\"message\":\"this variable is undefined: nope\"},",
-            "{\"line\":3,\"input\":\"bad (\",\"message\":\"parse error at 5: expected a number, literal, name or '('\"}",
+            "{\"line\":3,\"input\":\"bad (\",\"message\":\"parse error at 5: expected a number, literal, name, '[' or '('\"}",
             "]}\n"
         )
     );
@@ -252,7 +252,7 @@ fn check_valid_and_invalid_worksheets() {
     let invalid_str = utf8_path(&invalid);
     let expected_stderr = concat!(
         "line 2: this variable is undefined: unknown\n",
-        "line 4: parse error at 5: expected a number, literal, name or '('\n"
+        "line 4: parse error at 5: expected a number, literal, name, '[' or '('\n"
     );
 
     let out = mathcrab(&["check", invalid_str]);
@@ -267,7 +267,7 @@ fn check_valid_and_invalid_worksheets() {
         concat!(
             "{\"ok\":false,\"command\":\"check\",\"source_kind\":\"text\",\"checked\":4,\"errors\":[",
             "{\"line\":2,\"input\":\"y := unknown + 1\",\"message\":\"this variable is undefined: unknown\"},",
-            "{\"line\":4,\"input\":\"bad (\",\"message\":\"parse error at 5: expected a number, literal, name or '('\"}",
+            "{\"line\":4,\"input\":\"bad (\",\"message\":\"parse error at 5: expected a number, literal, name, '[' or '('\"}",
             "]}\n"
         )
     );
@@ -630,6 +630,66 @@ fn evaluates_complex_booleans_strings_and_affine_temperatures() {
         (
             "\"x\" + 1",
             "line 1: expected a number or quantity, found a string\n",
+        ),
+    ] {
+        let out = mathcrab(&["-e", expr]);
+        assert_eq!(exit_code(&out), 1, "expr={expr}");
+        assert_eq!(stdout_text(&out), "", "expr={expr}");
+        assert_eq!(stderr_text(&out), expected, "expr={expr}");
+    }
+}
+
+#[test]
+fn evaluates_vectors_matrices_and_ranges() {
+    let cases = [
+        ("[1, 2, 3]", "[1, 2, 3]"),
+        ("[1, 2; 3, 4] * [5, 6]", "[17, 39]"),
+        ("transpose([1, 2, 3; 4, 5, 6])", "[1, 4; 2, 5; 3, 6]"),
+        ("dot([1, 2, 3], [4, 5, 6])", "32"),
+        ("cross([1, 2, 3], [4, 5, 6])", "[-3, 6, -3]"),
+        ("values(0, 2..10)", "[0, 2, 4, 6, 8, 10]"),
+        ("sum(0, 2..10)", "30"),
+        ("product(1, 2..7)", "5040"),
+        ("0 cm..10 cm", "0, 1 .. 10 cm"),
+        ("[1 m, 25 cm]", "[1 m, 25 cm]"),
+        ("[20 °C, 30 °C] + [5 K, 0 K]", "[25 °C, 30 °C]"),
+    ];
+    for (expr, expected) in cases {
+        let out = mathcrab(&["-e", expr]);
+        assert_eq!(
+            exit_code(&out),
+            0,
+            "expr={expr} stderr={}",
+            stderr_text(&out)
+        );
+        assert_eq!(
+            stdout_text(&out),
+            expected_line(expr, expected),
+            "expr={expr}"
+        );
+        assert_eq!(stderr_text(&out), "", "expr={expr}");
+    }
+
+    for (expr, expected) in [
+        (
+            "[1, 2, 3][3]",
+            "line 1: index 3 out of bounds for index (length 3)\n",
+        ),
+        (
+            "[1, 2; 3, 4][2, 0]",
+            "line 1: index 2 out of bounds for row (length 2)\n",
+        ),
+        (
+            "0, 0 .. 5",
+            "line 1: invalid range: step must be non-zero\n",
+        ),
+        (
+            "0..2000000",
+            "line 1: range exceeds maximum length of 1000000\n",
+        ),
+        (
+            "[1, 2] * [3, 4]",
+            "line 1: expected a matrix or scalar for vector multiplication, found a vector\n",
         ),
     ] {
         let out = mathcrab(&["-e", expr]);

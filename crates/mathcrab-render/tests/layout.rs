@@ -1,4 +1,4 @@
-use mathcrab_core::{BinOp, Expr};
+use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp};
 use mathcrab_render::{
     Baseline, Height, LayoutBox, LayoutStyle, Metrics, TextShaper, TextStyle, Width, layout,
     layout_fraction, layout_matrix, layout_radical, layout_subscript, layout_superscript,
@@ -865,4 +865,97 @@ fn metric_newtypes_are_public_points() {
     assert_eq!(Width::ZERO.as_f32(), 0.0);
     assert_eq!(Height::ZERO.as_f32(), 0.0);
     assert_eq!(Baseline::ZERO.as_f32(), 0.0);
+}
+
+#[test]
+fn new_ast_variants_fall_back_to_linear_text_boxes() {
+    let style = LayoutStyle::default();
+    let cases = [
+        (Expr::Bool(true), "true"),
+        (Expr::String("hi".to_string()), "\"hi\""),
+        (
+            Expr::AffineQuantity {
+                value: 20.0,
+                unit: "°C".to_string(),
+            },
+            "20 °C",
+        ),
+        (Expr::Not(std::boxed::Box::new(Expr::Bool(false))), "!false"),
+        (
+            Expr::Compare {
+                op: CompareOp::Le,
+                lhs: std::boxed::Box::new(ident("x")),
+                rhs: std::boxed::Box::new(num(2.0)),
+            },
+            "(x <= 2)",
+        ),
+        (
+            Expr::Logical {
+                op: LogicalOp::Or,
+                lhs: std::boxed::Box::new(Expr::Bool(true)),
+                rhs: std::boxed::Box::new(Expr::Bool(false)),
+            },
+            "(true || false)",
+        ),
+        (Expr::Vector(vec![num(1.0), num(2.0)]), "[1, 2]"),
+        (
+            Expr::Matrix {
+                rows: 2,
+                cols: 2,
+                data: vec![num(1.0), num(2.0), num(3.0), num(4.0)],
+            },
+            "[1, 2; 3, 4]",
+        ),
+        (
+            Expr::Range {
+                start: std::boxed::Box::new(num(0.0)),
+                next: Some(std::boxed::Box::new(num(2.0))),
+                end: std::boxed::Box::new(num(10.0)),
+            },
+            "0, 2 .. 10",
+        ),
+        (
+            Expr::Index {
+                target: std::boxed::Box::new(ident("A")),
+                indices: vec![num(0.0), num(1.0)],
+            },
+            "A[0, 1]",
+        ),
+    ];
+    for (expr, expected) in cases {
+        let laid_out = layout(&expr, &style);
+        assert_invariants(&laid_out);
+        assert!(
+            matches!(laid_out, LayoutBox::Text(_)),
+            "expected text fallback for {expected}"
+        );
+        assert_eq!(texts(&laid_out), vec![expected.to_string()]);
+        assert_eq!(to_text(&expr), expected);
+    }
+
+    // Fallback nodes inside arithmetic still parenthesize correctly.
+    let neg_range = neg(Expr::Range {
+        start: std::boxed::Box::new(num(0.0)),
+        next: None,
+        end: std::boxed::Box::new(num(10.0)),
+    });
+    let laid_out = layout(&neg_range, &style);
+    assert_invariants(&laid_out);
+    assert_eq!(
+        texts(&laid_out),
+        vec![
+            "−".to_string(),
+            "(".to_string(),
+            "0..10".to_string(),
+            ")".to_string()
+        ]
+    );
+
+    let scaled_vector = bin(BinOp::Mul, Expr::Vector(vec![num(1.0), num(2.0)]), num(3.0));
+    let laid_out = layout(&scaled_vector, &style);
+    assert_invariants(&laid_out);
+    assert_eq!(
+        texts(&laid_out),
+        vec!["[1, 2]".to_string(), "·".to_string(), "3".to_string()]
+    );
 }
