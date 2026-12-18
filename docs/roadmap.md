@@ -7,7 +7,8 @@ Rough milestones; order and scope will change as the project evolves.
 - [x] SI dimensions and basic units
 - [x] Text parser: arithmetic, definitions, implicit multiplication
 - [ ] Full unit library (prefixes, imperial units, display-unit conversion)
-- [ ] Built-in functions (`sin`, `sqrt`, `ln`, …) and user-defined functions
+- [x] Built-in functions (`sin`, `sqrt`, `ln`, …)
+- [ ] User-defined functions
 - [ ] Complex numbers
 - [ ] Vectors, matrices, range variables
 

@@ -12,3 +12,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SI dimensional analysis and a small set of built-in units.
 - Linear text parser with definitions (`:=`), evaluation (`=`) and implicit multiplication.
 - `mathcrab` CLI that evaluates plain-text worksheets.
+- Built-in functions (`sin`, `cos`, `sqrt`, `ln`, `log`, `exp`, `atan2`, `min`, `max`, …)
+  and constants (`pi`/`π`, `e`).

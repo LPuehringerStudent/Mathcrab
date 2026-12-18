@@ -7,7 +7,7 @@
 //! term      := unary (("*" | "/" | <implicit>) unary)*
 //! unary     := "-" unary | power
 //! power     := atom ["^" unary]
-//! atom      := number | ident | "(" expr ")"
+//! atom      := number | ident ["(" [expr ("," expr)*] ")"] | "(" expr ")"
 //! ```
 //! Juxtaposition (`3 kg`) is implicit multiplication, as in Mathcad.
 
@@ -65,7 +65,7 @@ fn lex(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
         } else if c == ':' && chars.get(i + 1) == Some(&'=') {
             out.push((i, Tok::Define));
             i += 2;
-        } else if "+-*/^()=".contains(c) {
+        } else if "+-*/^(),=".contains(c) {
             out.push((i, Tok::Op(c)));
             i += 1;
         } else {
@@ -173,7 +173,24 @@ impl Parser {
             }
             Some(Tok::Ident(s)) => {
                 self.i += 1;
-                Ok(Expr::Ident(s))
+                if !self.eat_op('(') {
+                    return Ok(Expr::Ident(s));
+                }
+                let mut args = Vec::new();
+                if self.eat_op(')') {
+                    return Ok(Expr::Call { name: s, args });
+                }
+                loop {
+                    args.push(self.expr()?);
+                    if self.eat_op(',') {
+                        continue;
+                    }
+                    if self.eat_op(')') {
+                        break;
+                    }
+                    return self.err("expected ',' or ')'");
+                }
+                Ok(Expr::Call { name: s, args })
             }
             Some(Tok::Op('(')) => {
                 self.i += 1;
@@ -246,5 +263,25 @@ mod tests {
     fn reports_errors() {
         assert!(parse_statement("1 + ").is_err());
         assert!(parse_statement("(1").is_err());
+    }
+
+    #[test]
+    fn builtin_functions_and_constants() {
+        assert!((run(&["sin(pi / 2) ="]) - 1.0).abs() < 1e-12);
+        assert!((run(&["atan2(1, 1) ="]) - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+        assert_eq!(run(&["sqrt(16) ="]), 4.0);
+        assert!((run(&["ln(e) ="]) - 1.0).abs() < 1e-12);
+        assert!((run(&["2 * cos(0) + max(1, 5, 3) ="]) - 7.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sqrt_halves_unit_dimensions() {
+        let mut env = Environment::new();
+        let area = env.exec(&parse_statement("A := 9 m^2").unwrap()).unwrap();
+        assert_eq!(area.value, 9.0);
+        let len = env.exec(&parse_statement("sqrt(A) =").unwrap()).unwrap();
+        assert_eq!(len.value, 3.0);
+        assert_eq!(len.dim.to_string(), "m");
+        assert!(env.exec(&parse_statement("sqrt(1 m) =").unwrap()).is_err());
     }
 }
