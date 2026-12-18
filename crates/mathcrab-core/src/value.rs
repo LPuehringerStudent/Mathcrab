@@ -190,10 +190,18 @@ impl Matrix {
 }
 
 fn is_scalar_element(value: &Value) -> bool {
-    matches!(
-        value,
-        Value::Number(_) | Value::Quantity(_) | Value::Bool(_) | Value::String(_)
-    )
+    match value {
+        Value::Number(number) => number_components_finite(*number),
+        Value::Quantity(quantity) => {
+            !quantity.dim.is_dimensionless() && number_components_finite(quantity.value)
+        }
+        Value::Bool(_) | Value::String(_) => true,
+        _ => false,
+    }
+}
+
+fn number_components_finite(number: Number) -> bool {
+    number.re().is_finite() && number.im().is_finite()
 }
 
 /// Lazy inclusive range descriptor with shared dimension and display unit.
@@ -525,6 +533,12 @@ pub fn format_value(value: &Value, opts: &FormatOptions) -> String {
             format!("[{}]", parts.join(", "))
         }
         Value::Matrix(matrix) => {
+            let expected = matrix.rows.checked_mul(matrix.cols);
+            if matrix.rows == 0 || matrix.cols == 0 || expected != Some(matrix.data.len()) {
+                let parts: Vec<String> =
+                    matrix.data.iter().map(|v| format_value(v, opts)).collect();
+                return format!("[{}]", parts.join(", "));
+            }
             let mut rows = Vec::with_capacity(matrix.rows);
             for r in 0..matrix.rows {
                 let start = r * matrix.cols;

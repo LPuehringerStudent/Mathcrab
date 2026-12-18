@@ -103,7 +103,11 @@ impl fmt::Display for ValueError {
             Self::NonFiniteResult => f.write_str("result is not finite"),
             Self::DimensionOverflow => f.write_str("unit exponent overflow"),
             Self::IndexOutOfBounds { axis, index, len } => {
-                write!(f, "index {index} out of bounds for {axis} (length {len})")
+                if *index == usize::MAX {
+                    write!(f, "negative index out of bounds for {axis} (length {len})")
+                } else {
+                    write!(f, "index {index} out of bounds for {axis} (length {len})")
+                }
             }
             Self::InvalidRange(msg) => write!(f, "invalid range: {msg}"),
             Self::RangeTooLong { limit } => {

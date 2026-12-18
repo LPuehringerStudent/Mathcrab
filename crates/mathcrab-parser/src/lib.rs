@@ -6,14 +6,23 @@
 //! expr       := logical_or
 //! logical_or := logical_and ("||" logical_and)*
 //! logical_and := comparison ("&&" comparison)*
-//! comparison := additive (("==" | "!=" | "<" | "<=" | ">" | ">=") additive)*
+//! comparison := range (("==" | "!=" | "<" | "<=" | ">" | ">=") range)*
+//! range      := additive [".." additive]
+//!             | additive "," additive ".." additive
 //! additive   := term (("+" | "-") term)*
 //! term       := unary (("*" | "/" | <implicit>) unary)*
-//! unary      := "-" unary | "!" unary | power
-//! power      := atom ["^" unary]
+//! unary      := "-" unary | "!" unary | postfix ["^" unary]
+//! postfix    := atom ("[" expr ("," expr)* "]")*
 //! atom       := number [affine-unit] | string | bool
-//!             | ident ["(" [expr ("," expr)*] ")"] | "(" expr ")"
+//!             | ident ["(" [expr ("," expr)*] ")"]
+//!             | "[" [expr ("," expr)* (";" expr ("," expr)*)*] "]"
+//!             | "(" expr ")"
 //! ```
+//! Array literals use `[a, b, c]` for vectors and `[a, b; c, d]` for
+//! matrices (row-major, `;` between rows). The `a, b .. c` range form uses
+//! backtracking so comma-separated call arguments stay unambiguous:
+//! `sum(0, 2..10)` is one range argument while `f(1, 2, 3)` has three
+//! arguments.
 //! Juxtaposition (`3 kg`, `4i`) is implicit multiplication, as in Mathcad.
 //! `i`/`j` are ordinary identifiers resolved as complex constants by core;
 //! affine literals such as `20 °C` are recognised at atom level when the unit
@@ -53,6 +62,7 @@ enum Tok {
     And,
     Or,
     Not,
+    DotDot,
 }
 
 fn lex_string(chars: &[char], start: usize) -> Result<(String, usize), ParseError> {
@@ -230,7 +240,10 @@ fn lex(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
         } else if c == '|' && chars.get(i + 1) == Some(&'|') {
             out.push((i, Tok::Or));
             i += 2;
-        } else if "+-*/^(),".contains(c) {
+        } else if c == '.' && chars.get(i + 1) == Some(&'.') {
+            out.push((i, Tok::DotDot));
+            i += 2;
+        } else if "+-*/^(),[];".contains(c) {
             out.push((i, Tok::Op(c)));
             i += 1;
         } else {
@@ -314,20 +327,49 @@ impl Parser {
     }
 
     fn comparison(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.additive()?;
+        let mut lhs = self.range()?;
         loop {
             let op = match self.peek() {
                 Some(Tok::Compare(op)) => *op,
                 _ => return Ok(lhs),
             };
             self.i += 1;
-            let rhs = self.additive()?;
+            let rhs = self.range()?;
             lhs = Expr::Compare {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
         }
+    }
+
+    fn range(&mut self) -> Result<Expr, ParseError> {
+        let start = self.additive()?;
+        if self.peek() == Some(&Tok::Op(',')) {
+            let saved = self.i;
+            self.i += 1;
+            match self.additive() {
+                Ok(next) if self.peek() == Some(&Tok::DotDot) => {
+                    self.i += 1;
+                    let end = self.additive()?;
+                    return Ok(Expr::Range {
+                        start: Box::new(start),
+                        next: Some(Box::new(next)),
+                        end: Box::new(end),
+                    });
+                }
+                _ => self.i = saved,
+            }
+        }
+        if self.eat_tok(&Tok::DotDot) {
+            let end = self.additive()?;
+            return Ok(Expr::Range {
+                start: Box::new(start),
+                next: None,
+                end: Box::new(end),
+            });
+        }
+        Ok(start)
     }
 
     fn additive(&mut self) -> Result<Expr, ParseError> {
@@ -387,7 +429,7 @@ impl Parser {
         if self.eat_tok(&Tok::Not) {
             return Ok(Expr::Not(Box::new(self.unary()?)));
         }
-        let base = self.atom()?;
+        let base = self.postfix()?;
         if self.eat_op('^') {
             let exp = self.unary()?;
             return Ok(Expr::Binary {
@@ -397,6 +439,70 @@ impl Parser {
             });
         }
         Ok(base)
+    }
+
+    fn postfix(&mut self) -> Result<Expr, ParseError> {
+        let mut target = self.atom()?;
+        while self.eat_op('[') {
+            if self.eat_op(']') {
+                return self.err("empty index list");
+            }
+            let mut indices = Vec::new();
+            loop {
+                indices.push(self.expr()?);
+                if self.eat_op(',') {
+                    continue;
+                }
+                if self.eat_op(']') {
+                    break;
+                }
+                return self.err("expected ',' or ']' in index expression");
+            }
+            target = Expr::Index {
+                target: Box::new(target),
+                indices,
+            };
+        }
+        Ok(target)
+    }
+
+    fn array_literal(&mut self) -> Result<Expr, ParseError> {
+        if self.eat_op(']') {
+            return Ok(Expr::Vector(Vec::new()));
+        }
+        let mut rows: Vec<Vec<Expr>> = vec![Vec::new()];
+        loop {
+            let element = self.expr()?;
+            if let Some(row) = rows.last_mut() {
+                row.push(element);
+            }
+            if self.eat_op(',') {
+                continue;
+            }
+            if self.eat_op(';') {
+                rows.push(Vec::new());
+                continue;
+            }
+            if self.eat_op(']') {
+                break;
+            }
+            return self.err("expected ',', ';' or ']' in array literal");
+        }
+        if rows.len() == 1 {
+            let row = rows.into_iter().next().unwrap_or_default();
+            return Ok(Expr::Vector(row));
+        }
+        let cols = rows.first().map_or(0, Vec::len);
+        if cols == 0 || rows.iter().any(|row| row.len() != cols) {
+            return self.err("matrix rows must have the same number of columns");
+        }
+        let row_count = rows.len();
+        let data: Vec<Expr> = rows.into_iter().flatten().collect();
+        Ok(Expr::Matrix {
+            rows: row_count,
+            cols,
+            data,
+        })
     }
 
     fn atom(&mut self) -> Result<Expr, ParseError> {
@@ -440,6 +546,10 @@ impl Parser {
                 }
                 Ok(Expr::Call { name: s, args })
             }
+            Some(Tok::Op('[')) => {
+                self.i += 1;
+                self.array_literal()
+            }
             Some(Tok::Op('(')) => {
                 self.i += 1;
                 let e = self.expr()?;
@@ -448,7 +558,7 @@ impl Parser {
                 }
                 Ok(e)
             }
-            _ => self.err("expected a number, literal, name or '('"),
+            _ => self.err("expected a number, literal, name, '[' or '('"),
         }
     }
 }
