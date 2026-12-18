@@ -1,0 +1,117 @@
+{
+  "format": "mathcrab.worksheet",
+  "version": 0,
+  "title": "Synthetic M1 fixture",
+  "pages": [
+    {
+      "width": 612.0,
+      "height": 792.0
+    },
+    {
+      "width": 612.0,
+      "height": 792.0
+    }
+  ],
+  "regions": [
+    {
+      "id": 0,
+      "page": 0,
+      "position": { "x": 72.0, "y": 72.0 },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "F",
+        "expr": { "kind": "number", "value": 4.0 }
+      }
+    },
+    {
+      "id": 1,
+      "page": 0,
+      "position": { "x": 72.0, "y": 110.0 },
+      "kind": "math",
+      "statement": {
+        "kind": "evaluate",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": { "kind": "ident", "name": "F" },
+          "rhs": { "kind": "number", "value": 2.0 }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "page": 0,
+      "position": { "x": 72.0, "y": 170.0 },
+      "kind": "math",
+      "statement": {
+        "kind": "evaluate",
+        "expr": {
+          "kind": "call",
+          "name": "sqrt",
+          "args": [{ "kind": "number", "value": 16.0 }]
+        }
+      }
+    },
+    {
+      "id": 3,
+      "page": 0,
+      "position": { "x": 72.0, "y": 230.0 },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "x",
+        "expr": { "kind": "number", "value": 3.0 }
+      }
+    },
+    {
+      "id": 4,
+      "page": 0,
+      "position": { "x": 72.0, "y": 268.0 },
+      "kind": "math",
+      "statement": {
+        "kind": "evaluate",
+        "expr": {
+          "kind": "binary",
+          "op": "pow",
+          "lhs": { "kind": "ident", "name": "x" },
+          "rhs": { "kind": "number", "value": 2.0 }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "page": 0,
+      "position": { "x": 72.0, "y": 330.0 },
+      "kind": "text",
+      "text": "Synthetic Mathcrab worksheet\nSecond line of notes"
+    },
+    {
+      "id": 6,
+      "page": 0,
+      "position": { "x": 72.0, "y": 400.0 },
+      "kind": "math",
+      "statement": {
+        "kind": "evaluate",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": { "kind": "ident", "name": "missing" },
+          "rhs": { "kind": "number", "value": 1.0 }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "page": 1,
+      "position": { "x": 72.0, "y": 72.0 },
+      "kind": "text",
+      "text": "Page two notes"
+    }
+  ],
+  "settings": {
+    "unit_system": "si",
+    "show_units": true,
+    "precision": 4
+  }
+}
