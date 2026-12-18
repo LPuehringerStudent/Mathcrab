@@ -101,17 +101,37 @@ impl Default for Settings {
 /// Values are any valid JSON value; keys are sorted in canonical output.
 pub type Metadata = serde_json::Map<String, serde_json::Value>;
 
+/// Content of a worksheet region.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RegionKind {
+    /// A math statement evaluated in reading order.
     Math(Statement),
+    /// Free-form text preserved verbatim.
     Text(String),
 }
 
+/// A positioned worksheet region with a stable unique identifier.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Region {
+    /// Unique, stable region identifier assigned by the worksheet.
     pub id: u64,
+    /// Position on the region's page in points.
     pub pos: Position,
+    /// Math or text content of the region.
     pub kind: RegionKind,
+}
+
+fn is_valid_position(pos: Position) -> bool {
+    pos.x.is_finite() && pos.y.is_finite()
+}
+
+fn is_valid_page(page: Page) -> bool {
+    page.width.is_finite()
+        && page.height.is_finite()
+        && page.width > 0.0
+        && page.height > 0.0
+        && page.width <= mcrab::MAX_PAGE_DIMENSION_PT
+        && page.height <= mcrab::MAX_PAGE_DIMENSION_PT
 }
 
 /// A worksheet document.
@@ -119,7 +139,11 @@ pub struct Region {
 /// The model always has at least one [`Page`] when created through
 /// [`Worksheet::new`]/[`Worksheet::default`]. Region order is insertion order;
 /// reading order is derived from geometry and never persisted.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Equality compares all document content and region metadata but ignores the
+/// internal monotonic id allocator, which is not persisted in `.mcrab` and is
+/// recomputed from the largest region id on load.
+#[derive(Debug, Clone)]
 pub struct Worksheet {
     /// Worksheet title; may be empty and is never trimmed.
     pub title: String,
@@ -150,6 +174,18 @@ impl Default for Worksheet {
     }
 }
 
+impl PartialEq for Worksheet {
+    fn eq(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.pages == other.pages
+            && self.settings == other.settings
+            && self.metadata == other.metadata
+            && self.region_sizes == other.region_sizes
+            && self.region_pages == other.region_pages
+            && self.regions == other.regions
+    }
+}
+
 impl Worksheet {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
@@ -158,6 +194,10 @@ impl Worksheet {
         }
     }
 
+    /// Append a region at `pos` and return its freshly assigned unique id.
+    ///
+    /// Ids are allocated monotonically and are never reused after removal.
+    /// Coordinates are validated during `.mcrab` serialization.
     pub fn add(&mut self, pos: Position, kind: RegionKind) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -169,6 +209,154 @@ impl Worksheet {
         &self.regions
     }
 
+    /// Look up a region by its stable id.
+    pub fn region(&self, id: u64) -> Option<&Region> {
+        self.regions.iter().find(|region| region.id == id)
+    }
+
+    /// Replace the content kind of the region with `id`, returning the old kind.
+    ///
+    /// Position, size, page, and id are preserved. Returns `None` when no
+    /// region with `id` exists.
+    pub fn replace_region_kind(&mut self, id: u64, kind: RegionKind) -> Option<RegionKind> {
+        let region = self.regions.iter_mut().find(|region| region.id == id)?;
+        Some(std::mem::replace(&mut region.kind, kind))
+    }
+
+    /// Set the position of the region with `id` in points from the top-left.
+    ///
+    /// Returns `false` when no region with `id` exists or either coordinate is
+    /// non-finite (`NaN` or infinity); in both cases the worksheet is unchanged.
+    pub fn set_region_position(&mut self, id: u64, pos: Position) -> bool {
+        if !is_valid_position(pos) {
+            return false;
+        }
+        let Some(region) = self.regions.iter_mut().find(|region| region.id == id) else {
+            return false;
+        };
+        region.pos = pos;
+        true
+    }
+
+    /// Translate the region with `id` by `(dx, dy)` points.
+    ///
+    /// Returns `false` without modifying the worksheet when no region with
+    /// `id` exists, an offset is non-finite, or the resulting coordinate would
+    /// be non-finite.
+    pub fn move_region(&mut self, id: u64, dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        let Some(region) = self.regions.iter_mut().find(|region| region.id == id) else {
+            return false;
+        };
+        let x = region.pos.x + dx;
+        let y = region.pos.y + dy;
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        region.pos = Position { x, y };
+        true
+    }
+
+    /// Remove the region with `id`, returning it if it existed.
+    ///
+    /// Any explicit size and page assignment for that id are removed with the
+    /// region. The monotonic `next_id` counter is not decremented, so future
+    /// ids never collide with previously handed-out ids.
+    pub fn remove_region(&mut self, id: u64) -> Option<Region> {
+        let index = self.regions.iter().position(|region| region.id == id)?;
+        let region = self.regions.remove(index);
+        self.region_sizes.remove(&id);
+        self.region_pages.remove(&id);
+        Some(region)
+    }
+
+    /// Duplicate the region with `id` and return the new region's id.
+    ///
+    /// The copy preserves content kind, position, explicit size, and page,
+    /// and receives a fresh monotonically allocated id. Returns `None` if no
+    /// region with `id` exists or the id counter cannot allocate another id.
+    pub fn duplicate_region(&mut self, id: u64) -> Option<u64> {
+        let index = self.regions.iter().position(|region| region.id == id)?;
+        let new_id = self.next_id;
+        let next_id = new_id.checked_add(1)?;
+        let source = self.regions[index].clone();
+        let size = self.region_sizes.get(&id).copied();
+        let page = self.region_pages.get(&id).copied().unwrap_or(0);
+        self.regions.push(Region {
+            id: new_id,
+            pos: source.pos,
+            kind: source.kind,
+        });
+        if let Some(size) = size {
+            self.region_sizes.insert(new_id, size);
+        }
+        if page != 0 {
+            self.region_pages.insert(new_id, page);
+        }
+        self.next_id = next_id;
+        Some(new_id)
+    }
+
+    /// Regions in evaluation order.
+    pub fn in_reading_order(&self) -> Vec<&Region> {
+        let mut v: Vec<&Region> = self.regions.iter().collect();
+        v.sort_by(|a, b| {
+            a.pos
+                .y
+                .total_cmp(&b.pos.y)
+                .then(a.pos.x.total_cmp(&b.pos.x))
+        });
+        v
+    }
+
+    /// Append a page with the given geometry and return its zero-based index.
+    ///
+    /// Returns `None` without modifying the worksheet when `page` has a
+    /// non-finite, non-positive, or oversized dimension (above
+    /// [`mcrab::MAX_PAGE_DIMENSION_PT`]).
+    pub fn add_page(&mut self, page: Page) -> Option<usize> {
+        if !is_valid_page(page) {
+            return None;
+        }
+        let index = self.pages.len();
+        self.pages.push(page);
+        Some(index)
+    }
+
+    /// Remove the page at zero-based `index`.
+    ///
+    /// Returns `false` without modifying the worksheet when `index` is out of
+    /// range or it refers to the only remaining page; a worksheet always keeps
+    /// at least one page.
+    ///
+    /// Regions are never dropped: regions on the removed page are relocated to
+    /// the previous page (or page `0` when removing page `0`), and regions on
+    /// pages after `index` shift down by one to follow their page.
+    pub fn remove_page(&mut self, index: usize) -> bool {
+        if index >= self.pages.len() || self.pages.len() <= 1 {
+            return false;
+        }
+        self.region_pages.retain(|_, page| {
+            if *page == index {
+                let target = index.saturating_sub(1);
+                if target == 0 {
+                    return false;
+                }
+                *page = target;
+                true
+            } else if *page > index {
+                *page -= 1;
+                *page != 0
+            } else {
+                true
+            }
+        });
+        self.pages.remove(index);
+        true
+    }
+
     /// Optional explicit size attached to the region with `id`, if any.
     pub fn region_size(&self, id: u64) -> Option<Size> {
         self.region_sizes.get(&id).copied()
@@ -176,7 +364,9 @@ impl Worksheet {
 
     /// Set or clear the optional explicit size of an existing region.
     ///
-    /// Returns `false` if no region with `id` exists.
+    /// Returns `false` if no region with `id` exists. Values are stored as
+    /// given for source compatibility; `.mcrab` serialization validates that
+    /// explicit sizes are finite and strictly positive.
     pub fn set_region_size(&mut self, id: u64, size: Option<Size>) -> bool {
         if !self.regions.iter().any(|region| region.id == id) {
             return false;
@@ -202,7 +392,9 @@ impl Worksheet {
 
     /// Move an existing region to a zero-based page index.
     ///
-    /// Returns `false` if no region with `id` exists.
+    /// Returns `false` if no region with `id` exists. The index is stored as
+    /// given for source compatibility; `.mcrab` serialization validates that
+    /// it lies within [`Worksheet::pages`].
     pub fn set_region_page(&mut self, id: u64, page: usize) -> bool {
         if !self.regions.iter().any(|region| region.id == id) {
             return false;
@@ -213,18 +405,6 @@ impl Worksheet {
             self.region_pages.insert(id, page);
         }
         true
-    }
-
-    /// Regions in evaluation order.
-    pub fn in_reading_order(&self) -> Vec<&Region> {
-        let mut v: Vec<&Region> = self.regions.iter().collect();
-        v.sort_by(|a, b| {
-            a.pos
-                .y
-                .total_cmp(&b.pos.y)
-                .then(a.pos.x.total_cmp(&b.pos.x))
-        });
-        v
     }
 }
 
@@ -259,5 +439,294 @@ mod tests {
         assert!(ws.set_region_size(id, None));
         assert_eq!(ws.region_size(id), None);
         assert!(!ws.set_region_size(99, Some(size)));
+    }
+
+    #[test]
+    fn region_lookup_and_replace_kind_preserve_metadata() {
+        let mut ws = Worksheet::new("t");
+        let id = ws.add(Position { x: 1.0, y: 2.0 }, RegionKind::Text("one".into()));
+        assert_eq!(ws.region(id).map(|r| r.id), Some(id));
+        assert_eq!(ws.region(77), None);
+        let size = Size {
+            width: 30.0,
+            height: 40.0,
+        };
+        assert!(ws.set_region_size(id, Some(size)));
+        assert!(ws.set_region_page(id, 1));
+
+        let replacement = RegionKind::Math(Statement::Evaluate(mathcrab_core::Expr::Bool(true)));
+        let old = ws.replace_region_kind(id, replacement.clone());
+        assert_eq!(old, Some(RegionKind::Text("one".into())));
+        assert_eq!(ws.region(id).unwrap().kind, replacement);
+        assert_eq!(ws.region(id).unwrap().pos, Position { x: 1.0, y: 2.0 });
+        assert_eq!(ws.region_size(id), Some(size));
+        assert_eq!(ws.region_page(id), Some(1));
+        assert_eq!(
+            ws.replace_region_kind(404, RegionKind::Text("x".into())),
+            None
+        );
+        assert_eq!(ws.region_size(id), Some(size));
+    }
+
+    #[test]
+    fn position_mutations_reject_non_finite_values_and_recompute_order() {
+        let mut ws = Worksheet::new("t");
+        let first = ws.add(Position { x: 0.0, y: 10.0 }, RegionKind::Text("a".into()));
+        let second = ws.add(Position { x: 0.0, y: 0.0 }, RegionKind::Text("b".into()));
+        assert_eq!(
+            ws.in_reading_order()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![second, first]
+        );
+
+        assert!(ws.set_region_position(first, Position { x: 5.0, y: -10.0 }));
+        assert_eq!(ws.region(first).unwrap().pos, Position { x: 5.0, y: -10.0 });
+        assert_eq!(
+            ws.in_reading_order()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![first, second]
+        );
+
+        for bad in [
+            Position {
+                x: f32::NAN,
+                y: 0.0,
+            },
+            Position {
+                x: 0.0,
+                y: f32::INFINITY,
+            },
+            Position {
+                x: f32::NEG_INFINITY,
+                y: 0.0,
+            },
+        ] {
+            assert!(!ws.set_region_position(first, bad));
+            assert_eq!(ws.region(first).unwrap().pos, Position { x: 5.0, y: -10.0 });
+        }
+        assert!(!ws.set_region_position(999, Position::default()));
+
+        assert!(ws.move_region(first, 2.5, 3.5));
+        assert_eq!(ws.region(first).unwrap().pos, Position { x: 7.5, y: -6.5 });
+        assert_eq!(
+            ws.in_reading_order()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        for (dx, dy) in [
+            (f32::NAN, 0.0),
+            (0.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 0.0),
+            (f32::INFINITY, 0.0),
+        ] {
+            assert!(!ws.move_region(first, dx, dy));
+            assert_eq!(ws.region(first).unwrap().pos, Position { x: 7.5, y: -6.5 });
+        }
+        // An overflow to infinity is rejected as well.
+        assert!(ws.set_region_position(
+            first,
+            Position {
+                x: f32::MAX,
+                y: 0.0
+            }
+        ));
+        assert!(!ws.move_region(first, f32::MAX, 0.0));
+        assert_eq!(
+            ws.region(first).unwrap().pos,
+            Position {
+                x: f32::MAX,
+                y: 0.0
+            }
+        );
+        assert!(!ws.move_region(999, 1.0, 1.0));
+    }
+
+    #[test]
+    fn remove_region_cleans_maps_and_ids_stay_monotonic() {
+        let mut ws = Worksheet::new("t");
+        let first = ws.add(Position::default(), RegionKind::Text("first".into()));
+        let second = ws.add(Position::default(), RegionKind::Text("second".into()));
+        let size = Size {
+            width: 12.0,
+            height: 34.0,
+        };
+        assert!(ws.set_region_size(first, Some(size)));
+        assert!(ws.set_region_page(first, 1));
+
+        let removed = ws.remove_region(first).unwrap();
+        assert_eq!(removed.id, first);
+        assert_eq!(removed.kind, RegionKind::Text("first".into()));
+        assert_eq!(ws.region(first), None);
+        assert_eq!(ws.region_size(first), None);
+        assert_eq!(ws.region_page(first), None);
+        assert_eq!(
+            ws.region(second),
+            Some(&Region {
+                id: second,
+                pos: Position::default(),
+                kind: RegionKind::Text("second".into()),
+            })
+        );
+        assert_eq!(ws.remove_region(first), None);
+        assert_eq!(ws.remove_region(999), None);
+
+        let third = ws.add(Position::default(), RegionKind::Text("third".into()));
+        assert_eq!(third, second + 1);
+        assert_ne!(third, first);
+        let ids: std::collections::BTreeSet<u64> = ws.regions().iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), ws.regions().len());
+    }
+
+    #[test]
+    fn duplicate_region_copies_metadata_with_fresh_ids() {
+        let mut ws = Worksheet::new("t");
+        assert_eq!(
+            ws.add_page(Page {
+                width: 300.0,
+                height: 400.0,
+            }),
+            Some(1)
+        );
+        let source = ws.add(
+            Position { x: 9.0, y: 18.0 },
+            RegionKind::Math(Statement::Evaluate(mathcrab_core::Expr::Number(7.0))),
+        );
+        let size = Size {
+            width: 50.0,
+            height: 25.0,
+        };
+        assert!(ws.set_region_size(source, Some(size)));
+        assert!(ws.set_region_page(source, 1));
+
+        let copy = ws.duplicate_region(source).unwrap();
+        assert_eq!(copy, source + 1);
+        let copied = ws.region(copy).unwrap().clone();
+        assert_eq!(copied.id, copy);
+        assert_eq!(copied.pos, Position { x: 9.0, y: 18.0 });
+        assert_eq!(copied.kind, ws.region(source).unwrap().kind);
+        assert_eq!(ws.region_size(copy), Some(size));
+        assert_eq!(ws.region_page(copy), Some(1));
+
+        let next = ws.add(Position::default(), RegionKind::Text("next".into()));
+        assert_eq!(next, copy + 1);
+        assert_eq!(ws.duplicate_region(999), None);
+
+        // Replacing the copy's kind does not affect the original.
+        let original_kind = ws.region(source).unwrap().kind.clone();
+        assert!(
+            ws.replace_region_kind(copy, RegionKind::Text("changed".into()))
+                .is_some()
+        );
+        assert_eq!(ws.region(source).unwrap().kind, original_kind);
+
+        // Remove then duplicate: ids remain unique and monotonic.
+        assert!(ws.remove_region(source).is_some());
+        let second_copy = ws.duplicate_region(copy).unwrap();
+        assert!(second_copy > next);
+        let ids: std::collections::BTreeSet<u64> = ws.regions().iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), ws.regions().len());
+    }
+
+    #[test]
+    fn page_management_validates_geometry_and_never_drops_regions() {
+        let mut ws = Worksheet::new("t");
+        assert!(!ws.remove_page(0));
+        assert_eq!(ws.pages.len(), 1);
+
+        for bad in [
+            Page {
+                width: 0.0,
+                height: 100.0,
+            },
+            Page {
+                width: -1.0,
+                height: 100.0,
+            },
+            Page {
+                width: f32::NAN,
+                height: 100.0,
+            },
+            Page {
+                width: 100.0,
+                height: f32::INFINITY,
+            },
+            Page {
+                width: mcrab::MAX_PAGE_DIMENSION_PT + 1.0,
+                height: 100.0,
+            },
+        ] {
+            assert_eq!(ws.add_page(bad), None);
+        }
+        assert_eq!(ws.pages.len(), 1);
+
+        let narrow = Page {
+            width: 300.0,
+            height: 500.0,
+        };
+        let landscape = Page {
+            width: 800.0,
+            height: 600.0,
+        };
+        assert_eq!(ws.add_page(narrow), Some(1));
+        assert_eq!(ws.add_page(landscape), Some(2));
+        assert_eq!(ws.pages, vec![Page::default(), narrow, landscape]);
+
+        let on_zero = ws.add(Position::default(), RegionKind::Text("zero".into()));
+        let on_one = ws.add(Position::default(), RegionKind::Text("one".into()));
+        let on_two = ws.add(Position::default(), RegionKind::Text("two".into()));
+        assert!(ws.set_region_page(on_one, 1));
+        assert!(ws.set_region_page(on_two, 2));
+
+        assert!(!ws.remove_page(3));
+        assert!(!ws.remove_page(usize::MAX));
+        assert!(ws.remove_page(1));
+
+        // Removing page 1 relocates its regions to page 0 and shifts page 2 down.
+        assert_eq!(ws.pages.len(), 2);
+        assert_eq!(ws.pages[1], landscape);
+        assert_eq!(ws.region_page(on_zero), Some(0));
+        assert_eq!(ws.region_page(on_one), Some(0));
+        assert_eq!(ws.region_page(on_two), Some(1));
+        assert_eq!(ws.regions().len(), 3);
+        assert_eq!(
+            ws.region(on_two).unwrap().kind,
+            RegionKind::Text("two".into())
+        );
+
+        // Removing page 0 relocates its regions to page 0 and shifts later pages.
+        assert!(ws.remove_page(0));
+        assert_eq!(ws.pages, vec![landscape]);
+        assert_eq!(ws.region_page(on_zero), Some(0));
+        assert_eq!(ws.region_page(on_one), Some(0));
+        assert_eq!(ws.region_page(on_two), Some(0));
+        assert_eq!(ws.regions().len(), 3);
+        assert!(!ws.remove_page(0));
+        assert_eq!(ws.pages.len(), 1);
+
+        // Region sizes survive page removal untouched.
+        assert!(ws.set_region_size(
+            on_two,
+            Some(Size {
+                width: 10.0,
+                height: 20.0,
+            })
+        ));
+        assert_eq!(ws.add_page(narrow), Some(1));
+        assert!(ws.set_region_page(on_two, 1));
+        assert!(ws.remove_page(1));
+        assert_eq!(ws.region_page(on_two), Some(0));
+        assert_eq!(
+            ws.region_size(on_two),
+            Some(Size {
+                width: 10.0,
+                height: 20.0,
+            })
+        );
     }
 }
