@@ -1,0 +1,946 @@
+//! Pure vector PDF export for Mathcrab worksheets.
+//!
+//! The exporter reuses the same laid-out math draw operations and text
+//! wrapping geometry as the screen painter ([`crate::render_bridge`],
+//! [`crate::text_layout`]) and writes them through `krilla` as real PDF paths
+//! and selectable text. Page dimensions come verbatim from
+//! [`mathcrab_document::Page`] in points, so exported geometry matches the
+//! on-screen page stack (minus view transforms, selection chrome, carets and
+//! editing overlays).
+//!
+//! # Fonts
+//!
+//! Regular, italic and bold Liberation Sans TrueType faces are compiled into
+//! the binary from `assets/fonts/` and embedded as subsets by `krilla`.
+//! Liberation Sans is distributed under the SIL Open Font License 1.1; the
+//! license notice is embedded in every exported PDF as an attachment and is
+//! also available at `assets/fonts/LICENSE.txt`. No system font lookup happens
+//! at export time, so output is deterministic on every machine and wasm build.
+//! Characters missing from the bundled faces are drawn with the font's
+//! `.notdef` glyph by `krilla` instead of panicking or aborting the export.
+//!
+//! # Bounds
+//!
+//! Export work is bounded by [`MAX_EXPORT_PAGES`], [`MAX_EXPORT_REGIONS`],
+//! [`MAX_EXPORT_DRAW_OPS`] and [`MAX_EXPORT_TEXT_BYTES`]. Exceeding a limit
+//! returns an [`ExportError`] before an unbounded list is materialized; the
+//! target path is only written atomically after the complete PDF is built in
+//! memory, so failures never leave a truncated or corrupt file.
+
+use std::fmt;
+use std::io;
+use std::path::Path;
+
+use krilla::Document as PdfDocument;
+use krilla::color::rgb;
+use krilla::embed::{AssociationKind, EmbeddedFile, MimeType};
+use krilla::error::KrillaError;
+use krilla::geom::{PathBuilder, Point as PdfPoint};
+use krilla::metadata::{DateTime, Metadata};
+use krilla::num::NormalizedF32;
+use krilla::page::PageSettings;
+use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke};
+use krilla::surface::Surface;
+use krilla::text::{Font, TextDirection};
+use mathcrab_document::{Page, Worksheet};
+use mathcrab_render::LayoutStyle;
+
+use crate::document_io::write_bytes_atomic;
+use crate::domain::{
+    MATH_FONT_SIZE, REGION_PADDING, RESULT_FONT_SIZE, RegionDisplay, RegionDisplayKind,
+    TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, evaluate_worksheet, evaluate_worksheet_with_editor,
+    math_line_layout,
+};
+use crate::render_bridge::{DrawOp, Point, Rect, math_layout_to_draw_ops};
+use crate::session::EditorSession;
+use crate::text_layout::TextGeometry;
+
+/// Regular Liberation Sans face bundled for deterministic PDF text output.
+pub const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Regular.ttf");
+
+/// Italic Liberation Sans face bundled for math identifiers.
+pub const FONT_ITALIC_BYTES: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Italic.ttf");
+
+/// Bold Liberation Sans face bundled for bold runs and bold-italic fallback.
+pub const FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Bold.ttf");
+
+/// SIL Open Font License 1.1 notice for the bundled Liberation Sans faces.
+pub const FONT_LICENSE_TEXT: &str = include_str!("../assets/fonts/LICENSE.txt");
+
+/// Name used when the font license notice is embedded in exported PDFs.
+pub const EMBEDDED_LICENSE_FILE_NAME: &str = "Mathcrab-Font-License-OFL-1.1.txt";
+
+/// Maximum number of pages accepted by one export.
+pub const MAX_EXPORT_PAGES: usize = 4096;
+
+/// Maximum number of regions processed by one export.
+pub const MAX_EXPORT_REGIONS: usize = 100_000;
+
+/// Maximum number of vector/text draw operations emitted into one PDF.
+pub const MAX_EXPORT_DRAW_OPS: usize = 2_000_000;
+
+/// Maximum total UTF-8 text bytes emitted as PDF text runs in one export.
+pub const MAX_EXPORT_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum accepted page width or height in points.
+pub const MAX_EXPORT_PAGE_DIMENSION_PT: f32 = 1_000_000.0;
+
+/// Which document pages an export should include.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageSelection {
+    /// Export every page of the worksheet in document order.
+    #[default]
+    AllPages,
+    /// Export only the zero-based page index given here.
+    SinglePage(usize),
+}
+
+impl PageSelection {
+    /// Selection for a zero-based current page index.
+    pub const fn current_page(page: usize) -> Self {
+        Self::SinglePage(page)
+    }
+}
+
+/// Summary of a completed PDF export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportReport {
+    /// Number of pages written to the PDF.
+    pub page_count: usize,
+    /// Size of the complete PDF byte stream.
+    pub bytes: usize,
+}
+
+/// Failure while building or writing a PDF export.
+#[derive(Debug)]
+pub enum ExportError {
+    /// The worksheet has no pages to export.
+    NoPages,
+    /// A single-page selection refers to a page index outside the worksheet.
+    PageOutOfRange {
+        /// Requested zero-based page index.
+        requested: usize,
+        /// Number of pages available in the worksheet.
+        available: usize,
+    },
+    /// A page has a non-finite, non-positive or oversized dimension.
+    InvalidPage {
+        /// Zero-based page index.
+        page: usize,
+        /// Invalid width in points.
+        width: f32,
+        /// Invalid height in points.
+        height: f32,
+    },
+    /// The selected page count exceeds [`MAX_EXPORT_PAGES`].
+    TooManyPages {
+        /// Configured page limit.
+        limit: usize,
+    },
+    /// The worksheet region count exceeds [`MAX_EXPORT_REGIONS`].
+    TooManyRegions {
+        /// Configured region limit.
+        limit: usize,
+    },
+    /// Drawing the worksheet would exceed [`MAX_EXPORT_DRAW_OPS`].
+    TooManyDrawOps {
+        /// Configured operation limit.
+        limit: usize,
+    },
+    /// Text content would exceed [`MAX_EXPORT_TEXT_BYTES`].
+    TooMuchText {
+        /// Configured text byte limit.
+        limit: usize,
+    },
+    /// A bundled font face could not be parsed by `krilla`.
+    FontUnavailable {
+        /// Human-readable face name (`regular`, `italic` or `bold`).
+        face: &'static str,
+    },
+    /// `krilla` failed while serializing the PDF document.
+    Pdf(KrillaError),
+    /// Writing the finished PDF bytes to the target path failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPages => f.write_str("worksheet has no pages to export"),
+            Self::PageOutOfRange {
+                requested,
+                available,
+            } => write!(
+                f,
+                "page {} is out of range for a {}-page worksheet",
+                requested + 1,
+                available
+            ),
+            Self::InvalidPage {
+                page,
+                width,
+                height,
+            } => write!(
+                f,
+                "page {} has invalid dimensions {width} x {height} pt",
+                page + 1
+            ),
+            Self::TooManyPages { limit } => {
+                write!(f, "export exceeds the {limit}-page limit")
+            }
+            Self::TooManyRegions { limit } => {
+                write!(f, "export exceeds the {limit}-region limit")
+            }
+            Self::TooManyDrawOps { limit } => {
+                write!(f, "export exceeds the {limit}-draw-operation limit")
+            }
+            Self::TooMuchText { limit } => {
+                write!(f, "export exceeds the {limit}-byte text limit")
+            }
+            Self::FontUnavailable { face } => {
+                write!(f, "bundled {face} PDF font could not be loaded")
+            }
+            Self::Pdf(error) => write!(f, "PDF serialization failed: {error}"),
+            Self::Io(error) => write!(f, "I/O error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pdf(error) => Some(error),
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<KrillaError> for ExportError {
+    fn from(error: KrillaError) -> Self {
+        Self::Pdf(error)
+    }
+}
+
+impl From<io::Error> for ExportError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Bundled font faces shared by every page of one export.
+struct PdfFonts {
+    regular: Font,
+    italic: Font,
+    bold: Font,
+}
+
+impl PdfFonts {
+    fn load() -> Result<Self, ExportError> {
+        let regular = Font::new(FONT_REGULAR_BYTES.into(), 0)
+            .ok_or(ExportError::FontUnavailable { face: "regular" })?;
+        let italic = Font::new(FONT_ITALIC_BYTES.into(), 0)
+            .ok_or(ExportError::FontUnavailable { face: "italic" })?;
+        let bold = Font::new(FONT_BOLD_BYTES.into(), 0)
+            .ok_or(ExportError::FontUnavailable { face: "bold" })?;
+        Ok(Self {
+            regular,
+            italic,
+            bold,
+        })
+    }
+
+    fn select(&self, italic: bool, bold: bool) -> Font {
+        if bold {
+            // Only regular, italic and bold faces are bundled; bold-italic
+            // runs use the bold face so emphasis is preserved.
+            self.bold.clone()
+        } else if italic {
+            self.italic.clone()
+        } else {
+            self.regular.clone()
+        }
+    }
+}
+
+/// Running counters enforcing bounded work across the whole export.
+#[derive(Debug, Default)]
+struct ExportBudget {
+    ops: usize,
+    text_bytes: usize,
+}
+
+impl ExportBudget {
+    fn record_op(&mut self) -> Result<(), ExportError> {
+        if self.ops >= MAX_EXPORT_DRAW_OPS {
+            return Err(ExportError::TooManyDrawOps {
+                limit: MAX_EXPORT_DRAW_OPS,
+            });
+        }
+        self.ops += 1;
+        Ok(())
+    }
+
+    fn record_text(&mut self, text: &str) -> Result<(), ExportError> {
+        let next = self.text_bytes.saturating_add(text.len());
+        if next > MAX_EXPORT_TEXT_BYTES {
+            return Err(ExportError::TooMuchText {
+                limit: MAX_EXPORT_TEXT_BYTES,
+            });
+        }
+        self.text_bytes = next;
+        Ok(())
+    }
+}
+
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+fn valid_page_dimension(value: f32) -> bool {
+    value.is_finite() && value > 0.0 && value <= MAX_EXPORT_PAGE_DIMENSION_PT
+}
+
+/// Resolve the selected zero-based page indices in deterministic order.
+fn selected_page_indices(
+    total_pages: usize,
+    selection: PageSelection,
+) -> Result<Vec<usize>, ExportError> {
+    if total_pages == 0 {
+        return Err(ExportError::NoPages);
+    }
+    match selection {
+        PageSelection::AllPages => {
+            if total_pages > MAX_EXPORT_PAGES {
+                return Err(ExportError::TooManyPages {
+                    limit: MAX_EXPORT_PAGES,
+                });
+            }
+            Ok((0..total_pages).collect())
+        }
+        PageSelection::SinglePage(index) => {
+            if index >= total_pages {
+                return Err(ExportError::PageOutOfRange {
+                    requested: index,
+                    available: total_pages,
+                });
+            }
+            Ok(vec![index])
+        }
+    }
+}
+
+/// Number of PDF pages a selection will produce for a worksheet with
+/// `total_pages` pages, without building the PDF.
+pub fn selected_page_count(
+    total_pages: usize,
+    selection: PageSelection,
+) -> Result<usize, ExportError> {
+    selected_page_indices(total_pages, selection).map(|pages| pages.len())
+}
+
+fn black_fill() -> Fill {
+    Fill {
+        paint: rgb::Color::new(0, 0, 0).into(),
+        opacity: NormalizedF32::ONE,
+        rule: FillRule::NonZero,
+    }
+}
+
+fn black_stroke(width: f32) -> Stroke {
+    Stroke {
+        paint: rgb::Color::new(0, 0, 0).into(),
+        // Match the screen painter's minimum visible stroke width at 100%.
+        width: finite_or_zero(width).max(0.5),
+        line_cap: LineCap::Butt,
+        line_join: LineJoin::Miter,
+        ..Stroke::default()
+    }
+}
+
+fn page_selected(selection: PageSelection, page: usize, total_pages: usize) -> bool {
+    match selection {
+        PageSelection::AllPages => page < total_pages,
+        PageSelection::SinglePage(selected) => page == selected,
+    }
+}
+
+fn draw_rule(surface: &mut Surface<'_>, rect: Rect) {
+    let x = finite_or_zero(rect.x);
+    let y = finite_or_zero(rect.y);
+    let width = finite_or_zero(rect.width);
+    let height = finite_or_zero(rect.height);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let mut builder = PathBuilder::new();
+    builder.move_to(x, y);
+    builder.line_to(x + width, y);
+    builder.line_to(x + width, y + height);
+    builder.line_to(x, y + height);
+    builder.close();
+    if let Some(path) = builder.finish() {
+        surface.set_fill(Some(black_fill()));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+}
+
+fn draw_polyline(surface: &mut Surface<'_>, points: &[Point], closed: bool, width: f32) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut builder = PathBuilder::new();
+    let first = points[0];
+    builder.move_to(finite_or_zero(first.x), finite_or_zero(first.y));
+    for point in &points[1..] {
+        builder.line_to(finite_or_zero(point.x), finite_or_zero(point.y));
+    }
+    if closed {
+        let last = points[points.len() - 1];
+        if last != first {
+            builder.line_to(finite_or_zero(first.x), finite_or_zero(first.y));
+        }
+        builder.close();
+    }
+    if let Some(path) = builder.finish() {
+        surface.set_fill(None);
+        surface.set_stroke(Some(black_stroke(width)));
+        surface.draw_path(&path);
+    }
+}
+
+struct TextRunSpec<'a> {
+    x: f32,
+    baseline: f32,
+    text: &'a str,
+    font_size: f32,
+    italic: bool,
+    bold: bool,
+}
+
+fn draw_text_run(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    run: TextRunSpec<'_>,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    budget.record_op()?;
+    if run.text.is_empty() {
+        return Ok(());
+    }
+    budget.record_text(run.text)?;
+    let font_size = finite_or_zero(run.font_size);
+    if font_size <= 0.0 {
+        return Ok(());
+    }
+    surface.set_fill(Some(black_fill()));
+    surface.set_stroke(None);
+    surface.draw_text(
+        PdfPoint::from_xy(finite_or_zero(run.x), finite_or_zero(run.baseline)),
+        fonts.select(run.italic, run.bold),
+        font_size,
+        run.text,
+        false,
+        TextDirection::Auto,
+    );
+    Ok(())
+}
+
+fn draw_draw_op(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    op: &DrawOp,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    match op {
+        DrawOp::TextRun {
+            origin,
+            baseline,
+            text,
+            font_size,
+            italic,
+            bold,
+            ..
+        } => draw_text_run(
+            surface,
+            fonts,
+            TextRunSpec {
+                x: origin.x,
+                baseline: *baseline,
+                text,
+                font_size: *font_size,
+                italic: *italic,
+                bold: *bold,
+            },
+            budget,
+        ),
+        DrawOp::Rule { rect } => {
+            budget.record_op()?;
+            draw_rule(surface, *rect);
+            Ok(())
+        }
+        DrawOp::Line { from, to, width } => {
+            budget.record_op()?;
+            draw_polyline(surface, &[*from, *to], false, *width);
+            Ok(())
+        }
+        DrawOp::Polyline {
+            points,
+            closed,
+            width,
+        } => {
+            budget.record_op()?;
+            draw_polyline(surface, points, *closed, *width);
+            Ok(())
+        }
+    }
+}
+
+fn draw_region(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    region: &RegionDisplay,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    let pos_x = finite_or_zero(region.pos.x);
+    let pos_y = finite_or_zero(region.pos.y);
+    let content_origin = Point {
+        x: pos_x + REGION_PADDING,
+        y: pos_y + REGION_PADDING,
+    };
+    match &region.kind {
+        RegionDisplayKind::Math {
+            source,
+            layout,
+            outcome,
+            editing,
+            ..
+        } => {
+            // An empty region being edited only shows the UI placeholder;
+            // keep that chrome out of exported documents.
+            if *editing && source.trim().is_empty() {
+                return Ok(());
+            }
+            let style = LayoutStyle::new(MATH_FONT_SIZE);
+            let ops = math_layout_to_draw_ops(layout, &style, content_origin);
+            for op in &ops {
+                draw_draw_op(surface, fonts, op, budget)?;
+            }
+            if let Some(outcome) = outcome {
+                // Editing/parse diagnostic lines are UI overlays, so reserve
+                // only the non-editing result line below the layout.
+                let lines = math_line_layout(layout.content_height(), false, false, true);
+                let result_y = content_origin.y
+                    + lines
+                        .result_y
+                        .unwrap_or_else(|| layout.content_height() + 2.0);
+                let display_text = outcome.display_text();
+                draw_text_run(
+                    surface,
+                    fonts,
+                    TextRunSpec {
+                        x: content_origin.x,
+                        baseline: result_y + RESULT_FONT_SIZE * 0.8,
+                        text: &display_text,
+                        font_size: RESULT_FONT_SIZE,
+                        italic: false,
+                        bold: false,
+                    },
+                    budget,
+                )?;
+            }
+        }
+        RegionDisplayKind::Text { text, .. } => {
+            let wrap_width = (finite_or_zero(region.bounds.width) - 2.0 * REGION_PADDING).max(1.0);
+            let geometry = TextGeometry::new(text, wrap_width, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT);
+            for (index, line) in geometry.lines.iter().enumerate() {
+                if line.start >= line.end || line.end > text.len() {
+                    continue;
+                }
+                let line_text = &text[line.start..line.end];
+                let line_top = content_origin.y + geometry.line_top(index);
+                draw_text_run(
+                    surface,
+                    fonts,
+                    TextRunSpec {
+                        x: content_origin.x,
+                        baseline: line_top + TEXT_FONT_SIZE * 0.8,
+                        text: line_text,
+                        font_size: TEXT_FONT_SIZE,
+                        italic: false,
+                        bold: false,
+                    },
+                    budget,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build a vector PDF from already-laid-out regions and worksheet pages.
+///
+/// `pages` supply each PDF page size in points and `regions` come from
+/// [`evaluate_worksheet`] / [`evaluate_worksheet_with_editor`] (or a live app
+/// display cache). Regions are filtered to each selected page and ordered
+/// top-to-bottom then left-to-right with region id as a tiebreaker, matching
+/// worksheet reading order independent of slice order. Pages are emitted in
+/// ascending document order. The returned bytes are a complete PDF beginning
+/// with `%PDF-`.
+pub fn export_pdf_from_regions(
+    title: &str,
+    pages: &[Page],
+    regions: &[RegionDisplay],
+    selection: PageSelection,
+) -> Result<Vec<u8>, ExportError> {
+    let page_indices = selected_page_indices(pages.len(), selection)?;
+    if regions.len() > MAX_EXPORT_REGIONS {
+        return Err(ExportError::TooManyRegions {
+            limit: MAX_EXPORT_REGIONS,
+        });
+    }
+    // Preflight text weight before any wrapping allocates per-line geometry
+    // for the selected pages; emitted runs are counted again as they are drawn.
+    let mut preflight_text_bytes = 0usize;
+    for region in regions {
+        if !page_selected(selection, region.page, pages.len()) {
+            continue;
+        }
+        let bytes = match &region.kind {
+            RegionDisplayKind::Math { source, .. } => source.len(),
+            RegionDisplayKind::Text { text, .. } => text.len(),
+        };
+        preflight_text_bytes = preflight_text_bytes.saturating_add(bytes);
+        if preflight_text_bytes > MAX_EXPORT_TEXT_BYTES {
+            return Err(ExportError::TooMuchText {
+                limit: MAX_EXPORT_TEXT_BYTES,
+            });
+        }
+    }
+    for &page_index in &page_indices {
+        let page = pages[page_index];
+        if !valid_page_dimension(page.width) || !valid_page_dimension(page.height) {
+            return Err(ExportError::InvalidPage {
+                page: page_index,
+                width: page.width,
+                height: page.height,
+            });
+        }
+    }
+
+    let fonts = PdfFonts::load()?;
+    let mut document = PdfDocument::new();
+
+    let mut metadata = Metadata::new()
+        .creator("Mathcrab".to_string())
+        .producer("Mathcrab PDF export (krilla)".to_string())
+        .description(
+            "Vector worksheet export with embedded subset fonts. Liberation Sans is licensed under the SIL Open Font License 1.1; the license notice is embedded as an attachment."
+                .to_string(),
+        )
+        .keywords(vec![
+            "Mathcrab".to_string(),
+            "worksheet".to_string(),
+            "vector".to_string(),
+        ]);
+    if !title.trim().is_empty() {
+        metadata = metadata.title(title.to_string());
+    }
+    document.set_metadata(metadata);
+
+    // Embed the OFL notice so the exported PDF carries its own font license.
+    let _ = document.embed_file(EmbeddedFile {
+        path: EMBEDDED_LICENSE_FILE_NAME.to_string(),
+        mime_type: MimeType::new("text/plain"),
+        description: Some(
+            "SIL Open Font License 1.1 notice for the embedded Liberation Sans fonts".to_string(),
+        ),
+        association_kind: AssociationKind::Supplement,
+        data: FONT_LICENSE_TEXT.as_bytes().into(),
+        modification_date: Some(DateTime::new(2024).month(1).day(1)),
+        compress: Some(true),
+        location: None,
+    });
+
+    let mut budget = ExportBudget::default();
+    for page_index in page_indices {
+        let page = pages[page_index];
+        let settings =
+            PageSettings::from_wh(page.width, page.height).ok_or(ExportError::InvalidPage {
+                page: page_index,
+                width: page.width,
+                height: page.height,
+            })?;
+        let mut page_writer = document.start_page_with(settings);
+        let mut surface = page_writer.surface();
+
+        let mut page_regions: Vec<&RegionDisplay> = regions
+            .iter()
+            .filter(|region| region.page == page_index)
+            .collect();
+        page_regions.sort_by(|a, b| {
+            finite_or_zero(a.pos.y)
+                .total_cmp(&finite_or_zero(b.pos.y))
+                .then(finite_or_zero(a.pos.x).total_cmp(&finite_or_zero(b.pos.x)))
+                .then(a.id.cmp(&b.id))
+        });
+        for region in page_regions {
+            draw_region(&mut surface, &fonts, region, &mut budget)?;
+        }
+
+        surface.finish();
+        page_writer.finish();
+    }
+
+    let bytes = document.finish()?;
+    Ok(bytes)
+}
+
+/// Export a worksheet's pages to PDF bytes without an editor session.
+pub fn export_worksheet_pdf(
+    worksheet: &Worksheet,
+    selection: PageSelection,
+) -> Result<Vec<u8>, ExportError> {
+    let regions = evaluate_worksheet(worksheet);
+    export_pdf_from_regions(&worksheet.title, &worksheet.pages, &regions, selection)
+}
+
+/// Export a worksheet using an [`EditorSession`]'s live sources and results.
+pub fn export_worksheet_with_editor_pdf(
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+    selection: PageSelection,
+) -> Result<Vec<u8>, ExportError> {
+    let regions = evaluate_worksheet_with_editor(worksheet, editor);
+    export_pdf_from_regions(&worksheet.title, &worksheet.pages, &regions, selection)
+}
+
+/// Build a PDF from laid-out regions and write it atomically to `path`.
+///
+/// The PDF is completely serialized in memory before the target is touched.
+/// On success [`ExportReport`] describes the page count and byte size; on
+/// failure any temporary sibling file is removed and the previous target file
+/// (if any) is left untouched.
+pub fn export_pdf_to_path(
+    path: &Path,
+    title: &str,
+    pages: &[Page],
+    regions: &[RegionDisplay],
+    selection: PageSelection,
+) -> Result<ExportReport, ExportError> {
+    let page_count = selected_page_count(pages.len(), selection)?;
+    let bytes = export_pdf_from_regions(title, pages, regions, selection)?;
+    write_bytes_atomic(path, &bytes)?;
+    Ok(ExportReport {
+        page_count,
+        bytes: bytes.len(),
+    })
+}
+
+/// Export a worksheet to a PDF file atomically.
+pub fn export_worksheet_pdf_to_path(
+    path: &Path,
+    worksheet: &Worksheet,
+    selection: PageSelection,
+) -> Result<ExportReport, ExportError> {
+    let regions = evaluate_worksheet(worksheet);
+    export_pdf_to_path(
+        path,
+        &worksheet.title,
+        &worksheet.pages,
+        &regions,
+        selection,
+    )
+}
+
+/// Export a worksheet with live editor content to a PDF file atomically.
+pub fn export_worksheet_with_editor_pdf_to_path(
+    path: &Path,
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+    selection: PageSelection,
+) -> Result<ExportReport, ExportError> {
+    let regions = evaluate_worksheet_with_editor(worksheet, editor);
+    export_pdf_to_path(
+        path,
+        &worksheet.title,
+        &worksheet.pages,
+        &regions,
+        selection,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mathcrab_core::{BinOp, Expr, Statement};
+    use mathcrab_document::{Position, RegionKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_path(label: &str) -> std::path::PathBuf {
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "mathcrab-pdf-unit-{}-{label}-{id}.pdf",
+            std::process::id()
+        ))
+    }
+
+    fn sample_worksheet() -> Worksheet {
+        let mut ws = Worksheet::new("Unit export");
+        ws.add(
+            Position { x: 40.0, y: 50.0 },
+            RegionKind::Math(Statement::Define {
+                name: "F".into(),
+                expr: Expr::Number(4.0),
+            }),
+        );
+        ws.add(
+            Position { x: 40.0, y: 90.0 },
+            RegionKind::Math(Statement::Evaluate(Expr::Binary {
+                op: BinOp::Div,
+                lhs: Box::new(Expr::Ident("F".into())),
+                rhs: Box::new(Expr::Number(2.0)),
+            })),
+        );
+        ws.add(
+            Position { x: 40.0, y: 150.0 },
+            RegionKind::Text("Plain notes".into()),
+        );
+        ws
+    }
+
+    #[test]
+    fn bundled_fonts_parse_and_license_is_ofl() {
+        let fonts = PdfFonts::load().expect("bundled fonts must load");
+        assert!(!fonts.select(false, false).units_per_em().is_nan());
+        assert!(FONT_LICENSE_TEXT.contains("SIL OPEN FONT LICENSE"));
+        assert!(FONT_LICENSE_TEXT.contains("Liberation"));
+    }
+
+    #[test]
+    fn page_selection_validates_bounds_and_limits() {
+        assert!(matches!(
+            selected_page_indices(0, PageSelection::AllPages),
+            Err(ExportError::NoPages)
+        ));
+        assert!(matches!(
+            selected_page_indices(2, PageSelection::SinglePage(2)),
+            Err(ExportError::PageOutOfRange {
+                requested: 2,
+                available: 2
+            })
+        ));
+        assert_eq!(selected_page_count(3, PageSelection::AllPages).unwrap(), 3);
+        assert_eq!(
+            selected_page_count(3, PageSelection::SinglePage(1)).unwrap(),
+            1
+        );
+        let too_many = vec![Page::default(); MAX_EXPORT_PAGES + 1];
+        assert!(matches!(
+            export_pdf_from_regions("", &too_many, &[], PageSelection::AllPages),
+            Err(ExportError::TooManyPages { .. })
+        ));
+    }
+
+    #[test]
+    fn export_is_deterministic_and_handles_regions_out_of_order() {
+        let ws = sample_worksheet();
+        let first = export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap();
+        let second = export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap();
+        assert!(first.starts_with(b"%PDF"));
+        assert_eq!(first, second, "same worksheet exports identical bytes");
+
+        let mut regions = evaluate_worksheet(&ws);
+        regions.reverse();
+        let reordered =
+            export_pdf_from_regions(&ws.title, &ws.pages, &regions, PageSelection::AllPages)
+                .unwrap();
+        assert_eq!(
+            first, reordered,
+            "region slice order must not affect reading-order output"
+        );
+    }
+
+    #[test]
+    fn invalid_pages_and_budget_limits_return_errors() {
+        let ws = sample_worksheet();
+        let invalid = vec![Page {
+            width: f32::NAN,
+            height: 792.0,
+        }];
+        let regions = evaluate_worksheet(&ws);
+        assert!(matches!(
+            export_pdf_from_regions("bad", &invalid, &regions, PageSelection::AllPages),
+            Err(ExportError::InvalidPage { page: 0, .. })
+        ));
+        let zero = vec![Page {
+            width: 0.0,
+            height: 792.0,
+        }];
+        assert!(matches!(
+            export_pdf_from_regions("bad", &zero, &regions, PageSelection::AllPages),
+            Err(ExportError::InvalidPage { page: 0, .. })
+        ));
+
+        let mut budget = ExportBudget {
+            ops: MAX_EXPORT_DRAW_OPS,
+            text_bytes: 0,
+        };
+        assert!(matches!(
+            budget.record_op(),
+            Err(ExportError::TooManyDrawOps { .. })
+        ));
+        let mut budget = ExportBudget {
+            ops: 0,
+            text_bytes: MAX_EXPORT_TEXT_BYTES,
+        };
+        assert!(matches!(
+            budget.record_text("x"),
+            Err(ExportError::TooMuchText { .. })
+        ));
+    }
+
+    #[test]
+    fn oversized_text_is_rejected_before_layout() {
+        let oversized = "a".repeat(MAX_EXPORT_TEXT_BYTES + 1);
+        let regions = vec![RegionDisplay {
+            id: 0,
+            page: 0,
+            pos: Position::default(),
+            bounds: crate::domain::Size {
+                width: 400.0,
+                height: 20.0,
+            },
+            kind: RegionDisplayKind::Text {
+                text: oversized,
+                editing: false,
+            },
+        }];
+        assert!(matches!(
+            export_pdf_from_regions(
+                "huge text",
+                &[Page::default()],
+                &regions,
+                PageSelection::AllPages
+            ),
+            Err(ExportError::TooMuchText { .. })
+        ));
+    }
+
+    #[test]
+    fn empty_worksheet_exports_blank_page_and_invalid_path_fails_cleanly() {
+        let ws = Worksheet::new("Blank");
+        let bytes = export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap();
+        assert!(bytes.starts_with(b"%PDF"));
+        assert!(bytes.ends_with(b"%%EOF\n") || bytes.ends_with(b"%%EOF"));
+
+        let dir = temp_path("directory");
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = export_worksheet_pdf_to_path(&dir, &ws, PageSelection::AllPages);
+        assert!(matches!(report, Err(ExportError::Io(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

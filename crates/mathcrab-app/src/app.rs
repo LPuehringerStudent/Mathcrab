@@ -9,6 +9,11 @@
 //! Shortcuts (Ctrl = Control on Linux/Windows, Cmd on macOS):
 //! - `Ctrl/Cmd+N` new blank worksheet, `Ctrl/Cmd+O` open, `Ctrl/Cmd+S` save,
 //!   `Shift+Ctrl/Cmd+S` save as. Dropping a `.mcrab` file opens it.
+//! - `Shift+Ctrl/Cmd+E` exports all pages of the worksheet to a vector PDF via
+//!   the save dialog (or the injected path override in headless runs). The
+//!   toolbar `Export PDF…` button and `PDF` menu also export the current page
+//!   or run the print/open fallback, which writes a temporary PDF and prints
+//!   it or opens it in the system viewer.
 //! - `Ctrl/Cmd+Z` undo, `Shift+Ctrl/Cmd+Z` / `Ctrl/Cmd+Y` redo. History is
 //!   per document and interleaves structural region/page edits with math and
 //!   text source edits; typing bursts coalesce, structural/template/paste/IME
@@ -39,6 +44,7 @@
 //!   prompted on startup; successful save/discard/restore cleans them up.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
@@ -61,6 +67,7 @@ use crate::domain::{
     SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, load_document, math_line_layout,
 };
 use crate::editor::Template;
+use crate::export::{PageSelection, export_pdf_to_path};
 use crate::layout_map::MathGeometry;
 use crate::prefs::{
     Preferences, ThemePreference, default_preferences_path, load_preferences, save_preferences,
@@ -82,6 +89,8 @@ const RESIZE_HANDLE_SIZE: f32 = 10.0;
 
 /// Maximum search radius for hit-testing the resize handle in points.
 const RESIZE_HANDLE_GRAB_PAD: f32 = 2.0;
+
+static TEMP_PDF_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 struct ActiveGeometry {
@@ -149,6 +158,8 @@ pub struct MathcrabApp {
     prefs_path: Option<PathBuf>,
     autosave_dir: Option<PathBuf>,
     status_error: Option<String>,
+    status_notice: Option<String>,
+    export_path_override: Option<PathBuf>,
     last_title: String,
     last_canvas_size: Vec2,
     editor: EditorSession,
@@ -208,6 +219,8 @@ impl MathcrabApp {
             prefs_path,
             autosave_dir,
             status_error: None,
+            status_notice: None,
+            export_path_override: None,
             last_title: String::new(),
             last_canvas_size: Vec2::new(800.0, 600.0),
             editor,
@@ -281,6 +294,21 @@ impl MathcrabApp {
     /// Latest open/drop status error, if any.
     pub fn status_error(&self) -> Option<&str> {
         self.status_error.as_deref()
+    }
+
+    /// Latest non-error status notice (for example a completed PDF export).
+    pub fn status_notice(&self) -> Option<&str> {
+        self.status_notice.as_deref()
+    }
+
+    /// Override the target path used by the interactive Export PDF action.
+    ///
+    /// When set, [`Self::export_pdf_with_dialog`] and the toolbar/shortcut
+    /// export actions write to this path instead of opening a native save
+    /// dialog, which makes export flows testable headlessly. Pass `None` to
+    /// restore the normal `rfd` save dialog.
+    pub fn set_export_path_override(&mut self, path: Option<PathBuf>) {
+        self.export_path_override = path;
     }
 
     /// Current active page index for navigation and placement.
@@ -371,6 +399,7 @@ impl MathcrabApp {
         self.last_sheet_active = None;
         self.last_title.clear();
         self.last_autosave_ms = 0;
+        self.status_notice = None;
     }
 
     /// Open a `.mcrab` path, keeping the previous document on failure.
@@ -383,11 +412,13 @@ impl MathcrabApp {
             Ok(document) => {
                 self.apply_loaded_document(document);
                 self.status_error = None;
+                self.status_notice = None;
                 self.preferences.add_recent(path);
                 self.persist_preferences();
                 true
             }
             Err(error) => {
+                self.status_notice = None;
                 self.status_error = Some(format!("Failed to open {}: {error}", path.display()));
                 false
             }
@@ -417,6 +448,7 @@ impl MathcrabApp {
     pub fn new_blank(&mut self) {
         self.apply_loaded_document(Document::new_blank());
         self.status_error = None;
+        self.status_notice = None;
     }
 
     /// Open the native file dialog and load the picked `.mcrab` file.
@@ -490,12 +522,199 @@ impl MathcrabApp {
                 self.preferences.add_recent(path);
                 self.persist_preferences();
                 self.status_error = None;
+                self.status_notice = None;
                 self.structure_revision = self.structure_revision.wrapping_add(1);
                 self.sync_sheet_if_needed();
                 true
             }
             Err(error) => {
+                self.status_notice = None;
                 self.status_error = Some(format!("Failed to save {}: {error}", path.display()));
+                false
+            }
+        }
+    }
+
+    /// Export the live worksheet to a vector PDF at `path` without dialogs.
+    ///
+    /// This is the headless/testable export command API: it syncs the live
+    /// editor state into the display cache, serializes all requested pages
+    /// through [`crate::export`] and writes atomically. Failures leave any
+    /// previous file untouched and report an error in the status bar instead
+    /// of panicking; success records a status notice with the page count.
+    pub fn export_pdf_to_path(&mut self, path: impl AsRef<Path>, selection: PageSelection) -> bool {
+        let path = path.as_ref();
+        self.sync_sheet_if_needed();
+        match export_pdf_to_path(
+            path,
+            &self.document.worksheet.title,
+            &self.document.worksheet.pages,
+            &self.sheet.regions,
+            selection,
+        ) {
+            Ok(report) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Exported {} page(s) to {}",
+                    report.page_count,
+                    path.display()
+                ));
+                true
+            }
+            Err(error) => {
+                self.status_notice = None;
+                self.status_error = Some(format!(
+                    "Failed to export PDF to {}: {error}",
+                    path.display()
+                ));
+                false
+            }
+        }
+    }
+
+    /// Export the worksheet to PDF bytes using the current live display state.
+    ///
+    /// Primarily useful for tests and callers that want the bytes without
+    /// touching the filesystem; failures are returned as [`crate::export::ExportError`].
+    pub fn export_pdf_bytes(
+        &mut self,
+        selection: PageSelection,
+    ) -> Result<Vec<u8>, crate::export::ExportError> {
+        self.sync_sheet_if_needed();
+        crate::export::export_pdf_from_regions(
+            &self.document.worksheet.title,
+            &self.document.worksheet.pages,
+            &self.sheet.regions,
+            selection,
+        )
+    }
+
+    fn default_export_file_name(&self) -> String {
+        let display = self.document.display_name();
+        let stem = Path::new(&display)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("worksheet");
+        format!("{stem}.pdf")
+    }
+
+    fn temp_pdf_path(&self) -> PathBuf {
+        let display = self.document.display_name();
+        let raw_stem = Path::new(&display)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("worksheet");
+        let stem: String = raw_stem
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        let stem = if stem.is_empty() {
+            "worksheet".to_string()
+        } else {
+            stem
+        };
+        let count = TEMP_PDF_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "mathcrab-{stem}-{}-{count}.pdf",
+            std::process::id()
+        ))
+    }
+
+    /// Show the native save dialog (or the injected path override) and export
+    /// the selected pages to PDF.
+    ///
+    /// Returns `true` when a PDF was written. Cancelling the dialog returns
+    /// `false` without touching status; write or serialization errors are
+    /// reported through [`Self::status_error`].
+    pub fn export_pdf_with_dialog(&mut self, selection: PageSelection) -> bool {
+        let path = if let Some(path) = self.export_path_override.clone() {
+            path
+        } else {
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter("PDF document", &["pdf"])
+                .set_file_name(self.default_export_file_name());
+            if let Some(parent) = self.document.path.as_ref().and_then(|path| path.parent()) {
+                dialog = dialog.set_directory(parent);
+            }
+            let Some(path) = dialog.save_file() else {
+                return false;
+            };
+            path
+        };
+        let path = if path.extension().is_none() {
+            let mut with_extension = path;
+            with_extension.set_extension("pdf");
+            with_extension
+        } else {
+            path
+        };
+        self.export_pdf_to_path(path, selection)
+    }
+
+    /// Export the current page through the interactive save dialog/override.
+    pub fn export_current_page_with_dialog(&mut self) -> bool {
+        let page = self.current_page.min(self.page_count().saturating_sub(1));
+        self.export_pdf_with_dialog(PageSelection::SinglePage(page))
+    }
+
+    /// Export a temporary PDF and print it or open it in the system viewer.
+    ///
+    /// Printing is attempted through [`crate::platform::print_file`]; when no
+    /// print hook is available (or spawning it fails) the exported temporary
+    /// PDF is opened with [`crate::platform::open_file`] and its path is shown
+    /// in the status notice. Failures are surfaced in the status bar; the
+    /// temporary file is left in place for manual opening.
+    pub fn print_or_open_pdf(&mut self, selection: PageSelection) -> bool {
+        let path = self.temp_pdf_path();
+        self.sync_sheet_if_needed();
+        match export_pdf_to_path(
+            &path,
+            &self.document.worksheet.title,
+            &self.document.worksheet.pages,
+            &self.sheet.regions,
+            selection,
+        ) {
+            Ok(report) => {
+                self.status_error = None;
+                match crate::platform::print_file(&path) {
+                    Ok(()) => {
+                        self.status_notice = Some(format!(
+                            "Sent {} page(s) to the system print queue: {}",
+                            report.page_count,
+                            path.display()
+                        ));
+                        true
+                    }
+                    Err(print_error) => match crate::platform::open_file(&path) {
+                        Ok(()) => {
+                            self.status_notice = Some(format!(
+                                "Printing unavailable ({print_error}); opened exported PDF: {}",
+                                path.display()
+                            ));
+                            true
+                        }
+                        Err(open_error) => {
+                            self.status_notice = None;
+                            self.status_error = Some(format!(
+                                "Printing failed ({print_error}) and opening the exported PDF failed ({open_error}): {}",
+                                path.display()
+                            ));
+                            false
+                        }
+                    },
+                }
+            }
+            Err(error) => {
+                self.status_notice = None;
+                self.status_error = Some(format!("Failed to export PDF: {error}"));
                 false
             }
         }
@@ -1042,6 +1261,9 @@ impl MathcrabApp {
         let mut new_clicked = false;
         let mut save_clicked = false;
         let mut save_as_clicked = false;
+        let mut export_all_clicked = false;
+        let mut export_current_clicked = false;
+        let mut print_open_clicked = false;
         let mut zoom_in = false;
         let mut zoom_out = false;
         let mut zoom_reset = false;
@@ -1060,6 +1282,7 @@ impl MathcrabApp {
         let mut recovery_restore = false;
         let mut recovery_discard = false;
         let mut dismiss_error = false;
+        let mut dismiss_notice = false;
 
         let theme_label = format!("Theme: {}", self.preferences.theme);
         let zoom_percent = (self.model.view.zoom() * 100.0).round() as i32;
@@ -1096,6 +1319,41 @@ impl MathcrabApp {
                 {
                     save_as_clicked = true;
                 }
+                if ui
+                    .button("Export PDF…")
+                    .on_hover_text("Export all pages to vector PDF (Shift+Ctrl/Cmd+E)")
+                    .clicked()
+                {
+                    export_all_clicked = true;
+                }
+                ui.menu_button("PDF", |ui| {
+                    if ui
+                        .button("Export all pages…")
+                        .on_hover_text("Export every page to vector PDF (Shift+Ctrl/Cmd+E)")
+                        .clicked()
+                    {
+                        export_all_clicked = true;
+                        ui.close();
+                    }
+                    if ui
+                        .button("Export current page…")
+                        .on_hover_text("Export only the active page to vector PDF")
+                        .clicked()
+                    {
+                        export_current_clicked = true;
+                        ui.close();
+                    }
+                    if ui
+                        .button("Print / Open PDF…")
+                        .on_hover_text(
+                            "Generate a temporary PDF and print it or open it in the system viewer",
+                        )
+                        .clicked()
+                    {
+                        print_open_clicked = true;
+                        ui.close();
+                    }
+                });
                 let recent_label = format!("Recent ({})", recent_files.len());
                 ui.menu_button(recent_label, |ui| {
                     if recent_files.is_empty() {
@@ -1269,6 +1527,15 @@ impl MathcrabApp {
         if save_as_clicked {
             self.save_as_with_dialog();
         }
+        if export_all_clicked {
+            self.export_pdf_with_dialog(PageSelection::AllPages);
+        }
+        if export_current_clicked {
+            self.export_current_page_with_dialog();
+        }
+        if print_open_clicked {
+            self.print_or_open_pdf(PageSelection::AllPages);
+        }
         if zoom_out {
             self.zoom_from_center(1.0 / 1.1);
         }
@@ -1331,6 +1598,7 @@ impl MathcrabApp {
         }
 
         let error_text = self.status_error.clone();
+        let notice_text = self.status_notice.clone();
         let document_name = self.document.display_name();
         let dirty_marker = if self.document.dirty { " *" } else { "" };
         let region_count = self.sheet.regions.len();
@@ -1354,6 +1622,11 @@ impl MathcrabApp {
                     if ui.button("Dismiss").clicked() {
                         dismiss_error = true;
                     }
+                } else if let Some(notice) = &notice_text {
+                    ui.colored_label(Color32::from_rgb(40, 130, 70), notice);
+                    if ui.button("Dismiss").clicked() {
+                        dismiss_notice = true;
+                    }
                 } else if let Some(region_id) = active_region {
                     ui.label(format!(
                         "{document_name}{dirty_marker} · {region_count} region(s) · Editing region {region_id} (Esc to finish) · {page_status} · {eval_status} · {:.0}%",
@@ -1372,6 +1645,9 @@ impl MathcrabApp {
         });
         if dismiss_error {
             self.status_error = None;
+        }
+        if dismiss_notice {
+            self.status_notice = None;
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1401,7 +1677,7 @@ impl MathcrabApp {
             self.drop_path(&path);
         }
 
-        let (open, new, save, save_as) = ctx.input(|input| {
+        let (open, new, save, save_as, export) = ctx.input(|input| {
             let command = input.modifiers.command || input.modifiers.ctrl;
             let shift = input.modifiers.shift;
             (
@@ -1409,6 +1685,7 @@ impl MathcrabApp {
                 command && input.key_pressed(egui::Key::N),
                 command && !shift && input.key_pressed(egui::Key::S),
                 command && shift && input.key_pressed(egui::Key::S),
+                command && shift && input.key_pressed(egui::Key::E),
             )
         });
         if open {
@@ -1422,6 +1699,9 @@ impl MathcrabApp {
         }
         if save_as {
             self.save_as_with_dialog();
+        }
+        if export {
+            self.export_pdf_with_dialog(PageSelection::AllPages);
         }
     }
 
