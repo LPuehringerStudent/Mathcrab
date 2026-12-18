@@ -1,6 +1,7 @@
 //! Text and JSON rendering for evaluation reports.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use crate::eval::{EvalReport, Failure, Location, SourceKind, Success, format_result};
 use mathcrab_core::{Number, Value};
@@ -48,7 +49,7 @@ pub(crate) fn render_check_summary_text(report: &EvalReport, source: SourceKind)
                 "statements"
             }
         }
-        SourceKind::Mcdx => {
+        SourceKind::Mcdx | SourceKind::Mcrab => {
             if report.checked == 1 {
                 "region"
             } else {
@@ -127,6 +128,38 @@ pub(crate) fn render_check_load_error_json(source: SourceKind, message: &str) ->
     out.push_str("{\"ok\":false,\"command\":\"check\",\"source_kind\":");
     push_json_string(&mut out, source.as_str());
     out.push_str(",\"checked\":0,\"errors\":[");
+    push_message_json(&mut out, message);
+    out.push_str("]}");
+    out
+}
+
+/// Render a successful `convert` summary as text.
+pub(crate) fn render_convert_success_text(input: &Path, output: &Path, regions: usize) -> String {
+    let noun = if regions == 1 { "region" } else { "regions" };
+    format!(
+        "converted {} -> {} ({regions} {noun})\n",
+        input.display(),
+        output.display()
+    )
+}
+
+/// Render a successful `convert` summary as compact JSON.
+pub(crate) fn render_convert_success_json(input: &str, output: &str, regions: usize) -> String {
+    let mut out = String::new();
+    out.push_str("{\"ok\":true,\"command\":\"convert\",\"source_kind\":\"mcdx\"");
+    out.push_str(",\"target_kind\":\"mcrab\",\"input\":");
+    push_json_string(&mut out, input);
+    out.push_str(",\"output\":");
+    push_json_string(&mut out, output);
+    let _ = write!(out, ",\"regions\":{regions}}}");
+    out
+}
+
+/// Render a failed `convert` result as compact JSON.
+pub(crate) fn render_convert_error_json(message: &str) -> String {
+    let mut out = String::new();
+    out.push_str("{\"ok\":false,\"command\":\"convert\",\"source_kind\":\"mcdx\"");
+    out.push_str(",\"target_kind\":\"mcrab\",\"errors\":[");
     push_message_json(&mut out, message);
     out.push_str("]}");
     out
