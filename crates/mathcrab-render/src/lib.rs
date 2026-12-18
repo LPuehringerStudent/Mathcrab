@@ -2,7 +2,7 @@
 //! superscripts, subscripts, radicals, matrices) for a GUI backend to draw.
 //!
 //! The crate defines a toolkit- and font-independent layout tree in document
-//! points. [`layout`] walks a [`mathcrab_core::Expr`] and returns a
+//! points. [`layout()`] walks a [`mathcrab_core::Expr`] and returns a
 //! [`LayoutBox`]; backends inspect the public node types in [`tree`] or query
 //! each box's [`Metrics`]. [`to_text`] remains the linear plain-text fallback
 //! used by the CLI.

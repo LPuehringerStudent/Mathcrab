@@ -35,7 +35,7 @@ pub enum Box {
 
 /// Alias for the root layout tree node.
 ///
-/// `LayoutBox` is the return type of [`crate::layout`] and the recursive child
+/// `LayoutBox` is the return type of [`crate::layout()`] and the recursive child
 /// type inside composite nodes.
 pub type LayoutBox = Box;
 
