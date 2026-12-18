@@ -1851,6 +1851,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathcrab-testkit"
+version = "0.1.0"
+dependencies = [
+ "mathcrab-core",
+ "mathcrab-document",
+ "mathcrab-parser",
+ "mathcrab-render",
+ "mathcrab-units",
+]
+
+[[package]]
 name = "mathcrab-units"
 version = "0.1.0"
 
