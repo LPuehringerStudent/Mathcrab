@@ -6,8 +6,11 @@
 
 use mathcrab_document::Worksheet;
 
-use crate::domain::{PageLayout, RegionDisplay, evaluate_worksheet, page_layouts};
+use crate::domain::{
+    PageLayout, RegionDisplay, evaluate_worksheet, evaluate_worksheet_with_editor, page_layouts,
+};
 use crate::render_bridge::{Point, Rect};
+use crate::session::EditorSession;
 
 /// Minimum supported zoom factor (25%).
 pub const MIN_ZOOM: f32 = 0.25;
@@ -36,6 +39,14 @@ impl WorksheetView {
         Self {
             pages: page_layouts(&worksheet.pages),
             regions: evaluate_worksheet(worksheet),
+        }
+    }
+
+    /// Build a display model using an editing session's live math sources.
+    pub fn from_worksheet_with_editor(worksheet: &Worksheet, editor: &EditorSession) -> Self {
+        Self {
+            pages: page_layouts(&worksheet.pages),
+            regions: evaluate_worksheet_with_editor(worksheet, editor),
         }
     }
 

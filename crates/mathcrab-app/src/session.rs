@@ -1,0 +1,946 @@
+//! Toolkit-free per-document math editing session.
+//!
+//! The session owns the linear source and caret/selection for every math
+//! region, parses source with `mathcrab-parser`, records source-dirty events
+//! and routes edits through the per-document [`EditHistory`]. It does not
+//! mutate the persisted `Worksheet` AST; evaluation consumes the session's
+//! parsed statements while saving remains an M4 concern.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::Range;
+
+use mathcrab_core::Statement;
+use mathcrab_document::{RegionKind, Worksheet};
+use mathcrab_parser::parse_statement;
+use mathcrab_render::to_text;
+
+use crate::editor::{EditBuffer, Selection, Template};
+use crate::history::{EditHistory, EditKind, EditTransaction};
+
+/// A parser diagnostic converted to character and byte source positions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseDiagnostic {
+    /// Zero-based character offset reported by `mathcrab-parser`.
+    pub char_pos: usize,
+    /// UTF-8 byte span of the offending character, or `len..len` at EOF.
+    pub span: Range<usize>,
+    /// Human-readable parser message.
+    pub message: String,
+}
+
+impl fmt::Display for ParseDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "parse error at {}: {}", self.char_pos, self.message)
+    }
+}
+
+/// Result of parsing one linear math source string.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParseState {
+    /// Source is empty or only whitespace; valid focused placeholder, no error.
+    Empty,
+    /// Source parsed successfully into a statement.
+    Valid(Statement),
+    /// Source failed to parse with an inline diagnostic.
+    Invalid(ParseDiagnostic),
+}
+
+impl ParseState {
+    /// True when the source parsed successfully.
+    pub fn is_valid(&self) -> bool {
+        matches!(self, Self::Valid(_))
+    }
+
+    /// True when the source is empty or whitespace-only.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Inline diagnostic when invalid.
+    pub fn diagnostic(&self) -> Option<&ParseDiagnostic> {
+        match self {
+            Self::Invalid(diagnostic) => Some(diagnostic),
+            Self::Empty | Self::Valid(_) => None,
+        }
+    }
+}
+
+/// Source-dirty event emitted by editing operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceEvent {
+    /// A region's source changed through an edit or history transition.
+    SourceEdited {
+        /// Region whose source changed.
+        region_id: u64,
+        /// Monotonic session revision after the change.
+        revision: u64,
+    },
+    /// A math region entered edit mode.
+    RegionOpened {
+        /// Region being edited.
+        region_id: u64,
+    },
+    /// The active region left edit mode.
+    RegionClosed {
+        /// Region that was being edited.
+        region_id: u64,
+    },
+    /// Undo or redo restored a region's source.
+    HistoryApplied {
+        /// Region restored by undo/redo.
+        region_id: u64,
+        /// Monotonic session revision after the change.
+        revision: u64,
+        /// `true` for undo, `false` for redo.
+        undo: bool,
+    },
+    /// The session was reset for a newly opened or closed document.
+    DocumentLoaded,
+}
+
+/// Defensive upper bound on un-drained event records retained by a session.
+const QUEUED_EVENT_LIMIT: usize = 1024;
+
+/// Convert a statement AST into parseable canonical linear source.
+///
+/// `mathcrab_render::to_text` emits `·` for multiplication; the parser accepts
+/// `*` instead, so the canonical source replaces that glyph to guarantee
+/// round-tripping through `mathcrab-parser`.
+pub fn linear_source_for_statement(statement: &Statement) -> String {
+    to_text(statement).replace('·', "*")
+}
+
+/// Parse source, treating empty/whitespace source as a valid placeholder.
+pub fn parse_source(source: &str) -> ParseState {
+    if source.trim().is_empty() {
+        return ParseState::Empty;
+    }
+    match parse_statement(source) {
+        Ok(statement) => ParseState::Valid(statement),
+        Err(error) => {
+            let span = diagnostic_span(source, error.pos);
+            ParseState::Invalid(ParseDiagnostic {
+                char_pos: error.pos,
+                span,
+                message: error.message,
+            })
+        }
+    }
+}
+
+fn diagnostic_span(source: &str, char_pos: usize) -> Range<usize> {
+    match source.char_indices().nth(char_pos) {
+        Some((byte, ch)) => byte..byte + ch.len_utf8(),
+        None => source.len()..source.len(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RegionEdit {
+    buffer: EditBuffer,
+    parsed: ParseState,
+    last_valid_statement: Option<Statement>,
+    last_valid_source: String,
+}
+
+impl RegionEdit {
+    fn from_statement(statement: &Statement) -> Self {
+        let source = linear_source_for_statement(statement);
+        let parsed = parse_source(&source);
+        let (last_valid_statement, last_valid_source) = match &parsed {
+            ParseState::Valid(parsed_statement) => (Some(parsed_statement.clone()), source.clone()),
+            ParseState::Empty | ParseState::Invalid(_) => (Some(statement.clone()), source.clone()),
+        };
+        Self {
+            buffer: EditBuffer::from_source(source),
+            parsed,
+            last_valid_statement,
+            last_valid_source,
+        }
+    }
+}
+
+/// Per-document editor state: region sources, selection, history, IME preedit
+/// and dirty/parse status.
+#[derive(Debug, Clone, Default)]
+pub struct EditorSession {
+    regions: BTreeMap<u64, RegionEdit>,
+    history: EditHistory,
+    active: Option<u64>,
+    revision: u64,
+    dirty: bool,
+    events: Vec<SourceEvent>,
+    ime_preedit: String,
+    now_ms: u64,
+}
+
+impl EditorSession {
+    /// Construct an empty session with no regions.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build a session from all math regions in `worksheet`.
+    ///
+    /// Linear source is derived from each statement, and each buffer starts
+    /// with its caret at the end of the source.
+    pub fn from_worksheet(worksheet: &Worksheet) -> Self {
+        let mut session = Self::default();
+        for region in worksheet.regions() {
+            if let RegionKind::Math(statement) = &region.kind {
+                session
+                    .regions
+                    .insert(region.id, RegionEdit::from_statement(statement));
+            }
+        }
+        session
+    }
+
+    /// Reset all region sources and clear history for a new document.
+    pub fn reset_for_worksheet(&mut self, worksheet: &Worksheet) {
+        *self = Self::from_worksheet(worksheet);
+        self.push_event(SourceEvent::DocumentLoaded);
+    }
+
+    fn push_event(&mut self, event: SourceEvent) {
+        if self.events.len() >= QUEUED_EVENT_LIMIT {
+            self.events.remove(0);
+        }
+        self.events.push(event);
+    }
+
+    /// Set the deterministic timestamp used for coalescing decisions.
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    /// Current timestamp in milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Region currently in edit mode.
+    pub fn active_region(&self) -> Option<u64> {
+        self.active
+    }
+
+    /// Whether a math region is being edited.
+    pub fn is_editing(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Currently edited region's derived linear source.
+    pub fn active_source(&self) -> Option<&str> {
+        let id = self.active?;
+        self.region_source(id)
+    }
+
+    /// Currently edited region's parse state.
+    pub fn active_parse_state(&self) -> Option<&ParseState> {
+        let id = self.active?;
+        self.region_parse_state(id)
+    }
+
+    /// Currently edited region's selection.
+    pub fn active_selection(&self) -> Option<Selection> {
+        let id = self.active?;
+        self.regions
+            .get(&id)
+            .map(|region| region.buffer.selection())
+    }
+
+    /// Currently edited region's preedit (IME composition) text.
+    pub fn ime_preedit(&self) -> &str {
+        &self.ime_preedit
+    }
+
+    /// Linear source of a tracked math region.
+    pub fn region_source(&self, region_id: u64) -> Option<&str> {
+        self.regions
+            .get(&region_id)
+            .map(|region| region.buffer.text())
+    }
+
+    /// Parse state of a tracked math region.
+    pub fn region_parse_state(&self, region_id: u64) -> Option<&ParseState> {
+        self.regions.get(&region_id).map(|region| &region.parsed)
+    }
+
+    /// Last valid AST retained for stale display while source is invalid.
+    pub fn region_last_valid_statement(&self, region_id: u64) -> Option<&Statement> {
+        self.regions
+            .get(&region_id)
+            .and_then(|region| region.last_valid_statement.as_ref())
+    }
+
+    /// Last valid linear source retained while source is invalid.
+    pub fn region_last_valid_source(&self, region_id: u64) -> Option<&str> {
+        self.regions
+            .get(&region_id)
+            .map(|region| region.last_valid_source.as_str())
+    }
+
+    /// Selection for a tracked region.
+    pub fn region_selection(&self, region_id: u64) -> Option<Selection> {
+        self.regions
+            .get(&region_id)
+            .map(|region| region.buffer.selection())
+    }
+
+    /// Enter edit mode for a math region in `worksheet`.
+    ///
+    /// Returns `false` when the region does not exist or is a text region.
+    /// Opening breaks typing coalescing and clears any active preedit.
+    pub fn open_region(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
+        let Some(region) = worksheet
+            .regions()
+            .iter()
+            .find(|region| region.id == region_id)
+        else {
+            return false;
+        };
+        let RegionKind::Math(statement) = &region.kind else {
+            return false;
+        };
+        self.regions
+            .entry(region_id)
+            .or_insert_with(|| RegionEdit::from_statement(statement));
+        if self.active != Some(region_id) {
+            self.active = Some(region_id);
+            self.ime_preedit.clear();
+            self.history.break_coalescing();
+            self.push_event(SourceEvent::RegionOpened { region_id });
+        }
+        true
+    }
+
+    /// Leave edit mode, returning the region that was active.
+    pub fn close_region(&mut self) -> Option<u64> {
+        let region_id = self.active.take()?;
+        self.ime_preedit.clear();
+        self.history.break_coalescing();
+        self.push_event(SourceEvent::RegionClosed { region_id });
+        Some(region_id)
+    }
+
+    /// Whether the document has unsaved source edits.
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Mark the current source state clean (e.g. after a future save).
+    pub fn mark_clean(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Monotonic source revision incremented for each applied edit/undo/redo.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether undo history contains a transaction.
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    /// Whether redo history contains a transaction.
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// Number of undo transactions.
+    pub fn undo_len(&self) -> usize {
+        self.history.undo_len()
+    }
+
+    /// Number of redo transactions.
+    pub fn redo_len(&self) -> usize {
+        self.history.redo_len()
+    }
+
+    /// Inspect queued source events without draining them.
+    pub fn events(&self) -> &[SourceEvent] {
+        &self.events
+    }
+
+    /// Drain and return queued source-dirty/edit-mode events.
+    pub fn drain_events(&mut self) -> Vec<SourceEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Prevent the next edit from coalescing with the previous transaction.
+    pub fn break_coalescing(&mut self) {
+        self.history.break_coalescing();
+    }
+
+    /// Move the caret to `byte` in the active region.
+    pub fn set_caret(&mut self, byte: usize) -> bool {
+        self.mutate_selection(|buffer| buffer.set_caret(byte))
+    }
+
+    /// Set selection anchor/focus in the active region.
+    pub fn set_selection(&mut self, anchor: usize, focus: usize) -> bool {
+        self.mutate_selection(|buffer| buffer.set_selection(anchor, focus))
+    }
+
+    /// Select the entire active source.
+    pub fn select_all(&mut self) -> bool {
+        self.mutate_selection(EditBuffer::select_all)
+    }
+
+    /// Select a word around `byte` in the active region.
+    pub fn select_word_at(&mut self, byte: usize) -> bool {
+        self.mutate_selection(|buffer| buffer.select_word_at(byte))
+    }
+
+    /// Move caret left by one grapheme.
+    pub fn move_left(&mut self, extend: bool) -> bool {
+        self.mutate_selection(|buffer| buffer.move_left(extend))
+    }
+
+    /// Move caret right by one grapheme.
+    pub fn move_right(&mut self, extend: bool) -> bool {
+        self.mutate_selection(|buffer| buffer.move_right(extend))
+    }
+
+    /// Move caret up one line.
+    pub fn move_up(&mut self, extend: bool) -> bool {
+        self.mutate_selection(|buffer| buffer.move_up(extend))
+    }
+
+    /// Move caret down one line.
+    pub fn move_down(&mut self, extend: bool) -> bool {
+        self.mutate_selection(|buffer| buffer.move_down(extend))
+    }
+
+    /// Move caret to the current line start.
+    pub fn move_home(&mut self, extend: bool) -> bool {
+        self.mutate_selection(|buffer| buffer.move_home(extend))
+    }
+
+    /// Move caret to the current line end.
+    pub fn move_end(&mut self, extend: bool) -> bool {
+        self.mutate_selection(|buffer| buffer.move_end(extend))
+    }
+
+    /// Move caret to source start.
+    pub fn move_document_start(&mut self, extend: bool) -> bool {
+        self.mutate_selection(|buffer| buffer.move_document_start(extend))
+    }
+
+    /// Move caret to source end.
+    pub fn move_document_end(&mut self, extend: bool) -> bool {
+        self.mutate_selection(|buffer| buffer.move_document_end(extend))
+    }
+
+    /// Insert text at the caret or replace the active selection.
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let char_count = text.chars().count();
+        let kind = if char_count == 1 && text != "\n" && text != "\r" {
+            EditKind::InsertChar
+        } else {
+            EditKind::InsertText
+        };
+        self.edit_active(kind, "type", |buffer| buffer.insert_text(text))
+    }
+
+    /// Insert one character at the caret or replace the active selection.
+    pub fn insert_char(&mut self, c: char) -> bool {
+        let mut encoded = [0u8; 4];
+        self.insert_text(c.encode_utf8(&mut encoded))
+    }
+
+    /// Insert a line break in the active math source.
+    pub fn insert_newline(&mut self) -> bool {
+        self.edit_active(EditKind::InsertText, "newline", EditBuffer::insert_newline)
+    }
+
+    /// Delete the selection or one grapheme before the caret.
+    pub fn backspace(&mut self) -> bool {
+        self.edit_active(EditKind::Delete, "backspace", EditBuffer::delete_backward)
+    }
+
+    /// Delete the selection or one grapheme after the caret.
+    pub fn delete(&mut self) -> bool {
+        self.edit_active(EditKind::Delete, "delete", EditBuffer::delete_forward)
+    }
+
+    /// Insert a built-in math template as one history transaction.
+    pub fn insert_template(&mut self, template: Template) -> bool {
+        self.edit_active(EditKind::Template, template.label(), |buffer| {
+            buffer.insert_template(template)
+        })
+    }
+
+    /// Copy the active selection as plain UTF-8 text without editing history.
+    pub fn copy_selection(&self) -> Option<String> {
+        let id = self.active?;
+        self.regions.get(&id)?.buffer.copy_selection()
+    }
+
+    /// Copy and delete the active selection as one history transaction.
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let id = self.active?;
+        let copied = self.regions.get(&id)?.buffer.copy_selection()?;
+        let changed = self.edit_active(EditKind::Cut, "cut", EditBuffer::delete_selection);
+        changed.then_some(copied)
+    }
+
+    /// Paste plain text at the caret or over the active selection.
+    pub fn paste(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.edit_active(EditKind::Paste, "paste", |buffer| buffer.paste(text))
+    }
+
+    /// Record IME composition preedit text without mutating the source.
+    ///
+    /// Calling this with a changed preedit breaks coalescing so the eventual
+    /// commit is a separate transaction.
+    pub fn set_ime_preedit(&mut self, text: &str) -> bool {
+        if self.ime_preedit == text {
+            return false;
+        }
+        self.ime_preedit.clear();
+        self.ime_preedit.push_str(text);
+        self.history.break_coalescing();
+        true
+    }
+
+    /// Clear any active IME preedit.
+    pub fn clear_ime_preedit(&mut self) -> bool {
+        self.set_ime_preedit("")
+    }
+
+    /// Commit IME composition text into the active source as one transaction.
+    pub fn commit_ime(&mut self, text: &str) -> bool {
+        self.ime_preedit.clear();
+        if text.is_empty() {
+            return false;
+        }
+        self.edit_active(EditKind::ImeCommit, "ime commit", |buffer| {
+            buffer.insert_text(text)
+        })
+    }
+
+    /// Delete surrounding text requested by an IME event.
+    pub fn delete_ime_surrounding(&mut self, before_chars: usize, after_chars: usize) -> bool {
+        self.ime_preedit.clear();
+        self.edit_active(EditKind::Delete, "ime delete", |buffer| {
+            buffer.delete_ime_surrounding(before_chars, after_chars)
+        })
+    }
+
+    /// Undo one transaction, restoring source and selection.
+    ///
+    /// Returns the affected region id when a transaction was applied.
+    pub fn undo(&mut self) -> Option<u64> {
+        let transaction = self.history.undo()?;
+        self.apply_history_transaction(transaction, true)
+    }
+
+    /// Redo one transaction, restoring source and selection.
+    ///
+    /// Returns the affected region id when a transaction was applied.
+    pub fn redo(&mut self) -> Option<u64> {
+        let transaction = self.history.redo()?;
+        self.apply_history_transaction(transaction, false)
+    }
+
+    fn mutate_selection(&mut self, action: impl FnOnce(&mut EditBuffer) -> bool) -> bool {
+        let Some(region_id) = self.active else {
+            return false;
+        };
+        let changed = {
+            let Some(region) = self.regions.get_mut(&region_id) else {
+                return false;
+            };
+            action(&mut region.buffer)
+        };
+        if changed {
+            self.history.break_coalescing();
+            self.ime_preedit.clear();
+        }
+        changed
+    }
+
+    fn edit_active(
+        &mut self,
+        kind: EditKind,
+        label: &str,
+        edit: impl FnOnce(&mut EditBuffer) -> bool,
+    ) -> bool {
+        let Some(region_id) = self.active else {
+            return false;
+        };
+        let (before_source, before_selection, after_source, after_selection, parsed) = {
+            let Some(region) = self.regions.get_mut(&region_id) else {
+                return false;
+            };
+            let before_source = region.buffer.text().to_string();
+            let before_selection = region.buffer.selection();
+            let changed = edit(&mut region.buffer);
+            if !changed {
+                return false;
+            }
+            let after_source = region.buffer.text().to_string();
+            let after_selection = region.buffer.selection();
+            let parsed = if after_source == before_source {
+                None
+            } else {
+                Some(parse_source(&after_source))
+            };
+            (
+                before_source,
+                before_selection,
+                after_source,
+                after_selection,
+                parsed,
+            )
+        };
+
+        self.ime_preedit.clear();
+        let Some(parsed) = parsed else {
+            self.history.break_coalescing();
+            return true;
+        };
+
+        if let Some(region) = self.regions.get_mut(&region_id) {
+            if let ParseState::Valid(statement) = &parsed {
+                region.last_valid_statement = Some(statement.clone());
+                region.last_valid_source = after_source.clone();
+            }
+            region.parsed = parsed;
+        }
+
+        self.revision = self.revision.saturating_add(1);
+        self.dirty = true;
+        let revision = self.revision;
+        self.history.record(EditTransaction {
+            region_id,
+            kind,
+            label: label.to_string(),
+            timestamp_ms: self.now_ms,
+            before_source,
+            after_source,
+            selection_before: before_selection,
+            selection_after: after_selection,
+        });
+        self.push_event(SourceEvent::SourceEdited {
+            region_id,
+            revision,
+        });
+        true
+    }
+
+    fn apply_history_transaction(
+        &mut self,
+        transaction: EditTransaction,
+        undo: bool,
+    ) -> Option<u64> {
+        let region_id = transaction.region_id;
+        let (source, selection) = if undo {
+            (&transaction.before_source, transaction.selection_before)
+        } else {
+            (&transaction.after_source, transaction.selection_after)
+        };
+        let parsed = parse_source(source);
+        let region = self.regions.get_mut(&region_id)?;
+        region.buffer.restore(source, selection);
+        if let ParseState::Valid(statement) = &parsed {
+            region.last_valid_statement = Some(statement.clone());
+            region.last_valid_source = source.clone();
+        }
+        region.parsed = parsed;
+        self.ime_preedit.clear();
+        self.revision = self.revision.saturating_add(1);
+        self.dirty = true;
+        let revision = self.revision;
+        self.history.break_coalescing();
+        self.push_event(SourceEvent::HistoryApplied {
+            region_id,
+            revision,
+            undo,
+        });
+        Some(region_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mathcrab_core::{BinOp, Expr};
+    use mathcrab_document::Position;
+
+    fn worksheet_with_math() -> Worksheet {
+        let mut worksheet = Worksheet::new("Edit");
+        worksheet.add(
+            Position { x: 40.0, y: 40.0 },
+            RegionKind::Math(Statement::Define {
+                name: "F".into(),
+                expr: Expr::Binary {
+                    op: BinOp::Div,
+                    lhs: Box::new(Expr::Ident("x".into())),
+                    rhs: Box::new(Expr::Number(2.0)),
+                },
+            }),
+        );
+        worksheet.add(
+            Position { x: 40.0, y: 80.0 },
+            RegionKind::Math(Statement::Evaluate(Expr::Call {
+                name: "sqrt".into(),
+                args: vec![Expr::Number(16.0)],
+            })),
+        );
+        worksheet.add(
+            Position { x: 40.0, y: 120.0 },
+            RegionKind::Text("notes".into()),
+        );
+        worksheet
+    }
+
+    #[test]
+    fn canonical_source_round_trips_supported_ast() {
+        let worksheet = worksheet_with_math();
+        for region in worksheet.regions() {
+            if let RegionKind::Math(statement) = &region.kind {
+                let source = linear_source_for_statement(statement);
+                let parsed = parse_source(&source);
+                let ParseState::Valid(round_tripped) = parsed else {
+                    panic!("source {source:?} did not parse: {parsed:?}");
+                };
+                assert_eq!(&round_tripped, statement);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_source_is_valid_placeholder_and_invalid_has_span() {
+        assert_eq!(parse_source("   \n"), ParseState::Empty);
+        let valid = parse_source("1 + 2");
+        assert!(valid.is_valid());
+        let invalid = parse_source("1 +");
+        let Some(ParseDiagnostic { char_pos, span, .. }) = invalid.diagnostic() else {
+            panic!("expected diagnostic");
+        };
+        assert_eq!(*char_pos, 3);
+        assert_eq!(*span, 3..3);
+
+        let unicode_invalid = parse_source("α + @");
+        let Some(ParseDiagnostic { span, .. }) = unicode_invalid.diagnostic() else {
+            panic!("expected diagnostic");
+        };
+        assert_eq!(source_slice("α + @", span.clone()), "@");
+    }
+
+    fn source_slice(source: &str, span: Range<usize>) -> &str {
+        &source[span]
+    }
+
+    #[test]
+    fn open_edit_parse_and_events() {
+        let worksheet = worksheet_with_math();
+        let mut session = EditorSession::from_worksheet(&worksheet);
+        assert!(!session.open_region(&worksheet, 2), "text is not editable");
+        assert!(session.open_region(&worksheet, 0));
+        assert_eq!(session.active_region(), Some(0));
+        assert_eq!(session.active_source(), Some("F := (x/2)"));
+        assert!(session.is_editing());
+        session.drain_events();
+        session.set_now_ms(10);
+        assert!(session.insert_text(" + 1"));
+        assert_eq!(session.active_source(), Some("F := (x/2) + 1"));
+        assert!(
+            session
+                .active_parse_state()
+                .is_some_and(ParseState::is_valid)
+        );
+        assert!(session.dirty());
+        assert_eq!(session.revision(), 1);
+        let events = session.drain_events();
+        assert_eq!(
+            events,
+            vec![SourceEvent::SourceEdited {
+                region_id: 0,
+                revision: 1
+            }]
+        );
+
+        // Invalid input retains the last valid AST for stale rendering.
+        assert!(session.select_all());
+        assert!(session.insert_text("F := ("));
+        let diagnostic = session
+            .active_parse_state()
+            .and_then(ParseState::diagnostic)
+            .expect("parse error expected");
+        assert!(!diagnostic.message.is_empty());
+        // The last edited valid source becomes the retained stale AST.
+        assert_eq!(
+            session.region_last_valid_statement(0),
+            Some(&Statement::Define {
+                name: "F".into(),
+                expr: Expr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::Binary {
+                        op: BinOp::Div,
+                        lhs: Box::new(Expr::Ident("x".into())),
+                        rhs: Box::new(Expr::Number(2.0)),
+                    }),
+                    rhs: Box::new(Expr::Number(1.0)),
+                },
+            })
+        );
+
+        // Clearing produces the empty placeholder state, not a parse error.
+        assert!(session.select_all());
+        assert!(session.backspace());
+        assert_eq!(session.active_parse_state(), Some(&ParseState::Empty));
+
+        assert_eq!(session.close_region(), Some(0));
+        assert!(!session.is_editing());
+    }
+
+    #[test]
+    fn undo_redo_restores_source_selection_and_parse_state() {
+        let worksheet = worksheet_with_math();
+        let mut session = EditorSession::from_worksheet(&worksheet);
+        session.open_region(&worksheet, 1);
+        assert_eq!(session.active_source(), Some("sqrt(16)"));
+        assert_eq!(session.active_selection(), Some(Selection::caret(8)));
+
+        // Select all and type a replacement, then continue typing within the window.
+        session.set_now_ms(100);
+        assert!(session.select_all());
+        assert_eq!(session.active_selection(), Some(Selection::range(0, 8)));
+        assert!(session.insert_text("1"));
+        assert_eq!(session.active_source(), Some("1"));
+        session.set_now_ms(200);
+        assert!(session.insert_text("+"));
+        session.set_now_ms(300);
+        assert!(session.insert_text("1"));
+        assert_eq!(session.active_source(), Some("1+1"));
+        assert_eq!(session.undo_len(), 1, "typing burst coalesces");
+
+        assert_eq!(session.undo(), Some(1));
+        assert_eq!(session.active_source(), Some("sqrt(16)"));
+        assert_eq!(
+            session.active_selection(),
+            Some(Selection::range(0, 8)),
+            "undo restores selection before the burst"
+        );
+        assert!(
+            session
+                .active_parse_state()
+                .is_some_and(ParseState::is_valid)
+        );
+
+        assert_eq!(session.redo(), Some(1));
+        assert_eq!(session.active_source(), Some("1+1"));
+        assert_eq!(session.active_selection(), Some(Selection::caret(3)));
+
+        // A new edit clears redo.
+        assert_eq!(
+            session.drain_events().last(),
+            Some(&SourceEvent::HistoryApplied {
+                region_id: 1,
+                revision: session.revision(),
+                undo: false
+            })
+        );
+        session.set_now_ms(400);
+        assert!(session.insert_text("*2"));
+        assert!(!session.can_redo());
+    }
+
+    #[test]
+    fn template_paste_cut_and_ime_are_single_transactions() {
+        let worksheet = worksheet_with_math();
+        let mut session = EditorSession::from_worksheet(&worksheet);
+        session.open_region(&worksheet, 1);
+        assert!(session.select_all());
+        assert!(session.insert_template(Template::Sqrt));
+        assert_eq!(session.active_source(), Some("sqrt(sqrt(16))"));
+        assert_eq!(session.undo_len(), 1);
+        assert!(session.undo().is_some());
+        assert_eq!(session.active_source(), Some("sqrt(16)"));
+        assert_eq!(session.active_selection(), Some(Selection::range(0, 8)));
+
+        // IME preedit never mutates source; commit is one transaction.
+        let revision_before = session.revision();
+        session.select_all();
+        assert!(session.set_ime_preedit("にほ"));
+        assert_eq!(session.ime_preedit(), "にほ");
+        assert_eq!(session.active_source(), Some("sqrt(16)"));
+        assert_eq!(session.revision(), revision_before);
+        assert!(session.commit_ime("日本"));
+        assert_eq!(session.active_source(), Some("日本"));
+        assert_eq!(session.ime_preedit(), "");
+        assert_eq!(session.undo_len(), 1);
+        assert!(
+            session
+                .active_parse_state()
+                .is_some_and(ParseState::is_valid),
+            "unicode identifiers parse"
+        );
+        assert_eq!(session.undo(), Some(1));
+        assert_eq!(session.active_source(), Some("sqrt(16)"));
+
+        // Cut copies and deletes; paste replaces selection.
+        session.select_all();
+        let copied = session.cut_selection().unwrap();
+        assert_eq!(copied, "sqrt(16)");
+        assert_eq!(session.active_source(), Some(""));
+        assert_eq!(session.active_parse_state(), Some(&ParseState::Empty));
+        assert!(session.paste("2 +"));
+        assert_eq!(session.active_source(), Some("2 +"));
+        assert!(
+            session
+                .active_parse_state()
+                .is_some_and(|state| !state.is_valid() && !state.is_empty())
+        );
+        assert!(session.paste(" 2"));
+        assert_eq!(session.active_source(), Some("2 + 2"));
+        assert!(
+            session
+                .active_parse_state()
+                .is_some_and(ParseState::is_valid)
+        );
+    }
+
+    #[test]
+    fn selection_movement_breaks_coalescing() {
+        let worksheet = worksheet_with_math();
+        let mut session = EditorSession::from_worksheet(&worksheet);
+        session.open_region(&worksheet, 1);
+        session.set_now_ms(0);
+        session.select_all();
+        session.insert_text("x");
+        session.set_now_ms(10);
+        session.set_caret(0);
+        session.set_now_ms(20);
+        session.insert_text("y");
+        assert_eq!(session.active_source(), Some("yx"));
+        assert_eq!(session.undo_len(), 2);
+    }
+
+    #[test]
+    fn reset_clears_history_and_sets_document_loaded_event() {
+        let worksheet = worksheet_with_math();
+        let mut session = EditorSession::from_worksheet(&worksheet);
+        session.open_region(&worksheet, 0);
+        session.select_all();
+        session.insert_text("F := 1");
+        assert!(session.can_undo());
+        session.reset_for_worksheet(&worksheet);
+        assert!(!session.can_undo());
+        assert!(!session.is_editing());
+        assert_eq!(session.active_source(), None);
+        assert_eq!(session.drain_events(), vec![SourceEvent::DocumentLoaded]);
+        assert_eq!(session.region_source(0), Some("F := (x/2)"));
+    }
+}

@@ -4,14 +4,16 @@
 //! [`Document`] wraps `mathcrab_document::Worksheet` and derived region
 //! presentation data is rebuilt by [`evaluate_worksheet`].
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use mathcrab_core::{Environment, FormatOptions, Statement, Value, format_value};
+use mathcrab_core::{Environment, Expr, FormatOptions, Statement, Value, format_value};
 use mathcrab_document::{McrabError, Page, Position, RegionKind, Worksheet, read_mcrab_path};
 use mathcrab_render::{LayoutBox, LayoutStyle, layout, to_text};
 
 use crate::render_bridge::{Point, Rect, text_width_estimate};
+use crate::session::{EditorSession, ParseDiagnostic, ParseState};
 
 /// Base font size for laid-out math regions, in points.
 pub const MATH_FONT_SIZE: f32 = 12.0;
@@ -27,6 +29,12 @@ pub const RESULT_FONT_SIZE: f32 = 10.0;
 
 /// Line height reserved for an inline result or error, in points.
 pub const RESULT_LINE_HEIGHT: f32 = 13.0;
+
+/// Font size used for the active editor source line, in points.
+pub const SOURCE_FONT_SIZE: f32 = 10.0;
+
+/// Line height reserved for the active editor source line, in points.
+pub const SOURCE_LINE_HEIGHT: f32 = 13.0;
 
 /// Padding around a region's content, in points.
 pub const REGION_PADDING: f32 = 4.0;
@@ -144,19 +152,120 @@ pub enum EvalOutcome {
     Value(String),
     /// An evaluation error diagnostic.
     Error(String),
+    /// A previous result retained while current source has a parse error.
+    Stale {
+        /// Last formatted value or error text.
+        text: String,
+        /// Whether the retained text was an error.
+        was_error: bool,
+    },
 }
 
 impl EvalOutcome {
     /// Text rendered beside the region.
     pub fn text(&self) -> &str {
         match self {
-            Self::Value(text) | Self::Error(text) => text,
+            Self::Value(text) | Self::Error(text) | Self::Stale { text, .. } => text,
         }
     }
 
-    /// True when the outcome is an error.
+    /// True when the outcome is an active evaluation error.
     pub fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
+    }
+
+    /// True when the outcome is a stale previous result.
+    pub fn is_stale(&self) -> bool {
+        matches!(self, Self::Stale { .. })
+    }
+
+    /// Whether the retained stale text originally came from an error.
+    pub fn stale_was_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Stale {
+                was_error: true,
+                ..
+            }
+        )
+    }
+
+    /// Inline display text including a leading `=` for current values or a
+    /// `stale:` marker for retained results.
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::Value(text) => format!("= {text}"),
+            Self::Error(text) => text.clone(),
+            Self::Stale { text, .. } => format!("stale: {text}"),
+        }
+    }
+
+    fn into_stale(self) -> Self {
+        match self {
+            Self::Value(text) => Self::Stale {
+                text,
+                was_error: false,
+            },
+            Self::Error(text) => Self::Stale {
+                text,
+                was_error: true,
+            },
+            stale @ Self::Stale { .. } => stale,
+        }
+    }
+}
+
+/// Vertical positions of optional lines below a math layout, in points
+/// relative to the region's content origin.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MathLineLayout {
+    /// Y offset of the active linear source line, when editing.
+    pub source_y: Option<f32>,
+    /// Y offset of the inline parse diagnostic, when invalid.
+    pub diagnostic_y: Option<f32>,
+    /// Y offset of the evaluation result/error line, when present.
+    pub result_y: Option<f32>,
+    /// Combined height of layout plus optional lines.
+    pub total_height: f32,
+}
+
+/// Compute vertical positions for a math region's optional lines.
+///
+/// When not editing and with no diagnostic the result line stays at the M1
+/// position (`layout_height + 2.0`).
+pub fn math_line_layout(
+    layout_height: f32,
+    editing: bool,
+    has_parse_error: bool,
+    has_outcome: bool,
+) -> MathLineLayout {
+    let mut y = finite_non_negative(layout_height);
+    let source_y = if editing {
+        let at = y + 2.0;
+        y = at + SOURCE_LINE_HEIGHT;
+        Some(at)
+    } else {
+        None
+    };
+    let diagnostic_y = if has_parse_error {
+        let at = y + 2.0;
+        y = at + RESULT_LINE_HEIGHT;
+        Some(at)
+    } else {
+        None
+    };
+    let result_y = if has_outcome {
+        let at = y + 2.0;
+        y = at + RESULT_LINE_HEIGHT;
+        Some(at)
+    } else {
+        None
+    };
+    MathLineLayout {
+        source_y,
+        diagnostic_y,
+        result_y,
+        total_height: y,
     }
 }
 
@@ -187,6 +296,7 @@ impl MathLayout {
 
 /// Region kind as prepared for display.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum RegionDisplayKind {
     /// A math region with linear source, structured layout and optional result.
     Math {
@@ -194,8 +304,13 @@ pub enum RegionDisplayKind {
         source: String,
         /// Structured layout data.
         layout: MathLayout,
-        /// Evaluation result or error; absent for successful definitions.
+        /// Evaluation result, error or stale previous result; absent for
+        /// successful definitions and empty regions.
         outcome: Option<EvalOutcome>,
+        /// Inline parser diagnostic when source is currently invalid.
+        parse_error: Option<ParseDiagnostic>,
+        /// Whether this math region is currently in edit mode.
+        editing: bool,
     },
     /// A plain text region.
     Text {
@@ -233,13 +348,31 @@ impl RegionDisplay {
     pub fn accessible_label(&self) -> String {
         match &self.kind {
             RegionDisplayKind::Math {
-                source, outcome, ..
-            } => match outcome {
-                Some(outcome) => {
-                    format!("Math region {}: {} = {}", self.id, source, outcome.text())
+                source,
+                outcome,
+                parse_error,
+                ..
+            } => {
+                let mut label = if source.trim().is_empty() {
+                    format!("Math region {}: (empty math region)", self.id)
+                } else {
+                    format!("Math region {}: {}", self.id, source)
+                };
+                if let Some(diagnostic) = parse_error {
+                    label.push_str(&format!(" [{diagnostic}]"));
                 }
-                None => format!("Math region {}: {}", self.id, source),
-            },
+                if let Some(outcome) = outcome {
+                    match outcome {
+                        EvalOutcome::Stale { text, .. } => {
+                            label.push_str(&format!(" (stale: {text})"));
+                        }
+                        EvalOutcome::Value(_) | EvalOutcome::Error(_) => {
+                            label.push_str(&format!(" = {}", outcome.text()));
+                        }
+                    }
+                }
+                label
+            }
             RegionDisplayKind::Text { text } => {
                 format!("Text region {}: {}", self.id, text)
             }
@@ -390,20 +523,45 @@ fn wrapped_line_count(text: &str, width: f32, font_size: f32) -> usize {
     lines.max(1)
 }
 
+fn placeholder_math_layout() -> MathLayout {
+    let style = layout_style();
+    let body = layout(&Expr::Ident("type math…".into()), &style);
+    MathLayout { head: None, body }
+}
+
 fn math_region_size(
     layout: &MathLayout,
+    source: &str,
     outcome: Option<&EvalOutcome>,
+    parse_error: Option<&ParseDiagnostic>,
+    editing: bool,
     style: &LayoutStyle,
 ) -> Size {
     let mut width = layout.content_width(style);
-    let mut height = layout.content_height();
-    if let Some(outcome) = outcome {
-        width = width.max(text_width_estimate(outcome.text(), RESULT_FONT_SIZE));
-        height += RESULT_LINE_HEIGHT;
+    if editing {
+        width = width.max(text_width_estimate(source, SOURCE_FONT_SIZE));
     }
+    if let Some(diagnostic) = parse_error {
+        width = width.max(text_width_estimate(
+            &diagnostic.to_string(),
+            RESULT_FONT_SIZE,
+        ));
+    }
+    if let Some(outcome) = outcome {
+        width = width.max(text_width_estimate(
+            &outcome.display_text(),
+            RESULT_FONT_SIZE,
+        ));
+    }
+    let lines = math_line_layout(
+        layout.content_height(),
+        editing,
+        parse_error.is_some(),
+        outcome.is_some(),
+    );
     Size {
         width: (width + 2.0 * REGION_PADDING).max(24.0),
-        height: (height + 2.0 * REGION_PADDING).max(20.0),
+        height: (lines.total_height + 2.0 * REGION_PADDING).max(20.0),
     }
 }
 
@@ -414,18 +572,48 @@ fn math_region_size(
 /// worksheet semantics. Parse/evaluation failures attach to the affected
 /// region only and never abort the pass.
 pub fn evaluate_worksheet(worksheet: &Worksheet) -> Vec<RegionDisplay> {
+    evaluate_worksheet_impl(worksheet, None)
+}
+
+/// Evaluate a worksheet using an [`EditorSession`]'s live math sources.
+///
+/// Valid edited source replaces the worksheet AST for that region. Invalid
+/// source attaches an inline diagnostic, keeps the last valid layout, and
+/// marks the previous evaluation result stale instead of presenting it as
+/// current. Empty math source is a valid placeholder and evaluates nothing.
+pub fn evaluate_worksheet_with_editor(
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+) -> Vec<RegionDisplay> {
+    evaluate_worksheet_impl(worksheet, Some(editor))
+}
+
+fn evaluate_worksheet_impl(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+) -> Vec<RegionDisplay> {
     let style = layout_style();
     let opts = format_options(worksheet);
     let mut env = Environment::new();
-    let mut outcomes: std::collections::HashMap<u64, Option<EvalOutcome>> =
-        std::collections::HashMap::new();
+    let mut outcomes: HashMap<u64, Option<EvalOutcome>> = HashMap::new();
 
     for region in worksheet.in_reading_order() {
         if let RegionKind::Math(statement) = &region.kind {
-            outcomes.insert(
-                region.id,
-                evaluate_math_statement(&mut env, statement, &opts),
-            );
+            let outcome = match editor {
+                Some(editor) => match editor.region_parse_state(region.id) {
+                    Some(ParseState::Empty) => None,
+                    Some(ParseState::Valid(parsed)) => {
+                        evaluate_math_statement(&mut env, parsed, &opts)
+                    }
+                    Some(ParseState::Invalid(_)) => editor
+                        .region_last_valid_statement(region.id)
+                        .and_then(|last| evaluate_math_statement(&mut env, last, &opts))
+                        .map(EvalOutcome::into_stale),
+                    None => evaluate_math_statement(&mut env, statement, &opts),
+                },
+                None => evaluate_math_statement(&mut env, statement, &opts),
+            };
+            outcomes.insert(region.id, outcome);
         }
     }
 
@@ -434,10 +622,41 @@ pub fn evaluate_worksheet(worksheet: &Worksheet) -> Vec<RegionDisplay> {
         let page = worksheet.region_page(region.id).unwrap_or(0);
         match &region.kind {
             RegionKind::Math(statement) => {
-                let source = to_text(statement);
-                let layout = math_layout(statement);
-                let outcome = outcomes.remove(&region.id).flatten();
-                let bounds = math_region_size(&layout, outcome.as_ref(), &style);
+                let (source, layout, parse_error, editing, outcome) = if let Some(editor) = editor {
+                    let source = editor
+                        .region_source(region.id)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| to_text(statement));
+                    let parse_state = editor.region_parse_state(region.id);
+                    let parse_error = parse_state.and_then(ParseState::diagnostic).cloned();
+                    let editing = editor.active_region() == Some(region.id);
+                    let layout = match parse_state {
+                        Some(ParseState::Empty) => placeholder_math_layout(),
+                        Some(ParseState::Valid(parsed)) => math_layout(parsed),
+                        Some(ParseState::Invalid(_)) => {
+                            let last = editor
+                                .region_last_valid_statement(region.id)
+                                .unwrap_or(statement);
+                            math_layout(last)
+                        }
+                        None => math_layout(statement),
+                    };
+                    let outcome = outcomes.remove(&region.id).flatten();
+                    (source, layout, parse_error, editing, outcome)
+                } else {
+                    let source = to_text(statement);
+                    let layout = math_layout(statement);
+                    let outcome = outcomes.remove(&region.id).flatten();
+                    (source, layout, None, false, outcome)
+                };
+                let bounds = math_region_size(
+                    &layout,
+                    &source,
+                    outcome.as_ref(),
+                    parse_error.as_ref(),
+                    editing,
+                    &style,
+                );
                 displays.push(RegionDisplay {
                     id: region.id,
                     page,
@@ -447,6 +666,8 @@ pub fn evaluate_worksheet(worksheet: &Worksheet) -> Vec<RegionDisplay> {
                         source,
                         layout,
                         outcome,
+                        parse_error,
+                        editing,
                     },
                 });
             }
@@ -600,5 +821,87 @@ mod tests {
         let regions = evaluate_worksheet(&ws);
         assert!(regions[0].bounds.height > 3.0 * TEXT_LINE_HEIGHT);
         assert!(regions[0].contains_page_point(Point { x: 25.0, y: 25.0 }));
+    }
+
+    #[test]
+    fn editor_evaluation_handles_empty_invalid_and_malformed_sources() {
+        use crate::editor::Selection;
+        use crate::session::EditorSession;
+
+        let mut ws = Worksheet::new("Editor");
+        let id = ws.add(
+            Position { x: 20.0, y: 20.0 },
+            RegionKind::Math(Statement::Evaluate(Expr::Number(7.0))),
+        );
+        let mut editor = EditorSession::from_worksheet(&ws);
+        assert!(editor.open_region(&ws, id));
+
+        // Empty source is a valid focused placeholder with no error.
+        assert!(editor.select_all());
+        assert!(editor.backspace());
+        let regions = evaluate_worksheet_with_editor(&ws, &editor);
+        let RegionDisplayKind::Math {
+            source,
+            parse_error,
+            outcome,
+            editing,
+            ..
+        } = &regions[0].kind
+        else {
+            panic!("expected math region");
+        };
+        assert_eq!(source, "");
+        assert!(*editing);
+        assert!(parse_error.is_none());
+        assert!(outcome.is_none());
+        assert!(regions[0].accessible_label().contains("empty math region"));
+
+        let malformed = [
+            " ",
+            "(",
+            ")",
+            "1 +",
+            "1 +* /",
+            "\"unterminated",
+            "f(x) :=",
+            "x := @",
+            "α + 🙂",
+            &"(".repeat(64),
+            &format!("{}{}", "1 + ".repeat(128), "("),
+        ];
+        for source in malformed {
+            let _ = editor.select_all();
+            assert!(editor.insert_text(source));
+            assert!(matches!(
+                editor.active_parse_state(),
+                Some(crate::session::ParseState::Empty)
+                    | Some(crate::session::ParseState::Invalid(_))
+            ));
+            let regions = evaluate_worksheet_with_editor(&ws, &editor);
+            assert_eq!(regions.len(), 1);
+            assert!(matches!(regions[0].kind, RegionDisplayKind::Math { .. }));
+            let _ = regions[0].accessible_label();
+            let _ = editor.set_caret(source.len() / 2);
+            let _ = editor.active_selection();
+            let _ = editor.insert_text("x");
+        }
+        // Restore a valid expression after malformed attempts.
+        assert!(editor.select_all());
+        assert!(editor.insert_text("3 * 3"));
+        assert_eq!(
+            editor.active_selection(),
+            Some(Selection::caret("3 * 3".len()))
+        );
+        let regions = evaluate_worksheet_with_editor(&ws, &editor);
+        let RegionDisplayKind::Math {
+            outcome: Some(outcome),
+            parse_error,
+            ..
+        } = &regions[0].kind
+        else {
+            panic!("expected evaluated math region");
+        };
+        assert!(parse_error.is_none());
+        assert_eq!(outcome, &EvalOutcome::Value("9".into()));
     }
 }
