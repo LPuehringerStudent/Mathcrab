@@ -4,6 +4,11 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mathcrab_core::{BinOp, Expr, Statement};
+use mathcrab_document::{
+    Position, RegionKind, Worksheet, read_mcdx_bytes, read_mcrab_path, to_mcrab_string,
+};
+
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {
@@ -106,7 +111,7 @@ fn legacy_eval_reports_parse_and_eval_errors() {
 fn legacy_file_and_run_text_match() {
     let temp = TempDir::new();
     let path = temp.write(
-        "sample.mcrab",
+        "sample.txt",
         "# sample worksheet\nmass := 2 kg\naccel := 3 m/s^2\nforce := mass * accel\nforce =\n",
     );
     let path_str = utf8_path(&path);
@@ -151,14 +156,22 @@ fn example_newton_worksheet_evaluates_and_checks() {
 
     let out = mathcrab(&["check", path_str]);
     assert_eq!(exit_code(&out), 0);
-    assert_eq!(stdout_text(&out), "ok: 7 statements\n");
+    assert_eq!(stdout_text(&out), "ok: 7 regions\n");
     assert_eq!(stderr_text(&out), "");
+
+    let canonical = fs::read(&path).expect("read example worksheet");
+    let worksheet = read_mcrab_path(&path).expect("parse example worksheet");
+    assert_eq!(
+        to_mcrab_string(&worksheet).unwrap().as_bytes(),
+        canonical.as_slice(),
+        "example worksheet must remain canonical"
+    );
 }
 
 #[test]
 fn run_text_json_format_is_deterministic() {
     let temp = TempDir::new();
-    let path = temp.write("units.mcrab", "x := 2 m\ny := x * 3\nx + y =\n");
+    let path = temp.write("units.txt", "x := 2 m\ny := x * 3\nx + y =\n");
     let path_str = utf8_path(&path);
     let expected = concat!(
         "{\"ok\":true,\"command\":\"run\",\"source_kind\":\"text\",\"results\":[",
@@ -182,7 +195,7 @@ fn run_text_json_format_is_deterministic() {
 #[test]
 fn run_text_reports_errors_in_text_and_json() {
     let temp = TempDir::new();
-    let path = temp.write("errors.mcrab", "1 + 2 =\nnope =\nbad (\n");
+    let path = temp.write("errors.txt", "1 + 2 =\nnope =\nbad (\n");
     let path_str = utf8_path(&path);
     let expected_stderr = concat!(
         "line 2: this variable is undefined: nope\n",
@@ -213,7 +226,7 @@ fn run_text_reports_errors_in_text_and_json() {
 #[test]
 fn division_by_zero_reports_error_in_text_and_json() {
     let temp = TempDir::new();
-    let path = temp.write("division.mcrab", "1/0 =\n");
+    let path = temp.write("division.txt", "1/0 =\n");
     let path_str = utf8_path(&path);
 
     let out = mathcrab(&["run", "--format", "json", path_str]);
@@ -232,7 +245,7 @@ fn division_by_zero_reports_error_in_text_and_json() {
 #[test]
 fn check_valid_and_invalid_worksheets() {
     let temp = TempDir::new();
-    let valid = temp.write("valid.mcrab", "x := 2\ny := x + 1\nx =\ny =\n");
+    let valid = temp.write("valid.txt", "x := 2\ny := x + 1\nx =\ny =\n");
     let valid_str = utf8_path(&valid);
 
     let out = mathcrab(&["check", valid_str]);
@@ -248,7 +261,7 @@ fn check_valid_and_invalid_worksheets() {
     );
     assert_eq!(stderr_text(&out), "");
 
-    let invalid = temp.write("invalid.mcrab", "x := 2\ny := unknown + 1\nx =\nbad (\n");
+    let invalid = temp.write("invalid.txt", "x := 2\ny := unknown + 1\nx =\nbad (\n");
     let invalid_str = utf8_path(&invalid);
     let expected_stderr = concat!(
         "line 2: this variable is undefined: unknown\n",
@@ -278,12 +291,12 @@ fn check_valid_and_invalid_worksheets() {
 fn malformed_and_unusual_text_inputs_do_not_panic() {
     let temp = TempDir::new();
     let cases: [(&str, &[u8], i32); 6] = [
-        ("empty.mcrab", b"", 0),
-        ("comments.mcrab", b"# only a comment\n\n   \n", 0),
-        ("parens.mcrab", b"((((\n", 1),
-        ("number.mcrab", b"1e+ =\n", 1),
-        ("char.mcrab", b"1 + \"\n", 1),
-        ("unicode.mcrab", "π =\n".as_bytes(), 0),
+        ("empty.txt", b"", 0),
+        ("comments.txt", b"# only a comment\n\n   \n", 0),
+        ("parens.txt", b"((((\n", 1),
+        ("number.txt", b"1e+ =\n", 1),
+        ("char.txt", b"1 + \"\n", 1),
+        ("unicode.txt", "π =\n".as_bytes(), 0),
     ];
 
     for (name, contents, expected_code) in cases {
@@ -305,7 +318,7 @@ fn malformed_and_unusual_text_inputs_do_not_panic() {
         }
     }
 
-    let binary = temp.write("binary.mcrab", [0xffu8, 0xfe, 0x00]);
+    let binary = temp.write("binary.txt", [0xffu8, 0xfe, 0x00]);
     let binary_str = utf8_path(&binary);
     for args in [
         vec![binary_str],
@@ -339,6 +352,21 @@ fn missing_files_return_io_error_code() {
         assert!(!stderr.contains("panicked"), "stderr={stderr}");
     }
 
+    let missing_text = temp.path().join("does-not-exist.txt");
+    let missing_text_str = utf8_path(&missing_text);
+    for args in [
+        vec![missing_text_str],
+        vec!["run", missing_text_str],
+        vec!["check", missing_text_str],
+    ] {
+        let out = mathcrab(&args);
+        assert_eq!(exit_code(&out), 3, "args={args:?}");
+        assert_eq!(stdout_text(&out), "", "args={args:?}");
+        let stderr = stderr_text(&out);
+        assert!(stderr.contains("cannot read"), "stderr={stderr}");
+        assert!(!stderr.contains("panicked"), "stderr={stderr}");
+    }
+
     let missing_mcdx = temp.path().join("does-not-exist.mcdx");
     let missing_mcdx_str = utf8_path(&missing_mcdx);
     for args in [
@@ -356,7 +384,7 @@ fn missing_files_return_io_error_code() {
 #[test]
 fn usage_errors_exit_2_with_stderr_message() {
     let temp = TempDir::new();
-    let path = temp.write("sheet.mcrab", "1 + 1 =\n");
+    let path = temp.write("sheet.txt", "1 + 1 =\n");
     let path_str = utf8_path(&path);
 
     let cases: [(&[&str], &str); 11] = [
@@ -397,7 +425,14 @@ fn usage_errors_exit_2_with_stderr_message() {
 
 #[test]
 fn help_and_version_are_available() {
-    for args in [vec!["--help"], vec!["-h"], vec!["run", "--help"]] {
+    for args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["run", "--help"],
+        vec!["import", "--help"],
+        vec!["check", "--help"],
+        vec!["convert", "--help"],
+    ] {
         let out = mathcrab(&args);
         assert_eq!(exit_code(&out), 0, "args={args:?}");
         assert_eq!(stderr_text(&out), "", "args={args:?}");
@@ -408,6 +443,10 @@ fn help_and_version_are_available() {
             "stdout={stdout}"
         );
         assert!(stdout.contains("Exit codes:"), "stdout={stdout}");
+        assert!(
+            stdout.contains("mathcrab convert [OPTIONS] <input.mcdx> <output.mcrab>"),
+            "stdout={stdout}"
+        );
     }
 
     for flag in ["--version", "-V"] {
@@ -704,7 +743,7 @@ fn evaluates_vectors_matrices_and_ranges() {
 fn evaluates_function_worksheet_definitions_and_calls() {
     let temp = TempDir::new();
     let path = temp.write(
-        "functions.mcrab",
+        "functions.txt",
         "f(x, y) := x^2 + y^2\n\
          f(3, 4) =\n\
          a := 2\n\
@@ -730,7 +769,7 @@ fn evaluates_function_worksheet_definitions_and_calls() {
 fn reports_function_errors_with_line_numbers() {
     let temp = TempDir::new();
     let path = temp.write(
-        "function_errors.mcrab",
+        "function_errors.txt",
         "f(x, y) := x + y\n\
          f(1) =\n\
          fact(n) := if(n <= 1, 1, n * fact(n - 1))\n\
@@ -762,7 +801,7 @@ fn reports_function_errors_with_line_numbers() {
 fn run_json_serializes_new_value_kinds_with_null_numeric_value() {
     let temp = TempDir::new();
     let path = temp.write(
-        "values.mcrab",
+        "values.txt",
         "3 + 4i =\n[1, 2] =\nf(x, y) := x + y\nf(1, 2) =\n20 °C =\n",
     );
     let out = mathcrab(&["run", "--format", "json", utf8_path(&path)]);
@@ -780,6 +819,615 @@ fn run_json_serializes_new_value_kinds_with_null_numeric_value() {
         )
     );
     assert_eq!(stderr_text(&out), "");
+}
+
+// --- native `.mcrab` and conversion tests ----------------------------------
+
+fn native_mcrab_worksheet() -> Worksheet {
+    let mut worksheet = Worksheet::new("Synthetic native worksheet");
+    // Added deliberately out of reading order: evaluation must sort by y then x.
+    worksheet.add(
+        Position { x: 30.0, y: 90.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Call {
+            name: "f".to_string(),
+            args: vec![Expr::Number(3.0), Expr::Number(4.0)],
+        })),
+    );
+    worksheet.add(
+        Position { x: 0.0, y: 10.0 },
+        RegionKind::Math(Statement::DefineFunction {
+            name: "f".to_string(),
+            params: vec!["x".to_string(), "y".to_string()],
+            body: Expr::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Binary {
+                    op: BinOp::Pow,
+                    lhs: Box::new(Expr::Ident("x".to_string())),
+                    rhs: Box::new(Expr::Number(2.0)),
+                }),
+                rhs: Box::new(Expr::Binary {
+                    op: BinOp::Pow,
+                    lhs: Box::new(Expr::Ident("y".to_string())),
+                    rhs: Box::new(Expr::Number(2.0)),
+                }),
+            },
+        }),
+    );
+    worksheet.add(
+        Position { x: 0.0, y: 70.0 },
+        RegionKind::Text("Native worksheet note\nsecond line".to_string()),
+    );
+    worksheet.add(
+        Position { x: 0.0, y: 30.0 },
+        RegionKind::Math(Statement::Define {
+            name: "v".to_string(),
+            expr: Expr::Vector(vec![
+                Expr::Number(1.0),
+                Expr::Number(2.0),
+                Expr::Number(3.0),
+            ]),
+        }),
+    );
+    worksheet.add(
+        Position { x: 10.0, y: 50.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Index {
+            target: Box::new(Expr::Ident("v".to_string())),
+            indices: vec![Expr::Number(1.0)],
+        })),
+    );
+    worksheet.add(
+        Position { x: 0.0, y: 50.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Ident("v".to_string())),
+            rhs: Box::new(Expr::Number(2.0)),
+        })),
+    );
+    worksheet.add(
+        Position { x: 0.0, y: 110.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Number(8.0)),
+            rhs: Box::new(Expr::Ident("m".to_string())),
+        })),
+    );
+    worksheet
+}
+
+fn native_mcrab_text_output() -> String {
+    concat!(
+        "region 1 (0, 10) → f(x, y)\n",
+        "region 3 (0, 30) → [1, 2, 3]\n",
+        "region 5 (0, 50) → [2, 4, 6]\n",
+        "region 4 (10, 50) → 2\n",
+        "region 0 (30, 90) → 25\n",
+        "region 6 (0, 110) → 8 m\n"
+    )
+    .to_string()
+}
+
+#[test]
+fn runs_and_checks_native_mcrab_text_and_json() {
+    let temp = TempDir::new();
+    let worksheet = native_mcrab_worksheet();
+    let path = temp.write("native.mcrab", to_mcrab_string(&worksheet).unwrap());
+    let path_str = utf8_path(&path);
+    let expected_text = native_mcrab_text_output();
+
+    for args in [
+        vec!["run", path_str],
+        vec!["run", "--format", "text", path_str],
+    ] {
+        let out = mathcrab(&args);
+        assert_eq!(
+            exit_code(&out),
+            0,
+            "args={args:?} stderr={}",
+            stderr_text(&out)
+        );
+        assert_eq!(stdout_text(&out), expected_text, "args={args:?}");
+        assert_eq!(stderr_text(&out), "", "args={args:?}");
+    }
+
+    let out = mathcrab(&["run", "--format=json", path_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        concat!(
+            "{\"ok\":true,\"command\":\"run\",\"source_kind\":\"mcrab\",\"results\":[",
+            "{\"region_id\":1,\"x\":0,\"y\":10,\"value\":null,\"dimension\":\"\",\"display\":\"f(x, y)\"},",
+            "{\"region_id\":3,\"x\":0,\"y\":30,\"value\":null,\"dimension\":\"\",\"display\":\"[1, 2, 3]\"},",
+            "{\"region_id\":5,\"x\":0,\"y\":50,\"value\":null,\"dimension\":\"\",\"display\":\"[2, 4, 6]\"},",
+            "{\"region_id\":4,\"x\":10,\"y\":50,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
+            "{\"region_id\":0,\"x\":30,\"y\":90,\"value\":25,\"dimension\":\"\",\"display\":\"25\"},",
+            "{\"region_id\":6,\"x\":0,\"y\":110,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
+            "],\"errors\":[]}\n"
+        )
+    );
+    assert_eq!(stderr_text(&out), "");
+
+    for args in [
+        vec!["check", path_str],
+        vec!["check", "--format", "text", path_str],
+    ] {
+        let out = mathcrab(&args);
+        assert_eq!(exit_code(&out), 0, "args={args:?}");
+        assert_eq!(stdout_text(&out), "ok: 6 regions\n", "args={args:?}");
+        assert_eq!(stderr_text(&out), "", "args={args:?}");
+    }
+
+    let out = mathcrab(&["check", "--format=json", path_str]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(
+        stdout_text(&out),
+        "{\"ok\":true,\"command\":\"check\",\"source_kind\":\"mcrab\",\"checked\":6,\"errors\":[]}\n"
+    );
+    assert_eq!(stderr_text(&out), "");
+}
+
+#[test]
+fn legacy_mcrab_file_and_uppercase_extension_use_native_reader() {
+    let temp = TempDir::new();
+    let worksheet = native_mcrab_worksheet();
+    let canonical = to_mcrab_string(&worksheet).unwrap();
+    let path = temp.write("legacy.mcrab", &canonical);
+    let path_str = utf8_path(&path);
+    let expected_text = native_mcrab_text_output();
+
+    let out = mathcrab(&[path_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), expected_text);
+    assert_eq!(stderr_text(&out), "");
+
+    let out = mathcrab(&["run", path_str]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(stdout_text(&out), expected_text);
+
+    let upper = temp.write("upper.MCRAB", &canonical);
+    let out = mathcrab(&["run", "--format", "json", utf8_path(&upper)]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert!(
+        stdout_text(&out).contains("\"source_kind\":\"mcrab\""),
+        "stdout={}",
+        stdout_text(&out)
+    );
+}
+
+#[test]
+fn native_mcrab_eval_errors_report_region_locations() {
+    let temp = TempDir::new();
+    let mut worksheet = Worksheet::new("Eval error");
+    worksheet.add(
+        Position { x: 20.0, y: 30.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Ident("missing".to_string())),
+            rhs: Box::new(Expr::Number(1.0)),
+        })),
+    );
+    worksheet.add(
+        Position { x: 0.0, y: 10.0 },
+        RegionKind::Text("note".to_string()),
+    );
+    let path = temp.write("error.mcrab", to_mcrab_string(&worksheet).unwrap());
+    let path_str = utf8_path(&path);
+    let expected_stderr = "region 0 (20, 30): this variable is undefined: missing\n";
+
+    let out = mathcrab(&["run", path_str]);
+    assert_eq!(exit_code(&out), 1);
+    assert_eq!(stdout_text(&out), "");
+    assert_eq!(stderr_text(&out), expected_stderr);
+
+    let out = mathcrab(&["run", "--format", "json", path_str]);
+    assert_eq!(exit_code(&out), 1);
+    assert_eq!(
+        stdout_text(&out),
+        concat!(
+            "{\"ok\":false,\"command\":\"run\",\"source_kind\":\"mcrab\",\"results\":[],\"errors\":[",
+            "{\"region_id\":0,\"x\":20,\"y\":30,\"message\":\"this variable is undefined: missing\"}",
+            "]}\n"
+        )
+    );
+    assert_eq!(stderr_text(&out), expected_stderr);
+
+    let out = mathcrab(&["check", path_str]);
+    assert_eq!(exit_code(&out), 1);
+    assert_eq!(stdout_text(&out), "");
+    assert_eq!(stderr_text(&out), expected_stderr);
+
+    let out = mathcrab(&["check", "--format", "json", path_str]);
+    assert_eq!(exit_code(&out), 1);
+    assert_eq!(
+        stdout_text(&out),
+        concat!(
+            "{\"ok\":false,\"command\":\"check\",\"source_kind\":\"mcrab\",\"checked\":1,\"errors\":[",
+            "{\"region_id\":0,\"x\":20,\"y\":30,\"message\":\"this variable is undefined: missing\"}",
+            "]}\n"
+        )
+    );
+    assert_eq!(stderr_text(&out), expected_stderr);
+}
+
+#[test]
+fn malformed_and_missing_native_mcrab_fail_closed() {
+    let temp = TempDir::new();
+
+    let missing = temp.path().join("missing.mcrab");
+    let missing_str = utf8_path(&missing);
+    for args in [vec!["run", missing_str], vec!["check", missing_str]] {
+        let out = mathcrab(&args);
+        assert_eq!(exit_code(&out), 3, "args={args:?}");
+        assert_eq!(stdout_text(&out), "", "args={args:?}");
+        let stderr = stderr_text(&out);
+        assert!(stderr.contains("cannot read"), "stderr={stderr}");
+        assert!(!stderr.contains("panicked"), "stderr={stderr}");
+    }
+    let out = mathcrab(&["run", "--format", "json", missing_str]);
+    assert_eq!(exit_code(&out), 3);
+    let stdout = stdout_text(&out);
+    assert!(stdout.contains("\"ok\":false"), "stdout={stdout}");
+    assert!(
+        stdout.contains("\"source_kind\":\"mcrab\""),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("\"errors\":[{\"message\":\"cannot read"),
+        "stdout={stdout}"
+    );
+    assert!(stderr_text(&out).contains("cannot read"));
+
+    // A valid native worksheet explicitly forced through the .mcdx importer
+    // reports mcdx source kind and fails as an import error.
+    let native = temp.write(
+        "forced.mcrab",
+        to_mcrab_string(&native_mcrab_worksheet()).unwrap(),
+    );
+    let out = mathcrab(&["run", "--mcdx", "--format", "json", utf8_path(&native)]);
+    assert_eq!(exit_code(&out), 4);
+    let stdout = stdout_text(&out);
+    assert!(
+        stdout.contains("\"source_kind\":\"mcdx\""),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("\"ok\":false"), "stdout={stdout}");
+    assert!(stderr_text(&out).contains("cannot import"));
+
+    let invalid_json = temp.write("invalid-json.mcrab", b"not json");
+    let invalid_utf8 = temp.write("invalid-utf8.mcrab", [0xff, 0xfe, 0x00]);
+    let mut bom = b"\xEF\xBB\xBF".to_vec();
+    bom.extend_from_slice(to_mcrab_string(&Worksheet::new("")).unwrap().as_bytes());
+    let bom_path = temp.write("bom.mcrab", bom);
+    let bad_format = temp.write(
+        "bad-format.mcrab",
+        br#"{"format":"other","version":0,"title":"","pages":[{"width":612.0,"height":792.0}],"regions":[],"settings":{"unit_system":"si","show_units":true,"precision":4}}"#,
+    );
+    let bad_version = temp.write(
+        "bad-version.mcrab",
+        br#"{"format":"mathcrab.worksheet","version":1,"title":"","pages":[{"width":612.0,"height":792.0}],"regions":[],"settings":{"unit_system":"si","show_units":true,"precision":4}}"#,
+    );
+    let unknown_field = temp.write(
+        "unknown.mcrab",
+        br#"{"format":"mathcrab.worksheet","version":0,"title":"","pages":[{"width":612.0,"height":792.0}],"regions":[],"settings":{"unit_system":"si","show_units":true,"precision":4},"bogus":1}"#,
+    );
+    let cases = [
+        (&invalid_json, "invalid JSON"),
+        (&invalid_utf8, "invalid UTF-8"),
+        (&bom_path, "UTF-8 BOM"),
+        (&bad_format, "unsupported .mcrab format"),
+        (&bad_version, "unsupported .mcrab version"),
+        (&unknown_field, "unknown field"),
+    ];
+
+    for (path, expected) in cases {
+        let path_str = utf8_path(path);
+        for command in ["run", "check"] {
+            let out = mathcrab(&[command, path_str]);
+            assert_eq!(exit_code(&out), 4, "{command} {expected}");
+            assert_eq!(stdout_text(&out), "", "{command} {expected}");
+            let stderr = stderr_text(&out);
+            assert!(stderr.contains("cannot load"), "stderr={stderr}");
+            assert!(stderr.contains(expected), "stderr={stderr}");
+            assert!(!stderr.contains("panicked"), "stderr={stderr}");
+        }
+
+        let out = mathcrab(&["run", "--format", "json", path_str]);
+        assert_eq!(exit_code(&out), 4, "json run {expected}");
+        let stdout = stdout_text(&out);
+        assert!(stdout.contains("\"ok\":false"), "stdout={stdout}");
+        assert!(
+            stdout.contains("\"source_kind\":\"mcrab\""),
+            "stdout={stdout}"
+        );
+        assert!(
+            stdout.contains("\"errors\":[{\"message\":\"cannot load"),
+            "stdout={stdout}"
+        );
+        let stderr = stderr_text(&out);
+        assert!(stderr.contains(expected), "stderr={stderr}");
+
+        let out = mathcrab(&["check", "--format", "json", path_str]);
+        assert_eq!(exit_code(&out), 4, "json check {expected}");
+        let stdout = stdout_text(&out);
+        assert!(stdout.contains("\"command\":\"check\""), "stdout={stdout}");
+        assert!(
+            stdout.contains("\"source_kind\":\"mcrab\""),
+            "stdout={stdout}"
+        );
+        assert!(stdout.contains("\"checked\":0"), "stdout={stdout}");
+        assert!(stdout.contains("\"ok\":false"), "stdout={stdout}");
+    }
+
+    let out = mathcrab(&[utf8_path(&invalid_json)]);
+    assert_eq!(exit_code(&out), 4);
+    assert_eq!(stdout_text(&out), "");
+    assert!(stderr_text(&out).contains("cannot load"));
+}
+
+#[test]
+fn convert_mcdx_to_mcrab_is_canonical_and_runs() {
+    let temp = TempDir::new();
+    let fixture = valid_mcdx_fixture();
+    let input = temp.write("example.mcdx", &fixture);
+    let output = temp.path().join("converted.mcrab");
+    let input_str = utf8_path(&input);
+    let output_str = utf8_path(&output);
+
+    let out = mathcrab(&["convert", input_str, output_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        format!(
+            "converted {} -> {} (5 regions)\n",
+            input.display(),
+            output.display()
+        )
+    );
+    assert_eq!(stderr_text(&out), "");
+
+    let imported = read_mcdx_bytes(&fixture).unwrap();
+    let expected_canonical = to_mcrab_string(&imported).unwrap();
+    let bytes = fs::read(&output).unwrap();
+    assert_eq!(bytes, expected_canonical.as_bytes());
+    let loaded = read_mcrab_path(&output).unwrap();
+    assert_eq!(loaded, imported);
+    assert_eq!(loaded.regions().len(), 5);
+    assert_eq!(
+        loaded.regions()[2].kind,
+        RegionKind::Text("Example".to_string())
+    );
+    assert_eq!(
+        to_mcrab_string(&loaded).unwrap().as_bytes(),
+        bytes.as_slice()
+    );
+
+    let expected_run = concat!(
+        "region 1 (36, 72) → 2\n",
+        "region 3 (10, 150) → 6\n",
+        "region 0 (12, 200) → 8\n",
+        "region 4 (0, 220) → 8 m\n"
+    );
+    let out = mathcrab(&["run", input_str]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(stdout_text(&out), expected_run);
+
+    let out = mathcrab(&["run", output_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), expected_run);
+    assert_eq!(stderr_text(&out), "");
+
+    let out = mathcrab(&["run", "--format", "json", output_str]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(
+        stdout_text(&out),
+        concat!(
+            "{\"ok\":true,\"command\":\"run\",\"source_kind\":\"mcrab\",\"results\":[",
+            "{\"region_id\":1,\"x\":36,\"y\":72,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
+            "{\"region_id\":3,\"x\":10,\"y\":150,\"value\":6,\"dimension\":\"\",\"display\":\"6\"},",
+            "{\"region_id\":0,\"x\":12,\"y\":200,\"value\":8,\"dimension\":\"\",\"display\":\"8\"},",
+            "{\"region_id\":4,\"x\":0,\"y\":220,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
+            "],\"errors\":[]}\n"
+        )
+    );
+    assert_eq!(stderr_text(&out), "");
+
+    let out = mathcrab(&["check", output_str]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(stdout_text(&out), "ok: 4 regions\n");
+    assert_eq!(stderr_text(&out), "");
+
+    let out = mathcrab(&["check", "--format", "json", output_str]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(
+        stdout_text(&out),
+        "{\"ok\":true,\"command\":\"check\",\"source_kind\":\"mcrab\",\"checked\":4,\"errors\":[]}\n"
+    );
+    assert_eq!(stderr_text(&out), "");
+}
+
+#[test]
+fn convert_json_and_overwrite_and_write_failures() {
+    let temp = TempDir::new();
+    let input = temp.write("example.mcdx", valid_mcdx_fixture());
+    let input_str = utf8_path(&input);
+    let output = temp.path().join("converted.mcrab");
+    let output_str = utf8_path(&output);
+
+    let out = mathcrab(&["convert", "--format", "json", input_str, output_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        format!(
+            "{{\"ok\":true,\"command\":\"convert\",\"source_kind\":\"mcdx\",\"target_kind\":\"mcrab\",\"input\":\"{}\",\"output\":\"{}\",\"regions\":5}}\n",
+            input.display(),
+            output.display()
+        )
+    );
+    assert_eq!(stderr_text(&out), "");
+    let original = fs::read(&output).unwrap();
+
+    let out = mathcrab(&["convert", input_str, output_str]);
+    assert_eq!(exit_code(&out), 3);
+    assert_eq!(stdout_text(&out), "");
+    let stderr = stderr_text(&out);
+    assert!(
+        stderr.contains("output file already exists"),
+        "stderr={stderr}"
+    );
+    assert!(stderr.contains("--force"), "stderr={stderr}");
+    assert!(!stderr.contains("panicked"), "stderr={stderr}");
+    assert_eq!(fs::read(&output).unwrap(), original);
+
+    let out = mathcrab(&["convert", "--format", "json", input_str, output_str]);
+    assert_eq!(exit_code(&out), 3);
+    let stdout = stdout_text(&out);
+    assert!(stdout.contains("\"ok\":false"), "stdout={stdout}");
+    assert!(
+        stdout.contains("\"command\":\"convert\""),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("\"target_kind\":\"mcrab\""),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("output file already exists"),
+        "stdout={stdout}"
+    );
+    assert!(stderr_text(&out).contains("output file already exists"));
+    assert_eq!(fs::read(&output).unwrap(), original);
+
+    let out = mathcrab(&["convert", "--force", input_str, output_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        format!(
+            "converted {} -> {} (5 regions)\n",
+            input.display(),
+            output.display()
+        )
+    );
+    assert_eq!(fs::read(&output).unwrap(), original);
+
+    // Failed imports never create or overwrite output files.
+    let broken = temp.write("broken.mcdx", b"this is not a zip archive");
+    let broken_str = utf8_path(&broken);
+    let new_output = temp.path().join("new.mcrab");
+    let new_output_str = utf8_path(&new_output);
+    let out = mathcrab(&["convert", broken_str, new_output_str]);
+    assert_eq!(exit_code(&out), 4);
+    assert_eq!(stdout_text(&out), "");
+    let stderr = stderr_text(&out);
+    assert!(stderr.contains("cannot import"), "stderr={stderr}");
+    assert!(stderr.contains("zip error"), "stderr={stderr}");
+    assert!(!stderr.contains("panicked"), "stderr={stderr}");
+    assert!(!new_output.exists());
+
+    let out = mathcrab(&["convert", "--format", "json", broken_str, new_output_str]);
+    assert_eq!(exit_code(&out), 4);
+    let stdout = stdout_text(&out);
+    assert!(stdout.contains("\"ok\":false"), "stdout={stdout}");
+    assert!(stdout.contains("cannot import"), "stdout={stdout}");
+    assert!(!new_output.exists());
+
+    let out = mathcrab(&["convert", "--force", broken_str, output_str]);
+    assert_eq!(exit_code(&out), 4);
+    assert_eq!(fs::read(&output).unwrap(), original);
+
+    let missing_input = temp.path().join("missing.mcdx");
+    let out = mathcrab(&["convert", utf8_path(&missing_input), new_output_str]);
+    assert_eq!(exit_code(&out), 3);
+    assert_eq!(stdout_text(&out), "");
+    assert!(stderr_text(&out).contains("cannot read"));
+    assert!(!new_output.exists());
+
+    let unsupported = temp.write(
+        "unsupported.mcdx",
+        mcdx_with_regions(
+            r#"<region region-id="0"><math><ml:matrix><ml:real>1</ml:real></ml:matrix></math></region>"#,
+        ),
+    );
+    let out = mathcrab(&["convert", utf8_path(&unsupported), new_output_str]);
+    assert_eq!(exit_code(&out), 4);
+    assert!(stderr_text(&out).contains("unsupported math element: matrix"));
+    assert!(!new_output.exists());
+
+    let no_parent = temp.path().join("missing-dir").join("out.mcrab");
+    let out = mathcrab(&["convert", input_str, utf8_path(&no_parent)]);
+    assert_eq!(exit_code(&out), 3);
+    assert_eq!(stdout_text(&out), "");
+    assert!(stderr_text(&out).contains("cannot write"));
+    assert!(!no_parent.exists());
+
+    let blocked = temp.path().join("blocked.mcrab");
+    fs::create_dir(&blocked).unwrap();
+    let out = mathcrab(&["convert", input_str, utf8_path(&blocked)]);
+    assert_eq!(exit_code(&out), 3);
+    assert!(stderr_text(&out).contains("output file already exists"));
+    let out = mathcrab(&["convert", "--force", input_str, utf8_path(&blocked)]);
+    assert_eq!(exit_code(&out), 3);
+    assert!(stderr_text(&out).contains("cannot write"));
+    assert!(blocked.is_dir());
+}
+
+#[test]
+fn convert_usage_errors_exit_2_with_stderr_message() {
+    let temp = TempDir::new();
+    let input = temp.write("example.mcdx", valid_mcdx_fixture());
+    let input_str = utf8_path(&input);
+    let output = temp.path().join("out.mcrab");
+    let output_str = utf8_path(&output);
+    let bad_output = temp.path().join("out.txt");
+    let bad_output_str = utf8_path(&bad_output);
+
+    let cases: [(&[&str], &str); 8] = [
+        (&["convert"], "missing input path for 'convert'"),
+        (&["convert", input_str], "missing output path for 'convert'"),
+        (
+            &["convert", input_str, output_str, "extra"],
+            "unexpected extra argument",
+        ),
+        (
+            &["convert", input_str, bad_output_str],
+            "must have a .mcrab extension",
+        ),
+        (&["convert", "--format"], "requires a value"),
+        (
+            &["convert", "--format", "xml", input_str, output_str],
+            "invalid --format value 'xml'",
+        ),
+        (
+            &["convert", "--bogus", input_str, output_str],
+            "unknown option '--bogus'",
+        ),
+        (
+            &["convert", "--mcdx", input_str, output_str],
+            "unknown option '--mcdx'",
+        ),
+    ];
+
+    for (args, expected) in cases {
+        let out = mathcrab(args);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "args={args:?} stderr={}",
+            stderr_text(&out)
+        );
+        assert_eq!(stdout_text(&out), "", "args={args:?}");
+        let stderr = stderr_text(&out);
+        assert!(stderr.contains("error: "), "args={args:?} stderr={stderr}");
+        assert!(stderr.contains(expected), "args={args:?} stderr={stderr}");
+        assert!(
+            stderr.contains("usage: mathcrab"),
+            "args={args:?} stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked"),
+            "args={args:?} stderr={stderr}"
+        );
+    }
+    assert!(!output.exists());
+    assert!(!bad_output.exists());
 }
 
 // --- synthetic `.mcdx` fixture helpers ---------------------------------------
