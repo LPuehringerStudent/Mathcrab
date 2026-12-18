@@ -39,6 +39,36 @@ impl Dimension {
     pub fn powi(self, n: i8) -> Self {
         Self(self.0.map(|e| e * n))
     }
+
+    /// Checked component-wise addition of dimension exponents.
+    pub fn checked_mul(self, rhs: Self) -> Option<Self> {
+        let mut out = [0i8; 7];
+        for (slot, (a, b)) in out.iter_mut().zip(self.0.into_iter().zip(rhs.0)) {
+            let sum = i32::from(a) + i32::from(b);
+            *slot = i8::try_from(sum).ok()?;
+        }
+        Some(Self(out))
+    }
+
+    /// Checked component-wise subtraction of dimension exponents.
+    pub fn checked_div(self, rhs: Self) -> Option<Self> {
+        let mut out = [0i8; 7];
+        for (slot, (a, b)) in out.iter_mut().zip(self.0.into_iter().zip(rhs.0)) {
+            let diff = i32::from(a) - i32::from(b);
+            *slot = i8::try_from(diff).ok()?;
+        }
+        Some(Self(out))
+    }
+
+    /// Checked multiplication of every exponent by an integer power.
+    pub fn checked_powi(self, n: i8) -> Option<Self> {
+        let mut out = [0i8; 7];
+        for (slot, e) in out.iter_mut().zip(self.0) {
+            let product = i32::from(e) * i32::from(n);
+            *slot = i8::try_from(product).ok()?;
+        }
+        Some(Self(out))
+    }
 }
 
 // Multiplying quantities adds their dimension exponents.
@@ -156,6 +186,51 @@ pub fn convert(value: f64, from: &str, to: &str) -> Result<f64, UnitError> {
     Quantity::from_unit(value, from)?.to_unit(to)
 }
 
+/// How a unit symbol maps between its own scale and canonical SI base units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnitScale {
+    /// SI value = input * factor.
+    Linear(f64),
+    /// SI value = input * scale + offset (temperature points).
+    Affine {
+        /// Multiplicative factor converting one unit step to kelvin.
+        scale: f64,
+        /// Offset in kelvin applied after scaling.
+        offset: f64,
+    },
+}
+
+impl UnitScale {
+    /// Convert a value expressed in this unit to SI base units.
+    pub fn to_si(&self, x: f64) -> f64 {
+        match *self {
+            Self::Linear(factor) => x * factor,
+            Self::Affine { scale, offset } => x * scale + offset,
+        }
+    }
+
+    /// Convert an SI base value into this unit's scale.
+    pub fn from_si(&self, si: f64) -> f64 {
+        match *self {
+            Self::Linear(factor) => si / factor,
+            Self::Affine { scale, offset } => (si - offset) / scale,
+        }
+    }
+
+    /// True for an affine point scale.
+    pub fn is_affine(&self) -> bool {
+        matches!(self, Self::Affine { .. })
+    }
+
+    /// The multiplicative factor per SI base unit (scale-only for affine).
+    pub fn scale_factor(&self) -> f64 {
+        match *self {
+            Self::Linear(factor) => factor,
+            Self::Affine { scale, .. } => scale,
+        }
+    }
+}
+
 /// Metadata for a resolved unit symbol.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnitInfo {
@@ -167,10 +242,16 @@ pub struct UnitInfo {
     pub factor: f64,
     /// Physical dimension of the unit.
     pub dimension: Dimension,
+    /// Alias of `dimension` used by the core value model.
+    pub dim: Dimension,
     /// True when the unit is an affine temperature scale whose absolute
     /// conversion needs an offset (`°C`, `degC`, `°F`, `degF`); `factor` is
     /// then the scale factor per kelvin only.
     pub affine: bool,
+    /// Linear or affine mapping between this unit and SI base units.
+    pub scale: UnitScale,
+    /// True when the unit accepts SI metric prefixes.
+    pub prefixable: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -877,6 +958,21 @@ fn find_base(symbol: &str) -> Option<&'static UnitDef> {
 /// Exact symbols take precedence over prefix splits (`m` is metre, `min` is
 /// minute, `Pa` is pascal, `T` is tesla, `cd` is candela). Prefixes are tried
 /// longest-first and apply only to prefixable units.
+fn affine_scale(unit: &UnitDef, symbol: &str) -> UnitScale {
+    if !unit.affine {
+        return UnitScale::Linear(unit.factor);
+    }
+    let offset = if symbol == "degC" || symbol == "°C" {
+        273.15
+    } else {
+        273.15 - 32.0 * 5.0 / 9.0
+    };
+    UnitScale::Affine {
+        scale: unit.factor,
+        offset,
+    }
+}
+
 pub fn lookup_unit_info(symbol: &str) -> Option<UnitInfo> {
     if let Some(unit) = find_base(symbol) {
         return Some(UnitInfo {
@@ -884,7 +980,10 @@ pub fn lookup_unit_info(symbol: &str) -> Option<UnitInfo> {
             name: unit.name.to_string(),
             factor: unit.factor,
             dimension: unit.dim,
+            dim: unit.dim,
             affine: unit.affine,
+            scale: affine_scale(unit, symbol),
+            prefixable: unit.prefixable,
         });
     }
     for prefix in PREFIXES {
@@ -900,12 +999,16 @@ pub fn lookup_unit_info(symbol: &str) -> Option<UnitInfo> {
         if !unit.prefixable {
             continue;
         }
+        let factor = prefix.factor * unit.factor;
         return Some(UnitInfo {
             symbol: symbol.to_string(),
             name: format!("{}{}", prefix.name, unit.name),
-            factor: prefix.factor * unit.factor,
+            factor,
             dimension: unit.dim,
+            dim: unit.dim,
             affine: false,
+            scale: UnitScale::Linear(factor),
+            prefixable: unit.prefixable,
         });
     }
     None

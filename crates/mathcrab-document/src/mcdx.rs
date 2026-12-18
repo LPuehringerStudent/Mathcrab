@@ -520,10 +520,10 @@ fn parse_id(node: Node<'_, '_>) -> Result<String, McdxError> {
 fn element_text(node: Node<'_, '_>) -> String {
     let mut text = String::new();
     for descendant in node.descendants() {
-        if descendant.is_text() {
-            if let Some(chunk) = descendant.text() {
-                text.push_str(chunk);
-            }
+        if descendant.is_text()
+            && let Some(chunk) = descendant.text()
+        {
+            text.push_str(chunk);
         }
     }
     text
@@ -546,22 +546,21 @@ fn extract_text(text_region: Node<'_, '_>) -> String {
 
 fn collect_run(run: Node<'_, '_>, output: &mut String) {
     for descendant in run.descendants() {
-        if descendant.is_text() {
-            if let Some(chunk) = descendant.text() {
-                output.push_str(chunk);
-            }
+        if descendant.is_text()
+            && let Some(chunk) = descendant.text()
+        {
+            output.push_str(chunk);
         }
     }
 }
 
 fn collect_flow(node: Node<'_, '_>, output: &mut String) {
     for child in node.children() {
-        if child.is_text() {
-            if let Some(chunk) = child.text() {
-                if !chunk.trim().is_empty() {
-                    output.push_str(chunk);
-                }
-            }
+        if child.is_text()
+            && let Some(chunk) = child.text()
+            && !chunk.trim().is_empty()
+        {
+            output.push_str(chunk);
         } else if child.is_element() {
             match local_name(child) {
                 "Run" => collect_run(child, output),

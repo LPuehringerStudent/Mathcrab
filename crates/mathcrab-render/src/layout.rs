@@ -295,6 +295,18 @@ fn layout_expr(
         Expr::Binary { op, lhs, rhs } => {
             layout_binary(*op, lhs.as_ref(), rhs.as_ref(), style, shaper, depth + 1)
         }
+        Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::AffineQuantity { .. }
+        | Expr::Not(_)
+        | Expr::Compare { .. }
+        | Expr::Logical { .. } => text_box(
+            crate::to_text(expr),
+            style.font_size,
+            TextStyle::NORMAL,
+            shaper,
+            None,
+        ),
     }
 }
 
@@ -351,7 +363,13 @@ enum Side {
 
 fn precedence(expr: &Expr) -> u8 {
     match expr {
-        Expr::Number(_) | Expr::Ident(_) | Expr::Call { .. } => 5,
+        Expr::Number(_)
+        | Expr::Ident(_)
+        | Expr::Call { .. }
+        | Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::AffineQuantity { .. }
+        | Expr::Not(_) => 5,
         Expr::Binary { op: BinOp::Pow, .. } => 4,
         Expr::Neg(_) => 3,
         Expr::Binary {
@@ -361,7 +379,9 @@ fn precedence(expr: &Expr) -> u8 {
         Expr::Binary {
             op: BinOp::Add | BinOp::Sub,
             ..
-        } => 1,
+        }
+        | Expr::Compare { .. }
+        | Expr::Logical { .. } => 1,
     }
 }
 
@@ -396,8 +416,14 @@ fn needs_parens(child: &Expr, parent: BinOp, side: Side) -> bool {
 fn needs_neg_parens(child: &Expr) -> bool {
     match child {
         Expr::Binary { op: BinOp::Pow, .. } => false,
-        Expr::Binary { .. } | Expr::Neg(_) => true,
-        Expr::Number(_) | Expr::Ident(_) | Expr::Call { .. } => false,
+        Expr::Binary { .. } | Expr::Neg(_) | Expr::Compare { .. } | Expr::Logical { .. } => true,
+        Expr::Number(_)
+        | Expr::Ident(_)
+        | Expr::Call { .. }
+        | Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::AffineQuantity { .. }
+        | Expr::Not(_) => false,
     }
 }
 

@@ -98,7 +98,7 @@ fn legacy_eval_reports_parse_and_eval_errors() {
     assert_eq!(stdout_text(&out), "");
     assert_eq!(
         stderr_text(&out),
-        "line 1: parse error at 3: expected a number, name or '('\n"
+        "line 1: parse error at 3: expected a number, literal, name or '('\n"
     );
 }
 
@@ -186,7 +186,7 @@ fn run_text_reports_errors_in_text_and_json() {
     let path_str = utf8_path(&path);
     let expected_stderr = concat!(
         "line 2: this variable is undefined: nope\n",
-        "line 3: parse error at 5: expected a number, name or '('\n"
+        "line 3: parse error at 5: expected a number, literal, name or '('\n"
     );
 
     let out = mathcrab(&["run", path_str]);
@@ -203,7 +203,7 @@ fn run_text_reports_errors_in_text_and_json() {
             "{\"line\":1,\"input\":\"1 + 2 =\",\"value\":3,\"dimension\":\"\",\"display\":\"3\"}",
             "],\"errors\":[",
             "{\"line\":2,\"input\":\"nope =\",\"message\":\"this variable is undefined: nope\"},",
-            "{\"line\":3,\"input\":\"bad (\",\"message\":\"parse error at 5: expected a number, name or '('\"}",
+            "{\"line\":3,\"input\":\"bad (\",\"message\":\"parse error at 5: expected a number, literal, name or '('\"}",
             "]}\n"
         )
     );
@@ -211,22 +211,22 @@ fn run_text_reports_errors_in_text_and_json() {
 }
 
 #[test]
-fn non_finite_values_serialize_as_null_in_json() {
+fn division_by_zero_reports_error_in_text_and_json() {
     let temp = TempDir::new();
     let path = temp.write("division.mcrab", "1/0 =\n");
     let path_str = utf8_path(&path);
 
     let out = mathcrab(&["run", "--format", "json", path_str]);
-    assert_eq!(exit_code(&out), 0);
+    assert_eq!(exit_code(&out), 1);
     assert_eq!(
         stdout_text(&out),
         concat!(
-            "{\"ok\":true,\"command\":\"run\",\"source_kind\":\"text\",\"results\":[",
-            "{\"line\":1,\"input\":\"1/0 =\",\"value\":null,\"dimension\":\"\",\"display\":\"inf\"}",
-            "],\"errors\":[]}\n"
+            "{\"ok\":false,\"command\":\"run\",\"source_kind\":\"text\",\"results\":[],\"errors\":[",
+            "{\"line\":1,\"input\":\"1/0 =\",\"message\":\"division by zero\"}",
+            "]}\n"
         )
     );
-    assert_eq!(stderr_text(&out), "");
+    assert_eq!(stderr_text(&out), "line 1: division by zero\n");
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn check_valid_and_invalid_worksheets() {
     let invalid_str = utf8_path(&invalid);
     let expected_stderr = concat!(
         "line 2: this variable is undefined: unknown\n",
-        "line 4: parse error at 5: expected a number, name or '('\n"
+        "line 4: parse error at 5: expected a number, literal, name or '('\n"
     );
 
     let out = mathcrab(&["check", invalid_str]);
@@ -267,7 +267,7 @@ fn check_valid_and_invalid_worksheets() {
         concat!(
             "{\"ok\":false,\"command\":\"check\",\"source_kind\":\"text\",\"checked\":4,\"errors\":[",
             "{\"line\":2,\"input\":\"y := unknown + 1\",\"message\":\"this variable is undefined: unknown\"},",
-            "{\"line\":4,\"input\":\"bad (\",\"message\":\"parse error at 5: expected a number, name or '('\"}",
+            "{\"line\":4,\"input\":\"bad (\",\"message\":\"parse error at 5: expected a number, literal, name or '('\"}",
             "]}\n"
         )
     );
@@ -281,7 +281,7 @@ fn malformed_and_unusual_text_inputs_do_not_panic() {
         ("empty.mcrab", b"", 0),
         ("comments.mcrab", b"# only a comment\n\n   \n", 0),
         ("parens.mcrab", b"((((\n", 1),
-        ("number.mcrab", b"1.2.3 =\n", 1),
+        ("number.mcrab", b"1e+ =\n", 1),
         ("char.mcrab", b"1 + \"\n", 1),
         ("unicode.mcrab", "π =\n".as_bytes(), 0),
     ];
@@ -593,6 +593,50 @@ fn malformed_mcdx_imports_fail_cleanly() {
         "stderr={}",
         stderr_text(&out)
     );
+}
+
+#[test]
+fn evaluates_complex_booleans_strings_and_affine_temperatures() {
+    let cases = [
+        ("3 + 4i", "3 + 4i"),
+        ("20 °C + 5 K", "25 °C"),
+        ("true && !false", "true"),
+        ("\"hello\" + \" world\"", "\"hello world\""),
+        ("abs((3 + 4i) Ω)", "5 Ω"),
+        ("to_unit(32 °F, \"°C\")", "0 °C"),
+    ];
+    for (expr, expected) in cases {
+        let out = mathcrab(&["-e", expr]);
+        assert_eq!(
+            exit_code(&out),
+            0,
+            "expr={expr} stderr={}",
+            stderr_text(&out)
+        );
+        assert_eq!(
+            stdout_text(&out),
+            expected_line(expr, expected),
+            "expr={expr}"
+        );
+        assert_eq!(stderr_text(&out), "", "expr={expr}");
+    }
+
+    for (expr, expected) in [
+        ("1 / 0", "line 1: division by zero\n"),
+        (
+            "20 °C * 2",
+            "line 1: temperature points do not support this operation\n",
+        ),
+        (
+            "\"x\" + 1",
+            "line 1: expected a number or quantity, found a string\n",
+        ),
+    ] {
+        let out = mathcrab(&["-e", expr]);
+        assert_eq!(exit_code(&out), 1, "expr={expr}");
+        assert_eq!(stdout_text(&out), "", "expr={expr}");
+        assert_eq!(stderr_text(&out), expected, "expr={expr}");
+    }
 }
 
 // --- synthetic `.mcdx` fixture helpers ---------------------------------------

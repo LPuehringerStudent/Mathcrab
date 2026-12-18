@@ -21,9 +21,10 @@
 //!   (or `0` for an empty worksheet) when loading.
 //! - `Statement::Define` is `{"kind":"define","name":...,"expr":...}` and
 //!   `Statement::Evaluate` is `{"kind":"evaluate","expr":...}`.
-//! - Expressions are tagged with `kind`: `number`, `ident`, `neg`, `binary`
-//!   (`op` one of `add`, `sub`, `mul`, `div`, `pow`), and `call` for the
-//!   current `mathcrab-core` built-in/user function variant:
+//! - Expressions are tagged with `kind`: `number`, `bool`, `string`,
+//!   `affine_quantity`, `ident`, `neg`, `not`, `binary` (`op` one of `add`,
+//!   `sub`, `mul`, `div`, `pow`), `compare` (`op` one of `eq`, `ne`, `lt`,
+//!   `le`, `gt`, `ge`), `logical` (`op` one of `and`, `or`), and `call`:
 //!   `{"kind":"call","name":...,"args":[...]}`.
 //! - Text regions preserve the exact UTF-8 string, including newlines,
 //!   quotes, backslashes and non-ASCII characters. No trimming is performed.
@@ -71,7 +72,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use mathcrab_core::{BinOp, Expr, Statement};
+use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
@@ -555,19 +556,19 @@ fn parse_positive_f32(number: f64, path: &str, max: Option<f32>) -> Result<f32, 
     if !number.is_finite() || number <= 0.0 {
         return Err(validation(path, "expected a finite positive number"));
     }
-    if let Some(limit) = max {
-        if number > f64::from(limit) {
-            return Err(validation(path, format!("value exceeds maximum {limit}")));
-        }
+    if let Some(limit) = max
+        && number > f64::from(limit)
+    {
+        return Err(validation(path, format!("value exceeds maximum {limit}")));
     }
     let value = number as f32;
     if !value.is_finite() || value <= 0.0 {
         return Err(validation(path, "value must be a finite positive f32"));
     }
-    if let Some(limit) = max {
-        if value > limit {
-            return Err(validation(path, format!("value exceeds maximum {limit}")));
-        }
+    if let Some(limit) = max
+        && value > limit
+    {
+        return Err(validation(path, format!("value exceeds maximum {limit}")));
     }
     Ok(value)
 }
@@ -962,6 +963,111 @@ fn parse_expr(value: &Value, path: &str, depth: usize) -> Result<Expr, McrabErro
                 rhs: Box::new(rhs),
             })
         }
+        "bool" => {
+            check_unknown_fields(object, &["kind", "value"], path)?;
+            let value_path = child_path(path, "value");
+            let value = require_field(object, "value", path)?
+                .as_bool()
+                .ok_or_else(|| validation(value_path, "expected a boolean"))?;
+            Ok(Expr::Bool(value))
+        }
+        "string" => {
+            check_unknown_fields(object, &["kind", "value"], path)?;
+            let value = require_string(object, "value", path)?;
+            Ok(Expr::String(value.to_string()))
+        }
+        "affine_quantity" => {
+            check_unknown_fields(object, &["kind", "value", "unit"], path)?;
+            let value_path = child_path(path, "value");
+            let value = require_field(object, "value", path)?
+                .as_f64()
+                .ok_or_else(|| validation(&value_path, "expected a JSON number"))?;
+            if !value.is_finite() {
+                return Err(validation(value_path, "expected a finite number"));
+            }
+            let unit = require_string(object, "unit", path)?;
+            if unit.is_empty() {
+                return Err(validation(
+                    child_path(path, "unit"),
+                    "expected a non-empty unit symbol",
+                ));
+            }
+            Ok(Expr::AffineQuantity {
+                value,
+                unit: unit.to_string(),
+            })
+        }
+        "not" => {
+            check_unknown_fields(object, &["kind", "expr"], path)?;
+            let expr = parse_expr(
+                require_field(object, "expr", path)?,
+                &child_path(path, "expr"),
+                depth + 1,
+            )?;
+            Ok(Expr::Not(Box::new(expr)))
+        }
+        "compare" => {
+            check_unknown_fields(object, &["kind", "op", "lhs", "rhs"], path)?;
+            let op_path = child_path(path, "op");
+            let op = match require_string(object, "op", path)? {
+                "eq" => CompareOp::Eq,
+                "ne" => CompareOp::Ne,
+                "lt" => CompareOp::Lt,
+                "le" => CompareOp::Le,
+                "gt" => CompareOp::Gt,
+                "ge" => CompareOp::Ge,
+                other => {
+                    return Err(validation(
+                        op_path,
+                        format!("unknown comparison operator {other:?}"),
+                    ));
+                }
+            };
+            let lhs = parse_expr(
+                require_field(object, "lhs", path)?,
+                &child_path(path, "lhs"),
+                depth + 1,
+            )?;
+            let rhs = parse_expr(
+                require_field(object, "rhs", path)?,
+                &child_path(path, "rhs"),
+                depth + 1,
+            )?;
+            Ok(Expr::Compare {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        }
+        "logical" => {
+            check_unknown_fields(object, &["kind", "op", "lhs", "rhs"], path)?;
+            let op_path = child_path(path, "op");
+            let op = match require_string(object, "op", path)? {
+                "and" => LogicalOp::And,
+                "or" => LogicalOp::Or,
+                other => {
+                    return Err(validation(
+                        op_path,
+                        format!("unknown logical operator {other:?}"),
+                    ));
+                }
+            };
+            let lhs = parse_expr(
+                require_field(object, "lhs", path)?,
+                &child_path(path, "lhs"),
+                depth + 1,
+            )?;
+            let rhs = parse_expr(
+                require_field(object, "rhs", path)?,
+                &child_path(path, "rhs"),
+                depth + 1,
+            )?;
+            Ok(Expr::Logical {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        }
         "call" => {
             check_unknown_fields(object, &["kind", "name", "args"], path)?;
             let name = require_string(object, "name", path)?;
@@ -1078,10 +1184,10 @@ fn validate_positive_f32(value: f32, path: &str, max: Option<f32>) -> Result<(),
     if !value.is_finite() || value <= 0.0 {
         return Err(validation(path, "expected a finite positive number"));
     }
-    if let Some(limit) = max {
-        if value > limit {
-            return Err(validation(path, format!("value exceeds maximum {limit}")));
-        }
+    if let Some(limit) = max
+        && value > limit
+    {
+        return Err(validation(path, format!("value exceeds maximum {limit}")));
     }
     Ok(())
 }
@@ -1109,10 +1215,10 @@ fn validate_metadata_value(value: &Value, depth: usize, path: &str) -> Result<()
     match value {
         Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
         Value::Number(number) => {
-            if let Some(float) = number.as_f64() {
-                if !float.is_finite() {
-                    return Err(validation(path, "expected a finite JSON number"));
-                }
+            if let Some(float) = number.as_f64()
+                && !float.is_finite()
+            {
+                return Err(validation(path, "expected a finite JSON number"));
             }
             Ok(())
         }
@@ -1442,6 +1548,40 @@ impl CanonicalWriter {
                 self.push_f64(*value, &child_path(path, "value"))?;
                 self.out.push('\n');
             }
+            Expr::Bool(flag) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"bool\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"value\": ");
+                self.out.push_str(if *flag { "true" } else { "false" });
+                self.out.push('\n');
+            }
+            Expr::String(text) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"string\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"value\": ");
+                self.push_json_string(text, &child_path(path, "value"))?;
+                self.out.push('\n');
+            }
+            Expr::AffineQuantity { value, unit } => {
+                if unit.is_empty() {
+                    return Err(validation(
+                        child_path(path, "unit"),
+                        "expected a non-empty unit symbol",
+                    ));
+                }
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"affine_quantity\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"value\": ");
+                self.push_f64(*value, &child_path(path, "value"))?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"unit\": ");
+                self.push_json_string(unit, &child_path(path, "unit"))?;
+                self.out.push('\n');
+            }
             Expr::Ident(name) => {
                 validate_identifier(name, &child_path(path, "name"))?;
                 self.push_indent(field_indent);
@@ -1462,6 +1602,88 @@ impl CanonicalWriter {
                     json_depth + 1,
                     ast_depth + 1,
                     &child_path(path, "expr"),
+                )?;
+                self.out.push('\n');
+            }
+            Expr::Not(inner) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"not\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"expr\": ");
+                self.write_expr(
+                    inner,
+                    field_indent,
+                    json_depth + 1,
+                    ast_depth + 1,
+                    &child_path(path, "expr"),
+                )?;
+                self.out.push('\n');
+            }
+            Expr::Compare { op, lhs, rhs } => {
+                let op_name = match op {
+                    CompareOp::Eq => "eq",
+                    CompareOp::Ne => "ne",
+                    CompareOp::Lt => "lt",
+                    CompareOp::Le => "le",
+                    CompareOp::Gt => "gt",
+                    CompareOp::Ge => "ge",
+                };
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"compare\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"op\": ");
+                self.push_json_string(op_name, &child_path(path, "op"))?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"lhs\": ");
+                self.write_expr(
+                    lhs,
+                    field_indent,
+                    json_depth + 1,
+                    ast_depth + 1,
+                    &child_path(path, "lhs"),
+                )?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"rhs\": ");
+                self.write_expr(
+                    rhs,
+                    field_indent,
+                    json_depth + 1,
+                    ast_depth + 1,
+                    &child_path(path, "rhs"),
+                )?;
+                self.out.push('\n');
+            }
+            Expr::Logical { op, lhs, rhs } => {
+                let op_name = match op {
+                    LogicalOp::And => "and",
+                    LogicalOp::Or => "or",
+                };
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"logical\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"op\": ");
+                self.push_json_string(op_name, &child_path(path, "op"))?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"lhs\": ");
+                self.write_expr(
+                    lhs,
+                    field_indent,
+                    json_depth + 1,
+                    ast_depth + 1,
+                    &child_path(path, "lhs"),
+                )?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"rhs\": ");
+                self.write_expr(
+                    rhs,
+                    field_indent,
+                    json_depth + 1,
+                    ast_depth + 1,
+                    &child_path(path, "rhs"),
                 )?;
                 self.out.push('\n');
             }

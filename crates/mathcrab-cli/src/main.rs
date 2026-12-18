@@ -28,12 +28,12 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use mathcrab_core::Environment;
+use mathcrab_core::{Environment, FormatOptions, format_value};
 
 use args::{Command, OutputFormat, Subcommand};
 use eval::{
     EvalReport, LoadError, SourceKind, eval_statement, evaluate_mcdx, evaluate_text,
-    format_quantity, read_mcdx_worksheet, read_text_worksheet,
+    read_mcdx_worksheet, read_text_worksheet,
 };
 use render::{
     render_check_json, render_check_load_error_json, render_check_summary_text,
@@ -110,7 +110,10 @@ fn run_legacy_text(src: &str) -> bool {
             continue;
         }
         match eval_statement(&mut env, line) {
-            Ok(v) => println!("{line:<40} → {}", format_quantity(v)),
+            Ok(v) => println!(
+                "{line:<40} → {}",
+                format_value(&v, &FormatOptions::default())
+            ),
             Err(e) => {
                 eprintln!("line {}: {e}", n + 1);
                 ok = false;
@@ -199,10 +202,10 @@ fn emit_report(
     checked_only: bool,
 ) -> u8 {
     let errors = render_failures_text(report);
-    if !errors.is_empty() {
-        if let Err(error) = write_stderr(&errors) {
-            return output_error(error);
-        }
+    if !errors.is_empty()
+        && let Err(error) = write_stderr(&errors)
+    {
+        return output_error(error);
     }
 
     let output = if checked_only {
@@ -223,10 +226,10 @@ fn emit_report(
         }
     };
 
-    if !output.is_empty() {
-        if let Err(error) = write_stdout(&output) {
-            return output_error(error);
-        }
+    if !output.is_empty()
+        && let Err(error) = write_stdout(&output)
+    {
+        return output_error(error);
     }
 
     if report.is_ok() {
