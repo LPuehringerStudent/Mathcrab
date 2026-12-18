@@ -9,8 +9,9 @@
 //! [`history`], [`session`]), text wrapping/caret geometry ([`text_layout`]),
 //! authoring mutations ([`worksheet_authoring`]), unified undo history
 //! ([`document_history`]), crash-safe save/autosave/recovery files
-//! ([`document_io`]), vector PDF export ([`export`]), isolated OS
-//! open/print hooks ([`platform`]), preferences ([`prefs`]) and view state
+//! ([`document_io`]), vector PDF export ([`export`]), pure page-setup
+//! geometry/conversions ([`page_setup`]), isolated OS open/print hooks
+//! ([`platform`]), preferences ([`prefs`]) and view state
 //! ([`view_model`]) — plus a thin egui/eframe adapter ([`app`]). Only
 //! [`app`] imports the GUI toolkit, so all editing, parsing, evaluation,
 //! authoring, file, export and geometry logic can be tested headlessly without
@@ -25,6 +26,7 @@ pub mod editor;
 pub mod export;
 pub mod history;
 pub mod layout_map;
+pub mod page_setup;
 pub mod platform;
 pub mod prefs;
 pub mod recalc;

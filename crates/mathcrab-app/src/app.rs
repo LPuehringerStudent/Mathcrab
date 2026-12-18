@@ -7,41 +7,59 @@
 //! egui's `Painter`.
 //!
 //! Shortcuts (Ctrl = Control on Linux/Windows, Cmd on macOS):
-//! - `Ctrl/Cmd+N` new blank worksheet, `Ctrl/Cmd+O` open, `Ctrl/Cmd+S` save,
-//!   `Shift+Ctrl/Cmd+S` save as. Dropping a `.mcrab` file opens it.
+//! - `Ctrl/Cmd+N` new blank worksheet using the current page setup,
+//!   `Ctrl/Cmd+O` open, `Ctrl/Cmd+S` save, `Shift+Ctrl/Cmd+S` save as.
+//!   Dropping a `.mcrab` file opens it.
 //! - `Shift+Ctrl/Cmd+E` exports all pages of the worksheet to a vector PDF via
-//!   the save dialog (or the injected path override in headless runs). The
-//!   toolbar `Export PDF…` button and `PDF` menu also export the current page
-//!   or run the print/open fallback, which writes a temporary PDF and prints
-//!   it or opens it in the system viewer.
+//!   the save dialog (or the injected path override in headless runs) using
+//!   the persisted page setup for page box and margins. The toolbar
+//!   `Export PDF…` button and `PDF` menu also export the current page or run
+//!   the print/open fallback, which writes a temporary PDF and prints it or
+//!   opens it in the system viewer.
+//! - `Ctrl/Cmd+Shift+P` opens the Page setup dialog (Letter/A4, portrait/
+//!   landscape, margins); `Ctrl/Cmd+,` opens Display preferences (System/
+//!   Light/Dark theme and Reduce motion); `F1` opens the keyboard-shortcuts
+//!   help dialog. Esc cancels any open dialog without applying changes.
 //! - `Ctrl/Cmd+Z` undo, `Shift+Ctrl/Cmd+Z` / `Ctrl/Cmd+Y` redo. History is
 //!   per document and interleaves structural region/page edits with math and
 //!   text source edits; typing bursts coalesce, structural/template/paste/IME
 //!   edits are single transactions.
-//! - Click a region to select it; `Enter` or `F2` edits math or plain text
-//!   regions; double-click also starts editing. Text regions are plain
-//!   multiline wrapped text (no inline math yet).
-//! - In edit mode: `Esc` leaves edit mode keeping the edited source,
-//!   arrows/`Home`/`End`, `Ctrl/Cmd+Home`/`End`, `Shift`+movement selection,
-//!   `Backspace`/`Delete`, `Enter` inserts newline, `Ctrl/Cmd+A`,
-//!   `Ctrl/Cmd+C`/`X`/`V` plain UTF-8 text, `Alt+1..4` math templates
-//!   (Fraction, Power, Sqrt, Parentheses). IME preedit renders at the caret
-//!   and commits as one transaction.
-//! - Outside edit mode: toolbar "Math region"/"Text region" enters placement
-//!   mode; click inside a page to create and focus a region (`Esc` cancels).
-//!   Arrow keys move the selected region by 10 pt with page-boundary crossing;
+//! - Tab/Shift+Tab move focus through toolbar controls, the worksheet canvas
+//!   and region nodes (focusing a region selects it and keeps a visible focus
+//!   ring); toolbar/widget focus owns Enter/Space while canvas/region focus
+//!   drives region navigation. `Ctrl/Cmd+Shift+M` creates a math region and
+//!   `Ctrl/Cmd+Shift+T` a text region on the active page at the default
+//!   cascading position. Click a region to select it; toolbar placement mode
+//!   creates a region on click or by pressing `Enter`; `Enter` or `F2` edits
+//!   math or plain text regions; double-click also starts editing. Text
+//!   regions are plain multiline wrapped text (no inline math yet).
+//! - In edit mode: `Esc` leaves edit mode keeping the edited source and
+//!   returns focus to the region, arrows/`Home`/`End`, `Ctrl/Cmd+Home`/`End`,
+//!   `Shift`+movement selection, `Backspace`/`Delete`, `Enter` inserts newline,
+//!   `Ctrl/Cmd+A`, `Ctrl/Cmd+C`/`X`/`V` plain UTF-8 text, `Alt+1..4` math
+//!   templates (Fraction, Power, Sqrt, Parentheses). IME preedit renders at
+//!   the caret and commits as one transaction.
+//! - Outside edit mode: `Esc` cancels placement or clears selection. Arrow
+//!   keys move the selected region by 10 pt with page-boundary crossing;
 //!   `Shift+Arrow` resizes by 10 pt; `Ctrl/Cmd+D` duplicates; `Delete` or
 //!   `Backspace` deletes. Drag a region body to move it across pages; drag the
 //!   bottom-right handle to resize. `PageUp`/`PageDown` switch the active page;
-//!   toolbar buttons add/remove pages.
+//!   toolbar buttons add/remove pages using the current page setup.
 //! - Zoom/pan: `Ctrl/Cmd+Plus`/`Minus`/`0`, wheel/pinch zoom, primary/middle
-//!   drag on empty canvas pans. Theme cycles from the toolbar.
+//!   drag on empty canvas pans. Theme cycles from the toolbar or Display
+//!   dialog; System follows the OS theme and Reduce motion disables
+//!   non-essential animation and smooth scrolling.
 //! - Save materialises live editor sources back into the document AST using
 //!   `mathcrab-parser`; invalid math keeps its last valid AST and empty math
 //!   placeholders keep their placeholder AST because `.mcrab` stores ASTs
 //!   rather than source strings (see [`crate::session::materialize_worksheet_for_save`]).
 //!   Autosave snapshots live under the injected recovery directory and are
-//!   prompted on startup; successful save/discard/restore cleans them up.
+//!   prompted on startup with accessible Restore/Discard actions; successful
+//!   save/discard/restore cleans them up.
+//! - Page setup changes never rewrite existing source-document pages unless
+//!   the user explicitly activates `Apply to document pages` (one undoable
+//!   structural transaction); new blank documents, newly added pages and PDF
+//!   export always use the persisted setup.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,8 +85,11 @@ use crate::domain::{
     SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, load_document, math_line_layout,
 };
 use crate::editor::Template;
-use crate::export::{PageSelection, export_pdf_to_path};
+use crate::export::{
+    PageSelection, export_pdf_from_regions_with_setup, export_pdf_to_path_with_setup,
+};
 use crate::layout_map::MathGeometry;
+use crate::page_setup::{MAX_MARGIN_PT, PageOrientation, PageSetup, PageSize};
 use crate::prefs::{
     Preferences, ThemePreference, default_preferences_path, load_preferences, save_preferences,
 };
@@ -79,9 +100,10 @@ use crate::startup::StartupOptions;
 use crate::text_layout::TextGeometry;
 use crate::view_model::{DEFAULT_PAN, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
-    MIN_CONTENT_HEIGHT, MIN_CONTENT_WIDTH, MOVE_STEP_PT, RESIZE_STEP_PT, RegionTool, add_page,
-    clamp_position_to_page, create_region_at, delete_region, duplicate_region,
-    move_region_by_paged, move_region_to_doc_point, page_at_doc_point, remove_page,
+    MIN_CONTENT_HEIGHT, MIN_CONTENT_WIDTH, MOVE_STEP_PT, RESIZE_STEP_PT, RegionTool,
+    add_page_with_geometry, clamp_position_to_page, create_region_at, delete_region,
+    duplicate_region, move_region_by_paged, move_region_to_doc_point, page_at_doc_point,
+    remove_page,
 };
 
 /// Document size of the bottom-right resize handle in points.
@@ -148,6 +170,16 @@ struct ResizeDrag {
     start_bounds: crate::domain::Size,
 }
 
+/// Default egui animation duration when reduced motion is disabled.
+const DEFAULT_ANIMATION_TIME: f32 = 0.2;
+
+/// Resize and draft state for the display preferences dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DisplaySettingsDraft {
+    theme: ThemePreference,
+    reduce_motion: bool,
+}
+
 /// Desktop application state and egui view.
 #[derive(Debug)]
 pub struct MathcrabApp {
@@ -178,6 +210,15 @@ pub struct MathcrabApp {
     resize_drag: Option<ResizeDrag>,
     recovery_pending: Vec<RecoverySnapshot>,
     last_autosave_ms: u64,
+    page_setup_dialog: Option<PageSetup>,
+    display_dialog: Option<DisplaySettingsDraft>,
+    shortcuts_dialog_open: bool,
+    dialog_focus_pending: bool,
+    last_applied_theme: Option<ThemePreference>,
+    last_applied_reduce_motion: Option<bool>,
+    focus_is_canvas: bool,
+    pending_region_focus: Option<u64>,
+    last_focused_region: Option<u64>,
 }
 
 impl MathcrabApp {
@@ -205,8 +246,9 @@ impl MathcrabApp {
         let mut preferences = prefs_path
             .as_deref()
             .map_or_else(Preferences::default, load_preferences);
+        preferences.page_setup = preferences.page_setup.sanitized();
         preferences.prune_missing_recent();
-        let blank = Document::new_blank();
+        let blank = Self::blank_document(&preferences.page_setup);
         let editor = EditorSession::from_worksheet(&blank.worksheet);
         let mut evaluator = IncrementalEngine::new();
         let sheet =
@@ -239,6 +281,15 @@ impl MathcrabApp {
             resize_drag: None,
             recovery_pending: Vec::new(),
             last_autosave_ms: 0,
+            page_setup_dialog: None,
+            display_dialog: None,
+            shortcuts_dialog_open: false,
+            dialog_focus_pending: false,
+            last_applied_theme: None,
+            last_applied_reduce_motion: None,
+            focus_is_canvas: true,
+            pending_region_focus: None,
+            last_focused_region: None,
         };
         app.model.view = ViewState::new(app.preferences.zoom, DEFAULT_PAN);
         app.last_sheet_revision = app.editor.revision();
@@ -249,6 +300,14 @@ impl MathcrabApp {
             app.open_path(path);
         }
         app
+    }
+
+    fn blank_document(setup: &PageSetup) -> Document {
+        let mut document = Document::new_blank();
+        if let Some(page) = document.worksheet.pages.first_mut() {
+            *page = setup.page();
+        }
+        document
     }
 
     /// Current open document.
@@ -319,6 +378,153 @@ impl MathcrabApp {
     /// Number of pages in the open worksheet.
     pub fn page_count(&self) -> usize {
         self.document.worksheet.pages.len()
+    }
+
+    /// Screen-reader-friendly summary of document, page, selection, evaluation
+    /// and view state.
+    pub fn accessible_summary(&self) -> String {
+        let dirty = if self.document.dirty {
+            " (unsaved changes)"
+        } else {
+            ""
+        };
+        let selection = match self.model.selected_region {
+            Some(id) => match self.editor.active_region() {
+                Some(active) if active == id => format!("Editing region {id}"),
+                _ => format!("Region {id} selected"),
+            },
+            None => "No region selected".to_string(),
+        };
+        let summary = self.sheet.state_summary();
+        let zoom = self.model.view.zoom() * 100.0;
+        format!(
+            "{}{dirty}; page {} of {}; {}; {}; {selection}; evaluation: {} ok, {} stale, {} pending, {} error(s); zoom {:.0}%{}",
+            self.document.display_name(),
+            self.current_page.min(self.page_count().saturating_sub(1)) + 1,
+            self.page_count(),
+            self.preferences.page_setup.summary(),
+            self.document
+                .worksheet
+                .pages
+                .get(self.current_page)
+                .map_or_else(
+                    || self.preferences.page_setup.summary(),
+                    |page| format!("{:.0} × {:.0} pt page", page.width, page.height)
+                ),
+            summary.ok,
+            summary.stale,
+            summary.pending,
+            summary.errors,
+            zoom,
+            self.placement
+                .map(|tool| format!("; {}", tool.placement_hint()))
+                .unwrap_or_default()
+        )
+    }
+
+    /// Whether the current worksheet is an untouched single-page blank.
+    fn document_is_pristine_blank(&self) -> bool {
+        self.document.path.is_none()
+            && !self.document.dirty
+            && self.document.worksheet.regions().is_empty()
+            && self.document.worksheet.pages.len() == 1
+            && !self.editor.dirty()
+    }
+
+    /// Update persisted page setup preferences and optionally apply them to
+    /// the current document pages.
+    ///
+    /// A pristine untitled blank worksheet adopts the new page geometry
+    /// immediately without becoming dirty. Existing source documents keep
+    /// their original page geometry unless `apply_to_existing_pages` is true,
+    /// in which case every page changes as one structural undo transaction.
+    /// Returns `true` when the current document pages changed.
+    pub fn update_page_setup(&mut self, setup: PageSetup, apply_to_existing_pages: bool) -> bool {
+        let setup = setup.sanitized();
+        self.preferences.page_setup = setup;
+        self.persist_preferences();
+        let pristine = self.document_is_pristine_blank();
+        if pristine {
+            let current = self.document.worksheet.pages[0];
+            if setup.matches_page(&current) {
+                return false;
+            }
+            setup.apply_to_worksheet_pages(&mut self.document.worksheet);
+            self.structure_revision = self.structure_revision.wrapping_add(1);
+            self.sync_sheet_if_needed();
+            return true;
+        }
+        if !apply_to_existing_pages {
+            return false;
+        }
+        self.finish_editing();
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        let old_pages = self.document.worksheet.pages.clone();
+        setup.apply_to_worksheet_pages(&mut self.document.worksheet);
+        if self.document.worksheet.pages == old_pages {
+            return false;
+        }
+        self.finish_structural("page setup", before)
+    }
+
+    /// Open the page-setup dialog with a draft of the current preferences.
+    pub fn open_page_setup_dialog(&mut self) {
+        self.finish_editing();
+        self.page_setup_dialog = Some(self.preferences.page_setup.sanitized());
+        self.display_dialog = None;
+        self.shortcuts_dialog_open = false;
+        self.dialog_focus_pending = true;
+    }
+
+    /// Open the display-preferences dialog with a draft of current settings.
+    pub fn open_display_dialog(&mut self) {
+        self.finish_editing();
+        self.display_dialog = Some(DisplaySettingsDraft {
+            theme: self.preferences.theme,
+            reduce_motion: self.preferences.reduce_motion,
+        });
+        self.page_setup_dialog = None;
+        self.shortcuts_dialog_open = false;
+        self.dialog_focus_pending = true;
+    }
+
+    /// Open the keyboard-shortcuts help dialog.
+    pub fn open_shortcuts_dialog(&mut self) {
+        self.finish_editing();
+        self.shortcuts_dialog_open = true;
+        self.page_setup_dialog = None;
+        self.display_dialog = None;
+        self.dialog_focus_pending = true;
+    }
+
+    /// Close any open modal dialog without applying changes.
+    pub fn close_dialogs(&mut self) {
+        self.page_setup_dialog = None;
+        self.display_dialog = None;
+        self.shortcuts_dialog_open = false;
+        self.dialog_focus_pending = false;
+    }
+
+    /// Whether the page-setup modal is currently open.
+    pub fn page_setup_dialog_open(&self) -> bool {
+        self.page_setup_dialog.is_some()
+    }
+
+    /// Whether the display-preferences modal is currently open.
+    pub fn display_dialog_open(&self) -> bool {
+        self.display_dialog.is_some()
+    }
+
+    /// Whether the keyboard-shortcuts modal is currently open.
+    pub fn shortcuts_dialog_open(&self) -> bool {
+        self.shortcuts_dialog_open
+    }
+
+    fn any_dialog_open(&self) -> bool {
+        self.page_setup_dialog.is_some()
+            || self.display_dialog.is_some()
+            || self.shortcuts_dialog_open
     }
 
     /// Active placement tool, if waiting for a canvas click.
@@ -400,6 +606,13 @@ impl MathcrabApp {
         self.last_title.clear();
         self.last_autosave_ms = 0;
         self.status_notice = None;
+        self.page_setup_dialog = None;
+        self.display_dialog = None;
+        self.shortcuts_dialog_open = false;
+        self.dialog_focus_pending = false;
+        self.focus_is_canvas = true;
+        self.pending_region_focus = None;
+        self.last_focused_region = None;
     }
 
     /// Open a `.mcrab` path, keeping the previous document on failure.
@@ -444,9 +657,11 @@ impl MathcrabApp {
         }
     }
 
-    /// Replace the current document with a blank worksheet.
+    /// Replace the current document with a blank worksheet using the current
+    /// page setup.
     pub fn new_blank(&mut self) {
-        self.apply_loaded_document(Document::new_blank());
+        let blank = Self::blank_document(&self.preferences.page_setup);
+        self.apply_loaded_document(blank);
         self.status_error = None;
         self.status_notice = None;
     }
@@ -545,12 +760,13 @@ impl MathcrabApp {
     pub fn export_pdf_to_path(&mut self, path: impl AsRef<Path>, selection: PageSelection) -> bool {
         let path = path.as_ref();
         self.sync_sheet_if_needed();
-        match export_pdf_to_path(
+        match export_pdf_to_path_with_setup(
             path,
             &self.document.worksheet.title,
             &self.document.worksheet.pages,
             &self.sheet.regions,
             selection,
+            &self.preferences.page_setup,
         ) {
             Ok(report) => {
                 self.status_error = None;
@@ -581,11 +797,12 @@ impl MathcrabApp {
         selection: PageSelection,
     ) -> Result<Vec<u8>, crate::export::ExportError> {
         self.sync_sheet_if_needed();
-        crate::export::export_pdf_from_regions(
+        export_pdf_from_regions_with_setup(
             &self.document.worksheet.title,
             &self.document.worksheet.pages,
             &self.sheet.regions,
             selection,
+            &self.preferences.page_setup,
         )
     }
 
@@ -675,12 +892,13 @@ impl MathcrabApp {
     pub fn print_or_open_pdf(&mut self, selection: PageSelection) -> bool {
         let path = self.temp_pdf_path();
         self.sync_sheet_if_needed();
-        match export_pdf_to_path(
+        match export_pdf_to_path_with_setup(
             &path,
             &self.document.worksheet.title,
             &self.document.worksheet.pages,
             &self.sheet.regions,
             selection,
+            &self.preferences.page_setup,
         ) {
             Ok(report) => {
                 self.status_error = None;
@@ -843,6 +1061,8 @@ impl MathcrabApp {
         self.region_drag = None;
         self.resize_drag = None;
         self.placement = None;
+        self.pending_region_focus = None;
+        self.last_focused_region = None;
         self.structure_revision = self.structure_revision.wrapping_add(1);
     }
 
@@ -1068,11 +1288,17 @@ impl MathcrabApp {
     }
 
     /// Create a region at a default cascading position on the current page.
+    ///
+    /// The cascade starts inside the configured page margins (at least 72 pt)
+    /// and steps diagonally through the page area.
     pub fn create_region_on_current_page(&mut self, tool: RegionTool) -> Option<u64> {
         let count = self.document.worksheet.regions().len() as f32;
+        let margins = self.preferences.page_setup.margins.sanitized();
+        let base_x = margins.left.max(72.0);
+        let base_y = margins.top.max(72.0);
         let pos = mathcrab_document::Position {
-            x: 72.0 + (count % 5.0) * 16.0,
-            y: 72.0 + (count % 12.0) * 28.0,
+            x: base_x + (count % 5.0) * 16.0,
+            y: base_y + (count % 12.0) * 28.0,
         };
         let page = self
             .current_page
@@ -1167,12 +1393,14 @@ impl MathcrabApp {
         self.finish_structural("resize region", before)
     }
 
-    /// Add a page after the current one, make it current and record history.
+    /// Add a page after the current one using the current page setup, make it
+    /// current and record history.
     pub fn add_page_current(&mut self) -> Option<usize> {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        let index = add_page(&mut self.document.worksheet)?;
+        let page = self.preferences.page_setup.page();
+        let index = add_page_with_geometry(&mut self.document.worksheet, page)?;
         self.current_page = index;
         self.finish_structural("add page", before);
         self.scroll_to_current_page();
@@ -1248,6 +1476,7 @@ impl MathcrabApp {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
+        self.apply_display_preferences(&ctx);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
@@ -1268,6 +1497,9 @@ impl MathcrabApp {
         let mut zoom_out = false;
         let mut zoom_reset = false;
         let mut theme_clicked = false;
+        let mut page_setup_clicked = false;
+        let mut display_clicked = false;
+        let mut shortcuts_clicked = false;
         let mut undo_clicked = false;
         let mut redo_clicked = false;
         let mut duplicate_clicked = false;
@@ -1284,6 +1516,7 @@ impl MathcrabApp {
         let mut dismiss_error = false;
         let mut dismiss_notice = false;
 
+        let page_setup_summary = self.preferences.page_setup.summary();
         let theme_label = format!("Theme: {}", self.preferences.theme);
         let zoom_percent = (self.model.view.zoom() * 100.0).round() as i32;
         let editing = self.editor.is_editing();
@@ -1299,29 +1532,37 @@ impl MathcrabApp {
 
         egui::Panel::top("mathcrab_toolbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Open…").clicked() {
+                if ui
+                    .button("Open…")
+                    .on_hover_text("Open a .mcrab worksheet (Ctrl/Cmd+O); files can also be dropped on the window")
+                    .clicked()
+                {
                     open_clicked = true;
                 }
-                if ui.button("New").clicked() {
+                if ui
+                    .button("New")
+                    .on_hover_text("Create a blank worksheet using the current page setup (Ctrl/Cmd+N)")
+                    .clicked()
+                {
                     new_clicked = true;
                 }
                 if ui
                     .button("Save")
-                    .on_hover_text("Save (Ctrl/Cmd+S)")
+                    .on_hover_text("Save the worksheet (Ctrl/Cmd+S)")
                     .clicked()
                 {
                     save_clicked = true;
                 }
                 if ui
                     .button("Save As…")
-                    .on_hover_text("Save As (Shift+Ctrl/Cmd+S)")
+                    .on_hover_text("Save to a new .mcrab path (Shift+Ctrl/Cmd+S)")
                     .clicked()
                 {
                     save_as_clicked = true;
                 }
                 if ui
                     .button("Export PDF…")
-                    .on_hover_text("Export all pages to vector PDF (Shift+Ctrl/Cmd+E)")
+                    .on_hover_text("Export all pages to vector PDF using page setup (Shift+Ctrl/Cmd+E)")
                     .clicked()
                 {
                     export_all_clicked = true;
@@ -1377,14 +1618,14 @@ impl MathcrabApp {
                 ui.separator();
                 if ui
                     .add_enabled(can_undo, egui::Button::new("Undo"))
-                    .on_hover_text("Undo (Ctrl/Cmd+Z)")
+                    .on_hover_text("Undo the latest edit (Ctrl/Cmd+Z)")
                     .clicked()
                 {
                     undo_clicked = true;
                 }
                 if ui
                     .add_enabled(can_redo, egui::Button::new("Redo"))
-                    .on_hover_text("Redo (Shift+Ctrl/Cmd+Z or Ctrl+Y)")
+                    .on_hover_text("Redo the latest undone edit (Shift+Ctrl/Cmd+Z or Ctrl+Y)")
                     .clicked()
                 {
                     redo_clicked = true;
@@ -1397,7 +1638,14 @@ impl MathcrabApp {
                             !editing,
                             egui::Button::selectable(selected_tool, tool.label()),
                         )
-                        .on_hover_text(tool.placement_hint());
+                        .on_hover_text(format!(
+                            "{} · Ctrl/Cmd+Shift+{}",
+                            tool.placement_hint(),
+                            match tool {
+                                RegionTool::Math => "M",
+                                RegionTool::Text => "T",
+                            }
+                        ));
                     if response.clicked() {
                         placement_clicked = Some(tool);
                     }
@@ -1414,7 +1662,7 @@ impl MathcrabApp {
                 }
                 if ui
                     .add_enabled(selected.is_some() && !editing, egui::Button::new("Delete"))
-                    .on_hover_text("Delete selected region (Delete)")
+                    .on_hover_text("Delete selected region (Delete or Backspace)")
                     .clicked()
                 {
                     delete_clicked = true;
@@ -1438,34 +1686,89 @@ impl MathcrabApp {
                 {
                     next_page_clicked = true;
                 }
-                if ui.button("Add page").clicked() {
+                if ui
+                    .button("Add page")
+                    .on_hover_text("Add a page using the current page setup after the active page")
+                    .clicked()
+                {
                     add_page_clicked = true;
                 }
                 if ui
                     .add_enabled(page_count > 1, egui::Button::new("Remove page"))
+                    .on_hover_text("Remove the active page, keeping at least one page")
                     .clicked()
                 {
                     remove_page_clicked = true;
                 }
+                if ui
+                    .button("Page setup…")
+                    .on_hover_text(format!(
+                        "Page size, orientation and margins (Ctrl/Cmd+Shift+P) · current: {page_setup_summary}"
+                    ))
+                    .clicked()
+                {
+                    page_setup_clicked = true;
+                }
                 ui.separator();
-                if ui.button("Zoom −").clicked() {
+                if ui
+                    .button("Zoom −")
+                    .on_hover_text("Zoom out (Ctrl/Cmd+Minus)")
+                    .clicked()
+                {
                     zoom_out = true;
                 }
-                if ui.button(format!("{zoom_percent}%")).clicked() {
+                if ui
+                    .button(format!("{zoom_percent}%"))
+                    .on_hover_text("Reset zoom to 100% (Ctrl/Cmd+0)")
+                    .clicked()
+                {
                     zoom_reset = true;
                 }
-                if ui.button("Zoom +").clicked() {
+                if ui
+                    .button("Zoom +")
+                    .on_hover_text("Zoom in (Ctrl/Cmd+Plus)")
+                    .clicked()
+                {
                     zoom_in = true;
                 }
                 ui.separator();
-                if ui.button(&theme_label).clicked() {
+                if ui
+                    .button(&theme_label)
+                    .on_hover_text("Cycle appearance theme: System, Light, Dark")
+                    .clicked()
+                {
                     theme_clicked = true;
                 }
+                if ui
+                    .button("Display…")
+                    .on_hover_text("Theme and reduce-motion preferences (Ctrl/Cmd+,)")
+                    .clicked()
+                {
+                    display_clicked = true;
+                }
+                ui.menu_button("Help", |ui| {
+                    if ui
+                        .button("Keyboard shortcuts…")
+                        .on_hover_text("Show all keyboard shortcuts (F1)")
+                        .clicked()
+                    {
+                        shortcuts_clicked = true;
+                        ui.close();
+                    }
+                    if ui.button("Page setup…").clicked() {
+                        page_setup_clicked = true;
+                        ui.close();
+                    }
+                    if ui.button("Display preferences…").clicked() {
+                        display_clicked = true;
+                        ui.close();
+                    }
+                });
                 ui.separator();
                 for template in Template::ALL {
                     let button = egui::Button::new(template.label());
                     let response = ui.add_enabled(editing, button).on_hover_text(format!(
-                        "Insert {} template (Alt+{})",
+                        "Insert {} template while editing (Alt+{})",
                         template.label(),
                         template.shortcut_number()
                     ));
@@ -1487,10 +1790,18 @@ impl MathcrabApp {
                         snapshot.display_name(),
                         snapshot.timestamp_secs
                     ));
-                    if ui.button("Restore snapshot").clicked() {
+                    if ui
+                        .button("Restore snapshot")
+                        .on_hover_text("Recover this autosaved worksheet as an unsaved document")
+                        .clicked()
+                    {
                         recovery_restore = true;
                     }
-                    if ui.button("Discard snapshot").clicked() {
+                    if ui
+                        .button("Discard snapshot")
+                        .on_hover_text("Delete this recovery snapshot")
+                        .clicked()
+                    {
                         recovery_discard = true;
                     }
                 });
@@ -1550,6 +1861,16 @@ impl MathcrabApp {
             self.preferences.theme = self.preferences.theme.next();
             self.persist_preferences();
             self.apply_theme(&ctx);
+            self.apply_display_preferences(&ctx);
+        }
+        if page_setup_clicked {
+            self.open_page_setup_dialog();
+        }
+        if display_clicked {
+            self.open_display_dialog();
+        }
+        if shortcuts_clicked {
+            self.open_shortcuts_dialog();
         }
         if undo_clicked {
             self.perform_undo();
@@ -1616,30 +1937,56 @@ impl MathcrabApp {
             .map(|tool| format!(" · {}", tool.placement_hint()));
 
         egui::Panel::bottom("mathcrab_status").show(ui, |ui| {
+            let status_palette = Palette::for_theme(ui.visuals().dark_mode);
             ui.horizontal(|ui| {
                 if let Some(error) = &error_text {
-                    ui.colored_label(Color32::from_rgb(200, 60, 60), format!("Error: {error}"));
-                    if ui.button("Dismiss").clicked() {
+                    let response =
+                        ui.colored_label(status_palette.status_error, format!("Error: {error}"));
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_live(egui::accesskit::Live::Assertive);
+                        node.set_description(
+                            "Error notification. Activate Dismiss to clear the message.",
+                        );
+                    });
+                    if ui
+                        .button("Dismiss")
+                        .on_hover_text("Dismiss the error message")
+                        .clicked()
+                    {
                         dismiss_error = true;
                     }
                 } else if let Some(notice) = &notice_text {
-                    ui.colored_label(Color32::from_rgb(40, 130, 70), notice);
-                    if ui.button("Dismiss").clicked() {
+                    let response = ui.colored_label(status_palette.status_success, notice);
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_live(egui::accesskit::Live::Polite);
+                        node.set_description("Status notification.");
+                    });
+                    if ui
+                        .button("Dismiss")
+                        .on_hover_text("Dismiss the status notice")
+                        .clicked()
+                    {
                         dismiss_notice = true;
                     }
                 } else if let Some(region_id) = active_region {
-                    ui.label(format!(
+                    let response = ui.label(format!(
                         "{document_name}{dirty_marker} · {region_count} region(s) · Editing region {region_id} (Esc to finish) · {page_status} · {eval_status} · {:.0}%",
                         zoom * 100.0
                     ));
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_live(egui::accesskit::Live::Polite);
+                    });
                 } else {
                     let selection = selected
                         .map_or_else(|| "No selection".to_string(), |id| format!("Region {id}"));
-                    ui.label(format!(
+                    let response = ui.label(format!(
                         "{document_name}{dirty_marker} · {region_count} region(s) · {selection} · {page_status} · {eval_status} · {:.0}%{}",
                         zoom * 100.0,
                         placement_status.as_deref().unwrap_or("")
                     ));
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_live(egui::accesskit::Live::Polite);
+                    });
                 }
             });
         });
@@ -1653,6 +2000,7 @@ impl MathcrabApp {
         egui::CentralPanel::default().show(ui, |ui| {
             self.paint_canvas(ui);
         });
+        self.show_dialogs(&ctx);
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
@@ -1664,7 +2012,47 @@ impl MathcrabApp {
         ctx.set_theme(preference);
     }
 
+    fn apply_display_preferences(&mut self, ctx: &egui::Context) {
+        let theme = self.preferences.theme;
+        let reduce_motion = self.preferences.reduce_motion;
+        if self.last_applied_theme == Some(theme)
+            && self.last_applied_reduce_motion == Some(reduce_motion)
+        {
+            return;
+        }
+        self.apply_theme(ctx);
+        ctx.all_styles_mut(|style| {
+            style.animation_time = if reduce_motion {
+                0.0
+            } else {
+                DEFAULT_ANIMATION_TIME
+            };
+            style.scroll_animation = if reduce_motion {
+                egui::style::ScrollAnimation::none()
+            } else {
+                egui::style::ScrollAnimation::default()
+            };
+            let palette = Palette::for_theme(style.visuals.dark_mode);
+            style.visuals.widgets.active.bg_stroke = Stroke::new(2.0, palette.focus);
+            style.visuals.widgets.active.fg_stroke.width =
+                style.visuals.widgets.active.fg_stroke.width.max(1.5);
+            style.visuals.selection.stroke = Stroke::new(2.0, palette.focus);
+        });
+        self.last_applied_theme = Some(theme);
+        self.last_applied_reduce_motion = Some(reduce_motion);
+    }
+
     fn process_global_events(&mut self, ctx: &egui::Context) {
+        if self.any_dialog_open() {
+            let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            if escape {
+                ctx.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
+                self.close_dialogs();
+            }
+            return;
+        }
         let dropped_paths: Vec<PathBuf> = ctx.input(|input| {
             input
                 .raw
@@ -1677,15 +2065,31 @@ impl MathcrabApp {
             self.drop_path(&path);
         }
 
-        let (open, new, save, save_as, export) = ctx.input(|input| {
+        let (
+            open,
+            new,
+            save,
+            save_as,
+            export,
+            page_setup,
+            display,
+            shortcuts,
+            create_math,
+            create_text,
+        ) = ctx.input(|input| {
             let command = input.modifiers.command || input.modifiers.ctrl;
             let shift = input.modifiers.shift;
             (
-                command && input.key_pressed(egui::Key::O),
-                command && input.key_pressed(egui::Key::N),
+                command && !shift && input.key_pressed(egui::Key::O),
+                command && !shift && input.key_pressed(egui::Key::N),
                 command && !shift && input.key_pressed(egui::Key::S),
                 command && shift && input.key_pressed(egui::Key::S),
                 command && shift && input.key_pressed(egui::Key::E),
+                command && shift && input.key_pressed(egui::Key::P),
+                command && !shift && input.key_pressed(egui::Key::Comma),
+                !command && input.key_pressed(egui::Key::F1),
+                command && shift && input.key_pressed(egui::Key::M),
+                command && shift && input.key_pressed(egui::Key::T),
             )
         });
         if open {
@@ -1703,9 +2107,27 @@ impl MathcrabApp {
         if export {
             self.export_pdf_with_dialog(PageSelection::AllPages);
         }
+        if page_setup {
+            self.open_page_setup_dialog();
+        }
+        if display {
+            self.open_display_dialog();
+        }
+        if shortcuts {
+            self.open_shortcuts_dialog();
+        }
+        if create_math {
+            self.create_region_on_current_page(RegionTool::Math);
+        }
+        if create_text {
+            self.create_region_on_current_page(RegionTool::Text);
+        }
     }
 
     fn process_editor_events(&mut self, ctx: &egui::Context) {
+        if self.any_dialog_open() {
+            return;
+        }
         let events = ctx.input(|input| input.events.clone());
         for event in events {
             match event {
@@ -1775,6 +2197,9 @@ impl MathcrabApp {
         key: egui::Key,
         modifiers: egui::Modifiers,
     ) {
+        if self.any_dialog_open() {
+            return;
+        }
         let command = modifiers.command || modifiers.ctrl;
         let extend = modifiers.shift;
         if self.editor.is_editing() {
@@ -1830,7 +2255,11 @@ impl MathcrabApp {
                 return;
             }
             match key {
-                egui::Key::Escape => self.finish_editing(),
+                egui::Key::Escape => {
+                    let region = self.editor.active_region();
+                    self.finish_editing();
+                    self.pending_region_focus = region;
+                }
                 egui::Key::ArrowLeft => {
                     self.editor.move_left(extend);
                     self.history.break_coalescing();
@@ -1891,6 +2320,37 @@ impl MathcrabApp {
         if modifiers.alt {
             return;
         }
+        // Placement mode is completed from the keyboard with Enter (consumed
+        // before egui activates the still-focused toolbar button again).
+        if self.placement.is_some() && key == egui::Key::Enter && !modifiers.shift {
+            ctx.input_mut(|input| {
+                input.consume_key(modifiers, key);
+            });
+            if let Some(tool) = self.placement {
+                self.create_region_on_current_page(tool);
+            }
+            return;
+        }
+        if self.placement.is_some() && key == egui::Key::Escape && !modifiers.shift {
+            ctx.input_mut(|input| {
+                input.consume_key(modifiers, key);
+            });
+            self.placement = None;
+            return;
+        }
+        if !modifiers.shift && key == egui::Key::PageUp {
+            self.prev_page();
+            return;
+        }
+        if !modifiers.shift && key == egui::Key::PageDown {
+            self.next_page();
+            return;
+        }
+        // Toolbar/dialog widgets own Enter/Space/arrows while they have focus;
+        // canvas and region nodes (or no focus) drive region navigation.
+        if !self.focus_is_canvas {
+            return;
+        }
         if modifiers.shift {
             match key {
                 egui::Key::ArrowLeft => {
@@ -1925,12 +2385,6 @@ impl MathcrabApp {
             egui::Key::ArrowDown => {
                 self.move_selected_by(0.0, MOVE_STEP_PT);
             }
-            egui::Key::PageUp => {
-                self.prev_page();
-            }
-            egui::Key::PageDown => {
-                self.next_page();
-            }
             egui::Key::Escape => {
                 if self.placement.is_some() {
                     self.placement = None;
@@ -1942,6 +2396,222 @@ impl MathcrabApp {
                 self.start_editing_selected();
             }
             _ => {}
+        }
+    }
+
+    fn show_dialogs(&mut self, ctx: &egui::Context) {
+        self.show_page_setup_dialog(ctx);
+        self.show_display_dialog(ctx);
+        self.show_shortcuts_dialog(ctx);
+    }
+
+    fn show_page_setup_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.page_setup_dialog else {
+            return;
+        };
+        let mut apply = false;
+        let mut apply_document = false;
+        let mut reset_defaults = false;
+        let mut cancel = false;
+        let focus_pending = self.dialog_focus_pending;
+        egui::Modal::new(egui::Id::unique("mathcrab-page-setup-dialog")).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.heading("Page setup");
+            ui.label("Page size");
+            ui.horizontal(|ui| {
+                let letter = ui.radio_value(&mut draft.size, PageSize::Letter, "Letter");
+                if focus_pending {
+                    letter.request_focus();
+                }
+                ui.radio_value(&mut draft.size, PageSize::A4, "A4");
+            });
+            ui.label("Orientation");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut draft.orientation, PageOrientation::Portrait, "Portrait");
+                ui.radio_value(
+                    &mut draft.orientation,
+                    PageOrientation::Landscape,
+                    "Landscape",
+                );
+            });
+            ui.separator();
+            ui.label("Margins (points)");
+            ui.add(
+                egui::Slider::new(&mut draft.margins.top, 0.0..=MAX_MARGIN_PT)
+                    .text("Top margin (pt)"),
+            )
+            .on_hover_text("Distance from the top page edge to the content area");
+            ui.add(
+                egui::Slider::new(&mut draft.margins.right, 0.0..=MAX_MARGIN_PT)
+                    .text("Right margin (pt)"),
+            )
+            .on_hover_text("Distance from the right page edge to the content area");
+            ui.add(
+                egui::Slider::new(&mut draft.margins.bottom, 0.0..=MAX_MARGIN_PT)
+                    .text("Bottom margin (pt)"),
+            )
+            .on_hover_text("Distance from the bottom page edge to the content area");
+            ui.add(
+                egui::Slider::new(&mut draft.margins.left, 0.0..=MAX_MARGIN_PT)
+                    .text("Left margin (pt)"),
+            )
+            .on_hover_text("Distance from the left page edge to the content area");
+            let sanitized = draft.sanitized();
+            let content = sanitized.content_rect_pt();
+            ui.label(format!(
+                "Preview: {} · content {:.0} × {:.0} pt at ({:.0}, {:.0})",
+                sanitized.summary(),
+                content.width,
+                content.height,
+                content.x,
+                content.y
+            ));
+            ui.label("Existing document pages are not changed unless you apply them below; the setup always drives PDF export.");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Apply")
+                    .on_hover_text("Save page setup preferences and apply them to new, blank and future pages")
+                    .clicked()
+                {
+                    apply = true;
+                }
+                if ui
+                    .button("Apply to document pages")
+                    .on_hover_text("Also rewrite every page of the current document; recorded as one undo step")
+                    .clicked()
+                {
+                    apply_document = true;
+                }
+                if ui
+                    .button("Reset defaults")
+                    .on_hover_text("Restore Letter, Portrait and 36 pt margins in the dialog")
+                    .clicked()
+                {
+                    reset_defaults = true;
+                }
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Close without applying changes (Esc)")
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+        if reset_defaults {
+            draft = PageSetup::default();
+        }
+        if cancel {
+            self.close_dialogs();
+            return;
+        }
+        if apply || apply_document {
+            let _ = self.update_page_setup(draft, apply_document);
+            self.close_dialogs();
+            return;
+        }
+        self.page_setup_dialog = Some(draft);
+        self.dialog_focus_pending = false;
+    }
+
+    fn show_display_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.display_dialog else {
+            return;
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        let focus_pending = self.dialog_focus_pending;
+        egui::Modal::new(egui::Id::unique("mathcrab-display-dialog")).show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.heading("Display preferences");
+            ui.label("Theme");
+            let system = ui.radio_value(&mut draft.theme, ThemePreference::System, "System");
+            if focus_pending {
+                system.request_focus();
+            }
+            ui.radio_value(&mut draft.theme, ThemePreference::Light, "Light");
+            ui.radio_value(&mut draft.theme, ThemePreference::Dark, "Dark");
+            ui.separator();
+            ui.checkbox(&mut draft.reduce_motion, "Reduce motion")
+                .on_hover_text("Disable non-essential animation and smooth scrolling");
+            ui.label(
+                "Reduce motion turns off transition and scroll animations for a calmer display.",
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Apply")
+                    .on_hover_text("Save theme and reduce-motion preferences and apply them now")
+                    .clicked()
+                {
+                    apply = true;
+                }
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Close without applying changes (Esc)")
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.close_dialogs();
+            return;
+        }
+        if apply {
+            self.preferences.theme = draft.theme;
+            self.preferences.reduce_motion = draft.reduce_motion;
+            self.persist_preferences();
+            self.apply_theme(ctx);
+            self.apply_display_preferences(ctx);
+            self.close_dialogs();
+            return;
+        }
+        self.display_dialog = Some(draft);
+        self.dialog_focus_pending = false;
+    }
+
+    fn show_shortcuts_dialog(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_dialog_open {
+            return;
+        }
+        let mut close = false;
+        let focus_pending = self.dialog_focus_pending;
+        egui::Modal::new(egui::Id::unique("mathcrab-shortcuts-dialog")).show(ctx, |ui| {
+            ui.set_min_width(520.0);
+            ui.heading("Keyboard shortcuts");
+            ui.label("Ctrl means Control on Linux/Windows and Cmd on macOS.");
+            ui.separator();
+            for line in [
+                "File: Ctrl/Cmd+N new · Ctrl/Cmd+O open · Ctrl/Cmd+S save · Shift+Ctrl/Cmd+S save as",
+                "Export: Shift+Ctrl/Cmd+E export all pages · PDF menu: current page, print/open",
+                "Settings: Ctrl/Cmd+Shift+P page setup · Ctrl/Cmd+, display preferences · F1 shortcuts",
+                "Create: Ctrl/Cmd+Shift+M math region · Ctrl/Cmd+Shift+T text region · Esc cancels placement",
+                "Place: with a region tool active, Enter places it on the active page and starts editing",
+                "Undo: Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Ctrl/Cmd+D duplicate",
+                "Navigate: Tab/Shift+Tab move focus · Enter/F2 edit · Esc leave edit or clear selection",
+                "Move/resize: arrows move 10 pt · Shift+arrows resize 10 pt · Delete/Backspace removes region",
+                "Pages: PageUp/PageDown step pages · toolbar Add page/Remove page use the current page setup",
+                "Edit: Ctrl/Cmd+A/C/X/V · Home/End · Shift+arrows select · Alt+1..4 math templates",
+                "View: Ctrl/Cmd+Plus/Minus zoom · Ctrl/Cmd+0 reset zoom · wheel or drag on canvas pans",
+            ] {
+                ui.label(line);
+            }
+            ui.separator();
+            let button = ui
+                .button("Close")
+                .on_hover_text("Close keyboard shortcuts (Esc)");
+            if focus_pending {
+                button.request_focus();
+            }
+            if button.clicked() {
+                close = true;
+            }
+        });
+        if close {
+            self.close_dialogs();
+        } else {
+            self.dialog_focus_pending = false;
         }
     }
 
@@ -2008,6 +2678,29 @@ impl MathcrabApp {
             return;
         }
         self.last_canvas_size = canvas_rect.size();
+        let canvas_summary = self.accessible_summary();
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::new(egui::accesskit::Role::Canvas);
+            info.label = Some("Worksheet canvas".to_string());
+            info.current_text_value = Some(canvas_summary.clone());
+            info
+        });
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description(
+                "Tab and Shift+Tab move focus through the toolbar, canvas and regions. Arrow keys move the selected region by 10 points, Shift+Arrow resizes, Enter edits, Delete removes and PageUp/PageDown change pages.",
+            );
+        });
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    tab: false,
+                    escape: true,
+                },
+            );
+        });
 
         // Keyboard zoom shortcuts work even without the pointer over the canvas.
         let (key_zoom_in, key_zoom_out, key_zoom_reset) = ui.input(|input| {
@@ -2361,11 +3054,19 @@ impl MathcrabApp {
         }
 
         // Regions: background, clipped content, handle, then accessibility node.
+        let focused_at_start = ui.memory(|memory| memory.focused());
+        let pending_focus_id = self.pending_region_focus;
+        let mut focused_region_start: Option<u64> = None;
         for region in &self.sheet.regions {
             let doc_rect = self.sheet.region_rect(region);
             let screen = doc_rect_to_screen(&self.model.view, doc_rect, canvas_min);
             let selected = self.model.selected_region == Some(region.id);
             let editing_region = self.editor.active_region() == Some(region.id);
+            let accessibility_id = ui.make_persistent_id(("mathcrab-region", region.id));
+            let region_has_focus = focused_at_start == Some(accessibility_id);
+            if region_has_focus {
+                focused_region_start = Some(region.id);
+            }
             if screen.intersects(canvas_rect) {
                 if selected {
                     painter.rect_filled(screen, 2.0, palette.selection_fill);
@@ -2383,6 +3084,14 @@ impl MathcrabApp {
                     ),
                     StrokeKind::Inside,
                 );
+                if region_has_focus {
+                    painter.rect_stroke(
+                        screen.expand(2.0),
+                        4.0,
+                        Stroke::new(2.5, palette.focus),
+                        StrokeKind::Outside,
+                    );
+                }
 
                 let clip = screen.intersect(canvas_rect);
                 if clip.is_positive() {
@@ -2406,8 +3115,11 @@ impl MathcrabApp {
 
             // Keep every region in the accessibility tree even when off-screen
             // so screen readers and tests can enumerate the whole worksheet.
-            let accessibility_id = ui.make_persistent_id(("mathcrab-region", region.id));
-            let region_response = ui.interact(screen, accessibility_id, egui::Sense::hover());
+            let region_response = ui.interact(
+                screen,
+                accessibility_id,
+                egui::Sense::focusable_noninteractive(),
+            );
             let (label, value, role, editing) = match &region.kind {
                 RegionDisplayKind::Math {
                     source,
@@ -2448,9 +3160,67 @@ impl MathcrabApp {
             info.current_text_value = Some(value);
             info.selected = Some(selected);
             if editing {
-                info.hint_text = Some("Editing region source. Esc leaves edit mode.".into());
+                info.hint_text = Some(
+                    "Editing region source. Type to edit, Esc leaves edit mode, Tab is locked while editing."
+                        .into(),
+                );
             }
             region_response.widget_info(|| info.clone());
+            let description = region_accessibility_description(region, selected, editing);
+            ui.ctx().accesskit_node_builder(accessibility_id, |node| {
+                node.set_description(description);
+            });
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    accessibility_id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        tab: editing,
+                        escape: true,
+                    },
+                );
+            });
+            if editing || pending_focus_id == Some(region.id) {
+                region_response.request_focus();
+            }
+        }
+        if pending_focus_id.is_some() {
+            self.pending_region_focus = None;
+        }
+        if focused_region_start != self.last_focused_region {
+            if let Some(region_id) = focused_region_start {
+                if self.model.selected_region != Some(region_id) {
+                    self.model.selected_region = Some(region_id);
+                }
+                if let Some(region) = self
+                    .sheet
+                    .regions
+                    .iter()
+                    .find(|region| region.id == region_id)
+                    && self.current_page != region.page
+                {
+                    self.current_page = region.page;
+                }
+            }
+            self.last_focused_region = focused_region_start;
+        }
+        let focused_now = ui.memory(|memory| memory.focused());
+        let region_focused_now = focused_now.is_some_and(|focused_id| {
+            self.sheet
+                .regions
+                .iter()
+                .any(|region| ui.make_persistent_id(("mathcrab-region", region.id)) == focused_id)
+        });
+        self.focus_is_canvas =
+            focused_now.is_none() || focused_now == Some(response.id) || region_focused_now;
+        if response.has_focus() {
+            painter.rect_stroke(
+                canvas_rect.shrink(1.5),
+                2.0,
+                Stroke::new(2.5, palette.focus),
+                StrokeKind::Inside,
+            );
         }
     }
 
@@ -2778,6 +3548,34 @@ impl eframe::App for MathcrabApp {
     }
 }
 
+fn region_accessibility_description(
+    region: &RegionDisplay,
+    selected: bool,
+    editing: bool,
+) -> String {
+    let kind = match region.kind {
+        RegionDisplayKind::Math { .. } => "Math region",
+        RegionDisplayKind::Text { .. } => "Text region",
+    };
+    let state = if editing {
+        "editing"
+    } else if selected {
+        "selected"
+    } else {
+        "not selected"
+    };
+    let instructions = if editing {
+        "Type to edit; Esc leaves edit mode."
+    } else {
+        "Enter or F2 edits; arrows move; Shift+arrows resize; Delete removes."
+    };
+    format!(
+        "{kind} {} on page {}. {state}. {instructions}",
+        region.id,
+        region.page + 1
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Palette {
     canvas_bg: Color32,
@@ -2795,6 +3593,9 @@ struct Palette {
     stale: Color32,
     pending: Color32,
     error: Color32,
+    focus: Color32,
+    status_error: Color32,
+    status_success: Color32,
 }
 
 impl Palette {
@@ -2816,6 +3617,9 @@ impl Palette {
                 stale: Color32::from_rgb(170, 110, 20),
                 pending: Color32::from_rgb(110, 90, 170),
                 error: Color32::from_rgb(190, 40, 40),
+                focus: Color32::from_rgb(130, 190, 255),
+                status_error: Color32::from_rgb(255, 150, 150),
+                status_success: Color32::from_rgb(130, 235, 165),
             }
         } else {
             Self {
@@ -2834,6 +3638,9 @@ impl Palette {
                 stale: Color32::from_rgb(160, 100, 20),
                 pending: Color32::from_rgb(100, 80, 160),
                 error: Color32::from_rgb(180, 30, 30),
+                focus: Color32::from_rgb(0, 90, 200),
+                status_error: Color32::from_rgb(175, 30, 30),
+                status_success: Color32::from_rgb(20, 115, 60),
             }
         }
     }
@@ -3103,6 +3910,82 @@ mod tests {
             assert_ne!(palette.ink, palette.page);
             assert_ne!(palette.result, palette.page);
         }
+    }
+
+    fn relative_luminance(color: Color32) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let value = f32::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let [red, green, blue, _] = color.to_array();
+        0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let first = relative_luminance(a);
+        let second = relative_luminance(b);
+        let (lighter, darker) = if first >= second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn palette_contrast_meets_readable_thresholds() {
+        for (dark, status_bg) in [
+            (false, Color32::from_rgb(248, 248, 248)),
+            (true, Color32::from_rgb(27, 27, 27)),
+        ] {
+            let palette = Palette::for_theme(dark);
+            assert!(
+                contrast_ratio(palette.ink, palette.page) >= 7.0,
+                "page text contrast"
+            );
+            assert!(
+                contrast_ratio(palette.status_error, status_bg) >= 4.5,
+                "error status contrast"
+            );
+            assert!(
+                contrast_ratio(palette.status_success, status_bg) >= 4.5,
+                "success status contrast"
+            );
+            assert!(
+                contrast_ratio(palette.focus, palette.canvas_bg) >= 3.0,
+                "focus ring contrast"
+            );
+        }
+    }
+
+    #[test]
+    fn page_setup_updates_blank_without_marking_dirty_and_leaves_loaded_pages() {
+        let setup = crate::page_setup::PageSetup {
+            size: crate::page_setup::PageSize::A4,
+            orientation: crate::page_setup::PageOrientation::Landscape,
+            ..crate::page_setup::PageSetup::default()
+        };
+        let mut app = MathcrabApp::with_paths(StartupOptions::default(), None, None);
+        assert!(app.update_page_setup(setup, false));
+        assert!(!app.document().dirty);
+        assert_eq!(app.document().worksheet.pages[0], setup.page());
+
+        let path = temp_path("loaded-page-setup");
+        fs::write(&path, to_mcrab_string(&synthetic_worksheet()).unwrap()).unwrap();
+        let mut loaded =
+            MathcrabApp::with_preferences_path(StartupOptions { open: Some(path) }, None);
+        let before = loaded.document().worksheet.pages.clone();
+        assert!(!loaded.update_page_setup(setup, false));
+        assert_eq!(loaded.document().worksheet.pages, before);
+        assert!(!loaded.document().dirty);
+        assert!(loaded.update_page_setup(setup, true));
+        assert_eq!(loaded.document().worksheet.pages, vec![setup.page()]);
+        assert!(loaded.undo());
+        assert_eq!(loaded.document().worksheet.pages, before);
     }
 
     #[test]

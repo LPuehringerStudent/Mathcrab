@@ -49,8 +49,8 @@ impl RegionTool {
     /// Accessible hint shown while placement mode is active.
     pub fn placement_hint(self) -> &'static str {
         match self {
-            Self::Math => "Click a page to place a math region (Esc cancels)",
-            Self::Text => "Click a page to place a text region (Esc cancels)",
+            Self::Math => "Click a page or press Enter to place a math region (Esc cancels)",
+            Self::Text => "Click a page or press Enter to place a text region (Esc cancels)",
         }
     }
 }
@@ -324,6 +324,14 @@ pub fn resize_region_by(
 /// Add a default-sized page and return its index.
 pub fn add_page(worksheet: &mut Worksheet) -> Option<usize> {
     worksheet.add_page(Page::default())
+}
+
+/// Add a page with an explicit geometry and return its zero-based index.
+///
+/// Returns `None` without modifying the worksheet when the page dimensions are
+/// invalid (matching [`Worksheet::add_page`]).
+pub fn add_page_with_geometry(worksheet: &mut Worksheet, page: Page) -> Option<usize> {
+    worksheet.add_page(page)
 }
 
 /// Remove page `index`, keeping at least one page.
