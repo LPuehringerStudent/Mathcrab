@@ -71,6 +71,10 @@ fn expected_line(input: &str, display: &str) -> String {
     format!("{input:<40} → {display}\n")
 }
 
+fn json_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn utf8_path(path: &Path) -> &str {
     path.to_str().expect("temp path is valid UTF-8")
 }
@@ -1258,8 +1262,8 @@ fn convert_json_and_overwrite_and_write_failures() {
         stdout_text(&out),
         format!(
             "{{\"ok\":true,\"command\":\"convert\",\"source_kind\":\"mcdx\",\"target_kind\":\"mcrab\",\"input\":\"{}\",\"output\":\"{}\",\"regions\":5}}\n",
-            input.display(),
-            output.display()
+            json_escape(&input.display().to_string()),
+            json_escape(&output.display().to_string())
         )
     );
     assert_eq!(stderr_text(&out), "");
