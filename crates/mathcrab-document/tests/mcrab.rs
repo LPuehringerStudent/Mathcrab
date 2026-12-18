@@ -1681,3 +1681,154 @@ fn rejects_malformed_wp10_expression_nodes() {
         other => panic!("expected Validation, got {other:?}"),
     }
 }
+
+#[test]
+fn round_trips_define_function_statements_and_nested_calls() {
+    let mut worksheet = Worksheet::new("WP-11 functions");
+    worksheet.add(
+        Position::default(),
+        RegionKind::Math(Statement::DefineFunction {
+            name: "f".to_string(),
+            params: vec!["x".to_string(), "y".to_string()],
+            body: Expr::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Call {
+                    name: "sin".to_string(),
+                    args: vec![Expr::Ident("x".to_string())],
+                }),
+                rhs: Box::new(Expr::Call {
+                    name: "g".to_string(),
+                    args: vec![Expr::Ident("y".to_string())],
+                }),
+            },
+        }),
+    );
+    worksheet.add(
+        Position::default(),
+        RegionKind::Math(Statement::DefineFunction {
+            name: "answer".to_string(),
+            params: vec![],
+            body: Expr::Number(42.0),
+        }),
+    );
+    worksheet.add(
+        Position::default(),
+        RegionKind::Math(Statement::Evaluate(Expr::Call {
+            name: "f".to_string(),
+            args: vec![Expr::Number(1.0), Expr::Number(2.0)],
+        })),
+    );
+
+    let canonical = to_mcrab_string(&worksheet).unwrap();
+    assert!(canonical.contains("\"kind\": \"define_function\""));
+    assert!(canonical.contains("\"params\""));
+    let loaded = from_mcrab_str(&canonical).unwrap();
+    assert_eq!(loaded, worksheet);
+    assert_eq!(to_mcrab_string(&loaded).unwrap(), canonical);
+    assert_eq!(
+        loaded.regions()[0].kind,
+        RegionKind::Math(Statement::DefineFunction {
+            name: "f".to_string(),
+            params: vec!["x".to_string(), "y".to_string()],
+            body: Expr::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Call {
+                    name: "sin".to_string(),
+                    args: vec![Expr::Ident("x".to_string())],
+                }),
+                rhs: Box::new(Expr::Call {
+                    name: "g".to_string(),
+                    args: vec![Expr::Ident("y".to_string())],
+                }),
+            },
+        })
+    );
+}
+
+#[test]
+fn rejects_malformed_define_function_statements() {
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "define_function",
+            "name": "f",
+            "params": ["x", "x"],
+            "body": {"kind": "ident", "name": "x"}
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.params[1]",
+    );
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "define_function",
+            "name": "bad name",
+            "params": [],
+            "body": {"kind": "number", "value": 1.0}
+        }
+    }]);
+    expect_validation_path(parse_value(&doc).unwrap_err(), "regions[0].statement.name");
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "define_function",
+            "name": "f",
+            "params": ["x", "1bad"],
+            "body": {"kind": "number", "value": 1.0}
+        }
+    }]);
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.params[1]",
+    );
+
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 1.0, "y": 2.0},
+        "kind": "math",
+        "statement": {
+            "kind": "define_function",
+            "name": "f",
+            "params": [],
+            "body": {"kind": "number", "value": 1.0},
+            "extra": true
+        }
+    }]);
+    expect_validation_path(parse_value(&doc).unwrap_err(), "regions[0].statement.extra");
+
+    // The writer fails closed on malformed manually constructed definitions.
+    let mut worksheet = Worksheet::new("bad function");
+    worksheet.add(
+        Position::default(),
+        RegionKind::Math(Statement::DefineFunction {
+            name: "f".to_string(),
+            params: vec!["x".to_string(), "x".to_string()],
+            body: Expr::Number(1.0),
+        }),
+    );
+    let error = to_mcrab_string(&worksheet).unwrap_err();
+    match error {
+        McrabError::Validation { path, .. } => {
+            assert_eq!(path, "regions[0].statement.params[1]");
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+}

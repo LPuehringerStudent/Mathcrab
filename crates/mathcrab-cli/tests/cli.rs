@@ -604,6 +604,7 @@ fn evaluates_complex_booleans_strings_and_affine_temperatures() {
         ("\"hello\" + \" world\"", "\"hello world\""),
         ("abs((3 + 4i) Ω)", "5 Ω"),
         ("to_unit(32 °F, \"°C\")", "0 °C"),
+        ("sin(0)", "0"),
     ];
     for (expr, expected) in cases {
         let out = mathcrab(&["-e", expr]);
@@ -697,6 +698,88 @@ fn evaluates_vectors_matrices_and_ranges() {
         assert_eq!(stdout_text(&out), "", "expr={expr}");
         assert_eq!(stderr_text(&out), expected, "expr={expr}");
     }
+}
+
+#[test]
+fn evaluates_function_worksheet_definitions_and_calls() {
+    let temp = TempDir::new();
+    let path = temp.write(
+        "functions.mcrab",
+        "f(x, y) := x^2 + y^2\n\
+         f(3, 4) =\n\
+         a := 2\n\
+         g(x) := a * x\n\
+         a := 10\n\
+         g(3) =\n\
+         fact(n) := if(n <= 1, 1, n * fact(n - 1))\n\
+         fact(5) =\n\
+         area(w, h) := w * h\n\
+         area(2 m, 3 m) =\n",
+    );
+    let out = mathcrab(&[utf8_path(&path)]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    let stdout = stdout_text(&out);
+    assert!(stdout.contains("→ 25"), "stdout={stdout}");
+    assert!(stdout.contains("→ 6"), "stdout={stdout}");
+    assert!(stdout.contains("→ 120"), "stdout={stdout}");
+    assert!(stdout.contains("→ 6 m^2"), "stdout={stdout}");
+    assert_eq!(stderr_text(&out), "");
+}
+
+#[test]
+fn reports_function_errors_with_line_numbers() {
+    let temp = TempDir::new();
+    let path = temp.write(
+        "function_errors.mcrab",
+        "f(x, y) := x + y\n\
+         f(1) =\n\
+         fact(n) := if(n <= 1, 1, n * fact(n - 1))\n\
+         fact(100000) =\n\
+         bad(x, x) := x\n",
+    );
+    let out = mathcrab(&[utf8_path(&path)]);
+    assert_eq!(exit_code(&out), 1);
+    let stderr = stderr_text(&out);
+    assert!(
+        stderr.contains("line 2: function f expects 2 argument(s), got 1"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("line 4: recursion limit of 256 exceeded while calling fact"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("line 5: parse error") && stderr.contains("duplicate parameter name: x"),
+        "stderr={stderr}"
+    );
+
+    let out = mathcrab(&["-e", "f(1)"]);
+    assert_eq!(exit_code(&out), 1);
+    assert_eq!(stderr_text(&out), "line 1: this function is undefined: f\n");
+}
+
+#[test]
+fn run_json_serializes_new_value_kinds_with_null_numeric_value() {
+    let temp = TempDir::new();
+    let path = temp.write(
+        "values.mcrab",
+        "3 + 4i =\n[1, 2] =\nf(x, y) := x + y\nf(1, 2) =\n20 °C =\n",
+    );
+    let out = mathcrab(&["run", "--format", "json", utf8_path(&path)]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        concat!(
+            "{\"ok\":true,\"command\":\"run\",\"source_kind\":\"text\",\"results\":[",
+            "{\"line\":1,\"input\":\"3 + 4i =\",\"value\":null,\"dimension\":\"\",\"display\":\"3 + 4i\"},",
+            "{\"line\":2,\"input\":\"[1, 2] =\",\"value\":null,\"dimension\":\"\",\"display\":\"[1, 2]\"},",
+            "{\"line\":3,\"input\":\"f(x, y) := x + y\",\"value\":null,\"dimension\":\"\",\"display\":\"f(x, y)\"},",
+            "{\"line\":4,\"input\":\"f(1, 2) =\",\"value\":3,\"dimension\":\"\",\"display\":\"3\"},",
+            "{\"line\":5,\"input\":\"20 °C =\",\"value\":293.15,\"dimension\":\"K\",\"display\":\"20 °C\"}",
+            "],\"errors\":[]}\n"
+        )
+    );
+    assert_eq!(stderr_text(&out), "");
 }
 
 // --- synthetic `.mcdx` fixture helpers ---------------------------------------
