@@ -47,6 +47,17 @@ const EXIT_IO: u8 = 3;
 const EXIT_IMPORT: u8 = 4;
 
 fn main() -> ExitCode {
+    // Deep user-function recursion at the RFC limit needs a larger stack in
+    // debug builds; the Windows main thread defaults to a small stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_cli)
+        .expect("spawn CLI thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn run_cli() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match args::parse_args(&raw_args) {
         Ok(command) => ExitCode::from(run_command(command)),

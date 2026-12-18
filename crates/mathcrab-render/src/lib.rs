@@ -41,25 +41,53 @@ pub use tree::{
     Box, Fraction, LayoutBox, Matrix, Radical, Row, Subscript, Superscript, Text, TextStyle,
 };
 
-use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp};
+use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
 
-/// Render an expression as linear text.
+/// Linear text representation for AST nodes rendered by [`to_text`].
+pub trait RenderText {
+    /// Render this node as a single-line Mathcrab expression or statement.
+    fn render_text(&self) -> String;
+}
+
+/// Render an expression or statement as linear text.
 ///
 /// This preserves the original plain-text output shape used by the CLI:
 /// binary expressions are always wrapped in parentheses, multiplication is
 /// rendered as `·`, and unary negation is the ASCII `-`. It is independent of
 /// the structured layout engine and does not consult [`LayoutStyle`].
-pub fn to_text(expr: &Expr) -> String {
+pub fn to_text<T: RenderText + ?Sized>(node: &T) -> String {
+    node.render_text()
+}
+
+impl RenderText for Expr {
+    fn render_text(&self) -> String {
+        render_expr(self)
+    }
+}
+
+impl RenderText for Statement {
+    fn render_text(&self) -> String {
+        match self {
+            Statement::Define { name, expr } => format!("{name} := {}", render_expr(expr)),
+            Statement::DefineFunction { name, params, body } => {
+                format!("{name}({}) := {}", params.join(", "), render_expr(body))
+            }
+            Statement::Evaluate(expr) => render_expr(expr),
+        }
+    }
+}
+
+fn render_expr(expr: &Expr) -> String {
     match expr {
         Expr::Number(n) => n.to_string(),
         Expr::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
         Expr::String(text) => format!("{text:?}"),
         Expr::AffineQuantity { value, unit } => format!("{value} {unit}"),
         Expr::Ident(s) => s.clone(),
-        Expr::Neg(e) => format!("-{}", to_text(e)),
-        Expr::Not(e) => format!("!{}", to_text(e)),
+        Expr::Neg(e) => format!("-{}", render_expr(e)),
+        Expr::Not(e) => format!("!{}", render_expr(e)),
         Expr::Call { name, args } => {
-            let args: Vec<String> = args.iter().map(to_text).collect();
+            let args: Vec<String> = args.iter().map(render_expr).collect();
             format!("{name}({})", args.join(", "))
         }
         Expr::Binary { op, lhs, rhs } => {
@@ -70,7 +98,7 @@ pub fn to_text(expr: &Expr) -> String {
                 BinOp::Div => "/",
                 BinOp::Pow => "^",
             };
-            format!("({}{op}{})", to_text(lhs), to_text(rhs))
+            format!("({}{op}{})", render_expr(lhs), render_expr(rhs))
         }
         Expr::Compare { op, lhs, rhs } => {
             let op = match op {
@@ -81,21 +109,21 @@ pub fn to_text(expr: &Expr) -> String {
                 CompareOp::Gt => " > ",
                 CompareOp::Ge => " >= ",
             };
-            format!("({}{op}{})", to_text(lhs), to_text(rhs))
+            format!("({}{op}{})", render_expr(lhs), render_expr(rhs))
         }
         Expr::Logical { op, lhs, rhs } => {
             let op = match op {
                 LogicalOp::And => " && ",
                 LogicalOp::Or => " || ",
             };
-            format!("({}{op}{})", to_text(lhs), to_text(rhs))
+            format!("({}{op}{})", render_expr(lhs), render_expr(rhs))
         }
         Expr::Vector(items) => {
-            let parts: Vec<String> = items.iter().map(to_text).collect();
+            let parts: Vec<String> = items.iter().map(render_expr).collect();
             format!("[{}]", parts.join(", "))
         }
         Expr::Matrix { rows, cols, data } => {
-            let rendered: Vec<String> = data.iter().map(to_text).collect();
+            let rendered: Vec<String> = data.iter().map(render_expr).collect();
             let expected = rows.checked_mul(*cols);
             if *rows == 0 || *cols == 0 || expected != Some(rendered.len()) {
                 return format!("[{}]", rendered.join(", "));
@@ -108,12 +136,17 @@ pub fn to_text(expr: &Expr) -> String {
             format!("[{}]", row_strings.join("; "))
         }
         Expr::Range { start, next, end } => match next {
-            Some(next) => format!("{}, {} .. {}", to_text(start), to_text(next), to_text(end)),
-            None => format!("{}..{}", to_text(start), to_text(end)),
+            Some(next) => format!(
+                "{}, {} .. {}",
+                render_expr(start),
+                render_expr(next),
+                render_expr(end)
+            ),
+            None => format!("{}..{}", render_expr(start), render_expr(end)),
         },
         Expr::Index { target, indices } => {
-            let parts: Vec<String> = indices.iter().map(to_text).collect();
-            format!("{}[{}]", to_text(target), parts.join(", "))
+            let parts: Vec<String> = indices.iter().map(render_expr).collect();
+            format!("{}[{}]", render_expr(target), parts.join(", "))
         }
     }
 }
@@ -212,5 +245,43 @@ mod tests {
             data: vec![Expr::Number(1.0)],
         };
         assert_eq!(to_text(&malformed), "[1]");
+    }
+
+    #[test]
+    fn renders_function_definitions_and_calls() {
+        let body = Expr::Binary {
+            op: BinOp::Add,
+            lhs: std::boxed::Box::new(Expr::Binary {
+                op: BinOp::Pow,
+                lhs: std::boxed::Box::new(Expr::Ident("x".into())),
+                rhs: std::boxed::Box::new(Expr::Number(2.0)),
+            }),
+            rhs: std::boxed::Box::new(Expr::Number(1.0)),
+        };
+        let definition = Statement::DefineFunction {
+            name: "f".into(),
+            params: vec!["x".into()],
+            body: body.clone(),
+        };
+        assert_eq!(to_text(&definition), "f(x) := ((x^2) + 1)");
+        let empty = Statement::DefineFunction {
+            name: "answer".into(),
+            params: vec![],
+            body: Expr::Number(42.0),
+        };
+        assert_eq!(to_text(&empty), "answer() := 42");
+        assert_eq!(
+            to_text(&Statement::Define {
+                name: "a".into(),
+                expr: Expr::Number(2.0),
+            }),
+            "a := 2"
+        );
+        let call_expr = Expr::Call {
+            name: "f".into(),
+            args: vec![Expr::Ident("x".into()), Expr::Number(3.0)],
+        };
+        assert_eq!(to_text(&call_expr), "f(x, 3)");
+        assert_eq!(to_text(&Statement::Evaluate(call_expr)), "f(x, 3)");
     }
 }

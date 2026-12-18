@@ -19,7 +19,9 @@
 //! - Regions are written sorted by ascending `id`; IDs are unique and stable.
 //!   `Worksheet::next_id` is not stored and is recomputed as `max(id) + 1`
 //!   (or `0` for an empty worksheet) when loading.
-//! - `Statement::Define` is `{"kind":"define","name":...,"expr":...}` and
+//! - `Statement::Define` is `{"kind":"define","name":...,"expr":...}`,
+//!   `Statement::DefineFunction` is
+//!   `{"kind":"define_function","name":...,"params":[...],"body":...}`, and
 //!   `Statement::Evaluate` is `{"kind":"evaluate","expr":...}`.
 //! - Expressions are tagged with `kind`: `number`, `bool`, `string`,
 //!   `affine_quantity`, `ident`, `neg`, `not`, `binary` (`op` one of `add`,
@@ -877,6 +879,44 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
                 expr,
             })
         }
+        "define_function" => {
+            check_unknown_fields(object, &["kind", "name", "params", "body"], path)?;
+            let name = require_string(object, "name", path)?;
+            validate_identifier(name, &child_path(path, "name"))?;
+            let params_path = child_path(path, "params");
+            let params_value = require_field(object, "params", path)?;
+            let params_array = params_value
+                .as_array()
+                .ok_or_else(|| validation(&params_path, "expected an array of parameter names"))?;
+            let mut params = Vec::with_capacity(params_array.len());
+            for (index, param) in params_array.iter().enumerate() {
+                let param_path = index_path(&params_path, index);
+                let param_name = param
+                    .as_str()
+                    .ok_or_else(|| validation(&param_path, "expected a parameter name string"))?;
+                validate_identifier(param_name, &param_path)?;
+                if params
+                    .iter()
+                    .any(|existing: &String| existing == param_name)
+                {
+                    return Err(validation(
+                        param_path,
+                        format!("duplicate parameter name {param_name:?}"),
+                    ));
+                }
+                params.push(param_name.to_string());
+            }
+            let body = parse_expr(
+                require_field(object, "body", path)?,
+                &child_path(path, "body"),
+                1,
+            )?;
+            Ok(Statement::DefineFunction {
+                name: name.to_string(),
+                params,
+                body,
+            })
+        }
         "evaluate" => {
             check_unknown_fields(object, &["kind", "expr"], path)?;
             let expr = parse_expr(
@@ -1600,6 +1640,53 @@ impl CanonicalWriter {
                     json_depth + 1,
                     1,
                     &child_path(path, "expr"),
+                )?;
+                self.out.push('\n');
+            }
+            Statement::DefineFunction { name, params, body } => {
+                validate_identifier(name, &child_path(path, "name"))?;
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"define_function\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"name\": ");
+                self.push_json_string(name, &child_path(path, "name"))?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"params\": ");
+                let params_path = child_path(path, "params");
+                check_json_depth(json_depth + 1, &params_path)?;
+                if params.is_empty() {
+                    self.out.push_str("[]");
+                } else {
+                    self.out.push_str("[\n");
+                    for (index, param) in params.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        let param_path = index_path(&params_path, index);
+                        validate_identifier(param, &param_path)?;
+                        if params[..index].iter().any(|existing| existing == param) {
+                            return Err(validation(
+                                param_path,
+                                format!("duplicate parameter name {param:?}"),
+                            ));
+                        }
+                        self.push_indent(field_indent + 1);
+                        self.push_json_string(param, &param_path)?;
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push(']');
+                }
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"body\": ");
+                self.write_expr(
+                    body,
+                    field_indent,
+                    json_depth + 1,
+                    1,
+                    &child_path(path, "body"),
                 )?;
                 self.out.push('\n');
             }
