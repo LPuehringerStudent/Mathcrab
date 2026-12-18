@@ -1,0 +1,228 @@
+//! Layout tree node types.
+//!
+//! A laid-out expression is a [`Box`] tree. Every node stores its own
+//! [`Metrics`] (width, height and baseline) and the child boxes plus the
+//! spacing parameters needed to paint or hit-test it. See `docs/typesetting.md`
+//! for the coordinate conventions and the exact geometry formulas.
+
+use std::ops::Range;
+
+use crate::geometry::{Baseline, Height, Metrics, Width};
+
+/// A laid-out math box.
+///
+/// [`LayoutBox`] is an alias for this type; signatures in this crate use the
+/// alias to avoid shadowing [`std::boxed::Box`]. The variants are the public
+/// layout tree node types: [`Text`], [`Row`], [`Fraction`], [`Superscript`],
+/// [`Subscript`], [`Radical`] and [`Matrix`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Box {
+    /// A single-line text run: a number, identifier, operator, or delimiter.
+    Text(Text),
+    /// A horizontal sequence of boxes aligned on a shared baseline.
+    Row(Row),
+    /// A stacked fraction with a horizontal bar.
+    Fraction(Fraction),
+    /// A base with a raised script, used for powers.
+    Superscript(Superscript),
+    /// A base with a lowered script.
+    Subscript(Subscript),
+    /// A radical sign with an optional index and a radicand.
+    Radical(Radical),
+    /// A rectangular grid of boxes.
+    Matrix(Matrix),
+}
+
+/// Alias for the root layout tree node.
+///
+/// `LayoutBox` is the return type of [`crate::layout`] and the recursive child
+/// type inside composite nodes.
+pub type LayoutBox = Box;
+
+impl LayoutBox {
+    /// Return the bounding metrics of this node.
+    pub fn metrics(&self) -> Metrics {
+        match self {
+            Self::Text(node) => node.metrics,
+            Self::Row(node) => node.metrics,
+            Self::Fraction(node) => node.metrics,
+            Self::Superscript(node) => node.metrics,
+            Self::Subscript(node) => node.metrics,
+            Self::Radical(node) => node.metrics,
+            Self::Matrix(node) => node.metrics,
+        }
+    }
+
+    /// Return the width of this node in points.
+    pub fn width(&self) -> Width {
+        self.metrics().width
+    }
+
+    /// Return the height of this node in points.
+    pub fn height(&self) -> Height {
+        self.metrics().height
+    }
+
+    /// Return the baseline position of this node in points from its top edge.
+    pub fn baseline(&self) -> Baseline {
+        self.metrics().baseline
+    }
+}
+
+/// Style flags applied to a text run.
+///
+/// The deterministic shaper ignores these flags for metrics; they are carried
+/// on [`Text`] nodes so a GUI adapter can select the matching font face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextStyle {
+    /// Draw the run with an italic face.
+    pub italic: bool,
+    /// Draw the run with a bold face.
+    pub bold: bool,
+}
+
+impl TextStyle {
+    /// Upright, regular-weight text.
+    pub const NORMAL: Self = Self {
+        italic: false,
+        bold: false,
+    };
+
+    /// Italic, regular-weight text.
+    pub const ITALIC: Self = Self {
+        italic: true,
+        bold: false,
+    };
+}
+
+/// A single-line text run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Text {
+    /// Bounding metrics of the run.
+    pub metrics: Metrics,
+    /// The text content.
+    pub text: String,
+    /// Font size in points used to shape the run.
+    pub font_size: f32,
+    /// Style flags for the run.
+    pub style: TextStyle,
+    /// Optional source byte range when the AST carries spans.
+    ///
+    /// The current core AST has no spans, so the layout engine sets this to
+    /// `None`; the field is present for source-mapped editing layers.
+    pub source: Option<Range<usize>>,
+}
+
+/// A horizontal row of boxes aligned on a common baseline.
+///
+/// `gap` is inserted between each pair of adjacent children. The row's ascent
+/// is the maximum child ascent, its descent is the maximum child descent, and
+/// its baseline sits at the ascent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    /// Bounding metrics of the row.
+    pub metrics: Metrics,
+    /// Child boxes in left-to-right order.
+    pub children: Vec<LayoutBox>,
+    /// Horizontal spacing inserted between adjacent children.
+    pub gap: Width,
+}
+
+/// A stacked fraction with a horizontal bar.
+///
+/// The numerator and denominator are centered horizontally over each other and
+/// the baseline sits at the center of the fraction bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fraction {
+    /// Bounding metrics of the fraction.
+    pub metrics: Metrics,
+    /// Box above the bar.
+    pub numerator: std::boxed::Box<LayoutBox>,
+    /// Box below the bar.
+    pub denominator: std::boxed::Box<LayoutBox>,
+    /// Clearance between each box and the bar.
+    pub gap: Height,
+    /// Thickness of the fraction bar.
+    pub rule_thickness: Height,
+    /// Horizontal padding on each side of the widest component.
+    pub padding: Width,
+}
+
+/// A base box with a raised script, used for powers.
+///
+/// `shift` is the distance the script baseline is raised above the base
+/// baseline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Superscript {
+    /// Bounding metrics of the base-plus-script box.
+    pub metrics: Metrics,
+    /// Base box.
+    pub base: std::boxed::Box<LayoutBox>,
+    /// Raised script box.
+    pub script: std::boxed::Box<LayoutBox>,
+    /// Upward baseline offset of the script in points.
+    pub shift: Height,
+}
+
+/// A base box with a lowered script.
+///
+/// `shift` is the distance the script baseline is lowered below the base
+/// baseline. The current AST has no subscript operator, but the node is part
+/// of the public layout tree and can be built with
+/// [`crate::layout_subscript`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subscript {
+    /// Bounding metrics of the base-plus-script box.
+    pub metrics: Metrics,
+    /// Base box.
+    pub base: std::boxed::Box<LayoutBox>,
+    /// Lowered script box.
+    pub script: std::boxed::Box<LayoutBox>,
+    /// Downward baseline offset of the script in points.
+    pub shift: Height,
+}
+
+/// A radical sign with a radicand and an optional degree index.
+///
+/// The overbar and its clearance sit above the radicand. `sign_width` reserves
+/// the horizontal space for the radical sign and (when present) the index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Radical {
+    /// Bounding metrics of the radical.
+    pub metrics: Metrics,
+    /// Box under the radical bar.
+    pub radicand: std::boxed::Box<LayoutBox>,
+    /// Optional degree index to the upper left of the radical sign.
+    pub index: Option<std::boxed::Box<LayoutBox>>,
+    /// Thickness of the top bar.
+    pub rule_thickness: Height,
+    /// Vertical clearance between the top bar and the radicand.
+    pub clearance: Height,
+    /// Horizontal space reserved for the sign and any index.
+    pub sign_width: Width,
+    /// Horizontal gap between the sign and the radicand.
+    pub gap: Width,
+}
+
+/// A rectangular grid of boxes.
+///
+/// The current AST has no matrix expression, but the layout tree node is public
+/// so future matrix support and callers can lay out grids with
+/// [`crate::layout_matrix`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Matrix {
+    /// Bounding metrics of the grid.
+    pub metrics: Metrics,
+    /// Cell boxes in row-major order; rows may be jagged.
+    pub rows: Vec<Vec<LayoutBox>>,
+    /// Width of each column (the maximum cell width in that column).
+    pub column_widths: Vec<Width>,
+    /// Height of each row (maximum cell ascent plus maximum cell descent).
+    pub row_heights: Vec<Height>,
+    /// Baseline offset of each row from the row's top edge.
+    pub row_baselines: Vec<Baseline>,
+    /// Horizontal spacing between adjacent columns.
+    pub column_gap: Width,
+    /// Vertical spacing between adjacent rows.
+    pub row_gap: Height,
+}
