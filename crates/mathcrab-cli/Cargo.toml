@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 mathcrab-core.workspace = true
+mathcrab-document.workspace = true
 mathcrab-parser.workspace = true
 
 [lints]

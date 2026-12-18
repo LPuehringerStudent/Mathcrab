@@ -1,24 +1,107 @@
-//! `mathcrab` — evaluate a plain-text worksheet line by line.
+//! `mathcrab` — command-line worksheet evaluator and runner.
+//!
+//! Legacy invocations are preserved:
 //!
 //! ```text
-//! mathcrab <file>       evaluate each non-empty line of <file>
+//! mathcrab <file>       evaluate each non-empty line of a text worksheet
 //! mathcrab -e "<expr>"  evaluate a single expression
 //! ```
+//!
+//! Worksheet subcommands add reading-order evaluation, `.mcdx` import, validation
+//! and machine-readable output:
+//!
+//! ```text
+//! mathcrab run [--format text|json] [--mcdx] <file>
+//! mathcrab import [--format text|json] <file.mcdx>
+//! mathcrab check [--format text|json] [--mcdx] <file>
+//! ```
+//!
+//! Exit codes are deterministic: `0` success, `1` worksheet parse/evaluation error,
+//! `2` invalid command-line usage, `3` input/output error, `4` `.mcdx` import error.
 
+mod args;
+mod eval;
+mod render;
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
-use mathcrab_core::{Environment, Quantity};
-use mathcrab_parser::parse_statement;
+use mathcrab_core::Environment;
 
-fn format_quantity(q: Quantity) -> String {
-    if q.dim.is_dimensionless() {
-        q.value.to_string()
-    } else {
-        format!("{} {}", q.value, q.dim)
+use args::{Command, OutputFormat, Subcommand};
+use eval::{
+    EvalReport, LoadError, SourceKind, eval_statement, evaluate_mcdx, evaluate_text,
+    format_quantity, read_mcdx_worksheet, read_text_worksheet,
+};
+use render::{
+    render_check_json, render_check_load_error_json, render_check_summary_text,
+    render_failures_text, render_run_json, render_run_load_error_json, render_successes_text,
+};
+
+const EXIT_OK: u8 = 0;
+const EXIT_WORKSHEET: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+const EXIT_IO: u8 = 3;
+const EXIT_IMPORT: u8 = 4;
+
+fn main() -> ExitCode {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match args::parse_args(&raw_args) {
+        Ok(command) => ExitCode::from(run_command(command)),
+        Err(message) => {
+            let text = format!("error: {message}\n{}\n", args::USAGE);
+            let _ = write_stderr(&text);
+            ExitCode::from(EXIT_USAGE)
+        }
     }
 }
 
-fn run(src: &str) -> bool {
+fn run_command(command: Command) -> u8 {
+    match command {
+        Command::Help => match write_stdout(args::HELP) {
+            Ok(()) => EXIT_OK,
+            Err(error) => output_error(error),
+        },
+        Command::Version => {
+            let text = format!("mathcrab {}\n", env!("CARGO_PKG_VERSION"));
+            match write_stdout(&text) {
+                Ok(()) => EXIT_OK,
+                Err(error) => output_error(error),
+            }
+        }
+        Command::Eval { expression } => {
+            if run_legacy_text(&expression) {
+                EXIT_OK
+            } else {
+                EXIT_WORKSHEET
+            }
+        }
+        Command::LegacyFile { path } => match read_text_worksheet(&path) {
+            Ok(src) => {
+                if run_legacy_text(&src) {
+                    EXIT_OK
+                } else {
+                    EXIT_WORKSHEET
+                }
+            }
+            Err(error) => {
+                let _ = write_stderr(&format!("{}\n", error.message()));
+                load_error_code(&error)
+            }
+        },
+        Command::Worksheet {
+            subcommand,
+            path,
+            force_mcdx,
+            format,
+        } => execute_worksheet(subcommand, &path, force_mcdx, format),
+    }
+}
+
+/// Evaluate a line-based source exactly like the original CLI.
+fn run_legacy_text(src: &str) -> bool {
     let mut env = Environment::new();
     let mut ok = true;
     for (n, line) in src.lines().enumerate() {
@@ -26,10 +109,7 @@ fn run(src: &str) -> bool {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match parse_statement(line)
-            .map_err(|e| e.to_string())
-            .and_then(|s| env.exec(&s).map_err(|e| e.to_string()))
-        {
+        match eval_statement(&mut env, line) {
             Ok(v) => println!("{line:<40} → {}", format_quantity(v)),
             Err(e) => {
                 eprintln!("line {}: {e}", n + 1);
@@ -40,25 +120,136 @@ fn run(src: &str) -> bool {
     ok
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let src = match args.as_slice() {
-        [flag, expr] if flag == "-e" => expr.clone(),
-        [path] => match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("cannot read {path}: {e}");
-                return ExitCode::FAILURE;
+fn execute_worksheet(
+    subcommand: Subcommand,
+    path: &Path,
+    force_mcdx: bool,
+    format: OutputFormat,
+) -> u8 {
+    let is_mcdx = force_mcdx || has_mcdx_extension(path);
+    let source = if is_mcdx {
+        SourceKind::Mcdx
+    } else {
+        SourceKind::Text
+    };
+    let command = subcommand.name();
+    let checked_only = subcommand == Subcommand::Check;
+
+    let report = if is_mcdx {
+        match read_mcdx_worksheet(path) {
+            Ok(worksheet) => evaluate_mcdx(&worksheet),
+            Err(error) => {
+                return report_load_error(&error, command, source, format, checked_only);
             }
-        },
-        _ => {
-            eprintln!("usage: mathcrab <file> | mathcrab -e \"<expr>\"");
-            return ExitCode::from(2);
+        }
+    } else {
+        match read_text_worksheet(path) {
+            Ok(src) => evaluate_text(&src),
+            Err(error) => {
+                return report_load_error(&error, command, source, format, checked_only);
+            }
         }
     };
-    if run(&src) {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+
+    emit_report(&report, command, source, format, checked_only)
+}
+
+fn has_mcdx_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mcdx"))
+}
+
+fn load_error_code(error: &LoadError) -> u8 {
+    match error {
+        LoadError::Io(_) => EXIT_IO,
+        LoadError::Import(_) => EXIT_IMPORT,
     }
+}
+
+fn report_load_error(
+    error: &LoadError,
+    command: &str,
+    source: SourceKind,
+    format: OutputFormat,
+    checked_only: bool,
+) -> u8 {
+    let message = error.message();
+    let stderr_text = format!("{message}\n");
+    let _ = write_stderr(&stderr_text);
+    if format == OutputFormat::Json {
+        let json = if checked_only {
+            render_check_load_error_json(source, message)
+        } else {
+            render_run_load_error_json(command, source, message)
+        };
+        let stdout_text = format!("{json}\n");
+        if let Err(write_error) = write_stdout(&stdout_text) {
+            return output_error(write_error);
+        }
+    }
+    load_error_code(error)
+}
+
+fn emit_report(
+    report: &EvalReport,
+    command: &str,
+    source: SourceKind,
+    format: OutputFormat,
+    checked_only: bool,
+) -> u8 {
+    let errors = render_failures_text(report);
+    if !errors.is_empty() {
+        if let Err(error) = write_stderr(&errors) {
+            return output_error(error);
+        }
+    }
+
+    let output = if checked_only {
+        match format {
+            OutputFormat::Text => {
+                if report.is_ok() {
+                    render_check_summary_text(report, source)
+                } else {
+                    String::new()
+                }
+            }
+            OutputFormat::Json => format!("{}\n", render_check_json(report, source)),
+        }
+    } else {
+        match format {
+            OutputFormat::Text => render_successes_text(report),
+            OutputFormat::Json => format!("{}\n", render_run_json(report, command, source)),
+        }
+    };
+
+    if !output.is_empty() {
+        if let Err(error) = write_stdout(&output) {
+            return output_error(error);
+        }
+    }
+
+    if report.is_ok() {
+        EXIT_OK
+    } else {
+        EXIT_WORKSHEET
+    }
+}
+
+fn write_stdout(text: &str) -> Result<(), io::Error> {
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+fn write_stderr(text: &str) -> Result<(), io::Error> {
+    let mut err = io::stderr().lock();
+    err.write_all(text.as_bytes())?;
+    err.flush()
+}
+
+fn output_error(error: io::Error) -> u8 {
+    let text = format!("cannot write output: {error}\n");
+    let _ = write_stderr(&text);
+    EXIT_IO
 }
