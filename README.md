@@ -24,19 +24,21 @@ The CLI already evaluates plain-text worksheets:
 ```sh
 cargo run -p mathcrab-cli -- examples/worksheets/newton.mcrab
 cargo run -p mathcrab-cli -- -e "2 kg * 3 m/s^2 ="
+cargo run -p mathcrab-cli -- run examples/worksheets/newton.mcrab
+cargo run -p mathcrab-cli -- check --format json examples/worksheets/newton.mcrab
 ```
 
 ## Repository layout
 
 | Crate | Purpose |
 |---|---|
-| [`mathcrab-units`](crates/mathcrab-units) | Dimensions, quantities, unit lookup |
-| [`mathcrab-core`](crates/mathcrab-core) | Expression AST and evaluation engine |
+| [`mathcrab-units`](crates/mathcrab-units) | Dimensions, quantities, unit catalog and conversions |
+| [`mathcrab-core`](crates/mathcrab-core) | Expression AST, values (complex, arrays, functions) and evaluator |
 | [`mathcrab-parser`](crates/mathcrab-parser) | Text input → AST |
-| [`mathcrab-document`](crates/mathcrab-document) | Worksheet model (regions, layout, evaluation order) |
-| [`mathcrab-render`](crates/mathcrab-render) | Math typesetting |
-| [`mathcrab-cli`](crates/mathcrab-cli) | `mathcrab` command-line evaluator |
-| [`mathcrab-app`](crates/mathcrab-app) | Desktop GUI |
+| [`mathcrab-document`](crates/mathcrab-document) | Worksheet model, `.mcdx` importer and native `.mcrab` format |
+| [`mathcrab-render`](crates/mathcrab-render) | Structured math typesetting layout boxes |
+| [`mathcrab-cli`](crates/mathcrab-cli) | `mathcrab` command-line runner/checker |
+| [`mathcrab-app`](crates/mathcrab-app) | Desktop GUI (egui/eframe) |
 
 See [`docs/architecture.md`](docs/architecture.md) for how they fit together.
 
