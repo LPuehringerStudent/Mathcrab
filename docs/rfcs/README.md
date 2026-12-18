@@ -27,6 +27,7 @@ the issue.
 | `0001-value-model.md` | draft | [#7](https://github.com/LPuehringerStudent/Mathcrab/issues/7) | Runtime value and numeric model |
 | `0002-worksheet-format.md` | draft | [#8](https://github.com/LPuehringerStudent/Mathcrab/issues/8) | Native `.mcrab` worksheet format |
 | `0003-gui-toolkit.md` | draft | [#9](https://github.com/LPuehringerStudent/Mathcrab/issues/9) | Desktop GUI toolkit/editor architecture |
+| `0004-symbolic-engine.md` | draft | [#48](https://github.com/LPuehringerStudent/Mathcrab/issues/48) | Symbolic engine and CAS integration |
 
 ## Template
 
