@@ -1,9 +1,201 @@
-# Example worksheet: one statement per line.
-# `:=` defines a variable, a trailing `=` evaluates.
-mass := 75 kg
-g := 9.81 m/s^2
-F := mass * g
-F =
-h := 3 m
-E := F * h
-E =
+{
+  "format": "mathcrab.worksheet",
+  "version": 0,
+  "title": "Newton example worksheet",
+  "pages": [
+    {
+      "width": 612.0,
+      "height": 792.0
+    }
+  ],
+  "regions": [
+    {
+      "id": 0,
+      "page": 0,
+      "position": {
+        "x": 12.0,
+        "y": 12.0
+      },
+      "kind": "text",
+      "text": "# Example worksheet: one statement per line.\n# `:=` defines a variable, a trailing `=` evaluates."
+    },
+    {
+      "id": 1,
+      "page": 0,
+      "position": {
+        "x": 12.0,
+        "y": 40.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "mass",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 75.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "kg"
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "page": 0,
+      "position": {
+        "x": 12.0,
+        "y": 70.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "g",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 9.81
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "m"
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "pow",
+            "lhs": {
+              "kind": "ident",
+              "name": "s"
+            },
+            "rhs": {
+              "kind": "number",
+              "value": 2.0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "page": 0,
+      "position": {
+        "x": 12.0,
+        "y": 100.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "F",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "ident",
+            "name": "mass"
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "g"
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "page": 0,
+      "position": {
+        "x": 12.0,
+        "y": 130.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "evaluate",
+        "expr": {
+          "kind": "ident",
+          "name": "F"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "page": 0,
+      "position": {
+        "x": 12.0,
+        "y": 160.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "h",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 3.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "m"
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "page": 0,
+      "position": {
+        "x": 12.0,
+        "y": 190.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "E",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "ident",
+            "name": "F"
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "h"
+          }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "page": 0,
+      "position": {
+        "x": 12.0,
+        "y": 220.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "evaluate",
+        "expr": {
+          "kind": "ident",
+          "name": "E"
+        }
+      }
+    }
+  ],
+  "settings": {
+    "unit_system": "si",
+    "show_units": true,
+    "precision": 4
+  }
+}

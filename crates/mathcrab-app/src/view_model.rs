@@ -1,0 +1,430 @@
+//! Pure worksheet view model: page stack layout, zoom/pan, and selection.
+//!
+//! All coordinates are logical points. The egui adapter multiplies by the
+//! window's `pixels_per_point` only when painting, so high-DPI behaviour and
+//! interaction math share this single model.
+
+use mathcrab_document::Worksheet;
+
+use crate::domain::{
+    PageLayout, RegionDisplay, evaluate_worksheet, evaluate_worksheet_with_editor,
+    evaluate_worksheet_with_engine, page_layouts,
+};
+use crate::recalc::{IncrementalEngine, RegionState};
+use crate::render_bridge::{Point, Rect};
+use crate::session::EditorSession;
+
+/// Minimum supported zoom factor (25%).
+pub const MIN_ZOOM: f32 = 0.25;
+
+/// Maximum supported zoom factor (400%).
+pub const MAX_ZOOM: f32 = 4.0;
+
+/// Default zoom factor.
+pub const DEFAULT_ZOOM: f32 = 1.0;
+
+/// Default initial pan offset in logical points.
+pub const DEFAULT_PAN: Point = Point { x: 40.0, y: 40.0 };
+
+/// A worksheet prepared for display: page stack plus region display data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorksheetView {
+    /// Pages in vertical stacked order.
+    pub pages: Vec<PageLayout>,
+    /// Regions in document insertion (draw) order.
+    pub regions: Vec<RegionDisplay>,
+}
+
+/// Counts of math-region evaluation states for status bars and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EvalStateSummary {
+    /// Fresh successful regions.
+    pub ok: usize,
+    /// Stale cached regions.
+    pub stale: usize,
+    /// Pending regions without a result.
+    pub pending: usize,
+    /// Evaluation/parse error regions.
+    pub errors: usize,
+    /// Empty or not-run math regions.
+    pub empty: usize,
+}
+
+impl WorksheetView {
+    /// Build a display model from a worksheet.
+    pub fn from_worksheet(worksheet: &Worksheet) -> Self {
+        Self {
+            pages: page_layouts(&worksheet.pages),
+            regions: evaluate_worksheet(worksheet),
+        }
+    }
+
+    /// Build a display model using an editing session's live math sources.
+    pub fn from_worksheet_with_editor(worksheet: &Worksheet, editor: &EditorSession) -> Self {
+        Self {
+            pages: page_layouts(&worksheet.pages),
+            regions: evaluate_worksheet_with_editor(worksheet, editor),
+        }
+    }
+
+    /// Build a display model from a persistent incremental evaluation engine.
+    ///
+    /// The engine is synced against the worksheet/editor first and its cached
+    /// outcomes are rendered, preserving unchanged independent region caches.
+    pub fn from_worksheet_with_engine(
+        worksheet: &Worksheet,
+        editor: &EditorSession,
+        engine: &mut IncrementalEngine,
+    ) -> Self {
+        Self {
+            pages: page_layouts(&worksheet.pages),
+            regions: evaluate_worksheet_with_engine(worksheet, editor, engine),
+        }
+    }
+
+    /// Count region evaluation states for status/accessibility summaries.
+    pub fn state_summary(&self) -> EvalStateSummary {
+        let mut summary = EvalStateSummary::default();
+        for region in &self.regions {
+            if matches!(region.kind, crate::domain::RegionDisplayKind::Text { .. }) {
+                continue;
+            }
+            match region.eval_state() {
+                RegionState::Ok => summary.ok += 1,
+                RegionState::Stale => summary.stale += 1,
+                RegionState::Pending => summary.pending += 1,
+                RegionState::Error => summary.errors += 1,
+                RegionState::Empty | RegionState::NotRun => summary.empty += 1,
+            }
+        }
+        summary
+    }
+
+    /// Origin of a page in stacked worksheet coordinates.
+    pub fn page_origin(&self, page: usize) -> Point {
+        self.pages
+            .get(page)
+            .map_or(Point::default(), |layout| layout.origin)
+    }
+
+    /// Region bounds in stacked worksheet coordinates.
+    pub fn region_rect(&self, region: &RegionDisplay) -> Rect {
+        let origin = self.page_origin(region.page);
+        Rect::new(
+            origin.x + region.pos.x,
+            origin.y + region.pos.y,
+            region.bounds.width,
+            region.bounds.height,
+        )
+    }
+
+    /// Topmost region containing a worksheet-space point, if any.
+    pub fn hit_test(&self, doc_point: Point) -> Option<u64> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|region| {
+                let rect = self.region_rect(region);
+                rect.contains(doc_point)
+            })
+            .map(|region| region.id)
+    }
+
+    /// Page index containing a worksheet-space point, if it is over a page.
+    pub fn page_at(&self, doc_point: Point) -> Option<usize> {
+        self.pages
+            .iter()
+            .find(|page| page.rect().contains(doc_point))
+            .map(|page| page.index)
+    }
+
+    /// Bounding rectangle covering all pages (at least one page wide).
+    pub fn total_bounds(&self) -> Rect {
+        let mut max_right = 0.0_f32;
+        let mut max_bottom = 0.0_f32;
+        for page in &self.pages {
+            max_right = max_right.max(page.origin.x + page.width);
+            max_bottom = max_bottom.max(page.origin.y + page.height);
+        }
+        Rect::new(0.0, 0.0, max_right, max_bottom)
+    }
+}
+
+/// Zoom and pan state for the page canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewState {
+    zoom: f32,
+    pan: Point,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self::new(DEFAULT_ZOOM, DEFAULT_PAN)
+    }
+}
+
+impl ViewState {
+    /// Construct a view state, clamping zoom and sanitizing pan.
+    pub fn new(zoom: f32, pan: Point) -> Self {
+        Self {
+            zoom: clamp_zoom(zoom),
+            pan: Point {
+                x: finite_or(pan.x, DEFAULT_PAN.x),
+                y: finite_or(pan.y, DEFAULT_PAN.y),
+            },
+        }
+    }
+
+    /// Current zoom factor.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Current pan offset in logical points.
+    pub fn pan(&self) -> Point {
+        self.pan
+    }
+
+    /// Replace the zoom factor, clamped to 25%..=400%.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = clamp_zoom(zoom);
+    }
+
+    /// Replace the pan offset.
+    pub fn set_pan(&mut self, pan: Point) {
+        self.pan = Point {
+            x: finite_or(pan.x, 0.0),
+            y: finite_or(pan.y, 0.0),
+        };
+    }
+
+    /// Map worksheet-space points to canvas-relative logical points.
+    pub fn doc_to_screen(&self, doc: Point) -> Point {
+        Point {
+            x: doc.x * self.zoom + self.pan.x,
+            y: doc.y * self.zoom + self.pan.y,
+        }
+    }
+
+    /// Map canvas-relative logical points back to worksheet space.
+    pub fn screen_to_doc(&self, screen: Point) -> Point {
+        Point {
+            x: (screen.x - self.pan.x) / self.zoom,
+            y: (screen.y - self.pan.y) / self.zoom,
+        }
+    }
+
+    /// Transform a worksheet rectangle into canvas-relative logical points.
+    pub fn rect_to_screen(&self, rect: Rect) -> Rect {
+        let origin = self.doc_to_screen(Point {
+            x: rect.x,
+            y: rect.y,
+        });
+        Rect::new(
+            origin.x,
+            origin.y,
+            rect.width * self.zoom,
+            rect.height * self.zoom,
+        )
+    }
+
+    /// Pan by a delta in logical points.
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        if dx.is_finite() {
+            self.pan.x += dx;
+        }
+        if dy.is_finite() {
+            self.pan.y += dy;
+        }
+    }
+
+    /// Multiply zoom by `factor`, keeping the worksheet point under
+    /// `anchor_screen` fixed on screen.
+    pub fn zoom_at(&mut self, anchor_screen: Point, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let new_zoom = clamp_zoom(self.zoom * factor);
+        if (new_zoom - self.zoom).abs() <= f32::EPSILON {
+            return;
+        }
+        let anchor_doc = self.screen_to_doc(anchor_screen);
+        self.zoom = new_zoom;
+        self.pan = Point {
+            x: anchor_screen.x - anchor_doc.x * new_zoom,
+            y: anchor_screen.y - anchor_doc.y * new_zoom,
+        };
+    }
+
+    /// Reset zoom to 100% and pan to the default page offset.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Canvas interaction state: zoom/pan plus the selected region id.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ViewportModel {
+    /// Zoom and pan state.
+    pub view: ViewState,
+    /// Currently selected region id, if any.
+    pub selected_region: Option<u64>,
+}
+
+impl ViewportModel {
+    /// Construct a viewport model with the default view and no selection.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Select the topmost region under a canvas-relative screen point.
+    ///
+    /// Passing a point outside every region clears the selection.
+    pub fn select_at_canvas_point(
+        &mut self,
+        sheet: &WorksheetView,
+        canvas_point: Point,
+    ) -> Option<u64> {
+        let doc_point = self.view.screen_to_doc(canvas_point);
+        let hit = sheet.hit_test(doc_point);
+        self.selected_region = hit;
+        hit
+    }
+
+    /// Screen-space rectangle of a region relative to the canvas origin.
+    pub fn region_screen_rect(&self, sheet: &WorksheetView, region: &RegionDisplay) -> Rect {
+        self.view.rect_to_screen(sheet.region_rect(region))
+    }
+}
+
+fn clamp_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() {
+        zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    } else {
+        DEFAULT_ZOOM
+    }
+}
+
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mathcrab_core::{BinOp, Expr, Statement};
+    use mathcrab_document::{Position, RegionKind, Worksheet};
+
+    fn worksheet_with_two_regions() -> Worksheet {
+        let mut ws = Worksheet::new("View test");
+        ws.add(
+            Position { x: 72.0, y: 72.0 },
+            RegionKind::Math(Statement::Evaluate(Expr::Binary {
+                op: BinOp::Div,
+                lhs: Box::new(Expr::Number(1.0)),
+                rhs: Box::new(Expr::Number(2.0)),
+            })),
+        );
+        ws.add(
+            Position { x: 300.0, y: 72.0 },
+            RegionKind::Text("right".into()),
+        );
+        ws
+    }
+
+    #[test]
+    fn zoom_clamps_and_preserves_anchor() {
+        let mut view = ViewState::new(1.0, Point { x: 10.0, y: 20.0 });
+        let anchor = Point { x: 150.0, y: 120.0 };
+        let before = view.screen_to_doc(anchor);
+        view.zoom_at(anchor, 2.0);
+        assert_eq!(view.zoom(), 2.0);
+        let after = view.screen_to_doc(anchor);
+        assert!((before.x - after.x).abs() < 1e-4);
+        assert!((before.y - after.y).abs() < 1e-4);
+
+        view.set_zoom(0.01);
+        assert_eq!(view.zoom(), MIN_ZOOM);
+        view.set_zoom(100.0);
+        assert_eq!(view.zoom(), MAX_ZOOM);
+        view.set_zoom(f32::NAN);
+        assert_eq!(view.zoom(), DEFAULT_ZOOM);
+    }
+
+    #[test]
+    fn pan_is_additive_and_round_trips_screen_coords() {
+        let mut view = ViewState::default();
+        view.pan_by(15.0, -5.0);
+        let pan = view.pan();
+        assert_eq!(pan, Point { x: 55.0, y: 35.0 });
+        let doc = Point { x: 123.0, y: 456.0 };
+        let back = view.screen_to_doc(view.doc_to_screen(doc));
+        assert!((doc.x - back.x).abs() < 1e-4);
+        assert!((doc.y - back.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hit_test_and_selection_use_transformed_coordinates() {
+        let ws = worksheet_with_two_regions();
+        let sheet = WorksheetView::from_worksheet(&ws);
+        assert_eq!(sheet.pages.len(), 1);
+
+        let region = &sheet.regions[0];
+        let rect = sheet.region_rect(region);
+        let center = Point {
+            x: rect.x + rect.width / 2.0,
+            y: rect.y + rect.height / 2.0,
+        };
+        assert_eq!(sheet.hit_test(center), Some(region.id));
+        assert_eq!(sheet.hit_test(Point { x: 0.0, y: 0.0 }), None);
+
+        let mut model = ViewportModel::new();
+        model.view.zoom_at(Point { x: 0.0, y: 0.0 }, 2.0);
+        model.view.pan_by(15.0, 25.0);
+        let screen = model.view.doc_to_screen(center);
+        assert_eq!(
+            model.select_at_canvas_point(&sheet, screen),
+            Some(region.id)
+        );
+        assert_eq!(model.selected_region, Some(region.id));
+
+        let miss = model.view.doc_to_screen(Point { x: 1.0, y: 1.0 });
+        assert_eq!(model.select_at_canvas_point(&sheet, miss), None);
+        assert_eq!(model.selected_region, None);
+    }
+
+    #[test]
+    fn multi_page_layout_stacks_pages_vertically() {
+        use mathcrab_document::Page;
+        let mut ws = Worksheet::new("Pages");
+        ws.pages = vec![
+            Page {
+                width: 612.0,
+                height: 792.0,
+            },
+            Page {
+                width: 612.0,
+                height: 792.0,
+            },
+        ];
+        let id = ws.add(
+            Position { x: 72.0, y: 72.0 },
+            RegionKind::Text("page two".into()),
+        );
+        assert!(ws.set_region_page(id, 1));
+        let sheet = WorksheetView::from_worksheet(&ws);
+        assert_eq!(sheet.pages.len(), 2);
+        assert!(sheet.pages[1].origin.y >= 792.0 + crate::domain::PAGE_GAP);
+        let region = &sheet.regions[0];
+        assert_eq!(region.page, 1);
+        let rect = sheet.region_rect(region);
+        assert!(rect.y > 792.0);
+        assert_eq!(
+            sheet.hit_test(Point {
+                x: rect.x + 1.0,
+                y: rect.y + 1.0
+            }),
+            Some(id)
+        );
+    }
+}

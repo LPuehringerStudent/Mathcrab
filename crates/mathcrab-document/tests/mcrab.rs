@@ -1832,3 +1832,189 @@ fn rejects_malformed_define_function_statements() {
         other => panic!("expected Validation, got {other:?}"),
     }
 }
+
+fn assert_canonical_round_trip(worksheet: &Worksheet) -> String {
+    let canonical = to_mcrab_string(worksheet).unwrap();
+    let loaded = from_mcrab_str(&canonical).unwrap();
+    assert_eq!(&loaded, worksheet);
+    assert_eq!(to_mcrab_string(&loaded).unwrap(), canonical);
+    canonical
+}
+
+#[test]
+fn mutated_worksheet_round_trips_canonically() {
+    let mut worksheet = Worksheet::new("Authoring — mutated \"worksheet\"");
+    worksheet
+        .metadata
+        .insert("edited".to_string(), json!({"revision": 2}));
+    assert_eq!(
+        worksheet.add_page(Page {
+            width: 595.28,
+            height: 841.89,
+        }),
+        Some(1)
+    );
+
+    let text_id = worksheet.add(
+        Position { x: 0.0, y: 0.0 },
+        RegionKind::Text("café \"note\"\nline two".to_string()),
+    );
+    let eval_id = worksheet.add(
+        Position { x: 0.0, y: 100.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Vector(vec![
+            Expr::Number(1.0),
+            Expr::Ident("m".to_string()),
+            Expr::Number(25.0),
+        ]))),
+    );
+    let fn_id = worksheet.add(
+        Position { x: 50.0, y: 50.0 },
+        RegionKind::Math(Statement::DefineFunction {
+            name: "f".to_string(),
+            params: vec!["x".to_string()],
+            body: Expr::Binary {
+                op: BinOp::Pow,
+                lhs: Box::new(Expr::Ident("x".to_string())),
+                rhs: Box::new(Expr::Number(2.0)),
+            },
+        }),
+    );
+    assert_eq!((text_id, eval_id, fn_id), (0, 1, 2));
+    assert!(worksheet.set_region_size(
+        text_id,
+        Some(Size {
+            width: 100.0,
+            height: 20.0,
+        })
+    ));
+    assert!(worksheet.set_region_size(
+        eval_id,
+        Some(Size {
+            width: 240.0,
+            height: 30.0,
+        })
+    ));
+    assert!(worksheet.set_region_page(eval_id, 1));
+    assert_canonical_round_trip(&worksheet);
+
+    // Move and replace AST content; reading order follows the new geometry.
+    assert!(worksheet.move_region(text_id, 10.5, -20.0));
+    assert!(worksheet.set_region_position(eval_id, Position { x: 0.0, y: -5.0 }));
+    let old_kind = worksheet
+        .replace_region_kind(
+            fn_id,
+            RegionKind::Math(Statement::Evaluate(Expr::Matrix {
+                rows: 2,
+                cols: 2,
+                data: vec![
+                    Expr::Number(1.0),
+                    Expr::Number(2.0),
+                    Expr::Number(3.0),
+                    Expr::Number(4.0),
+                ],
+            })),
+        )
+        .unwrap();
+    assert!(matches!(
+        old_kind,
+        RegionKind::Math(Statement::DefineFunction { .. })
+    ));
+    assert_eq!(
+        worksheet
+            .in_reading_order()
+            .iter()
+            .map(|region| region.id)
+            .collect::<Vec<_>>(),
+        vec![text_id, eval_id, fn_id]
+    );
+    assert_canonical_round_trip(&worksheet);
+
+    // Duplicate copies kind, position, size, and page with a fresh id.
+    let dup_id = worksheet.duplicate_region(eval_id).unwrap();
+    assert_eq!(dup_id, 3);
+    let source = worksheet.region(eval_id).unwrap().clone();
+    let dup = worksheet.region(dup_id).unwrap();
+    assert_eq!(dup.pos, source.pos);
+    assert_eq!(dup.kind, source.kind);
+    assert_eq!(
+        worksheet.region_size(dup_id),
+        worksheet.region_size(eval_id)
+    );
+    assert_eq!(worksheet.region_page(dup_id), Some(1));
+    assert_eq!(worksheet.region_page(eval_id), Some(1));
+    let canonical = assert_canonical_round_trip(&worksheet);
+    assert!(!canonical.contains("reading_order"));
+
+    // Removing a region cleans its size/page entries and omits it from output.
+    let extra_id = worksheet.add(
+        Position { x: 1.0, y: 1.0 },
+        RegionKind::Text("temporary".to_string()),
+    );
+    assert_eq!(extra_id, 4);
+    assert!(worksheet.set_region_size(
+        extra_id,
+        Some(Size {
+            width: 5.0,
+            height: 6.0,
+        })
+    ));
+    assert!(worksheet.set_region_page(extra_id, 1));
+    let removed = worksheet.remove_region(extra_id).unwrap();
+    assert_eq!(removed.id, extra_id);
+    assert_eq!(worksheet.region_size(extra_id), None);
+    assert_eq!(worksheet.region_page(extra_id), None);
+    assert_eq!(worksheet.region(extra_id), None);
+    let canonical = assert_canonical_round_trip(&worksheet);
+    assert!(!canonical.contains("temporary"));
+    assert!(!canonical.contains("\"id\": 4"));
+    // Ids are monotonic even after removal.
+    assert_eq!(
+        worksheet.add(
+            Position { x: 2.0, y: 2.0 },
+            RegionKind::Text("fresh".to_string())
+        ),
+        5
+    );
+    assert_canonical_round_trip(&worksheet);
+
+    // Page management: add a page, relocate, and reject removing the last page.
+    assert_eq!(
+        worksheet.add_page(Page {
+            width: 800.0,
+            height: 600.0,
+        }),
+        Some(2)
+    );
+    assert!(worksheet.set_region_page(dup_id, 2));
+    assert_canonical_round_trip(&worksheet);
+    assert!(worksheet.remove_page(1));
+    assert_eq!(worksheet.pages.len(), 2);
+    assert_eq!(worksheet.region_page(eval_id), Some(0));
+    assert_eq!(worksheet.region_page(dup_id), Some(1));
+    assert_eq!(worksheet.region_page(fn_id), Some(0));
+    assert_eq!(worksheet.regions().len(), 5);
+    let canonical = assert_canonical_round_trip(&worksheet);
+
+    // Canonical output sorts regions by ascending unique id.
+    let mut cursor = 0;
+    for id in [0_u64, 1, 2, 3, 5] {
+        let needle = format!("\"id\": {id}");
+        let found = canonical[cursor..].find(&needle).unwrap_or_else(|| {
+            panic!("region id {id} missing or out of order in canonical output")
+        });
+        cursor += found + needle.len();
+    }
+    let unique_ids: std::collections::BTreeSet<u64> =
+        worksheet.regions().iter().map(|region| region.id).collect();
+    assert_eq!(unique_ids.len(), worksheet.regions().len());
+
+    // Keeping the last page is enforced, and the remaining page still saves.
+    assert_eq!(worksheet.pages.len(), 2);
+    assert!(worksheet.remove_page(1));
+    assert_eq!(worksheet.pages.len(), 1);
+    assert_eq!(worksheet.region_page(dup_id), Some(0));
+    assert!(!worksheet.remove_page(0));
+    assert_eq!(worksheet.pages.len(), 1);
+    assert_eq!(worksheet.regions().len(), 5);
+    assert_canonical_round_trip(&worksheet);
+}

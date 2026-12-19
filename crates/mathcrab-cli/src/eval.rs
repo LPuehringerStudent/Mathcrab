@@ -1,9 +1,9 @@
-//! Loading and evaluation of text and `.mcdx` worksheets.
+//! Loading and evaluation of text, `.mcdx`, and native `.mcrab` worksheets.
 
 use std::path::Path;
 
 use mathcrab_core::{Environment, FormatOptions, Value, format_value};
-use mathcrab_document::{RegionKind, Worksheet, read_mcdx_bytes};
+use mathcrab_document::{McrabError, RegionKind, Worksheet, read_mcdx_bytes, read_mcrab_path};
 use mathcrab_parser::parse_statement;
 
 /// Format an evaluated value for human-readable output.
@@ -16,6 +16,7 @@ pub(crate) fn format_result(value: &Value) -> String {
 pub(crate) enum SourceKind {
     Text,
     Mcdx,
+    Mcrab,
 }
 
 impl SourceKind {
@@ -23,6 +24,7 @@ impl SourceKind {
         match self {
             Self::Text => "text",
             Self::Mcdx => "mcdx",
+            Self::Mcrab => "mcrab",
         }
     }
 }
@@ -62,17 +64,19 @@ impl EvalReport {
     }
 }
 
-/// Errors encountered while reading worksheet bytes from disk or importing `.mcdx`.
+/// Errors encountered while reading worksheet bytes, importing `.mcdx`, or
+/// loading/validating native `.mcrab` worksheets.
 #[derive(Debug)]
 pub(crate) enum LoadError {
     Io(String),
     Import(String),
+    Format(String),
 }
 
 impl LoadError {
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Io(message) | Self::Import(message) => message,
+            Self::Io(message) | Self::Import(message) | Self::Format(message) => message,
         }
     }
 }
@@ -95,6 +99,18 @@ pub(crate) fn read_mcdx_worksheet(path: &Path) -> Result<Worksheet, LoadError> {
         .map_err(|error| LoadError::Io(format!("cannot read {}: {error}", path.display())))?;
     read_mcdx_bytes(&bytes)
         .map_err(|error| LoadError::Import(format!("cannot import {}: {error}", path.display())))
+}
+
+/// Read and validate a native `.mcrab` worksheet through the canonical reader.
+///
+/// Filesystem open/read failures map to [`LoadError::Io`]; malformed bytes,
+/// unsupported versions/features, and schema validation errors map to
+/// [`LoadError::Format`].
+pub(crate) fn read_mcrab_worksheet(path: &Path) -> Result<Worksheet, LoadError> {
+    read_mcrab_path(path).map_err(|error| match error {
+        McrabError::Io(io) => LoadError::Io(format!("cannot read {}: {io}", path.display())),
+        other => LoadError::Format(format!("cannot load {}: {other}", path.display())),
+    })
 }
 
 /// Parse and execute one text line against an environment.
@@ -125,8 +141,9 @@ pub(crate) fn evaluate_text(src: &str) -> EvalReport {
     report
 }
 
-/// Evaluate the math regions of an imported worksheet in reading order.
-pub(crate) fn evaluate_mcdx(worksheet: &Worksheet) -> EvalReport {
+/// Evaluate the math regions of a worksheet (`.mcrab` or imported `.mcdx`) in
+/// reading order.
+pub(crate) fn evaluate_worksheet(worksheet: &Worksheet) -> EvalReport {
     let mut env = Environment::new();
     let mut report = EvalReport::default();
     for region in worksheet.in_reading_order() {
