@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod error;
 pub mod eval;
+pub mod linalg;
 mod numeric;
 mod ops;
 pub mod value;
@@ -12,6 +13,7 @@ pub use ast::{
 };
 pub use error::{EvalError, ValueError};
 pub use eval::Environment;
+pub use linalg::MAX_MATRIX_LEN;
 pub use mathcrab_units::{
     Dimension, Quantity, UnitError, UnitInfo, UnitScale, convert, lookup_unit, lookup_unit_info,
 };
