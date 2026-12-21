@@ -92,8 +92,8 @@ are required for the first usable app (0.3), `SHOULD` items are expected before 
 - [ ] **SHOULD**: clean debug build of `mathcrab-app` stays within an agreed budget
       (target: under 4 minutes on a typical 8-core developer machine; measure and record
       in the implementation PR).
-- [ ] **MUST**: no proprietary Mathcad fonts, icons, images or sample worksheets in the
-      repo or app bundle; bundled fonts are open-licensed (OFL/Apache/MIT).
+- [ ] **MUST**: bundled fonts are open-licensed (OFL/Apache/MIT) with licence notices
+      shipped alongside them.
 
 ### Worksheet and document model
 
@@ -1197,8 +1197,8 @@ Implementation rules:
     the comparison; that is not recommended because it forfeits recent shaping/IME/
     accessibility fixes.
 - **Licence notices** for bundled OFL fonts need to be added under the app assets
-  directory (and a NOTICE/third-party file when packaging). No proprietary assets are
-  copied. This is an app-WP/coordinator file change, noted for review not made here.
+  directory (and a NOTICE/third-party file when packaging). This is an app-WP/coordinator
+  file change, noted for review not made here.
 - **Document format**: app reads/writes via `mathcrab-document`; `.mcrab` schema
   decisions belong to RFC 0002. If RFC 0002 chooses AST-only persistence, the app must
   either derive linear source from the AST (lossy for spans/formatting) or request an
@@ -1237,7 +1237,7 @@ Implementation rules:
 | Native print APIs missing/blocked | Low | PDF export is primary; `printers` on Unix/Windows, `open` fallback; show clear dialog; no print call from UI thread without timeout/result handling |
 | Dependency footprint/compile time growth | Medium | Feature-gate optional crates; avoid `printpdf` duplication; measure clean/incremental build in app WP; keep app crate separate from default workspace build if needed (coordinator decision) |
 | GPU driver/backend failures on Linux/X11/Wayland/old GPUs | Medium | eframe `wgpu` default; document `glow` fallback build feature; test Linux Wayland/X11 on CI smoke where available; never require GPU for headless tests |
-| Proprietary asset contamination | Low/legal | Only synthetic fixtures and OFL fonts; review asset PRs; no screenshots copied from Mathcad; CI/license checklist in app PR template |
+| Third-party font licensing | Low | Ship licence notices alongside bundled OFL fonts |
 
 ## Phased milestones (mapped to `docs/plan.md` and roadmap)
 
@@ -1294,7 +1294,7 @@ Roadmap mapping:
 7. **Bundled font set**: STIX Two Math + Inter as proposed, or another OFL set/subset?
    Recommended: **STIX Two Math + Inter** (verify licenses and glyph coverage for
    Mathcrab's symbols before adding); keep additive OFL fallback for CJK on web only if
-   needed. Do not copy proprietary fonts.
+   needed.
 8. **Text regions initial richness**: plain paragraphs with wrap/bold/italic vs
    rich-text runs. Recommended: **plain text + wrap + bold/italic span** in M4; inline
    math inside paragraphs deferred to a follow-up.

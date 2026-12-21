@@ -1030,6 +1030,31 @@ pub fn unit_symbols() -> Vec<&'static str> {
     UNITS.iter().map(|u| u.symbol).collect()
 }
 
+/// Return the canonical coherent derived SI unit symbol for `dim`, if one exists.
+///
+/// Maps exact coherent derived SI dimensions (force, energy, power, pressure,
+/// frequency, electric charge, voltage, resistance, capacitance, conductance,
+/// magnetic flux, magnetic flux density, and inductance) to their standard
+/// symbols.
+pub fn canonical_si_unit_for_dimension(dim: Dimension) -> Option<&'static str> {
+    match dim.0 {
+        [1, 1, -2, 0, 0, 0, 0] => Some("N"),
+        [2, 1, -2, 0, 0, 0, 0] => Some("J"),
+        [2, 1, -3, 0, 0, 0, 0] => Some("W"),
+        [-1, 1, -2, 0, 0, 0, 0] => Some("Pa"),
+        [0, 0, -1, 0, 0, 0, 0] => Some("Hz"),
+        [0, 0, 1, 1, 0, 0, 0] => Some("C"),
+        [2, 1, -3, -1, 0, 0, 0] => Some("V"),
+        [2, 1, -3, -2, 0, 0, 0] => Some("Ω"),
+        [-2, -1, 4, 2, 0, 0, 0] => Some("F"),
+        [-2, -1, 3, 2, 0, 0, 0] => Some("S"),
+        [2, 1, -2, -1, 0, 0, 0] => Some("Wb"),
+        [0, 1, -2, -1, 0, 0, 0] => Some("T"),
+        [2, 1, -2, -2, 0, 0, 0] => Some("H"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1161,5 +1186,47 @@ mod tests {
         let rankine = lookup_unit_info("°R").unwrap();
         assert!(!rankine.affine);
         assert_close(rankine.factor, 5.0 / 9.0, 1e-15);
+    }
+
+    #[test]
+    fn canonical_si_derived_units_lookup() {
+        let expected = [
+            ("N", Dimension([1, 1, -2, 0, 0, 0, 0])),
+            ("J", Dimension([2, 1, -2, 0, 0, 0, 0])),
+            ("W", Dimension([2, 1, -3, 0, 0, 0, 0])),
+            ("Pa", Dimension([-1, 1, -2, 0, 0, 0, 0])),
+            ("Hz", Dimension([0, 0, -1, 0, 0, 0, 0])),
+            ("C", Dimension([0, 0, 1, 1, 0, 0, 0])),
+            ("V", Dimension([2, 1, -3, -1, 0, 0, 0])),
+            ("Ω", Dimension([2, 1, -3, -2, 0, 0, 0])),
+            ("F", Dimension([-2, -1, 4, 2, 0, 0, 0])),
+            ("S", Dimension([-2, -1, 3, 2, 0, 0, 0])),
+            ("Wb", Dimension([2, 1, -2, -1, 0, 0, 0])),
+            ("T", Dimension([0, 1, -2, -1, 0, 0, 0])),
+            ("H", Dimension([2, 1, -2, -2, 0, 0, 0])),
+        ];
+        for (sym, dim) in expected {
+            let unit = lookup_unit(sym).expect("unit must exist");
+            assert_eq!(unit.dim, dim, "dimension mismatch for {sym}");
+            assert_eq!(unit.value, 1.0, "unit {sym} must be coherent SI");
+            assert_eq!(canonical_si_unit_for_dimension(dim), Some(sym));
+        }
+
+        // Base and non-derived dimensions return None.
+        assert_eq!(
+            canonical_si_unit_for_dimension(Dimension::DIMENSIONLESS),
+            None
+        );
+        assert_eq!(canonical_si_unit_for_dimension(Dimension::LENGTH), None);
+        assert_eq!(canonical_si_unit_for_dimension(Dimension::MASS), None);
+        assert_eq!(canonical_si_unit_for_dimension(Dimension::TIME), None);
+        assert_eq!(
+            canonical_si_unit_for_dimension(Dimension::LENGTH / Dimension::TIME),
+            None
+        );
+        assert_eq!(
+            canonical_si_unit_for_dimension(Dimension::LENGTH / Dimension::TIME.powi(2)),
+            None
+        );
     }
 }

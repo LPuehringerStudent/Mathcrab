@@ -1,0 +1,22 @@
+[package]
+name = "mathcrab-io"
+description = "Sandboxed file access and data I/O for Mathcrab worksheets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Reused at the exact versions already locked for `mathcrab-document`.
+roxmltree = "0.21.3"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Reused at the exact version already present in the workspace lockfile.
+# Only PNG and BMP codecs are enabled; no GUI or rayon features are pulled in.
+image = { version = "0.25.10", default-features = false, features = ["png", "bmp"] }
+
+[lints]
+workspace = true
