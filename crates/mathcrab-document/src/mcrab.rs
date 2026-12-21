@@ -2386,11 +2386,32 @@ fn parse_region_body(
             (&["text"][..], RegionKind::Text(text))
         }
         "rich_text" => {
+            let rich_text_path = child_path(path, "rich_text");
             let document = parse_rich_text_document(
                 require_field(object, "rich_text", path)?,
-                &child_path(path, "rich_text"),
+                &rich_text_path,
             )?;
-            validate_rich_text_document(&document, &child_path(path, "rich_text"))?;
+            validate_rich_text_document(&document, &rich_text_path)?;
+            // Embedded math ids share the worksheet id space with region ids so
+            // reading/evaluation order items have unique stable identifiers.
+            for embedded in document.embedded_math() {
+                if !seen_ids.insert(embedded.id) {
+                    let inline_path = index_path(
+                        &child_path(
+                            &index_path(
+                                &child_path(&rich_text_path, "paragraphs"),
+                                embedded.paragraph,
+                            ),
+                            "inlines",
+                        ),
+                        embedded.inline,
+                    );
+                    return Err(validation(
+                        child_path(&inline_path, "id"),
+                        format!("duplicate embedded math id {}", embedded.id),
+                    ));
+                }
+            }
             (&["rich_text"][..], RegionKind::RichText(document))
         }
         "area" => {
@@ -3800,7 +3821,24 @@ fn validate_region_model(
     match &region.kind {
         RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::PageBreak => {}
         RegionKind::RichText(document) => {
-            validate_rich_text_document(document, &child_path(path, "rich_text"))?;
+            let rich_text_path = child_path(path, "rich_text");
+            validate_rich_text_document(document, &rich_text_path)?;
+            let paragraphs_path = child_path(&rich_text_path, "paragraphs");
+            for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
+                let paragraph_path = index_path(&paragraphs_path, paragraph_index);
+                let inlines_path = child_path(&paragraph_path, "inlines");
+                for (inline_index, inline) in paragraph.inlines.iter().enumerate() {
+                    if let InlineNode::EmbeddedMath { id, .. } = inline
+                        && !seen.insert(*id)
+                    {
+                        let inline_path = index_path(&inlines_path, inline_index);
+                        return Err(validation(
+                            child_path(&inline_path, "id"),
+                            format!("duplicate embedded math id {id}"),
+                        ));
+                    }
+                }
+            }
         }
         RegionKind::Image(image) => validate_image_content(image, path)?,
         RegionKind::Table(table) => validate_table_data(table, path)?,

@@ -632,6 +632,16 @@ fn is_valid_page(page: Page) -> bool {
 
 fn assign_nested_region_ids(kind: &mut RegionKind, next_id: &mut u64) -> Option<()> {
     match kind {
+        RegionKind::RichText(document) => {
+            for paragraph in &mut document.paragraphs {
+                for inline in &mut paragraph.inlines {
+                    if let InlineNode::EmbeddedMath { id, .. } = inline {
+                        *id = *next_id;
+                        *next_id = next_id.checked_add(1)?;
+                    }
+                }
+            }
+        }
         RegionKind::Area(area) => {
             for child in &mut area.children {
                 child.id = *next_id;
@@ -841,8 +851,10 @@ impl Worksheet {
     /// Duplicate the region with `id` and return the new region's id.
     ///
     /// The copy preserves content kind, position, explicit size, and page,
-    /// and receives a fresh monotonically allocated id. Returns `None` if no
-    /// region with `id` exists or the id counter cannot allocate another id.
+    /// and receives a fresh monotonically allocated id. Nested area/
+    /// solve-block children and inline embedded math nodes are assigned fresh
+    /// ids from the same monotonically allocated id space. Returns `None` if
+    /// no region with `id` exists or the id counter cannot allocate another id.
     pub fn duplicate_region(&mut self, id: u64) -> Option<u64> {
         let index = self.regions.iter().position(|region| region.id == id)?;
         let new_id = self.next_id;
