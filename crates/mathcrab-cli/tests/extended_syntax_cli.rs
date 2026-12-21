@@ -1,0 +1,173 @@
+//! CLI tests for admission of calculus, programs, extended operators and
+//! symbolic evaluation through `-e`, `run` and `check --format json`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("mathcrab-cli-extended-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        Self { dir }
+    }
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.dir.join(name);
+        fs::write(&path, text).expect("write scratch worksheet");
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn mathcrab(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mathcrab"))
+        .args(args)
+        .output()
+        .expect("run mathcrab")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+fn line_output(input: &str, display: &str) -> String {
+    format!("{input:<40} → {display}\n")
+}
+
+#[test]
+fn evaluate_symbolic_statements_in_eval_and_text_worksheets() {
+    let out = mathcrab(&["-e", "(x+1)^3 -> expand"]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        line_output("(x+1)^3 -> expand", "1 + 3*x + 3*x^2 + x^3")
+    );
+    assert_eq!(stderr(&out), "");
+
+    let out = mathcrab(&["-e", "expand((x+1)^3) ->"]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        line_output("expand((x+1)^3) ->", "1 + 3*x + 3*x^2 + x^3")
+    );
+
+    let out = mathcrab(&["-e", "x^2 - 1 -> factor"]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        line_output("x^2 - 1 -> factor", "(-1 + x)*(1 + x)")
+    );
+
+    let out = mathcrab(&["-e", "(x+1)^3 → expand -> factor"]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(stdout(&out).contains("→"));
+    assert_eq!(stderr(&out), "");
+
+    let scratch = Scratch::new();
+    let path = scratch.write("symbolic.txt", "x^2 - 1 -> factor\n(x+1)^3 -> expand\n");
+    let path_str = path.to_str().unwrap();
+    let out = mathcrab(&["run", path_str]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{}{}",
+            line_output("x^2 - 1 -> factor", "(-1 + x)*(1 + x)"),
+            line_output("(x+1)^3 -> expand", "1 + 3*x + 3*x^2 + x^3")
+        )
+    );
+
+    let out = mathcrab(&["run", "--format", "json", path_str]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let json = stdout(&out);
+    assert!(json.contains("\"ok\":true"), "{json}");
+    assert!(json.contains("\"display\":\"(-1 + x)*(1 + x)\""), "{json}");
+    assert!(
+        json.contains("\"display\":\"1 + 3*x + 3*x^2 + x^3\""),
+        "{json}"
+    );
+    assert!(json.contains("\"value\":null"), "{json}");
+
+    let out = mathcrab(&["check", "--format", "json", path_str]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "{\"ok\":true,\"command\":\"check\",\"source_kind\":\"text\",\"checked\":2,\"errors\":[]}\n"
+    );
+}
+
+#[test]
+fn calculus_and_program_worksheets_run_and_check_cleanly() {
+    let out = mathcrab(&["-e", "int(sin(x), x, 0, pi) ="]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), line_output("int(sin(x), x, 0, pi) =", "2"));
+
+    let out = mathcrab(&["-e", "sum(k^2, k, 1, 5) ="]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), line_output("sum(k^2, k, 1, 5) =", "55"));
+
+    let out = mathcrab(&["-e", "f(n) := { s <- 0; for k in 1..n { s <- s + k }; s }"]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        line_output(
+            "f(n) := { s <- 0; for k in 1..n { s <- s + k }; s }",
+            "f(n)"
+        )
+    );
+
+    let scratch = Scratch::new();
+    let path = scratch.write(
+        "calculus_program.txt",
+        concat!(
+            "f(n) := { s <- 0; for k in 1..n { s <- s + k }; s }\n",
+            "f(10) =\n",
+            "int(sin(x), x, 0, pi) =\n",
+            "sum(k^2, k, 1, 5) =\n",
+            "prod(k, k, 1, 5) =\n",
+            "x := 2\n",
+            "d/dx x^2 =\n",
+            "lim(sin(x)/x, x, 0) =\n",
+        ),
+    );
+    let path_str = path.to_str().unwrap();
+    let out = mathcrab(&["run", path_str]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("→ 55\n"), "{text}");
+    assert!(text.contains("→ 2\n"), "{text}");
+    assert!(text.contains("→ 120\n"), "{text}");
+    assert!(text.contains("→ 4\n"), "{text}");
+    let limit_line = text
+        .lines()
+        .find(|line| line.starts_with("lim(sin(x)/x, x, 0) ="))
+        .expect("limit result line");
+    let limit_value: f64 = limit_line
+        .split('→')
+        .nth(1)
+        .expect("arrow")
+        .trim()
+        .parse()
+        .expect("numeric limit value");
+    assert!((limit_value - 1.0).abs() < 1e-6, "{limit_value}");
+    assert_eq!(stderr(&out), "");
+    let out = mathcrab(&["check", "--format", "json", path_str]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(stdout(&out).contains("\"ok\":true"));
+}

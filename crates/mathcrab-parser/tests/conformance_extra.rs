@@ -1562,6 +1562,36 @@ fn format_statement(statement: &Statement) -> String {
         Statement::DefineFunction { name, params, body } => {
             format!("{name}({}) := {}", params.join(", "), format_expr(body))
         }
+        Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", format_expr(expr)),
+        Statement::SymbolicEval {
+            expr,
+            keywords,
+            hide_lhs,
+            hide_keywords,
+        } => {
+            let mut out = format_expr(expr);
+            out.push_str(" ->");
+            for keyword in keywords {
+                out.push(' ');
+                out.push_str(&keyword.name);
+                if !keyword.arguments.is_empty() {
+                    let args = keyword
+                        .arguments
+                        .iter()
+                        .map(format_expr)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("({args})"));
+                }
+            }
+            if *hide_lhs {
+                out.push_str(" hide_lhs");
+            }
+            if *hide_keywords {
+                out.push_str(" hide_keywords");
+            }
+            out
+        }
         Statement::Evaluate(expr) => format_expr(expr),
     }
 }

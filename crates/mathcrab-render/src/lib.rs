@@ -35,15 +35,20 @@ pub use geometry::{Baseline, Height, Metrics, Width};
 pub use layout::{
     LayoutOptions, LayoutStyle, MAX_LAYOUT_DEPTH, layout, layout_fraction, layout_matrix,
     layout_placeholder, layout_radical, layout_statement, layout_statement_with_options,
-    layout_subscript, layout_superscript, layout_with_options, layout_with_shaper,
+    layout_subscript, layout_superscript, layout_symbolic_eval, layout_with_options,
+    layout_with_shaper,
 };
 pub use shaper::{DeterministicShaper, TextShaper};
 pub use tree::{
-    Box, Fraction, LayoutBox, Matrix, PLACEHOLDER_GLYPH, Placeholder, Radical, Row, Subscript,
-    Superscript, Text, TextRole, TextStyle,
+    Accent, AccentKind, BigOperatorBox, Box, DerivativeBox, Fraction, IntegralBox, LayoutBox,
+    LimitBox, Matrix, PLACEHOLDER_GLYPH, Placeholder, ProgramBox, ProgramLine, Radical, Row,
+    Subscript, Superscript, SymbolicBox, Text, TextRole, TextStyle,
 };
 
-use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
+use mathcrab_core::{
+    BinOp, CompareOp, ConditionalBranchKind, Expr, IterationBounds, LimitDirection, LogicalOp,
+    ProgramStep, Statement, SymbolicKeyword,
+};
 
 /// Linear text representation for AST nodes rendered by [`to_text`].
 pub trait RenderText {
@@ -71,8 +76,28 @@ impl RenderText for Statement {
     fn render_text(&self) -> String {
         match self {
             Statement::Define { name, expr } => format!("{name} := {}", render_expr(expr)),
+            Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", render_expr(expr)),
             Statement::DefineFunction { name, params, body } => {
                 format!("{name}({}) := {}", params.join(", "), render_expr(body))
+            }
+            Statement::SymbolicEval {
+                expr,
+                keywords,
+                hide_lhs,
+                hide_keywords,
+            } => {
+                let mut out = format!("{} ->", render_expr(expr));
+                for keyword in keywords {
+                    out.push(' ');
+                    out.push_str(&render_symbolic_keyword(keyword));
+                }
+                if *hide_lhs {
+                    out.push_str(" hide_lhs");
+                }
+                if *hide_keywords {
+                    out.push_str(" hide_keywords");
+                }
+                out
             }
             Statement::Evaluate(expr) => render_expr(expr),
         }
@@ -159,59 +184,67 @@ fn render_expr(expr: &Expr) -> String {
             format!("{}[{}]", render_expr(target), parts.join(", "))
         }
         Expr::Derivative { var, order, body } => match order {
-            Some(ord) => format!(
-                "d^{}/d{var}^{}({})",
-                render_expr(ord),
-                render_expr(ord),
-                render_expr(body)
-            ),
-            None => format!("d/d{var}({})", render_expr(body)),
+            Some(ord) => format!("diff({}, {var}, {})", render_expr(body), render_expr(ord)),
+            None => format!("diff({}, {var})", render_expr(body)),
         },
         Expr::PartialDerivative { var, order, body } => match order {
-            Some(ord) => format!(
-                "∂^{}/∂{var}^{}({})",
-                render_expr(ord),
-                render_expr(ord),
-                render_expr(body)
-            ),
-            None => format!("∂/∂{var}({})", render_expr(body)),
+            Some(ord) => format!("pdiff({}, {var}, {})", render_expr(body), render_expr(ord)),
+            None => format!("pdiff({}, {var})", render_expr(body)),
         },
         Expr::Integral {
             var,
             lower,
             upper,
             body,
-            ..
-        } => format!(
-            "∫_{}^{} {} d{var}",
-            render_expr(lower),
-            render_expr(upper),
-            render_expr(body)
-        ),
-        Expr::Summation { var, bounds, body } => match bounds {
-            mathcrab_core::IterationBounds::Bounds { lower, upper } => format!(
-                "∑_{{{var}={}..{}}} {}",
+            algorithm,
+        } => {
+            let name = match algorithm {
+                mathcrab_core::IntegralAlgorithm::Romberg => "romberg",
+                _ => "int",
+            };
+            format!(
+                "{name}({}, {var}, {}, {})",
+                render_expr(body),
                 render_expr(lower),
-                render_expr(upper),
-                render_expr(body)
+                render_expr(upper)
+            )
+        }
+        Expr::Summation { var, bounds, body } => match bounds {
+            IterationBounds::Bounds { lower, upper } => format!(
+                "sum({}, {var}, {}, {})",
+                render_expr(body),
+                render_expr(lower),
+                render_expr(upper)
             ),
-            mathcrab_core::IterationBounds::Range(range) => {
-                format!("∑_{{{var} ∈ {}}} {}", render_expr(range), render_expr(body))
+            IterationBounds::Range(range) => {
+                format!(
+                    "sum({}, {var} in {})",
+                    render_expr(body),
+                    render_expr(range)
+                )
             }
         },
         Expr::Product { var, bounds, body } => match bounds {
-            mathcrab_core::IterationBounds::Bounds { lower, upper } => format!(
-                "∏_{{{var}={}..{}}} {}",
+            IterationBounds::Bounds { lower, upper } => format!(
+                "prod({}, {var}, {}, {})",
+                render_expr(body),
                 render_expr(lower),
-                render_expr(upper),
-                render_expr(body)
+                render_expr(upper)
             ),
-            mathcrab_core::IterationBounds::Range(range) => {
-                format!("∏_{{{var} ∈ {}}} {}", render_expr(range), render_expr(body))
+            IterationBounds::Range(range) => {
+                format!(
+                    "prod({}, {var} in {})",
+                    render_expr(body),
+                    render_expr(range)
+                )
             }
         },
         Expr::Gradient { vars, body } => {
-            format!("∇_{{{}}}({})", vars.join(", "), render_expr(body))
+            if vars.is_empty() {
+                format!("grad({})", render_expr(body))
+            } else {
+                format!("grad({}, {})", render_expr(body), vars.join(", "))
+            }
         }
         Expr::Limit {
             var,
@@ -220,17 +253,116 @@ fn render_expr(expr: &Expr) -> String {
             body,
         } => {
             let suffix = match direction {
-                mathcrab_core::LimitDirection::TwoSided => "",
-                mathcrab_core::LimitDirection::Left => "⁻",
-                mathcrab_core::LimitDirection::Right => "⁺",
+                LimitDirection::TwoSided => "",
+                LimitDirection::Left => ", left",
+                LimitDirection::Right => ", right",
             };
             format!(
-                "lim_{{{var}→{}{suffix}}} {}",
-                render_expr(target),
-                render_expr(body)
+                "lim({}, {var}, {}{suffix})",
+                render_expr(body),
+                render_expr(target)
             )
         }
-        Expr::Program(steps) => format!("program({} steps)", steps.len()),
+        Expr::Program(steps) => {
+            let rendered: Vec<String> = steps.iter().map(render_program_step).collect();
+            format!("{{ {} }}", rendered.join("; "))
+        }
+    }
+}
+
+fn render_symbolic_keyword(keyword: &SymbolicKeyword) -> String {
+    if keyword.arguments.is_empty() {
+        keyword.name.clone()
+    } else {
+        let args: Vec<String> = keyword.arguments.iter().map(render_expr).collect();
+        format!("{}({})", keyword.name, args.join(", "))
+    }
+}
+
+fn render_program_step(step: &ProgramStep) -> String {
+    match step {
+        ProgramStep::LocalAssign { target, expr } => {
+            format!("{} <- {}", render_expr(target), render_expr(expr))
+        }
+        ProgramStep::If {
+            condition,
+            then_body,
+            branches,
+            else_body,
+        } => {
+            let mut out = format!(
+                "if {} {{ {} }}",
+                render_expr(condition),
+                then_body
+                    .iter()
+                    .map(render_program_step)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            for branch in branches {
+                let keyword = match branch.kind {
+                    ConditionalBranchKind::ElseIf => "else if",
+                    ConditionalBranchKind::AlsoIf => "also if",
+                };
+                out.push_str(&format!(
+                    " {keyword} {} {{ {} }}",
+                    render_expr(&branch.condition),
+                    branch
+                        .body
+                        .iter()
+                        .map(render_program_step)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
+            if let Some(else_body) = else_body {
+                out.push_str(&format!(
+                    " else {{ {} }}",
+                    else_body
+                        .iter()
+                        .map(render_program_step)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
+            out
+        }
+        ProgramStep::For {
+            var,
+            iterable,
+            body,
+        } => format!(
+            "for {var} in {} {{ {} }}",
+            render_expr(iterable),
+            body.iter()
+                .map(render_program_step)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        ProgramStep::While { condition, body } => format!(
+            "while {} {{ {} }}",
+            render_expr(condition),
+            body.iter()
+                .map(render_program_step)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        ProgramStep::Try { body, on_error } => format!(
+            "try {{ {} }} on error {{ {} }}",
+            body.iter()
+                .map(render_program_step)
+                .collect::<Vec<_>>()
+                .join("; "),
+            on_error
+                .iter()
+                .map(render_program_step)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        ProgramStep::Break => "break".to_string(),
+        ProgramStep::Continue => "continue".to_string(),
+        ProgramStep::Return(expr) => format!("return {}", render_expr(expr)),
+        ProgramStep::Expr(expr) => render_expr(expr),
     }
 }
 
