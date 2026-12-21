@@ -3,8 +3,8 @@
 //! `try`/`on error`).
 
 use mathcrab_core::{
-    BinOp, CompareOp, ConditionalBranch, Environment, Expr, MAX_CALL_DEPTH, MAX_PROGRAM_STEPS,
-    Number, ProgramStep, Statement, Value, ValueError,
+    BinOp, CompareOp, ConditionalBranch, Dimension, Environment, Expr, MAX_CALL_DEPTH,
+    MAX_PROGRAM_STEPS, Number, ProgramStep, Statement, Value, ValueError,
 };
 
 fn num(value: f64) -> Expr {
@@ -1041,4 +1041,202 @@ fn infinite_loops_terminate_with_deterministic_step_budget_and_recursion_limit()
             limit: MAX_CALL_DEPTH,
         })
     );
+
+    let recursion_not_swallowed_by_try = program(vec![try_step(
+        vec![expr_step(call("down", vec![num(300.0)]))],
+        vec![expr_step(num(0.0))],
+    )]);
+    assert_eq!(
+        recursion_env.eval(&recursion_not_swallowed_by_try),
+        Err(ValueError::RecursionLimitExceeded {
+            name: "down".into(),
+            limit: MAX_CALL_DEPTH,
+        })
+    );
+
+    let break_not_swallowed_by_try = program(vec![try_step(
+        vec![ProgramStep::Break],
+        vec![expr_step(num(1.0))],
+    )]);
+    assert_eq!(
+        env.eval(&break_not_swallowed_by_try),
+        Err(ValueError::ControlFlowOutsideLoop { keyword: "break" })
+    );
+}
+
+#[test]
+fn nested_loops_propagate_break_continue_and_return() {
+    let env = Environment::new();
+
+    let nested_break = program(vec![
+        assign("s", num(0.0)),
+        for_step(
+            "i",
+            range(num(1.0), num(3.0)),
+            vec![for_step(
+                "j",
+                range(num(1.0), num(3.0)),
+                vec![
+                    if_step(
+                        cmp(CompareOp::Eq, id("j"), num(2.0)),
+                        vec![ProgramStep::Break],
+                        Vec::new(),
+                        None,
+                    ),
+                    assign(
+                        "s",
+                        bin(BinOp::Add, id("s"), bin(BinOp::Mul, id("i"), id("j"))),
+                    ),
+                ],
+            )],
+        ),
+        expr_step(id("s")),
+    ]);
+    assert_eq!(real(&env.eval(&nested_break).unwrap()), 6.0);
+
+    let nested_continue = program(vec![
+        assign("s", num(0.0)),
+        for_step(
+            "i",
+            range(num(1.0), num(2.0)),
+            vec![for_step(
+                "j",
+                range(num(1.0), num(3.0)),
+                vec![
+                    if_step(
+                        cmp(CompareOp::Eq, id("i"), num(2.0)),
+                        vec![ProgramStep::Continue],
+                        Vec::new(),
+                        None,
+                    ),
+                    assign("s", bin(BinOp::Add, id("s"), id("j"))),
+                ],
+            )],
+        ),
+        expr_step(id("s")),
+    ]);
+    assert_eq!(real(&env.eval(&nested_continue).unwrap()), 6.0);
+
+    let nested_return = program(vec![
+        for_step(
+            "i",
+            range(num(1.0), num(3.0)),
+            vec![for_step(
+                "j",
+                range(num(1.0), num(3.0)),
+                vec![if_step(
+                    cmp(CompareOp::Eq, bin(BinOp::Mul, id("i"), id("j")), num(4.0)),
+                    vec![ProgramStep::Return(bin(
+                        BinOp::Add,
+                        bin(BinOp::Mul, id("i"), num(10.0)),
+                        id("j"),
+                    ))],
+                    Vec::new(),
+                    None,
+                )],
+            )],
+        ),
+        ProgramStep::Return(num(0.0)),
+    ]);
+    assert_eq!(real(&env.eval(&nested_return).unwrap()), 22.0);
+}
+
+#[test]
+fn recursive_program_functions_and_nested_program_returns_are_scoped() {
+    let mut env = Environment::new();
+    define_fn(
+        &mut env,
+        "fact_prog",
+        &["n"],
+        program(vec![
+            if_step(
+                cmp(CompareOp::Le, id("n"), num(1.0)),
+                vec![ProgramStep::Return(num(1.0))],
+                Vec::new(),
+                None,
+            ),
+            assign(
+                "r",
+                call("fact_prog", vec![bin(BinOp::Sub, id("n"), num(1.0))]),
+            ),
+            ProgramStep::Return(bin(BinOp::Mul, id("r"), id("n"))),
+        ]),
+    );
+    assert_eq!(
+        real(&env.eval(&call("fact_prog", vec![num(5.0)])).unwrap()),
+        120.0
+    );
+    assert_eq!(
+        real(&env.eval(&call("fact_prog", vec![num(0.0)])).unwrap()),
+        1.0
+    );
+
+    let nested_return_value = program(vec![
+        assign("x", program(vec![ProgramStep::Return(num(7.0))])),
+        expr_step(id("x")),
+        expr_step(num(9.0)),
+    ]);
+    assert_eq!(real(&env.eval(&nested_return_value).unwrap()), 9.0);
+}
+
+#[test]
+fn local_element_assignment_creates_and_grows_arrays_with_units() {
+    let env = Environment::new();
+    let meters = |value: f64| bin(BinOp::Mul, num(value), id("m"));
+
+    let create_unit_vector = program(vec![
+        assign_index(index(id("v"), vec![num(2.0)]), meters(3.0)),
+        expr_step(call("sum", vec![id("v")])),
+    ]);
+    let result = env.eval(&create_unit_vector).unwrap();
+    let Value::Quantity(quantity) = result else {
+        panic!("expected quantity, got {result:?}");
+    };
+    assert_eq!(real(&Value::Number(quantity.value)), 3.0);
+    assert_eq!(quantity.dim, Dimension::LENGTH);
+
+    let create_unit_matrix = program(vec![
+        assign_index(index(id("A"), vec![num(1.0), num(1.0)]), meters(2.0)),
+        expr_step(id("A")),
+    ]);
+    let result = env.eval(&create_unit_matrix).unwrap();
+    let Value::Matrix(matrix) = result else {
+        panic!("expected matrix, got {result:?}");
+    };
+    assert_eq!((matrix.rows, matrix.cols), (2, 2));
+    let magnitudes: Vec<f64> = matrix
+        .data
+        .iter()
+        .map(|element| match element {
+            Value::Quantity(quantity) => {
+                assert_eq!(quantity.dim, Dimension::LENGTH);
+                real(&Value::Number(quantity.value))
+            }
+            other => panic!("expected quantity element, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(magnitudes, vec![0.0, 0.0, 0.0, 2.0]);
+
+    let mut env = Environment::new();
+    define(&mut env, "v", vector(vec![meters(1.0), meters(2.0)]));
+    let grow_global_copy = program(vec![
+        assign_index(index(id("v"), vec![num(3.0)]), meters(4.0)),
+        expr_step(call("sum", vec![id("v")])),
+    ]);
+    let result = env.eval(&grow_global_copy).unwrap();
+    let Value::Quantity(quantity) = result else {
+        panic!("expected quantity, got {result:?}");
+    };
+    assert_eq!(real(&Value::Number(quantity.value)), 7.0);
+    let global = match env.eval(&id("v")).unwrap() {
+        Value::Vector(items) => items,
+        other => panic!("expected global vector, got {other:?}"),
+    };
+    assert_eq!(global.len(), 2);
+    for (element, expected) in global.iter().zip([1.0, 2.0]) {
+        let Value::Quantity(quantity) = element else {
+            panic!("expected global quantity, got {element:?}");
+        };
+        assert_eq!(real(&Value::Number(quantity.value)), expected);
+    }
 }
