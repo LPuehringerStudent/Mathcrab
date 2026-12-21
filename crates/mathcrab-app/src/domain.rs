@@ -4,11 +4,13 @@
 //! [`Document`] wraps `mathcrab_document::Worksheet` and derived region
 //! presentation data is rebuilt by [`evaluate_worksheet`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use mathcrab_core::{EvalError, Expr, FormatOptions, Statement, Value, format_value};
+use mathcrab_core::{
+    EvalError, Expr, FormatOptions, Statement, Value, format_value, format_value_in_unit,
+};
 use mathcrab_document::{McrabError, Page, Position, RegionKind, Worksheet, read_mcrab_path};
 use mathcrab_render::{LayoutBox, LayoutStyle, layout, to_text};
 
@@ -616,12 +618,22 @@ fn base_outcome(
     shows_result: bool,
     result: &Result<Value, EvalError>,
     opts: &FormatOptions,
+    display_unit: Option<&str>,
 ) -> Option<EvalOutcome> {
     match result {
         Ok(value) => match value {
             Value::Error(error) => Some(EvalOutcome::Error(format!("error: {error}"))),
             Value::Undefined => Some(EvalOutcome::Value("undefined".to_string())),
-            _ if shows_result => Some(EvalOutcome::Value(format_value(value, opts))),
+            _ if shows_result => {
+                if let Some(unit) = display_unit.map(str::trim).filter(|u| !u.is_empty()) {
+                    match format_value_in_unit(value, unit, opts) {
+                        Ok(formatted) => Some(EvalOutcome::Value(formatted)),
+                        Err(err) => Some(EvalOutcome::Error(format!("error: {err}"))),
+                    }
+                } else {
+                    Some(EvalOutcome::Value(format_value(value, opts)))
+                }
+            }
             _ => None,
         },
         Err(error) => Some(EvalOutcome::Error(format!("error: {error}"))),
@@ -632,27 +644,30 @@ fn outcome_from_evaluation(
     shows_result: bool,
     evaluation: Option<&RegionEvaluation>,
     opts: &FormatOptions,
+    display_unit: Option<&str>,
 ) -> Option<EvalOutcome> {
     let evaluation = evaluation?;
     match evaluation.state {
         RegionState::Empty | RegionState::NotRun => None,
         RegionState::Pending => match &evaluation.result {
-            Some(result) => base_outcome(shows_result, result, opts).map(EvalOutcome::into_stale),
+            Some(result) => {
+                base_outcome(shows_result, result, opts, display_unit).map(EvalOutcome::into_stale)
+            }
             None => Some(EvalOutcome::Pending),
         },
         RegionState::Stale => evaluation
             .result
             .as_ref()
-            .and_then(|result| base_outcome(shows_result, result, opts))
+            .and_then(|result| base_outcome(shows_result, result, opts, display_unit))
             .map(EvalOutcome::into_stale),
         RegionState::Ok => evaluation
             .result
             .as_ref()
-            .and_then(|result| base_outcome(shows_result, result, opts)),
+            .and_then(|result| base_outcome(shows_result, result, opts, display_unit)),
         RegionState::Error => evaluation
             .result
             .as_ref()
-            .and_then(|result| base_outcome(shows_result, result, opts)),
+            .and_then(|result| base_outcome(shows_result, result, opts, display_unit)),
     }
 }
 
@@ -804,6 +819,22 @@ pub fn evaluate_worksheet_with_engine(
     evaluate_worksheet_with_evaluations(worksheet, Some(editor), &evaluations)
 }
 
+/// Sync a persistent [`IncrementalEngine`] against the worksheet/editor and
+/// build display data from its cached evaluations using explicit formatting
+/// options and per-region display-unit overrides.
+pub fn evaluate_worksheet_with_engine_and_options(
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+    engine: &mut IncrementalEngine,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+) -> Vec<RegionDisplay> {
+    let specs = region_specs(worksheet, Some(editor));
+    engine.sync(&specs);
+    let evaluations = engine.evaluations_snapshot();
+    evaluate_worksheet_with_options(worksheet, Some(editor), &evaluations, opts, display_units)
+}
+
 /// Build display data from precomputed engine evaluations.
 ///
 /// Missing region evaluations are treated as `NotRun`; no evaluation is
@@ -813,8 +844,21 @@ pub fn evaluate_worksheet_with_evaluations(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
 ) -> Vec<RegionDisplay> {
-    let style = layout_style();
     let opts = format_options(worksheet);
+    let empty_units = HashMap::new();
+    evaluate_worksheet_with_options(worksheet, editor, evaluations, &opts, &empty_units)
+}
+
+/// Build display data from precomputed engine evaluations with explicit
+/// [`FormatOptions`] and per-region display-unit overrides.
+pub fn evaluate_worksheet_with_options(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+) -> Vec<RegionDisplay> {
+    let style = layout_style();
 
     let mut displays = Vec::with_capacity(worksheet.regions().len());
     for region in worksheet.regions() {
@@ -866,7 +910,8 @@ pub fn evaluate_worksheet_with_evaluations(
                             matches!(statement, Statement::Evaluate(_)),
                         )
                     };
-                let outcome = outcome_from_evaluation(shows_result, evaluation, &opts);
+                let display_unit = display_units.get(&region.id).map(String::as_str);
+                let outcome = outcome_from_evaluation(shows_result, evaluation, opts, display_unit);
                 let bounds = math_region_size(
                     &layout,
                     &source,
@@ -1207,5 +1252,46 @@ mod tests {
         };
         assert!(parse_error.is_none());
         assert_eq!(outcome, &EvalOutcome::Value("9".into()));
+    }
+
+    #[test]
+    fn display_unit_override_converts_and_reports_incompatible_units_cleanly() {
+        use mathcrab_core::{BinOp, Expr, Statement};
+        let mut ws = Worksheet::new("Unit convert");
+        let id = ws.add(
+            Position { x: 36.0, y: 36.0 },
+            RegionKind::Math(Statement::Evaluate(Expr::Binary {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Number(25.0)),
+                rhs: Box::new(Expr::Ident("m".into())),
+            })),
+        );
+        let specs = region_specs(&ws, None);
+        let evals = full_recompute(&specs);
+        let opts = format_options(&ws);
+
+        let mut units = HashMap::new();
+        units.insert(id, "cm".to_string());
+        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts, &units);
+        let RegionDisplayKind::Math {
+            outcome: Some(outcome),
+            ..
+        } = &displays[0].kind
+        else {
+            panic!("expected math outcome");
+        };
+        assert_eq!(outcome, &EvalOutcome::Value("2500 cm".into()));
+
+        // Incompatible unit yields a clean error outcome instead of panicking.
+        units.insert(id, "s".to_string());
+        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts, &units);
+        let RegionDisplayKind::Math {
+            outcome: Some(outcome),
+            ..
+        } = &displays[0].kind
+        else {
+            panic!("expected error outcome");
+        };
+        assert!(outcome.is_error());
     }
 }

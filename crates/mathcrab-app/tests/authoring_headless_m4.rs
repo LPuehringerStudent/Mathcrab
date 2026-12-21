@@ -208,7 +208,9 @@ fn toolbar_placement_keyboard_authoring_move_resize_pages_and_undo() {
         "undo delete restores the duplicated id"
     );
 
-    // Page toolbar controls.
+    // Page controls live on the Document Ribbon tab.
+    harness.get_by_label("Document").click();
+    harness.run();
     harness.get_by_label("Add page").click();
     harness.run();
     assert_eq!(harness.state().page_count(), 2);
@@ -319,6 +321,8 @@ fn text_region_edit_and_save_button_and_shortcut_write_canonical_mcrab() {
     harness.key_press(egui::Key::Escape);
     harness.run();
     assert!(harness.state().document().dirty);
+    harness.get_by_label("File").click();
+    harness.run();
     harness.get_by_label("Save").click();
     harness.run();
     assert!(!harness.state().document().dirty);

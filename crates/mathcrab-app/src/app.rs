@@ -66,7 +66,7 @@
 //!   structural transaction); new blank documents, newly added pages and PDF
 //!   export always use the persisted setup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,6 +75,7 @@ use eframe::egui::{
     self, Color32, FontId, Pos2, Stroke, StrokeKind, Vec2,
     text::{LayoutJob, TextFormat},
 };
+use mathcrab_core::{FormatOptions, Statement};
 use mathcrab_document::Size as DocSize;
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextRole, TextShaper, TextStyle, Width,
@@ -108,6 +109,10 @@ use crate::prefs::{
 use crate::recalc::IncrementalEngine;
 use crate::render_bridge::{
     DrawOp, Point, Rect as DocRect, layout_to_draw_ops, math_layout_to_draw_ops,
+};
+use crate::ribbon_model::{
+    GREEK_PALETTE, MAX_PRECISION, MIN_PRECISION, NumberFormatStyle, OPERATOR_PALETTE,
+    OperatorPaletteKind, RibbonAction, RibbonState, RibbonTab, UNIT_PALETTE, UnitCategory,
 };
 use crate::session::{
     EditorSession, ParseState, linear_source_for_statement, materialize_worksheet_for_save,
@@ -188,8 +193,8 @@ impl TextMeasurer for EguiShaper<'_> {
     }
 }
 
-fn is_unit_symbol(name: &str) -> bool {
-    mathcrab_core::lookup_unit_info(name).is_some()
+fn is_unit_symbol_in_scope(name: &str, defined: &HashSet<String>) -> bool {
+    mathcrab_core::lookup_unit_info(name).is_some() && !defined.contains(name)
 }
 
 static TEMP_PDF_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -316,6 +321,8 @@ pub struct MathcrabApp {
     struct_editor: Option<(u64, StructEditor)>,
     struct_select_all: bool,
     active_slot_map: Option<(u64, SlotMap)>,
+    ribbon_state: RibbonState,
+    display_units: HashMap<u64, String>,
     evaluator: IncrementalEngine,
     last_sheet_revision: u64,
     last_sheet_active: Option<u64>,
@@ -414,6 +421,8 @@ impl MathcrabApp {
             struct_editor: None,
             struct_select_all: false,
             active_slot_map: None,
+            ribbon_state: RibbonState::default(),
+            display_units: HashMap::new(),
             evaluator,
             last_sheet_revision: 0,
             last_sheet_active: None,
@@ -758,12 +767,18 @@ impl MathcrabApp {
 
     fn apply_loaded_document(&mut self, document: Document) {
         self.document = document;
+        self.display_units.clear();
+        self.ribbon_state
+            .set_precision(self.document.worksheet.settings.precision as usize);
         self.editor.reset_for_worksheet(&self.document.worksheet);
         self.evaluator.reset();
-        self.sheet = WorksheetView::from_worksheet_with_engine(
+        let opts = self.effective_format_options();
+        self.sheet = WorksheetView::from_worksheet_with_engine_and_options(
             &self.document.worksheet,
             &self.editor,
             &mut self.evaluator,
+            &opts,
+            &self.display_units,
         );
         self.model.selected_region = None;
         self.model.view = ViewState::new(self.preferences.zoom, DEFAULT_PAN);
@@ -1255,6 +1270,71 @@ impl MathcrabApp {
         self.structure_revision = self.structure_revision.wrapping_add(1);
     }
 
+    fn effective_format_options(&self) -> FormatOptions {
+        let mut opts = self.ribbon_state.to_format_options();
+        opts.show_units = self.document.worksheet.settings.show_units;
+        opts
+    }
+
+    /// Collect all variable and function names defined in reading order up to
+    /// and including `target_region_id`.
+    ///
+    /// Used so worksheet-defined identifiers (such as `g := 9.81 m/s²` or
+    /// `F := mass · g`) shadow physical unit symbols (`g` gram, `F` Farad)
+    /// when styling math expressions.
+    fn defined_names_up_to(&self, target_region_id: u64) -> HashSet<String> {
+        let mut defined = HashSet::new();
+        for region in self.document.worksheet.in_reading_order() {
+            if let mathcrab_document::RegionKind::Math(ws_stmt) = &region.kind {
+                // If actively editing this region in StructEditor, inspect its live LHS.
+                if let Some((active_id, se)) = &self.struct_editor
+                    && *active_id == region.id
+                    && self.editor.active_region() == Some(region.id)
+                {
+                    if let MathEditStmt::Define { lhs, .. } = se.stmt() {
+                        match lhs {
+                            MathEditNode::Token(name) => {
+                                let trimmed = name.trim();
+                                if !trimmed.is_empty() {
+                                    defined.insert(trimmed.to_string());
+                                }
+                            }
+                            MathEditNode::Call { name, .. } => {
+                                let trimmed = name.trim();
+                                if !trimmed.is_empty() {
+                                    defined.insert(trimmed.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    let stmt = match self.editor.region_parse_state(region.id) {
+                        Some(ParseState::Valid(parsed)) => Some(parsed),
+                        Some(ParseState::Empty) => None,
+                        Some(ParseState::Invalid(_)) => {
+                            self.editor.region_last_valid_statement(region.id)
+                        }
+                        None => Some(ws_stmt),
+                    };
+                    if let Some(stmt) = stmt {
+                        match stmt {
+                            Statement::Define { name, .. }
+                            | Statement::DefineFunction { name, .. } => {
+                                defined.insert(name.clone());
+                            }
+                            Statement::Evaluate(_) => {}
+                        }
+                    }
+                }
+            }
+            if region.id == target_region_id {
+                break;
+            }
+        }
+        defined
+    }
+
     fn sync_sheet_if_needed(&mut self) {
         self.flush_editor_journal();
         let revision = self.editor.revision();
@@ -1268,10 +1348,13 @@ impl MathcrabApp {
         self.last_sheet_revision = revision;
         self.last_sheet_active = active;
         self.last_structure_revision = self.structure_revision;
-        self.sheet = WorksheetView::from_worksheet_with_engine(
+        let opts = self.effective_format_options();
+        self.sheet = WorksheetView::from_worksheet_with_engine_and_options(
             &self.document.worksheet,
             &self.editor,
             &mut self.evaluator,
+            &opts,
+            &self.display_units,
         );
         if self.editor.dirty() {
             self.document.mark_dirty();
@@ -1343,7 +1426,7 @@ impl MathcrabApp {
     }
 
     fn init_struct_editor_for(&mut self, region_id: u64) {
-        let se = match self.editor.region_parse_state(region_id) {
+        let mut se = match self.editor.region_parse_state(region_id) {
             Some(ParseState::Valid(stmt)) => StructEditor::from_statement(stmt),
             Some(ParseState::Empty) => StructEditor::new_empty(),
             Some(ParseState::Invalid(_)) => self
@@ -1368,6 +1451,11 @@ impl MathcrabApp {
                 })
                 .unwrap_or_else(StructEditor::new_empty),
         };
+        if matches!(se.stmt(), MathEditStmt::Evaluate { .. })
+            && let Some(unit) = self.display_units.get(&region_id)
+        {
+            se.set_unit_slot(Some(unit));
+        }
         self.struct_editor = Some((region_id, se));
         self.struct_select_all = false;
         self.active_slot_map = None;
@@ -1377,8 +1465,22 @@ impl MathcrabApp {
         let Some((region_id, se)) = &self.struct_editor else {
             return;
         };
-        if self.editor.active_region() != Some(*region_id) {
+        let region_id = *region_id;
+        if self.editor.active_region() != Some(region_id) {
             return;
+        }
+        if matches!(se.stmt(), MathEditStmt::Evaluate { .. }) {
+            if let Some(unit) = se
+                .unit_slot_source()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+            {
+                self.display_units.insert(region_id, unit);
+            } else {
+                self.display_units.remove(&region_id);
+            }
+        } else {
+            self.display_units.remove(&region_id);
         }
         let canonical = if matches!(se.stmt(), MathEditStmt::Bare(MathEditNode::Placeholder)) {
             String::new()
@@ -2058,31 +2160,7 @@ impl MathcrabApp {
         self.process_editor_events(&ctx);
         self.sync_sheet_if_needed();
 
-        let mut open_clicked = false;
-        let mut new_clicked = false;
-        let mut save_clicked = false;
-        let mut save_as_clicked = false;
-        let mut export_all_clicked = false;
-        let mut export_current_clicked = false;
-        let mut print_open_clicked = false;
-        let mut zoom_in = false;
-        let mut zoom_out = false;
-        let mut zoom_reset = false;
-        let mut theme_clicked = false;
-        let mut page_setup_clicked = false;
-        let mut display_clicked = false;
-        let mut shortcuts_clicked = false;
-        let mut about_clicked = false;
-        let mut undo_clicked = false;
-        let mut redo_clicked = false;
-        let mut duplicate_clicked = false;
-        let mut delete_clicked = false;
-        let mut add_page_clicked = false;
-        let mut remove_page_clicked = false;
-        let mut prev_page_clicked = false;
-        let mut next_page_clicked = false;
-        let mut placement_clicked: Option<RegionTool> = None;
-        let mut template_clicked: Option<Template> = None;
+        let mut ribbon_actions: Vec<RibbonAction> = Vec::new();
         let mut open_recent: Option<PathBuf> = None;
         let mut recovery_restore = false;
         let mut recovery_discard = false;
@@ -2099,6 +2177,12 @@ impl MathcrabApp {
         let page_count = self.document.worksheet.pages.len();
         let current_page = self.current_page;
         let placement = self.placement;
+        let show_grid = self.preferences.show_grid;
+        let active_tab = self.ribbon_state.active_tab;
+        let number_format = self.ribbon_state.number_format;
+        let precision = self.ribbon_state.precision;
+        let simplify_units = self.ribbon_state.simplify_units;
+        let unicode_exponents = self.ribbon_state.unicode_exponents;
         let recent_files = self.preferences.recent_files.clone();
         let recovery_first = self.recovery_pending.first().cloned();
         let recovery_count = self.recovery_pending.len();
@@ -2112,49 +2196,76 @@ impl MathcrabApp {
             |icon: Icon, text: &str| egui::Button::image_and_text(img(icon), text.to_owned());
 
         egui::Panel::top("mathcrab_toolbar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(icon_button(Icon::FileOpen, "Open…"))
-                    .on_hover_text("Open a .mcrab worksheet (Ctrl/Cmd+O); files can also be dropped on the window")
-                    .clicked()
-                {
-                    open_clicked = true;
-                }
-                if ui
-                    .add(icon_button(Icon::FileNew, "New"))
-                    .on_hover_text("Create a blank worksheet using the current page setup (Ctrl/Cmd+N)")
-                    .clicked()
-                {
-                    new_clicked = true;
-                }
-                if ui
-                    .add(icon_button(Icon::Save, "Save"))
-                    .on_hover_text("Save the worksheet (Ctrl/Cmd+S)")
-                    .clicked()
-                {
-                    save_clicked = true;
-                }
-                if ui
-                    .add(icon_button(Icon::SaveAs, "Save As…"))
-                    .on_hover_text("Save to a new .mcrab path (Shift+Ctrl/Cmd+S)")
-                    .clicked()
-                {
-                    save_as_clicked = true;
-                }
-                if ui
-                    .add(icon_button(Icon::ExportPdf, "Export PDF…"))
-                    .on_hover_text("Export all pages to vector PDF using page setup (Shift+Ctrl/Cmd+E)")
-                    .clicked()
-                {
-                    export_all_clicked = true;
-                }
-                ui.menu_button("PDF", |ui| {
+            let ribbon_palette = Palette::for_theme(ui.visuals().dark_mode);
+            // Row 1: File menu + Undo/Redo quick access + Ribbon tabs + right-aligned Calculate & Shortcuts.
+            ui.horizontal(|ui| {
+                ui.menu_button("File", |ui| {
                     if ui
-                        .add(icon_button(Icon::ExportPdf, "Export all pages…"))
-                        .on_hover_text("Export every page to vector PDF (Shift+Ctrl/Cmd+E)")
+                        .add(icon_button(Icon::FileNew, "New"))
+                        .on_hover_text(
+                            "Create a blank worksheet using the current page setup (Ctrl/Cmd+N)",
+                        )
                         .clicked()
                     {
-                        export_all_clicked = true;
+                        ribbon_actions.push(RibbonAction::New);
+                        ui.close();
+                    }
+                    if ui
+                        .add(icon_button(Icon::FileOpen, "Open…"))
+                        .on_hover_text(
+                            "Open a .mcrab worksheet (Ctrl/Cmd+O); files can also be dropped on the window",
+                        )
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::Open);
+                        ui.close();
+                    }
+                    if ui
+                        .add(icon_button(Icon::Save, "Save"))
+                        .on_hover_text("Save the worksheet (Ctrl/Cmd+S)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::Save);
+                        ui.close();
+                    }
+                    if ui
+                        .add(icon_button(Icon::SaveAs, "Save As…"))
+                        .on_hover_text("Save to a new .mcrab path (Shift+Ctrl/Cmd+S)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::SaveAs);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let recent_label = format!("Recent ({})", recent_files.len());
+                    ui.menu_image_text_button(img(Icon::History), recent_label, |ui| {
+                        if recent_files.is_empty() {
+                            ui.label("No recent files");
+                        }
+                        for path in &recent_files {
+                            let label = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                            if ui
+                                .button(label)
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                open_recent = Some(path.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui
+                        .add(icon_button(Icon::ExportPdf, "Export PDF…"))
+                        .on_hover_text(
+                            "Export all pages to vector PDF using page setup (Shift+Ctrl/Cmd+E)",
+                        )
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::ExportPdfAll);
                         ui.close();
                     }
                     if ui
@@ -2162,38 +2273,23 @@ impl MathcrabApp {
                         .on_hover_text("Export only the active page to vector PDF")
                         .clicked()
                     {
-                        export_current_clicked = true;
+                        ribbon_actions.push(RibbonAction::ExportPdfCurrent);
                         ui.close();
                     }
                     if ui
-                        .add(icon_button(Icon::Print, "Print / Open PDF…"))
+                        .add(icon_button(Icon::Print, "Print…"))
                         .on_hover_text(
                             "Generate a temporary PDF and print it or open it in the system viewer",
                         )
                         .clicked()
                     {
-                        print_open_clicked = true;
+                        ribbon_actions.push(RibbonAction::PrintPdf);
                         ui.close();
                     }
-                });
-                let recent_label = format!("Recent ({})", recent_files.len());
-                ui.menu_image_text_button(img(Icon::History), recent_label, |ui| {
-                    if recent_files.is_empty() {
-                        ui.label("No recent files");
-                    }
-                    for path in &recent_files {
-                        let label = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                        if ui
-                            .button(label)
-                            .on_hover_text(path.display().to_string())
-                            .clicked()
-                        {
-                            open_recent = Some(path.clone());
-                            ui.close();
-                        }
+                    ui.separator();
+                    if ui.button("About Mathcrab…").clicked() {
+                        ribbon_actions.push(RibbonAction::OpenAbout);
+                        ui.close();
                     }
                 });
                 ui.separator();
@@ -2202,179 +2298,339 @@ impl MathcrabApp {
                     .on_hover_text("Undo the latest edit (Ctrl/Cmd+Z)")
                     .clicked()
                 {
-                    undo_clicked = true;
+                    ribbon_actions.push(RibbonAction::Undo);
                 }
                 if ui
                     .add_enabled(can_redo, icon_button(Icon::Redo, "Redo"))
                     .on_hover_text("Redo the latest undone edit (Shift+Ctrl/Cmd+Z or Ctrl+Y)")
                     .clicked()
                 {
-                    redo_clicked = true;
+                    ribbon_actions.push(RibbonAction::Redo);
                 }
                 ui.separator();
-                for tool in [RegionTool::Math, RegionTool::Text] {
-                    let selected_tool = placement == Some(tool);
-                    let response = ui
-                        .add_enabled(
-                            !editing,
-                            egui::Button::selectable(
-                                selected_tool,
-                                (
-                                    img(match tool {
-                                        RegionTool::Math => Icon::MathRegion,
-                                        RegionTool::Text => Icon::TextRegion,
-                                    }),
-                                    tool.label(),
-                                ),
-                            ),
-                        )
-                        .on_hover_text(format!(
-                            "{} · Ctrl/Cmd+Shift+{}",
-                            tool.placement_hint(),
-                            match tool {
-                                RegionTool::Math => "M",
-                                RegionTool::Text => "T",
-                            }
-                        ));
-                    if response.clicked() {
-                        placement_clicked = Some(tool);
+                for &tab in RibbonTab::ALL {
+                    let is_active = active_tab == tab;
+                    let text = if is_active {
+                        egui::RichText::new(tab.label())
+                            .strong()
+                            .color(ribbon_palette.accent_text)
+                    } else {
+                        egui::RichText::new(tab.label())
+                    };
+                    let tab_resp = ui.selectable_label(is_active, text);
+                    if is_active {
+                        let rect = tab_resp.rect;
+                        ui.painter().hline(
+                            rect.x_range(),
+                            rect.max.y,
+                            Stroke::new(2.0, ribbon_palette.accent_text),
+                        );
+                    }
+                    if tab_resp.clicked() {
+                        self.ribbon_state.select_tab(tab);
                     }
                 }
-                if ui
-                    .add_enabled(
-                        selected.is_some() && !editing,
-                        icon_button(Icon::Duplicate, "Duplicate"),
-                    )
-                    .on_hover_text("Duplicate selected region (Ctrl/Cmd+D)")
-                    .clicked()
-                {
-                    duplicate_clicked = true;
-                }
-                if ui
-                    .add_enabled(selected.is_some() && !editing, icon_button(Icon::Delete, "Delete"))
-                    .on_hover_text("Delete selected region (Delete or Backspace)")
-                    .clicked()
-                {
-                    delete_clicked = true;
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(current_page > 0, icon_button(Icon::PagePrev, "Prev page"))
-                    .on_hover_text("Previous page (PageUp)")
-                    .clicked()
-                {
-                    prev_page_clicked = true;
-                }
-                ui.label(format!("Page {}/{}", current_page + 1, page_count));
-                if ui
-                    .add_enabled(
-                        current_page + 1 < page_count,
-                        icon_button(Icon::PageNext, "Next page"),
-                    )
-                    .on_hover_text("Next page (PageDown)")
-                    .clicked()
-                {
-                    next_page_clicked = true;
-                }
-                if ui
-                    .add(icon_button(Icon::PageAdd, "Add page"))
-                    .on_hover_text("Add a page using the current page setup after the active page")
-                    .clicked()
-                {
-                    add_page_clicked = true;
-                }
-                if ui
-                    .add_enabled(page_count > 1, icon_button(Icon::PageRemove, "Remove page"))
-                    .on_hover_text("Remove the active page, keeping at least one page")
-                    .clicked()
-                {
-                    remove_page_clicked = true;
-                }
-                if ui
-                    .add(icon_button(Icon::PageSetup, "Page setup…"))
-                    .on_hover_text(format!(
-                        "Page size, orientation and margins (Ctrl/Cmd+Shift+P) · current: {page_setup_summary}"
-                    ))
-                    .clicked()
-                {
-                    page_setup_clicked = true;
-                }
-                ui.separator();
-                if ui
-                    .add(icon_button(Icon::ZoomOut, "Zoom −"))
-                    .on_hover_text("Zoom out (Ctrl/Cmd+Minus)")
-                    .clicked()
-                {
-                    zoom_out = true;
-                }
-                if ui
-                    .button(format!("{zoom_percent}%"))
-                    .on_hover_text("Reset zoom to 100% (Ctrl/Cmd+0)")
-                    .clicked()
-                {
-                    zoom_reset = true;
-                }
-                if ui
-                    .add(icon_button(Icon::ZoomIn, "Zoom +"))
-                    .on_hover_text("Zoom in (Ctrl/Cmd+Plus)")
-                    .clicked()
-                {
-                    zoom_in = true;
-                }
-                ui.separator();
-                if ui
-                    .add(icon_button(Icon::Theme, &theme_label))
-                    .on_hover_text("Cycle appearance theme: System, Light, Dark")
-                    .clicked()
-                {
-                    theme_clicked = true;
-                }
-                if ui
-                    .add(icon_button(Icon::Preferences, "Display…"))
-                    .on_hover_text("Theme and reduce-motion preferences (Ctrl/Cmd+,)")
-                    .clicked()
-                {
-                    display_clicked = true;
-                }
-                ui.menu_image_text_button(img(Icon::Help), "Help", |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(icon_button(Icon::Keyboard, "Keyboard shortcuts…"))
+                        .add(icon_button(Icon::Keyboard, "? Shortcuts (F1)"))
                         .on_hover_text("Show all keyboard shortcuts (F1)")
                         .clicked()
                     {
-                        shortcuts_clicked = true;
-                        ui.close();
-                    }
-                    if ui.add(icon_button(Icon::PageSetup, "Page setup…")).clicked() {
-                        page_setup_clicked = true;
-                        ui.close();
+                        ribbon_actions.push(RibbonAction::OpenShortcutsHelp);
                     }
                     if ui
-                        .add(icon_button(Icon::Preferences, "Display preferences…"))
+                        .button("F5 Calculate")
+                        .on_hover_text("Recalculate the entire worksheet now (F5)")
                         .clicked()
                     {
-                        display_clicked = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("About Mathcrab…").clicked() {
-                        about_clicked = true;
-                        ui.close();
+                        ribbon_actions.push(RibbonAction::RecalculateNow);
                     }
                 });
-                ui.separator();
-                for template in Template::ALL {
-                    let button = egui::Button::new(template.label());
-                    let response = ui.add_enabled(editing, button).on_hover_text(format!(
-                        "Insert {} template while editing (Alt+{})",
-                        template.label(),
-                        template.shortcut_number()
-                    ));
-                    if response.clicked() {
-                        template_clicked = Some(template);
+            });
+
+            ui.separator();
+
+            // Row 2: Compact grouped Ribbon band for the active tab (never wraps onto 3 rows).
+            ui.horizontal(|ui| match self.ribbon_state.active_tab {
+                RibbonTab::Math => {
+                    // Regions group
+                    let math_selected = placement == Some(RegionTool::Math);
+                    if ui
+                        .add_enabled(
+                            !editing,
+                            egui::Button::selectable(
+                                math_selected,
+                                (img(Icon::MathRegion), "Math region"),
+                            ),
+                        )
+                        .on_hover_text(
+                            "Click a page to place a math region · Ctrl/Cmd+Shift+M",
+                        )
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::InsertMath);
+                    }
+                    let text_selected = placement == Some(RegionTool::Text);
+                    if ui
+                        .add_enabled(
+                            !editing,
+                            egui::Button::selectable(
+                                text_selected,
+                                (img(Icon::TextRegion), "Text box"),
+                            ),
+                        )
+                        .on_hover_text("Insert a floating text box (Ctrl/Cmd+T)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::InsertTextBox);
+                    }
+                    if ui
+                        .add_enabled(!editing, icon_button(Icon::TextRegion, "Text block"))
+                        .on_hover_text("Insert a full-width text block (Ctrl/Cmd+Shift+T)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::InsertTextBlock);
+                    }
+                    if ui
+                        .add_enabled(
+                            selected.is_some() && !editing,
+                            icon_button(Icon::Duplicate, "Duplicate"),
+                        )
+                        .on_hover_text("Duplicate selected region (Ctrl/Cmd+D)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::DuplicateRegion);
+                    }
+                    if ui
+                        .add_enabled(
+                            selected.is_some() && !editing,
+                            icon_button(Icon::Delete, "Delete"),
+                        )
+                        .on_hover_text("Delete selected region (Delete or Backspace)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::DeleteRegion);
+                    }
+
+                    ui.separator();
+
+                    // Operators & Symbols group
+                    ui.menu_button("Operators", |ui| {
+                        ui.label(egui::RichText::new("Math Operators").strong());
+                        ui.separator();
+                        egui::Grid::new("ribbon_operators_grid")
+                            .num_columns(4)
+                            .spacing([6.0, 6.0])
+                            .show(ui, |ui| {
+                                for (idx, item) in OPERATOR_PALETTE.iter().enumerate() {
+                                    let btn = egui::Button::new(format!(
+                                        "{}  {}",
+                                        item.glyph, item.label
+                                    ))
+                                    .min_size(Vec2::new(108.0, 24.0));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text(format!(
+                                            "{} (shortcut: {})",
+                                            item.label, item.shortcut
+                                        ))
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::InsertOperator(item.kind));
+                                        ui.close();
+                                    }
+                                    if (idx + 1) % 4 == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.menu_button("Symbols (α β π)", |ui| {
+                        ui.label(
+                            egui::RichText::new("Greek Letters (type Latin + Ctrl+G)").strong(),
+                        );
+                        ui.separator();
+                        egui::Grid::new("ribbon_greek_grid")
+                            .num_columns(8)
+                            .spacing([4.0, 4.0])
+                            .show(ui, |ui| {
+                                for (idx, item) in GREEK_PALETTE.iter().enumerate() {
+                                    let btn = egui::Button::new(item.glyph.to_string())
+                                        .min_size(Vec2::new(28.0, 24.0));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text(format!(
+                                            "{} — type '{}' then Ctrl+G",
+                                            item.name, item.latin_key
+                                        ))
+                                        .clicked()
+                                    {
+                                        ribbon_actions.push(RibbonAction::InsertGreek(item.glyph));
+                                        ui.close();
+                                    }
+                                    if (idx + 1) % 8 == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.menu_button("Units", |ui| {
+                        ui.label(egui::RichText::new("Engineering Units").strong());
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                for &category in UnitCategory::ALL {
+                                    ui.label(
+                                        egui::RichText::new(category.label())
+                                            .small()
+                                            .strong(),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        for item in UNIT_PALETTE
+                                            .iter()
+                                            .filter(|u| u.category == category)
+                                        {
+                                            if ui
+                                                .button(item.symbol)
+                                                .on_hover_text(format!(
+                                                    "{} ({})",
+                                                    item.label, item.symbol
+                                                ))
+                                                .clicked()
+                                            {
+                                                ribbon_actions
+                                                    .push(RibbonAction::InsertUnit(item.symbol));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                            });
+                    });
+                }
+                RibbonTab::Formatting => {
+                    ui.label("Number format:");
+                    for &style in NumberFormatStyle::ALL {
+                        let is_selected = number_format == style;
+                        if ui
+                            .selectable_label(is_selected, style.label())
+                            .on_hover_text(format!("Format numeric results as {}", style.label()))
+                            .clicked()
+                        {
+                            ribbon_actions.push(RibbonAction::SetNumberFormat(style));
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Precision:");
+                    if ui
+                        .add_enabled(precision > MIN_PRECISION, egui::Button::new("−"))
+                        .on_hover_text("Decrease display precision")
+                        .clicked()
+                    {
+                        ribbon_actions
+                            .push(RibbonAction::SetPrecision(precision.saturating_sub(1)));
+                    }
+                    ui.label(egui::RichText::new(format!("{precision}")).strong());
+                    if ui
+                        .add_enabled(precision < MAX_PRECISION, egui::Button::new("+"))
+                        .on_hover_text("Increase display precision")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::SetPrecision(precision + 1));
+                    }
+                    ui.separator();
+                    let mut simplify = simplify_units;
+                    if ui
+                        .checkbox(&mut simplify, "Simplify SI Units")
+                        .on_hover_text("Display derived SI symbols (N, J, W, Pa, …)")
+                        .changed()
+                    {
+                        ribbon_actions.push(RibbonAction::ToggleSimplifyUnits);
+                    }
+                    let mut unicode_exp = unicode_exponents;
+                    if ui
+                        .checkbox(&mut unicode_exp, "Unicode Exponents")
+                        .on_hover_text("Display unit exponents as superscripts (m², s⁻²)")
+                        .changed()
+                    {
+                        ribbon_actions.push(RibbonAction::ToggleUnicodeExponents);
+                    }
+                }
+                RibbonTab::Document => {
+                    if ui
+                        .add_enabled(current_page > 0, icon_button(Icon::PagePrev, "Prev page"))
+                        .on_hover_text("Previous page (PageUp)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::PrevPage);
+                    }
+                    ui.label(format!("Page {}/{}", current_page + 1, page_count));
+                    if ui
+                        .add_enabled(
+                            current_page + 1 < page_count,
+                            icon_button(Icon::PageNext, "Next page"),
+                        )
+                        .on_hover_text("Next page (PageDown)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::NextPage);
+                    }
+                    if ui
+                        .add(icon_button(Icon::PageAdd, "Add page"))
+                        .on_hover_text(
+                            "Add a page using the current page setup after the active page",
+                        )
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::AddPage);
+                    }
+                    if ui
+                        .add_enabled(page_count > 1, icon_button(Icon::PageRemove, "Remove page"))
+                        .on_hover_text("Remove the active page, keeping at least one page")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::RemovePage);
+                    }
+                    if ui
+                        .add(icon_button(Icon::PageSetup, "Page setup…"))
+                        .on_hover_text(format!(
+                            "Page size, orientation and margins (Ctrl/Cmd+Shift+P) · current: {page_setup_summary}"
+                        ))
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::OpenPageSetup);
+                    }
+                    ui.separator();
+                    let mut grid_on = show_grid;
+                    if ui
+                        .checkbox(&mut grid_on, "Grid")
+                        .on_hover_text("Toggle worksheet layout grid")
+                        .changed()
+                    {
+                        ribbon_actions.push(RibbonAction::ToggleShowGrid);
+                    }
+                    if ui
+                        .add(icon_button(Icon::Theme, &theme_label))
+                        .on_hover_text("Cycle appearance theme: System, Light, Dark")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::CycleTheme);
+                    }
+                    if ui
+                        .add(icon_button(Icon::Preferences, "Display…"))
+                        .on_hover_text("Theme and reduce-motion preferences (Ctrl/Cmd+,)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::OpenDisplaySettings);
                     }
                 }
             });
+
             if let Some(snapshot) = &recovery_first {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
@@ -2424,88 +2680,8 @@ impl MathcrabApp {
                 self.persist_preferences();
             }
         }
-        if open_clicked {
-            self.open_with_dialog();
-        }
-        if new_clicked {
-            self.new_blank();
-        }
-        if save_clicked {
-            self.save();
-        }
-        if save_as_clicked {
-            self.save_as_with_dialog();
-        }
-        if export_all_clicked {
-            self.export_pdf_with_dialog(PageSelection::AllPages);
-        }
-        if export_current_clicked {
-            self.export_current_page_with_dialog();
-        }
-        if print_open_clicked {
-            self.print_or_open_pdf(PageSelection::AllPages);
-        }
-        if zoom_out {
-            self.zoom_from_center(1.0 / 1.1);
-        }
-        if zoom_in {
-            self.zoom_from_center(1.1);
-        }
-        if zoom_reset {
-            self.model.view.reset();
-            self.sync_zoom_preference();
-        }
-        if theme_clicked {
-            self.preferences.theme = self.preferences.theme.next();
-            self.persist_preferences();
-            self.apply_theme(&ctx);
-            self.apply_display_preferences(&ctx);
-        }
-        if page_setup_clicked {
-            self.open_page_setup_dialog();
-        }
-        if display_clicked {
-            self.open_display_dialog();
-        }
-        if shortcuts_clicked {
-            self.open_shortcuts_dialog();
-        }
-        if about_clicked {
-            self.open_about_dialog();
-        }
-        if undo_clicked {
-            self.perform_undo();
-        }
-        if redo_clicked {
-            self.perform_redo();
-        }
-        if let Some(tool) = placement_clicked {
-            if self.placement == Some(tool) {
-                self.placement = None;
-            } else {
-                self.begin_placement(tool);
-            }
-        }
-        if duplicate_clicked {
-            self.duplicate_selected_region();
-        }
-        if delete_clicked {
-            self.delete_selected_region();
-        }
-        if prev_page_clicked {
-            self.prev_page();
-        }
-        if next_page_clicked {
-            self.next_page();
-        }
-        if add_page_clicked {
-            self.add_page_current();
-        }
-        if remove_page_clicked {
-            self.remove_current_page();
-        }
-        if let Some(template) = template_clicked {
-            self.perform_template(template);
+        for action in ribbon_actions {
+            self.handle_ribbon_action(action, &ctx);
         }
         self.sync_sheet_if_needed();
         self.update_window_title(&ctx);
@@ -2537,6 +2713,7 @@ impl MathcrabApp {
         let placement_status = self
             .placement
             .map(|tool| format!(" · {}", tool.placement_hint()));
+        let mut status_actions: Vec<RibbonAction> = Vec::new();
 
         egui::Panel::bottom("mathcrab_status").show(ui, |ui| {
             let status_palette = Palette::for_theme(ui.visuals().dark_mode);
@@ -2567,28 +2744,63 @@ impl MathcrabApp {
             ui.ctx()
                 .data_mut(|data| data.remove_temp::<u64>(status_banner_hash_id()));
             ui.horizontal(|ui| {
-                if let Some(region_id) = active_region {
-                    let response = ui.label(format!(
-                        "{document_name}{dirty_marker} · {region_count} region(s) · Editing region {region_id} (Esc to finish) · {page_status} · {eval_status} · {:.0}%",
-                        zoom * 100.0
-                    ));
-                    ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_live(egui::accesskit::Live::Polite);
-                    });
+                let status_text = if let Some(region_id) = active_region {
+                    format!(
+                        "{document_name}{dirty_marker} · {region_count} region(s) · Editing region {region_id} (Esc to finish) · {page_status} · {eval_status}"
+                    )
                 } else {
                     let selection = selected
                         .map_or_else(|| "No selection".to_string(), |id| format!("Region {id}"));
-                    let response = ui.label(format!(
-                        "{document_name}{dirty_marker} · {region_count} region(s) · {selection} · {page_status} · {eval_status} · {:.0}%{}",
-                        zoom * 100.0,
+                    format!(
+                        "{document_name}{dirty_marker} · {region_count} region(s) · {selection} · {page_status} · {eval_status}{}",
                         placement_status.as_deref().unwrap_or("")
-                    ));
-                    ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_live(egui::accesskit::Live::Polite);
-                    });
-                }
+                    )
+                };
+                let response = ui.label(status_text);
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_live(egui::accesskit::Live::Polite);
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(format!("{zoom_percent}%"))
+                        .on_hover_text("Reset zoom to 100% (Ctrl/Cmd+0)")
+                        .clicked()
+                    {
+                        status_actions.push(RibbonAction::ZoomReset);
+                    }
+                    if ui
+                        .add(icon_button(Icon::ZoomIn, "Zoom +"))
+                        .on_hover_text("Zoom in (Ctrl/Cmd+Plus)")
+                        .clicked()
+                    {
+                        status_actions.push(RibbonAction::ZoomIn);
+                    }
+                    let mut zoom_pct = (zoom * 100.0).clamp(25.0, 400.0);
+                    let slider = egui::Slider::new(&mut zoom_pct, 25.0..=400.0)
+                        .show_value(false)
+                        .fixed_decimals(0);
+                    ui.spacing_mut().slider_width = 96.0;
+                    if ui
+                        .add(slider)
+                        .on_hover_text("Zoom level (25%–400%)")
+                        .changed()
+                    {
+                        status_actions.push(RibbonAction::SetZoom(zoom_pct / 100.0));
+                    }
+                    if ui
+                        .add(icon_button(Icon::ZoomOut, "Zoom −"))
+                        .on_hover_text("Zoom out (Ctrl/Cmd+Minus)")
+                        .clicked()
+                    {
+                        status_actions.push(RibbonAction::ZoomOut);
+                    }
+                });
             });
         });
+        for action in status_actions {
+            self.handle_ribbon_action(action, &ctx);
+        }
         if dismiss_error {
             self.status_error = None;
         }
@@ -2600,6 +2812,255 @@ impl MathcrabApp {
             self.paint_canvas(ui);
         });
         self.show_dialogs(&ctx);
+    }
+
+    fn handle_ribbon_action(&mut self, action: RibbonAction, ctx: &egui::Context) {
+        match action {
+            RibbonAction::New => self.new_blank(),
+            RibbonAction::Open => {
+                self.open_with_dialog();
+            }
+            RibbonAction::Save => {
+                self.save();
+            }
+            RibbonAction::SaveAs => {
+                self.save_as_with_dialog();
+            }
+            RibbonAction::ExportPdfAll => {
+                self.export_pdf_with_dialog(PageSelection::AllPages);
+            }
+            RibbonAction::ExportPdfCurrent => {
+                self.export_current_page_with_dialog();
+            }
+            RibbonAction::PrintPdf => {
+                self.print_or_open_pdf(PageSelection::AllPages);
+            }
+            RibbonAction::Undo => {
+                self.perform_undo();
+            }
+            RibbonAction::Redo => {
+                self.perform_redo();
+            }
+            RibbonAction::InsertMath => {
+                if self.placement == Some(RegionTool::Math) {
+                    self.placement = None;
+                } else {
+                    self.begin_placement(RegionTool::Math);
+                }
+            }
+            RibbonAction::InsertTextBox => {
+                if self.placement == Some(RegionTool::Text) {
+                    self.placement = None;
+                } else {
+                    self.begin_placement(RegionTool::Text);
+                }
+            }
+            RibbonAction::InsertTextBlock => {
+                self.create_text_block_on_current_page();
+            }
+            RibbonAction::DuplicateRegion => {
+                self.duplicate_selected_region();
+            }
+            RibbonAction::DeleteRegion => {
+                self.delete_selected_region();
+            }
+            RibbonAction::InsertOperator(kind) => {
+                self.insert_ribbon_operator(kind);
+            }
+            RibbonAction::InsertGreek(glyph) => {
+                self.insert_ribbon_greek(glyph);
+            }
+            RibbonAction::InsertUnit(symbol) => {
+                self.insert_ribbon_unit(symbol);
+            }
+            RibbonAction::SetNumberFormat(style) => {
+                self.ribbon_state.number_format = style;
+                self.structure_revision = self.structure_revision.wrapping_add(1);
+            }
+            RibbonAction::SetPrecision(precision) => {
+                self.ribbon_state.set_precision(precision);
+                self.document.worksheet.settings.precision = self.ribbon_state.precision as u8;
+                self.structure_revision = self.structure_revision.wrapping_add(1);
+            }
+            RibbonAction::ToggleSimplifyUnits => {
+                self.ribbon_state.simplify_units = !self.ribbon_state.simplify_units;
+                self.structure_revision = self.structure_revision.wrapping_add(1);
+            }
+            RibbonAction::ToggleUnicodeExponents => {
+                self.ribbon_state.unicode_exponents = !self.ribbon_state.unicode_exponents;
+                self.structure_revision = self.structure_revision.wrapping_add(1);
+            }
+            RibbonAction::ToggleShowGrid => {
+                self.preferences.show_grid = !self.preferences.show_grid;
+                self.persist_preferences();
+            }
+            RibbonAction::AddPage => {
+                self.add_page_current();
+            }
+            RibbonAction::RemovePage => {
+                self.remove_current_page();
+            }
+            RibbonAction::PrevPage => {
+                self.prev_page();
+            }
+            RibbonAction::NextPage => {
+                self.next_page();
+            }
+            RibbonAction::OpenPageSetup => {
+                self.open_page_setup_dialog();
+            }
+            RibbonAction::OpenDisplaySettings => {
+                self.open_display_dialog();
+            }
+            RibbonAction::OpenShortcutsHelp => {
+                self.open_shortcuts_dialog();
+            }
+            RibbonAction::OpenAbout => {
+                self.open_about_dialog();
+            }
+            RibbonAction::ZoomIn => {
+                self.zoom_from_center(1.1);
+            }
+            RibbonAction::ZoomOut => {
+                self.zoom_from_center(1.0 / 1.1);
+            }
+            RibbonAction::ZoomReset => {
+                self.model.view.reset();
+                self.sync_zoom_preference();
+            }
+            RibbonAction::SetZoom(target) => {
+                let current = self.model.view.zoom().max(0.01);
+                let factor = (target / current).clamp(0.1, 16.0);
+                self.zoom_from_center(factor);
+            }
+            RibbonAction::CycleTheme => {
+                self.preferences.theme = self.preferences.theme.next();
+                self.persist_preferences();
+                self.apply_theme(ctx);
+                self.apply_display_preferences(ctx);
+            }
+            RibbonAction::RecalculateNow => {
+                self.force_recalculate();
+            }
+        }
+    }
+
+    fn ensure_active_math_region(&mut self) -> bool {
+        if self.active_math_editing() {
+            return true;
+        }
+        if self.editor.is_editing() {
+            return false;
+        }
+        self.create_region_on_current_page(RegionTool::Math)
+            .is_some()
+    }
+
+    fn insert_ribbon_operator(&mut self, kind: OperatorPaletteKind) {
+        if !self.ensure_active_math_region() {
+            return;
+        }
+        match kind {
+            OperatorPaletteKind::Define => {
+                self.apply_math_action(MathEditAction::InsertChar(':'));
+            }
+            OperatorPaletteKind::Evaluate => {
+                self.apply_math_action(MathEditAction::InsertChar('='));
+            }
+            OperatorPaletteKind::Fraction => {
+                self.apply_math_action(MathEditAction::InsertChar('/'));
+            }
+            OperatorPaletteKind::Power => {
+                self.apply_math_action(MathEditAction::InsertChar('^'));
+            }
+            OperatorPaletteKind::Sqrt => {
+                self.apply_math_action(MathEditAction::InsertChar('\\'));
+            }
+            OperatorPaletteKind::NthRoot => {
+                self.apply_math_action(MathEditAction::NthRoot);
+            }
+            OperatorPaletteKind::Abs => {
+                self.apply_math_action(MathEditAction::InsertChar('|'));
+            }
+            OperatorPaletteKind::Parens => {
+                self.apply_math_action(MathEditAction::InsertChar('('));
+            }
+            OperatorPaletteKind::Matrix => {
+                self.apply_math_action(MathEditAction::InsertMatrix { rows: 2, cols: 2 });
+            }
+            OperatorPaletteKind::Vector => {
+                self.apply_math_action(MathEditAction::InsertMatrix { rows: 3, cols: 1 });
+            }
+            OperatorPaletteKind::Index => {
+                self.apply_math_action(MathEditAction::InsertChar('['));
+            }
+            OperatorPaletteKind::Range => {
+                self.apply_math_action(MathEditAction::InsertChar(';'));
+            }
+            OperatorPaletteKind::Equal => {
+                self.apply_math_action(MathEditAction::InsertChar('='));
+            }
+            OperatorPaletteKind::NotEqual => {
+                self.apply_math_action(MathEditAction::InsertChar('!'));
+                self.apply_math_action(MathEditAction::InsertChar('='));
+            }
+            OperatorPaletteKind::LessEqual => {
+                self.apply_math_action(MathEditAction::InsertChar('<'));
+                self.apply_math_action(MathEditAction::InsertChar('='));
+            }
+            OperatorPaletteKind::GreaterEqual => {
+                self.apply_math_action(MathEditAction::InsertChar('>'));
+                self.apply_math_action(MathEditAction::InsertChar('='));
+            }
+        }
+    }
+
+    fn insert_ribbon_greek(&mut self, glyph: char) {
+        if self.active_math_editing() {
+            self.apply_math_action(MathEditAction::InsertChar(glyph));
+        } else if self.editor.is_editing() {
+            self.editor.insert_text(&glyph.to_string());
+            if self.editor.dirty() {
+                self.document.mark_dirty();
+            }
+        } else if self.ensure_active_math_region() {
+            self.apply_math_action(MathEditAction::InsertChar(glyph));
+        }
+    }
+
+    fn insert_ribbon_unit(&mut self, symbol: &str) {
+        if self.active_math_editing() {
+            let needs_mul = self.struct_editor.as_ref().is_some_and(|(_, se)| {
+                let in_unit_slot = se
+                    .cursor()
+                    .path
+                    .0
+                    .first()
+                    .is_some_and(|s| matches!(s, PathStep::StmtEvalUnit));
+                if in_unit_slot {
+                    return false;
+                }
+                matches!(
+                    se.node_at(&se.cursor().path),
+                    Some(MathEditNode::Token(t)) if !t.trim().is_empty()
+                )
+            });
+            if needs_mul {
+                self.apply_math_action(MathEditAction::InsertChar('*'));
+            }
+            for ch in symbol.chars() {
+                self.apply_math_action(MathEditAction::InsertChar(ch));
+            }
+        } else if self.editor.is_editing() {
+            self.editor.insert_text(symbol);
+            if self.editor.dirty() {
+                self.document.mark_dirty();
+            }
+        } else if self.ensure_active_math_region() {
+            for ch in symbol.chars() {
+                self.apply_math_action(MathEditAction::InsertChar(ch));
+            }
+        }
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
@@ -3629,6 +4090,15 @@ impl MathcrabApp {
             return;
         }
         self.last_canvas_size = canvas_rect.size();
+        let widest_page_width = self
+            .sheet
+            .pages
+            .iter()
+            .map(|p| p.width)
+            .fold(0.0_f32, f32::max);
+        self.model
+            .view
+            .center_horizontally(canvas_rect.width(), widest_page_width);
         let canvas_summary = self.accessible_summary();
         response.widget_info(|| {
             let mut info = egui::WidgetInfo::new(egui::accesskit::Role::Canvas);
@@ -3665,12 +4135,21 @@ impl MathcrabApp {
         });
         if key_zoom_in {
             self.zoom_from_center(1.1);
+            self.model
+                .view
+                .center_horizontally(canvas_rect.width(), widest_page_width);
         }
         if key_zoom_out {
             self.zoom_from_center(1.0 / 1.1);
+            self.model
+                .view
+                .center_horizontally(canvas_rect.width(), widest_page_width);
         }
         if key_zoom_reset {
             self.model.view.reset();
+            self.model
+                .view
+                .center_horizontally(canvas_rect.width(), widest_page_width);
             self.sync_zoom_preference();
         }
 
@@ -3717,9 +4196,15 @@ impl MathcrabApp {
             };
             if (zoom_delta - 1.0).abs() > 1e-4 {
                 self.model.view.zoom_at(anchor, zoom_delta);
+                self.model
+                    .view
+                    .center_horizontally(canvas_rect.width(), widest_page_width);
                 self.sync_zoom_preference();
             } else if scroll_delta != Vec2::ZERO {
                 self.model.view.pan_by(scroll_delta.x, scroll_delta.y);
+                self.model
+                    .view
+                    .center_horizontally(canvas_rect.width(), widest_page_width);
             }
         }
 
@@ -3981,8 +4466,18 @@ impl MathcrabApp {
                                 y: doc_point.y - content_origin.y,
                             };
                             let style = LayoutStyle::new(MATH_FONT_SIZE);
+                            let eval_text = match &region.kind {
+                                RegionDisplayKind::Math { outcome, .. } => {
+                                    self.active_eval_embedded_text(region_id, outcome.as_ref())
+                                }
+                                RegionDisplayKind::Text { .. } => None,
+                            };
                             if let Some((_, se)) = &mut self.struct_editor {
-                                let (_, slot_map) = se.to_layout_box(&style, &shaper);
+                                let (_, slot_map) = se.to_layout_box_with_eval(
+                                    &style,
+                                    &shaper,
+                                    eval_text.as_deref(),
+                                );
                                 se.place_cursor_at_point(local, &slot_map, &shaper);
                             }
                         }
@@ -4046,22 +4541,22 @@ impl MathcrabApp {
             }
             painter.add(
                 egui::Shadow {
-                    offset: [0, 2],
-                    blur: 10,
+                    offset: [0, 3],
+                    blur: 14,
                     spread: 0,
                     color: palette.page_shadow,
                 }
-                .as_shape(screen, 1.0),
+                .as_shape(screen, 2.0),
             );
-            painter.rect_filled(screen, 1.0, palette.page);
+            painter.rect_filled(screen, 2.0, palette.page);
+            let margins = self.preferences.page_setup.margins.sanitized();
+            let content = DocRect::new(
+                page.origin.x + margins.left,
+                page.origin.y + margins.top,
+                (page.width - margins.left - margins.right).max(0.0),
+                (page.height - margins.top - margins.bottom).max(0.0),
+            );
             if self.preferences.show_grid {
-                let margins = self.preferences.page_setup.margins.sanitized();
-                let content = DocRect::new(
-                    page.origin.x + margins.left,
-                    page.origin.y + margins.top,
-                    (page.width - margins.left - margins.right).max(0.0),
-                    (page.height - margins.top - margins.bottom).max(0.0),
-                );
                 paint_page_grid(
                     &painter.with_clip_rect(screen.intersect(canvas_rect)),
                     &self.model.view,
@@ -4071,9 +4566,19 @@ impl MathcrabApp {
                     palette,
                 );
             }
+            // Subtle Mathcad-style page margin frame.
+            let margin_screen = doc_rect_to_screen(&self.model.view, content, canvas_min);
+            if margin_screen.width() > 2.0 && margin_screen.height() > 2.0 {
+                painter.rect_stroke(
+                    margin_screen,
+                    0.0,
+                    Stroke::new(1.0, palette.grid_major),
+                    StrokeKind::Inside,
+                );
+            }
             painter.rect_stroke(
                 screen,
-                1.0,
+                2.0,
                 Stroke::new(1.0, palette.page_border),
                 StrokeKind::Inside,
             );
@@ -4311,18 +4816,61 @@ impl MathcrabApp {
         }
     }
 
+    /// When editing an `Evaluate` region in [`StructEditor`], return the inline
+    /// result string to embed directly between `=` and the trailing `unit_slot`
+    /// so the unit conversion placeholder sits cleanly to the right of the
+    /// evaluated value with zero overlap.
+    fn active_eval_embedded_text(
+        &self,
+        region_id: u64,
+        outcome: Option<&crate::domain::EvalOutcome>,
+    ) -> Option<String> {
+        let (active_id, se) = self.struct_editor.as_ref()?;
+        if *active_id != region_id || self.editor.active_region() != Some(region_id) {
+            return None;
+        }
+        if !matches!(se.stmt(), MathEditStmt::Evaluate { .. }) {
+            return None;
+        }
+        let outcome = outcome?;
+        if outcome.placement() != ResultPlacement::Inline {
+            return None;
+        }
+        let raw = outcome.sheet_text();
+        let val_str = raw.strip_prefix("= ").unwrap_or(&raw).trim();
+        if let Some(unit) = se.unit_slot_source() {
+            let unit = unit.trim();
+            if !unit.is_empty() {
+                let suffix = format!(" {unit}");
+                if let Some(stripped) = val_str.strip_suffix(&suffix) {
+                    return Some(stripped.to_string());
+                }
+            }
+        }
+        Some(val_str.to_string())
+    }
+
     fn math_region_live_layout(
         &self,
         region: &RegionDisplay,
         shaper: &EguiShaper<'_>,
-    ) -> Option<(mathcrab_render::LayoutBox, Option<SlotMap>)> {
+        defined_names: &HashSet<String>,
+    ) -> Option<(mathcrab_render::LayoutBox, Option<SlotMap>, bool)> {
         let style = LayoutStyle::new(MATH_FONT_SIZE);
         if let Some((active_id, se)) = &self.struct_editor
             && *active_id == region.id
             && self.editor.active_region() == Some(region.id)
         {
-            let (layout_box, slot_map) = se.to_layout_box(&style, shaper);
-            return Some((layout_box, Some(slot_map)));
+            let eval_text = match &region.kind {
+                RegionDisplayKind::Math { outcome, .. } => {
+                    self.active_eval_embedded_text(region.id, outcome.as_ref())
+                }
+                RegionDisplayKind::Text { .. } => None,
+            };
+            let embedded = eval_text.is_some();
+            let (layout_box, slot_map) =
+                se.to_layout_box_with_eval(&style, shaper, eval_text.as_deref());
+            return Some((layout_box, Some(slot_map), embedded));
         }
         let stmt = match self.editor.region_parse_state(region.id) {
             Some(ParseState::Valid(stmt)) => Some(stmt),
@@ -4337,9 +4885,10 @@ impl MathcrabApp {
                     mathcrab_document::RegionKind::Text(_) => None,
                 }),
         }?;
-        let opts = LayoutOptions::with_unit_predicate(&is_unit_symbol);
+        let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
+        let opts = LayoutOptions::with_unit_predicate(&unit_pred);
         let layout_box = layout_statement_with_options(stmt, &style, shaper, opts);
-        Some((layout_box, None))
+        Some((layout_box, None, false))
     }
 
     fn inline_result_text(&self, region_id: u64, outcome: &crate::domain::EvalOutcome) -> String {
@@ -4368,7 +4917,10 @@ impl MathcrabApp {
         else {
             return self.sheet.region_rect(region);
         };
-        let Some((layout_box, _)) = self.math_region_live_layout(region, shaper) else {
+        let defined = self.defined_names_up_to(region.id);
+        let Some((layout_box, _, eval_embedded)) =
+            self.math_region_live_layout(region, shaper, &defined)
+        else {
             return self.sheet.region_rect(region);
         };
         let is_active_struct = self
@@ -4387,9 +4939,11 @@ impl MathcrabApp {
         if let Some(outcome) = outcome {
             match outcome.placement() {
                 ResultPlacement::Inline => {
-                    let result_text = self.inline_result_text(region.id, outcome);
-                    let result_w = shaper.measure_width(&result_text, MATH_FONT_SIZE);
-                    content_w = content_w.max(layout_box.width().0 + RESULT_GAP + result_w);
+                    if !eval_embedded {
+                        let result_text = self.inline_result_text(region.id, outcome);
+                        let result_w = shaper.measure_width(&result_text, MATH_FONT_SIZE);
+                        content_w = content_w.max(layout_box.width().0 + RESULT_GAP + result_w);
+                    }
                     content_h = content_h.max(baseline + MATH_FONT_SIZE * 0.25);
                 }
                 ResultPlacement::Below => {
@@ -4450,9 +5004,11 @@ impl MathcrabApp {
                 let suppress_parse_error =
                     active_struct.is_some_and(StructEditor::has_placeholders);
 
-                let (expr_width, expr_height, expr_baseline, slot_map) =
-                    if let Some((layout_box, slot_map)) =
-                        self.math_region_live_layout(region, shaper)
+                let defined_names = self.defined_names_up_to(region.id);
+                let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
+                let (expr_width, expr_height, expr_baseline, slot_map, eval_embedded) =
+                    if let Some((layout_box, slot_map, eval_embedded)) =
+                        self.math_region_live_layout(region, shaper, &defined_names)
                     {
                         // Paint structural selection highlight behind the selected sub-expression.
                         if let (Some(se), Some(smap)) = (active_struct, &slot_map)
@@ -4481,12 +5037,14 @@ impl MathcrabApp {
                             &ops,
                             palette,
                             override_color,
+                            &unit_pred,
                         );
                         (
                             layout_box.width().0.max(0.0),
                             layout_box.height().0.max(MATH_FONT_SIZE),
                             layout_box.baseline().0.max(MATH_FONT_SIZE * 0.8),
                             slot_map,
+                            eval_embedded,
                         )
                     } else {
                         let ops = math_layout_to_draw_ops(layout, &style, content_origin);
@@ -4502,12 +5060,14 @@ impl MathcrabApp {
                             &ops,
                             palette,
                             override_color,
+                            &unit_pred,
                         );
                         (
                             layout.content_width(&style),
                             layout.content_height().max(MATH_FONT_SIZE),
                             layout.baseline().max(MATH_FONT_SIZE * 0.8),
                             None,
+                            false,
                         )
                     };
 
@@ -4591,27 +5151,30 @@ impl MathcrabApp {
                     };
                     match outcome.placement() {
                         ResultPlacement::Inline => {
-                            let result_text = self.inline_result_text(region.id, outcome);
-                            let run = DrawOp::TextRun {
-                                origin: Point {
-                                    x: content_origin.x + expr_width + RESULT_GAP,
-                                    y: content_origin.y + expr_baseline - MATH_FONT_SIZE * 0.8,
-                                },
-                                baseline: content_origin.y + expr_baseline,
-                                text: result_text,
-                                font_size: MATH_FONT_SIZE,
-                                italic: false,
-                                bold: false,
-                                source: None,
-                            };
-                            paint_draw_ops(
-                                painter,
-                                canvas_min,
-                                &self.model.view,
-                                &[run],
-                                palette,
-                                Some(color),
-                            );
+                            if !eval_embedded {
+                                let result_text = self.inline_result_text(region.id, outcome);
+                                let run = DrawOp::TextRun {
+                                    origin: Point {
+                                        x: content_origin.x + expr_width + RESULT_GAP,
+                                        y: content_origin.y + expr_baseline - MATH_FONT_SIZE * 0.8,
+                                    },
+                                    baseline: content_origin.y + expr_baseline,
+                                    text: result_text,
+                                    font_size: MATH_FONT_SIZE,
+                                    italic: false,
+                                    bold: false,
+                                    source: None,
+                                };
+                                paint_draw_ops(
+                                    painter,
+                                    canvas_min,
+                                    &self.model.view,
+                                    &[run],
+                                    palette,
+                                    Some(color),
+                                    &unit_pred,
+                                );
+                            }
                         }
                         ResultPlacement::Below => {
                             if !suppress_parse_error {
@@ -4634,6 +5197,7 @@ impl MathcrabApp {
                                     &[run],
                                     palette,
                                     Some(color),
+                                    &unit_pred,
                                 );
                             }
                         }
@@ -5019,10 +5583,10 @@ impl Palette {
                 page_shadow: Color32::from_black_alpha(110),
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 30),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 58),
-                unit_ink: Color32::from_rgb(0x6a, 0xa6, 0xf8),
-                active_math_border: Color32::from_rgb(0x6a, 0xa6, 0xf8),
-                struct_selection_fill: Color32::from_rgba_unmultiplied(0x6a, 0xa6, 0xf8, 56),
-                placeholder_border: Color32::from_rgb(0x6a, 0xa6, 0xf8),
+                unit_ink: Color32::from_rgb(0x1a, 0x5f, 0xb4),
+                active_math_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
+                struct_selection_fill: Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 42),
+                placeholder_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
             }
         } else {
             Self {
@@ -5251,6 +5815,7 @@ fn paint_draw_ops(
     ops: &[DrawOp],
     palette: Palette,
     override_color: Option<Color32>,
+    is_unit: &dyn Fn(&str) -> bool,
 ) {
     let zoom = view.zoom();
     let stroke_ink = override_color.unwrap_or(palette.ink);
@@ -5278,9 +5843,7 @@ fn paint_draw_ops(
                     canvas_min,
                 )
                 .y;
-                let role = op
-                    .text_role(Some(&is_unit_symbol))
-                    .unwrap_or(TextRole::Operator);
+                let role = op.text_role(Some(is_unit)).unwrap_or(TextRole::Operator);
                 if role == TextRole::Placeholder {
                     let side = (size * 0.62).max(5.0);
                     let rect = egui::Rect::from_min_size(

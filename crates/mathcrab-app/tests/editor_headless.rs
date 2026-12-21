@@ -341,12 +341,14 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     harness.run();
     assert_eq!(harness.state().editing_region(), None);
 
-    // Template button wraps selection in a 2D sqrt radical and evaluates live.
+    // Operators palette button wraps selection in a 2D sqrt radical and evaluates live.
     select_and_edit(&mut harness, "Math region 4:");
     assert_eq!(harness.state().editor().active_source(), Some("(x^2)"));
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.run();
-    harness.get_by_label_contains("Sqrt").click();
+    harness.get_by_label("Operators").click();
+    harness.run();
+    harness.get_by_label_contains("Square Root").click();
     harness.run();
     assert_eq!(
         harness.state().editor().active_source(),
