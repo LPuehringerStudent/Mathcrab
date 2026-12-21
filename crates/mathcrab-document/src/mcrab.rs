@@ -2699,6 +2699,18 @@ impl CanonicalWriter {
                 )?;
                 self.out.push('\n');
             }
+            Expr::Derivative { .. }
+            | Expr::PartialDerivative { .. }
+            | Expr::Integral { .. }
+            | Expr::Summation { .. }
+            | Expr::Product { .. }
+            | Expr::Gradient { .. }
+            | Expr::Limit { .. } => {
+                return Err(validation(
+                    path,
+                    "calculus expressions are not supported by the .mcrab serializer",
+                ));
+            }
         }
         self.push_indent(indent);
         self.out.push('}');

@@ -158,6 +158,89 @@ fn render_expr(expr: &Expr) -> String {
             let parts: Vec<String> = indices.iter().map(render_expr).collect();
             format!("{}[{}]", render_expr(target), parts.join(", "))
         }
+        Expr::Derivative { var, order, body } => {
+            if *order == 1 {
+                format!("d/d{var}({})", render_expr(body))
+            } else {
+                format!("d^{order}/d{var}^{order}({})", render_expr(body))
+            }
+        }
+        Expr::PartialDerivative { var, order, body } => {
+            if *order == 1 {
+                format!("∂/∂{var}({})", render_expr(body))
+            } else {
+                format!("∂^{order}/∂{var}^{order}({})", render_expr(body))
+            }
+        }
+        Expr::Integral {
+            var,
+            lower,
+            upper,
+            body,
+            algorithm,
+        } => {
+            let algorithm = match algorithm {
+                mathcrab_core::IntegrationAlgorithm::AdaptiveGaussKronrod => "gauss-kronrod",
+                mathcrab_core::IntegrationAlgorithm::Romberg => "romberg",
+            };
+            format!(
+                "integral({}; {var} = {} .. {}, {algorithm})",
+                render_expr(body),
+                render_bound(lower),
+                render_bound(upper)
+            )
+        }
+        Expr::Summation { var, domain, body } => {
+            format!(
+                "sum({}; {var} in {})",
+                render_expr(body),
+                render_domain(domain)
+            )
+        }
+        Expr::Product { var, domain, body } => {
+            format!(
+                "product({}; {var} in {})",
+                render_expr(body),
+                render_domain(domain)
+            )
+        }
+        Expr::Gradient { vars, body } => {
+            format!("grad({}; {})", render_expr(body), vars.join(", "))
+        }
+        Expr::Limit {
+            var,
+            target,
+            direction,
+            body,
+        } => {
+            let direction = match direction {
+                mathcrab_core::LimitDirection::Left => "left",
+                mathcrab_core::LimitDirection::Right => "right",
+                mathcrab_core::LimitDirection::TwoSided => "two-sided",
+            };
+            format!(
+                "limit({}; {var} -> {}, {direction})",
+                render_expr(body),
+                render_bound(target)
+            )
+        }
+    }
+}
+
+fn render_bound(bound: &mathcrab_core::CalculusBound) -> String {
+    match bound {
+        mathcrab_core::CalculusBound::Finite(expr) => render_expr(expr),
+        mathcrab_core::CalculusBound::NegInfinity => "-inf".to_string(),
+        mathcrab_core::CalculusBound::PosInfinity => "+inf".to_string(),
+    }
+}
+
+fn render_domain(domain: &mathcrab_core::IterationDomain) -> String {
+    match domain {
+        mathcrab_core::IterationDomain::Integer { lower, upper } => {
+            format!("{}..={}", render_expr(lower), render_expr(upper))
+        }
+        mathcrab_core::IterationDomain::Range(expr) => render_expr(expr),
     }
 }
 

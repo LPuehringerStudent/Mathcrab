@@ -6,7 +6,13 @@ use std::sync::Arc;
 
 use mathcrab_units::{Dimension, Quantity, UnitError, UnitScale, lookup_unit_info};
 
-use crate::ast::{BinOp, Expr, LogicalOp, Statement, is_reserved_name, is_valid_identifier};
+use crate::ast::{
+    BinOp, CalculusBound, Expr, IntegrationAlgorithm, IterationDomain, LimitDirection, LogicalOp,
+    Statement, is_reserved_name, is_valid_identifier,
+};
+use crate::calculus::{
+    self, CalculusError, DEFAULT_TOLERANCE, IntegralEndpoint, MAX_DERIVATIVE_ORDER, MAX_ITERATIONS,
+};
 pub use crate::error::{EvalError, ValueError};
 use crate::linalg::{self, MatrixNorm};
 use crate::numeric::{
@@ -31,12 +37,29 @@ struct CallFrame {
     params: HashMap<String, Value>,
 }
 
-/// Evaluation context carrying the active function frame and call depth.
+/// Active local variable binding pushed by calculus operators.
+#[derive(Debug, Clone)]
+struct BindingFrame {
+    name: String,
+    value: Value,
+}
+
+/// Variable binding metadata for one numerical calculus sample.
+#[derive(Debug, Clone)]
+struct CalculusSample<'a> {
+    var: &'a str,
+    dim: Dimension,
+    display: Option<String>,
+}
+
+/// Evaluation context carrying the active function frame, call depth, and
+/// local calculus bindings.
 #[derive(Clone, Copy, Default)]
 struct EvalContext<'a> {
     frame: Option<&'a CallFrame>,
     depth: usize,
     vectorized: bool,
+    bindings: &'a [BindingFrame],
 }
 
 impl EvalContext<'_> {
@@ -49,6 +72,7 @@ impl EvalContext<'_> {
             frame: self.frame,
             depth: self.depth,
             vectorized: false,
+            bindings: self.bindings,
         }
     }
 
@@ -57,6 +81,7 @@ impl EvalContext<'_> {
             frame: self.frame,
             depth: self.depth,
             vectorized: true,
+            bindings: self.bindings,
         }
     }
 }
@@ -151,6 +176,32 @@ impl Environment {
             Expr::Matrix { rows, cols, data } => self.eval_matrix(*rows, *cols, data, ctx),
             Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end, ctx),
             Expr::Index { target, indices } => self.eval_index(target, indices, ctx),
+            Expr::Derivative { var, order, body } => {
+                map_calculus(self.eval_derivative(var, *order, body, ctx))
+            }
+            Expr::PartialDerivative { var, order, body } => {
+                map_calculus(self.eval_derivative(var, *order, body, ctx))
+            }
+            Expr::Integral {
+                var,
+                lower,
+                upper,
+                body,
+                algorithm,
+            } => map_calculus(self.eval_integral(var, lower, upper, body, *algorithm, ctx)),
+            Expr::Summation { var, domain, body } => {
+                map_calculus(self.eval_iteration(var, domain, body, false, ctx))
+            }
+            Expr::Product { var, domain, body } => {
+                map_calculus(self.eval_iteration(var, domain, body, true, ctx))
+            }
+            Expr::Gradient { vars, body } => map_calculus(self.eval_gradient(vars, body, ctx)),
+            Expr::Limit {
+                var,
+                target,
+                direction,
+                body,
+            } => map_calculus(self.eval_limit(var, target, *direction, body, ctx)),
         }
     }
 
@@ -209,6 +260,13 @@ impl Environment {
             },
             Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end, ctx),
             Expr::Index { target, indices } => self.eval_index(target, indices, ctx),
+            Expr::Derivative { .. }
+            | Expr::PartialDerivative { .. }
+            | Expr::Integral { .. }
+            | Expr::Summation { .. }
+            | Expr::Product { .. }
+            | Expr::Gradient { .. }
+            | Expr::Limit { .. } => self.eval_in(expr, &ctx.scalar()),
         }
     }
 
@@ -332,6 +390,9 @@ impl Environment {
     }
 
     fn lookup_ident(&self, name: &str, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        if let Some(value) = binding_value(name, ctx) {
+            return Ok(value.clone());
+        }
         if let Some(value) = lookup_scoped(name, ctx) {
             return Ok(value);
         }
@@ -673,6 +734,7 @@ impl Environment {
             frame: Some(&frame),
             depth: ctx.depth + 1,
             vectorized: false,
+            bindings: &[],
         };
         self.eval_in(&body, &inner)
     }
@@ -898,6 +960,611 @@ impl Environment {
                 &scalar_ctx,
             )
         })
+    }
+}
+
+impl Environment {
+    fn calculus_tolerance(&self) -> Result<f64, CalculusError> {
+        match self.vars.get("TOL") {
+            None => Ok(DEFAULT_TOLERANCE),
+            Some(Value::Number(Number::Real(tol)))
+                if tol.is_finite() && *tol > 0.0 && *tol < 1.0 =>
+            {
+                Ok(*tol)
+            }
+            Some(_) => Err(CalculusError::ValueError(ValueError::InvalidArgument(
+                "TOL must be a dimensionless real number in (0, 1)".into(),
+            ))),
+        }
+    }
+
+    fn lookup_bound_variable(&self, name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
+        if let Some(value) = binding_value(name, ctx) {
+            return Some(value.clone());
+        }
+        if let Some(value) = lookup_scoped(name, ctx) {
+            return Some(value);
+        }
+        if ctx.frame.is_none() {
+            self.vars.get(name).cloned()
+        } else {
+            None
+        }
+    }
+
+    fn eval_bound_body(
+        &self,
+        body: &Expr,
+        ctx: &EvalContext<'_>,
+        var: &str,
+        value: Value,
+    ) -> Result<Value, CalculusError> {
+        let mut bindings = Vec::with_capacity(ctx.bindings.len() + 1);
+        bindings.extend_from_slice(ctx.bindings);
+        bindings.push(BindingFrame {
+            name: var.to_string(),
+            value,
+        });
+        let inner = EvalContext {
+            bindings: &bindings,
+            ..*ctx
+        };
+        self.eval_in(body, &inner)
+            .map_err(CalculusError::ValueError)
+    }
+
+    fn eval_body_sample(
+        &self,
+        body: &Expr,
+        ctx: &EvalContext<'_>,
+        sample: &CalculusSample<'_>,
+        x: f64,
+        body_dim: &mut Option<Dimension>,
+    ) -> Result<Number, CalculusError> {
+        let number = Number::real(x).map_err(CalculusError::ValueError)?;
+        let value = Value::quantity(number, sample.dim, sample.display.clone())
+            .map_err(CalculusError::ValueError)?;
+        let result = self.eval_bound_body(body, ctx, sample.var, value)?;
+        let (number, observed) = scalar_from_value(&result)?;
+        match *body_dim {
+            None => *body_dim = Some(observed),
+            Some(existing) if existing != observed => {
+                return Err(CalculusError::ValueError(ValueError::DimensionMismatch));
+            }
+            Some(_) => {}
+        }
+        Ok(number)
+    }
+
+    fn eval_calculus_bound(
+        &self,
+        bound: &CalculusBound,
+        ctx: &EvalContext<'_>,
+    ) -> Result<EvaluatedBound, CalculusError> {
+        match bound {
+            CalculusBound::NegInfinity => Ok(EvaluatedBound::NegInfinity),
+            CalculusBound::PosInfinity => Ok(EvaluatedBound::PosInfinity),
+            CalculusBound::Finite(expr) => {
+                let value = self.eval_in(expr, ctx).map_err(CalculusError::ValueError)?;
+                if value.is_error() || value.is_undefined() {
+                    return Err(CalculusError::Sentinel(value));
+                }
+                let endpoint = real_endpoint(&value).map_err(CalculusError::ValueError)?;
+                Ok(EvaluatedBound::Finite(endpoint))
+            }
+        }
+    }
+
+    fn eval_derivative(
+        &self,
+        var: &str,
+        order: u8,
+        body: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, CalculusError> {
+        validate_calculus_variable(var)?;
+        if !(1..=MAX_DERIVATIVE_ORDER).contains(&order) {
+            return Err(CalculusError::ValueError(ValueError::InvalidArgument(
+                format!("derivative order must be between 1 and {MAX_DERIVATIVE_ORDER}"),
+            )));
+        }
+        let var_value = self.lookup_bound_variable(var, ctx).ok_or_else(|| {
+            CalculusError::ValueError(ValueError::UndefinedVariable(var.to_string()))
+        })?;
+        if var_value.is_error() || var_value.is_undefined() {
+            return Err(CalculusError::Sentinel(var_value));
+        }
+        let center = real_endpoint(&var_value).map_err(CalculusError::ValueError)?;
+        let tol = self.calculus_tolerance()?;
+        let var_dim = center.dim;
+        let sample_spec = CalculusSample {
+            var,
+            dim: var_dim,
+            display: center.display,
+        };
+        let mut body_dim: Option<Dimension> = None;
+        let result = {
+            let mut sample =
+                |x: f64| self.eval_body_sample(body, ctx, &sample_spec, x, &mut body_dim);
+            calculus::derivative(&mut sample, center.si, order, tol)?
+        };
+        let body_dim = body_dim.ok_or_else(|| {
+            CalculusError::ValueError(ValueError::InvalidArgument(
+                "derivative body produced no samples".into(),
+            ))
+        })?;
+        let order_i8 = i8::try_from(order).map_err(|_| {
+            CalculusError::ValueError(ValueError::InvalidArgument(
+                "derivative order out of range".into(),
+            ))
+        })?;
+        let divisor = var_dim
+            .checked_powi(order_i8)
+            .ok_or(ValueError::DimensionOverflow)?;
+        let result_dim = body_dim
+            .checked_div(divisor)
+            .ok_or(ValueError::DimensionOverflow)?;
+        Value::quantity(result, result_dim, None).map_err(CalculusError::ValueError)
+    }
+
+    fn eval_gradient(
+        &self,
+        vars: &[String],
+        body: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, CalculusError> {
+        if vars.is_empty() {
+            return Err(CalculusError::ValueError(ValueError::InvalidArgument(
+                "gradient requires at least one variable".into(),
+            )));
+        }
+        let mut seen = HashSet::with_capacity(vars.len());
+        for var in vars {
+            validate_calculus_variable(var)?;
+            if !seen.insert(var.as_str()) {
+                return Err(CalculusError::ValueError(ValueError::InvalidArgument(
+                    format!("duplicate gradient variable: {var}"),
+                )));
+            }
+        }
+        let mut components = Vec::with_capacity(vars.len());
+        for var in vars {
+            components.push(self.eval_derivative(var, 1, body, ctx)?);
+        }
+        Value::vector(components).map_err(CalculusError::ValueError)
+    }
+
+    fn eval_integral(
+        &self,
+        var: &str,
+        lower: &CalculusBound,
+        upper: &CalculusBound,
+        body: &Expr,
+        algorithm: IntegrationAlgorithm,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, CalculusError> {
+        validate_calculus_variable(var)?;
+        let lower_bound = self.eval_calculus_bound(lower, ctx)?;
+        let upper_bound = self.eval_calculus_bound(upper, ctx)?;
+        let var_env = self.optional_variable_endpoint(var, ctx)?;
+
+        let mut resolved_dim = Dimension::DIMENSIONLESS;
+        let mut resolved_display: Option<String> = None;
+        if let Some(endpoint) = &var_env {
+            merge_dimension(
+                &mut resolved_dim,
+                &mut resolved_display,
+                endpoint.dim,
+                endpoint.display.clone(),
+            )?;
+        }
+        if let EvaluatedBound::Finite(endpoint) = &lower_bound {
+            merge_dimension(
+                &mut resolved_dim,
+                &mut resolved_display,
+                endpoint.dim,
+                endpoint.display.clone(),
+            )?;
+        }
+        if let EvaluatedBound::Finite(endpoint) = &upper_bound {
+            merge_dimension(
+                &mut resolved_dim,
+                &mut resolved_display,
+                endpoint.dim,
+                endpoint.display.clone(),
+            )?;
+        }
+        let lower_endpoint = integral_endpoint(&lower_bound, resolved_dim)?;
+        let upper_endpoint = integral_endpoint(&upper_bound, resolved_dim)?;
+        let tol = self.calculus_tolerance()?;
+        let sample_spec = CalculusSample {
+            var,
+            dim: resolved_dim,
+            display: resolved_display,
+        };
+        let mut body_dim: Option<Dimension> = None;
+        let result = {
+            let mut sample =
+                |x: f64| self.eval_body_sample(body, ctx, &sample_spec, x, &mut body_dim);
+            calculus::integrate(&mut sample, lower_endpoint, upper_endpoint, algorithm, tol)?
+        };
+        if body_dim.is_none() {
+            let probe = match (lower_endpoint, upper_endpoint) {
+                (IntegralEndpoint::Finite(a), _) => a,
+                (_, IntegralEndpoint::Finite(b)) => b,
+                _ => 0.0,
+            };
+            let _ = self.eval_body_sample(body, ctx, &sample_spec, probe, &mut body_dim)?;
+        }
+        let body_dim = body_dim.ok_or_else(|| {
+            CalculusError::ValueError(ValueError::InvalidArgument(
+                "integrand produced no samples".into(),
+            ))
+        })?;
+        let result_dim = body_dim
+            .checked_mul(resolved_dim)
+            .ok_or(ValueError::DimensionOverflow)?;
+        Value::quantity(result, result_dim, None).map_err(CalculusError::ValueError)
+    }
+
+    fn eval_iteration(
+        &self,
+        var: &str,
+        domain: &IterationDomain,
+        body: &Expr,
+        product: bool,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, CalculusError> {
+        validate_calculus_variable(var)?;
+        let mut accumulator: Option<Value> = None;
+        match domain {
+            IterationDomain::Integer { lower, upper } => {
+                let lower_value = self
+                    .eval_in(lower, ctx)
+                    .map_err(CalculusError::ValueError)?;
+                let upper_value = self
+                    .eval_in(upper, ctx)
+                    .map_err(CalculusError::ValueError)?;
+                let lower_int = integer_bound(&lower_value, "lower")?;
+                let upper_int = integer_bound(&upper_value, "upper")?;
+                if lower_int <= upper_int {
+                    let count = i128::from(upper_int) - i128::from(lower_int) + 1;
+                    if count > MAX_ITERATIONS as i128 {
+                        return Err(CalculusError::ValueError(
+                            ValueError::IterationLimitExceeded {
+                                limit: MAX_ITERATIONS,
+                            },
+                        ));
+                    }
+                    for offset in 0..count as usize {
+                        let index = lower_int + offset as i64;
+                        let bound = Value::Number(
+                            Number::real(index as f64).map_err(CalculusError::ValueError)?,
+                        );
+                        let term = self.eval_bound_body(body, ctx, var, bound)?;
+                        accumulator = accumulate_iteration(accumulator, term, product)?;
+                    }
+                }
+            }
+            IterationDomain::Range(domain_expr) => {
+                let domain_value = self
+                    .eval_in(domain_expr, ctx)
+                    .map_err(CalculusError::ValueError)?;
+                if domain_value.is_error() || domain_value.is_undefined() {
+                    return Err(CalculusError::Sentinel(domain_value));
+                }
+                match domain_value {
+                    Value::Range(range) => {
+                        let len = range.len();
+                        if len > MAX_ITERATIONS {
+                            return Err(CalculusError::ValueError(
+                                ValueError::IterationLimitExceeded {
+                                    limit: MAX_ITERATIONS,
+                                },
+                            ));
+                        }
+                        for index in 0..len {
+                            let item = range.element(index).map_err(CalculusError::ValueError)?;
+                            let term = self.eval_bound_body(body, ctx, var, item)?;
+                            accumulator = accumulate_iteration(accumulator, term, product)?;
+                        }
+                    }
+                    Value::Vector(items) => {
+                        if items.len() > MAX_ITERATIONS {
+                            return Err(CalculusError::ValueError(
+                                ValueError::IterationLimitExceeded {
+                                    limit: MAX_ITERATIONS,
+                                },
+                            ));
+                        }
+                        for item in items {
+                            let term = self.eval_bound_body(body, ctx, var, item)?;
+                            accumulator = accumulate_iteration(accumulator, term, product)?;
+                        }
+                    }
+                    other => {
+                        return Err(CalculusError::ValueError(ValueError::TypeMismatch {
+                            expected: "a range or vector",
+                            found: other.kind(),
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(accumulator.unwrap_or(Value::Number(Number::Real(if product { 1.0 } else { 0.0 }))))
+    }
+
+    fn eval_limit(
+        &self,
+        var: &str,
+        target: &CalculusBound,
+        direction: LimitDirection,
+        body: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, CalculusError> {
+        validate_calculus_variable(var)?;
+        let target_bound = self.eval_calculus_bound(target, ctx)?;
+        let var_env = self.optional_variable_endpoint(var, ctx)?;
+
+        let mut resolved_dim = Dimension::DIMENSIONLESS;
+        let mut resolved_display: Option<String> = None;
+        if let Some(endpoint) = &var_env {
+            merge_dimension(
+                &mut resolved_dim,
+                &mut resolved_display,
+                endpoint.dim,
+                endpoint.display.clone(),
+            )?;
+        }
+        if let EvaluatedBound::Finite(endpoint) = &target_bound {
+            merge_dimension(
+                &mut resolved_dim,
+                &mut resolved_display,
+                endpoint.dim,
+                endpoint.display.clone(),
+            )?;
+        }
+        let tol = self.calculus_tolerance()?;
+        let sample_spec = CalculusSample {
+            var,
+            dim: resolved_dim,
+            display: resolved_display,
+        };
+        let mut body_dim: Option<Dimension> = None;
+        let run_probe = |probe: LimitProbe,
+                         body_dim: &mut Option<Dimension>|
+         -> Result<Number, CalculusError> {
+            match probe {
+                LimitProbe::Finite { target, side } => {
+                    let h0 = 0.25 * (target.abs() * 1e-4).max(1.0);
+                    let dim_slot = body_dim;
+                    let mut sample = |h: f64| {
+                        self.eval_body_sample(
+                            body,
+                            ctx,
+                            &sample_spec,
+                            target + side * h,
+                            &mut *dim_slot,
+                        )
+                    };
+                    calculus::limit_extrapolate(&mut sample, h0, tol)
+                }
+                LimitProbe::Infinite { sign } => {
+                    let dim_slot = body_dim;
+                    let mut sample = |h: f64| {
+                        self.eval_body_sample(body, ctx, &sample_spec, sign / h, &mut *dim_slot)
+                    };
+                    calculus::limit_extrapolate(&mut sample, 0.25, tol)
+                }
+            }
+        };
+        let result = match target_bound {
+            EvaluatedBound::Finite(endpoint) => match direction {
+                LimitDirection::Left => run_probe(
+                    LimitProbe::Finite {
+                        target: endpoint.si,
+                        side: -1.0,
+                    },
+                    &mut body_dim,
+                )?,
+                LimitDirection::Right => run_probe(
+                    LimitProbe::Finite {
+                        target: endpoint.si,
+                        side: 1.0,
+                    },
+                    &mut body_dim,
+                )?,
+                LimitDirection::TwoSided => {
+                    let left = run_probe(
+                        LimitProbe::Finite {
+                            target: endpoint.si,
+                            side: -1.0,
+                        },
+                        &mut body_dim,
+                    )?;
+                    let right = run_probe(
+                        LimitProbe::Finite {
+                            target: endpoint.si,
+                            side: 1.0,
+                        },
+                        &mut body_dim,
+                    )?;
+                    let difference = left.checked_sub(right)?.magnitude()?;
+                    let scale = left.magnitude()?.max(right.magnitude()?.max(1.0));
+                    if difference > tol * scale {
+                        return Err(CalculusError::ValueError(ValueError::ConvergenceFailure(
+                            "two-sided limit does not exist: left and right estimates differ"
+                                .into(),
+                        )));
+                    }
+                    left.checked_add(right)?.checked_div(Number::real(2.0)?)?
+                }
+            },
+            EvaluatedBound::PosInfinity => {
+                run_probe(LimitProbe::Infinite { sign: 1.0 }, &mut body_dim)?
+            }
+            EvaluatedBound::NegInfinity => {
+                run_probe(LimitProbe::Infinite { sign: -1.0 }, &mut body_dim)?
+            }
+        };
+        let body_dim = body_dim.ok_or_else(|| {
+            CalculusError::ValueError(ValueError::InvalidArgument(
+                "limit body produced no samples".into(),
+            ))
+        })?;
+        Value::quantity(result, body_dim, None).map_err(CalculusError::ValueError)
+    }
+
+    fn optional_variable_endpoint(
+        &self,
+        name: &str,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Option<RealEndpoint>, CalculusError> {
+        match self.lookup_bound_variable(name, ctx) {
+            None => Ok(None),
+            Some(value) => {
+                if value.is_error() || value.is_undefined() {
+                    return Err(CalculusError::Sentinel(value));
+                }
+                real_endpoint(&value)
+                    .map(Some)
+                    .map_err(CalculusError::ValueError)
+            }
+        }
+    }
+}
+
+enum EvaluatedBound {
+    Finite(RealEndpoint),
+    NegInfinity,
+    PosInfinity,
+}
+
+enum LimitProbe {
+    Finite { target: f64, side: f64 },
+    Infinite { sign: f64 },
+}
+
+fn map_calculus(result: Result<Value, CalculusError>) -> Result<Value, ValueError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(CalculusError::Sentinel(value)) => Ok(value),
+        Err(CalculusError::ValueError(error)) => Err(error),
+    }
+}
+
+fn scalar_from_value(value: &Value) -> Result<(Number, Dimension), CalculusError> {
+    match value {
+        Value::Number(number) => Ok((*number, Dimension::DIMENSIONLESS)),
+        Value::Quantity(quantity) => Ok((quantity.value, quantity.dim)),
+        Value::Error(_) | Value::Undefined => Err(CalculusError::Sentinel(value.clone())),
+        other => Err(CalculusError::ValueError(ValueError::TypeMismatch {
+            expected: "a number or quantity",
+            found: other.kind(),
+        })),
+    }
+}
+
+fn validate_calculus_variable(name: &str) -> Result<(), CalculusError> {
+    if !is_valid_identifier(name) || is_reserved_name(name) {
+        return Err(CalculusError::ValueError(ValueError::InvalidArgument(
+            format!("invalid calculus variable name: {name}"),
+        )));
+    }
+    Ok(())
+}
+
+fn merge_dimension(
+    resolved_dim: &mut Dimension,
+    resolved_display: &mut Option<String>,
+    dim: Dimension,
+    display: Option<String>,
+) -> Result<(), CalculusError> {
+    if dim.is_dimensionless() {
+        return Ok(());
+    }
+    if resolved_dim.is_dimensionless() {
+        *resolved_dim = dim;
+        *resolved_display = display;
+        Ok(())
+    } else if *resolved_dim == dim {
+        if resolved_display.is_none() {
+            *resolved_display = display;
+        }
+        Ok(())
+    } else {
+        Err(CalculusError::ValueError(ValueError::DimensionMismatch))
+    }
+}
+
+fn integral_endpoint(
+    bound: &EvaluatedBound,
+    resolved_dim: Dimension,
+) -> Result<IntegralEndpoint, CalculusError> {
+    match bound {
+        EvaluatedBound::NegInfinity => Ok(IntegralEndpoint::NegInfinity),
+        EvaluatedBound::PosInfinity => Ok(IntegralEndpoint::PosInfinity),
+        EvaluatedBound::Finite(endpoint) => {
+            if endpoint.dim != resolved_dim && !endpoint.dim.is_dimensionless() {
+                return Err(CalculusError::ValueError(ValueError::DimensionMismatch));
+            }
+            Ok(IntegralEndpoint::Finite(endpoint.si))
+        }
+    }
+}
+
+fn integer_bound(value: &Value, label: &'static str) -> Result<i64, CalculusError> {
+    if value.is_error() || value.is_undefined() {
+        return Err(CalculusError::Sentinel(value.clone()));
+    }
+    match value {
+        Value::Number(Number::Real(x)) => {
+            const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
+            if !x.is_finite() || x.fract() != 0.0 || x.abs() > MAX_EXACT_INTEGER {
+                return Err(CalculusError::ValueError(ValueError::InvalidArgument(
+                    format!("{label} bound must be a finite integer"),
+                )));
+            }
+            Ok(*x as i64)
+        }
+        Value::Number(Number::Complex(_)) => {
+            Err(CalculusError::ValueError(ValueError::TypeMismatch {
+                expected: "a real integer",
+                found: ValueKind::Number,
+            }))
+        }
+        Value::Quantity(_) => Err(CalculusError::ValueError(ValueError::DimensionMismatch)),
+        other => Err(CalculusError::ValueError(ValueError::TypeMismatch {
+            expected: "a real integer",
+            found: other.kind(),
+        })),
+    }
+}
+
+fn accumulate_iteration(
+    accumulator: Option<Value>,
+    value: Value,
+    product: bool,
+) -> Result<Option<Value>, CalculusError> {
+    if value.is_error() || value.is_undefined() {
+        return Err(CalculusError::Sentinel(value));
+    }
+    if !matches!(value, Value::Number(_) | Value::Quantity(_)) {
+        return Err(CalculusError::ValueError(ValueError::TypeMismatch {
+            expected: "a number or quantity",
+            found: value.kind(),
+        }));
+    }
+    match accumulator {
+        None => Ok(Some(value)),
+        Some(current) => {
+            let next = if product {
+                current.checked_mul(&value)?
+            } else {
+                current.checked_add(&value)?
+            };
+            Ok(Some(next))
+        }
     }
 }
 
@@ -1680,6 +2347,14 @@ fn build_call_frame(function: &Arc<FunctionValue>, args: Vec<Value>) -> CallFram
     }
 }
 
+fn binding_value<'a>(name: &str, ctx: &'a EvalContext<'_>) -> Option<&'a Value> {
+    ctx.bindings
+        .iter()
+        .rev()
+        .find(|binding| binding.name == name)
+        .map(|binding| &binding.value)
+}
+
 /// Look up a bound name in the active call frame (parameters, captured
 /// snapshot, implicit self-binding) or, at top level, the global map.
 fn lookup_callable(
@@ -1687,6 +2362,9 @@ fn lookup_callable(
     ctx: &EvalContext<'_>,
     globals: &HashMap<String, Value>,
 ) -> Option<Value> {
+    if let Some(value) = binding_value(name, ctx) {
+        return Some(value.clone());
+    }
     if ctx.frame.is_some() {
         lookup_scoped(name, ctx)
     } else {
@@ -1695,6 +2373,9 @@ fn lookup_callable(
 }
 
 fn lookup_scoped(name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
+    if let Some(value) = binding_value(name, ctx) {
+        return Some(value.clone());
+    }
     let frame = ctx.frame?;
     if let Some(value) = frame.params.get(name) {
         return Some(value.clone());
