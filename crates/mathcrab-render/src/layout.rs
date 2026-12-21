@@ -7,13 +7,17 @@
 
 use std::fmt;
 
-use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
+use mathcrab_core::{
+    BinOp, CompareOp, ConditionalBranchKind, Expr, IterationBounds, LimitDirection, LogicalOp,
+    ProgramStep, Statement, SymbolicKeyword,
+};
 
 use crate::geometry::{Baseline, Height, Metrics, Width};
 use crate::shaper::{DeterministicShaper, TextShaper};
 use crate::tree::{
-    Fraction, LayoutBox, Matrix, PLACEHOLDER_GLYPH, Radical, Row, Subscript, Superscript, Text,
-    TextRole, TextStyle,
+    Accent, AccentKind, BigOperatorBox, DerivativeBox, Fraction, IntegralBox, LayoutBox, LimitBox,
+    Matrix, PLACEHOLDER_GLYPH, ProgramBox, ProgramLine, Radical, Row, Subscript, Superscript,
+    SymbolicBox, Text, TextRole, TextStyle,
 };
 
 /// Thin space (`U+2009`) used between numeric values and unit symbols.
@@ -293,7 +297,7 @@ pub fn layout_statement_with_options(
     let style = style.normalized();
     let op_gap = Width(style.em(style.operator_gap));
     match stmt {
-        Statement::Define { name, expr } => {
+        Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
             let lhs = text_box(
                 name.clone(),
                 style.font_size,
@@ -301,8 +305,13 @@ pub fn layout_statement_with_options(
                 shaper,
                 None,
             );
+            let assign_glyph = if matches!(stmt, Statement::GlobalDefine { .. }) {
+                "≡"
+            } else {
+                ":="
+            };
             let assign = text_box(
-                ":=",
+                assign_glyph,
                 style.font_size,
                 TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
                 shaper,
@@ -363,6 +372,22 @@ pub fn layout_statement_with_options(
             let rhs = layout_expr(body, &style, shaper, &options, 0);
             row_box(vec![lhs, assign, rhs], op_gap)
         }
+        Statement::SymbolicEval {
+            expr,
+            keywords,
+            hide_lhs,
+            hide_keywords,
+        } => layout_symbolic_box(
+            expr,
+            keywords,
+            None,
+            *hide_lhs,
+            *hide_keywords,
+            &style,
+            shaper,
+            options,
+            0,
+        ),
         Statement::Evaluate(expr) => layout_expr(expr, &style, shaper, &options, 0),
     }
 }
@@ -533,6 +558,11 @@ fn layout_call(
         let radicand = layout_expr(&args[1], style, shaper, options, depth);
         return radical_box(radicand, Some(index), style);
     }
+    if options.rich_2d
+        && let Some(layout) = layout_operator_call(name, args, style, shaper, options, depth)
+    {
+        return layout;
+    }
 
     let mut children = Vec::with_capacity(args.len() * 2 + 3);
     children.push(text_box(
@@ -638,7 +668,12 @@ fn layout_rich_expr(
                 CompareOp::Gt => ">",
                 CompareOp::Ge => "≥",
             };
-            let operator = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
+            let op_style = if matches!(op, CompareOp::Eq) {
+                TextStyle::BOLD
+            } else {
+                TextStyle::NORMAL
+            };
+            let operator = text_box(glyph, style.font_size, op_style, shaper, None);
             let gap = Width(style.em(style.operator_gap));
             row_box(vec![left, operator, right], gap)
         }
@@ -732,20 +767,47 @@ fn layout_rich_expr(
             };
             subscript_box(base, script, style)
         }
-        Expr::Derivative { .. }
-        | Expr::PartialDerivative { .. }
-        | Expr::Integral { .. }
-        | Expr::Summation { .. }
-        | Expr::Product { .. }
-        | Expr::Gradient { .. }
-        | Expr::Limit { .. }
-        | Expr::Program(_) => text_box(
-            crate::to_text(expr),
-            style.font_size,
-            TextStyle::NORMAL,
+        Expr::Derivative { var, order, body } => layout_derivative(
+            false,
+            var,
+            order.as_deref(),
+            body,
+            style,
             shaper,
-            None,
+            options,
+            depth,
         ),
+        Expr::PartialDerivative { var, order, body } => layout_derivative(
+            true,
+            var,
+            order.as_deref(),
+            body,
+            style,
+            shaper,
+            options,
+            depth,
+        ),
+        Expr::Integral {
+            var,
+            lower,
+            upper,
+            body,
+            ..
+        } => layout_integral(var, lower, upper, body, style, shaper, options, depth),
+        Expr::Summation { var, bounds, body } => {
+            layout_iteration(false, var, bounds, body, style, shaper, options, depth)
+        }
+        Expr::Product { var, bounds, body } => {
+            layout_iteration(true, var, bounds, body, style, shaper, options, depth)
+        }
+        Expr::Gradient { vars, body } => layout_gradient(vars, body, style, shaper, options, depth),
+        Expr::Limit {
+            var,
+            target,
+            direction,
+            body,
+        } => layout_limit_expr(var, target, *direction, body, style, shaper, options, depth),
+        Expr::Program(steps) => layout_program(steps, style, shaper, options, depth),
         Expr::Number(_)
         | Expr::Ident(_)
         | Expr::Neg(_)
@@ -754,15 +816,935 @@ fn layout_rich_expr(
     }
 }
 
+/// Lay out a symbolic evaluation `expr → keyword ...` with an optional result.
+///
+/// Keyword commands are stacked vertically above the right arrow; `hide_lhs`
+/// omits the left-hand expression and `hide_keywords` omits the stack. When
+/// `result` is supplied it is typeset to the right of the arrow on the shared
+/// baseline.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_symbolic_eval(
+    expr: &Expr,
+    keywords: &[SymbolicKeyword],
+    result: Option<&Expr>,
+    hide_lhs: bool,
+    hide_keywords: bool,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: LayoutOptions<'_>,
+) -> LayoutBox {
+    let style = style.normalized();
+    layout_symbolic_box(
+        expr,
+        keywords,
+        result,
+        hide_lhs,
+        hide_keywords,
+        &style,
+        shaper,
+        options,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_symbolic_box(
+    expr: &Expr,
+    keywords: &[SymbolicKeyword],
+    result: Option<&Expr>,
+    hide_lhs: bool,
+    hide_keywords: bool,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let arrow = text_box(
+        "→",
+        style.font_size,
+        TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+        shaper,
+        None,
+    );
+    let script_style = style.script_style();
+    let mut keyword_boxes = Vec::new();
+    if !hide_keywords {
+        for keyword in keywords {
+            if keyword.arguments.is_empty() {
+                keyword_boxes.push(text_box(
+                    keyword.name.clone(),
+                    script_style.font_size,
+                    TextStyle::for_role(TextRole::Keyword, style.italic_identifiers),
+                    shaper,
+                    None,
+                ));
+            } else {
+                let mut children = Vec::with_capacity(keyword.arguments.len() * 2 + 3);
+                children.push(text_box(
+                    keyword.name.clone(),
+                    script_style.font_size,
+                    TextStyle::for_role(TextRole::Keyword, style.italic_identifiers),
+                    shaper,
+                    None,
+                ));
+                children.push(text_box(
+                    "(",
+                    script_style.font_size,
+                    TextStyle::NORMAL,
+                    shaper,
+                    None,
+                ));
+                for (index, arg) in keyword.arguments.iter().enumerate() {
+                    if index > 0 {
+                        children.push(text_box(
+                            ", ",
+                            script_style.font_size,
+                            TextStyle::NORMAL,
+                            shaper,
+                            None,
+                        ));
+                    }
+                    children.push(layout_expr(arg, &script_style, shaper, &options, depth + 1));
+                }
+                children.push(text_box(
+                    ")",
+                    script_style.font_size,
+                    TextStyle::NORMAL,
+                    shaper,
+                    None,
+                ));
+                keyword_boxes.push(row_box(children, Width::ZERO));
+            }
+        }
+    }
+    let lhs_box = if hide_lhs {
+        None
+    } else {
+        Some(std::boxed::Box::new(layout_expr(
+            expr,
+            style,
+            shaper,
+            &options,
+            depth + 1,
+        )))
+    };
+    let result_box = result.map(|result| {
+        std::boxed::Box::new(layout_expr(result, style, shaper, &options, depth + 1))
+    });
+
+    let keyword_gap = Height(style.em(0.08));
+    let gap = Width(style.em(style.operator_gap));
+    let arrow_metrics = arrow.metrics();
+    let mut stack_width = 0.0_f32;
+    let mut stack_height = 0.0_f32;
+    for (index, keyword) in keyword_boxes.iter().enumerate() {
+        let metrics = keyword.metrics();
+        stack_width = stack_width.max(metrics.width.0);
+        if index > 0 {
+            stack_height += keyword_gap.0;
+        }
+        stack_height += metrics.height.0;
+    }
+    let has_keywords = !keyword_boxes.is_empty();
+    let column_width = stack_width.max(arrow_metrics.width.0);
+    let column_height = if has_keywords {
+        stack_height + keyword_gap.0 + arrow_metrics.height.0
+    } else {
+        arrow_metrics.height.0
+    };
+    let column_baseline = if has_keywords {
+        stack_height + keyword_gap.0 + arrow_metrics.baseline.0
+    } else {
+        arrow_metrics.baseline.0
+    };
+
+    let mut width = column_width;
+    let mut ascent = column_baseline;
+    let mut descent = column_height - column_baseline;
+    if let Some(lhs) = &lhs_box {
+        let metrics = lhs.metrics();
+        width += metrics.width.0 + gap.0;
+        ascent = ascent.max(metrics.baseline.0);
+        descent = descent.max(metrics.height.0 - metrics.baseline.0);
+    }
+    if let Some(result) = &result_box {
+        let metrics = result.metrics();
+        width += gap.0 + metrics.width.0;
+        ascent = ascent.max(metrics.baseline.0);
+        descent = descent.max(metrics.height.0 - metrics.baseline.0);
+    }
+    let height = ascent + descent;
+    LayoutBox::Symbolic(SymbolicBox {
+        metrics: normalize_metrics(Metrics::new(Width(width), Height(height), Baseline(ascent))),
+        lhs: lhs_box,
+        keywords: keyword_boxes,
+        arrow: std::boxed::Box::new(arrow),
+        result: result_box,
+        keyword_gap,
+        gap,
+        hide_lhs,
+        hide_keywords,
+    })
+}
+
+fn ident_box(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+    text_box(
+        name.to_string(),
+        style.font_size,
+        TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
+        shaper,
+        None,
+    )
+}
+
+fn keyword_box(keyword: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+    text_box(keyword, style.font_size, TextStyle::BOLD, shaper, None)
+}
+
+fn delimiter_box(
+    glyph: &str,
+    height: Height,
+    baseline: Baseline,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let base = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
+    let base_metrics = base.metrics();
+    let final_height = base_metrics.height.0.max(height.0);
+    let final_baseline = if final_height > 0.0 {
+        if height.0 > base_metrics.height.0 {
+            baseline.0.clamp(0.0, final_height)
+        } else {
+            base_metrics.baseline.0.clamp(0.0, final_height)
+        }
+    } else {
+        0.0
+    };
+    LayoutBox::Text(Text {
+        metrics: normalize_metrics(Metrics::new(
+            base_metrics.width,
+            Height(final_height),
+            Baseline(final_baseline),
+        )),
+        text: glyph.to_string(),
+        font_size: style.font_size,
+        style: TextStyle::NORMAL,
+        source: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_operator_call(
+    name: &str,
+    args: &[Expr],
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> Option<LayoutBox> {
+    match (name, args) {
+        ("factorial", [arg]) | ("op_factorial", [arg]) | ("!", [arg]) => {
+            let mut operand = layout_expr(arg, style, shaper, options, depth);
+            if rich_precedence(arg) < 8 {
+                operand = wrapped_parentheses(operand, style, shaper);
+            }
+            let bang = text_box("!", style.font_size, TextStyle::NORMAL, shaper, None);
+            Some(row_box(vec![operand, bang], Width(style.em(0.03))))
+        }
+        ("percent", [arg]) | ("op_percent", [arg]) | ("%", [arg]) => {
+            let mut operand = layout_expr(arg, style, shaper, options, depth);
+            if rich_precedence(arg) < 8 {
+                operand = wrapped_parentheses(operand, style, shaper);
+            }
+            let pct = text_box("%", style.font_size, TextStyle::NORMAL, shaper, None);
+            Some(row_box(vec![operand, pct], Width(style.em(0.03))))
+        }
+        ("conjugate", [arg]) | ("op_conjugate", [arg]) => Some(layout_accent(
+            arg,
+            AccentKind::Conjugate,
+            style,
+            shaper,
+            options,
+            depth,
+        )),
+        ("vectorize", [arg]) | ("op_vectorize", [arg]) | ("→", [arg]) => Some(layout_accent(
+            arg,
+            AccentKind::Vectorize,
+            style,
+            shaper,
+            options,
+            depth,
+        )),
+        ("transpose", [arg]) | ("matrix_transpose", [arg]) | ("op_transpose", [arg]) => {
+            let mut base = layout_expr(arg, style, shaper, options, depth);
+            if rich_precedence(arg) < 8 {
+                base = wrapped_parentheses(base, style, shaper);
+            }
+            let script_style = style.script_style();
+            let script = text_box("T", script_style.font_size, TextStyle::NORMAL, shaper, None);
+            Some(superscript_box(base, script, style))
+        }
+        ("inverse", [arg]) | ("matrix_inverse", [arg]) | ("inv", [arg]) => {
+            let mut base = layout_expr(arg, style, shaper, options, depth);
+            if rich_precedence(arg) < 8 {
+                base = wrapped_parentheses(base, style, shaper);
+            }
+            let script_style = style.script_style();
+            let script = text_box(
+                "−1",
+                script_style.font_size,
+                TextStyle::NORMAL,
+                shaper,
+                None,
+            );
+            Some(superscript_box(base, script, style))
+        }
+        ("abs", [arg]) | ("det", [arg]) | ("determinant", [arg]) => {
+            Some(layout_bars(arg, style, shaper, options, depth))
+        }
+        ("matrow", [matrix, index]) | ("matrix_row", [matrix, index]) => Some(
+            layout_matrix_selector(matrix, index, true, style, shaper, options, depth),
+        ),
+        ("matcol", [matrix, index])
+        | ("matrix_column", [matrix, index])
+        | ("matrixcol", [matrix, index]) => Some(layout_matrix_selector(
+            matrix, index, false, style, shaper, options, depth,
+        )),
+        ("vector_sum", [arg]) | ("vectorsum", [arg]) => {
+            let body = layout_expr(arg, style, shaper, options, depth + 1);
+            Some(big_operator_box("∑", None, None, body, style, shaper))
+        }
+        ("polar", [lhs, rhs]) | ("∠", [lhs, rhs]) => Some(layout_infix_call(
+            lhs, "∠", rhs, style, shaper, options, depth,
+        )),
+        ("cross", [lhs, rhs]) | ("cross_product", [lhs, rhs]) | ("×", [lhs, rhs]) => Some(
+            layout_infix_call(lhs, "×", rhs, style, shaper, options, depth),
+        ),
+        ("xor", [lhs, rhs]) | ("⊕", [lhs, rhs]) => Some(layout_infix_call(
+            lhs, "⊕", rhs, style, shaper, options, depth,
+        )),
+        ("element_of", [lhs, rhs]) | ("elementof", [lhs, rhs]) | ("∈", [lhs, rhs]) => Some(
+            layout_infix_call(lhs, "∈", rhs, style, shaper, options, depth),
+        ),
+        _ => None,
+    }
+}
+
+fn layout_infix_call(
+    lhs: &Expr,
+    glyph: &str,
+    rhs: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let mut left = layout_expr(lhs, style, shaper, options, depth);
+    if rich_precedence(lhs) < 5 {
+        left = wrapped_parentheses(left, style, shaper);
+    }
+    let mut right = layout_expr(rhs, style, shaper, options, depth);
+    if rich_precedence(rhs) < 5 {
+        right = wrapped_parentheses(right, style, shaper);
+    }
+    let operator = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
+    row_box(
+        vec![left, operator, right],
+        Width(style.em(style.operator_gap)),
+    )
+}
+
+fn layout_accent(
+    expr: &Expr,
+    kind: AccentKind,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let child = layout_expr(expr, style, shaper, options, depth);
+    let metrics = child.metrics();
+    let clearance = Height(style.em(0.08));
+    let rule_thickness = Height(style.em(0.06));
+    let accent_height = clearance.0 + rule_thickness.0;
+    let height = accent_height + metrics.height.0;
+    let baseline = accent_height + metrics.baseline.0;
+    LayoutBox::Accent(Accent {
+        metrics: normalize_metrics(Metrics::new(
+            metrics.width,
+            Height(height),
+            Baseline(baseline),
+        )),
+        child: std::boxed::Box::new(child),
+        kind,
+        clearance,
+        rule_thickness,
+    })
+}
+
+fn layout_bars(
+    expr: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let inner = layout_expr(expr, style, shaper, options, depth);
+    let metrics = inner.metrics();
+    let open = delimiter_box("|", metrics.height, metrics.baseline, style, shaper);
+    let close = delimiter_box("|", metrics.height, metrics.baseline, style, shaper);
+    row_box(vec![open, inner, close], Width::ZERO)
+}
+
+fn layout_matrix_selector(
+    matrix: &Expr,
+    index: &Expr,
+    _is_row: bool,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let mut base = layout_expr(matrix, style, shaper, options, depth);
+    if rich_precedence(matrix) < 8 {
+        base = wrapped_parentheses(base, style, shaper);
+    }
+    let script_style = style.script_style();
+    let index_box = layout_expr(index, &script_style, shaper, options, depth + 1);
+    let open = delimiter_box(
+        "⟨",
+        index_box.metrics().height,
+        index_box.metrics().baseline,
+        &script_style,
+        shaper,
+    );
+    let close = delimiter_box(
+        "⟩",
+        index_box.metrics().height,
+        index_box.metrics().baseline,
+        &script_style,
+        shaper,
+    );
+    let script = row_box(vec![open, index_box, close], Width::ZERO);
+    superscript_box(base, script, style)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_derivative(
+    partial: bool,
+    var: &str,
+    order: Option<&Expr>,
+    body_expr: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let script_style = style.script_style();
+    let glyph = if partial { "∂" } else { "d" };
+    let order_box =
+        order.map(|order| layout_expr(order, &script_style, shaper, options, depth + 1));
+    let numerator = match &order_box {
+        Some(order_box) => {
+            let base = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
+            superscript_box(base, order_box.clone(), style)
+        }
+        None => text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None),
+    };
+    let var_box = ident_box(var, style, shaper);
+    let denom_base = row_box(
+        vec![
+            text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None),
+            var_box,
+        ],
+        Width::ZERO,
+    );
+    let denominator = match &order_box {
+        Some(order_box) => superscript_box(denom_base, order_box.clone(), style),
+        None => denom_base,
+    };
+    let body = layout_expr(body_expr, style, shaper, options, depth + 1);
+    let num_metrics = numerator.metrics();
+    let den_metrics = denominator.metrics();
+    let body_metrics = body.metrics();
+    let gap = Height(style.em(style.fraction_gap));
+    let rule_thickness = Height(style.em(style.fraction_rule_thickness));
+    let padding = Width(style.em(style.fraction_padding));
+    let body_gap = Width(style.em(style.operator_gap));
+    let content_width = num_metrics.width.0.max(den_metrics.width.0);
+    let operator_width = content_width + 2.0 * padding.0;
+    let operator_height =
+        num_metrics.height.0 + gap.0 + rule_thickness.0 + gap.0 + den_metrics.height.0;
+    let width = operator_width + body_gap.0 + body_metrics.width.0;
+    let height = operator_height.max(body_metrics.height.0);
+    let body_top = (height - body_metrics.height.0) / 2.0;
+    let baseline = body_top + body_metrics.baseline.0;
+    LayoutBox::Derivative(DerivativeBox {
+        metrics: normalize_metrics(Metrics::new(
+            Width(width),
+            Height(height),
+            Baseline(baseline),
+        )),
+        numerator: std::boxed::Box::new(numerator),
+        denominator: std::boxed::Box::new(denominator),
+        body: std::boxed::Box::new(body),
+        gap,
+        rule_thickness,
+        padding,
+        body_gap,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_integral(
+    var: &str,
+    lower: &Expr,
+    upper: &Expr,
+    body_expr: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let script_style = style.script_style();
+    let symbol = text_box("∫", style.font_size * 2.4, TextStyle::NORMAL, shaper, None);
+    let upper_box = layout_expr(upper, &script_style, shaper, options, depth + 1);
+    let lower_box = layout_expr(lower, &script_style, shaper, options, depth + 1);
+    let integrand = layout_expr(body_expr, style, shaper, options, depth + 1);
+    let differential = row_box(
+        vec![
+            text_box("d", style.font_size, TextStyle::NORMAL, shaper, None),
+            ident_box(var, style, shaper),
+        ],
+        Width::ZERO,
+    );
+    let limit_gap = Height(style.em(0.07));
+    let gap = Width(style.em(0.18));
+    let differential_gap = Width(style.em(0.12));
+    let symbol_metrics = symbol.metrics();
+    let upper_metrics = upper_box.metrics();
+    let lower_metrics = lower_box.metrics();
+    let stack_width = symbol_metrics
+        .width
+        .0
+        .max(upper_metrics.width.0)
+        .max(lower_metrics.width.0);
+    let stack_height = upper_metrics.height.0
+        + limit_gap.0
+        + symbol_metrics.height.0
+        + limit_gap.0
+        + lower_metrics.height.0;
+    let body_row = row_box(vec![integrand, differential], differential_gap);
+    let body_metrics = body_row.metrics();
+    let height = stack_height.max(body_metrics.height.0);
+    let width = stack_width + gap.0 + body_metrics.width.0;
+    let body_top = (height - body_metrics.height.0) / 2.0;
+    let baseline = body_top + body_metrics.baseline.0;
+    LayoutBox::Integral(IntegralBox {
+        metrics: normalize_metrics(Metrics::new(
+            Width(width),
+            Height(height),
+            Baseline(baseline),
+        )),
+        symbol: std::boxed::Box::new(symbol),
+        upper: Some(std::boxed::Box::new(upper_box)),
+        lower: Some(std::boxed::Box::new(lower_box)),
+        integrand: std::boxed::Box::new(row_box_child(&body_row, 0)),
+        differential: std::boxed::Box::new(row_box_child(&body_row, 1)),
+        limit_gap,
+        gap,
+        differential_gap,
+    })
+}
+
+fn row_box_child(row: &LayoutBox, index: usize) -> LayoutBox {
+    if let LayoutBox::Row(row) = row
+        && let Some(child) = row.children.get(index)
+    {
+        return child.clone();
+    }
+    LayoutBox::Text(Text {
+        metrics: Metrics::ZERO,
+        text: String::new(),
+        font_size: 0.0,
+        style: TextStyle::NORMAL,
+        source: None,
+    })
+}
+
+fn big_operator_box(
+    glyph: &str,
+    upper: Option<LayoutBox>,
+    lower: Option<LayoutBox>,
+    body: LayoutBox,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let symbol = text_box(
+        glyph,
+        style.font_size * 1.9,
+        TextStyle::NORMAL,
+        shaper,
+        None,
+    );
+    let limit_gap = Height(style.em(0.06));
+    let gap = Width(style.em(0.16));
+    let symbol_metrics = symbol.metrics();
+    let upper_metrics = upper.as_ref().map(LayoutBox::metrics);
+    let lower_metrics = lower.as_ref().map(LayoutBox::metrics);
+    let stack_width = symbol_metrics
+        .width
+        .0
+        .max(upper_metrics.map_or(0.0, |m| m.width.0))
+        .max(lower_metrics.map_or(0.0, |m| m.width.0));
+    let mut stack_height = symbol_metrics.height.0;
+    if let Some(metrics) = upper_metrics {
+        stack_height += limit_gap.0 + metrics.height.0;
+    }
+    if let Some(metrics) = lower_metrics {
+        stack_height += limit_gap.0 + metrics.height.0;
+    }
+    let body_metrics = body.metrics();
+    let height = stack_height.max(body_metrics.height.0);
+    let width = stack_width + gap.0 + body_metrics.width.0;
+    let body_top = (height - body_metrics.height.0) / 2.0;
+    let baseline = body_top + body_metrics.baseline.0;
+    LayoutBox::BigOperator(BigOperatorBox {
+        metrics: normalize_metrics(Metrics::new(
+            Width(width),
+            Height(height),
+            Baseline(baseline),
+        )),
+        symbol: std::boxed::Box::new(symbol),
+        upper: upper.map(std::boxed::Box::new),
+        lower: lower.map(std::boxed::Box::new),
+        body: std::boxed::Box::new(body),
+        limit_gap,
+        gap,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_iteration(
+    is_product: bool,
+    var: &str,
+    bounds: &IterationBounds,
+    body_expr: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let script_style = style.script_style();
+    let small_gap = Width(style.em(0.1));
+    let var_box = ident_box(var, &script_style, shaper);
+    let (lower_box, upper_box) = match bounds {
+        IterationBounds::Bounds { lower, upper } => {
+            let lower_val = layout_expr(lower, &script_style, shaper, options, depth + 1);
+            let equals = text_box("=", script_style.font_size, TextStyle::NORMAL, shaper, None);
+            let lower_row = row_box(vec![var_box, equals, lower_val], small_gap);
+            let upper_val = layout_expr(upper, &script_style, shaper, options, depth + 1);
+            (Some(lower_row), Some(upper_val))
+        }
+        IterationBounds::Range(range) => {
+            let range_box = layout_expr(range, &script_style, shaper, options, depth + 1);
+            let belongs = text_box("∈", script_style.font_size, TextStyle::NORMAL, shaper, None);
+            let lower_row = row_box(vec![var_box, belongs, range_box], small_gap);
+            (Some(lower_row), None)
+        }
+    };
+    let body = layout_expr(body_expr, style, shaper, options, depth + 1);
+    big_operator_box(
+        if is_product { "∏" } else { "∑" },
+        upper_box,
+        lower_box,
+        body,
+        style,
+        shaper,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_gradient(
+    vars: &[String],
+    body_expr: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let nabla = text_box("∇", style.font_size * 1.5, TextStyle::NORMAL, shaper, None);
+    let script_style = style.script_style();
+    let mut var_children = Vec::with_capacity(vars.len().saturating_mul(2).saturating_sub(1));
+    for (index, var) in vars.iter().enumerate() {
+        if index > 0 {
+            var_children.push(text_box(
+                ", ",
+                script_style.font_size,
+                TextStyle::NORMAL,
+                shaper,
+                None,
+            ));
+        }
+        var_children.push(ident_box(var, &script_style, shaper));
+    }
+    let vars_box = row_box(var_children, Width::ZERO);
+    let operator = subscript_box(nabla, vars_box, style);
+    let body = layout_expr(body_expr, style, shaper, options, depth + 1);
+    row_box(vec![operator, body], Width(style.em(style.operator_gap)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_limit_expr(
+    var: &str,
+    target: &Expr,
+    direction: LimitDirection,
+    body_expr: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let label = text_box(
+        "lim",
+        style.font_size,
+        TextStyle::for_role(TextRole::Function, style.italic_identifiers),
+        shaper,
+        None,
+    );
+    let script_style = style.script_style();
+    let small_gap = Width(style.em(0.12));
+    let var_box = ident_box(var, &script_style, shaper);
+    let arrow = text_box("→", script_style.font_size, TextStyle::NORMAL, shaper, None);
+    let target_box = layout_expr(target, &script_style, shaper, options, depth + 1);
+    let mut cond_children = vec![var_box, arrow, target_box];
+    match direction {
+        LimitDirection::TwoSided => {}
+        LimitDirection::Left => cond_children.push(text_box(
+            "⁻",
+            script_style.font_size,
+            TextStyle::NORMAL,
+            shaper,
+            None,
+        )),
+        LimitDirection::Right => cond_children.push(text_box(
+            "⁺",
+            script_style.font_size,
+            TextStyle::NORMAL,
+            shaper,
+            None,
+        )),
+    }
+    let condition = row_box(cond_children, small_gap);
+    let body = layout_expr(body_expr, style, shaper, options, depth + 1);
+    let under_gap = Height(style.em(0.06));
+    let gap = Width(style.em(0.16));
+    let label_metrics = label.metrics();
+    let cond_metrics = condition.metrics();
+    let body_metrics = body.metrics();
+    let stack_width = label_metrics.width.0.max(cond_metrics.width.0);
+    let stack_height = label_metrics.height.0 + under_gap.0 + cond_metrics.height.0;
+    let height = stack_height.max(body_metrics.height.0);
+    let width = stack_width + gap.0 + body_metrics.width.0;
+    let body_top = (height - body_metrics.height.0) / 2.0;
+    let baseline = body_top + body_metrics.baseline.0;
+    LayoutBox::Limit(LimitBox {
+        metrics: normalize_metrics(Metrics::new(
+            Width(width),
+            Height(height),
+            Baseline(baseline),
+        )),
+        label: std::boxed::Box::new(label),
+        condition: std::boxed::Box::new(condition),
+        body: std::boxed::Box::new(body),
+        under_gap,
+        gap,
+    })
+}
+
+fn layout_program(
+    steps: &[ProgramStep],
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let mut lines = Vec::new();
+    layout_program_steps(steps, 0, &mut lines, style, shaper, options, depth);
+    let line_gap = Height(style.em(0.18));
+    let indent_width = Width(style.em(1.1));
+    let bar_width = Width(style.em(0.11));
+    let bar_gap = Width(style.em(0.32));
+    let padding = Height(style.em(0.1));
+    let mut content_width = 0.0_f32;
+    let mut content_height = 0.0_f32;
+    for (index, line) in lines.iter().enumerate() {
+        let metrics = line.content.metrics();
+        let width = line.indent as f32 * indent_width.0 + metrics.width.0;
+        content_width = content_width.max(width);
+        if index > 0 {
+            content_height += line_gap.0;
+        }
+        content_height += metrics.height.0;
+    }
+    let width = bar_width.0 + bar_gap.0 + content_width;
+    let height = 2.0 * padding.0 + content_height;
+    let baseline = lines.first().map_or(padding.0, |line| {
+        padding.0 + line.content.metrics().baseline.0
+    });
+    LayoutBox::Program(ProgramBox {
+        metrics: normalize_metrics(Metrics::new(
+            Width(width),
+            Height(height),
+            Baseline(baseline),
+        )),
+        lines,
+        line_gap,
+        indent_width,
+        bar_width,
+        bar_gap,
+        padding,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_program_steps(
+    steps: &[ProgramStep],
+    indent: usize,
+    lines: &mut Vec<ProgramLine>,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) {
+    let gap = Width(style.em(style.operator_gap));
+    let line_of = |content: LayoutBox| ProgramLine {
+        indent,
+        content: std::boxed::Box::new(content),
+    };
+    for step in steps {
+        match step {
+            ProgramStep::LocalAssign { target, expr } => {
+                let target_box = layout_expr(target, style, shaper, options, depth + 1);
+                let arrow = text_box("←", style.font_size, TextStyle::NORMAL, shaper, None);
+                let rhs = layout_expr(expr, style, shaper, options, depth + 1);
+                let content = row_box(vec![target_box, arrow, rhs], gap);
+                lines.push(line_of(content));
+            }
+            ProgramStep::If {
+                condition,
+                then_body,
+                branches,
+                else_body,
+            } => {
+                let cond = layout_expr(condition, style, shaper, options, depth + 1);
+                let head = row_box(vec![keyword_box("if", style, shaper), cond], gap);
+                lines.push(line_of(head));
+                layout_program_steps(then_body, indent + 1, lines, style, shaper, options, depth);
+                for branch in branches {
+                    let keyword = match branch.kind {
+                        ConditionalBranchKind::ElseIf => "else if",
+                        ConditionalBranchKind::AlsoIf => "also if",
+                    };
+                    let cond = layout_expr(&branch.condition, style, shaper, options, depth + 1);
+                    let head = row_box(vec![keyword_box(keyword, style, shaper), cond], gap);
+                    lines.push(line_of(head));
+                    layout_program_steps(
+                        &branch.body,
+                        indent + 1,
+                        lines,
+                        style,
+                        shaper,
+                        options,
+                        depth,
+                    );
+                }
+                if let Some(else_body) = else_body {
+                    lines.push(line_of(keyword_box("else", style, shaper)));
+                    layout_program_steps(
+                        else_body,
+                        indent + 1,
+                        lines,
+                        style,
+                        shaper,
+                        options,
+                        depth,
+                    );
+                }
+            }
+            ProgramStep::For {
+                var,
+                iterable,
+                body,
+            } => {
+                let var_box = ident_box(var, style, shaper);
+                let in_box = text_box("in", style.font_size, TextStyle::NORMAL, shaper, None);
+                let iterable_box = layout_expr(iterable, style, shaper, options, depth + 1);
+                let head = row_box(
+                    vec![
+                        keyword_box("for", style, shaper),
+                        var_box,
+                        in_box,
+                        iterable_box,
+                    ],
+                    gap,
+                );
+                lines.push(line_of(head));
+                layout_program_steps(body, indent + 1, lines, style, shaper, options, depth);
+            }
+            ProgramStep::While { condition, body } => {
+                let cond = layout_expr(condition, style, shaper, options, depth + 1);
+                let head = row_box(vec![keyword_box("while", style, shaper), cond], gap);
+                lines.push(line_of(head));
+                layout_program_steps(body, indent + 1, lines, style, shaper, options, depth);
+            }
+            ProgramStep::Try { body, on_error } => {
+                lines.push(line_of(keyword_box("try", style, shaper)));
+                layout_program_steps(body, indent + 1, lines, style, shaper, options, depth);
+                lines.push(line_of(keyword_box("on error", style, shaper)));
+                layout_program_steps(on_error, indent + 1, lines, style, shaper, options, depth);
+            }
+            ProgramStep::Break => {
+                lines.push(line_of(keyword_box("break", style, shaper)));
+            }
+            ProgramStep::Continue => {
+                lines.push(line_of(keyword_box("continue", style, shaper)));
+            }
+            ProgramStep::Return(expr) => {
+                let rhs = layout_expr(expr, style, shaper, options, depth + 1);
+                let head = row_box(vec![keyword_box("return", style, shaper), rhs], gap);
+                lines.push(line_of(head));
+            }
+            ProgramStep::Expr(expr) => {
+                let content = layout_expr(expr, style, shaper, options, depth + 1);
+                lines.push(line_of(content));
+            }
+        }
+    }
+}
+
 fn bracketed_matrix(
     rows: &[Vec<LayoutBox>],
     style: &LayoutStyle,
     shaper: &dyn TextShaper,
 ) -> LayoutBox {
-    let open = text_box("[", style.font_size, TextStyle::NORMAL, shaper, None);
-    let close = text_box("]", style.font_size, TextStyle::NORMAL, shaper, None);
     let grid = matrix_box(rows, style);
+    let grid_metrics = grid.metrics();
     let gap = Width(style.em(0.08));
+    let open = delimiter_box(
+        "[",
+        grid_metrics.height,
+        grid_metrics.baseline,
+        style,
+        shaper,
+    );
+    let close = delimiter_box(
+        "]",
+        grid_metrics.height,
+        grid_metrics.baseline,
+        style,
+        shaper,
+    );
     row_box(vec![open, grid, close], gap)
 }
 

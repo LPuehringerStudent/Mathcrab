@@ -416,12 +416,35 @@ pub fn is_reserved_name(name: &str) -> bool {
         )
 }
 
+/// One keyword command in a symbolic evaluation keyword stack (`expr → ...`).
+///
+/// Mathcad symbolic evaluation carries one or more commands stacked over the
+/// right arrow. Each command names a symbolic keyword (`simplify`, `expand`,
+/// `factor`, `collect`, `coeffs`, `substitute`, `parfrac`, `combine`, `float`,
+/// `explicit`, `assume`, ...) and optional argument or modifier expressions in
+/// source order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolicKeyword {
+    /// Keyword name, for example `expand` or `factor`.
+    pub name: String,
+    /// Optional keyword arguments or modifiers in source order.
+    pub arguments: Vec<Expr>,
+}
+
 /// A single math region: a variable definition (`x := ...`), a function
-/// definition (`f(x, y) := ...`), or an evaluation (`x =`).
+/// definition (`f(x, y) := ...`), a global definition (`x ≡ ...`), a symbolic
+/// evaluation (`expr → keyword ...`), or an evaluation (`x =`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     /// Bind a name to an expression's value.
     Define {
+        /// Name being defined.
+        name: String,
+        /// Expression to evaluate eagerly.
+        expr: Expr,
+    },
+    /// Bind a name globally with `≡`.
+    GlobalDefine {
         /// Name being defined.
         name: String,
         /// Expression to evaluate eagerly.
@@ -437,6 +460,17 @@ pub enum Statement {
         /// Single-expression body evaluated in a parameter frame plus the
         /// captured lexical snapshot.
         body: Expr,
+    },
+    /// Symbolic evaluation statement `expr → keyword [args] [, modifier ...]`.
+    SymbolicEval {
+        /// Expression being transformed symbolically.
+        expr: Expr,
+        /// Keyword commands in source order (the Mathcad keyword stack).
+        keywords: Vec<SymbolicKeyword>,
+        /// Hide the left-hand expression (`hide_lhs` / `hide-lhs`).
+        hide_lhs: bool,
+        /// Hide the keyword stack (`hide_keywords` / `hide-keywords`).
+        hide_keywords: bool,
     },
     /// Evaluate an expression without changing the environment.
     Evaluate(Expr),

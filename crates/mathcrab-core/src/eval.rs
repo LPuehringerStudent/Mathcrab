@@ -251,7 +251,7 @@ impl Environment {
     /// Execute a statement. Definitions insert eagerly and return the value.
     pub fn exec(&mut self, stmt: &Statement) -> Result<Value, ValueError> {
         match stmt {
-            Statement::Define { name, expr } => {
+            Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
                 let value = self.eval(expr)?;
                 if name == "ORIGIN" {
                     let origin = origin_from_value(&value)?;
@@ -277,6 +277,10 @@ impl Environment {
                 self.vars.insert(name.clone(), value.clone());
                 Ok(value)
             }
+            // Symbolic evaluation is executed by callers with a symbolic engine
+            // (for example the CLI); the numeric core keeps it inert so worksheet
+            // layout and mixed numeric worksheets continue evaluating cleanly.
+            Statement::SymbolicEval { .. } => Ok(Value::Bool(true)),
             Statement::Evaluate(expr) => self.eval(expr),
         }
     }
