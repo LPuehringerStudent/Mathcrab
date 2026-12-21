@@ -769,24 +769,24 @@ fn k_int(n: u32, x: f64) -> Result<f64, ValueError> {
 
 /// Positive abscissae and weights of the 16-point Gauss-Legendre rule.
 const GL16_X: [f64; 8] = [
-    9.501_250_983_763_744e-2,
-    2.816_035_507_792_589_2e-1,
-    4.580_167_776_572_273_7e-1,
-    6.178_762_444_026_438e-1,
-    7.554_044_083_550_03e-1,
-    8.656_312_023_878_318e-1,
-    9.445_750_230_732_326e-1,
-    9.894_009_349_916_5e-1,
+    0.09501250983763744,
+    0.2816035507792589,
+    0.4580167776572274,
+    0.6178762444026438,
+    0.755404408355003,
+    0.8656312023878318,
+    0.9445750230732326,
+    0.9894009349916499,
 ];
 const GL16_W: [f64; 8] = [
-    1.894_506_104_550_685e-1,
-    1.826_034_150_449_235_8e-1,
-    1.691_565_193_950_025_3e-1,
-    1.495_959_888_165_767_4e-1,
-    1.246_289_712_555_338_8e-1,
-    9.515_851_168_249_279e-2,
-    6.225_352_393_864_789e-2,
-    2.715_245_941_175_409_6e-2,
+    0.1894506104550685,
+    0.18260341504492358,
+    0.16915651939500254,
+    0.14959598881657674,
+    0.12462897125553388,
+    0.09515851168249279,
+    0.062253523938647895,
+    0.027152459411754096,
 ];
 
 fn gauss_legendre_16_panel(f: &impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
@@ -806,7 +806,7 @@ fn gauss_legendre_16_panel(f: &impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
 /// subtraction form `I_-nu - I_nu` loses too many digits.  The integrand is
 /// positive, so plain f64 quadrature reaches near machine precision.
 fn k_integral(nu: f64, x: f64) -> Result<f64, ValueError> {
-    if !(x > 0.0) || !x.is_finite() || !nu.is_finite() {
+    if !x.is_finite() || x <= 0.0 || !nu.is_finite() {
         return Err(ValueError::InvalidArgument(
             "K Bessel function requires positive argument".into(),
         ));
