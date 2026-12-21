@@ -36,15 +36,12 @@ Thanks for your interest! Mathcrab is in early development, so there is plenty t
 - Public items should have doc comments.
 - Prefer few, well-maintained dependencies; justify new ones in the PR.
 
-## Clean-room policy
+## Reference source & agent workflow
 
-Mathcrab is an independent re-implementation. To keep the project legally clean:
-
-- **Do not** contribute code, assets, icons, documentation text or screenshots taken
-  from PTC Mathcad or any other proprietary product.
-- **Do not** decompile, disassemble or otherwise reverse-engineer proprietary binaries.
-- **Do not** commit proprietary worksheets (`.mcdx`, `.xmcd`) you do not have the right to share.
-- Describing *behaviour* in your own words ("Mathcad evaluates regions top-to-bottom") is fine.
+Read [AGENTS.md](AGENTS.md) before starting work. Always consult the Mathcad Prime
+reference source tree when implementing or updating Mathcad-parity features; if the
+reference source is not available in your environment, stop and ask where to find it
+before proceeding.
 
 ## License
 
