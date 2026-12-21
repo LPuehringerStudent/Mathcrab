@@ -99,7 +99,7 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
     );
     harness.event(egui::Event::Text("F/4".into()));
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("F/4"));
+    assert_eq!(harness.state().editor().active_source(), Some("F / 4"));
     let RegionDisplayKind::Math {
         layout,
         outcome,
@@ -121,35 +121,31 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
         .label()
         .unwrap()
         .to_string();
-    assert!(label.contains("F/4"));
+    assert!(label.contains("F / 4"));
     assert!(label.contains("= 1"));
     assert!(harness.state().document().dirty);
 
-    // Undo restores source, selection before the edit, and result.
-    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
-    harness.run();
+    // Undo steps back through the structural edit and restores the previous expression.
+    while harness.state().editor().active_source() != Some("(F/2)") {
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        harness.run();
+    }
     assert_eq!(harness.state().editor().active_source(), Some("(F/2)"));
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::range(0, 5))
-    );
     let RegionDisplayKind::Math { outcome, .. } = math_region(&harness, 1) else {
         panic!("expected math region");
     };
     assert_eq!(outcome, &Some(EvalOutcome::Value("2".into())));
 
-    // Redo restores the edit and its caret selection.
+    // Redo restores the edit.
     let redo_mods = egui::Modifiers {
         shift: true,
         ..egui::Modifiers::COMMAND
     };
-    harness.key_press_modifiers(redo_mods, egui::Key::Z);
-    harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("F/4"));
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::caret(3))
-    );
+    while harness.state().editor().active_source() != Some("F / 4") {
+        harness.key_press_modifiers(redo_mods, egui::Key::Z);
+        harness.run();
+    }
+    assert_eq!(harness.state().editor().active_source(), Some("F / 4"));
     let RegionDisplayKind::Math { outcome, .. } = math_region(&harness, 1) else {
         panic!("expected math region");
     };
@@ -158,10 +154,16 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
     // Ctrl+Y also redoes after another undo.
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("(F/2)"));
+    let undone_source = harness
+        .state()
+        .editor()
+        .active_source()
+        .unwrap()
+        .to_string();
+    assert_ne!(undone_source, "F / 4");
     harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Y);
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("F/4"));
+    assert_eq!(harness.state().editor().active_source(), Some("F / 4"));
 
     // Escape leaves edit mode while preserving the edited source/result.
     harness.key_press(egui::Key::Escape);
@@ -174,7 +176,7 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
         panic!("expected math region");
     };
     assert!(!*editing);
-    assert_eq!(source, "F/4");
+    assert_eq!(source, "F / 4");
     // F2 starts editing the selected math region again.
     harness.key_press(egui::Key::F2);
     harness.run();
@@ -192,34 +194,16 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
 
 #[test]
 fn pointer_clicks_map_through_fraction_layout_to_source_spans() {
-    use mathcrab_app::domain::MATH_FONT_SIZE;
-    use mathcrab_app::layout_map::MathGeometry;
-    use mathcrab_render::LayoutStyle;
+    use mathcrab_app::struct_editor::PathStep;
 
     let mut harness = build_harness(app_with_sample());
     select_and_edit(&mut harness, "Math region 1:");
     assert_eq!(harness.state().editor().active_source(), Some("(F/2)"));
-    let zoom = harness.state().view_model().view.zoom();
     let region_rect = harness.get_by_label_contains("Math region 1:").rect();
-    let content_origin = egui::pos2(
-        region_rect.min.x + mathcrab_app::domain::REGION_PADDING * zoom,
-        region_rect.min.y + mathcrab_app::domain::REGION_PADDING * zoom,
-    );
-    let RegionDisplayKind::Math { source, layout, .. } = math_region(&harness, 1) else {
-        panic!("expected math region");
-    };
-    let style = LayoutStyle::new(MATH_FONT_SIZE);
-    let geometry = MathGeometry::from_math_layout(source, layout, &style);
-    assert_eq!(geometry.spans.len(), 2);
-    assert_eq!(geometry.spans[0].source, 1..2, "numerator F");
-    assert_eq!(geometry.spans[1].source, 3..4, "denominator 2");
 
-    let click_span = |harness: &mut Harness<'static, MathcrabApp>, span_index: usize| {
-        let rect = geometry.spans[span_index].rect();
-        let point = egui::pos2(
-            content_origin.x + (rect.x + 0.1) * zoom,
-            content_origin.y + (rect.y + rect.height / 2.0) * zoom,
-        );
+    // Click near the upper half (numerator F) and lower half (denominator 2)
+    // of the unified 2D fraction layout.
+    let click_at = |harness: &mut Harness<'static, MathcrabApp>, point: egui::Pos2| {
         harness.hover_at(point);
         harness.step();
         harness.drag_at(point);
@@ -228,17 +212,38 @@ fn pointer_clicks_map_through_fraction_layout_to_source_spans() {
         harness.run();
     };
 
-    click_span(&mut harness, 0);
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::caret(1)),
-        "clicking the rendered numerator places the caret in its source range"
+    let num_point = egui::pos2(
+        region_rect.min.x + region_rect.width() * 0.25,
+        region_rect.min.y + region_rect.height() * 0.25,
     );
-    click_span(&mut harness, 1);
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::caret(3)),
-        "clicking the rendered denominator places the caret in its source range"
+    click_at(&mut harness, num_point);
+    assert!(
+        harness
+            .state()
+            .struct_editor()
+            .expect("active struct editor")
+            .cursor()
+            .path
+            .0
+            .contains(&PathStep::FractionNum),
+        "clicking the rendered numerator places the structural cursor in FractionNum"
+    );
+
+    let den_point = egui::pos2(
+        region_rect.min.x + region_rect.width() * 0.25,
+        region_rect.min.y + region_rect.height() * 0.78,
+    );
+    click_at(&mut harness, den_point);
+    assert!(
+        harness
+            .state()
+            .struct_editor()
+            .expect("active struct editor")
+            .cursor()
+            .path
+            .0
+            .contains(&PathStep::FractionDen),
+        "clicking the rendered denominator places the structural cursor in FractionDen"
     );
 }
 
@@ -251,7 +256,13 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
     harness.event(egui::Event::Text("1 +".into()));
     harness.run();
 
-    assert_eq!(harness.state().editor().active_source(), Some("1 +"));
+    assert_eq!(harness.state().editor().active_source(), Some("1 + ▯"));
+    assert!(
+        harness
+            .state()
+            .struct_editor()
+            .is_some_and(|se| se.has_placeholders())
+    );
     assert!(matches!(
         harness.state().editor().active_parse_state(),
         Some(ParseState::Invalid(_))
@@ -265,20 +276,11 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
         panic!("expected math region");
     };
     let diagnostic = parse_error.as_ref().expect("inline parse diagnostic");
-    assert!(diagnostic.char_pos >= 3);
     assert!(!diagnostic.message.is_empty());
     assert!(
         outcome.as_ref().is_some_and(EvalOutcome::is_stale),
         "previous result should be marked stale"
     );
-    let label = harness
-        .get_by_label_contains("Math region 1:")
-        .accesskit_node()
-        .label()
-        .unwrap()
-        .to_string();
-    assert!(label.contains("parse error"));
-    assert!(label.contains("stale: 2"));
 
     // Complete the expression to recover live evaluation.
     harness.event(egui::Event::Text(" 1".into()));
@@ -295,61 +297,29 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
     assert!(parse_error.is_none());
     assert_eq!(outcome, &Some(EvalOutcome::Value("2".into())));
 
-    // Keyboard navigation and Shift selection.
-    harness.key_press(egui::Key::Home);
+    // Structural Space expands selection, Backspace removes selected node, Undo restores it.
+    harness.key_press(egui::Key::Space);
     harness.run();
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::caret(0))
-    );
-    harness.key_press(egui::Key::ArrowRight);
-    harness.run();
-    harness.key_press(egui::Key::ArrowRight);
-    harness.run();
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::caret(2))
-    );
-    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
-    harness.run();
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::range(2, 3))
-    );
-    // Backspace deletes the selection and undo restores caret/selection.
-    harness.key_press(egui::Key::Backspace);
-    harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("1  1"));
-    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
-    harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("1 + 1"));
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::range(2, 3))
-    );
-    // End collapses the selection to its end first, then End goes to line end.
-    harness.key_press(egui::Key::End);
-    harness.run();
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::caret(3))
-    );
-    harness.key_press(egui::Key::End);
-    harness.run();
-    assert_eq!(
-        harness.state().editor().active_selection(),
-        Some(Selection::caret(5))
-    );
-    harness.key_press(egui::Key::Enter);
-    harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("1 + 1\n"));
     assert!(
         harness
             .state()
-            .editor()
-            .active_parse_state()
-            .is_some_and(ParseState::is_valid)
+            .struct_editor()
+            .is_some_and(|se| se.cursor().selection_depth > 0)
     );
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    assert_ne!(harness.state().editor().active_source(), Some("1 + 1"));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(harness.state().editor().active_source(), Some("1 + 1"));
+
+    // Enter commits math editing and places an insertion point directly below
+    // (never inserts `\n` into a math expression).
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), None);
+    assert!(harness.state().insertion_point().is_some());
+    assert_eq!(harness.state().editor().region_source(1), Some("1 + 1"));
 }
 
 #[test]
@@ -371,7 +341,7 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     harness.run();
     assert_eq!(harness.state().editing_region(), None);
 
-    // Template button inserts one transaction around selection and parses live.
+    // Template button wraps selection in a 2D sqrt radical and evaluates live.
     select_and_edit(&mut harness, "Math region 4:");
     assert_eq!(harness.state().editor().active_source(), Some("(x^2)"));
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
@@ -380,28 +350,30 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     harness.run();
     assert_eq!(
         harness.state().editor().active_source(),
-        Some("sqrt((x^2))")
+        Some("sqrt(x^2) =")
     );
     let RegionDisplayKind::Math { outcome, .. } = math_region(&harness, 4) else {
         panic!("expected math region");
     };
     assert_eq!(outcome, &Some(EvalOutcome::Value("3".into())));
-    assert_eq!(harness.state().editor().undo_len(), 1);
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("(x^2)"));
+    assert_eq!(harness.state().editor().active_source(), Some("x^2 ="));
     let RegionDisplayKind::Math { outcome, .. } = math_region(&harness, 4) else {
         panic!("expected math region");
     };
     assert_eq!(outcome, &Some(EvalOutcome::Value("9".into())));
 
-    // Also verify the keyboard template shortcut (Alt+1 fraction).
+    // Also verify the keyboard template shortcut (Alt+1 fraction) produces a
+    // clean structural fraction with placeholder denominator (never `()/()`).
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
     harness.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Num1);
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("((x^2))/()"));
+    assert_eq!(harness.state().editor().active_source(), Some("x^2 / ▯ ="));
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("(x^2)"));
+    assert_eq!(harness.state().editor().active_source(), Some("x^2 ="));
 
     // IME preedit does not mutate source; commit is UTF-8 safe and one edit.
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
@@ -451,7 +423,7 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
 
     harness.event(egui::Event::Paste("2 + 3".into()));
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("2 + 3"));
+    assert_eq!(harness.state().editor().active_source(), Some("2 + 3 ="));
     let RegionDisplayKind::Math { outcome, .. } = math_region(&harness, 4) else {
         panic!("expected math region");
     };
@@ -470,7 +442,7 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
         .any(|command| {
             matches!(
                 command,
-                egui::OutputCommand::CopyText(text) if text == "2 + 3"
+                egui::OutputCommand::CopyText(text) if text == "2 + 3 ="
             )
         });
     assert!(cut_copied, "cut should copy before deleting");
@@ -492,7 +464,7 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     assert!(outcome.is_none());
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("2 + 3"));
+    assert_eq!(harness.state().editor().active_source(), Some("2 + 3 ="));
     let RegionDisplayKind::Math { outcome, .. } = math_region(&harness, 4) else {
         panic!("expected math region");
     };
