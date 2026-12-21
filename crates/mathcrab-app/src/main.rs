@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use mathcrab_app::app::MathcrabApp;
+use mathcrab_app::branding;
 use mathcrab_app::startup::parse_args;
 
 const USAGE: &str = "Usage: mathcrab-app [--open <path.mcrab> | <path.mcrab>]";
@@ -35,17 +36,23 @@ fn main() -> ExitCode {
         }
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1200.0, 800.0])
+        .with_title("Mathcrab")
+        .with_app_id(branding::APP_ID);
+    match eframe::icon_data::from_png_bytes(branding::APP_ICON_PNG) {
+        Ok(icon) => viewport = viewport.with_icon(icon),
+        Err(error) => eprintln!("warning: app icon not loaded: {error}"),
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 800.0])
-            .with_title("Mathcrab"),
+        viewport,
         ..Default::default()
     };
 
     let result = eframe::run_native(
         "Mathcrab",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(MathcrabApp::new(startup)))),
+        Box::new(move |_cc| Ok(Box::new(MathcrabApp::new(startup).with_splash()))),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -31,10 +31,16 @@ Related: [RFC 0003](rfcs/0003-gui-toolkit.md) (toolkit, fonts, theming requireme
 
 ## Current state (app)
 
-- Toolbar and menus are **text-only** egui buttons; default egui light/dark visuals.
-- No window/app icon (`ViewportBuilder` sets only the title), no splash screen, no file
-  icon for `.mcrab`.
-- Bundled fonts: Liberation Sans (Regular/Italic/Bold, OFL) for PDF export only.
+- Toolbar, menu and dialog buttons carry the own icon set next to their labels
+  (`src/icons.rs` rasterises the SVGs with the theme's text colour via `resvg`).
+- Window icon and Wayland/X11 app id are set in `main.rs`; Linux `.desktop` + MIME
+  files live in `packaging/linux/` (see `packaging/README.md`).
+- The desktop binary shows the splash over the first frames (click/key dismisses it);
+  Help → About shows the same art with runtime version and licence text.
+- Theme: warm neutral chrome, brand-orange accent for selection, focus, caret and
+  links, 6 px widget corners (`apply_display_preferences` / `Palette` in `app.rs`).
+- Fonts: Inter Regular for UI chrome; worksheet canvas still uses egui's default face;
+  Liberation Sans (Regular/Italic/Bold) for PDF export.
 
 ## Inventory & checklist
 
@@ -47,17 +53,17 @@ which are just a placeholder sunburst or duplicates).
 | Asset | Mathcad ref. | Mathcrab plan | Status |
 |---|---|---|---|
 | Logo / wordmark | PTC + Mathcad logos, several sizes | Own mark + "Mathcrab" wordmark, SVG, mono and colour variants | ☐ |
-| Splash / loading screen | 720×450 PNG per locale (10×), version + copyright baked in; static, fades after 0.3 s | See [Splash concept](#splash-concept). Art done (`branding/splash/splash.png`); not yet shown by the app | ◐ |
-| About dialog art | `mathcad_about_*`, PTC logo | Reuse logo + runtime text | ☐ |
+| Splash / loading screen | 720×450 PNG per locale (10×), version + copyright baked in; static, fades after 0.3 s | See [Splash concept](#splash-concept). Art done (`branding/splash/splash.png`); shown at startup over the first frames (`branding.rs`, `show_splash`) | ☑ |
+| About dialog art | `mathcad_about_*`, PTC logo | Splash art + runtime version/licence text (Help → About Mathcrab…) | ☑ |
 | App-menu button | 3-state round "Prime" button | Not needed (egui menu bar) unless the shell design calls for it | — |
 
 ### Platform icons
 
 | Asset | Mathcad ref. | Mathcrab plan | Status |
 |---|---|---|---|
-| App icon | `mathcadprime.ico` | SVG master → ICO (Windows), ICNS (macOS), PNG set 16–512 (Linux `hicolor`); set via `ViewportBuilder::with_icon` | ☐ |
+| App icon | `mathcadprime.ico` | SVG master → ICO (Windows), ICNS (macOS), PNG set 16–512 (Linux `hicolor`); set via `ViewportBuilder::with_icon`. Done: `branding/icon/mathcrab.svg` → `build_icons.py` | ☑ |
 | Worksheet file icon | `MCDXFile.ico`, `MCTXFile.ico` (template) | `.mcrab` document icon (template icon only if templates are added) | ☐ |
-| Linux desktop entry | — | `.desktop` file + MIME type `application/x-mathcrab` | ☐ |
+| Linux desktop entry | — | `.desktop` file + MIME type `application/x-mathcrab-worksheet` (`packaging/linux/`) | ☑ |
 
 ### UI icons
 
@@ -104,16 +110,16 @@ markers, docking-library hint images.
 | Use | Mathcad ref. | Mathcrab plan | Status |
 |---|---|---|---|
 | Math | `MathcadUniMath*` (4 proprietary OTFs) | STIX Two Math (OFL), per RFC 0003 | ☐ |
-| UI | Segoe UI (system) | Inter or another OFL UI face, per RFC 0003 | ☐ |
+| UI | Segoe UI (system) | Inter Regular (OFL), static instance subset to Latin/Greek/maths, UI chrome only | ☑ |
 | PDF text | — | Liberation Sans (bundled) until the UI/math fonts land | ☑ |
 
 ### Theme
 
 | Item | Mathcrab plan | Status |
 |---|---|---|
-| Colour tokens | Named semantic palette (surface, text, accent, error/warning/ok, selection, region outline) for light + dark, applied through `egui::Visuals` instead of scattered `Color32` literals | ☐ |
-| Accent colour | Own brand accent (not Mathcad's green/blue) | ☐ |
-| Shape & spacing | Rounded corners, consistent spacing scale, subtle shadows | ☐ |
+| Colour tokens | Named semantic palette (surface, text, accent, error/warning/ok, selection, region outline) for light + dark, applied through `egui::Visuals` instead of scattered `Color32` literals | ◐ (`Palette` gained chrome/accent tokens; literals still live in `app.rs`) |
+| Accent colour | Brand orange `#F26B1D`; UI uses a darker `#B04408` (light) / lighter `#FF8C46` (dark) for text-level contrast | ☑ |
+| Shape & spacing | Rounded corners, consistent spacing scale, subtle shadows | ◐ (6 px widget, 8 px menu, 12 px window corners; splash shadow) |
 | Worksheet page | Paper colour/shadow in light and dark; dark-mode worksheet that still prints light | ☐ |
 
 ## Splash concept
@@ -132,13 +138,13 @@ The name comes from Rust (Ferris the crab), so the splash leans into that.
   No models of unclear licence; no use of the official Ferris artwork beyond its CC0
   terms.
 - **Dark mode:** the splash is the same in both themes; it's a self-contained image.
-- **Reduce motion:** static image, no fade.
+- **Reduce motion:** static image, no fade (startup splash disappears without the 0.3 s fade).
 
 ## Proposed layout
 
 ```
 crates/mathcrab-app/assets/
-  branding/   logo.svg, wordmark.svg, app-icon.svg, splash/ (splash.blend, splash.png)
+  branding/   icon/ (mathcrab.svg + generated PNG/ICO/ICNS), splash/ (splash.blend, splash.png)
   icons/      <name>.svg (one per concept, kebab-case)
   fonts/      *.ttf / *.otf + LICENSE.txt
   LICENSES.md provenance table for third-party assets
@@ -155,6 +161,8 @@ script rather than hand-exported.
 | Splash crab, ∑, backdrop (`branding/splash/splash.blend`) | Modelled for Mathcrab (Ferris-inspired, not the official artwork) | Project licence (MIT OR Apache-2.0) |
 | UI icons (`assets/icons/*.svg`) | Drawn for Mathcrab | Project licence (MIT OR Apache-2.0) |
 | Splash wordmark font: Inter Bold (packed in `splash.blend`) | rsms/inter | OFL-1.1 |
+| App icon (`branding/icon/mathcrab.svg`, drawn by `draw_icon.py`) | Drawn for Mathcrab | Project licence (MIT OR Apache-2.0) |
+| UI font: Inter Regular (`fonts/Inter-Regular.ttf`, static subset of Inter 4.1) | rsms/inter, licence in `fonts/Inter-OFL.txt` | OFL-1.1 |
 
 ## Reference material (maintainers only)
 
