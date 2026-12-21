@@ -1122,6 +1122,17 @@ impl StructEditor {
         }
     }
 
+    /// Populate or clear the optional trailing display-unit conversion slot on
+    /// an [`MathEditStmt::Evaluate`] statement (no-op for other statement kinds).
+    pub fn set_unit_slot(&mut self, unit: Option<&str>) {
+        if let MathEditStmt::Evaluate { unit_slot, .. } = &mut self.stmt {
+            *unit_slot = match unit.map(str::trim).filter(|u| !u.is_empty()) {
+                Some(sym) => Some(MathEditNode::Token(sym.to_string())),
+                None => Some(MathEditNode::Placeholder),
+            };
+        }
+    }
+
     /// Convert the current structural tree into a [`Statement`].
     ///
     /// Returns `None` cleanly whenever unfinished placeholders or incomplete
@@ -1215,7 +1226,20 @@ impl StructEditor {
         style: &LayoutStyle,
         shaper: &dyn TextShaper,
     ) -> (LayoutBox, SlotMap) {
-        let annotated = layout_stmt(&self.stmt, style, shaper);
+        self.to_layout_box_with_eval(style, shaper, None)
+    }
+
+    /// Lay out the current structural tree with an optional inline evaluation
+    /// result placed between `=` and the trailing `unit_slot` (so the unit
+    /// conversion slot always sits cleanly to the right of the evaluated value
+    /// with zero overlap).
+    pub fn to_layout_box_with_eval(
+        &self,
+        style: &LayoutStyle,
+        shaper: &dyn TextShaper,
+        eval_text: Option<&str>,
+    ) -> (LayoutBox, SlotMap) {
+        let annotated = layout_stmt(&self.stmt, style, shaper, eval_text);
         let mut entries = Vec::new();
         collect_slots(Point { x: 0.0, y: 0.0 }, &annotated, &mut entries);
         (annotated.layout, SlotMap { entries })
@@ -2638,7 +2662,12 @@ fn make_row_annotated(
     }
 }
 
-fn layout_stmt(stmt: &MathEditStmt, style: &LayoutStyle, shaper: &dyn TextShaper) -> AnnotatedBox {
+fn layout_stmt(
+    stmt: &MathEditStmt,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    eval_text: Option<&str>,
+) -> AnnotatedBox {
     match stmt {
         MathEditStmt::Bare(node) => {
             layout_node(node, &NodePath::single(PathStep::StmtBare), style, shaper)
@@ -2681,6 +2710,16 @@ fn layout_stmt(stmt: &MathEditStmt, style: &LayoutStyle, shaper: &dyn TextShaper
             let eq_box =
                 make_text_annotated("=", style.font_size, TextStyle::NORMAL, shaper, None, false);
             let mut items = vec![expr_box, eq_box];
+            if let Some(eval) = eval_text.filter(|s| !s.is_empty()) {
+                items.push(make_text_annotated(
+                    eval,
+                    style.font_size,
+                    TextStyle::NORMAL,
+                    shaper,
+                    None,
+                    false,
+                ));
+            }
             if let Some(unit) = unit_slot {
                 items.push(layout_node(
                     unit,
@@ -3865,5 +3904,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn to_layout_box_with_eval_places_unit_slot_after_result_without_overlap() {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "F=");
+        let style = LayoutStyle::default();
+        let shaper = DeterministicShaper::default();
+        let (_, slots_plain) = ed.to_layout_box(&style, &shaper);
+        let (_, slots_eval) = ed.to_layout_box_with_eval(&style, &shaper, Some("735.8 N"));
+        let unit_path = NodePath::single(PathStep::StmtEvalUnit);
+        let plain_rect = slots_plain.rect_for(&unit_path).expect("unit slot rect");
+        let eval_rect = slots_eval.rect_for(&unit_path).expect("unit slot rect");
+        assert!(
+            eval_rect.x > plain_rect.x + 10.0,
+            "unit slot must shift cleanly to the right of embedded eval text: plain={} eval={}",
+            plain_rect.x,
+            eval_rect.x
+        );
     }
 }
