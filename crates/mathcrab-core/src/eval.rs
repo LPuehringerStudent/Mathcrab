@@ -152,6 +152,7 @@ impl Environment {
         }
     }
 
+    #[inline(never)]
     fn eval_vectorized(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
         match expr {
             Expr::Number(_)
@@ -282,18 +283,7 @@ impl Environment {
     ) -> Result<Value, ValueError> {
         let left = self.eval_in(lhs, ctx)?;
         let right = self.eval_in(rhs, ctx)?;
-        match op {
-            BinOp::Add => left.checked_add(&right),
-            BinOp::Sub => left.checked_sub(&right),
-            BinOp::Mul => left.checked_mul(&right),
-            BinOp::Div => left.checked_div(&right),
-            BinOp::Pow => match (&left, &right) {
-                (Value::Matrix(_), Value::Number(Number::Real(x))) if *x == -1.0 => {
-                    left.checked_inverse()
-                }
-                _ => left.checked_pow(&right),
-            },
-        }
+        apply_binary_op(op, &left, &right)
     }
 
     #[inline(never)]
@@ -567,63 +557,85 @@ impl Environment {
         }
     }
 
+    #[inline(never)]
     fn eval_call(
         &self,
         name: &str,
         args: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
-        let lowered = name.to_ascii_lowercase();
-        if lowered == "if" {
+        if name.eq_ignore_ascii_case("if") {
             return self.eval_if(args, ctx);
         }
-        if matches!(
-            lowered.as_str(),
-            "vectorize" | "vectorise" | "→" | "op_vectorize"
-        ) {
-            if args.len() != 1 {
-                return Err(wrong_arity("vectorize", "1", args.len()));
-            }
-            return self.eval_in(&args[0], &ctx.vectorized());
+        if is_vectorize_name(name) {
+            return self.eval_vectorize_call(args, ctx);
         }
-        if let Some(bound) = lookup_callable(name, ctx, &self.vars) {
-            return self.eval_bound_call(name, bound, args, ctx);
-        }
-        self.eval_builtin_call(name, &lowered, args, ctx)
+        self.eval_regular_call(name, args, ctx)
     }
 
     #[inline(never)]
-    fn eval_bound_call(
+    fn eval_vectorize_call(
         &self,
-        name: &str,
-        bound: Value,
         args: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
-        let bound = bound_callable(bound)?;
-        let args = self.eval_call_args(args, ctx)?;
-        match (bound, args) {
-            (
-                BoundCallable::Sentinel(bound_sentinel),
-                EvaluatedSequence::Sentinel(arg_sentinel),
-            ) => Ok(sentinel_many([&bound_sentinel, &arg_sentinel]).unwrap_or(arg_sentinel)),
-            (BoundCallable::Sentinel(bound_sentinel), EvaluatedSequence::Values(_)) => {
-                Ok(bound_sentinel)
-            }
-            (BoundCallable::Function(_), EvaluatedSequence::Sentinel(arg_sentinel)) => {
-                Ok(arg_sentinel)
-            }
-            (BoundCallable::Function(function), EvaluatedSequence::Values(values)) => {
+        if args.len() != 1 {
+            return Err(wrong_arity("vectorize", "1", args.len()));
+        }
+        self.eval_in(&args[0], &ctx.vectorized())
+    }
+
+    #[inline(never)]
+    fn eval_regular_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        match self.prepare_bound_call(name, args, ctx)? {
+            PreparedBoundCall::NotBound => self.eval_builtin_call(name, args, ctx),
+            PreparedBoundCall::Sentinel(sentinel) => Ok(*sentinel),
+            PreparedBoundCall::Function(function, values) => {
                 self.call_function(name, function, values, ctx)
             }
         }
     }
 
     #[inline(never)]
+    fn prepare_bound_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<PreparedBoundCall, ValueError> {
+        let Some(bound) = lookup_callable(name, ctx, &self.vars) else {
+            return Ok(PreparedBoundCall::NotBound);
+        };
+        let bound = bound_callable(bound)?;
+        let args = self.eval_call_args(args, ctx)?;
+        Ok(match (bound, args) {
+            (
+                BoundCallable::Sentinel(bound_sentinel),
+                EvaluatedSequence::Sentinel(arg_sentinel),
+            ) => PreparedBoundCall::Sentinel(Box::new(
+                sentinel_many([&bound_sentinel, &arg_sentinel]).unwrap_or(arg_sentinel),
+            )),
+            (BoundCallable::Sentinel(bound_sentinel), EvaluatedSequence::Values(_)) => {
+                PreparedBoundCall::Sentinel(Box::new(bound_sentinel))
+            }
+            (BoundCallable::Function(_), EvaluatedSequence::Sentinel(arg_sentinel)) => {
+                PreparedBoundCall::Sentinel(Box::new(arg_sentinel))
+            }
+            (BoundCallable::Function(function), EvaluatedSequence::Values(values)) => {
+                PreparedBoundCall::Function(function, values)
+            }
+        })
+    }
+
+    #[inline(never)]
     fn eval_builtin_call(
         &self,
         name: &str,
-        lowered: &str,
         args: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
@@ -631,7 +643,8 @@ impl Environment {
             EvaluatedSequence::Values(values) => values,
             EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
         };
-        self.dispatch_builtin(name, lowered, &values, ctx)
+        let lowered = name.to_ascii_lowercase();
+        self.dispatch_builtin(name, &lowered, &values, ctx)
     }
 
     #[inline(never)]
@@ -664,35 +677,59 @@ impl Environment {
         self.eval_in(&body, &inner)
     }
 
+    #[inline(never)]
     fn eval_if(&self, args: &[Expr], ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
         if args.len() != 3 {
             return Err(wrong_arity("if", "3", args.len()));
         }
-        let condition = self.eval_in(&args[0], ctx)?;
+        match self.eval_if_condition(&args[0], ctx)? {
+            IfDecision::Return(value) => Ok(*value),
+            IfDecision::Vectorized(shape, condition) => {
+                self.eval_vectorized_if(shape, &condition, &args[1], &args[2], ctx)
+            }
+            IfDecision::Select(flag) => {
+                let branch = if flag { &args[1] } else { &args[2] };
+                self.eval_in(branch, ctx)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn eval_if_condition(
+        &self,
+        cond_expr: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<IfDecision, ValueError> {
+        let condition = self.eval_in(cond_expr, ctx)?;
         if let Some(sentinel) = sentinel_single(&condition) {
-            return Ok(sentinel);
+            return Ok(IfDecision::Return(Box::new(sentinel)));
         }
         if ctx.vectorized
             && let Some(shape) = array_shape(&condition)
         {
-            let then_value = self.eval_in(&args[1], ctx)?;
-            let else_value = self.eval_in(&args[2], ctx)?;
-            return vectorized_select(shape, &condition, &then_value, &else_value);
+            return Ok(IfDecision::Vectorized(shape, Box::new(condition)));
         }
-        let flag = match condition {
-            Value::Bool(flag) => flag,
-            other => {
-                return Err(ValueError::TypeMismatch {
-                    expected: "a boolean",
-                    found: other.kind(),
-                });
-            }
-        };
-        if flag {
-            self.eval_in(&args[1], ctx)
-        } else {
-            self.eval_in(&args[2], ctx)
+        match condition {
+            Value::Bool(flag) => Ok(IfDecision::Select(flag)),
+            other => Err(ValueError::TypeMismatch {
+                expected: "a boolean",
+                found: other.kind(),
+            }),
         }
+    }
+
+    #[inline(never)]
+    fn eval_vectorized_if(
+        &self,
+        shape: ValueArrayShape,
+        condition: &Value,
+        then_expr: &Expr,
+        else_expr: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let then_value = self.eval_in(then_expr, ctx)?;
+        let else_value = self.eval_in(else_expr, ctx)?;
+        vectorized_select(shape, condition, &then_value, &else_value)
     }
 
     fn dispatch_builtin(
@@ -856,6 +893,41 @@ impl Environment {
 enum ValueArrayShape {
     Vector(usize),
     Matrix(usize, usize),
+}
+
+enum PreparedBoundCall {
+    NotBound,
+    Sentinel(Box<Value>),
+    Function(Arc<FunctionValue>, Vec<Value>),
+}
+
+enum IfDecision {
+    Select(bool),
+    Return(Box<Value>),
+    Vectorized(ValueArrayShape, Box<Value>),
+}
+
+fn is_vectorize_name(name: &str) -> bool {
+    name == "→"
+        || name.eq_ignore_ascii_case("vectorize")
+        || name.eq_ignore_ascii_case("vectorise")
+        || name.eq_ignore_ascii_case("op_vectorize")
+}
+
+#[inline(never)]
+fn apply_binary_op(op: BinOp, left: &Value, right: &Value) -> Result<Value, ValueError> {
+    match op {
+        BinOp::Add => left.checked_add(right),
+        BinOp::Sub => left.checked_sub(right),
+        BinOp::Mul => left.checked_mul(right),
+        BinOp::Div => left.checked_div(right),
+        BinOp::Pow => match (left, right) {
+            (Value::Matrix(_), Value::Number(Number::Real(x))) if *x == -1.0 => {
+                left.checked_inverse()
+            }
+            _ => left.checked_pow(right),
+        },
+    }
 }
 
 impl ValueArrayShape {
