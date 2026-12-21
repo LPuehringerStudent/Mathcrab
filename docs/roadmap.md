@@ -25,6 +25,7 @@ Rough milestones; order and scope will change as the project evolves.
 - [x] Math typesetting layout boxes (`mathcrab-render`)
 - [ ] WYSIWYG math editing (editor in review)
 - [ ] Text regions, pages, printing / PDF export
+- [ ] Own visual identity: logo, splash, app/file icons, UI icon set, theme (see [`assets.md`](assets.md))
 
 ## Later
 - [ ] 2D plots
