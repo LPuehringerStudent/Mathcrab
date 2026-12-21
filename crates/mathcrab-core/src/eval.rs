@@ -21,6 +21,7 @@ use crate::numeric::{
 use crate::ops::{
     compare_values, logical_not, matrix_transpose, sentinel_single, validate_matrix, vector_dot,
 };
+use crate::solvers::{self, SolveBlockSpec, SolveResult};
 use crate::value::{
     FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, QuantityValue, RangeValue, Value, ValueKind,
 };
@@ -94,6 +95,7 @@ pub struct Environment {
     vars: HashMap<String, Value>,
     origin: i64,
     tol: f64,
+    ctol: f64,
 }
 
 impl Default for Environment {
@@ -102,12 +104,13 @@ impl Default for Environment {
             vars: HashMap::new(),
             origin: 0,
             tol: DEFAULT_TOL,
+            ctol: solvers::DEFAULT_CTOL,
         }
     }
 }
 
 impl Environment {
-    /// Create an empty environment with Mathcad defaults (`ORIGIN = 0`, `TOL = 1e-3`).
+    /// Create an empty environment with Mathcad defaults (`ORIGIN = 0`, `TOL = 1e-3`, `CTOL = 1e-3`).
     pub fn new() -> Self {
         Self::default()
     }
@@ -157,6 +160,49 @@ impl Environment {
         Ok(self)
     }
 
+    /// Constraint tolerance used by solve block solvers (Mathcad `CTOL`,
+    /// default `1e-3`).
+    pub fn ctol(&self) -> f64 {
+        self.ctol
+    }
+
+    /// Set the solve block constraint tolerance used by subsequent
+    /// evaluations.
+    ///
+    /// Returns [`ValueError::InvalidArgument`] when `ctol` is not finite or
+    /// outside `(0, 1]`.
+    pub fn set_ctol(&mut self, ctol: f64) -> Result<(), ValueError> {
+        let ctol = calculus::validate_tol(ctol)?;
+        self.ctol = ctol;
+        if let Some(slot) = self.vars.get_mut("CTOL") {
+            *slot = Value::Number(Number::Real(self.ctol));
+        }
+        Ok(())
+    }
+
+    /// Builder-style constraint tolerance configuration.
+    pub fn with_ctol(mut self, ctol: f64) -> Result<Self, ValueError> {
+        self.set_ctol(ctol)?;
+        Ok(self)
+    }
+
+    /// Evaluate a solve block specification with the environment's current
+    /// `TOL` and `CTOL` settings and return the scalar/vector solution value.
+    pub fn solve_block(&self, spec: &SolveBlockSpec) -> Result<Value, ValueError> {
+        self.solve_block_result(spec)?.into_value()
+    }
+
+    /// Evaluate a solve block specification and return detailed diagnostics.
+    pub fn solve_block_result(&self, spec: &SolveBlockSpec) -> Result<SolveResult, ValueError> {
+        solvers::solve_block(spec, self.tol, self.ctol)
+    }
+
+    /// Alias for [`Environment::solve_block`] matching the WP-28 solve-block
+    /// engine naming.
+    pub fn eval_solve_block(&self, spec: &SolveBlockSpec) -> Result<Value, ValueError> {
+        self.solve_block(spec)
+    }
+
     /// Execute a statement. Definitions insert eagerly and return the value.
     pub fn exec(&mut self, stmt: &Statement) -> Result<Value, ValueError> {
         match stmt {
@@ -168,6 +214,9 @@ impl Environment {
                 } else if name == "TOL" {
                     let tol = tol_from_value(&value)?;
                     self.tol = tol;
+                } else if name == "CTOL" {
+                    let ctol = tol_from_value(&value)?;
+                    self.ctol = ctol;
                 }
                 self.vars.insert(name.clone(), value.clone());
                 Ok(value)
@@ -451,6 +500,10 @@ impl Environment {
             && let Ok(tol) = tol_from_value(&value)
         {
             self.tol = tol;
+        } else if name == "CTOL"
+            && let Ok(ctol) = tol_from_value(&value)
+        {
+            self.ctol = ctol;
         }
         self.vars.insert(name, value);
     }
@@ -467,6 +520,9 @@ impl Environment {
         }
         if name == "TOL" {
             return Number::real(self.tol).map(Value::Number);
+        }
+        if name == "CTOL" {
+            return Number::real(self.ctol).map(Value::Number);
         }
         if ctx.frame.is_none()
             && let Some(value) = self.vars.get(name)
@@ -722,6 +778,9 @@ impl Environment {
         args: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
+        if name.eq_ignore_ascii_case("root") && lookup_callable(name, ctx, &self.vars).is_none() {
+            return self.eval_root_call(args, ctx);
+        }
         match self.prepare_bound_call(name, args, ctx)? {
             PreparedBoundCall::NotBound => self.eval_builtin_call(name, args, ctx),
             PreparedBoundCall::Sentinel(sentinel) => Ok(*sentinel),
@@ -1130,6 +1189,10 @@ impl Environment {
             _ => {}
         }
         match name {
+            "polyroots" | "polyroots_0" | "polyroots_1" | "polyroots_2" | "rkfixed" | "rkadapt"
+            | "adams" | "radau" | "stiffb" | "sbval" | "odesolve" | "__odesolve_interp" => {
+                self.eval_solver_builtin(name, args, ctx)
+            }
             "sin" => unary_number(name, args, Number::sin),
             "cos" => unary_number(name, args, Number::cos),
             "tan" => unary_number(name, args, Number::tan),
@@ -1418,6 +1481,346 @@ impl Environment {
             components.push(partial);
         }
         Value::vector(components)
+    }
+
+    #[inline(never)]
+    fn eval_solver_builtin(
+        &self,
+        name: &str,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        match name {
+            "polyroots" | "polyroots_0" | "polyroots_1" | "polyroots_2" => {
+                self.eval_polyroots_builtin(args)
+            }
+            "rkfixed" | "rkadapt" | "adams" | "radau" | "stiffb" | "sbval" | "odesolve"
+            | "__odesolve_interp" => self.eval_ode_builtin(name, args, ctx),
+            _ => unreachable!("eval_solver_builtin called for non-solver builtin"),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_polyroots_builtin(&self, args: &[Value]) -> Result<Value, ValueError> {
+        if args.len() != 1 {
+            return Err(wrong_arity("polyroots", "1", args.len()));
+        }
+        if let Some(sentinel) = sentinel_single(&args[0]) {
+            return Ok(sentinel);
+        }
+        solvers::polyroots(&args[0])
+    }
+
+    #[inline(never)]
+    fn eval_root_call(&self, args: &[Expr], ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        if args.len() != 2 && args.len() != 4 {
+            return Err(wrong_arity("root", "2 or 4", args.len()));
+        }
+        let scalar_ctx = ctx.scalar();
+        let first = self.eval_in(&args[0], &scalar_ctx);
+        if let Ok(Value::Function(function)) = &first {
+            let rest = match self.eval_sequence(&args[1..], ctx)? {
+                EvaluatedSequence::Values(values) => values,
+                EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
+            };
+            let eval_root = |sample: Value| {
+                self.call_function("root", Arc::clone(function), vec![sample], &scalar_ctx)
+            };
+            if rest.len() == 1 {
+                return solvers::root_unbracketed(&rest[0], eval_root, self.tol);
+            }
+            if rest.len() == 3 {
+                return solvers::root_guess_or_bracket(
+                    &rest[0], &rest[1], &rest[2], eval_root, self.tol,
+                );
+            }
+            return Err(wrong_arity("root", "2 or 4", args.len()));
+        }
+        let Expr::Ident(var) = &args[1] else {
+            if let Ok(value) = first {
+                return match value {
+                    Value::Error(_) | Value::Undefined => Ok(value),
+                    other => Err(ValueError::TypeMismatch {
+                        expected: "a function",
+                        found: other.kind(),
+                    }),
+                };
+            }
+            return first;
+        };
+        let bounds = if args.len() == 4 {
+            let values = match self.eval_sequence(&args[2..], ctx)? {
+                EvaluatedSequence::Values(values) => values,
+                EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
+            };
+            (Some(values[0].clone()), Some(values[1].clone()))
+        } else {
+            (None, None)
+        };
+        let body = &args[0];
+        let evaluate = |sample: Value| {
+            let binding = LocalBinding {
+                name: var.as_str(),
+                value: sample,
+                parent: scalar_ctx.local,
+            };
+            let inner = scalar_ctx.with_local(&binding);
+            self.eval_in(body, &inner)
+        };
+        if let (Some(low), Some(high)) = (&bounds.0, &bounds.1) {
+            if let Ok(guess) = self.lookup_ident(var, &scalar_ctx)
+                && matches!(guess, Value::Number(_) | Value::Quantity(_))
+            {
+                return solvers::root_guess_or_bracket(&guess, low, high, evaluate, self.tol);
+            }
+            return solvers::root_bracketed(low, high, evaluate, self.tol);
+        }
+        let guess = self.lookup_ident(var, &scalar_ctx)?;
+        if let Some(sentinel) = sentinel_single(&guess) {
+            return Ok(sentinel);
+        }
+        solvers::root_unbracketed(&guess, evaluate, self.tol)
+    }
+
+    #[inline(never)]
+    fn eval_ode_builtin(
+        &self,
+        name: &str,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        if name == "__odesolve_interp" {
+            if args.len() != 2 {
+                return Err(wrong_arity(name, "2", args.len()));
+            }
+            if let Some(sentinel) = sentinel_many(args.iter()) {
+                return Ok(sentinel);
+            }
+            return solvers::interpolate_solution(&args[0], &args[1]);
+        }
+        if let Some(sentinel) = sentinel_many(args.iter()) {
+            return Ok(sentinel);
+        }
+        let scalar_ctx = ctx.scalar();
+        match name {
+            "rkfixed" => {
+                if args.len() != 5 {
+                    return Err(wrong_arity("rkfixed", "5", args.len()));
+                }
+                let n = parse_positive_count(&args[3], "rkfixed")?;
+                let function = require_function_arg(&args[4], "rkfixed")?;
+                solvers::rkfixed_value(&args[0], &args[1], &args[2], n, |x, y| {
+                    self.call_ode_function("rkfixed", &function, x, y, &scalar_ctx)
+                })
+            }
+            "rkadapt" => {
+                let (n, function, tol) = parse_ode_5_or_6_args("rkadapt", args, self.tol, 3)?;
+                solvers::rkadapt_value(
+                    &args[0],
+                    &args[1],
+                    &args[2],
+                    n,
+                    |x, y| self.call_ode_function("rkadapt", &function, x, y, &scalar_ctx),
+                    tol,
+                )
+            }
+            "adams" => {
+                let (n, function, tol) = parse_ode_5_or_6_args("adams", args, self.tol, 3)?;
+                solvers::adams_value(
+                    &args[0],
+                    &args[1],
+                    &args[2],
+                    n,
+                    |x, y| self.call_ode_function("adams", &function, x, y, &scalar_ctx),
+                    tol,
+                )
+            }
+            "radau" => {
+                let (n, function, tol) = parse_ode_5_or_6_args("radau", args, self.tol, 3)?;
+                solvers::radau_value(
+                    &args[0],
+                    &args[1],
+                    &args[2],
+                    n,
+                    |x, y| self.call_ode_function("radau", &function, x, y, &scalar_ctx),
+                    tol,
+                )
+            }
+            "stiffb" => {
+                let (n, function, jacobian, tol) = if args.len() == 5 {
+                    let n = parse_positive_count(&args[3], "stiffb")?;
+                    let function = require_function_arg(&args[4], "stiffb")?;
+                    (n, function, None, self.tol)
+                } else if args.len() == 6 {
+                    let n = parse_positive_count(&args[3], "stiffb")?;
+                    let function = require_function_arg(&args[4], "stiffb")?;
+                    let jacobian = require_function_arg(&args[5], "stiffb")?;
+                    (n, function, Some(jacobian), self.tol)
+                } else {
+                    return Err(wrong_arity("stiffb", "5 or 6", args.len()));
+                };
+                if let Some(jacobian) = jacobian {
+                    solvers::stiffb_value(
+                        &args[0],
+                        &args[1],
+                        &args[2],
+                        n,
+                        |x, y| self.call_ode_function("stiffb", &function, x, y, &scalar_ctx),
+                        |x, y| self.call_ode_function("stiffb", &jacobian, x, y, &scalar_ctx),
+                        tol,
+                    )
+                } else {
+                    solvers::radau_value(
+                        &args[0],
+                        &args[1],
+                        &args[2],
+                        n,
+                        |x, y| self.call_ode_function("stiffb", &function, x, y, &scalar_ctx),
+                        tol,
+                    )
+                }
+            }
+            "sbval" => {
+                if args.len() != 6 {
+                    return Err(wrong_arity("sbval", "6", args.len()));
+                }
+                let derivative = require_function_arg(&args[3], "sbval")?;
+                let load = require_function_arg(&args[4], "sbval")?;
+                let score = require_function_arg(&args[5], "sbval")?;
+                solvers::sbval_value(
+                    &args[0],
+                    &args[1],
+                    &args[2],
+                    |x, y| self.call_ode_function("sbval", &derivative, x, y, &scalar_ctx),
+                    |x, values| self.call_ode_function("sbval", &load, x, values, &scalar_ctx),
+                    |x, y| self.call_ode_function("sbval", &score, x, y, &scalar_ctx),
+                    self.tol,
+                )
+            }
+            "odesolve" => {
+                let (n, function, method) = match args.len() {
+                    4 => (
+                        100usize,
+                        require_function_arg(&args[3], "odesolve")?,
+                        solvers::OdeMethod::Radau,
+                    ),
+                    5 => (
+                        parse_positive_count(&args[3], "odesolve")?,
+                        require_function_arg(&args[4], "odesolve")?,
+                        solvers::OdeMethod::Radau,
+                    ),
+                    6 => {
+                        let n = parse_positive_count(&args[3], "odesolve")?;
+                        let function = require_function_arg(&args[4], "odesolve")?;
+                        let method_name = match &args[5] {
+                            Value::String(text) => text.as_str(),
+                            other => {
+                                return Err(ValueError::TypeMismatch {
+                                    expected: "a method name string",
+                                    found: other.kind(),
+                                });
+                            }
+                        };
+                        (n, function, parse_ode_method(method_name)?)
+                    }
+                    _ => return Err(wrong_arity("odesolve", "4, 5 or 6", args.len())),
+                };
+                solvers::odesolve_function(
+                    &args[0],
+                    &args[1],
+                    &args[2],
+                    n,
+                    |x, y| self.call_ode_function("odesolve", &function, x, y, &scalar_ctx),
+                    method,
+                    self.tol,
+                )
+            }
+            _ => Err(ValueError::UnknownFunction(name.to_string())),
+        }
+    }
+
+    #[inline(never)]
+    fn call_ode_function(
+        &self,
+        name: &str,
+        function: &Arc<FunctionValue>,
+        x: Value,
+        ys: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let y_value = if ys.len() == 1 {
+            ys[0].clone()
+        } else {
+            Value::vector(ys.to_vec())?
+        };
+        self.call_function(name, Arc::clone(function), vec![x, y_value], ctx)
+    }
+}
+
+fn parse_positive_count(value: &Value, name: &str) -> Result<usize, ValueError> {
+    let raw = integer_bound(value, "number of steps")?;
+    if raw <= 0 {
+        return Err(ValueError::InvalidArgument(format!(
+            "{name} expects a positive integer number of steps"
+        )));
+    }
+    usize::try_from(raw)
+        .map_err(|_| ValueError::InvalidArgument(format!("{name} step count is too large")))
+}
+
+fn parse_optional_tolerance(value: &Value) -> Result<f64, ValueError> {
+    tol_from_value(value)
+}
+
+fn parse_ode_method(name: &str) -> Result<solvers::OdeMethod, ValueError> {
+    match name.to_ascii_lowercase().as_str() {
+        "rkfixed" | "rk4" => Ok(solvers::OdeMethod::RkFixed),
+        "rkadapt" | "dormand-prince" => Ok(solvers::OdeMethod::RkAdapt),
+        "adams" | "adams-bashforth-moulton" => Ok(solvers::OdeMethod::Adams),
+        "radau" | "radau5" | "stiff" => Ok(solvers::OdeMethod::Radau),
+        "stiffb" => Ok(solvers::OdeMethod::Stiffb),
+        "auto" | "adams/bdf (auto)" => Ok(solvers::OdeMethod::Radau),
+        other => Err(ValueError::InvalidArgument(format!(
+            "unknown ODE method: {other}"
+        ))),
+    }
+}
+
+fn parse_ode_5_or_6_args(
+    name: &str,
+    args: &[Value],
+    default_tol: f64,
+    n_index: usize,
+) -> Result<(usize, Arc<FunctionValue>, f64), ValueError> {
+    match args.len() {
+        5 => {
+            let n = parse_positive_count(&args[n_index], name)?;
+            let function = require_function_arg(&args[n_index + 1], name)?;
+            Ok((n, function, default_tol))
+        }
+        6 => {
+            let n = parse_positive_count(&args[n_index], name)?;
+            if matches!(args[n_index + 1], Value::Function(_)) {
+                let function = require_function_arg(&args[n_index + 1], name)?;
+                let tol = parse_optional_tolerance(&args[n_index + 2])?;
+                Ok((n, function, tol))
+            } else {
+                let tol = parse_optional_tolerance(&args[n_index + 1])?;
+                let function = require_function_arg(&args[n_index + 2], name)?;
+                Ok((n, function, tol))
+            }
+        }
+        _ => Err(wrong_arity(name, "5 or 6", args.len())),
+    }
+}
+
+fn require_function_arg(value: &Value, _name: &str) -> Result<Arc<FunctionValue>, ValueError> {
+    match value {
+        Value::Function(function) => Ok(Arc::clone(function)),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a function",
+            found: other.kind(),
+        }),
     }
 }
 
