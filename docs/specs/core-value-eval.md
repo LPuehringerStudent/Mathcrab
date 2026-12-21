@@ -121,6 +121,9 @@
     `sqrt`, `cbrt`, `abs`, `sign`, `floor`, `ceil`, `round` (half away from
     zero), `trunc`, `atan2`, `min`/`max` (2+ args), `mod`, `polar`, `re`, `im`,
     `arg`, `conj`/`conjugate`;
+  - `cbrt`: real inputs use the real cube root, including negative reals
+    (`cbrt(-8) = -2`); complex inputs use the principal cube root; non-finite
+    outcomes error.
   - conversions/arrays: `to_unit`, `rows`, `cols`, `length`, `transpose`,
     `dot`, `cross`, `values`, `sum`, `product` (accept ranges/vectors where
     specified by tests); `if` as lazy special form.
