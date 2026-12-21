@@ -862,8 +862,11 @@ fn legacy_precedence(expr: &Expr) -> u8 {
             ..
         }
         | Expr::Compare { .. }
-        | Expr::Logical { .. }
-        | Expr::Range { .. } => 1,
+        | Expr::Logical { .. } => 1,
+        // Ranges bind looser than additive operators in the parser grammar,
+        // so a range operand of `+`/`-`/`*` must be parenthesized to preserve
+        // the AST meaning when typeset.
+        Expr::Range { .. } => 0,
     }
 }
 
@@ -1106,8 +1109,10 @@ fn radical_box(radicand: LayoutBox, index: Option<LayoutBox>, style: &LayoutStyl
     let gap = Width(style.em(style.radical_gap));
     let nominal_sign_width = style.em(style.radical_sign_width);
 
+    // Mathcad places an nth-root index to the left of the radical sign,
+    // so the reserved left space is the index width plus the sign width.
     let sign_width = match index_metrics {
-        Some(metrics) => nominal_sign_width.max(metrics.width.0 + style.em(0.05)),
+        Some(metrics) => non_negative(nominal_sign_width + metrics.width.0),
         None => nominal_sign_width,
     };
     let radicand_top = rule_thickness.0 + clearance.0;
