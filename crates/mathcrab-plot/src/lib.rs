@@ -1,0 +1,74 @@
+//! Toolkit-independent 2D XY and polar plot engine for Mathcrab.
+//!
+//! The crate owns three deterministic stages:
+//!
+//! 1. **Model** ([`model`]): plot documents, axes, traces, markers, styling.
+//! 2. **Evaluation** ([`eval`]): expression evaluation, unit-aware axis
+//!    resolution, adaptive sampling, gap splitting, and tick generation.
+//! 3. **Layout** ([`layout`]): clipped [`PlotDrawOp`] primitives in document
+//!    points ready for both a screen backend and vector PDF export.
+//!
+//! No GUI toolkit, font shaper, or platform API is involved. Layout uses fixed
+//! [`measure_text`] metrics and `f64` geometry, so repeated evaluations and
+//! layouts produce identical operations.
+//!
+//! # Example
+//!
+//! ```
+//! use mathcrab_plot::{AxisSpec, Plot, TraceSpec, render_plot_default};
+//!
+//! let plot = Plot::xy()
+//!     .with_title("Parabola")
+//!     .with_x_axis(AxisSpec::new().with_range(-2.0, 2.0).with_label("x"))
+//!     .with_y_axis(AxisSpec::new().with_label("y"));
+//! let mut plot = plot;
+//! plot.add_trace(TraceSpec::function("x^2").with_name("x^2"));
+//! let scene = render_plot_default(&plot).expect("valid plot");
+//! assert!(!scene.ops.is_empty());
+//! ```
+//!
+//! # Units and sampling
+//!
+//! Expressions are parsed with `mathcrab-parser` and evaluated in a
+//! `mathcrab-core::Environment`, so worksheet definitions and unit arithmetic
+//! work unchanged. Axis display units convert SI quantities into the requested
+//! unit (for example metres to centimetres or radians to degrees). Traces
+//! sharing an axis must agree on physical dimension; mismatches fail closed
+//! with [`PlotError::DimensionMismatch`].
+//!
+//! Function traces are sampled on a deterministic uniform grid and refined
+//! adaptively near high curvature and discontinuities. Invalid samples
+//! (division by zero, non-finite results, complex results, or non-positive
+//! values on a log axis) split the trace into separate segments so gaps are
+//! never bridged by a line.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod error;
+pub mod eval;
+pub mod geometry;
+pub mod layout;
+pub mod model;
+pub mod ticks;
+
+pub use error::PlotError;
+pub use eval::{
+    AxisOverrideExpressions, AxisTick, EvaluatedMarker, EvaluatedPlot, EvaluatedTrace, PlotPoint,
+    ResolvedAxis, evaluate_plot, evaluate_plot_default, evaluate_plot_with_env, parse_expression,
+    polar_to_cartesian, resolve_axis_expressions,
+};
+pub use geometry::{Point, Rect, TextMetrics, clip_polyline, clip_segment, measure_text};
+pub use layout::{
+    PlotDrawOp, PlotLayoutOptions, PlotScene, Stroke, TextAnchor, layout_plot, render_plot,
+    render_plot_default,
+};
+pub use model::{
+    AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, GridSpec, LegendPosition, LegendSpec,
+    LineStyle, MarkerOrientation, MarkerSpec, Plot, PlotKind, PlotLimits, SamplingConfig,
+    SymbolKind, TraceDomain, TraceSpec, TraceStyle,
+};
+pub use ticks::{
+    auto_range, format_tick, format_tick_with_step, linear_ticks_with_step, log10_ticks,
+    nice_linear_step, nice_linear_ticks,
+};

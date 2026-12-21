@@ -1895,6 +1895,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathcrab-plot"
+version = "0.1.0"
+dependencies = [
+ "mathcrab-core",
+ "mathcrab-parser",
+ "mathcrab-units",
+]
+
+[[package]]
 name = "mathcrab-render"
 version = "0.1.0"
 dependencies = [
