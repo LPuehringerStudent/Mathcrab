@@ -37,6 +37,10 @@ egui = "0.38.1"
 krilla = { version = "0.8.2", default-features = false, features = ["simple-text"] }
 rfd = "0.18.0"
 directories = "6.0.0"
+# PNG decoding for the window icon and splash; already pulled in by eframe.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+# Renders the bundled SVG icon set with the theme colour (no text, no raster images).
+resvg = { version = "0.51.0", default-features = false }
 
 [dev-dependencies]
 egui_kittest = "0.38.1"
