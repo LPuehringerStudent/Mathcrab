@@ -62,8 +62,7 @@ subset, visual identity assets) are also out of scope until separately accepted.
   unless a separate implementation task explicitly says otherwise.
 - Editing accepted RFCs, this spec pack, root manifests, `Cargo.lock`, CI
   workflows, or unrelated crates.
-- Proprietary `.mcdx`/`.xmcd` files, PTC code/assets/fonts, screenshots, or
-  network/OS-printer/GPU-dependent tests. Use synthetic archives/fixtures.
+- Network/OS-printer/GPU-dependent tests. Use self-contained deterministic test fixtures.
 - Inventing expected behaviour for Draft/later roadmap features.
 
 ## Worker rules
@@ -79,8 +78,8 @@ subset, visual identity assets) are also out of scope until separately accepted.
 4. Use deterministic inputs and explicit seeds. No wall-clock dependence, no
    real filesystem outside temp dirs, no external processes, no network, no
    relying on installed fonts/display/GPU.
-5. Use synthetic fixtures generated in-test or by `mathcrab-testkit`; never
-   commit proprietary worksheets or extracted Mathcad resources.
+5. Use deterministic fixtures generated in-test or by `mathcrab-testkit` so tests stay
+   fast and self-contained.
 6. Tests must compile against public APIs (or crate-private modules for app
    unit tests where that is the existing convention). Prefer asserting exact
    variants/values over brittle formatted strings, except where formatting is

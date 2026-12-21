@@ -15,7 +15,7 @@ Thumbs.db
 .env.*
 .claude/settings.local.json
 
-# Proprietary files: never commit PTC Mathcad worksheets you don't have rights to share
+# Local scratch Mathcad worksheets
 *.mcdx
 *.xmcd
 
