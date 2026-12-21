@@ -197,6 +197,27 @@ fn trig_hyperbolic_reciprocal_and_inverse_functions() {
         "cot(acot(z))",
     );
     let _ = acot_z;
+    // Reference `mcacot` computes pi/2 - atan(z); this fixes the branch on
+    // the left half-plane.
+    assert_complex_close(
+        &eval(call("acot", vec![complex_expr(-0.7, 1.2)])).unwrap(),
+        2.649_370_710_206_788_7,
+        -0.577_057_377_653_430_7,
+        1e-12,
+        "acot(-0.7+1.2i)",
+    );
+    assert_complex_close(
+        &eval(binary(
+            BinOp::Sub,
+            num(FRAC_PI_2),
+            call("atan", vec![complex_expr(-0.7, 1.2)]),
+        ))
+        .unwrap(),
+        2.649_370_710_206_788_7,
+        -0.577_057_377_653_430_7,
+        1e-12,
+        "pi/2 - atan(-0.7+1.2i)",
+    );
 
     // sinc is unnormalised sin(z)/z and continuous at zero.
     assert_eq!(eval_real(call("sinc", vec![num(0.0)])), 1.0);
@@ -295,7 +316,41 @@ fn rounding_log_and_piecewise_helpers() {
     assert_eq!(eval_real(call("δ", vec![num(2.0), num(2.0)])), 1.0);
     assert_eq!(eval_real(call("δ", vec![num(2.0), num(3.0)])), 0.0);
     assert_eq!(eval_real(call("delta", vec![num(3.0), num(3.0)])), 1.0);
+    assert!(matches!(
+        eval(call("delta", vec![num(1.5), num(1.5)])),
+        Err(ValueError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        eval(call("delta", vec![num(2.0), num(2.5)])),
+        Err(ValueError::InvalidArgument(_))
+    ));
     assert_eq!(eval_real(call("Φ", vec![qty_expr(-2.0, "m")])), 0.0);
+
+    // Reference `Efi.Core` log accepts any positive base other than 1.
+    assert_close(
+        eval_real(call("log", vec![num(100.0), num(1e-20)])),
+        -0.1,
+        1e-12,
+        "log(100, 1e-20)",
+    );
+    assert!(matches!(
+        eval(call("log", vec![num(100.0), num(1.0)])),
+        Err(ValueError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        eval(call("log", vec![num(100.0), num(0.0)])),
+        Err(ValueError::InvalidArgument(_))
+    ));
+
+    // Uppercase rounding multiples use |y| per reference `Efi.Core`.
+    assert_eq!(eval_real(call("Round", vec![num(1.234), num(-0.01)])), 1.23);
+    assert_eq!(eval_real(call("Floor", vec![num(3.23), num(-1.0)])), 3.0);
+    assert_eq!(eval_real(call("Ceil", vec![num(3.23), num(-1.0)])), 4.0);
+    assert_eq!(eval_real(call("Trunc", vec![num(-2.9), num(-1.0)])), -2.0);
+    assert!(matches!(
+        eval(call("Round", vec![num(1.0), complex_expr(1.0, 1.0)])),
+        Err(ValueError::TypeMismatch { .. })
+    ));
 
     // Type predicates and their interoperability with if().
     assert_eq!(
@@ -562,6 +617,10 @@ fn bessel_reference_values() {
         ("Kn", 2.0, 5.0, 0.005_308_943_712_223_46),
         ("Jn", 0.5, 2.0, 0.513_016_136_561_828),
         ("Kn", 0.5, 1.0, 0.461_068_504_447_896),
+        ("Jn", 1.5, 14.0, -0.014_069_717_985_152_164),
+        ("Yn", 0.75, 14.5, -0.004_006_313_742_126_098_5),
+        ("Kn", 2.5, 10.0, 2.393_132_586_462_789e-5),
+        ("Kn", 0.5, 11.9, 2.467_073_697_799_281e-6),
     ] {
         assert_rel_close(
             eval_real(call(name, vec![num(order), num(x)])),
@@ -616,6 +675,9 @@ fn bessel_reference_values() {
 fn airy_reference_values() {
     let cases = [
         ("Ai", 0.0, 0.355_028_053_887_817_2),
+        ("Bi", 0.0, 0.614_926_627_446_000_7),
+        ("dAi", 0.0, -0.258_819_403_792_806_8),
+        ("dBi", 0.0, 0.448_288_357_353_826_4),
         ("Ai", 1.0, 0.135_292_416_312_881_4),
         ("Ai", 5.0, 0.000_108_344_428_136_074_4),
         ("Ai", 10.0, 1.104_753_255_289_868_6e-10),
@@ -659,6 +721,15 @@ fn airy_reference_values() {
 fn string_functions_utf8_and_origin() {
     assert_eq!(eval_real(call("strlen", vec![string("héllo")])), 5.0);
     assert_eq!(eval_real(call("strlen", vec![string("")])), 0.0);
+    assert_eq!(eval_real(call("strlen", vec![string("😀x")])), 2.0);
+    assert_eq!(
+        eval(call("substr", vec![string("😀x"), num(0.0), num(1.0)])).unwrap(),
+        Value::String("😀".into())
+    );
+    assert_eq!(
+        eval(call("search", vec![string("😀x"), string("x"), num(0.0)])).unwrap(),
+        Value::Number(Number::Real(1.0))
+    );
     assert_eq!(
         eval(call("substr", vec![string("héllo"), num(1.0), num(3.0)])).unwrap(),
         Value::String("éll".into())
@@ -749,6 +820,10 @@ fn string_functions_utf8_and_origin() {
         eval(call("vec2str", vec![Expr::Vector(vec![num(0.0)])])),
         Err(ValueError::InvalidArgument(_))
     ));
+    assert_eq!(
+        eval(call("vec2str", vec![Expr::Vector(vec![num(65.9)])])).unwrap(),
+        Value::String("A".into())
+    );
     // User error function.
     match eval(call("error", vec![string("boom")])) {
         Err(ValueError::InvalidArgument(msg)) => assert_eq!(msg, "boom"),
@@ -1100,6 +1175,22 @@ fn function_doc_registry_covers_builtins() {
         "lsolve",
         "svd",
         "det",
+        "deriv",
+        "pderiv",
+        "integral",
+        "integrate",
+        "romberg",
+        "limit",
+        "limitleft",
+        "limitright",
+        "gradient",
+        "grad",
+        "phi",
+        "lnγ",
+        "matrix_transpose",
+        "row_selector",
+        "column_selector",
+        "matrix_inverse",
     ];
     for name in required {
         assert!(

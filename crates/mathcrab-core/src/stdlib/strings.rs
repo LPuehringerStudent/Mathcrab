@@ -268,14 +268,8 @@ fn builtin_vec2str(args: &[Value]) -> Result<Value, ValueError> {
     };
     let mut output = String::with_capacity(items.len());
     for item in items {
-        let code = match item {
-            Value::Number(Number::Real(x)) => {
-                let rounded = x.round();
-                if (x - rounded).abs() > 1e-9 {
-                    return Err(ValueError::InvalidArgument("bad string character".into()));
-                }
-                rounded as i64
-            }
+        let x = match item {
+            Value::Number(Number::Real(x)) => *x,
             Value::Number(Number::Complex(_)) => {
                 return Err(ValueError::TypeMismatch {
                     expected: "a real vector",
@@ -289,15 +283,18 @@ fn builtin_vec2str(args: &[Value]) -> Result<Value, ValueError> {
                 });
             }
         };
-        let allowed = code == 9
-            || code == 10
-            || code == 13
-            || (32..=55295).contains(&code)
-            || (57344..=65533).contains(&code);
-        if !allowed || !(0..=0x10ffff).contains(&code) {
+        // Reference `Efi.Core::vec2str` accepts the same UTF-16-compatible
+        // code ranges and converts each accepted entry to a char.
+        let allowed = x == 9.0
+            || x == 10.0
+            || x == 13.0
+            || (32.0..=55295.0).contains(&x)
+            || (57344.0..=65533.0).contains(&x);
+        if !allowed {
             return Err(ValueError::InvalidArgument("bad string character".into()));
         }
-        let Some(ch) = char::from_u32(code as u32) else {
+        let code = x.trunc() as u32;
+        let Some(ch) = char::from_u32(code) else {
             return Err(ValueError::InvalidArgument("bad string character".into()));
         };
         output.push(ch);

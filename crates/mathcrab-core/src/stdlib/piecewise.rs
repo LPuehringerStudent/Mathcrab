@@ -75,10 +75,27 @@ fn heaviside_scalar(x: f64) -> Result<Value, ValueError> {
     real_f64(result)
 }
 
+fn require_kronecker_integer(x: f64) -> Result<(), ValueError> {
+    // Matches `Efi::isBigInteger` used by `mcdelta`: exact up to 2^53 - 1 and
+    // tolerant of binary floating-point rounding near an integer.
+    if !x.is_finite() || x.abs() > 9_007_199_254_740_991.0 {
+        return Err(ValueError::InvalidArgument("must be integer".into()));
+    }
+    let frac = x.fract().abs();
+    if frac > 1e-10 && frac < 0.999_999_999_9 {
+        return Err(ValueError::InvalidArgument("must be integer".into()));
+    }
+    Ok(())
+}
+
 fn builtin_kronecker_delta(args: &[Value]) -> Result<Value, ValueError> {
     let (m, n) = two_args("δ", args)?;
     let equal = match (m, n) {
-        (Value::Number(Number::Real(a)), Value::Number(Number::Real(b))) => a == b,
+        (Value::Number(Number::Real(a)), Value::Number(Number::Real(b))) => {
+            require_kronecker_integer(*a)?;
+            require_kronecker_integer(*b)?;
+            a == b
+        }
         (Value::Number(Number::Real(_)), Value::Quantity(_))
         | (Value::Quantity(_), Value::Number(Number::Real(_))) => {
             return Err(ValueError::DimensionMismatch);
@@ -88,7 +105,11 @@ fn builtin_kronecker_delta(args: &[Value]) -> Result<Value, ValueError> {
                 return Err(ValueError::DimensionMismatch);
             }
             match (a.value, b.value) {
-                (Number::Real(x), Number::Real(y)) => x == y,
+                (Number::Real(x), Number::Real(y)) => {
+                    require_kronecker_integer(x)?;
+                    require_kronecker_integer(y)?;
+                    x == y
+                }
                 _ => {
                     return Err(ValueError::TypeMismatch {
                         expected: "a real quantity",

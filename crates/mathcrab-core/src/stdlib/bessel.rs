@@ -278,19 +278,25 @@ fn j_nu_series(nu: f64, x: f64) -> Result<f64, ValueError> {
         return Err(ValueError::InvalidArgument("invalid Bessel order".into()));
     }
     let term0 = half.powf(nu) / gamma;
-    let mut term = term0;
+    // The alternating J_nu series cancels many digits for moderate x and
+    // non-integer orders; keep the recurrence in double-double precision.
+    let x2_4 = Dd::new(half).mul(Dd::new(half));
+    let nu_dd = Dd::new(nu);
+    let mut term = Dd::new(term0);
     let mut sum = term;
-    let mut max_abs = sum.abs().max(1e-300);
-    for k in 1..=2000 {
+    let mut max_abs = term.hi.abs().max(1e-300);
+    for k in 1..=4000 {
         let kf = k as f64;
-        term *= -(x * x * 0.25) / (kf * (nu + kf));
-        sum += term;
-        max_abs = max_abs.max(sum.abs());
-        if term.abs() <= 1e-17 * max_abs && k > 2 {
+        let kd = Dd::new(kf);
+        let denom = kd.mul(kd.add(nu_dd));
+        term = term.mul(x2_4).div(denom).neg();
+        sum = sum.add(term);
+        max_abs = max_abs.max(sum.hi.abs());
+        if term.hi.abs() <= 1e-33 * max_abs && k > 2 {
             break;
         }
     }
-    require_finite_f64(sum)
+    require_finite_f64(sum.to_f64())
 }
 
 fn j_nu_real(nu: f64, x: f64) -> Result<f64, ValueError> {
@@ -761,6 +767,85 @@ fn k_int(n: u32, x: f64) -> Result<f64, ValueError> {
     require_finite_f64(curr)
 }
 
+/// Positive abscissae and weights of the 16-point Gauss-Legendre rule.
+const GL16_X: [f64; 8] = [
+    9.501_250_983_763_744e-2,
+    2.816_035_507_792_589_2e-1,
+    4.580_167_776_572_273_7e-1,
+    6.178_762_444_026_438e-1,
+    7.554_044_083_550_03e-1,
+    8.656_312_023_878_318e-1,
+    9.445_750_230_732_326e-1,
+    9.894_009_349_916_5e-1,
+];
+const GL16_W: [f64; 8] = [
+    1.894_506_104_550_685e-1,
+    1.826_034_150_449_235_8e-1,
+    1.691_565_193_950_025_3e-1,
+    1.495_959_888_165_767_4e-1,
+    1.246_289_712_555_338_8e-1,
+    9.515_851_168_249_279e-2,
+    6.225_352_393_864_789e-2,
+    2.715_245_941_175_409_6e-2,
+];
+
+fn gauss_legendre_16_panel(f: &impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    let center = 0.5 * (a + b);
+    let half = 0.5 * (b - a);
+    let mut sum = 0.0;
+    for i in 0..GL16_X.len() {
+        let dx = half * GL16_X[i];
+        sum += GL16_W[i] * (f(center - dx) + f(center + dx));
+    }
+    half * sum
+}
+
+/// Integral representation `K_nu(x) = integral_0^inf exp(-x cosh t) cosh(nu t) dt`.
+///
+/// Used for non-integer orders below the asymptotic threshold where the
+/// subtraction form `I_-nu - I_nu` loses too many digits.  The integrand is
+/// positive, so plain f64 quadrature reaches near machine precision.
+fn k_integral(nu: f64, x: f64) -> Result<f64, ValueError> {
+    if !(x > 0.0) || !x.is_finite() || !nu.is_finite() {
+        return Err(ValueError::InvalidArgument(
+            "K Bessel function requires positive argument".into(),
+        ));
+    }
+    let abs_nu = nu.abs();
+    let mut max_t = 1.0_f64;
+    while max_t < 32.0 {
+        let cutoff = x * max_t.cosh();
+        if !cutoff.is_finite() || cutoff > 60.0 + abs_nu * max_t {
+            break;
+        }
+        max_t *= 1.25;
+    }
+    let integrand = |t: f64| -> f64 {
+        let arg = -x * t.cosh();
+        let positive = arg + nu * t;
+        let negative = arg - nu * t;
+        let first = if positive > -745.0 {
+            positive.exp()
+        } else {
+            0.0
+        };
+        let second = if negative > -745.0 {
+            negative.exp()
+        } else {
+            0.0
+        };
+        0.5 * (first + second)
+    };
+    const PANELS: usize = 8;
+    let mut total = 0.0;
+    for panel in 0..PANELS {
+        let a = max_t * panel as f64 / PANELS as f64;
+        let b = max_t * (panel + 1) as f64 / PANELS as f64;
+        total += gauss_legendre_16_panel(&integrand, a, b);
+    }
+    require_finite_f64(total)
+}
+
 fn k_order(nu: f64, x: f64) -> Result<f64, ValueError> {
     if x <= 0.0 || x.is_nan() {
         return Err(ValueError::InvalidArgument(
@@ -772,6 +857,9 @@ fn k_order(nu: f64, x: f64) -> Result<f64, ValueError> {
     }
     if x >= 12.0 {
         return k_asymptotic(nu, x);
+    }
+    if x >= 0.001 {
+        return k_integral(nu, x);
     }
     let sin = (PI * nu).sin();
     if sin.abs() < 1e-14 {
@@ -870,7 +958,7 @@ fn unary_airy(name: &str, args: &[Value], kind: AiryKind) -> Result<Value, Value
 
 fn airy_series(x: f64) -> Result<(f64, f64, f64, f64), ValueError> {
     if x == 0.0 {
-        return Ok((AI0.to_f64(), AIP0.to_f64(), BI0.to_f64(), BIP0.to_f64()));
+        return Ok((AI0.to_f64(), BI0.to_f64(), AIP0.to_f64(), BIP0.to_f64()));
     }
     let dx = Dd::new(x);
     let x3 = dx.mul(dx).mul(dx);

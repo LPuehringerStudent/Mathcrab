@@ -79,10 +79,7 @@ fn sinc_number(number: Number) -> Result<Number, ValueError> {
                 .checked_add(z4.checked_mul(c120)?)?
                 .checked_sub(z6.checked_mul(c5040)?)
         }
-        Number::Real(x) => {
-            let value = x.sin() / x;
-            finite_number(value)
-        }
+        Number::Real(x) => Number::real(x.sin() / x),
         Number::Complex(_) => {
             let ratio = number.sin()?.checked_div(number)?;
             Ok(ratio)
@@ -90,25 +87,10 @@ fn sinc_number(number: Number) -> Result<Number, ValueError> {
     }
 }
 
-fn finite_number(x: f64) -> Result<Number, ValueError> {
-    Number::real(x)
-}
-
 fn acot_number(number: Number) -> Result<Number, ValueError> {
-    match number {
-        Number::Real(x) => {
-            if x == 0.0 {
-                return Number::real(PI / 2.0);
-            }
-            let angle = (1.0 / x).atan();
-            let value = if x > 0.0 { angle } else { angle + PI };
-            finite_number(value)
-        }
-        Number::Complex(_) => {
-            let reciprocal = Number::real(1.0)?.checked_div(number)?;
-            reciprocal.atan()
-        }
-    }
+    // Mathcad Prime 12 `Efi.Core::acot` computes pi/2 - atan(z) on both the
+    // real and principal complex branches (`mcacot`).
+    Number::real(PI / 2.0)?.checked_sub(number.atan()?)
 }
 
 fn builtin_angle(args: &[Value]) -> Result<Value, ValueError> {
