@@ -1,10 +1,10 @@
 # RFC 0002: Native worksheet file format (`.mcrab`)
 
-- **Status:** draft
+- **Status:** accepted
 - **Author:** rfc2-agent
 - **Created:** 2026-12-16
-- **Decided:** —
-- **Issue:** [#8](https://github.com/LPuehringerStudent/Mathcrab/issues/8)
+- **Decided:** 2026-12-21
+- **Issue:** [#8](https://github.com/LPuehringerStudent/Mathcrab/issues/8); decision review [#21](https://github.com/LPuehringerStudent/Mathcrab/issues/21)
 - **Affects:** `crates/mathcrab-document`, future `.mcrab` save/load implementation, CLI import/export, GUI open/save, docs
 
 ## Context
@@ -701,8 +701,4 @@ proprietary assets):
 
 ## Decision
 
-Pending review. Recommended resolution: accept the proposal as written (single-file
-UTF-8 JSON `.mcrab`, integer schema version starting at 0, strict v0 validation,
-explicit tagged AST/region kinds, canonical deterministic writer, synthetic v0
-fixtures, `.mcdx` remains a read-only import path with no binary assets), then assign
-the `.mcrab` implementation work package.
+Accepted on 2026-12-21 by @LPuehringerStudent in [#21](https://github.com/LPuehringerStudent/Mathcrab/issues/21), as written: a single-file UTF-8 JSON `.mcrab` document with canonical deterministic serialization, integer `version: 0`, fail-closed validation and unknown-field rejection, explicitly tagged AST/region kinds, synthetic fixtures, and `.mcdx` kept separate as read-only import with no binary assets. The recommended defaults are accepted: US Letter `612 × 792 pt`, strict rejection of unknown fields, flat regions with a page index, global settings only in v0, sidecar asset references for a future image feature, no comments, and the stated file/region/AST/metadata/dimension/precision limits. Implemented in the `.mcrab` work package and merged in `dff687c`.

@@ -24,9 +24,9 @@ the issue.
 
 | RFC | Status | Issue | Summary |
 |---|---|---|---|
-| `0001-value-model.md` | draft | [#7](https://github.com/LPuehringerStudent/Mathcrab/issues/7) | Runtime value and numeric model |
-| `0002-worksheet-format.md` | draft | [#8](https://github.com/LPuehringerStudent/Mathcrab/issues/8) | Native `.mcrab` worksheet format |
-| `0003-gui-toolkit.md` | draft | [#9](https://github.com/LPuehringerStudent/Mathcrab/issues/9) | Desktop GUI toolkit/editor architecture |
+| `0001-value-model.md` | accepted | [#7](https://github.com/LPuehringerStudent/Mathcrab/issues/7) / [#20](https://github.com/LPuehringerStudent/Mathcrab/issues/20) | Runtime value and numeric model |
+| `0002-worksheet-format.md` | accepted | [#8](https://github.com/LPuehringerStudent/Mathcrab/issues/8) / [#21](https://github.com/LPuehringerStudent/Mathcrab/issues/21) | Native `.mcrab` worksheet format |
+| `0003-gui-toolkit.md` | accepted | [#9](https://github.com/LPuehringerStudent/Mathcrab/issues/9) / [#22](https://github.com/LPuehringerStudent/Mathcrab/issues/22) | Desktop GUI toolkit/editor architecture |
 | `0004-symbolic-engine.md` | draft | [#48](https://github.com/LPuehringerStudent/Mathcrab/issues/48) | Symbolic engine and CAS integration |
 
 ## Template

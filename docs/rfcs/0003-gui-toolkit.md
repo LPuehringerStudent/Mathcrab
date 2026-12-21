@@ -1,10 +1,10 @@
 # RFC 0003: Desktop GUI toolkit and editor architecture
 
-- **Status:** draft
+- **Status:** accepted
 - **Author:** rfc3-agent
 - **Created:** 2026-12-16
-- **Decided:** pending review
-- **Issue:** [#9](https://github.com/LPuehringerStudent/Mathcrab/issues/9)
+- **Decided:** 2026-12-21
+- **Issue:** [#9](https://github.com/LPuehringerStudent/Mathcrab/issues/9); decision review [#22](https://github.com/LPuehringerStudent/Mathcrab/issues/22)
 - **Affects:** `crates/mathcrab-app/**`, future render adapter contract with `crates/mathcrab-render/**`, root workspace manifest (MSRV and app dependencies, coordinator-owned)
 
 ## Context
@@ -1309,12 +1309,6 @@ Roadmap mapping:
 
 ## Decision
 
-Proposed: adopt **egui 0.38.1 + eframe 0.38.1** with **Parley/Fontique 0.14.0**,
-**rfd 0.18.0**, **krilla 0.8.2**, **printers 2.3.0**, **directories 6.0.0**, and
-**serde/serde_json** for app preferences; use the **text-model with typeset-in-place
-rendering** editor (Model B) first and add structural navigation incrementally; keep
-`mathcrab-render`/`mathcrab-document`/evaluator toolkit-independent; follow the
-M0–M5 milestones above.
+Accepted on 2026-12-21 by @LPuehringerStudent in [#22](https://github.com/LPuehringerStudent/Mathcrab/issues/22): adopt **egui 0.38.1 + eframe 0.38.1** with **rfd 0.18.0**, **krilla 0.8.2**, **directories 6.0.0**, **serde/serde_json** (for preferences), and **egui_kittest 0.38.1** for headless tests; approve the workspace MSRV bump to **1.96** and the policy of preferring latest compatible crates with `Cargo.lock` committed. Keep `mathcrab-render`, `mathcrab-document`, and the evaluator toolkit-independent, and use the linear-source text model with live typeset rendering (Model B) first; structural WYSIWYG editing and browser/WASM polish remain deferred.
 
-Decision to be filled when reviewed/accepted: who accepted, date, and any conditions
-(e.g., MSRV bump approval).
+The text-shaping caveat raised in the issue was resolved by dropping the direct `parley`/`fontique` dependency: egui's own text layer and system-font provider handle on-screen text, while the deterministic layout/text geometry drives hit-testing and export; PDF export uses bundled **Liberation Sans** Regular/Italic/Bold faces (SIL OFL 1.1) instead of the originally proposed STIX Two Math + Inter, so export needs no system font lookup. Native printing uses isolated OS hooks in `platform.rs` (`lp` on Unix/macOS, the Windows print shell verb, and `open`/`xdg-open`/shell open fallback) instead of the `printers` crate; PDF export is the primary path. M1–M5b were implemented and merged in `dff687c`; optional M6 benchmarking and remaining web polish stay future work.
