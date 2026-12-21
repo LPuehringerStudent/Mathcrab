@@ -573,14 +573,14 @@ fn radical_geometry() {
     match &indexed {
         LayoutBox::Radical(node) => {
             assert!(node.index.is_some());
-            assert_close(node.sign_width.0, 15.0, 1e-5);
+            assert_close(node.sign_width.0, 22.8, 1e-5);
         }
         other => panic!("expected Radical, got {other:?}"),
     }
-    // Index width 14.4 + 0.6 = 15.0 beats the 8.4 sign. Total width is
-    // 15.0 + 1.8 + 7.2 = 24.0; height grows from 14.52 to 24.0 to keep the
+    // Index width 14.4 + nominal sign 8.4 = 22.8. Total width is
+    // 22.8 + 1.8 + 7.2 = 31.8; height grows from 14.52 to 24.0 to keep the
     // 12-point index inside the top edge.
-    assert_metrics(&indexed, 24.0, 24.0, 21.6);
+    assert_metrics(&indexed, 31.8, 24.0, 21.6);
 }
 
 #[test]
