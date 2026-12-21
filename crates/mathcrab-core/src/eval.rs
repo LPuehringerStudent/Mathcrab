@@ -440,7 +440,8 @@ impl Environment {
                         "a range with units requires an explicit step".into(),
                     ));
                 }
-                1.0
+                // RngVal.mkRange2 chooses +1 or -1 from endpoint order.
+                if end_ep.si >= start_ep.si { 1.0 } else { -1.0 }
             }
         };
         let display = start_ep

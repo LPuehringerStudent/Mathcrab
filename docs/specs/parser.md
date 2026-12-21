@@ -48,10 +48,10 @@ From low to high precedence:
   scientific exponent (`2e3`, `1E-3`); malformed/overflowing literals
   (`1e999`, incomplete exponent) are parse errors. Signs are unary operators,
   not part of number literals.
-- Identifiers: start with alphabetic char, `_`, or `°`; continue with
-  alphanumeric, `_`, or `°`; Unicode alphabetic accepted. Reserved keywords/
-  operator spellings from `is_reserved_name` cannot be function/parameter
-  names (`true`, `false`, `if`, operators/punctuation).
+- Identifiers: start with alphabetic char, `_`, `°`, `℃`, or `℉`; continue
+  with alphanumeric, `_`, `°`, `℃`, or `℉`; Unicode alphabetic accepted.
+  Reserved keywords/operator spellings from `is_reserved_name` cannot be
+  function/parameter names (`true`, `false`, `if`, operators/punctuation).
 - Booleans: `true`/`false` → `Expr::Bool`.
 - Strings: double-quoted with escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, and
   `\u{HEX}` producing one Unicode scalar; unknown escape/malformed `\u`/
@@ -59,14 +59,16 @@ From low to high precedence:
 - Operators/punctuation: `+ - * / ^ ( ) , ; . .. := = == != < <= > >= && || ! [ ]`.
   Any other character is a parse error at its char position.
 - Affine temperature literals: a number followed by an affine unit symbol
-  (`°C`, `degC`, `°F`, `degF`) parses as `Expr::AffineQuantity { value, unit }`
+  (`°C`, `degC`, `℃`, `°F`, `degF`, `℉`) parses as `Expr::AffineQuantity { value, unit }`
   at atom level, so `2 * 20 °C` is multiplication of 2 by `(20 °C)`, not
   `(2 * 20) °C`. Unary minus folds into an affine literal in the parser
   (`-20 °C` → `AffineQuantity { value: -20.0, unit: "°C" }`) and evaluates/
   formats as `-20 °C`.
 - `i`/`j` are ordinary identifiers; complex literal `3 + 4i` uses implicit
   multiplication and core constants.
-- `°`/Unicode unit symbols (e.g. `Ω`, `µ`, `°C`) lex correctly.
+- `°`/Unicode unit symbols (e.g. `Ω`, `µ`, `°C`, `℃`, `Δ°C`) lex correctly;
+  Mathcad delta intervals (`Δ°C`, `Δ°F`), Rankine `R`, and Unicode degree
+  aliases resolve as linear/affine units in core.
 
 ## Arrays, ranges, calls, functions
 

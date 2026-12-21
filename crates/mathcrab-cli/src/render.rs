@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::eval::{EvalReport, Failure, Location, SourceKind, Success, format_result};
+use crate::eval::{EvalReport, Failure, Location, SourceKind, Success};
 use mathcrab_core::{Number, Value};
 
 /// Render successful statement results in the legacy text format.
@@ -12,13 +12,17 @@ pub(crate) fn render_successes_text(report: &EvalReport) -> String {
     for success in &report.successes {
         match &success.location {
             Location::Line { input, .. } => {
-                let _ = writeln!(out, "{input:<40} → {}", format_result(&success.value));
+                let _ = writeln!(
+                    out,
+                    "{input:<40} → {}",
+                    report.format_result(&success.value)
+                );
             }
             Location::Region { id, x, y } => {
                 let _ = writeln!(
                     out,
                     "region {id} ({x}, {y}) → {}",
-                    format_result(&success.value)
+                    report.format_result(&success.value)
                 );
             }
         }
@@ -74,7 +78,7 @@ pub(crate) fn render_run_json(report: &EvalReport, command: &str, source: Source
         if index > 0 {
             out.push(',');
         }
-        push_success_json(&mut out, success);
+        push_success_json(&mut out, success, &report.options);
     }
     out.push_str("],\"errors\":[");
     for (index, failure) in report.failures.iter().enumerate() {
@@ -169,7 +173,7 @@ fn bool_str(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
-fn push_success_json(out: &mut String, success: &Success) {
+fn push_success_json(out: &mut String, success: &Success, options: &mathcrab_core::FormatOptions) {
     out.push('{');
     push_location_fields(out, &success.location);
     let (numeric, dimension) = match &success.value {
@@ -188,7 +192,7 @@ fn push_success_json(out: &mut String, success: &Success) {
     out.push_str(",\"dimension\":");
     push_json_string(out, &dimension);
     out.push_str(",\"display\":");
-    let display = format_result(&success.value);
+    let display = mathcrab_core::format_value(&success.value, options);
     push_json_string(out, &display);
     out.push('}');
 }

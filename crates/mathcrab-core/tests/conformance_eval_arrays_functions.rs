@@ -304,7 +304,7 @@ fn lookup_order_params_closure_globals_constants_units_and_affine_rejection() {
     assert_real_close(&env.eval(&ident("rad")).unwrap(), 1.0, "bare rad");
 
     // Standalone affine temperature units are rejected with exact InvalidArgument message.
-    for unit in ["°C", "°F", "degC", "degF"] {
+    for unit in ["°C", "°F", "degC", "degF", "℃", "℉"] {
         assert_eq!(
             env.eval(&ident(unit)),
             Err(ValueError::InvalidArgument(
@@ -1238,7 +1238,7 @@ fn comparisons_real_complex_quantities_strings_bools_and_sentinels() {
         );
     }
 
-    // Booleans and strings support Eq/Ne and reject ordering.
+    // Booleans support Eq/Ne and reject ordering; strings order ordinally.
     assert_eq!(
         env.eval(&compare(CompareOp::Ne, Expr::Bool(true), Expr::Bool(false)))
             .unwrap(),
@@ -1253,17 +1253,24 @@ fn comparisons_real_complex_quantities_strings_bools_and_sentinels() {
         .unwrap(),
         Value::Bool(true)
     );
-    assert!(matches!(
+    assert_eq!(
         env.eval(&compare(
             CompareOp::Lt,
             Expr::String("a".into()),
             Expr::String("b".into())
-        )),
-        Err(ValueError::TypeMismatch {
-            found: ValueKind::String,
-            ..
-        })
-    ));
+        ))
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        env.eval(&compare(
+            CompareOp::Ge,
+            Expr::String("b".into()),
+            Expr::String("a".into())
+        ))
+        .unwrap(),
+        Value::Bool(true)
+    );
     assert!(matches!(
         env.eval(&compare(CompareOp::Eq, Expr::Bool(true), num(1.0))),
         Err(ValueError::TypeMismatch {
@@ -1990,18 +1997,18 @@ fn builtins_atan2_mod_min_max_real_units_and_errors() {
         })
     );
 
-    // mod: floored division across sign combinations, units, zero divisor, overflow.
+    // mod: Mathcad mcmod uses the dividend sign and absorbs quotient roundoff.
     assert_eq!(
         eval_top(call("mod", vec![num(7.0), num(3.0)])).unwrap(),
         real(1.0)
     );
     assert_eq!(
         eval_top(call("mod", vec![num(-1.0), num(3.0)])).unwrap(),
-        real(2.0)
+        real(-1.0)
     );
     assert_eq!(
         eval_top(call("mod", vec![num(7.0), num(-3.0)])).unwrap(),
-        real(-2.0)
+        real(1.0)
     );
     assert_eq!(
         eval_top(call("mod", vec![num(-7.0), num(-3.0)])).unwrap(),
@@ -2009,6 +2016,14 @@ fn builtins_atan2_mod_min_max_real_units_and_errors() {
     );
     assert_eq!(
         eval_top(call("mod", vec![num(6.0), num(3.0)])).unwrap(),
+        real(0.0)
+    );
+    assert_eq!(
+        eval_top(call("mod", vec![num(0.3), num(0.1)])).unwrap(),
+        real(0.0)
+    );
+    assert_eq!(
+        eval_top(call("mod", vec![num(-0.3), num(0.1)])).unwrap(),
         real(0.0)
     );
     assert_qty_real_close(
@@ -2024,7 +2039,7 @@ fn builtins_atan2_mod_min_max_real_units_and_errors() {
     );
     assert_eq!(
         eval_top(call("mod", vec![num(1e308), num(1e-308)])),
-        Err(ValueError::NonFiniteResult)
+        Err(ValueError::DivisionByZero)
     );
     assert_eq!(
         eval_top(call("mod", vec![qty_expr(1.0, "m"), qty_expr(1.0, "s")])),
@@ -2849,11 +2864,14 @@ fn ranges_default_vs_explicit_step_units_display_and_direction() {
     env.define("err_v", err.clone());
     env.define("undef_v", Value::Undefined);
 
-    // Default step on descending endpoints fails because default step is +1.
-    assert!(matches!(
-        env.eval(&range_expr(num(5.0), None, num(0.0))),
-        Err(ValueError::InvalidRange(_))
-    ));
+    // Default step follows Mathcad's RngVal.mkRange2 sign: descending endpoints step -1.
+    let descending = env.eval(&range_expr(num(5.0), None, num(0.0))).unwrap();
+    let Value::Range(descending_range) = descending else {
+        panic!("expected range");
+    };
+    assert_eq!(descending_range.len(), 6);
+    assert_eq!(descending_range.element(1).unwrap(), real(4.0));
+    assert_eq!(descending_range.element(5).unwrap(), real(0.0));
 
     // start == end with non-zero positive or negative step yields 1 element; step == 0 fails.
     for next in [None, Some(num(7.0)), Some(num(3.0))] {

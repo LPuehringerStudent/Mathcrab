@@ -450,7 +450,7 @@ fn layout_expr(
 
     match expr {
         Expr::Number(value) => text_box(
-            value.to_string(),
+            crate::format_number(*value),
             style.font_size,
             TextStyle::for_role(TextRole::Number, style.italic_identifiers),
             shaper,
@@ -596,7 +596,7 @@ fn layout_rich_expr(
         ),
         Expr::AffineQuantity { value, unit } => {
             let num_box = text_box(
-                value.to_string(),
+                crate::format_number(*value),
                 style.font_size,
                 TextStyle::for_role(TextRole::Number, style.italic_identifiers),
                 shaper,
@@ -847,12 +847,12 @@ fn legacy_precedence(expr: &Expr) -> u8 {
         | Expr::Bool(_)
         | Expr::String(_)
         | Expr::AffineQuantity { .. }
-        | Expr::Not(_)
         | Expr::Vector(_)
         | Expr::Matrix { .. }
         | Expr::Index { .. } => 5,
         Expr::Binary { op: BinOp::Pow, .. } => 4,
-        Expr::Neg(_) => 3,
+        // `!x^2` parses as `!(x^2)`; `Not` binds below `Pow` for this edge.
+        Expr::Neg(_) | Expr::Not(_) => 3,
         Expr::Binary {
             op: BinOp::Mul | BinOp::Div,
             ..

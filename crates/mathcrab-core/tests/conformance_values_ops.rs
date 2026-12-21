@@ -853,7 +853,7 @@ fn value_kinds_variants_sentinels_and_legacy_quantity_conversions() {
     }
 
     // Public core helper predicates.
-    for affine in ["°C", "degC", "°F", "degF"] {
+    for affine in ["°C", "degC", "℃", "°F", "degF", "℉"] {
         assert!(is_affine_unit(affine), "{affine} should be affine");
     }
     for non_affine in ["K", "°R", "degR", "m", "kg", "deg", "", "unknown_unit"] {
@@ -1373,14 +1373,14 @@ fn affine_temperature_point_and_interval_rules_and_to_unit() {
     let opts = FormatOptions::default();
 
     // All 4 affine symbols are points; K, °R, degR are linear intervals.
-    for sym in ["°C", "degC", "°F", "degF"] {
+    for sym in ["°C", "degC", "℃", "°F", "degF", "℉"] {
         let p = temp_point(20.0, sym);
         let Value::Quantity(pq) = &p else {
             panic!("expected quantity");
         };
         assert!(pq.is_point(), "{sym} must be a temperature point");
     }
-    for lin in ["K", "°R", "degR"] {
+    for lin in ["K", "°R", "degR", "R", "Δ°C", "Δ°F"] {
         let interval = temp_interval(10.0, Some(lin));
         let Value::Quantity(iq) = &interval else {
             panic!("expected quantity");
@@ -2269,7 +2269,7 @@ fn comparisons_cover_real_complex_quantity_bool_string_and_errors() {
         );
     }
 
-    // Bool and String support Eq/Ne, reject ordering and cross-kind comparisons.
+    // Bool supports Eq/Ne and rejects ordering; strings order ordinally.
     assert_eq!(
         eval_with_env(
             &env,
@@ -2325,10 +2325,18 @@ fn comparisons_cover_real_complex_quantity_bool_string_and_errors() {
                 Expr::String("b".into())
             )
         ),
-        Err(ValueError::TypeMismatch {
-            expected: "a number or quantity",
-            found: ValueKind::String
-        })
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        eval_with_env(
+            &env,
+            compare(
+                CompareOp::Gt,
+                Expr::String("a".into()),
+                Expr::String("b".into())
+            )
+        ),
+        Ok(Value::Bool(false))
     );
     assert_eq!(
         eval_with_env(

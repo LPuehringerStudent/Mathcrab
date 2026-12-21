@@ -1397,6 +1397,7 @@ fn region_failure_continuation_in_mcrab_and_mcdx() {
     ] {
         let p_str = utf8_path(path);
 
+        // `.mcdx` coordinates are converted from DIPs to points (×0.75).
         // `run` text: outputs BOTH successes on stdout and BOTH errors on stderr.
         let out = mathcrab(&["run", p_str]);
         assert_eq!(exit_code(&out), 1, "{expected_source} run text");

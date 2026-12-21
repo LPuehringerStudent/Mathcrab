@@ -254,10 +254,10 @@ pub fn is_valid_identifier(name: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first.is_alphabetic() || first == '_' || first == '°') {
+    if !(first.is_alphabetic() || matches!(first, '_' | '°' | '℃' | '℉')) {
         return false;
     }
-    chars.all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '°')
+    chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉'))
 }
 
 /// True for language keywords and operator spellings that cannot be used as
