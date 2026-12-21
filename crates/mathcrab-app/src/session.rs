@@ -707,6 +707,65 @@ impl EditorSession {
         self.edit_active(EditKind::Paste, "paste", |buffer| buffer.paste(text))
     }
 
+    /// Replace the active region's entire source text (used by the 2D
+    /// structural math editor to keep the session and evaluator in sync).
+    pub fn set_active_source(&mut self, source: &str) -> bool {
+        if self.active_source() == Some(source) {
+            return false;
+        }
+        self.edit_active(EditKind::InsertText, "edit math", |buffer| {
+            buffer.select_all();
+            if source.is_empty() {
+                buffer.delete_selection()
+            } else {
+                buffer.insert_text(source)
+            }
+        })
+    }
+
+    /// Replace the active region's entire source text and re-parse it WITHOUT
+    /// recording a history transaction or pushing a forward journal entry.
+    ///
+    /// Used when syncing `StructEditor` undo/redo states back into the session
+    /// so `DocumentHistory` is not polluted with synthetic forward edits.
+    pub fn set_active_source_without_history(&mut self, source: &str) -> bool {
+        if self.active_source() == Some(source) {
+            return false;
+        }
+        let Some(region_id) = self.active_region() else {
+            return false;
+        };
+        let (parsed, is_text) = {
+            let Some(region) = self.regions.get(&region_id) else {
+                return false;
+            };
+            (parse_source(source), region.is_text)
+        };
+        let Some(region) = self.regions.get_mut(&region_id) else {
+            return false;
+        };
+        region
+            .buffer
+            .restore(source, Selection::caret(source.len()));
+        if !is_text {
+            if let ParseState::Valid(statement) = &parsed {
+                region.last_valid_statement = Some(statement.clone());
+                region.last_valid_source = source.to_string();
+            }
+            region.parsed = parsed;
+        }
+        self.ime_preedit.clear();
+        self.revision = self.revision.saturating_add(1);
+        self.dirty = true;
+        let revision = self.revision;
+        self.history.break_coalescing();
+        self.push_event(SourceEvent::SourceEdited {
+            region_id,
+            revision,
+        });
+        true
+    }
+
     /// Record IME composition preedit text without mutating the source.
     ///
     /// Calling this with a changed preedit breaks coalescing so the eventual

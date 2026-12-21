@@ -453,7 +453,7 @@ fn assert_approx_eq(actual: f64, expected: f64, tol: f64, context: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Synthetic `.mcdx` ZIP fixture builders (no external deps, clean-room only)
+// Synthetic `.mcdx` ZIP fixture builders (no external deps)
 // ---------------------------------------------------------------------------
 
 fn worksheet_xml(regions: &str) -> String {

@@ -2401,6 +2401,8 @@ fn app_export_errors_and_extension_defaulting_are_reported_in_the_status_bar() {
     harness
         .state_mut()
         .set_export_path_override(Some(stem.clone()));
+    harness.get_by_label("File").click();
+    harness.run();
     harness.get_by_label("Export PDF…").click();
     harness.run();
     assert!(!stem.exists());
@@ -2448,21 +2450,45 @@ fn export_uses_live_unsaved_edits_and_leaves_the_document_dirty() {
 fn toolbar_buttons_expose_roles_descriptions_and_enabled_state() {
     let dir = temp_dir("toolbar-a11y");
     let mut harness = build_harness(app_in(&dir, None));
+    // Always-visible Row 1 & status bar buttons.
+    for label in ["Undo", "Redo", "Zoom −", "Zoom +"] {
+        let node = harness.get_by_label(label);
+        assert_eq!(
+            node.accesskit_node().role(),
+            egui::accesskit::Role::Button,
+            "{label} role"
+        );
+        let description = node.accesskit_node().description().unwrap_or_default();
+        assert!(
+            !description.trim().is_empty(),
+            "{label} needs a description"
+        );
+    }
+    // File menu buttons.
+    harness.get_by_label("File").click();
+    harness.run();
+    for label in ["Open…", "New", "Save", "Save As…", "Export PDF…"] {
+        let node = harness.get_by_label(label);
+        assert_eq!(
+            node.accesskit_node().role(),
+            egui::accesskit::Role::Button,
+            "{label} role"
+        );
+        let description = node.accesskit_node().description().unwrap_or_default();
+        assert!(
+            !description.trim().is_empty(),
+            "{label} needs a description"
+        );
+    }
+    // Document tab buttons.
+    harness.get_by_label("Document").click();
+    harness.run();
     for label in [
-        "Open…",
-        "New",
-        "Save",
-        "Save As…",
-        "Export PDF…",
-        "Undo",
-        "Redo",
         "Add page",
         "Remove page",
         "Prev page",
         "Next page",
         "Page setup…",
-        "Zoom −",
-        "Zoom +",
         "Display…",
     ] {
         let node = harness.get_by_label(label);
@@ -2519,6 +2545,8 @@ fn toolbar_theme_button_cycles_system_light_dark_and_persists_each_step() {
     harness.run();
     assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
 
+    harness.get_by_label("Document").click();
+    harness.run();
     for (label, next, theme) in [
         ("Theme: system", ThemePreference::Light, egui::Theme::Light),
         ("Theme: light", ThemePreference::Dark, egui::Theme::Dark),
@@ -2548,6 +2576,8 @@ fn page_setup_dialog_cancel_reset_and_slider_clamping() {
     let mut harness = build_harness(app_in(&dir, None));
 
     // Cancel discards a changed draft.
+    harness.get_by_label("Document").click();
+    harness.run();
     harness.get_by_label("Page setup…").click();
     harness.run();
     harness.get_by_label("A4").click();
