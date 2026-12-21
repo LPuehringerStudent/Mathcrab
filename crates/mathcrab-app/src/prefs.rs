@@ -14,8 +14,11 @@ use crate::view_model::{DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM};
 /// File name used for preferences under the OS config directory.
 pub const PREFERENCES_FILE: &str = "preferences.conf";
 
-/// Maximum number of recent file entries retained.
-pub const MAX_RECENT_FILES: usize = 10;
+/// Maximum number of recent file entries retained (Mathcad MRU total list).
+pub const MAX_RECENT_FILES: usize = 25;
+
+/// Maximum number of recent file entries shown in menus (Mathcad MRU display cap).
+pub const MAX_RECENT_DISPLAYED: usize = 15;
 
 /// Selected appearance theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -354,7 +357,10 @@ mod tests {
         let parsed = parse_preferences("garbage\nzoom=NaN\ntheme=neon\nunknown=1\n");
         assert_eq!(parsed, Preferences::default());
         let bad_margins = parse_preferences("margin_top=NaN\nmargin_left=-5\nmargin_right=9999\n");
-        assert_eq!(bad_margins.page_setup.margins.top, 36.0);
+        assert_eq!(
+            bad_margins.page_setup.margins.top,
+            crate::page_setup::DEFAULT_MARGIN_PT
+        );
         assert_eq!(bad_margins.page_setup.margins.left, 0.0);
         assert_eq!(
             bad_margins.page_setup.margins.right,
@@ -406,11 +412,14 @@ mod tests {
     fn recent_files_are_bounded_deduplicated_and_round_trip() {
         let mut prefs = Preferences::default();
         assert!(prefs.autosave);
-        for index in 0..15 {
+        for index in 0..(MAX_RECENT_FILES + 5) {
             prefs.add_recent(Path::new(&format!("/tmp/sheet-{index}.mcrab")));
         }
         assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES);
-        assert_eq!(prefs.recent_files[0], PathBuf::from("/tmp/sheet-14.mcrab"));
+        assert_eq!(
+            prefs.recent_files[0],
+            PathBuf::from(format!("/tmp/sheet-{}.mcrab", MAX_RECENT_FILES + 4))
+        );
         prefs.add_recent(Path::new("/tmp/sheet-10.mcrab"));
         assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES);
         assert_eq!(prefs.recent_files[0], PathBuf::from("/tmp/sheet-10.mcrab"));

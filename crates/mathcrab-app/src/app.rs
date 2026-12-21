@@ -104,7 +104,8 @@ use crate::icons::{Icon, IconRaster, rasterize};
 use crate::layout_map::MathGeometry;
 use crate::page_setup::{MAX_MARGIN_PT, PageOrientation, PageSetup, PageSize};
 use crate::prefs::{
-    Preferences, ThemePreference, default_preferences_path, load_preferences, save_preferences,
+    MAX_RECENT_DISPLAYED, Preferences, ThemePreference, default_preferences_path, load_preferences,
+    save_preferences,
 };
 use crate::recalc::IncrementalEngine;
 use crate::render_bridge::{
@@ -268,10 +269,12 @@ const SPLASH_HOLD_S: f64 = 1.4;
 const SPLASH_FADE_S: f64 = 0.3;
 
 /// Spacing of the worksheet layout grid in points; insertion points snap to it.
-pub const GRID_PT: f32 = 12.0;
+///
+/// Mathcad's US Standard grid cell is 0.2 in = 14.4 pt.
+pub const GRID_PT: f32 = 14.4;
 
-/// Every n-th grid line is drawn slightly stronger (6 × 12 pt = 1 inch).
-const GRID_MAJOR_EVERY: i32 = 6;
+/// Every n-th grid line is drawn slightly stronger (5 × 14.4 pt = 1 inch).
+const GRID_MAJOR_EVERY: i32 = 5;
 
 /// Grid lines closer than this many screen pixels are not drawn.
 const MIN_GRID_SCREEN_PX: f32 = 5.0;
@@ -2072,13 +2075,20 @@ impl MathcrabApp {
         self.finish_structural("resize region", before)
     }
 
-    /// Add a page after the current one using the current page setup, make it
+    /// Add a page after the current one matching the current page geometry
+    /// (falling back to the page setup when there is no current page), make it
     /// current and record history.
     pub fn add_page_current(&mut self) -> Option<usize> {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        let page = self.preferences.page_setup.page();
+        let page = self
+            .document
+            .worksheet
+            .pages
+            .get(self.current_page)
+            .copied()
+            .unwrap_or_else(|| self.preferences.page_setup.page());
         let index = add_page_with_geometry(&mut self.document.worksheet, page)?;
         self.current_page = index;
         self.finish_structural("add page", before);
@@ -2192,7 +2202,13 @@ impl MathcrabApp {
         let precision = self.ribbon_state.precision;
         let simplify_units = self.ribbon_state.simplify_units;
         let unicode_exponents = self.ribbon_state.unicode_exponents;
-        let recent_files = self.preferences.recent_files.clone();
+        let recent_files: Vec<PathBuf> = self
+            .preferences
+            .recent_files
+            .iter()
+            .take(MAX_RECENT_DISPLAYED)
+            .cloned()
+            .collect();
         let recovery_first = self.recovery_pending.first().cloned();
         let recovery_count = self.recovery_pending.len();
         let icon_color = ui.visuals().text_color();
@@ -3764,7 +3780,7 @@ impl MathcrabApp {
                 }
                 if ui
                     .button("Reset defaults")
-                    .on_hover_text("Restore Letter, Portrait and 36 pt margins in the dialog")
+                    .on_hover_text("Restore Letter, Portrait and 72 pt margins in the dialog")
                     .clicked()
                 {
                     reset_defaults = true;
@@ -5592,7 +5608,7 @@ struct Palette {
     page_shadow: Color32,
     /// Fine layout-grid lines on the page.
     grid_minor: Color32,
-    /// Every sixth grid line (one inch).
+    /// Every fifth grid line (one inch).
     grid_major: Color32,
     /// Upright Mathcad blue for physical units (`TextRole::Unit`).
     unit_ink: Color32,
@@ -6103,10 +6119,12 @@ mod tests {
         let path = dir.join("preferences.conf");
         let mut app =
             MathcrabApp::with_preferences_path(StartupOptions::default(), Some(path.clone()));
+        let expected_zoom =
+            (crate::view_model::DEFAULT_ZOOM * 1.5).min(crate::view_model::MAX_ZOOM);
         app.zoom_from_center(1.5);
-        assert!((app.preferences().zoom - 1.5).abs() < 1e-4);
+        assert!((app.preferences().zoom - expected_zoom).abs() < 1e-4);
         let loaded = load_preferences(&path);
-        assert!((loaded.zoom - 1.5).abs() < 1e-4);
+        assert!((loaded.zoom - expected_zoom).abs() < 1e-4);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -6114,7 +6132,7 @@ mod tests {
     fn grid_thins_out_when_zoomed_out() {
         assert_eq!(grid_step(1.0), Some(1));
         assert_eq!(grid_step(4.0), Some(1));
-        // 12 pt × 0.25 = 3 px: only the one-inch lines remain.
+        // 14.4 pt × 0.25 = 3.6 px: only the one-inch lines remain.
         assert_eq!(grid_step(0.25), Some(GRID_MAJOR_EVERY));
         assert_eq!(grid_step(0.05), None);
     }
@@ -6140,8 +6158,8 @@ mod tests {
             0,
             mathcrab_document::Position { x: 101.0, y: 47.0 },
         );
-        assert_eq!(snapped.x, 96.0);
-        assert_eq!(snapped.y, 48.0);
+        assert!((snapped.x - 100.8).abs() < 1e-3);
+        assert!((snapped.y - 43.2).abs() < 1e-3);
         let edge = snap_to_grid(
             &worksheet,
             0,
@@ -6234,6 +6252,18 @@ mod tests {
         assert_eq!(loaded.document().worksheet.pages, vec![setup.page()]);
         assert!(loaded.undo());
         assert_eq!(loaded.document().worksheet.pages, before);
+    }
+
+    #[test]
+    fn add_page_current_copies_existing_document_page_geometry_over_preferences() {
+        let mut app = MathcrabApp::with_paths(StartupOptions::default(), None, None);
+        let a4 = mathcrab_document::Page {
+            width: 595.276,
+            height: 841.89,
+        };
+        app.document.worksheet.pages = vec![a4];
+        assert_eq!(app.add_page_current(), Some(1));
+        assert_eq!(app.document.worksheet.pages, vec![a4, a4]);
     }
 
     #[test]
