@@ -13,11 +13,12 @@ pub use ast::{
 pub use error::{EvalError, ValueError};
 pub use eval::Environment;
 pub use mathcrab_units::{
-    Dimension, Quantity, UnitError, UnitInfo, UnitScale, convert, lookup_unit, lookup_unit_info,
+    Dimension, Quantity, UnitError, UnitInfo, UnitScale, canonical_si_unit_for_dimension, convert,
+    lookup_unit, lookup_unit_info,
 };
 pub use value::{
     Complex, ComplexForm, FormatOptions, FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix,
-    Number, QuantityValue, RangeValue, Value, ValueKind, format_value,
+    Number, QuantityValue, RangeValue, Value, ValueKind, format_value, format_value_in_unit,
 };
 
 /// True when `symbol` is an affine temperature unit symbol.
