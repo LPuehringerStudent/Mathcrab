@@ -297,6 +297,7 @@ pub fn is_builtin_constant_or_unit(name: &str) -> bool {
             | "infinity"
             | "ORIGIN"
             | "TOL"
+            | "CTOL"
             | "ℤ"
             | "ℝ"
             | "ℚ"
@@ -369,6 +370,18 @@ pub fn is_builtin_function(name: &str) -> bool {
             | "values"
             | "sum"
             | "product"
+            | "root"
+            | "polyroots"
+            | "polyroots_0"
+            | "polyroots_1"
+            | "polyroots_2"
+            | "rkfixed"
+            | "rkadapt"
+            | "adams"
+            | "radau"
+            | "stiffb"
+            | "sbval"
+            | "odesolve"
     )
 }
 
