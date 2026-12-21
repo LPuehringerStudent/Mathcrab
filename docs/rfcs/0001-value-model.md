@@ -1,10 +1,10 @@
 # RFC 0001: Value and numeric model
 
-- **Status:** draft
+- **Status:** accepted
 - **Author:** rfc1-agent
 - **Created:** 2026-12-16
-- **Decided:** (filled when accepted)
-- **Issue:** [#7](https://github.com/LPuehringerStudent/Mathcrab/issues/7)
+- **Decided:** 2026-12-21
+- **Issue:** [#7](https://github.com/LPuehringerStudent/Mathcrab/issues/7); decision review [#20](https://github.com/LPuehringerStudent/Mathcrab/issues/20)
 - **Affects:** `mathcrab-core`, `mathcrab-units`, `mathcrab-parser`, `mathcrab-render`,
   `mathcrab-document`, `mathcrab-cli`, `mathcrab-app` (future), worksheet formats
 
@@ -914,7 +914,4 @@ coordinator accepts the RFC without further comment:
 
 ## Decision
 
-Pending review. When accepted, set `Status: accepted`, record `Decided: YYYY-MM-DD`
-and the accepted choices (including any deviations from the recommended defaults
-above), then reference this RFC from WP-09 (#11), WP-10 (#12), WP-11 (#13) and
-downstream worksheet/CLI work.
+Accepted on 2026-12-21 by @LPuehringerStudent in [#20](https://github.com/LPuehringerStudent/Mathcrab/issues/20), adopting all recommended defaults in the Open questions table. The canonical `Value`/`Number` model, dimensionless collapse, checked finite `f64` policy (`DivisionByZero`/`NonFiniteResult`), exact canonical equality, 12-significant-digit default formatting with `FormatOptions`, shadowable `i`/`j` constants and `polar`, principal complex branches, strict affine point/delta temperatures, lexical snapshot closures, direct recursion with `MAX_CALL_DEPTH = 256`, lazy ranges capped at `MAX_RANGE_LEN = 1_000_000`, and no implicit broadcasting are accepted as written. Lambdas, mutable assignment, local `:=` blocks, and mutual recursion remain deferred. The unified `ValueError` with an `EvalError` compatibility alias and `eval_quantity`/`exec_quantity` adapters are accepted for migration. Implemented in WP-09/WP-10/WP-11 and merged in `dff687c`; no deviations from the recommended defaults were required.
