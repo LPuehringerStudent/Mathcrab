@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0] - TBD
+## [0.1.0] - 2026-12-21
 
 First usable release: a desktop worksheet app (`mathcrab-app`) and a command-line
 evaluator (`mathcrab`) for Linux, Windows and macOS. This is early software: check
@@ -57,7 +57,8 @@ results before relying on them for real engineering work.
   `testkit` crates.
 - RFC 0001–0004 design documents, the rewrite plan and the conformance test
   specification pack, with conformance suites for units, values and operators,
-  evaluation/arrays/functions, and the parser.
+  evaluation/arrays/functions, the parser, render layout, `.mcrab` and `.mcdx`
+  documents, the CLI, the desktop app, and the testkit.
 - `mathcrab-testkit`: deterministic generators and round-trip harnesses.
 - Release workflow that builds Linux, Windows and macOS archives (see
   [`docs/release.md`](docs/release.md)).
