@@ -239,6 +239,13 @@ impl AstStats {
                 }
                 max
             }
+            Expr::Derivative { .. }
+            | Expr::PartialDerivative { .. }
+            | Expr::Integral { .. }
+            | Expr::Summation { .. }
+            | Expr::Product { .. }
+            | Expr::Gradient { .. }
+            | Expr::Limit { .. } => depth,
         }
     }
 }
@@ -261,7 +268,17 @@ fn contains_affine(expr: &Expr) -> bool {
         Expr::Index { target, indices } => {
             contains_affine(target) || indices.iter().any(contains_affine)
         }
-        Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::Ident(_) => false,
+        Expr::Number(_)
+        | Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::Ident(_)
+        | Expr::Derivative { .. }
+        | Expr::PartialDerivative { .. }
+        | Expr::Integral { .. }
+        | Expr::Summation { .. }
+        | Expr::Product { .. }
+        | Expr::Gradient { .. }
+        | Expr::Limit { .. } => false,
     }
 }
 
@@ -636,7 +653,17 @@ fn expr_uses_ident(expr: &Expr, name: &str) -> bool {
             expr_uses_ident(target, name)
                 || indices.iter().any(|index| expr_uses_ident(index, name))
         }
-        Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::AffineQuantity { .. } => false,
+        Expr::Number(_)
+        | Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::AffineQuantity { .. }
+        | Expr::Derivative { .. }
+        | Expr::PartialDerivative { .. }
+        | Expr::Integral { .. }
+        | Expr::Summation { .. }
+        | Expr::Product { .. }
+        | Expr::Gradient { .. }
+        | Expr::Limit { .. } => false,
     }
 }
 
