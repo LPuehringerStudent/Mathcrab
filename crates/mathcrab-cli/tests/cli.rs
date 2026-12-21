@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mathcrab_core::{BinOp, Expr, Statement};
 use mathcrab_document::{
-    Position, RegionKind, Worksheet, read_mcdx_bytes, read_mcrab_path, to_mcrab_string,
+    Area, InlineNode, Paragraph, ParagraphStyle, Position, Region, RegionKind, RichTextDocument,
+    Worksheet, read_mcdx_bytes, read_mcrab_path, to_mcrab_string,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -992,6 +993,198 @@ fn legacy_mcrab_file_and_uppercase_extension_use_native_reader() {
         stdout_text(&out).contains("\"source_kind\":\"mcrab\""),
         "stdout={}",
         stdout_text(&out)
+    );
+}
+
+fn rich_text_conversion_worksheet() -> Worksheet {
+    let mut worksheet = Worksheet::new("Rich text embedded math");
+    worksheet.add(
+        Position { x: 0.0, y: 0.0 },
+        RegionKind::Math(Statement::Define {
+            name: "x".into(),
+            expr: Expr::Number(10.0),
+        }),
+    );
+    let document = RichTextDocument::new(vec![
+        Paragraph::new(
+            ParagraphStyle::default(),
+            vec![
+                InlineNode::plain_run("The doubled value is "),
+                InlineNode::embedded_math(
+                    100,
+                    Statement::Evaluate(Expr::Binary {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Ident("x".into())),
+                        rhs: Box::new(Expr::Number(2.0)),
+                    }),
+                ),
+                InlineNode::plain_run("."),
+            ],
+        ),
+        Paragraph::new(
+            ParagraphStyle::default(),
+            vec![
+                InlineNode::embedded_math(
+                    101,
+                    Statement::Define {
+                        name: "y".into(),
+                        expr: Expr::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Ident("x".into())),
+                            rhs: Box::new(Expr::Number(5.0)),
+                        },
+                    },
+                ),
+                InlineNode::plain_run(" and "),
+                InlineNode::embedded_math(
+                    102,
+                    Statement::Evaluate(Expr::Binary {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Ident("y".into())),
+                        rhs: Box::new(Expr::Number(3.0)),
+                    }),
+                ),
+            ],
+        ),
+    ]);
+    worksheet.add(Position { x: 0.0, y: 10.0 }, RegionKind::RichText(document));
+    worksheet.add(
+        Position { x: 0.0, y: 20.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Ident("y".into())),
+            rhs: Box::new(Expr::Ident("x".into())),
+        })),
+    );
+    worksheet
+}
+
+#[test]
+fn run_and_check_evaluate_rich_text_embedded_math_in_reading_order() {
+    let temp = TempDir::new();
+    let worksheet = rich_text_conversion_worksheet();
+    let path = temp.write("rich_text.mcrab", to_mcrab_string(&worksheet).unwrap());
+    let path_str = utf8_path(&path);
+    let expected_text = concat!(
+        "region 0 (0, 0) → 10\n",
+        "region 100 (0, 10) → 20\n",
+        "region 101 (0, 10) → 15\n",
+        "region 102 (0, 10) → 45\n",
+        "region 2 (0, 20) → 25\n"
+    );
+
+    let out = mathcrab(&["run", path_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), expected_text);
+    assert_eq!(stderr_text(&out), "");
+
+    let out = mathcrab(&["run", "--format", "json", path_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    let json = stdout_text(&out);
+    assert!(json.contains("\"ok\":true"), "stdout={json}");
+    assert!(
+        json.contains("{\"region_id\":100,\"x\":0,\"y\":10,\"value\":20,"),
+        "stdout={json}"
+    );
+    assert!(
+        json.contains("{\"region_id\":101,\"x\":0,\"y\":10,\"value\":15,"),
+        "stdout={json}"
+    );
+    assert!(
+        json.contains("{\"region_id\":102,\"x\":0,\"y\":10,\"value\":45,"),
+        "stdout={json}"
+    );
+    assert!(
+        json.contains("{\"region_id\":2,\"x\":0,\"y\":20,\"value\":25,"),
+        "stdout={json}"
+    );
+    assert_eq!(stderr_text(&out), "");
+
+    let out = mathcrab(&["check", path_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "ok: 5 regions\n");
+    assert_eq!(stderr_text(&out), "");
+
+    let out = mathcrab(&["check", "--format", "json", path_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        "{\"ok\":true,\"command\":\"check\",\"source_kind\":\"mcrab\",\"checked\":5,\"errors\":[]}\n"
+    );
+    assert_eq!(stderr_text(&out), "");
+}
+
+#[test]
+fn run_evaluates_embedded_math_inside_collapsed_areas_and_reports_errors() {
+    let temp = TempDir::new();
+    let mut worksheet = Worksheet::new("Collapsed area embedded math");
+    let child_id = worksheet.allocate_region_id().unwrap();
+    let child = Region {
+        id: child_id,
+        pos: Position { x: 0.0, y: 5.0 },
+        kind: RegionKind::RichText(RichTextDocument::new(vec![Paragraph::new(
+            ParagraphStyle::default(),
+            vec![InlineNode::embedded_math(
+                50,
+                Statement::Define {
+                    name: "z".into(),
+                    expr: Expr::Number(4.0),
+                },
+            )],
+        )])),
+        disable_calc: false,
+        show_border: false,
+        optimize: false,
+        display_unit: None,
+        result_format: None,
+    };
+    worksheet.add(
+        Position { x: 0.0, y: 0.0 },
+        RegionKind::Area(Area {
+            collapsed: true,
+            show_border: false,
+            height: 40.0,
+            locked: false,
+            protection_hash: None,
+            children: vec![child],
+        }),
+    );
+    worksheet.add(
+        Position { x: 0.0, y: 100.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Ident("z".into())),
+            rhs: Box::new(Expr::Number(2.0)),
+        })),
+    );
+    let path = temp.write("collapsed_area.mcrab", to_mcrab_string(&worksheet).unwrap());
+    let path_str = utf8_path(&path);
+
+    let out = mathcrab(&["run", path_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        concat!("region 50 (0, 5) → 4\n", "region 2 (0, 100) → 8\n")
+    );
+    assert_eq!(stderr_text(&out), "");
+
+    // Embedded math failures report the embedded id and parent position.
+    let mut failing = Worksheet::new("Failing embedded math");
+    let document = RichTextDocument::new(vec![Paragraph::new(
+        ParagraphStyle::default(),
+        vec![InlineNode::embedded_math(
+            100,
+            Statement::Evaluate(Expr::Ident("missing".into())),
+        )],
+    )]);
+    failing.add(Position { x: 5.0, y: 15.0 }, RegionKind::RichText(document));
+    let failing_path = temp.write("failing.mcrab", to_mcrab_string(&failing).unwrap());
+    let out = mathcrab(&["run", utf8_path(&failing_path)]);
+    assert_eq!(exit_code(&out), 1);
+    assert_eq!(stdout_text(&out), "");
+    assert_eq!(
+        stderr_text(&out),
+        "region 100 (5, 15): this variable is undefined: missing\n"
     );
 }
 
