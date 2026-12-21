@@ -17,8 +17,8 @@ pub const LETTER_HEIGHT_PT: f32 = 792.0;
 pub const A4_WIDTH_PT: f32 = 595.276;
 /// Height of an A4 page in portrait orientation, in points.
 pub const A4_HEIGHT_PT: f32 = 841.89;
-/// Default uniform page margin in points (0.5 inch).
-pub const DEFAULT_MARGIN_PT: f32 = 36.0;
+/// Default uniform page margin in points (1 inch, Mathcad Standard US margin).
+pub const DEFAULT_MARGIN_PT: f32 = 72.0;
 /// Largest accepted margin on any side in points (2 inches).
 pub const MAX_MARGIN_PT: f32 = 144.0;
 /// Smallest content width guaranteed by margin sanitisation, in points.
@@ -291,7 +291,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_setup_is_letter_portrait_with_half_inch_margins() {
+    fn default_setup_is_letter_portrait_with_standard_inch_margins() {
         let setup = PageSetup::default();
         assert_eq!(setup.size, PageSize::Letter);
         assert_eq!(setup.orientation, PageOrientation::Portrait);
@@ -306,10 +306,10 @@ mod tests {
         );
 
         let content = setup.content_rect_pt();
-        assert_eq!(content.x, 36.0);
-        assert_eq!(content.y, 36.0);
-        assert_eq!(content.width, 540.0);
-        assert_eq!(content.height, 720.0);
+        assert_eq!(content.x, 72.0);
+        assert_eq!(content.y, 72.0);
+        assert_eq!(content.width, 468.0);
+        assert_eq!(content.height, 648.0);
         assert!(setup.matches_page(&Page::default()));
     }
 
@@ -342,8 +342,8 @@ mod tests {
             a4_landscape.page_dimensions_pt(),
             (A4_HEIGHT_PT, A4_WIDTH_PT)
         );
-        assert_eq!(a4_landscape.content_rect_pt().x, 36.0);
-        assert_eq!(a4_landscape.content_rect_pt().y, 36.0);
+        assert_eq!(a4_landscape.content_rect_pt().x, 72.0);
+        assert_eq!(a4_landscape.content_rect_pt().y, 72.0);
     }
 
     #[test]

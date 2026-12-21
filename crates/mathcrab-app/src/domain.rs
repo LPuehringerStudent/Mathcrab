@@ -47,7 +47,10 @@ pub const REGION_PADDING: f32 = 4.0;
 pub const DEFAULT_TEXT_WIDTH: f32 = 360.0;
 
 /// Default vertical gap between pages in worksheet coordinates, in points.
-pub const PAGE_GAP: f32 = 24.0;
+///
+/// Mathcad separates stacked page displays by one US Standard grid-cell height
+/// (0.2 in = 14.4 pt).
+pub const PAGE_GAP: f32 = 14.4;
 
 /// Error loading a `.mcrab` document, retaining the attempted path.
 #[derive(Debug)]
@@ -945,7 +948,14 @@ pub fn evaluate_worksheet_with_options(
                     editor.is_some_and(|editor| editor.active_region() == Some(region.id));
                 let width = text_region_width(worksheet, region.id, page, region.pos);
                 let explicit = worksheet.region_size(region.id);
-                let content_width = explicit.map_or(width, |size| finite_positive(size.width));
+                let content_width = explicit.map_or(width, |size| {
+                    let explicit_width = finite_positive(size.width);
+                    if explicit_width > 0.0 {
+                        explicit_width
+                    } else {
+                        width
+                    }
+                });
                 let lines = wrapped_line_count(&display_text, content_width, TEXT_FONT_SIZE);
                 let content_height = lines as f32 * TEXT_LINE_HEIGHT;
                 let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
@@ -1158,6 +1168,25 @@ mod tests {
         doc.mark_dirty();
         assert!(doc.window_title().contains(" *"));
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn zero_explicit_text_width_falls_back_to_default_wrap_width() {
+        let mut ws = Worksheet::new("Zero width");
+        let id = ws.add(
+            Position { x: 20.0, y: 20.0 },
+            RegionKind::Text("wrapped text stays on the default width".into()),
+        );
+        let baseline = evaluate_worksheet(&ws)[0].bounds;
+        assert!(ws.set_region_size(
+            id,
+            Some(mathcrab_document::Size {
+                width: 0.0,
+                height: 0.0,
+            })
+        ));
+        let zero_sized = evaluate_worksheet(&ws)[0].bounds;
+        assert_eq!(zero_sized, baseline);
     }
 
     #[test]
