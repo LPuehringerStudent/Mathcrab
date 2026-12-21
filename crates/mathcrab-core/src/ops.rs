@@ -130,6 +130,29 @@ fn matrix_vector_product(matrix: &Matrix, vector: &[Value]) -> Result<Value, Val
     Value::vector(data)
 }
 
+pub(crate) fn vector_dot(lhs: &[Value], rhs: &[Value]) -> Result<Value, ValueError> {
+    if lhs.len() != rhs.len() {
+        return Err(invalid_argument(format!(
+            "dot product requires equal vector lengths, got {} and {}",
+            lhs.len(),
+            rhs.len()
+        )));
+    }
+    let mut acc: Option<Value> = None;
+    for (left, right) in lhs.iter().zip(rhs) {
+        let conjugated = conjugate_value(right)?;
+        let product = left.checked_mul(&conjugated)?;
+        acc = Some(match acc {
+            Some(previous) => previous.checked_add(&product)?,
+            None => product,
+        });
+    }
+    match acc {
+        Some(value) => Ok(value),
+        None => Ok(Value::Number(Number::Real(0.0))),
+    }
+}
+
 fn vector_matrix_product(vector: &[Value], matrix: &Matrix) -> Result<Value, ValueError> {
     validate_matrix(matrix)?;
     if vector.len() != matrix.rows {
@@ -243,6 +266,47 @@ fn add_sub_vectors(lhs: &[Value], rhs: &[Value], subtract: bool) -> Result<Value
     Value::vector(data)
 }
 
+fn vector_scalar_add_sub(
+    items: &[Value],
+    scalar: &Value,
+    subtract: bool,
+    scalar_lhs: bool,
+) -> Result<Value, ValueError> {
+    let mut data = Vec::with_capacity(items.len());
+    for item in items {
+        let value = if !subtract {
+            item.checked_add(scalar)?
+        } else if scalar_lhs {
+            scalar.checked_sub(item)?
+        } else {
+            item.checked_sub(scalar)?
+        };
+        data.push(value);
+    }
+    Value::vector(data)
+}
+
+fn matrix_scalar_add_sub(
+    matrix: &Matrix,
+    scalar: &Value,
+    subtract: bool,
+    scalar_lhs: bool,
+) -> Result<Value, ValueError> {
+    validate_matrix(matrix)?;
+    let mut data = Vec::with_capacity(matrix.data.len());
+    for item in &matrix.data {
+        let value = if !subtract {
+            item.checked_add(scalar)?
+        } else if scalar_lhs {
+            scalar.checked_sub(item)?
+        } else {
+            item.checked_sub(scalar)?
+        };
+        data.push(value);
+    }
+    Value::matrix(matrix.rows, matrix.cols, data)
+}
+
 fn add_sub_matrices(lhs: &Matrix, rhs: &Matrix, subtract: bool) -> Result<Value, ValueError> {
     validate_matrix(lhs)?;
     validate_matrix(rhs)?;
@@ -297,10 +361,59 @@ fn divide_matrix(matrix: &Matrix, scalar: &Value) -> Result<Value, ValueError> {
     Value::matrix(matrix.rows, matrix.cols, data)
 }
 
+fn divide_scalar_vector(scalar: &Value, items: &[Value]) -> Result<Value, ValueError> {
+    let mut data = Vec::with_capacity(items.len());
+    for item in items {
+        data.push(scalar.checked_div(item)?);
+    }
+    Value::vector(data)
+}
+
+fn divide_scalar_matrix(scalar: &Value, matrix: &Matrix) -> Result<Value, ValueError> {
+    validate_matrix(matrix)?;
+    let mut data = Vec::with_capacity(matrix.data.len());
+    for item in &matrix.data {
+        data.push(scalar.checked_div(item)?);
+    }
+    Value::matrix(matrix.rows, matrix.cols, data)
+}
+
+fn divide_vectors(lhs: &[Value], rhs: &[Value]) -> Result<Value, ValueError> {
+    if lhs.len() != rhs.len() {
+        return Err(invalid_argument(format!(
+            "vector length {} does not match length {}",
+            lhs.len(),
+            rhs.len()
+        )));
+    }
+    let mut data = Vec::with_capacity(lhs.len());
+    for (left, right) in lhs.iter().zip(rhs) {
+        data.push(left.checked_div(right)?);
+    }
+    Value::vector(data)
+}
+
+/// Complex conjugate of a scalar numeric value. `ValueError::DivisionByZero` is
+/// not involved here; non-numeric entries report `TypeMismatch` with the
+/// expected "number or quantity".
+pub(crate) fn conjugate_value(value: &Value) -> Result<Value, ValueError> {
+    match value {
+        Value::Number(number) => Ok(Value::Number(number.conj())),
+        Value::Quantity(q) => {
+            if q.is_point() {
+                return Ok(Value::Quantity(q.clone()));
+            }
+            Value::quantity(q.value.conj(), q.dim, q.display.clone())
+        }
+        other => Err(type_mismatch("a number or quantity", other.kind())),
+    }
+}
+
 impl Value {
     /// Checked addition. Numbers promote to complex; quantities require equal
     /// dimensions and obey affine temperature point/delta rules; same-shape
-    /// vectors and matrices add element-wise using scalar rules.
+    /// vectors and matrices add element-wise, and scalars broadcast over
+    /// arrays as in Mathcad reference `addition_operator` help.
     pub fn checked_add(&self, rhs: &Value) -> Result<Value, ValueError> {
         if let Some(sentinel) = sentinel_pair(self, rhs) {
             return Ok(sentinel);
@@ -316,6 +429,18 @@ impl Value {
             }
             (Value::Vector(a), Value::Vector(b)) => add_sub_vectors(a, b, false),
             (Value::Matrix(a), Value::Matrix(b)) => add_sub_matrices(a, b, false),
+            (Value::Vector(items), scalar) if is_numeric(scalar) => {
+                vector_scalar_add_sub(items, scalar, false, false)
+            }
+            (scalar, Value::Vector(items)) if is_numeric(scalar) => {
+                vector_scalar_add_sub(items, scalar, false, true)
+            }
+            (Value::Matrix(matrix), scalar) if is_numeric(scalar) => {
+                matrix_scalar_add_sub(matrix, scalar, false, false)
+            }
+            (scalar, Value::Matrix(matrix)) if is_numeric(scalar) => {
+                matrix_scalar_add_sub(matrix, scalar, false, true)
+            }
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::DimensionMismatch),
             (a, b) => Err(type_mismatch(
                 "a number or quantity",
@@ -335,6 +460,18 @@ impl Value {
             (Value::Quantity(a), Value::Quantity(b)) => add_sub_quantities(a, b, true),
             (Value::Vector(a), Value::Vector(b)) => add_sub_vectors(a, b, true),
             (Value::Matrix(a), Value::Matrix(b)) => add_sub_matrices(a, b, true),
+            (Value::Vector(items), scalar) if is_numeric(scalar) => {
+                vector_scalar_add_sub(items, scalar, true, false)
+            }
+            (scalar, Value::Vector(items)) if is_numeric(scalar) => {
+                vector_scalar_add_sub(items, scalar, true, true)
+            }
+            (Value::Matrix(matrix), scalar) if is_numeric(scalar) => {
+                matrix_scalar_add_sub(matrix, scalar, true, false)
+            }
+            (scalar, Value::Matrix(matrix)) if is_numeric(scalar) => {
+                matrix_scalar_add_sub(matrix, scalar, true, true)
+            }
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::DimensionMismatch),
             (a, b) => Err(type_mismatch(
                 "a number or quantity",
@@ -421,11 +558,15 @@ impl Value {
             }
             (Value::Vector(items), scalar) if is_numeric(scalar) => divide_vector(items, scalar),
             (Value::Matrix(matrix), scalar) if is_numeric(scalar) => divide_matrix(matrix, scalar),
+            (scalar, Value::Vector(items)) if is_numeric(scalar) => {
+                divide_scalar_vector(scalar, items)
+            }
+            (scalar, Value::Matrix(matrix)) if is_numeric(scalar) => {
+                divide_scalar_matrix(scalar, matrix)
+            }
+            (Value::Vector(a), Value::Vector(b)) => divide_vectors(a, b),
             (Value::Matrix(_), Value::Matrix(_)) => {
                 Err(type_mismatch("a scalar divisor", ValueKind::Matrix))
-            }
-            (Value::Vector(_), Value::Vector(_)) => {
-                Err(type_mismatch("a scalar divisor", ValueKind::Vector))
             }
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::DimensionMismatch),
             (a, b) => Err(type_mismatch(

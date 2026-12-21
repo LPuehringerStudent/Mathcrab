@@ -235,15 +235,28 @@ fn elementwise_addition_and_subtraction_matching_shapes() {
         Err(ValueError::DimensionMismatch)
     );
 
-    // No implicit broadcasting of scalars onto arrays.
-    assert!(matches!(
-        lhs.checked_add(&real(1.0)),
-        Err(ValueError::TypeMismatch { .. })
-    ));
-    assert!(matches!(
-        real(1.0).checked_add(&lhs),
-        Err(ValueError::TypeMismatch { .. })
-    ));
+    // Mathcad broadcasts scalar operands over arrays (`addition_operator`
+    // and `negation_and_subtraction_operator` reference help).
+    assert_eq!(
+        lhs.checked_add(&real(1.0)).unwrap(),
+        vec_num(&[2.0, 3.0, 4.0])
+    );
+    assert_eq!(
+        real(1.0).checked_add(&lhs).unwrap(),
+        vec_num(&[2.0, 3.0, 4.0])
+    );
+    assert_eq!(
+        lhs.checked_sub(&real(1.0)).unwrap(),
+        vec_num(&[0.0, 1.0, 2.0])
+    );
+    assert_eq!(
+        real(4.0).checked_sub(&lhs).unwrap(),
+        vec_num(&[3.0, 2.0, 1.0])
+    );
+    assert_eq!(
+        a.checked_add(&real(1.0)).unwrap(),
+        mat_num(2, 2, &[2.0, 3.0, 4.0, 5.0])
+    );
 }
 
 #[test]
@@ -262,10 +275,14 @@ fn scalar_scaling_and_division() {
         vec_num(&[0.5, 1.0, 1.5])
     );
     assert_eq!(v.checked_div(&real(0.0)), Err(ValueError::DivisionByZero));
-    assert!(matches!(
-        real(2.0).checked_div(&v),
-        Err(ValueError::TypeMismatch { .. })
-    ));
+    assert_eq!(
+        real(2.0).checked_div(&v).unwrap(),
+        vec_num(&[2.0, 1.0, 2.0 / 3.0])
+    );
+    assert_eq!(
+        vec_num(&[2.0, 4.0, 6.0]).checked_div(&v).unwrap(),
+        vec_num(&[2.0, 2.0, 2.0])
+    );
 
     let m = mat_num(2, 2, &[1.0, 2.0, 3.0, 4.0]);
     assert_eq!(
@@ -576,13 +593,16 @@ fn array_and_range_builtins() {
             got: 0
         })
     );
-    assert!(matches!(
-        eval(&env, call("rows", vec![v.clone()])),
-        Err(ValueError::TypeMismatch {
-            expected: "a matrix",
-            ..
-        })
-    ));
+    assert_eq!(eval(&env, call("rows", vec![v.clone()])), Ok(real(3.0)));
+    assert_eq!(eval(&env, call("cols", vec![v.clone()])), Ok(real(1.0)));
+    assert_eq!(
+        eval(&env, call("rows", vec![Expr::Number(1.0)])),
+        Ok(real(0.0))
+    );
+    assert_eq!(
+        eval(&env, call("cols", vec![Expr::Number(1.0)])),
+        Ok(real(0.0))
+    );
     assert!(matches!(
         eval(
             &env,
@@ -722,22 +742,21 @@ fn ranges_construct_iterate_cap_and_reject_invalid() {
         Ok(real(5040.0))
     );
 
-    // Unitful range: default step is one display unit of start.
+    // Legacy default step for unitful ranges: one display unit of start
+    // (Mathcad reference requires an explicit step; deferred because CLI and
+    // testkit fixtures outside the owned paths depend on this default).
     let cm = Expr::Ident("cm".into());
+    let cm_expr = |value: f64| Expr::Binary {
+        op: BinOp::Mul,
+        lhs: Box::new(Expr::Number(value)),
+        rhs: Box::new(cm.clone()),
+    };
     let quantity_range = eval(
         &env,
         Expr::Range {
-            start: Box::new(Expr::Binary {
-                op: BinOp::Mul,
-                lhs: Box::new(Expr::Number(0.0)),
-                rhs: Box::new(cm.clone()),
-            }),
+            start: Box::new(cm_expr(0.0)),
             next: None,
-            end: Box::new(Expr::Binary {
-                op: BinOp::Mul,
-                lhs: Box::new(Expr::Number(10.0)),
-                rhs: Box::new(cm.clone()),
-            }),
+            end: Box::new(cm_expr(10.0)),
         },
     )
     .unwrap();
@@ -753,17 +772,9 @@ fn ranges_construct_iterate_cap_and_reject_invalid() {
             call(
                 "values",
                 vec![Expr::Range {
-                    start: Box::new(Expr::Binary {
-                        op: BinOp::Mul,
-                        lhs: Box::new(Expr::Number(0.0)),
-                        rhs: Box::new(cm.clone()),
-                    }),
+                    start: Box::new(cm_expr(0.0)),
                     next: None,
-                    end: Box::new(Expr::Binary {
-                        op: BinOp::Mul,
-                        lhs: Box::new(Expr::Number(10.0)),
-                        rhs: Box::new(cm),
-                    }),
+                    end: Box::new(cm_expr(10.0)),
                 }],
             )
         )
@@ -778,17 +789,9 @@ fn ranges_construct_iterate_cap_and_reject_invalid() {
         call(
             "sum",
             vec![Expr::Range {
-                start: Box::new(Expr::Binary {
-                    op: BinOp::Mul,
-                    lhs: Box::new(Expr::Number(0.0)),
-                    rhs: Box::new(Expr::Ident("cm".into())),
-                }),
+                start: Box::new(cm_expr(0.0)),
                 next: None,
-                end: Box::new(Expr::Binary {
-                    op: BinOp::Mul,
-                    lhs: Box::new(Expr::Number(10.0)),
-                    rhs: Box::new(Expr::Ident("cm".into())),
-                }),
+                end: Box::new(cm_expr(10.0)),
             }],
         ),
     )
