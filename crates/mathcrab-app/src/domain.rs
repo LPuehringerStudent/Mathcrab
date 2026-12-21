@@ -777,6 +777,7 @@ pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Ve
                     .to_string();
                 specs.push(RegionSpec::text(region.id, source));
             }
+            _ => {}
         }
     }
     specs
@@ -974,6 +975,7 @@ pub fn evaluate_worksheet_with_options(
                     },
                 });
             }
+            _ => {}
         }
     }
     displays
