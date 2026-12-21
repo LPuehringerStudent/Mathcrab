@@ -490,8 +490,8 @@ fn eval_error_and_recursion_helpers_enforce_deterministic_safety() {
         ("bad := 0, 0 .. 5", |error| {
             matches!(error, ValueError::InvalidRange(_))
         }),
-        ("v := [1, 2]\nv * v", |error| {
-            matches!(error, ValueError::TypeMismatch { .. })
+        ("v := [1, 2]\nv + [1, 2, 3]", |error| {
+            matches!(error, ValueError::InvalidArgument(_))
         }),
     ];
     for (index, (source, predicate)) in cases.iter().enumerate() {

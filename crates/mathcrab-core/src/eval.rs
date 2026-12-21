@@ -431,24 +431,17 @@ impl Environment {
         }
         let step = match &next_ep {
             Some(next_ep) => next_ep.si - start_ep.si,
-            // NOTE: Mathcad's reference `range_operators` help requires an
-            // explicit step for unitful ranges. Existing CLI/testkit fixtures
-            // in crates outside this audit's owned paths rely on the legacy
-            // default-step behaviour, so that correction is deferred.
-            None => match &start_ep.display {
-                Some(symbol) => {
-                    let info = lookup_unit_info(symbol)
-                        .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(symbol.clone())))?;
-                    if info.dim != start_ep.dim {
-                        return Err(ValueError::DimensionMismatch);
-                    }
-                    if info.scale.is_affine() {
-                        return Err(ValueError::InvalidTemperatureOperation);
-                    }
-                    info.scale.scale_factor()
+            None => {
+                // Reference Mathcad Help `range_operators.html`: a range with
+                // units must provide an explicit second value; default step 1
+                // applies only to plain dimensionless numbers.
+                if !start_ep.dim.is_dimensionless() || start_ep.display.is_some() {
+                    return Err(ValueError::InvalidRange(
+                        "a range with units requires an explicit step".into(),
+                    ));
                 }
-                None => 1.0,
-            },
+                1.0
+            }
         };
         let display = start_ep
             .display
@@ -2433,10 +2426,12 @@ fn builtin_atan2(args: &[Value]) -> Result<Value, ValueError> {
             });
         }
     };
+    if x == 0.0 && y == 0.0 {
+        return Err(ValueError::InvalidArgument(
+            "atan2(0, 0) is undefined".into(),
+        ));
+    }
     // Mathcad `atan2(x, y)` = arg(x + yi): first argument is x, second is y.
-    // NOTE: reference help makes (0, 0) undefined; the error is deferred
-    // because the testkit worksheet generator (outside owned paths) emits
-    // atan2(0, 0) as a valid expression.
     let angle = checked_atan2(y, x)?;
     Number::real(angle).map(Value::Number)
 }
