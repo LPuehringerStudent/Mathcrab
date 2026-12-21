@@ -12,6 +12,7 @@ use mathcrab_core::Statement;
 
 pub mod mcdx;
 pub mod mcrab;
+pub mod richtext;
 pub mod settings;
 
 pub use mcdx::{McdxError, read_mcdx_bytes, read_mcdx_path, read_mcdx_reader};
@@ -24,6 +25,13 @@ pub use mcrab::{
     MAX_TABLE_ROWS, MAX_TOTAL_PAGES_OFFSET, McrabError, ResolvedRegion, from_mcrab_bytes,
     from_mcrab_str, read_mcrab_path, read_mcrab_reader, resolve_includes, resolve_includes_path,
     to_mcrab_bytes, to_mcrab_string, write_mcrab_path,
+};
+pub use richtext::{
+    EmbeddedMathRef, InlineNode, ListKind, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE_PT,
+    MAX_HYPERLINK_URL_BYTES, MAX_INDENT_LEVEL, MAX_RICH_TEXT_EMBEDDED_MATH,
+    MAX_RICH_TEXT_HYPERLINK_RUNS, MAX_RICH_TEXT_INLINES_PER_PARAGRAPH, MAX_RICH_TEXT_PARAGRAPHS,
+    MAX_RICH_TEXT_TEXT_BYTES, NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument,
+    TextAlignment, TextRun, TextRunStyle, TextScript,
 };
 pub use settings::{
     CalculationSettings, ComplexDisplay, DEFAULT_COMPLEX_THRESHOLD, DEFAULT_CTOL,
@@ -466,6 +474,8 @@ pub enum RegionKind {
     Math(Statement),
     /// Free-form text preserved verbatim.
     Text(String),
+    /// Styled rich text with optional inline embedded math.
+    RichText(RichTextDocument),
     /// Full-width collapsible area containing child regions.
     Area(Area),
     /// Forced page break at [`Region::pos`]` .y`.
@@ -500,6 +510,111 @@ pub struct Region {
     pub display_unit: Option<String>,
     /// Optional per-region result-format override.
     pub result_format: Option<ResultFormatOverride>,
+}
+
+/// One math-bearing item in worksheet reading or evaluation order.
+///
+/// A worksheet's [`Worksheet::reading_order_math`] and
+/// [`Worksheet::evaluation_order_math`] streams flatten top-level math regions
+/// and inline [`RegionKind::RichText`] embedded math into the single order in
+/// which worksheet evaluation and dependency tracking must process them.
+/// Embedded math is yielded at its exact paragraph and inline position inside
+/// its enclosing text region.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReadingOrderItem<'a> {
+    /// A math region's statement.
+    MathRegion {
+        /// Enclosing worksheet region; [`Region::kind`] is [`RegionKind::Math`].
+        region: &'a Region,
+        /// Statement AST to evaluate.
+        statement: &'a Statement,
+    },
+    /// An inline embedded math statement inside a rich text region.
+    EmbeddedMath {
+        /// Enclosing rich text region whose kind is [`RegionKind::RichText`].
+        region: &'a Region,
+        /// Zero-based paragraph index containing the embedded math.
+        paragraph: usize,
+        /// Zero-based inline index within the paragraph.
+        inline: usize,
+        /// Stable embedded math identifier from the inline node.
+        id: u64,
+        /// Statement AST to evaluate.
+        statement: &'a Statement,
+    },
+}
+
+impl<'a> ReadingOrderItem<'a> {
+    /// Stable identifier for this item: the region id for a math region or the
+    /// embedded math id for an inline statement.
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::MathRegion { region, .. } => region.id,
+            Self::EmbeddedMath { id, .. } => *id,
+        }
+    }
+
+    /// Enclosing worksheet region.
+    pub fn region(&self) -> &'a Region {
+        match self {
+            Self::MathRegion { region, .. } | Self::EmbeddedMath { region, .. } => region,
+        }
+    }
+
+    /// Statement AST to evaluate.
+    pub fn statement(&self) -> &'a Statement {
+        match self {
+            Self::MathRegion { statement, .. } | Self::EmbeddedMath { statement, .. } => statement,
+        }
+    }
+
+    /// Embedded math id when this item is inline math, `None` for a math
+    /// region.
+    pub fn embedded_math_id(&self) -> Option<u64> {
+        match self {
+            Self::EmbeddedMath { id, .. } => Some(*id),
+            Self::MathRegion { .. } => None,
+        }
+    }
+
+    /// Zero-based paragraph index for embedded math items.
+    pub fn paragraph(&self) -> Option<usize> {
+        match self {
+            Self::EmbeddedMath { paragraph, .. } => Some(*paragraph),
+            Self::MathRegion { .. } => None,
+        }
+    }
+
+    /// Zero-based inline index for embedded math items.
+    pub fn inline(&self) -> Option<usize> {
+        match self {
+            Self::EmbeddedMath { inline, .. } => Some(*inline),
+            Self::MathRegion { .. } => None,
+        }
+    }
+
+    /// True when this item is an inline embedded math statement.
+    pub fn is_embedded_math(&self) -> bool {
+        matches!(self, Self::EmbeddedMath { .. })
+    }
+}
+
+fn collect_reading_order_math<'a>(region: &'a Region, out: &mut Vec<ReadingOrderItem<'a>>) {
+    match &region.kind {
+        RegionKind::Math(statement) => out.push(ReadingOrderItem::MathRegion { region, statement }),
+        RegionKind::RichText(document) => {
+            for embedded in document.embedded_math() {
+                out.push(ReadingOrderItem::EmbeddedMath {
+                    region,
+                    paragraph: embedded.paragraph,
+                    inline: embedded.inline,
+                    id: embedded.id,
+                    statement: embedded.statement,
+                });
+            }
+        }
+        _ => {}
+    }
 }
 
 fn is_valid_position(pos: Position) -> bool {
@@ -815,6 +930,38 @@ impl Worksheet {
         let mut out = Vec::new();
         for region in self.in_reading_order() {
             push_region(region, &mut out);
+        }
+        out
+    }
+
+    /// Math statements in reading order, expanding inline embedded math at
+    /// its exact document position.
+    ///
+    /// Regions are ordered like [`Self::in_reading_order`] (page, then `y`,
+    /// then `x`). Each [`RegionKind::Math`] yields a
+    /// [`ReadingOrderItem::MathRegion`], and each [`RegionKind::RichText`]
+    /// yields one [`ReadingOrderItem::EmbeddedMath`] per embedded math inline
+    /// in paragraph and inline order before the next region is visited.
+    /// Non-math regions are omitted.
+    pub fn reading_order_math(&self) -> Vec<ReadingOrderItem<'_>> {
+        let mut out = Vec::new();
+        for region in self.in_reading_order() {
+            collect_reading_order_math(region, &mut out);
+        }
+        out
+    }
+
+    /// Math statements in full evaluation order, expanding inline embedded
+    /// math at its exact document position.
+    ///
+    /// Like [`Self::evaluation_order`], container children are visited in
+    /// their own geometry order immediately after their container and inline
+    /// embedded math inside rich text regions is expanded in paragraph/inline
+    /// order at the rich text region's position.
+    pub fn evaluation_order_math(&self) -> Vec<ReadingOrderItem<'_>> {
+        let mut out = Vec::new();
+        for region in self.evaluation_order() {
+            collect_reading_order_math(region, &mut out);
         }
         out
     }
