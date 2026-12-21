@@ -1116,6 +1116,57 @@ fn dependency_recognizes_core_builtin_cbrt() {
 }
 
 #[test]
+fn dependency_recognizes_solver_builtins_and_ctol() {
+    assert!(is_builtin_constant_or_unit("CTOL"));
+    for func in [
+        "root",
+        "ROOT",
+        "polyroots",
+        "polyroots_0",
+        "polyroots_1",
+        "polyroots_2",
+        "rkfixed",
+        "rkadapt",
+        "Rkadapt",
+        "adams",
+        "Adams",
+        "radau",
+        "Radau",
+        "stiffb",
+        "Stiffb",
+        "sbval",
+        "odesolve",
+        "Odesolve",
+    ] {
+        assert!(is_builtin_function(func), "expected solver builtin: {func}");
+    }
+    assert!(!is_builtin_function("not_a_solver_builtin"));
+
+    let regions = vec![
+        (0, Some(parse("D(x, y) := -y"))),
+        (1, Some(parse("f(x) := x^2 - 2"))),
+        (2, Some(parse("CTOL := 1e-6"))),
+        (3, Some(parse("r := root(f, 1, 0, 2)"))),
+        (4, Some(parse("p := polyroots([-6, 11, -6, 1])"))),
+        (5, Some(parse("s := rkfixed(1, 0, 1, 10, D)"))),
+        (6, Some(parse("a := Rkadapt(1, 0, 1, 10, D)"))),
+        (7, Some(parse("i := Adams(1, 0, 1, 10, D)"))),
+        (8, Some(parse("u := Radau(1, 0, 1, 10, D)"))),
+        (9, Some(parse("b := Stiffb(1, 0, 1, 10, D, D)"))),
+        (10, Some(parse("o := Odesolve(1, 0, 1, 10, D)"))),
+    ];
+    let index = DependencyIndex::build(&regions);
+    for (region, unresolved) in &index.unresolved {
+        assert!(
+            unresolved.is_empty(),
+            "solver region {region} has unresolved references: {unresolved:?}"
+        );
+    }
+    assert_eq!(index.dependencies.get(&3), Some(&BTreeSet::from([1])));
+    assert_eq!(index.dependencies.get(&5), Some(&BTreeSet::from([0])));
+}
+
+#[test]
 fn dependency_index_from_edges_cycles_self_edges_and_deterministic_plan() {
     // Self edges are ignored and do not trigger cycle detection.
     let self_only = DependencyIndex::from_edges(
