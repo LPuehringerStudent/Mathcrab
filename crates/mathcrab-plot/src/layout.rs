@@ -1,0 +1,1345 @@
+//! Deterministic layout and drawing primitives in document points.
+
+use mathcrab_core::{Environment, lookup_unit_info};
+
+use crate::error::PlotError;
+use crate::eval::{EvaluatedPlot, EvaluatedTrace, ResolvedAxis, evaluate_plot_with_env};
+use crate::geometry::{Point, Rect, TextMetrics, clip_polyline, clip_segment, measure_text};
+use crate::model::{
+    AxisScale, AxisStyle, Color, LegendPosition, LineStyle, MarkerOrientation, Plot, PlotKind,
+    PlotLimits, SymbolKind, TraceStyle,
+};
+
+/// Stroke description shared by lines, polylines, markers, and outlines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stroke {
+    /// Stroke color.
+    pub color: Color,
+    /// Stroke thickness in document points.
+    pub thickness: f64,
+    /// Dash style.
+    pub line_style: LineStyle,
+}
+
+impl Stroke {
+    /// Construct a stroke.
+    pub const fn new(color: Color, thickness: f64, line_style: LineStyle) -> Self {
+        Self {
+            color,
+            thickness,
+            line_style,
+        }
+    }
+}
+
+/// Horizontal text anchor for [`PlotDrawOp::Text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextAnchor {
+    /// Text starts at the anchor point.
+    Start,
+    /// Text is horizontally centered on the anchor point.
+    #[default]
+    Middle,
+    /// Text ends at the anchor point.
+    End,
+}
+
+/// Deterministic drawing operation emitted by the plot layout engine.
+///
+/// Coordinates are document points with the origin at the canvas top-left and
+/// y growing downward, matching the rest of Mathcrab. Backends translate these
+/// operations directly to screen or vector PDF drawing commands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlotDrawOp {
+    /// A clipped polyline with at least two points.
+    Polyline {
+        /// Points in document points, clipped to the plot area.
+        points: Vec<Point>,
+        /// Stroke style.
+        stroke: Stroke,
+    },
+    /// A clipped point symbol centered inside the plot area.
+    Point {
+        /// Symbol center in document points.
+        center: Point,
+        /// Symbol shape.
+        symbol: SymbolKind,
+        /// Half-extent of the symbol in document points.
+        size: f64,
+        /// Symbol color.
+        color: Color,
+    },
+    /// A clipped vertical bar.
+    Bar {
+        /// Bar rectangle intersected with the plot area.
+        rect: Rect,
+        /// Bar fill color.
+        color: Color,
+    },
+    /// A clipped horizontal or vertical marker line.
+    Marker {
+        /// Clipped line start.
+        from: Point,
+        /// Clipped line end.
+        to: Point,
+        /// Stroke style.
+        stroke: Stroke,
+    },
+    /// A straight line segment (axis, tick, gridline, or stem).
+    Line {
+        /// Start point.
+        from: Point,
+        /// End point.
+        to: Point,
+        /// Stroke style.
+        stroke: Stroke,
+    },
+    /// A filled and/or stroked rectangle (background, frame, legend box).
+    Rect {
+        /// Rectangle geometry.
+        rect: Rect,
+        /// Optional fill color.
+        fill: Option<Color>,
+        /// Optional stroke.
+        stroke: Option<Stroke>,
+    },
+    /// A text label anchored at its baseline.
+    Text {
+        /// Anchor point on the text baseline.
+        position: Point,
+        /// Text content.
+        text: String,
+        /// Text color.
+        color: Color,
+        /// Font size in document points.
+        font_size: f64,
+        /// Horizontal anchor.
+        anchor: TextAnchor,
+        /// Clockwise rotation in degrees around `position`.
+        rotation_deg: f64,
+    },
+}
+
+/// Canvas and metric options for deterministic plot layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotLayoutOptions {
+    /// Canvas width in document points.
+    pub width: f64,
+    /// Canvas height in document points.
+    pub height: f64,
+    /// Outer margin in document points.
+    pub outer_margin: f64,
+    /// Tick and axis label font size in document points.
+    pub font_size: f64,
+    /// Title font size in document points.
+    pub title_font_size: f64,
+    /// Tick mark length in document points.
+    pub tick_length: f64,
+    /// Gap between tick marks/labels and axis labels in document points.
+    pub label_gap: f64,
+    /// Axis and frame stroke width in document points.
+    pub axis_line_width: f64,
+    /// Bar width as a fraction of sample spacing.
+    pub bar_width_ratio: f64,
+}
+
+impl Default for PlotLayoutOptions {
+    fn default() -> Self {
+        Self {
+            width: 480.0,
+            height: 320.0,
+            outer_margin: 12.0,
+            font_size: 10.0,
+            title_font_size: 14.0,
+            tick_length: 4.0,
+            label_gap: 4.0,
+            axis_line_width: 1.0,
+            bar_width_ratio: 0.8,
+        }
+    }
+}
+
+/// Result of laying out an evaluated plot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotScene {
+    /// Canvas width in document points.
+    pub width: f64,
+    /// Canvas height in document points.
+    pub height: f64,
+    /// Plot area rectangle in document points.
+    pub plot_area: Rect,
+    /// Deterministic drawing operations in paint order.
+    pub ops: Vec<PlotDrawOp>,
+}
+
+/// Evaluate and lay out a plot with an empty environment.
+pub fn render_plot_default(plot: &Plot) -> Result<PlotScene, PlotError> {
+    let env = Environment::new();
+    let limits = PlotLimits::default();
+    let options = PlotLayoutOptions::default();
+    render_plot(plot, &env, &options, &limits)
+}
+
+/// Evaluate a plot and lay it out into deterministic drawing operations.
+pub fn render_plot(
+    plot: &Plot,
+    env: &Environment,
+    options: &PlotLayoutOptions,
+    limits: &PlotLimits,
+) -> Result<PlotScene, PlotError> {
+    let evaluated = evaluate_plot_with_env(plot, env, limits)?;
+    layout_plot(&evaluated, options)
+}
+
+/// Lay out an already evaluated plot into deterministic drawing operations.
+///
+/// Operations are emitted in a stable paint order: background, gridlines,
+/// axes/ticks/labels, markers, traces in trace order, legend, and title.
+pub fn layout_plot(
+    plot: &EvaluatedPlot,
+    options: &PlotLayoutOptions,
+) -> Result<PlotScene, PlotError> {
+    validate_layout_options(options)?;
+    let layout = compute_layout(plot, options)?;
+    let mut ops = Vec::new();
+    ops.push(PlotDrawOp::Rect {
+        rect: Rect::new(0.0, 0.0, options.width, options.height),
+        fill: Some(plot.background.color),
+        stroke: None,
+    });
+    match plot.kind {
+        PlotKind::Xy => {
+            draw_grid_xy(plot, &layout, &mut ops);
+            draw_axes_xy(plot, &layout, options, &mut ops);
+        }
+        PlotKind::Polar => {
+            draw_grid_polar(plot, &layout, options, &mut ops);
+            draw_axes_polar(plot, &layout, options, &mut ops);
+        }
+    }
+    draw_markers(plot, &layout, options, &mut ops);
+    draw_traces(plot, &layout, options, &mut ops);
+    draw_legend(plot, &layout, options, &mut ops);
+    draw_title(plot, &layout, options, &mut ops);
+    Ok(PlotScene {
+        width: options.width,
+        height: options.height,
+        plot_area: layout.plot_area,
+        ops,
+    })
+}
+
+struct LayoutInfo {
+    plot_area: Rect,
+    title_metrics: Option<TextMetrics>,
+    title_baseline: f64,
+}
+
+fn validate_layout_options(options: &PlotLayoutOptions) -> Result<(), PlotError> {
+    let values = [
+        ("width", options.width, true),
+        ("height", options.height, true),
+        ("outer_margin", options.outer_margin, false),
+        ("font_size", options.font_size, true),
+        ("title_font_size", options.title_font_size, true),
+        ("tick_length", options.tick_length, false),
+        ("label_gap", options.label_gap, false),
+        ("axis_line_width", options.axis_line_width, true),
+        ("bar_width_ratio", options.bar_width_ratio, true),
+    ];
+    for (name, value, positive) in values {
+        if !value.is_finite() || value < 0.0 || (positive && value == 0.0) {
+            return Err(PlotError::InvalidLayout(format!(
+                "layout option {name} has invalid value {value}"
+            )));
+        }
+    }
+    if options.bar_width_ratio > 1.0 {
+        return Err(PlotError::InvalidLayout(format!(
+            "bar_width_ratio must be at most 1.0, got {}",
+            options.bar_width_ratio
+        )));
+    }
+    Ok(())
+}
+
+fn compute_layout(
+    plot: &EvaluatedPlot,
+    options: &PlotLayoutOptions,
+) -> Result<LayoutInfo, PlotError> {
+    let base_metrics = measure_text("0", options.font_size);
+    let mut left = options.outer_margin + options.tick_length + options.label_gap;
+    let mut right = options.outer_margin;
+    let mut top = options.outer_margin;
+    let mut bottom = options.outer_margin + options.tick_length + options.label_gap;
+
+    let primary_x = plot.x_axes.first();
+    let primary_y = plot.y_axes.first();
+    let secondary_x = plot.x_axes.get(1);
+    let secondary_y = plot.y_axes.get(1);
+
+    let x_tick_height = if primary_x.is_some_and(|axis| !axis.ticks.is_empty()) {
+        base_metrics.height
+    } else {
+        0.0
+    };
+    let y_tick_width = primary_y.map_or(0.0, |axis| max_tick_width(axis, options.font_size));
+    let y_label_height = primary_y
+        .and_then(|axis| axis.spec.label.as_ref())
+        .filter(|label| !label.is_empty())
+        .map_or(0.0, |label| measure_text(label, options.font_size).height);
+
+    left += y_tick_width + y_label_height;
+    if primary_y
+        .and_then(|axis| axis.spec.label.as_ref())
+        .is_some_and(|label| !label.is_empty())
+    {
+        left += options.label_gap;
+    }
+
+    bottom += x_tick_height;
+    let x_label_height = primary_x
+        .and_then(|axis| axis.spec.label.as_ref())
+        .filter(|label| !label.is_empty())
+        .map_or(0.0, |label| measure_text(label, options.font_size).height);
+    if x_label_height > 0.0 {
+        bottom += options.label_gap + x_label_height;
+    }
+
+    if let Some(axis) = secondary_y {
+        let tick_width = max_tick_width(axis, options.font_size);
+        let label_height = axis
+            .spec
+            .label
+            .as_ref()
+            .filter(|label| !label.is_empty())
+            .map_or(0.0, |label| measure_text(label, options.font_size).height);
+        right += options.tick_length + options.label_gap + tick_width;
+        if label_height > 0.0 {
+            right += options.label_gap + label_height;
+        }
+    }
+
+    if let Some(axis) = secondary_x {
+        let tick_height = if axis.ticks.is_empty() {
+            0.0
+        } else {
+            base_metrics.height
+        };
+        let label_height = axis
+            .spec
+            .label
+            .as_ref()
+            .filter(|label| !label.is_empty())
+            .map_or(0.0, |label| measure_text(label, options.font_size).height);
+        if tick_height > 0.0 || label_height > 0.0 {
+            top += options.tick_length + options.label_gap + tick_height;
+            if label_height > 0.0 {
+                top += options.label_gap + label_height;
+            }
+        }
+    }
+
+    let title_metrics = if plot.title.is_empty() {
+        None
+    } else {
+        let metrics = measure_text(&plot.title, options.title_font_size);
+        top += metrics.height + options.label_gap;
+        Some(metrics)
+    };
+    let title_baseline = options.outer_margin + title_metrics.map_or(0.0, |m| m.ascent);
+
+    if left + right >= options.width || top + bottom >= options.height {
+        return Err(PlotError::InvalidLayout(format!(
+            "canvas {}x{} is too small for plot margins",
+            options.width, options.height
+        )));
+    }
+    let raw_area = Rect::new(
+        left,
+        top,
+        options.width - left - right,
+        options.height - top - bottom,
+    );
+    let plot_area = if plot.kind == PlotKind::Polar {
+        let side = raw_area.width.min(raw_area.height);
+        if side <= 0.0 {
+            return Err(PlotError::InvalidLayout(
+                "polar plot area has non-positive size".to_string(),
+            ));
+        }
+        Rect::new(
+            raw_area.x + (raw_area.width - side) * 0.5,
+            raw_area.y + (raw_area.height - side) * 0.5,
+            side,
+            side,
+        )
+    } else {
+        raw_area
+    };
+    Ok(LayoutInfo {
+        plot_area,
+        title_metrics,
+        title_baseline,
+    })
+}
+
+fn max_tick_width(axis: &ResolvedAxis, font_size: f64) -> f64 {
+    axis.ticks
+        .iter()
+        .map(|tick| measure_text(&tick.label, font_size).width)
+        .fold(0.0, f64::max)
+}
+
+fn draw_title(
+    plot: &EvaluatedPlot,
+    layout: &LayoutInfo,
+    options: &PlotLayoutOptions,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    if plot.title.is_empty() {
+        return;
+    }
+    let _ = layout.title_metrics;
+    ops.push(PlotDrawOp::Text {
+        position: Point::new(options.width * 0.5, layout.title_baseline),
+        text: plot.title.clone(),
+        color: Color::BLACK,
+        font_size: options.title_font_size,
+        anchor: TextAnchor::Middle,
+        rotation_deg: 0.0,
+    });
+}
+
+fn draw_grid_xy(plot: &EvaluatedPlot, layout: &LayoutInfo, ops: &mut Vec<PlotDrawOp>) {
+    let area = layout.plot_area;
+    let stroke = Stroke::new(
+        plot.gridlines.color,
+        plot.gridlines.thickness,
+        plot.gridlines.line_style,
+    );
+    if plot.gridlines.x
+        && let Some(x_axis) = plot.x_axes.first()
+    {
+        for tick in &x_axis.ticks {
+            let Some(px) = map_axis_value(tick.value, x_axis, area.left(), area.right()) else {
+                continue;
+            };
+            let from = Point::new(px, area.top());
+            let to = Point::new(px, area.bottom());
+            if let Some((from, to)) = clip_segment(from, to, area) {
+                ops.push(PlotDrawOp::Line { from, to, stroke });
+            }
+        }
+    }
+    if plot.gridlines.y
+        && let Some(y_axis) = plot.y_axes.first()
+    {
+        for tick in &y_axis.ticks {
+            let Some(py) = map_axis_value(tick.value, y_axis, area.bottom(), area.top()) else {
+                continue;
+            };
+            let from = Point::new(area.left(), py);
+            let to = Point::new(area.right(), py);
+            if let Some((from, to)) = clip_segment(from, to, area) {
+                ops.push(PlotDrawOp::Line { from, to, stroke });
+            }
+        }
+    }
+}
+
+fn draw_grid_polar(
+    plot: &EvaluatedPlot,
+    layout: &LayoutInfo,
+    _options: &PlotLayoutOptions,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    let area = layout.plot_area;
+    let center = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
+    let half = area.width.min(area.height) * 0.5;
+    let stroke = Stroke::new(
+        plot.gridlines.color,
+        plot.gridlines.thickness,
+        plot.gridlines.line_style,
+    );
+    if plot.gridlines.y
+        && let Some(radial) = plot.y_axes.first()
+    {
+        let extent = polar_radius_extent(radial);
+        for tick in &radial.ticks {
+            if tick.value <= 0.0 {
+                continue;
+            }
+            let radius = tick.value / extent * half;
+            if radius <= 0.0 || !radius.is_finite() {
+                continue;
+            }
+            let points = circle_points(center, radius, 96);
+            for clipped in clip_polyline(&points, area) {
+                ops.push(PlotDrawOp::Polyline {
+                    points: clipped,
+                    stroke,
+                });
+            }
+        }
+    }
+    if plot.gridlines.x
+        && let Some(angular) = plot.x_axes.first()
+    {
+        for tick in &angular.ticks {
+            let Some(theta) = angular_tick_radians(angular, tick.value) else {
+                continue;
+            };
+            let from = center;
+            let to = Point::new(center.x + theta.cos() * half, center.y - theta.sin() * half);
+            if let Some((from, to)) = clip_segment(from, to, area) {
+                ops.push(PlotDrawOp::Line { from, to, stroke });
+            }
+        }
+    }
+}
+
+fn draw_axes_xy(
+    plot: &EvaluatedPlot,
+    layout: &LayoutInfo,
+    options: &PlotLayoutOptions,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    let area = layout.plot_area;
+    let axis_stroke = Stroke::new(Color::BLACK, options.axis_line_width, LineStyle::Solid);
+    let primary_x_style = plot
+        .x_axes
+        .first()
+        .map_or(AxisStyle::Boxed, |axis| axis.spec.axis_style);
+    let primary_y_style = plot
+        .y_axes
+        .first()
+        .map_or(AxisStyle::Boxed, |axis| axis.spec.axis_style);
+
+    if primary_x_style == AxisStyle::Boxed || primary_y_style == AxisStyle::Boxed {
+        ops.push(PlotDrawOp::Rect {
+            rect: area,
+            fill: None,
+            stroke: Some(axis_stroke),
+        });
+    }
+
+    if let Some(x_axis) = plot.x_axes.first() {
+        match x_axis.spec.axis_style {
+            AxisStyle::Crossed => {
+                let py = zero_line_position(plot.y_axes.first(), area.bottom(), area.top())
+                    .unwrap_or(area.bottom());
+                ops.push(PlotDrawOp::Line {
+                    from: Point::new(area.left(), py),
+                    to: Point::new(area.right(), py),
+                    stroke: axis_stroke,
+                });
+            }
+            AxisStyle::ZeroAxes => {
+                if let Some(y_axis) = plot.y_axes.first()
+                    && y_axis.min <= 0.0
+                    && y_axis.max >= 0.0
+                    && let Some(py) = map_axis_value(0.0, y_axis, area.bottom(), area.top())
+                {
+                    ops.push(PlotDrawOp::Line {
+                        from: Point::new(area.left(), py),
+                        to: Point::new(area.right(), py),
+                        stroke: axis_stroke,
+                    });
+                }
+            }
+            AxisStyle::Boxed => {}
+        }
+    }
+    if let Some(y_axis) = plot.y_axes.first() {
+        match y_axis.spec.axis_style {
+            AxisStyle::Crossed => {
+                let px = zero_line_position(plot.x_axes.first(), area.left(), area.right())
+                    .unwrap_or(area.left());
+                ops.push(PlotDrawOp::Line {
+                    from: Point::new(px, area.top()),
+                    to: Point::new(px, area.bottom()),
+                    stroke: axis_stroke,
+                });
+            }
+            AxisStyle::ZeroAxes => {
+                if let Some(x_axis) = plot.x_axes.first()
+                    && x_axis.min <= 0.0
+                    && x_axis.max >= 0.0
+                    && let Some(px) = map_axis_value(0.0, x_axis, area.left(), area.right())
+                {
+                    ops.push(PlotDrawOp::Line {
+                        from: Point::new(px, area.top()),
+                        to: Point::new(px, area.bottom()),
+                        stroke: axis_stroke,
+                    });
+                }
+            }
+            AxisStyle::Boxed => {}
+        }
+    }
+
+    for (index, axis) in plot.x_axes.iter().enumerate() {
+        let is_secondary = index == 1;
+        let tick_y = if is_secondary {
+            area.top() - options.tick_length
+        } else {
+            area.bottom() + options.tick_length
+        };
+        for tick in &axis.ticks {
+            let Some(px) = map_axis_value(tick.value, axis, area.left(), area.right()) else {
+                continue;
+            };
+            let (from, to) = if is_secondary {
+                (
+                    Point::new(px, area.top()),
+                    Point::new(px, area.top() - options.tick_length),
+                )
+            } else {
+                (
+                    Point::new(px, area.bottom()),
+                    Point::new(px, area.bottom() + options.tick_length),
+                )
+            };
+            ops.push(PlotDrawOp::Line {
+                from,
+                to,
+                stroke: axis_stroke,
+            });
+            let metrics = measure_text(&tick.label, options.font_size);
+            let baseline = if is_secondary {
+                tick_y - options.label_gap - metrics.descent
+            } else {
+                tick_y + options.label_gap + metrics.ascent
+            };
+            ops.push(PlotDrawOp::Text {
+                position: Point::new(px, baseline),
+                text: tick.label.clone(),
+                color: Color::BLACK,
+                font_size: options.font_size,
+                anchor: TextAnchor::Middle,
+                rotation_deg: 0.0,
+            });
+        }
+        if let Some(label) = axis.spec.label.as_ref().filter(|label| !label.is_empty()) {
+            let metrics = measure_text(label, options.font_size);
+            let baseline = if is_secondary {
+                area.top()
+                    - options.tick_length
+                    - options.label_gap
+                    - max_tick_height(axis, options.font_size)
+                    - options.label_gap
+                    - metrics.descent
+            } else {
+                area.bottom()
+                    + options.tick_length
+                    + options.label_gap
+                    + max_tick_height(axis, options.font_size)
+                    + options.label_gap
+                    + metrics.ascent
+            };
+            ops.push(PlotDrawOp::Text {
+                position: Point::new(area.x + area.width * 0.5, baseline),
+                text: label.clone(),
+                color: Color::BLACK,
+                font_size: options.font_size,
+                anchor: TextAnchor::Middle,
+                rotation_deg: 0.0,
+            });
+        }
+    }
+
+    for (index, axis) in plot.y_axes.iter().enumerate() {
+        let is_secondary = index == 1;
+        let tick_x = if is_secondary {
+            area.right() + options.tick_length
+        } else {
+            area.left() - options.tick_length
+        };
+        for tick in &axis.ticks {
+            let Some(py) = map_axis_value(tick.value, axis, area.bottom(), area.top()) else {
+                continue;
+            };
+            let (from, to) = if is_secondary {
+                (
+                    Point::new(area.right(), py),
+                    Point::new(area.right() + options.tick_length, py),
+                )
+            } else {
+                (
+                    Point::new(area.left(), py),
+                    Point::new(area.left() - options.tick_length, py),
+                )
+            };
+            ops.push(PlotDrawOp::Line {
+                from,
+                to,
+                stroke: axis_stroke,
+            });
+            let metrics = measure_text(&tick.label, options.font_size);
+            let baseline = py + (metrics.ascent - metrics.descent) * 0.5;
+            let (x, anchor) = if is_secondary {
+                (tick_x + options.label_gap, TextAnchor::Start)
+            } else {
+                (tick_x - options.label_gap, TextAnchor::End)
+            };
+            ops.push(PlotDrawOp::Text {
+                position: Point::new(x, baseline),
+                text: tick.label.clone(),
+                color: Color::BLACK,
+                font_size: options.font_size,
+                anchor,
+                rotation_deg: 0.0,
+            });
+        }
+        if let Some(label) = axis.spec.label.as_ref().filter(|label| !label.is_empty()) {
+            let metrics = measure_text(label, options.font_size);
+            let center_y = area.y + area.height * 0.5;
+            let x = if is_secondary {
+                options.width - options.outer_margin - metrics.ascent
+            } else {
+                options.outer_margin + metrics.ascent
+            };
+            ops.push(PlotDrawOp::Text {
+                position: Point::new(x, center_y),
+                text: label.clone(),
+                color: Color::BLACK,
+                font_size: options.font_size,
+                anchor: TextAnchor::Middle,
+                rotation_deg: -90.0,
+            });
+        }
+    }
+}
+
+fn draw_axes_polar(
+    plot: &EvaluatedPlot,
+    layout: &LayoutInfo,
+    options: &PlotLayoutOptions,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    let area = layout.plot_area;
+    let center = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
+    let half = area.width.min(area.height) * 0.5;
+    let axis_stroke = Stroke::new(Color::BLACK, options.axis_line_width, LineStyle::Solid);
+    let style = plot
+        .x_axes
+        .first()
+        .map_or(AxisStyle::Boxed, |axis| axis.spec.axis_style);
+    match style {
+        AxisStyle::Boxed => {
+            let circle = circle_points(center, half, 128);
+            for clipped in clip_polyline(&circle, area) {
+                ops.push(PlotDrawOp::Polyline {
+                    points: clipped,
+                    stroke: axis_stroke,
+                });
+            }
+        }
+        AxisStyle::Crossed | AxisStyle::ZeroAxes => {
+            ops.push(PlotDrawOp::Line {
+                from: Point::new(area.left(), center.y),
+                to: Point::new(area.right(), center.y),
+                stroke: axis_stroke,
+            });
+            ops.push(PlotDrawOp::Line {
+                from: Point::new(center.x, area.top()),
+                to: Point::new(center.x, area.bottom()),
+                stroke: axis_stroke,
+            });
+        }
+    }
+    if let Some(angular) = plot.x_axes.first() {
+        for tick in &angular.ticks {
+            let Some(theta) = angular_tick_radians(angular, tick.value) else {
+                continue;
+            };
+            let outer = Point::new(center.x + theta.cos() * half, center.y - theta.sin() * half);
+            let inner_radius = (half - options.tick_length).max(0.0);
+            let inner = Point::new(
+                center.x + theta.cos() * inner_radius,
+                center.y - theta.sin() * inner_radius,
+            );
+            ops.push(PlotDrawOp::Line {
+                from: inner,
+                to: outer,
+                stroke: axis_stroke,
+            });
+            let metrics = measure_text(&tick.label, options.font_size);
+            let label_radius =
+                (half - options.tick_length - options.label_gap - metrics.height).max(0.0);
+            let position = Point::new(
+                center.x + theta.cos() * label_radius,
+                center.y - theta.sin() * label_radius + metrics.ascent * 0.5,
+            );
+            ops.push(PlotDrawOp::Text {
+                position,
+                text: tick.label.clone(),
+                color: Color::BLACK,
+                font_size: options.font_size,
+                anchor: TextAnchor::Middle,
+                rotation_deg: 0.0,
+            });
+        }
+    }
+    if let Some(radial) = plot.y_axes.first() {
+        let extent = polar_radius_extent(radial);
+        for tick in &radial.ticks {
+            if tick.value <= 0.0 {
+                continue;
+            }
+            let radius = tick.value / extent * half;
+            let metrics = measure_text(&tick.label, options.font_size);
+            let position = Point::new(
+                center.x + radius,
+                center.y - options.label_gap - metrics.descent,
+            );
+            ops.push(PlotDrawOp::Text {
+                position,
+                text: tick.label.clone(),
+                color: Color::BLACK,
+                font_size: options.font_size,
+                anchor: TextAnchor::Middle,
+                rotation_deg: 0.0,
+            });
+        }
+        if let Some(label) = radial.spec.label.as_ref().filter(|label| !label.is_empty()) {
+            ops.push(PlotDrawOp::Text {
+                position: Point::new(
+                    area.x + area.width * 0.5,
+                    area.bottom() + options.label_gap + options.font_size,
+                ),
+                text: label.clone(),
+                color: Color::BLACK,
+                font_size: options.font_size,
+                anchor: TextAnchor::Middle,
+                rotation_deg: 0.0,
+            });
+        }
+    }
+    if let Some(label) = plot
+        .x_axes
+        .first()
+        .and_then(|axis| axis.spec.label.as_ref())
+        .filter(|label| !label.is_empty())
+    {
+        ops.push(PlotDrawOp::Text {
+            position: Point::new(
+                area.x + area.width * 0.5,
+                area.top() - options.label_gap - options.tick_length,
+            ),
+            text: label.clone(),
+            color: Color::BLACK,
+            font_size: options.font_size,
+            anchor: TextAnchor::Middle,
+            rotation_deg: 0.0,
+        });
+    }
+}
+
+fn max_tick_height(axis: &ResolvedAxis, font_size: f64) -> f64 {
+    if axis.ticks.is_empty() {
+        0.0
+    } else {
+        measure_text("0", font_size).height
+    }
+}
+
+fn zero_line_position(axis: Option<&ResolvedAxis>, low_edge: f64, high_edge: f64) -> Option<f64> {
+    let axis = axis?;
+    if axis.min <= 0.0 && axis.max >= 0.0 {
+        return map_axis_value(0.0, axis, low_edge, high_edge);
+    }
+    if axis.min > 0.0 {
+        Some(low_edge)
+    } else {
+        Some(high_edge)
+    }
+}
+
+fn draw_markers(
+    plot: &EvaluatedPlot,
+    layout: &LayoutInfo,
+    options: &PlotLayoutOptions,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    let area = layout.plot_area;
+    match plot.kind {
+        PlotKind::Xy => {
+            for marker in &plot.markers {
+                let stroke = Stroke::new(marker.color, marker.thickness, marker.line_style);
+                let (from, to) = match marker.orientation {
+                    MarkerOrientation::Horizontal => {
+                        let Some(axis) = plot.y_axes.get(marker.axis) else {
+                            continue;
+                        };
+                        let Some(py) =
+                            map_axis_value(marker.value, axis, area.bottom(), area.top())
+                        else {
+                            continue;
+                        };
+                        (Point::new(area.left(), py), Point::new(area.right(), py))
+                    }
+                    MarkerOrientation::Vertical => {
+                        let Some(axis) = plot.x_axes.get(marker.axis) else {
+                            continue;
+                        };
+                        let Some(px) =
+                            map_axis_value(marker.value, axis, area.left(), area.right())
+                        else {
+                            continue;
+                        };
+                        (Point::new(px, area.top()), Point::new(px, area.bottom()))
+                    }
+                };
+                let Some((from, to)) = clip_segment(from, to, area) else {
+                    continue;
+                };
+                ops.push(PlotDrawOp::Marker { from, to, stroke });
+                if let Some(label) = marker.label.as_ref().filter(|label| !label.is_empty()) {
+                    let metrics = measure_text(label, options.font_size * 0.9);
+                    let position = match marker.orientation {
+                        MarkerOrientation::Horizontal => Point::new(
+                            from.x + options.label_gap,
+                            from.y - options.label_gap - metrics.descent,
+                        ),
+                        MarkerOrientation::Vertical => Point::new(
+                            from.x + options.label_gap,
+                            from.y + options.label_gap + metrics.ascent,
+                        ),
+                    };
+                    ops.push(PlotDrawOp::Text {
+                        position,
+                        text: label.clone(),
+                        color: marker.color,
+                        font_size: options.font_size * 0.9,
+                        anchor: TextAnchor::Start,
+                        rotation_deg: 0.0,
+                    });
+                }
+            }
+        }
+        PlotKind::Polar => {
+            let center = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
+            let half = area.width.min(area.height) * 0.5;
+            let extent = plot.y_axes.first().map_or(1.0, polar_radius_extent);
+            let scale = half / extent;
+            for marker in &plot.markers {
+                let stroke = Stroke::new(marker.color, marker.thickness, marker.line_style);
+                let (from, to) = match marker.orientation {
+                    MarkerOrientation::Horizontal => {
+                        let py = center.y - marker.value * scale;
+                        (Point::new(area.left(), py), Point::new(area.right(), py))
+                    }
+                    MarkerOrientation::Vertical => {
+                        let px = center.x + marker.value * scale;
+                        (Point::new(px, area.top()), Point::new(px, area.bottom()))
+                    }
+                };
+                let Some((from, to)) = clip_segment(from, to, area) else {
+                    continue;
+                };
+                ops.push(PlotDrawOp::Marker { from, to, stroke });
+                if let Some(label) = marker.label.as_ref().filter(|label| !label.is_empty()) {
+                    let metrics = measure_text(label, options.font_size * 0.9);
+                    ops.push(PlotDrawOp::Text {
+                        position: Point::new(
+                            from.x + options.label_gap,
+                            from.y - options.label_gap - metrics.descent,
+                        ),
+                        text: label.clone(),
+                        color: marker.color,
+                        font_size: options.font_size * 0.9,
+                        anchor: TextAnchor::Start,
+                        rotation_deg: 0.0,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn draw_traces(
+    plot: &EvaluatedPlot,
+    layout: &LayoutInfo,
+    options: &PlotLayoutOptions,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    let area = layout.plot_area;
+    for trace in &plot.traces {
+        let screen_segments = match plot.kind {
+            PlotKind::Xy => {
+                let Some(x_axis) = plot.x_axes.get(trace.x_axis) else {
+                    continue;
+                };
+                let Some(y_axis) = plot.y_axes.get(trace.y_axis) else {
+                    continue;
+                };
+                map_trace_xy(trace, x_axis, y_axis, area)
+            }
+            PlotKind::Polar => {
+                let center = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
+                let half = area.width.min(area.height) * 0.5;
+                let extent = plot.y_axes.first().map_or(1.0, polar_radius_extent);
+                let scale = half / extent;
+                trace
+                    .segments
+                    .iter()
+                    .map(|segment| {
+                        segment
+                            .iter()
+                            .map(|point| {
+                                Point::new(center.x + point.x * scale, center.y - point.y * scale)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let stroke = Stroke::new(trace.color, trace.thickness, trace.line_style);
+        match trace.style {
+            TraceStyle::Lines => {
+                emit_polylines(&screen_segments, area, stroke, ops);
+            }
+            TraceStyle::Points => {
+                emit_points(trace, &screen_segments, area, ops);
+            }
+            TraceStyle::LinesAndPoints => {
+                emit_polylines(&screen_segments, area, stroke, ops);
+                emit_points(trace, &screen_segments, area, ops);
+            }
+            TraceStyle::Step => {
+                let stepped: Vec<Vec<Point>> = screen_segments
+                    .iter()
+                    .map(|segment| step_points(segment))
+                    .collect();
+                emit_polylines(&stepped, area, stroke, ops);
+            }
+            TraceStyle::Stem => {
+                let baseline = baseline_y(plot, layout, trace);
+                for segment in &screen_segments {
+                    for point in segment {
+                        if let Some((from, to)) =
+                            clip_segment(Point::new(point.x, baseline), *point, area)
+                        {
+                            ops.push(PlotDrawOp::Line { from, to, stroke });
+                        }
+                        if area.contains(*point) {
+                            ops.push(PlotDrawOp::Point {
+                                center: *point,
+                                symbol: trace.symbol,
+                                size: trace.symbol_size,
+                                color: trace.color,
+                            });
+                        }
+                    }
+                }
+            }
+            TraceStyle::Bar => {
+                let baseline = baseline_y(plot, layout, trace);
+                let half_width = bar_half_width(&screen_segments, options, area);
+                for segment in &screen_segments {
+                    for point in segment {
+                        let left = point.x - half_width;
+                        let right = point.x + half_width;
+                        let top = point.y.min(baseline);
+                        let bottom = point.y.max(baseline);
+                        let bar = Rect::from_ltrb(left, top, right, bottom);
+                        if let Some(rect) = bar.intersect(area) {
+                            ops.push(PlotDrawOp::Bar {
+                                rect,
+                                color: trace.color,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn map_trace_xy(
+    trace: &EvaluatedTrace,
+    x_axis: &ResolvedAxis,
+    y_axis: &ResolvedAxis,
+    area: Rect,
+) -> Vec<Vec<Point>> {
+    trace
+        .segments
+        .iter()
+        .map(|segment| {
+            let mut out = Vec::with_capacity(segment.len());
+            for point in segment {
+                let Some(px) = map_axis_value(point.x, x_axis, area.left(), area.right()) else {
+                    continue;
+                };
+                let Some(py) = map_axis_value(point.y, y_axis, area.bottom(), area.top()) else {
+                    continue;
+                };
+                out.push(Point::new(px, py));
+            }
+            out
+        })
+        .collect()
+}
+
+fn emit_polylines(segments: &[Vec<Point>], area: Rect, stroke: Stroke, ops: &mut Vec<PlotDrawOp>) {
+    for segment in segments {
+        for clipped in clip_polyline(segment, area) {
+            ops.push(PlotDrawOp::Polyline {
+                points: clipped,
+                stroke,
+            });
+        }
+    }
+}
+
+fn emit_points(
+    trace: &EvaluatedTrace,
+    segments: &[Vec<Point>],
+    area: Rect,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    for segment in segments {
+        for point in segment {
+            if area.contains(*point) {
+                ops.push(PlotDrawOp::Point {
+                    center: *point,
+                    symbol: trace.symbol,
+                    size: trace.symbol_size,
+                    color: trace.color,
+                });
+            }
+        }
+    }
+}
+
+fn step_points(segment: &[Point]) -> Vec<Point> {
+    if segment.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(segment.len() * 2 - 1);
+    out.push(segment[0]);
+    for pair in segment.windows(2) {
+        let prev = pair[0];
+        let curr = pair[1];
+        out.push(Point::new(curr.x, prev.y));
+        out.push(curr);
+    }
+    out
+}
+
+fn baseline_y(plot: &EvaluatedPlot, layout: &LayoutInfo, trace: &EvaluatedTrace) -> f64 {
+    let area = layout.plot_area;
+    match plot.kind {
+        PlotKind::Xy => {
+            let Some(axis) = plot.y_axes.get(trace.y_axis) else {
+                return area.bottom();
+            };
+            if axis.spec.scale == AxisScale::Log10 || axis.min > 0.0 {
+                return area.bottom();
+            }
+            if axis.max < 0.0 {
+                return area.top();
+            }
+            map_axis_value(0.0, axis, area.bottom(), area.top()).unwrap_or(area.bottom())
+        }
+        PlotKind::Polar => area.y + area.height * 0.5,
+    }
+}
+
+fn bar_half_width(segments: &[Vec<Point>], options: &PlotLayoutOptions, area: Rect) -> f64 {
+    let mut xs: Vec<f64> = segments
+        .iter()
+        .flatten()
+        .map(|point| point.x)
+        .filter(|x| x.is_finite())
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-9);
+    let spacing = xs
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|diff| *diff > 1.0e-9)
+        .reduce(f64::min);
+    let base = spacing.unwrap_or_else(|| {
+        if xs.len() <= 1 {
+            area.width * 0.1
+        } else {
+            area.width / xs.len() as f64
+        }
+    });
+    (base * 0.5 * options.bar_width_ratio).max(0.5)
+}
+
+fn draw_legend(
+    plot: &EvaluatedPlot,
+    layout: &LayoutInfo,
+    options: &PlotLayoutOptions,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    if !plot.legend.visible {
+        return;
+    }
+    let entries: Vec<&EvaluatedTrace> = plot
+        .traces
+        .iter()
+        .filter(|trace| trace.name.as_ref().is_some_and(|name| !name.is_empty()))
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let font_size = if plot.legend.font_size.is_finite() && plot.legend.font_size > 0.0 {
+        plot.legend.font_size
+    } else {
+        options.font_size
+    };
+    let metrics = measure_text("Ag", font_size);
+    let row_height = metrics.height + 4.0;
+    let sample_width = 18.0;
+    let padding = 6.0;
+    let text_width = entries
+        .iter()
+        .filter_map(|trace| trace.name.as_deref())
+        .map(|name| measure_text(name, font_size).width)
+        .fold(0.0, f64::max);
+    let box_width = padding * 2.0 + sample_width + 6.0 + text_width;
+    let box_height = padding * 2.0 + row_height * entries.len() as f64;
+    let margin = 6.0;
+    let area = layout.plot_area;
+    let x = match plot.legend.position {
+        LegendPosition::TopRight | LegendPosition::BottomRight => area.right() - margin - box_width,
+        LegendPosition::TopLeft | LegendPosition::BottomLeft => area.left() + margin,
+    };
+    let y = match plot.legend.position {
+        LegendPosition::TopRight | LegendPosition::TopLeft => area.top() + margin,
+        LegendPosition::BottomRight | LegendPosition::BottomLeft => {
+            area.bottom() - margin - box_height
+        }
+    };
+    let rect = Rect::new(x, y, box_width, box_height);
+    ops.push(PlotDrawOp::Rect {
+        rect,
+        fill: plot.legend.background,
+        stroke: Some(Stroke::new(plot.legend.border_color, 0.5, LineStyle::Solid)),
+    });
+    for (index, trace) in entries.iter().enumerate() {
+        let row_top = y + padding + row_height * index as f64;
+        let center_y = row_top + row_height * 0.5;
+        let sample_start = Point::new(x + padding, center_y);
+        let sample_end = Point::new(x + padding + sample_width, center_y);
+        let stroke = Stroke::new(trace.color, trace.thickness, trace.line_style);
+        match trace.style {
+            TraceStyle::Points => {
+                ops.push(PlotDrawOp::Point {
+                    center: Point::new((sample_start.x + sample_end.x) * 0.5, center_y),
+                    symbol: trace.symbol,
+                    size: trace.symbol_size.min(4.0),
+                    color: trace.color,
+                });
+            }
+            TraceStyle::LinesAndPoints | TraceStyle::Stem => {
+                ops.push(PlotDrawOp::Line {
+                    from: sample_start,
+                    to: sample_end,
+                    stroke,
+                });
+                ops.push(PlotDrawOp::Point {
+                    center: Point::new((sample_start.x + sample_end.x) * 0.5, center_y),
+                    symbol: trace.symbol,
+                    size: trace.symbol_size.min(4.0),
+                    color: trace.color,
+                });
+            }
+            TraceStyle::Lines | TraceStyle::Bar | TraceStyle::Step => {
+                ops.push(PlotDrawOp::Line {
+                    from: sample_start,
+                    to: sample_end,
+                    stroke,
+                });
+            }
+        }
+        if let Some(name) = trace.name.as_deref() {
+            ops.push(PlotDrawOp::Text {
+                position: Point::new(sample_end.x + 6.0, row_top + metrics.ascent),
+                text: name.to_string(),
+                color: plot.legend.text_color,
+                font_size,
+                anchor: TextAnchor::Start,
+                rotation_deg: 0.0,
+            });
+        }
+    }
+}
+
+fn map_axis_value(value: f64, axis: &ResolvedAxis, start: f64, end: f64) -> Option<f64> {
+    if !value.is_finite() || !axis.min.is_finite() || !axis.max.is_finite() {
+        return None;
+    }
+    if axis.min >= axis.max {
+        return None;
+    }
+    let t = match axis.spec.scale {
+        AxisScale::Linear => (value - axis.min) / (axis.max - axis.min),
+        AxisScale::Log10 => {
+            if value <= 0.0 || axis.min <= 0.0 || axis.max <= 0.0 {
+                return None;
+            }
+            let lv = value.log10();
+            let lmin = axis.min.log10();
+            let lmax = axis.max.log10();
+            if lmax == lmin {
+                return None;
+            }
+            (lv - lmin) / (lmax - lmin)
+        }
+    };
+    if !t.is_finite() {
+        return None;
+    }
+    let mapped = start + (end - start) * t;
+    if mapped.is_finite() {
+        Some(mapped)
+    } else {
+        None
+    }
+}
+
+fn polar_radius_extent(axis: &ResolvedAxis) -> f64 {
+    let extent = axis.min.abs().max(axis.max.abs());
+    if extent.is_finite() && extent > 0.0 {
+        extent
+    } else {
+        1.0
+    }
+}
+
+fn angular_tick_radians(axis: &ResolvedAxis, value: f64) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
+    match axis.unit.as_deref().and_then(lookup_unit_info) {
+        Some(info) => {
+            let radians = info.scale.to_si(value);
+            if radians.is_finite() {
+                Some(radians)
+            } else {
+                None
+            }
+        }
+        None => Some(value),
+    }
+}
+
+fn circle_points(center: Point, radius: f64, segments: usize) -> Vec<Point> {
+    let count = segments.max(3);
+    let mut points = Vec::with_capacity(count + 1);
+    for index in 0..=count {
+        let theta = std::f64::consts::TAU * index as f64 / count as f64;
+        points.push(Point::new(
+            center.x + radius * theta.cos(),
+            center.y - radius * theta.sin(),
+        ));
+    }
+    points
+}
