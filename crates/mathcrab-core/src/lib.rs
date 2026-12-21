@@ -7,6 +7,7 @@ pub mod eval;
 pub mod linalg;
 mod numeric;
 mod ops;
+pub mod program;
 pub mod solvers;
 pub mod value;
 
@@ -25,6 +26,7 @@ pub use mathcrab_units::{
     Dimension, Quantity, UnitError, UnitInfo, UnitScale, canonical_si_unit_for_dimension, convert,
     lookup_unit, lookup_unit_info,
 };
+pub use program::{ConditionalBranch, ConditionalBranchKind, MAX_PROGRAM_STEPS, ProgramStep};
 pub use solvers::{
     DEFAULT_CTOL, OdeMethod, SolveBlockSpec, SolveCall, SolveConstraint, SolveConstraintKind,
     SolveGuess, SolveResult,

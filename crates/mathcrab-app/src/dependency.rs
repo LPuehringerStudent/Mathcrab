@@ -277,6 +277,7 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
                 stack.push(body);
                 stack.push(target);
             }
+            Expr::Program(_) => {}
         }
     }
     references

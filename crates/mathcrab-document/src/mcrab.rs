@@ -4329,6 +4329,12 @@ impl CanonicalWriter {
                     "calculus AST serialization is not yet supported in .mcrab v0",
                 ));
             }
+            Expr::Program(_) => {
+                return Err(unsupported_feature(
+                    path,
+                    "program AST serialization is not yet supported in .mcrab v0",
+                ));
+            }
             Expr::Call { name, args } => {
                 validate_identifier(name, &child_path(path, "name"))?;
                 self.push_indent(field_indent);
