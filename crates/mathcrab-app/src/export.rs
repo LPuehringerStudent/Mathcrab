@@ -49,9 +49,8 @@ use crate::document_io::write_bytes_atomic;
 use crate::page_setup::PageSetup;
 
 use crate::domain::{
-    MATH_FONT_SIZE, REGION_PADDING, RESULT_FONT_SIZE, RegionDisplay, RegionDisplayKind,
-    TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, evaluate_worksheet, evaluate_worksheet_with_editor,
-    math_line_layout,
+    MATH_FONT_SIZE, REGION_PADDING, RegionDisplay, RegionDisplayKind, TEXT_FONT_SIZE,
+    TEXT_LINE_HEIGHT, evaluate_worksheet, evaluate_worksheet_with_editor, math_lines_for,
 };
 use crate::render_bridge::{DrawOp, Point, Rect, math_layout_to_draw_ops};
 use crate::session::EditorSession;
@@ -531,27 +530,26 @@ fn draw_region(
                 draw_draw_op(surface, fonts, op, budget)?;
             }
             if let Some(outcome) = outcome {
-                // Editing/parse diagnostic lines are UI overlays, so reserve
-                // only the non-editing result line below the layout.
-                let lines = math_line_layout(layout.content_height(), false, false, true);
-                let result_y = content_origin.y
-                    + lines
-                        .result_y
-                        .unwrap_or_else(|| layout.content_height() + 2.0);
-                let display_text = outcome.display_text();
-                draw_text_run(
-                    surface,
-                    fonts,
-                    TextRunSpec {
-                        x: content_origin.x,
-                        baseline: result_y + RESULT_FONT_SIZE * 0.8,
-                        text: &display_text,
-                        font_size: RESULT_FONT_SIZE,
-                        italic: false,
-                        bold: false,
-                    },
-                    budget,
-                )?;
+                // Editing/parse diagnostic lines are UI overlays, so place the
+                // result as if the region were not being edited.
+                let lines = math_lines_for(layout, false, false, Some(outcome));
+                if let (Some(origin), Some(baseline)) = (lines.result_origin, lines.result_baseline)
+                {
+                    let display_text = outcome.sheet_text();
+                    draw_text_run(
+                        surface,
+                        fonts,
+                        TextRunSpec {
+                            x: content_origin.x + origin.x,
+                            baseline: content_origin.y + baseline,
+                            text: &display_text,
+                            font_size: lines.result_font_size,
+                            italic: false,
+                            bold: false,
+                        },
+                        budget,
+                    )?;
+                }
             }
         }
         RegionDisplayKind::Text { text, .. } => {

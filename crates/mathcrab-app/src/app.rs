@@ -28,9 +28,13 @@
 //!   and region nodes (focusing a region selects it and keeps a visible focus
 //!   ring); toolbar/widget focus owns Enter/Space while canvas/region focus
 //!   drives region navigation. `Ctrl/Cmd+Shift+M` creates a math region and
-//!   `Ctrl/Cmd+Shift+T` a text region on the active page at the default
-//!   cascading position. Click a region to select it; toolbar placement mode
-//!   creates a region on click or by pressing `Enter`; `Enter` or `F2` edits
+//!   `Ctrl/Cmd+Shift+T` a text region at the insertion point, or on the
+//!   active page at the default cascading position when there is none.
+//!   Clicking empty page space sets a grid-snapped insertion point (dashed
+//!   box); typing there starts a math region, a leading `"` a text region,
+//!   and `Enter` an empty math region. Click a region to select it; toolbar
+//!   placement mode creates a region on click (snapped to the grid) or by
+//!   pressing `Enter`; `Enter` or `F2` edits
 //!   math or plain text regions; double-click also starts editing. Text
 //!   regions are plain multiline wrapped text (no inline math yet).
 //! - In edit mode: `Esc` leaves edit mode keeping the edited source and
@@ -39,7 +43,8 @@
 //!   `Ctrl/Cmd+A`, `Ctrl/Cmd+C`/`X`/`V` plain UTF-8 text, `Alt+1..4` math
 //!   templates (Fraction, Power, Sqrt, Parentheses). IME preedit renders at
 //!   the caret and commits as one transaction.
-//! - Outside edit mode: `Esc` cancels placement or clears selection. Arrow
+//! - Outside edit mode: `Esc` cancels placement, then clears the insertion
+//!   point, then clears the selection. Arrow
 //!   keys move the selected region by 10 pt with page-boundary crossing;
 //!   `Shift+Arrow` resizes by 10 pt; `Ctrl/Cmd+D` duplicates; `Delete` or
 //!   `Backspace` deletes. Drag a region body to move it across pages; drag the
@@ -84,7 +89,7 @@ use crate::document_io::{
 };
 use crate::domain::{
     Document, MATH_FONT_SIZE, REGION_PADDING, RESULT_FONT_SIZE, RegionDisplay, RegionDisplayKind,
-    SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, load_document, math_line_layout,
+    SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, load_document, math_lines_for,
 };
 use crate::editor::Template;
 use crate::export::{
@@ -185,11 +190,36 @@ const SPLASH_HOLD_S: f64 = 1.4;
 /// Seconds the startup splash fades out (skipped with reduce motion).
 const SPLASH_FADE_S: f64 = 0.3;
 
+/// Spacing of the worksheet layout grid in points; insertion points snap to it.
+pub const GRID_PT: f32 = 12.0;
+
+/// Every n-th grid line is drawn slightly stronger (6 × 12 pt = 1 inch).
+const GRID_MAJOR_EVERY: i32 = 6;
+
+/// Grid lines closer than this many screen pixels are not drawn.
+const MIN_GRID_SCREEN_PX: f32 = 5.0;
+
+/// Size of the dashed insertion placeholder in points.
+const INSERTION_BOX: DocSize = DocSize {
+    width: 24.0,
+    height: 20.0,
+};
+
+/// Where the next region is created after a click on empty page space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InsertionPoint {
+    /// Zero-based page index.
+    pub page: usize,
+    /// Grid-snapped position in points from the page's top-left corner.
+    pub pos: mathcrab_document::Position,
+}
+
 /// Resize and draft state for the display preferences dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DisplaySettingsDraft {
     theme: ThemePreference,
     reduce_motion: bool,
+    show_grid: bool,
 }
 
 /// Desktop application state and egui view.
@@ -217,6 +247,7 @@ pub struct MathcrabApp {
     drag_selection_anchor: Option<(u64, usize)>,
     history: DocumentHistory,
     placement: Option<RegionTool>,
+    insertion: Option<InsertionPoint>,
     current_page: usize,
     region_drag: Option<RegionDrag>,
     resize_drag: Option<ResizeDrag>,
@@ -311,6 +342,7 @@ impl MathcrabApp {
             drag_selection_anchor: None,
             history: DocumentHistory::default(),
             placement: None,
+            insertion: None,
             current_page: 0,
             region_drag: None,
             resize_drag: None,
@@ -523,6 +555,7 @@ impl MathcrabApp {
         self.display_dialog = Some(DisplaySettingsDraft {
             theme: self.preferences.theme,
             reduce_motion: self.preferences.reduce_motion,
+            show_grid: self.preferences.show_grid,
         });
         self.page_setup_dialog = None;
         self.shortcuts_dialog_open = false;
@@ -645,6 +678,7 @@ impl MathcrabApp {
         self.model.view = ViewState::new(self.preferences.zoom, DEFAULT_PAN);
         self.current_page = 0;
         self.placement = None;
+        self.insertion = None;
         self.active_geometry = None;
         self.active_text_geometry = None;
         self.drag_selection_anchor = None;
@@ -1113,6 +1147,7 @@ impl MathcrabApp {
         self.region_drag = None;
         self.resize_drag = None;
         self.placement = None;
+        self.insertion = None;
         self.pending_region_focus = None;
         self.last_focused_region = None;
         self.structure_revision = self.structure_revision.wrapping_add(1);
@@ -1171,12 +1206,8 @@ impl MathcrabApp {
                 ..
             } => {
                 let style = LayoutStyle::new(MATH_FONT_SIZE);
-                let lines = math_line_layout(
-                    layout.content_height(),
-                    *editing,
-                    parse_error.is_some(),
-                    outcome.is_some(),
-                );
+                let lines =
+                    math_lines_for(layout, *editing, parse_error.is_some(), outcome.as_ref());
                 let parsed_valid = parse_error.is_none() && !source.trim().is_empty();
                 let layout_geometry =
                     parsed_valid.then(|| MathGeometry::from_math_layout(source, layout, &style));
@@ -1310,6 +1341,54 @@ impl MathcrabApp {
         self.placement = None;
     }
 
+    /// The insertion point set by clicking empty page space, while it is
+    /// live: nothing is selected, nothing is being edited and no placement
+    /// tool is waiting for a click.
+    pub fn insertion_point(&self) -> Option<InsertionPoint> {
+        self.insertion.filter(|point| {
+            point.page < self.document.worksheet.pages.len()
+                && self.model.selected_region.is_none()
+                && !self.editor.is_editing()
+                && self.placement.is_none()
+        })
+    }
+
+    /// Set the insertion point to the grid point nearest `doc_point`, or clear
+    /// it when the point is outside every page. Returns the new point.
+    pub fn set_insertion_at_doc_point(&mut self, doc_point: Point) -> Option<InsertionPoint> {
+        self.insertion = page_at_doc_point(&self.document.worksheet, doc_point).map(|page| {
+            let origin = self.sheet.page_origin(page);
+            let pos = mathcrab_document::Position {
+                x: doc_point.x - origin.x,
+                y: doc_point.y - origin.y,
+            };
+            InsertionPoint {
+                page,
+                pos: snap_to_grid(&self.document.worksheet, page, pos),
+            }
+        });
+        self.insertion
+    }
+
+    /// Start a region at the insertion point from typed text: a leading `"`
+    /// starts a text region (Prime convention), anything else a math region.
+    fn create_region_from_typing(&mut self, text: &str) -> bool {
+        let Some(point) = self.insertion_point() else {
+            return false;
+        };
+        let (tool, rest) = match text.strip_prefix('"') {
+            Some(rest) => (RegionTool::Text, rest),
+            None => (RegionTool::Math, text),
+        };
+        if self.create_region(tool, point.page, point.pos).is_none() {
+            return false;
+        }
+        if !rest.is_empty() {
+            self.editor.insert_text(rest);
+        }
+        true
+    }
+
     /// Create a region on `page` at `pos`, focus it for editing and record one
     /// structural undo transaction.
     pub fn create_region(
@@ -1335,6 +1414,7 @@ impl MathcrabApp {
         self.model.selected_region = Some(id);
         self.current_page = page;
         self.placement = None;
+        self.insertion = None;
         self.finish_structural("create region", before);
         Some(id)
     }
@@ -1344,6 +1424,9 @@ impl MathcrabApp {
     /// The cascade starts inside the configured page margins (at least 72 pt)
     /// and steps diagonally through the page area.
     pub fn create_region_on_current_page(&mut self, tool: RegionTool) -> Option<u64> {
+        if let Some(point) = self.insertion_point() {
+            return self.create_region(tool, point.page, point.pos);
+        }
         let count = self.document.worksheet.regions().len() as f32;
         let margins = self.preferences.page_setup.margins.sanitized();
         let base_x = margins.left.max(72.0);
@@ -2259,6 +2342,8 @@ impl MathcrabApp {
                 egui::Event::Text(text) => {
                     if self.editor.is_editing() {
                         self.editor.insert_text(&text);
+                    } else if self.focus_is_canvas && !text.trim().is_empty() {
+                        self.create_region_from_typing(&text);
                     }
                 }
                 egui::Event::Ime(ime) => {
@@ -2494,9 +2579,14 @@ impl MathcrabApp {
             egui::Key::Escape => {
                 if self.placement.is_some() {
                     self.placement = None;
+                } else if self.insertion_point().is_some() {
+                    self.insertion = None;
                 } else {
                     self.model.selected_region = None;
                 }
+            }
+            egui::Key::Enter if self.insertion_point().is_some() => {
+                self.create_region_on_current_page(RegionTool::Math);
             }
             egui::Key::Enter | egui::Key::F2 => {
                 self.start_editing_selected();
@@ -2644,10 +2734,13 @@ impl MathcrabApp {
             ui.label(
                 "Reduce motion turns off transition and scroll animations for a calmer display.",
             );
+            ui.separator();
+            ui.checkbox(&mut draft.show_grid, "Show page grid")
+                .on_hover_text("Draw the layout grid on worksheet pages (never printed)");
             ui.horizontal(|ui| {
                 if ui
                     .button("Apply")
-                    .on_hover_text("Save theme and reduce-motion preferences and apply them now")
+                    .on_hover_text("Save the display preferences and apply them now")
                     .clicked()
                 {
                     apply = true;
@@ -2668,6 +2761,7 @@ impl MathcrabApp {
         if apply {
             self.preferences.theme = draft.theme;
             self.preferences.reduce_motion = draft.reduce_motion;
+            self.preferences.show_grid = draft.show_grid;
             self.persist_preferences();
             self.apply_theme(ctx);
             self.apply_display_preferences(ctx);
@@ -2693,7 +2787,7 @@ impl MathcrabApp {
                 "File: Ctrl/Cmd+N new · Ctrl/Cmd+O open · Ctrl/Cmd+S save · Shift+Ctrl/Cmd+S save as",
                 "Export: Shift+Ctrl/Cmd+E export all pages · PDF menu: current page, print/open",
                 "Settings: Ctrl/Cmd+Shift+P page setup · Ctrl/Cmd+, display preferences · F1 shortcuts",
-                "Create: Ctrl/Cmd+Shift+M math region · Ctrl/Cmd+Shift+T text region · Esc cancels placement",
+                "Create: click the page and type (\" for text) · Ctrl/Cmd+Shift+M math region · Ctrl/Cmd+Shift+T text region · Esc cancels placement",
                 "Place: with a region tool active, Enter places it on the active page and starts editing",
                 "Undo: Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Ctrl/Cmd+D duplicate",
                 "Navigate: Tab/Shift+Tab move focus · Enter/F2 edit · Esc leave edit or clear selection",
@@ -3207,13 +3301,8 @@ impl MathcrabApp {
                         x: doc_point.x - origin.x,
                         y: doc_point.y - origin.y,
                     };
-                    let clamped = clamp_position_to_page(
-                        &self.document.worksheet,
-                        page,
-                        pos,
-                        crate::domain::Size::default(),
-                    );
-                    self.create_region(tool, page, clamped);
+                    let snapped = snap_to_grid(&self.document.worksheet, page, pos);
+                    self.create_region(tool, page, snapped);
                 } else {
                     self.status_error = Some("Click inside a page to place a region".to_string());
                 }
@@ -3237,6 +3326,9 @@ impl MathcrabApp {
                     self.finish_editing();
                     let hit = self.sheet.hit_test(doc_point);
                     self.model.selected_region = hit;
+                    if hit.is_none() {
+                        self.set_insertion_at_doc_point(doc_point);
+                    }
                     if let Some(id) = hit
                         && let Some(region) = self.sheet.regions.iter().find(|r| r.id == id)
                     {
@@ -3252,6 +3344,8 @@ impl MathcrabApp {
                     if response.double_clicked() {
                         self.start_editing_region(id);
                     }
+                } else {
+                    self.set_insertion_at_doc_point(doc_point);
                 }
             }
         }
@@ -3271,17 +3365,37 @@ impl MathcrabApp {
             if !screen.intersects(canvas_rect) {
                 continue;
             }
-            let is_current = page.index == self.current_page;
+            painter.add(
+                egui::Shadow {
+                    offset: [0, 2],
+                    blur: 10,
+                    spread: 0,
+                    color: palette.page_shadow,
+                }
+                .as_shape(screen, 1.0),
+            );
             painter.rect_filled(screen, 1.0, palette.page);
-            let border = if is_current {
-                palette.selection_border
-            } else {
-                palette.page_border
-            };
+            if self.preferences.show_grid {
+                let margins = self.preferences.page_setup.margins.sanitized();
+                let content = DocRect::new(
+                    page.origin.x + margins.left,
+                    page.origin.y + margins.top,
+                    (page.width - margins.left - margins.right).max(0.0),
+                    (page.height - margins.top - margins.bottom).max(0.0),
+                );
+                paint_page_grid(
+                    &painter.with_clip_rect(screen.intersect(canvas_rect)),
+                    &self.model.view,
+                    page.origin,
+                    content,
+                    canvas_min,
+                    palette,
+                );
+            }
             painter.rect_stroke(
                 screen,
                 1.0,
-                Stroke::new(if is_current { 2.0 } else { 1.0 }, border),
+                Stroke::new(1.0, palette.page_border),
                 StrokeKind::Inside,
             );
             let label_pos = Pos2::new(screen.min.x + 6.0, screen.min.y + 4.0);
@@ -3299,6 +3413,19 @@ impl MathcrabApp {
         let focused_at_start = ui.memory(|memory| memory.focused());
         let pending_focus_id = self.pending_region_focus;
         let mut focused_region_start: Option<u64> = None;
+        let dragging = self.region_drag.is_some()
+            || self.resize_drag.is_some()
+            || self.drag_selection_anchor.is_some();
+        let hovered_region = pointer
+            .filter(|pointer| canvas_rect.contains(*pointer) && !dragging)
+            .and_then(|pointer| {
+                let canvas_point = Point {
+                    x: pointer.x - canvas_min.x,
+                    y: pointer.y - canvas_min.y,
+                };
+                self.sheet
+                    .hit_test(self.model.view.screen_to_doc(canvas_point))
+            });
         for region in &self.sheet.regions {
             let doc_rect = self.sheet.region_rect(region);
             let screen = doc_rect_to_screen(&self.model.view, doc_rect, canvas_min);
@@ -3310,22 +3437,21 @@ impl MathcrabApp {
                 focused_region_start = Some(region.id);
             }
             if screen.intersects(canvas_rect) {
-                if selected {
+                // Regions are borderless at rest, like text on paper; an
+                // outline appears on hover, selection and while editing.
+                if selected && !editing_region {
                     painter.rect_filled(screen, 2.0, palette.selection_fill);
                 }
-                painter.rect_stroke(
-                    screen,
-                    2.0,
-                    Stroke::new(
-                        1.0,
-                        if selected {
-                            palette.selection_border
-                        } else {
-                            palette.region_border
-                        },
-                    ),
-                    StrokeKind::Inside,
-                );
+                let outline = if selected || editing_region {
+                    Some(palette.selection_border)
+                } else if hovered_region == Some(region.id) {
+                    Some(palette.region_border)
+                } else {
+                    None
+                };
+                if let Some(color) = outline {
+                    painter.rect_stroke(screen, 2.0, Stroke::new(1.0, color), StrokeKind::Inside);
+                }
                 if region_has_focus {
                     painter.rect_stroke(
                         screen.expand(2.0),
@@ -3427,6 +3553,39 @@ impl MathcrabApp {
                 region_response.request_focus();
             }
         }
+        if let Some(point) = self.insertion_point() {
+            let origin = self.sheet.page_origin(point.page);
+            let rect = DocRect::new(
+                origin.x + point.pos.x,
+                origin.y + point.pos.y,
+                INSERTION_BOX.width,
+                INSERTION_BOX.height,
+            );
+            let screen = doc_rect_to_screen(&self.model.view, rect, canvas_min);
+            if screen.intersects(canvas_rect) {
+                paint_dashed_rect(
+                    &painter,
+                    screen,
+                    Stroke::new(1.0, palette.selection_border),
+                    (4.0 * self.model.view.zoom()).clamp(2.0, 8.0),
+                );
+            }
+        }
+        // Empty page space reads as "click to place": crosshair cursor.
+        if hovered_region.is_none()
+            && !dragging
+            && !self.editor.is_editing()
+            && let Some(pointer) = pointer
+            && canvas_rect.contains(pointer)
+        {
+            let doc_point = self.model.view.screen_to_doc(Point {
+                x: pointer.x - canvas_min.x,
+                y: pointer.y - canvas_min.y,
+            });
+            if page_at_doc_point(&self.document.worksheet, doc_point).is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+        }
         if pending_focus_id.is_some() {
             self.pending_region_focus = None;
         }
@@ -3497,12 +3656,8 @@ impl MathcrabApp {
                 };
                 paint_draw_ops(painter, canvas_min, &self.model.view, &ops, layout_ink);
 
-                let lines = math_line_layout(
-                    layout.content_height(),
-                    *editing,
-                    parse_error.is_some(),
-                    outcome.is_some(),
-                );
+                let lines =
+                    math_lines_for(layout, *editing, parse_error.is_some(), outcome.as_ref());
                 let active = self
                     .active_geometry
                     .as_ref()
@@ -3654,18 +3809,11 @@ impl MathcrabApp {
                     painter.galley(screen, galley, palette.error);
                 }
 
-                if let Some(outcome) = outcome {
-                    let result_doc_y =
-                        content_origin.y + lines.result_y.unwrap_or(layout.content_height() + 2.0);
-                    let result_screen = doc_point_to_screen(
-                        &self.model.view,
-                        Point {
-                            x: content_origin.x,
-                            y: result_doc_y,
-                        },
-                        canvas_min,
-                    );
-                    let color = if outcome.is_error() {
+                if let Some(outcome) = outcome
+                    && let (Some(origin), Some(baseline)) =
+                        (lines.result_origin, lines.result_baseline)
+                {
+                    let color = if outcome.is_error() || outcome.stale_was_error() {
                         palette.error
                     } else if outcome.is_pending() {
                         palette.pending
@@ -3674,11 +3822,19 @@ impl MathcrabApp {
                     } else {
                         palette.result
                     };
-                    let size = (RESULT_FONT_SIZE * zoom).max(1.0);
-                    let font = FontId::proportional(size);
-                    let job = LayoutJob::simple_singleline(outcome.display_text(), font, color);
-                    let galley = painter.layout_job(job);
-                    painter.galley(result_screen, galley, color);
+                    let run = DrawOp::TextRun {
+                        origin: Point {
+                            x: content_origin.x + origin.x,
+                            y: content_origin.y + origin.y,
+                        },
+                        baseline: content_origin.y + baseline,
+                        text: outcome.sheet_text(),
+                        font_size: lines.result_font_size,
+                        italic: false,
+                        bold: false,
+                        source: None,
+                    };
+                    paint_draw_ops(painter, canvas_min, &self.model.view, &[run], color);
                 }
             }
             RegionDisplayKind::Text { text, editing } => {
@@ -3958,6 +4114,12 @@ struct Palette {
     accent_fill: Color32,
     /// Links and accent text; readable on `chrome` and `accent_fill`.
     accent_text: Color32,
+    /// Soft drop shadow under worksheet pages.
+    page_shadow: Color32,
+    /// Fine layout-grid lines on the page.
+    grid_minor: Color32,
+    /// Every sixth grid line (one inch).
+    grid_major: Color32,
 }
 
 impl Palette {
@@ -3986,6 +4148,9 @@ impl Palette {
                 chrome_raised: Color32::from_rgb(38, 38, 42),
                 accent_fill: Color32::from_rgb(110, 50, 15),
                 accent_text: Color32::from_rgb(255, 140, 70),
+                page_shadow: Color32::from_black_alpha(110),
+                grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 30),
+                grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 58),
             }
         } else {
             Self {
@@ -4011,9 +4176,132 @@ impl Palette {
                 chrome_raised: Color32::from_rgb(252, 251, 249),
                 accent_fill: Color32::from_rgb(252, 222, 200),
                 accent_text: Color32::from_rgb(176, 68, 8),
+                page_shadow: Color32::from_black_alpha(45),
+                grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 26),
+                grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 50),
             }
         }
     }
+}
+
+/// Paint the layout grid inside a page's content box (`content`, in stacked
+/// document coordinates). Lines are anchored at the page origin so they line
+/// up with [`snap_to_grid`]; minor lines drop out when zoomed far out.
+fn paint_page_grid(
+    painter: &egui::Painter,
+    view: &ViewState,
+    page_origin: Point,
+    content: DocRect,
+    canvas_min: Pos2,
+    palette: Palette,
+) {
+    if content.width <= 0.0 || content.height <= 0.0 {
+        return;
+    }
+    let Some(step) = grid_step(view.zoom()) else {
+        return;
+    };
+    let screen = doc_rect_to_screen(view, content, canvas_min);
+    let visible = screen.intersect(painter.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    let lines = |start: f32, end: f32, origin: f32| {
+        let first = ((start - origin) / GRID_PT).ceil() as i32;
+        let last = ((end - origin) / GRID_PT).floor() as i32;
+        (first..=last).filter(move |index| index % step == 0)
+    };
+    let color = |index: i32| {
+        if index % GRID_MAJOR_EVERY == 0 {
+            palette.grid_major
+        } else {
+            palette.grid_minor
+        }
+    };
+    for index in lines(content.x, content.right(), page_origin.x) {
+        let x = doc_point_to_screen(
+            view,
+            Point {
+                x: page_origin.x + index as f32 * GRID_PT,
+                y: content.y,
+            },
+            canvas_min,
+        )
+        .x;
+        if x < visible.min.x - 1.0 || x > visible.max.x + 1.0 {
+            continue;
+        }
+        painter.vline(x, visible.y_range(), Stroke::new(1.0, color(index)));
+    }
+    for index in lines(content.y, content.bottom(), page_origin.y) {
+        let y = doc_point_to_screen(
+            view,
+            Point {
+                x: content.x,
+                y: page_origin.y + index as f32 * GRID_PT,
+            },
+            canvas_min,
+        )
+        .y;
+        if y < visible.min.y - 1.0 || y > visible.max.y + 1.0 {
+            continue;
+        }
+        painter.hline(visible.x_range(), y, Stroke::new(1.0, color(index)));
+    }
+}
+
+/// Which grid lines to draw at `zoom`: every line, only the major (inch)
+/// lines, or none when even those would be closer than
+/// [`MIN_GRID_SCREEN_PX`].
+fn grid_step(zoom: f32) -> Option<i32> {
+    let spacing_px = GRID_PT * zoom;
+    if spacing_px >= MIN_GRID_SCREEN_PX {
+        Some(1)
+    } else if spacing_px * GRID_MAJOR_EVERY as f32 >= MIN_GRID_SCREEN_PX {
+        Some(GRID_MAJOR_EVERY)
+    } else {
+        None
+    }
+}
+
+/// Outline `rect` with a dashed stroke (insertion placeholder).
+fn paint_dashed_rect(painter: &egui::Painter, rect: egui::Rect, stroke: Stroke, dash: f32) {
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+        rect.left_top(),
+    ];
+    painter.extend(egui::Shape::dashed_line(&corners, stroke, dash, dash));
+}
+
+/// Snap a page-local position to the nearest grid point that keeps an
+/// insertion placeholder on the page.
+fn snap_to_grid(
+    worksheet: &mathcrab_document::Worksheet,
+    page: usize,
+    pos: mathcrab_document::Position,
+) -> mathcrab_document::Position {
+    let snap = |value: f32| {
+        if value.is_finite() {
+            (value / GRID_PT).round() * GRID_PT
+        } else {
+            0.0
+        }
+    };
+    clamp_position_to_page(
+        worksheet,
+        page,
+        mathcrab_document::Position {
+            x: snap(pos.x),
+            y: snap(pos.y),
+        },
+        crate::domain::Size {
+            width: INSERTION_BOX.width,
+            height: INSERTION_BOX.height,
+        },
+    )
 }
 
 fn resize_handle_doc_rect(rect: DocRect) -> DocRect {
@@ -4271,6 +4559,47 @@ mod tests {
         let loaded = load_preferences(&path);
         assert!((loaded.zoom - 1.5).abs() < 1e-4);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn grid_thins_out_when_zoomed_out() {
+        assert_eq!(grid_step(1.0), Some(1));
+        assert_eq!(grid_step(4.0), Some(1));
+        // 12 pt × 0.25 = 3 px: only the one-inch lines remain.
+        assert_eq!(grid_step(0.25), Some(GRID_MAJOR_EVERY));
+        assert_eq!(grid_step(0.05), None);
+    }
+
+    #[test]
+    fn grid_and_page_tokens_are_subtle_on_the_page() {
+        for dark in [false, true] {
+            let palette = Palette::for_theme(dark);
+            assert!(palette.grid_minor.a() < palette.grid_major.a());
+            assert!(palette.grid_major.a() <= 64, "grid must stay faint");
+        }
+    }
+
+    #[test]
+    fn insertion_snaps_to_grid_and_stays_on_page() {
+        let mut worksheet = mathcrab_document::Worksheet::new("grid");
+        worksheet.pages = vec![mathcrab_document::Page {
+            width: 612.0,
+            height: 792.0,
+        }];
+        let snapped = snap_to_grid(
+            &worksheet,
+            0,
+            mathcrab_document::Position { x: 101.0, y: 47.0 },
+        );
+        assert_eq!(snapped.x, 96.0);
+        assert_eq!(snapped.y, 48.0);
+        let edge = snap_to_grid(
+            &worksheet,
+            0,
+            mathcrab_document::Position { x: 700.0, y: -30.0 },
+        );
+        assert!(edge.x + INSERTION_BOX.width <= 612.0);
+        assert_eq!(edge.y, 0.0);
     }
 
     #[test]
