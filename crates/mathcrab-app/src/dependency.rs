@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mathcrab_core::{Expr, Statement, lookup_unit_info};
+use mathcrab_core::{Expr, Statement, function_doc, lookup_unit_info};
 
 /// Stable identifier for a worksheet region.
 pub type RegionId = u64;
@@ -287,12 +287,29 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
 pub fn is_builtin_constant_or_unit(name: &str) -> bool {
     matches!(
         name,
-        "pi" | "π" | "e" | "i" | "j" | "∞" | "infinity" | "ORIGIN" | "TOL" | "CTOL"
+        "pi" | "π"
+            | "e"
+            | "i"
+            | "j"
+            | "γ"
+            | "Catalan"
+            | "∞"
+            | "infinity"
+            | "ORIGIN"
+            | "TOL"
+            | "CTOL"
+            | "ℤ"
+            | "ℝ"
+            | "ℚ"
+            | "ℂ"
     ) || lookup_unit_info(name).is_some()
 }
 
 /// True for builtin callable names when not shadowed by a user binding.
 pub fn is_builtin_function(name: &str) -> bool {
+    if function_doc(name).is_some() {
+        return true;
+    }
     let lowered = name.to_ascii_lowercase();
     matches!(
         lowered.as_str(),
