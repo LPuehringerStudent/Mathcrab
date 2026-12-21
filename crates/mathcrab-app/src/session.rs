@@ -245,6 +245,7 @@ impl EditorSession {
                         .regions
                         .insert(region.id, RegionEdit::from_text(text));
                 }
+                _ => {}
             }
         }
         session
@@ -527,6 +528,7 @@ impl EditorSession {
         let edit = match &region.kind {
             RegionKind::Math(statement) => RegionEdit::from_statement(statement),
             RegionKind::Text(text) => RegionEdit::from_text(text),
+            _ => return false,
         };
         self.regions.insert(region_id, edit);
         self.revision = self.revision.saturating_add(1);
@@ -994,6 +996,7 @@ pub fn materialize_worksheet_for_save(worksheet: &Worksheet, editor: &EditorSess
                     materialized.replace_region_kind(region.id, RegionKind::Text(text.to_string()));
                 }
             }
+            _ => {}
         }
     }
     materialized
