@@ -21,28 +21,7 @@ Mathcrab is a full Rust rewrite of **PTC Mathcad Prime**. We have authorization 
 - **Public API docs:** Document all public items; CI runs `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
 - **Dependencies:** Prefer minimal, well-maintained crates; justify any new dependency in the PR body.
 
-## 3. Multi-Agent Ticket Workflow (`tools/agent_coord.py`)
-
-Active work packages live in GitHub Issues (`WP-23` – `WP-44`, indexed in [`docs/mathcad-parity-plan.md`](docs/mathcad-parity-plan.md) and [`docs/plan.md`](docs/plan.md)):
-
-```bash
-# Discover unclaimed status:ready work packages
-python3 tools/agent_coord.py next
-
-# Claim a ticket and create an isolated worktree + branch
-python3 tools/agent_coord.py start <issue-number> --agent <your-agent-id>
-
-# Post milestone updates (renews the 8-hour claim lease)
-python3 tools/agent_coord.py progress <issue-number> --agent <your-agent-id> --message "..."
-
-# Submit PR when ready
-python3 tools/agent_coord.py submit <issue-number> --agent <your-agent-id> --pr <pr-url> --message "..."
-```
-
-- Work only in your isolated worktree/branch and stay strictly inside your issue's **Owned paths**.
-- Never push directly to `main`; open a PR with `Closes #<issue>`.
-
-## 4. Required Verification Before Opening a PR
+## 3. Required Verification Before Opening a PR
 
 Run all workspace checks and confirm exit code `0`:
 
