@@ -287,7 +287,7 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
 pub fn is_builtin_constant_or_unit(name: &str) -> bool {
     matches!(
         name,
-        "pi" | "π" | "e" | "i" | "j" | "∞" | "infinity" | "ORIGIN" | "TOL"
+        "pi" | "π" | "e" | "i" | "j" | "∞" | "infinity" | "ORIGIN" | "TOL" | "CTOL"
     ) || lookup_unit_info(name).is_some()
 }
 
@@ -353,6 +353,18 @@ pub fn is_builtin_function(name: &str) -> bool {
             | "values"
             | "sum"
             | "product"
+            | "root"
+            | "polyroots"
+            | "polyroots_0"
+            | "polyroots_1"
+            | "polyroots_2"
+            | "rkfixed"
+            | "rkadapt"
+            | "adams"
+            | "radau"
+            | "stiffb"
+            | "sbval"
+            | "odesolve"
     )
 }
 
