@@ -230,6 +230,7 @@ fn render_expr(expr: &Expr) -> String {
                 render_expr(body)
             )
         }
+        Expr::Program(steps) => format!("program({} steps)", steps.len()),
     }
 }
 

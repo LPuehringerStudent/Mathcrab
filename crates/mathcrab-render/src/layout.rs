@@ -738,7 +738,8 @@ fn layout_rich_expr(
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => text_box(
+        | Expr::Limit { .. }
+        | Expr::Program(_) => text_box(
             crate::to_text(expr),
             style.font_size,
             TextStyle::NORMAL,
@@ -869,7 +870,8 @@ fn legacy_precedence(expr: &Expr) -> u8 {
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => 5,
+        | Expr::Limit { .. }
+        | Expr::Program(_) => 5,
         Expr::Binary { op: BinOp::Pow, .. } => 4,
         // `!x^2` parses as `!(x^2)`; `Not` binds below `Pow` for this edge.
         Expr::Neg(_) | Expr::Not(_) => 3,
@@ -907,7 +909,8 @@ fn rich_precedence(expr: &Expr) -> u8 {
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => 8,
+        | Expr::Limit { .. }
+        | Expr::Program(_) => 8,
         Expr::Binary { op: BinOp::Pow, .. } => 7,
         Expr::Neg(_) | Expr::Not(_) => 6,
         Expr::Binary {
@@ -986,7 +989,8 @@ fn needs_neg_parens(child: &Expr) -> bool {
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => false,
+        | Expr::Limit { .. }
+        | Expr::Program(_) => false,
     }
 }
 

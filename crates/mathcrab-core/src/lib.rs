@@ -7,6 +7,7 @@ pub mod eval;
 pub mod linalg;
 mod numeric;
 mod ops;
+pub mod program;
 pub mod stdlib;
 pub mod value;
 
@@ -25,6 +26,7 @@ pub use mathcrab_units::{
     Dimension, Quantity, UnitError, UnitInfo, UnitScale, canonical_si_unit_for_dimension, convert,
     lookup_unit, lookup_unit_info,
 };
+pub use program::{ConditionalBranch, ConditionalBranchKind, MAX_PROGRAM_STEPS, ProgramStep};
 pub use stdlib::{FunctionCategory, FunctionDoc, all_function_docs, function_doc};
 pub use value::{
     Complex, ComplexForm, FormatOptions, FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix,
