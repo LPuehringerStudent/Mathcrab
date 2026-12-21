@@ -1519,22 +1519,99 @@ impl Environment {
         let scalar_ctx = ctx.scalar();
         let first = self.eval_in(&args[0], &scalar_ctx);
         if let Ok(Value::Function(function)) = &first {
-            let rest = match self.eval_sequence(&args[1..], ctx)? {
-                EvaluatedSequence::Values(values) => values,
-                EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
-            };
             let eval_root = |sample: Value| {
                 self.call_function("root", Arc::clone(function), vec![sample], &scalar_ctx)
             };
-            if rest.len() == 1 {
+            if args.len() == 2 {
+                let rest = match self.eval_sequence(&args[1..], &scalar_ctx)? {
+                    EvaluatedSequence::Values(values) => values,
+                    EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
+                };
                 return solvers::root_unbracketed(&rest[0], eval_root, self.tol);
             }
-            if rest.len() == 3 {
+            let bounds = match self.eval_sequence(&args[2..], &scalar_ctx)? {
+                EvaluatedSequence::Values(values) => values,
+                EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
+            };
+            // A bracketed call accepts either a guess/bound variable, a guess
+            // value, or an unbound variable name when only the bracket matters.
+            let guess = match self.eval_in(&args[1], &scalar_ctx) {
+                Ok(value) => {
+                    if let Some(sentinel) = sentinel_single(&value) {
+                        return Ok(sentinel);
+                    }
+                    Some(value)
+                }
+                Err(_) if matches!(&args[1], Expr::Ident(_)) => None,
+                Err(err) => return Err(err),
+            };
+            if let Some(guess) = guess {
                 return solvers::root_guess_or_bracket(
-                    &rest[0], &rest[1], &rest[2], eval_root, self.tol,
+                    &guess, &bounds[0], &bounds[1], eval_root, self.tol,
                 );
             }
-            return Err(wrong_arity("root", "2 or 4", args.len()));
+            return solvers::root_bracketed(&bounds[0], &bounds[1], eval_root, self.tol);
+        }
+        // Builtin functions are not first-class values; accept a bare builtin
+        // name such as `root(sin, 3)` or `root(sin, x, 0, 3)` as an implicit
+        // call over the root argument.
+        if matches!(&first, Err(ValueError::UndefinedVariable(_)))
+            && let Expr::Ident(function_name) = &args[0]
+        {
+            let var_name = if let Expr::Ident(name) = &args[1] {
+                name.clone()
+            } else {
+                "__root_arg".to_string()
+            };
+            let body = Expr::Call {
+                name: function_name.clone(),
+                args: vec![Expr::Ident(var_name.clone())],
+            };
+            let evaluate = |sample: Value| {
+                let binding = LocalBinding {
+                    name: var_name.as_str(),
+                    value: sample,
+                    parent: scalar_ctx.local,
+                };
+                let inner = scalar_ctx.with_local(&binding);
+                self.eval_in(&body, &inner)
+            };
+            if args.len() == 2 {
+                let guess = match &args[1] {
+                    Expr::Ident(var) => self.lookup_ident(var, &scalar_ctx)?,
+                    _ => match self.eval_sequence(&args[1..], &scalar_ctx)? {
+                        EvaluatedSequence::Values(values) => values.into_iter().next().unwrap(),
+                        EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
+                    },
+                };
+                if let Some(sentinel) = sentinel_single(&guess) {
+                    return Ok(sentinel);
+                }
+                return solvers::root_unbracketed(&guess, evaluate, self.tol);
+            }
+            let bounds = match self.eval_sequence(&args[2..], &scalar_ctx)? {
+                EvaluatedSequence::Values(values) => values,
+                EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
+            };
+            let guess = match &args[1] {
+                Expr::Ident(var) => self
+                    .lookup_ident(var, &scalar_ctx)
+                    .ok()
+                    .filter(|value| matches!(value, Value::Number(_) | Value::Quantity(_))),
+                _ => {
+                    let value = self.eval_in(&args[1], &scalar_ctx)?;
+                    if let Some(sentinel) = sentinel_single(&value) {
+                        return Ok(sentinel);
+                    }
+                    Some(value)
+                }
+            };
+            if let Some(guess) = guess {
+                return solvers::root_guess_or_bracket(
+                    &guess, &bounds[0], &bounds[1], evaluate, self.tol,
+                );
+            }
+            return solvers::root_bracketed(&bounds[0], &bounds[1], evaluate, self.tol);
         }
         let Expr::Ident(var) = &args[1] else {
             if let Ok(value) = first {
@@ -1549,7 +1626,7 @@ impl Environment {
             return first;
         };
         let bounds = if args.len() == 4 {
-            let values = match self.eval_sequence(&args[2..], ctx)? {
+            let values = match self.eval_sequence(&args[2..], &scalar_ctx)? {
                 EvaluatedSequence::Values(values) => values,
                 EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
             };
@@ -1774,10 +1851,10 @@ fn parse_optional_tolerance(value: &Value) -> Result<f64, ValueError> {
 
 fn parse_ode_method(name: &str) -> Result<solvers::OdeMethod, ValueError> {
     match name.to_ascii_lowercase().as_str() {
-        "rkfixed" | "rk4" => Ok(solvers::OdeMethod::RkFixed),
-        "rkadapt" | "dormand-prince" => Ok(solvers::OdeMethod::RkAdapt),
+        "fixed" | "rkfixed" | "rk4" => Ok(solvers::OdeMethod::RkFixed),
+        "adaptive" | "rkadapt" | "dormand-prince" => Ok(solvers::OdeMethod::RkAdapt),
         "adams" | "adams-bashforth-moulton" => Ok(solvers::OdeMethod::Adams),
-        "radau" | "radau5" | "stiff" => Ok(solvers::OdeMethod::Radau),
+        "radau" | "radau5" | "stiff" | "bdf" => Ok(solvers::OdeMethod::Radau),
         "stiffb" => Ok(solvers::OdeMethod::Stiffb),
         "auto" | "adams/bdf (auto)" => Ok(solvers::OdeMethod::Radau),
         other => Err(ValueError::InvalidArgument(format!(

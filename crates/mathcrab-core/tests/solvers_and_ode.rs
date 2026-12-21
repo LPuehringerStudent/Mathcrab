@@ -906,3 +906,447 @@ fn sbval_shooting_solves_bvp_and_ode_errors_are_reported() {
         .is_err()
     );
 }
+
+#[test]
+fn solve_block_equality_constraints_circuit_and_tol_settings() {
+    let env = Environment::new();
+
+    // Nonlinear equality-constrained minimization: nearest point of the unit
+    // circle to (2, 2) is (1/sqrt(2), 1/sqrt(2)).
+    let spec_eq = SolveBlockSpec::minimize(
+        |v| {
+            let x = f64_value(v, 0)?;
+            let y = f64_value(v, 1)?;
+            Ok(number_value((x - 2.0).powi(2) + (y - 2.0).powi(2)))
+        },
+        vec![solve_guess("x", 0.2), solve_guess("y", 0.3)],
+        vec![SolveConstraint::equal(|v| {
+            let x = f64_value(v, 0)?;
+            let y = f64_value(v, 1)?;
+            Ok(number_value(x * x + y * y - 1.0))
+        })],
+    );
+    let eq = env.solve_block_result(&spec_eq).unwrap();
+    let expected = std::f64::consts::FRAC_1_SQRT_2;
+    assert_close(
+        real_si_value(&eq.solution[0]),
+        expected,
+        5e-3,
+        "equality min x",
+    );
+    assert_close(
+        real_si_value(&eq.solution[1]),
+        expected,
+        5e-3,
+        "equality min y",
+    );
+    assert!(
+        eq.constraint_violation <= 1e-5,
+        "violation={}",
+        eq.constraint_violation
+    );
+
+    // Equality + inequality constrained maximization: maximize x*y subject to
+    // x + y = 1, x >= 0, y >= 0 -> (1/2, 1/2), objective 1/4.
+    let spec_mixed = SolveBlockSpec::maximize(
+        |v| {
+            let x = f64_value(v, 0)?;
+            let y = f64_value(v, 1)?;
+            Ok(number_value(x * y))
+        },
+        vec![solve_guess("x", 0.2), solve_guess("y", 0.7)],
+        vec![
+            SolveConstraint::equal(|v| {
+                let x = f64_value(v, 0)?;
+                let y = f64_value(v, 1)?;
+                Ok(number_value(x + y - 1.0))
+            }),
+            SolveConstraint::greater_or_equal(|v| {
+                let x = f64_value(v, 0)?;
+                Ok(number_value(x))
+            }),
+            SolveConstraint::greater_or_equal(|v| {
+                let y = f64_value(v, 1)?;
+                Ok(number_value(y))
+            }),
+        ],
+    );
+    let mixed = env.solve_block_result(&spec_mixed).unwrap();
+    assert_close(real_si_value(&mixed.solution[0]), 0.5, 5e-3, "mixed max x");
+    assert_close(real_si_value(&mixed.solution[1]), 0.5, 5e-3, "mixed max y");
+    assert_close(
+        real_si_value(mixed.objective.as_ref().unwrap()),
+        0.25,
+        5e-3,
+        "mixed max objective",
+    );
+
+    // Nonlinear circuit node equations via Find:
+    // (v1 - 5) + (v1 - v2)/2 + 0.1*v1^3 = 0
+    // (v2 - v1)/2 + v2 + 0.1*v2^3 = 0
+    let spec_circuit = SolveBlockSpec::find(
+        vec![solve_guess("v1", 1.0), solve_guess("v2", 1.0)],
+        vec![
+            SolveConstraint::equal(|v| {
+                let v1 = f64_value(v, 0)?;
+                let v2 = f64_value(v, 1)?;
+                Ok(number_value(
+                    (v1 - 5.0) + (v1 - v2) / 2.0 + 0.1 * v1.powi(3),
+                ))
+            }),
+            SolveConstraint::equal(|v| {
+                let v1 = f64_value(v, 0)?;
+                let v2 = f64_value(v, 1)?;
+                Ok(number_value((v2 - v1) / 2.0 + v2 + 0.1 * v2.powi(3)))
+            }),
+        ],
+    );
+    let circuit = env.solve_block_result(&spec_circuit).unwrap();
+    let v1 = real_si_value(&circuit.solution[0]);
+    let v2 = real_si_value(&circuit.solution[1]);
+    assert!(circuit.converged);
+    assert!(circuit.constraint_violation < 1e-5);
+    assert!((v1 - 5.0) + (v1 - v2) / 2.0 + 0.1 * v1.powi(3) < 1e-4);
+    assert!((v2 - v1) / 2.0 + v2 + 0.1 * v2.powi(3) < 1e-4);
+    assert!(
+        v1 > v2 && v2 > 0.0,
+        "unexpected circuit solution {v1}, {v2}"
+    );
+
+    // Tight CTOL reduces the accepted constraint violation for Find.
+    let mut tight = Environment::new();
+    tight.set_ctol(1e-7).unwrap();
+    let spec_tight = SolveBlockSpec::find(
+        vec![solve_guess("x", 1.2)],
+        vec![SolveConstraint::equal(|v| {
+            let x = f64_value(v, 0)?;
+            Ok(number_value(x * x - 2.0))
+        })],
+    );
+    let tight_result = tight.solve_block_result(&spec_tight).unwrap();
+    assert_close(
+        real_si_value(&tight_result.solution[0]),
+        2.0_f64.sqrt(),
+        1e-5,
+        "tight ctol root",
+    );
+    assert!(tight_result.constraint_violation <= 1e-7);
+
+    // Dimensioned objective in Minimize preserves guess/solution units.
+    let area_dim = Dimension::LENGTH.checked_mul(Dimension::LENGTH).unwrap();
+    let gauge_m = Value::quantity(
+        Number::real(0.5).unwrap(),
+        Dimension::LENGTH,
+        Some("m".into()),
+    )
+    .unwrap();
+    let spec_units = SolveBlockSpec::minimize(
+        move |v| {
+            let x = f64_value(v, 0)?;
+            Value::quantity(Number::real((x - 2.0).powi(2)).unwrap(), area_dim, None)
+        },
+        vec![SolveGuess::new("x", gauge_m)],
+        Vec::new(),
+    );
+    let unit_result = env.solve_block_result(&spec_units).unwrap();
+    match &unit_result.solution[0] {
+        Value::Quantity(q) => {
+            assert_eq!(q.dim, Dimension::LENGTH);
+            assert_close(q.value.re(), 2.0, 1e-4, "unit minimize x");
+        }
+        other => panic!("expected length quantity, got {other:?}"),
+    }
+    match unit_result.objective.as_ref().unwrap() {
+        Value::Quantity(q) => {
+            assert_eq!(q.dim, area_dim);
+            assert_close(q.value.re(), 0.0, 1e-7, "unit minimize objective");
+        }
+        other => panic!("expected area quantity, got {other:?}"),
+    }
+}
+
+#[test]
+fn root_tol_bracket_variable_forms_and_builtin_functions() {
+    let mut env = Environment::new();
+    define_function(
+        &mut env,
+        "f",
+        &["x"],
+        bin(BinOp::Sub, bin(BinOp::Pow, id("x"), num(2.0)), num(2.0)),
+    );
+    let expected = 2.0_f64.sqrt();
+
+    // Function value with an unbound variable name and bracket.
+    assert_close(
+        eval_real(
+            &env,
+            call("root", vec![id("f"), id("x"), num(0.0), num(2.0)]),
+        ),
+        expected,
+        1e-10,
+        "root(f, x, 0, 2) with unbound x",
+    );
+
+    // Expression form with unbound variable name and bracket.
+    let poly = bin(BinOp::Sub, bin(BinOp::Pow, id("x"), num(2.0)), num(2.0));
+    assert_close(
+        eval_real(
+            &env,
+            call("root", vec![poly.clone(), id("x"), num(0.0), num(2.0)]),
+        ),
+        expected,
+        1e-10,
+        "root(expr, x, 0, 2) with unbound x",
+    );
+
+    // Bare builtin function names are accepted.
+    assert_close(
+        eval_real(&env, call("root", vec![id("sin"), num(3.0)])),
+        PI,
+        1e-10,
+        "root(sin, 3)",
+    );
+    assert_close(
+        eval_real(
+            &env,
+            call("root", vec![id("sin"), id("x"), num(2.0), num(4.0)]),
+        ),
+        PI,
+        1e-10,
+        "root(sin, x, 2, 4)",
+    );
+
+    // Zero guess still finds a root via the safeguarded fallbacks.
+    let zero_guess = eval_real(&env, call("root", vec![id("f"), num(0.0)]));
+    assert_close(zero_guess.abs(), expected, 1e-9, "root(f, 0) magnitude");
+
+    // Lowering TOL tightens the returned root.
+    env.set_tol(1e-9).unwrap();
+    let tight = eval_real(&env, call("root", vec![id("f"), num(1.0)]));
+    assert_close(tight, expected, 1e-10, "root with tight TOL");
+    assert!((tight * tight - 2.0).abs() <= 1e-10);
+
+    // Bare unknown function name reports a function error, not a hang.
+    assert!(
+        env.eval(&call("root", vec![id("not_a_function"), num(1.0)]))
+            .is_err()
+    );
+}
+
+#[test]
+fn polyroots_leading_zeros_degree_one_and_repeated_complex_pairs() {
+    let env = Environment::new();
+
+    // Padded leading zero coefficients are trimmed: x - 2.
+    let roots = env
+        .eval(&call(
+            "polyroots",
+            vec![vector(vec![num(-2.0), num(1.0), num(0.0), num(0.0)])],
+        ))
+        .unwrap();
+    let values = vector_real(&roots);
+    assert_eq!(values.len(), 1);
+    assert_close(values[0], 2.0, 1e-10, "trimmed linear root");
+
+    // Degree-one polynomial 3 - 0.5 x = 0 -> x = 6.
+    let roots = env
+        .eval(&call("polyroots", vec![vector(vec![num(3.0), num(-0.5)])]))
+        .unwrap();
+    let values = vector_real(&roots);
+    assert_eq!(values.len(), 1);
+    assert_close(values[0], 6.0, 1e-10, "linear root");
+
+    // x^3 = 0 -> three zero roots.
+    let roots = env
+        .eval(&call(
+            "polyroots",
+            vec![vector(vec![num(0.0), num(0.0), num(0.0), num(1.0)])],
+        ))
+        .unwrap();
+    let values = vector_real(&roots);
+    assert_eq!(values.len(), 3);
+    assert!(values.iter().all(|v| v.abs() < 1e-4), "roots={values:?}");
+
+    // (x^2 + 1)^2 = x^4 + 2 x^2 + 1 -> two conjugate pairs of +/- i.
+    let roots = env
+        .eval(&call(
+            "polyroots",
+            vec![vector(vec![
+                num(1.0),
+                num(0.0),
+                num(2.0),
+                num(0.0),
+                num(1.0),
+            ])],
+        ))
+        .unwrap();
+    let Value::Vector(items) = roots else {
+        panic!("expected vector");
+    };
+    assert_eq!(items.len(), 4);
+    let mut pairs: Vec<(f64, f64)> = items.iter().map(complex_components).collect();
+    pairs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut positive = 0usize;
+    let mut negative = 0usize;
+    for (re, im) in &pairs {
+        assert!(re.abs() < 1e-5, "unexpected real part {re} in {pairs:?}");
+        if (*im - 1.0).abs() < 1e-5 {
+            positive += 1;
+        } else if (*im + 1.0).abs() < 1e-5 {
+            negative += 1;
+        } else {
+            panic!("unexpected repeated complex root ({re}, {im}) in {pairs:?}");
+        }
+    }
+    assert_eq!((positive, negative), (2, 2), "pairs={pairs:?}");
+
+    // Column matrix coefficient input is accepted.
+    let roots = env
+        .eval(&call(
+            "polyroots",
+            vec![matrix(
+                4,
+                1,
+                vec![num(-6.0), num(11.0), num(-6.0), num(1.0)],
+            )],
+        ))
+        .unwrap();
+    let values = vector_real(&roots);
+    assert_eq!(values.len(), 3);
+    assert_close(values[0], 1.0, 1e-8, "matrix coeff root 1");
+    assert_close(values[1], 2.0, 1e-8, "matrix coeff root 2");
+    assert_close(values[2], 3.0, 1e-8, "matrix coeff root 3");
+
+    // All-zero coefficient vector has no defined degree.
+    assert!(
+        env.eval(&call("polyroots", vec![vector(vec![num(0.0), num(0.0)])],))
+            .is_err()
+    );
+}
+
+#[test]
+fn ode_backwards_odesolve_units_stiffb_fallback_and_iteration_caps() {
+    let mut env = Environment::new();
+    define_function(&mut env, "D", &["x", "y"], harmonic_oscillator_expr());
+
+    // Backwards integration over [-1, 0] gives y(-1) = cos(1), y'(-1) = sin(1).
+    let result = env
+        .eval(&call(
+            "rkfixed",
+            vec![
+                vector(vec![num(1.0), num(0.0)]),
+                num(0.0),
+                num(-1.0),
+                num(10.0),
+                id("D"),
+            ],
+        ))
+        .unwrap();
+    let xs = matrix_column(&result, 0);
+    let ys = matrix_column(&result, 1);
+    let dys = matrix_column(&result, 2);
+    assert_close(xs[0], 0.0, 1e-12, "backward x0");
+    assert_close(xs[10], -1.0, 1e-12, "backward x1");
+    assert_close(ys[10], 1.0_f64.cos(), 1e-4, "backward y(-1)");
+    assert_close(dys[10], 1.0_f64.sin(), 1e-4, "backward y'(-1)");
+
+    for name in ["Rkadapt", "Radau"] {
+        let result = env
+            .eval(&call(
+                name,
+                vec![
+                    vector(vec![num(1.0), num(0.0)]),
+                    num(0.0),
+                    num(-1.0),
+                    num(10.0),
+                    id("D"),
+                ],
+            ))
+            .unwrap();
+        let xs = matrix_column(&result, 0);
+        let ys = matrix_column(&result, 1);
+        assert_close(xs[10], -1.0, 1e-12, &format!("{name} backward x1"));
+        assert_close(
+            ys[10],
+            1.0_f64.cos(),
+            1e-4,
+            &format!("{name} backward y(-1)"),
+        );
+    }
+
+    // Stiffb without an explicit Jacobian falls back to finite differences.
+    let result = env
+        .eval(&call(
+            "Stiffb",
+            vec![
+                vector(vec![num(1.0), num(0.0)]),
+                num(0.0),
+                num(2.0),
+                num(20.0),
+                id("D"),
+            ],
+        ))
+        .unwrap();
+    let xs = matrix_column(&result, 0);
+    let ys = matrix_column(&result, 1);
+    assert_close(ys[20], 2.0_f64.cos(), 1e-4, "Stiffb fallback y(2)");
+    assert_close(xs[20], 2.0, 1e-12, "Stiffb fallback x1");
+
+    // Odesolve vector callable returns the full state vector.
+    env.exec(&Statement::Define {
+        name: "osc".into(),
+        expr: call(
+            "Odesolve",
+            vec![
+                vector(vec![num(1.0), num(0.0)]),
+                num(0.0),
+                num(2.0 * PI),
+                num(100.0),
+                id("D"),
+            ],
+        ),
+    })
+    .unwrap();
+    let Value::Vector(state) = env.eval(&call("osc", vec![num(PI / 2.0)])).unwrap() else {
+        panic!("expected state vector");
+    };
+    assert_eq!(state.len(), 2);
+    assert_close(real_si_value(&state[0]), 0.0, 1e-4, "Odesolve osc y");
+    assert_close(real_si_value(&state[1]), -1.0, 1e-4, "Odesolve osc y'");
+
+    // Odesolve preserves units through both integration and interpolation.
+    define_function(
+        &mut env,
+        "ConstRhs",
+        &["t", "y"],
+        Expr::Neg(Box::new(bin(BinOp::Div, id("m"), id("s")))),
+    );
+    let y0_m = bin(BinOp::Mul, num(2.0), id("m"));
+    let t0_s = bin(BinOp::Mul, num(0.0), id("s"));
+    let t1_s = bin(BinOp::Mul, num(1.0), id("s"));
+    env.exec(&Statement::Define {
+        name: "ramp".into(),
+        expr: call(
+            "Odesolve",
+            vec![y0_m, t0_s, t1_s, num(10.0), id("ConstRhs")],
+        ),
+    })
+    .unwrap();
+    let half_s = bin(BinOp::Mul, num(0.5), id("s"));
+    match env.eval(&call("ramp", vec![half_s])).unwrap() {
+        Value::Quantity(q) => {
+            assert_eq!(q.dim, Dimension::LENGTH);
+            assert_close(q.value.re(), 1.5, 1e-9, "Odesolve unit y(0.5 s)");
+        }
+        other => panic!("expected length quantity, got {other:?}"),
+    }
+
+    // Deterministic step cap rejects excessive requested steps immediately.
+    assert!(
+        env.eval(&call(
+            "rkfixed",
+            vec![num(1.0), num(0.0), num(1.0), num(100_001.0), id("D"),],
+        ))
+        .is_err()
+    );
+}
