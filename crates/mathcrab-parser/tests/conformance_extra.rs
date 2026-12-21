@@ -1551,7 +1551,8 @@ fn format_expr(expr: &Expr) -> String {
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => format!("{expr:?}"),
+        | Expr::Limit { .. }
+        | Expr::Program(_) => format!("{expr:?}"),
     }
 }
 
