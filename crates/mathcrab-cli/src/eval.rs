@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use mathcrab_core::{Environment, FormatOptions, Value, format_value};
-use mathcrab_document::{McrabError, RegionKind, Worksheet, read_mcdx_bytes, read_mcrab_path};
+use mathcrab_document::{McrabError, Worksheet, read_mcdx_bytes, read_mcrab_path};
 use mathcrab_parser::parse_statement;
 
 /// Format options matching the app's worksheet settings presentation rules.
@@ -152,25 +152,26 @@ pub(crate) fn evaluate_text(src: &str) -> EvalReport {
     report
 }
 
-/// Evaluate the math regions of a worksheet (`.mcrab` or imported `.mcdx`) in
-/// reading order.
+/// Evaluate the math regions and inline embedded math of a worksheet
+/// (`.mcrab` or imported `.mcdx`) in full evaluation order.
+///
+/// This includes rich text inline embedded math at its exact paragraph/inline
+/// position and math regions nested inside collapsible areas or solve blocks.
 pub(crate) fn evaluate_worksheet(worksheet: &Worksheet) -> EvalReport {
     let mut env = Environment::new();
     let mut report = EvalReport {
         options: worksheet_format_options(worksheet),
         ..EvalReport::default()
     };
-    for region in worksheet.in_reading_order() {
-        let RegionKind::Math(statement) = &region.kind else {
-            continue;
-        };
+    for item in worksheet.evaluation_order_math() {
+        let region = item.region();
         let location = Location::Region {
-            id: region.id,
+            id: item.id(),
             x: region.pos.x,
             y: region.pos.y,
         };
         report.checked += 1;
-        match env.exec(statement) {
+        match env.exec(item.statement()) {
             Ok(value) => report.successes.push(Success { location, value }),
             Err(error) => report.failures.push(Failure {
                 location,

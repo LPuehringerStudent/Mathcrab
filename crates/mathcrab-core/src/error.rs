@@ -64,6 +64,16 @@ pub enum ValueError {
         /// Maximum allowed depth.
         limit: usize,
     },
+    /// A program block exceeded its deterministic execution-step budget.
+    ProgramStepLimitExceeded {
+        /// Maximum number of program steps allowed.
+        limit: usize,
+    },
+    /// `break` or `continue` was used outside a loop.
+    ControlFlowOutsideLoop {
+        /// Control-flow keyword (`"break"` or `"continue"`).
+        keyword: &'static str,
+    },
     /// An arithmetic operation is not defined for affine temperature points.
     InvalidTemperatureOperation,
     /// A temperature point is below absolute zero.
@@ -118,6 +128,12 @@ impl fmt::Display for ValueError {
                     f,
                     "recursion limit of {limit} exceeded while calling {name}"
                 )
+            }
+            Self::ProgramStepLimitExceeded { limit } => {
+                write!(f, "program execution exceeded the maximum of {limit} steps")
+            }
+            Self::ControlFlowOutsideLoop { keyword } => {
+                write!(f, "`{keyword}` can only be used inside a loop")
             }
             Self::InvalidTemperatureOperation => {
                 f.write_str("temperature points do not support this operation")

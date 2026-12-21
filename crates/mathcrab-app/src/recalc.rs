@@ -110,6 +110,15 @@ impl RegionSpec {
         }
     }
 
+    /// Inline embedded math statement inside a rich text region.
+    ///
+    /// The embedded math's stable id shares the worksheet region id space so
+    /// dependency resolution and incremental recalculation track it exactly
+    /// like a top-level math region at its paragraph/inline reading position.
+    pub fn embedded_math(id: RegionId, source: impl Into<String>, statement: Statement) -> Self {
+        Self::math(id, source, statement)
+    }
+
     /// Parse-invalid math region retaining an optional last valid statement.
     pub fn invalid_math(
         id: RegionId,
