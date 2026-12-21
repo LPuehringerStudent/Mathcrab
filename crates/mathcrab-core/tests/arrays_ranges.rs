@@ -354,13 +354,7 @@ fn matrix_multiplication_shapes_and_units() {
         a.checked_mul(&mat_num(3, 1, &[1.0, 2.0, 3.0])),
         Err(ValueError::InvalidArgument(_))
     ));
-    assert!(matches!(
-        col.checked_mul(&col),
-        Err(ValueError::TypeMismatch {
-            expected: "a matrix or scalar for vector multiplication",
-            found: ValueKind::Vector
-        })
-    ));
+    assert_eq!(col.checked_mul(&col).unwrap(), real(14.0));
     assert!(matches!(
         a.checked_div(&b),
         Err(ValueError::TypeMismatch {
@@ -742,20 +736,31 @@ fn ranges_construct_iterate_cap_and_reject_invalid() {
         Ok(real(5040.0))
     );
 
-    // Legacy default step for unitful ranges: one display unit of start
-    // (Mathcad reference requires an explicit step; deferred because CLI and
-    // testkit fixtures outside the owned paths depend on this default).
+    // Unitful range without an explicit second value is rejected (Mathcad
+    // Help `range_operators.html`: "If a range has units associated with it,
+    // you must specify the step size by providing a second value").
     let cm = Expr::Ident("cm".into());
     let cm_expr = |value: f64| Expr::Binary {
         op: BinOp::Mul,
         lhs: Box::new(Expr::Number(value)),
         rhs: Box::new(cm.clone()),
     };
+    assert!(matches!(
+        eval(
+            &env,
+            Expr::Range {
+                start: Box::new(cm_expr(0.0)),
+                next: None,
+                end: Box::new(cm_expr(10.0)),
+            }
+        ),
+        Err(ValueError::InvalidRange(_))
+    ));
     let quantity_range = eval(
         &env,
         Expr::Range {
             start: Box::new(cm_expr(0.0)),
-            next: None,
+            next: Some(Box::new(cm_expr(1.0))),
             end: Box::new(cm_expr(10.0)),
         },
     )
@@ -773,7 +778,7 @@ fn ranges_construct_iterate_cap_and_reject_invalid() {
                 "values",
                 vec![Expr::Range {
                     start: Box::new(cm_expr(0.0)),
-                    next: None,
+                    next: Some(Box::new(cm_expr(1.0))),
                     end: Box::new(cm_expr(10.0)),
                 }],
             )
@@ -790,7 +795,7 @@ fn ranges_construct_iterate_cap_and_reject_invalid() {
             "sum",
             vec![Expr::Range {
                 start: Box::new(cm_expr(0.0)),
-                next: None,
+                next: Some(Box::new(cm_expr(1.0))),
                 end: Box::new(cm_expr(10.0)),
             }],
         ),

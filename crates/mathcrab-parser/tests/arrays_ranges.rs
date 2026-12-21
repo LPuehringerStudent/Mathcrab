@@ -54,9 +54,18 @@ fn range_worked_examples() {
         formatted("r := 0, 2 .. 10\nvalues(r) ="),
         "[0, 2, 4, 6, 8, 10]"
     );
-    assert_eq!(formatted("q := 0 cm..10 cm"), "0, 1 .. 10 cm");
-    assert_eq!(formatted("q := 0 cm..10 cm\nlength(q) ="), "11");
-    assert_eq!(formatted("q := 0 cm..10 cm\nvalues(q)[2] ="), "2 cm");
+    assert_eq!(
+        run_lines(&["q := 0 cm..10 cm"]),
+        Err(ValueError::InvalidRange(
+            "a range with units requires an explicit step".into()
+        ))
+    );
+    assert_eq!(formatted("q := 0 cm, 1 cm .. 10 cm"), "0, 1 .. 10 cm");
+    assert_eq!(formatted("q := 0 cm, 1 cm .. 10 cm\nlength(q) ="), "11");
+    assert_eq!(
+        formatted("q := 0 cm, 1 cm .. 10 cm\nvalues(q)[2] ="),
+        "2 cm"
+    );
     assert_eq!(
         run_lines(&["bad := 0, 0 .. 5"]),
         Err(ValueError::InvalidRange("step must be non-zero".into()))
@@ -69,7 +78,7 @@ fn range_worked_examples() {
     );
     assert_eq!(formatted("sum(0, 2..10) ="), "30");
     assert_eq!(formatted("product(1, 2..7) ="), "5040");
-    assert_eq!(formatted("sum(0 cm..10 cm) ="), "55 cm");
+    assert_eq!(formatted("sum(0 cm, 1 cm..10 cm) ="), "55 cm");
 }
 
 #[test]
@@ -121,13 +130,7 @@ fn arrays_with_units_and_temperatures() {
         formatted("[1 m, 2 m; 3 m, 4 m] * [1, 2; 3, 4] ="),
         "[7 m, 10 m; 15 m, 22 m]"
     );
-    assert_eq!(
-        run_lines(&["[1 m, 2 m] * [3 s, 4 s] ="]),
-        Err(ValueError::TypeMismatch {
-            expected: "a matrix or scalar for vector multiplication",
-            found: mathcrab_core::ValueKind::Vector
-        })
-    );
+    assert_eq!(formatted("[1 m, 2 m] * [3 s, 4 s] ="), "11 m·s");
     assert_eq!(formatted("dot([1 m, 2 m], [3 s, 4 s]) ="), "11 m·s");
     assert_eq!(formatted("[20 °C, 30 °C] ="), "[20 °C, 30 °C]");
     assert_eq!(formatted("[20 °C, 30 °C] + [5 K, 0 K] ="), "[25 °C, 30 °C]");
@@ -139,13 +142,7 @@ fn arrays_with_units_and_temperatures() {
         run_lines(&["[1 m, 2 s] + [1 s, 2 s] ="]),
         Err(ValueError::DimensionMismatch)
     );
-    assert_eq!(
-        run_lines(&["[1, 2] * [3, 4] ="]),
-        Err(ValueError::TypeMismatch {
-            expected: "a matrix or scalar for vector multiplication",
-            found: mathcrab_core::ValueKind::Vector
-        })
-    );
+    assert_eq!(formatted("[1, 2] * [3, 4] ="), "11");
     assert_eq!(
         run_lines(&["[1, 2] ^ 2 ="]),
         Err(ValueError::TypeMismatch {

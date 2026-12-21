@@ -36,10 +36,11 @@ fn greek_constants_and_delta_units_parse_and_evaluate() {
 }
 
 #[test]
-fn unitful_ranges_with_explicit_step_through_parser() {
-    // Mathcad reference requires an explicit step for unitful ranges; the
-    // enforcement fix is deferred because CLI/testkit fixtures outside the
-    // owned paths still rely on the default step, but explicit steps must work.
+fn unitful_ranges_require_explicit_step_through_parser() {
+    assert!(matches!(
+        run("q := 0 cm..10 cm"),
+        Err(ValueError::InvalidRange(_))
+    ));
     assert_eq!(formatted("q := 0 cm, 2 cm..10 cm"), "0, 2 .. 10 cm");
     assert_eq!(formatted("q := 0 cm, 2 cm..10 cm\nlength(q) ="), "6");
 }

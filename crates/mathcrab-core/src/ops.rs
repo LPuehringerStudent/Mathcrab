@@ -514,10 +514,7 @@ impl Value {
             (Value::Matrix(a), Value::Matrix(b)) => matrix_product(a, b).map(Value::Matrix),
             (Value::Matrix(a), Value::Vector(b)) => matrix_vector_product(a, b),
             (Value::Vector(a), Value::Matrix(b)) => vector_matrix_product(a, b),
-            (Value::Vector(_), Value::Vector(_)) => Err(type_mismatch(
-                "a matrix or scalar for vector multiplication",
-                ValueKind::Vector,
-            )),
+            (Value::Vector(a), Value::Vector(b)) => vector_dot(a, b),
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::DimensionMismatch),
             (a, b) => Err(type_mismatch(
                 "a number or quantity",

@@ -287,12 +287,10 @@ fn atan2_uses_x_then_y_order_and_rejects_origin() {
         eval(call("atan2", vec![num(-1.0), num(1.0)])).unwrap(),
         real(3.0 * PI / 4.0)
     );
-    // NOTE: reference makes atan2(0, 0) undefined; deferred because the
-    // testkit worksheet generator outside owned paths emits it as valid.
-    assert_eq!(
-        eval(call("atan2", vec![num(0.0), num(0.0)])).unwrap(),
-        real(0.0)
-    );
+    assert!(matches!(
+        eval(call("atan2", vec![num(0.0), num(0.0)])),
+        Err(ValueError::InvalidArgument(_))
+    ));
     // Compatible units still work, now with x first and y second.
     assert_eq!(
         eval(call(
@@ -399,15 +397,9 @@ fn scalar_broadcasts_over_arrays_for_add_sub_div_and_vector_dot_product() {
     // Vector * vector is the Mathcad dot product conjugating the second vector.
     let lhs = Expr::Vector(vec![complex_expr(1.0, 2.0), num(3.0)]);
     let rhs = Expr::Vector(vec![complex_expr(4.0, -1.0), num(2.0)]);
-    // Vector * vector remains rejected pending a testkit harness update outside
-    // the owned paths; `dot` is the supported dot product and conjugates the
-    // second vector per Mathcad reference help.
     assert_eq!(
-        eval(binary(BinOp::Mul, lhs.clone(), rhs.clone())),
-        Err(ValueError::TypeMismatch {
-            expected: "a matrix or scalar for vector multiplication",
-            found: mathcrab_core::ValueKind::Vector,
-        })
+        eval(binary(BinOp::Mul, lhs.clone(), rhs.clone())).unwrap(),
+        complex(8.0, 9.0)
     );
     assert_eq!(
         eval(call("dot", vec![lhs, rhs])).unwrap(),

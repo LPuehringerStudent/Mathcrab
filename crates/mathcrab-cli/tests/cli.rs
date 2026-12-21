@@ -694,7 +694,8 @@ fn evaluates_vectors_matrices_and_ranges() {
         ("values(0, 2..10)", "[0, 2, 4, 6, 8, 10]"),
         ("sum(0, 2..10)", "30"),
         ("product(1, 2..7)", "5040"),
-        ("0 cm..10 cm", "0, 1 .. 10 cm"),
+        ("0 cm, 1 cm .. 10 cm", "0, 1 .. 10 cm"),
+        ("[1, 2] * [3, 4]", "11"),
         ("[1 m, 25 cm]", "[1 m, 25 cm]"),
         ("[20 °C, 30 °C] + [5 K, 0 K]", "[25 °C, 30 °C]"),
     ];
@@ -732,8 +733,8 @@ fn evaluates_vectors_matrices_and_ranges() {
             "line 1: range exceeds maximum length of 1000000\n",
         ),
         (
-            "[1, 2] * [3, 4]",
-            "line 1: expected a matrix or scalar for vector multiplication, found a vector\n",
+            "[1, 2] * [3, 4, 5]",
+            "line 1: invalid function argument: dot product requires equal vector lengths, got 2 and 3\n",
         ),
     ] {
         let out = mathcrab(&["-e", expr]);

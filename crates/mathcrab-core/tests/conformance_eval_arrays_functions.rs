@@ -1952,8 +1952,10 @@ fn builtins_atan2_mod_min_max_real_units_and_errors() {
         "atan2(-1, 1)",
     );
     assert_eq!(
-        eval_top(call("atan2", vec![num(0.0), num(0.0)])).unwrap(),
-        real(0.0)
+        eval_top(call("atan2", vec![num(0.0), num(0.0)])),
+        Err(ValueError::InvalidArgument(
+            "atan2(0, 0) is undefined".into()
+        ))
     );
     assert_real_close(
         &eval_top(call(
@@ -2885,15 +2887,24 @@ fn ranges_default_vs_explicit_step_units_display_and_direction() {
         Value::vector(vec![real(10.0), real(7.0), real(4.0), real(1.0)]).unwrap()
     );
 
-    // Unitful range with display (km -> default step 1000 m).
+    // Unitful range without an explicit step is rejected (Mathcad reference
+    // range_operators help), whether or not a display unit is present.
+    assert!(matches!(
+        env.eval(&range_expr(qty_expr(0.0, "km"), None, qty_expr(3.0, "km"))),
+        Err(ValueError::InvalidRange(_))
+    ));
     let km_range = env
-        .eval(&range_expr(qty_expr(0.0, "km"), None, qty_expr(3.0, "km")))
+        .eval(&range_expr(
+            qty_expr(0.0, "km"),
+            Some(qty_expr(1.0, "km")),
+            qty_expr(3.0, "km"),
+        ))
         .unwrap();
     let Value::Range(kr) = &km_range else {
         panic!("expected range");
     };
     assert_eq!(kr.len(), 4);
-    assert_f64_close(kr.step, 1000.0, TOL, "1 km default step");
+    assert_f64_close(kr.step, 1000.0, TOL, "1 km explicit step");
     assert_eq!(kr.display.as_deref(), Some("km"));
     assert_qty_real_close(
         &kr.element(2).unwrap(),
@@ -2903,22 +2914,35 @@ fn ranges_default_vs_explicit_step_units_display_and_direction() {
         "km range element 2",
     );
 
-    // Unitful range WITHOUT display falls back to 1 SI base unit.
+    // Unitful range WITHOUT display likewise requires an explicit step.
     let area_0 = binary(BinOp::Mul, qty_expr(0.0, "m"), qty_expr(1.0, "s"));
+    let area_1 = binary(BinOp::Mul, qty_expr(1.0, "m"), qty_expr(1.0, "s"));
     let area_3 = binary(BinOp::Mul, qty_expr(3.0, "m"), qty_expr(1.0, "s"));
-    let si_range = env.eval(&range_expr(area_0, None, area_3)).unwrap();
+    assert!(matches!(
+        env.eval(&range_expr(area_0.clone(), None, area_3.clone())),
+        Err(ValueError::InvalidRange(_))
+    ));
+    let si_range = env.eval(&range_expr(area_0, Some(area_1), area_3)).unwrap();
     let Value::Range(sr) = &si_range else {
         panic!("expected range");
     };
     assert_eq!(sr.len(), 4);
-    assert_f64_close(sr.step, 1.0, TOL, "SI default step");
+    assert_f64_close(sr.step, 1.0, TOL, "SI explicit step");
     assert_eq!(sr.display, None);
 
-    // Linear Kelvin range is valid; affine °C in any endpoint is rejected.
+    // Linear Kelvin range needs an explicit step; affine °C in any endpoint is rejected.
+    assert!(matches!(
+        env.eval(&range_expr(
+            qty_expr(273.15, "K"),
+            None,
+            qty_expr(275.15, "K")
+        )),
+        Err(ValueError::InvalidRange(_))
+    ));
     let k_range = env
         .eval(&range_expr(
             qty_expr(273.15, "K"),
-            None,
+            Some(qty_expr(274.15, "K")),
             qty_expr(275.15, "K"),
         ))
         .unwrap();
@@ -2927,7 +2951,7 @@ fn ranges_default_vs_explicit_step_units_display_and_direction() {
             "length",
             vec![range_expr(
                 qty_expr(273.15, "K"),
-                None,
+                Some(qty_expr(274.15, "K")),
                 qty_expr(275.15, "K")
             )]
         ))
@@ -3252,7 +3276,11 @@ fn array_and_range_builtins_gaps_units_complex_and_overflow() {
     assert_eq!(
         env.eval(&call(
             "product",
-            vec![range_expr(qty_expr(1.0, "m"), None, qty_expr(200.0, "m"))]
+            vec![range_expr(
+                qty_expr(1.0, "m"),
+                Some(qty_expr(2.0, "m")),
+                qty_expr(200.0, "m")
+            )]
         )),
         Err(ValueError::DimensionOverflow)
     );
