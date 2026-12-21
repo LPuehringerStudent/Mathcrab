@@ -7,6 +7,7 @@
 //! `convert` integrity, hostile inputs, and deep recursion on the 16 MiB stack.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
