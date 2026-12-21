@@ -1,10 +1,11 @@
 //! Pure-Rust bounded symbolic algebra engine for Mathcrab.
 //!
-//! The crate implements RFC 0004 work packages `WP-S0` (canonical boundary)
-//! and `WP-S1` (polynomial core and algebraic keywords). It depends only on
-//! `mathcrab-units`, contains no `unsafe`, has no global mutable state and is
-//! deterministic: canonical expressions use total ordering, sorted maps and
-//! bounded budgets.
+//! The crate implements RFC 0004 work packages `WP-S0` (canonical boundary),
+//! `WP-S1` (polynomial core and algebraic keywords) and `WP-S2` (symbolic
+//! calculus, series, limits, solving, rewrites and integral transforms). It
+//! depends only on `mathcrab-units`, contains no `unsafe`, has no global
+//! mutable state and is deterministic: canonical expressions use total
+//! ordering, sorted maps and bounded budgets.
 //!
 //! # Example
 //!
@@ -17,11 +18,13 @@
 //! assert_eq!(result.as_expr().map(ToString::to_string), Some("3/10".into()));
 //! ```
 //!
-//! # Algebraic keywords
+//! # Symbolic keywords
 //!
 //! [`SymbolicContext`] exposes `simplify` / `simplify_max`, `expand`, `factor`,
 //! `collect`, `coeffs`, `substitute`, `parfrac`, `combine`, `float`, `explicit`
-//! and `assume`. Canonical text round-trips through
+//! and `assume`, plus symbolic `differentiate`, `integrate`, `series`, `limit`,
+//! `solve` / `solve_system`, `rewrite`, `continued_fraction` and `transform`
+//! (Laplace, Fourier and Z families). Canonical text round-trips through
 //! [`parse_symbolic`] / [`render_canonical`] and commands round-trip through
 //! [`parse_command`] / [`render_command`].
 
@@ -29,6 +32,7 @@
 #![deny(missing_docs)]
 
 pub mod assume;
+pub mod calculus;
 pub mod canonical;
 pub mod command;
 pub mod context;
@@ -36,17 +40,23 @@ pub mod error;
 pub mod exact;
 pub mod expr;
 pub mod keywords;
+pub mod limits;
 pub mod numeric;
 pub mod parse;
 pub mod poly;
 pub mod render;
 pub mod rewrite;
+pub mod series;
+pub mod solve;
+pub mod transform;
 pub mod units_bridge;
+mod util;
 
 pub use assume::{
     AssumptionPredicate, AssumptionSet, Condition, Domain, Sign, SymbolAssumptions,
     parse_assumption_predicate, parse_assumption_predicates,
 };
+pub use calculus::CalculusResult;
 pub use canonical::{normalize, normalize_with_budget};
 pub use command::{
     CombineKind, CommandResult, ExplicitResult, ExplicitStep, LimitDirection, LimitResult,
@@ -71,6 +81,8 @@ pub use render::{
     combine_modifier_name, constant_name, render_canonical, render_command, render_expr_string,
 };
 pub use rewrite::{RewriteResult, RewriteRule, RuleContext};
+pub use solve::{SolveModifier, SolveSystemResult};
+pub use transform::{RewriteTarget, TransformKind};
 pub use units_bridge::{
     format_dimension_unit, parse_unit_literal, unit_dimension, unit_limit_observed,
 };
