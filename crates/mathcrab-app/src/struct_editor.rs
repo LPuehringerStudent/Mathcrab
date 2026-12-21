@@ -485,7 +485,8 @@ impl MathEditNode {
             | Expr::Summation { .. }
             | Expr::Product { .. }
             | Expr::Gradient { .. }
-            | Expr::Limit { .. } => Self::Token(mathcrab_render::to_text(expr)),
+            | Expr::Limit { .. }
+            | Expr::Program(_) => Self::Token(mathcrab_render::to_text(expr)),
         }
     }
 
