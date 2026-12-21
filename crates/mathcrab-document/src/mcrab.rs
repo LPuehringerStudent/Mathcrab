@@ -20,8 +20,10 @@
 //!   when at its default/absent), `kind`, then the kind payload (`statement`
 //!   for math, `text` for text, `collapsed`/`height`/`locked`/`children` for
 //!   areas, `source`/`display_*` for images, `columns`/`rows` for tables,
-//!   `children` for solve blocks, `path` for includes; page breaks have no
-//!   payload).
+//!   `children` for solve blocks, `path` for includes, and the full plot model
+//!   (`plot_kind`, `title`, `x_expression`, axis styles/limits, traces,
+//!   markers, gridlines, background, legend and inline axis expressions) for
+//!   `plot`; page breaks have no payload).
 //! - `settings` always emits the legacy v0 `unit_system`, `show_units`, and
 //!   `precision` fields. Optional `calculation`, `result_format`, and
 //!   `page_presentation` objects carry [`CalculationSettings`],
@@ -100,6 +102,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement, is_valid_identifier};
+use mathcrab_plot::{
+    AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, GridSpec, LegendPosition, LegendSpec,
+    LineStyle, MarkerOrientation, MarkerSpec, Plot, PlotKind, SymbolKind, TraceDomain, TraceSpec,
+    TraceStyle,
+};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
@@ -111,8 +118,8 @@ use crate::settings::{
 use crate::{
     Area, GridSize, HeaderFooterField, HeaderFooterItem, HeaderFooterSet, ImageContent,
     ImageFormat, ImageSource, IncludeWorksheet, Metadata, Page, PagePresentation, PageViewMode,
-    Position, Region, RegionKind, Settings, Size, SolveBlock, SolveBlockChild, SolveBlockRole,
-    TableColumn, TableData, UnitSystem, Worksheet,
+    PlotAxisExpressions, PlotRegion, Position, Region, RegionKind, Settings, Size, SolveBlock,
+    SolveBlockChild, SolveBlockRole, TableColumn, TableData, UnitSystem, Worksheet,
 };
 
 /// Literal value of the top-level `format` field.
@@ -174,6 +181,18 @@ pub const MAX_HEADER_FOOTER_ITEMS: usize = 1024;
 
 /// Maximum UTF-8 byte length of one header/footer text item.
 pub const MAX_HEADER_FOOTER_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of traces stored in one plot region.
+pub const MAX_PLOT_TRACES: usize = 128;
+
+/// Maximum number of marker lines stored in one plot region.
+pub const MAX_PLOT_MARKERS: usize = 256;
+
+/// Maximum number of axes in each plot axis family (primary + secondary).
+pub const MAX_PLOT_AXES: usize = 2;
+
+/// Maximum UTF-8 byte length of one plot string (title, expression, label, unit).
+pub const MAX_PLOT_STRING_BYTES: usize = 64 * 1024;
 
 /// Maximum supported starting page number.
 pub const MAX_PAGE_NUMBER: u32 = 1_000_000;
@@ -2584,6 +2603,28 @@ fn parse_region_body(
                 RegionKind::Include(IncludeWorksheet { path: reference }),
             )
         }
+        "plot" => {
+            let plot = parse_plot_region(object, path)?;
+            validate_plot_region(&plot, path)?;
+            (
+                &[
+                    "plot_kind",
+                    "title",
+                    "x_expression",
+                    "show_axis_expressions",
+                    "equal_scale",
+                    "axis_expressions",
+                    "x_axes",
+                    "y_axes",
+                    "traces",
+                    "markers",
+                    "gridlines",
+                    "background",
+                    "legend",
+                ][..],
+                RegionKind::Plot(plot),
+            )
+        }
         other => {
             return Err(unsupported_feature(
                 kind_path,
@@ -2602,6 +2643,855 @@ fn parse_region_body(
         display_unit,
         result_format,
     })
+}
+
+fn parse_plot_region(object: &Map<String, Value>, path: &str) -> Result<PlotRegion, McrabError> {
+    let plot_kind = match require_string(object, "plot_kind", path)? {
+        "xy" => PlotKind::Xy,
+        "polar" => PlotKind::Polar,
+        other => {
+            return Err(validation(
+                child_path(path, "plot_kind"),
+                format!("unknown plot kind {other:?}"),
+            ));
+        }
+    };
+    let title = parse_plot_optional_string(object, "title", path)?.unwrap_or_default();
+    let x_expression = parse_plot_optional_string(object, "x_expression", path)?;
+    let show_axis_expressions =
+        optional_bool(object, "show_axis_expressions", path)?.unwrap_or(true);
+    let equal_scale = optional_bool(object, "equal_scale", path)?.unwrap_or(false);
+    let axis_expressions = match object.get("axis_expressions") {
+        Some(value) => parse_plot_axis_expressions(value, &child_path(path, "axis_expressions"))?,
+        None => PlotAxisExpressions::default(),
+    };
+    let x_axes = parse_plot_axes(
+        require_field(object, "x_axes", path)?,
+        &child_path(path, "x_axes"),
+    )?;
+    let y_axes = parse_plot_axes(
+        require_field(object, "y_axes", path)?,
+        &child_path(path, "y_axes"),
+    )?;
+    let traces = parse_plot_traces(
+        require_field(object, "traces", path)?,
+        &child_path(path, "traces"),
+    )?;
+    let markers = match object.get("markers") {
+        Some(value) => parse_plot_markers(value, &child_path(path, "markers"))?,
+        None => Vec::new(),
+    };
+    let gridlines = match object.get("gridlines") {
+        Some(value) => parse_plot_gridlines(value, &child_path(path, "gridlines"))?,
+        None => GridSpec::default(),
+    };
+    let background = match object.get("background") {
+        Some(value) => parse_plot_background(value, &child_path(path, "background"))?,
+        None => BackgroundSpec::default(),
+    };
+    let legend = match object.get("legend") {
+        Some(value) => parse_plot_legend(value, &child_path(path, "legend"))?,
+        None => LegendSpec::default(),
+    };
+    Ok(PlotRegion {
+        plot: Plot {
+            kind: plot_kind,
+            title,
+            x_axes,
+            y_axes,
+            traces,
+            markers,
+            gridlines,
+            background,
+            legend,
+        },
+        x_expression,
+        show_axis_expressions,
+        equal_scale,
+        axis_expressions,
+    })
+}
+
+fn parse_plot_optional_string(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<String>, McrabError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(validation(
+            child_path(path, key),
+            "expected a string or null",
+        )),
+    }
+}
+
+fn parse_plot_optional_f64(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<f64>, McrabError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let field_path = child_path(path, key);
+            let number = value
+                .as_f64()
+                .ok_or_else(|| validation(&field_path, "expected a JSON number or null"))?;
+            if !number.is_finite() {
+                return Err(validation(field_path, "expected a finite number"));
+            }
+            Ok(Some(number))
+        }
+    }
+}
+
+fn parse_plot_axis_expressions(
+    value: &Value,
+    path: &str,
+) -> Result<PlotAxisExpressions, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "x_min",
+            "x_max",
+            "x_tick_step",
+            "y_min",
+            "y_max",
+            "y_tick_step",
+        ],
+        path,
+    )?;
+    Ok(PlotAxisExpressions {
+        x_min: parse_plot_optional_string(object, "x_min", path)?,
+        x_max: parse_plot_optional_string(object, "x_max", path)?,
+        x_tick_step: parse_plot_optional_string(object, "x_tick_step", path)?,
+        y_min: parse_plot_optional_string(object, "y_min", path)?,
+        y_max: parse_plot_optional_string(object, "y_max", path)?,
+        y_tick_step: parse_plot_optional_string(object, "y_tick_step", path)?,
+    })
+}
+
+fn parse_plot_axes(value: &Value, path: &str) -> Result<Vec<AxisSpec>, McrabError> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| validation(path, "expected an array of axes"))?;
+    if array.len() > MAX_PLOT_AXES {
+        return Err(validation(
+            path,
+            format!("axis count {} exceeds maximum {MAX_PLOT_AXES}", array.len()),
+        ));
+    }
+    let mut axes = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        axes.push(parse_plot_axis(item, &index_path(path, index))?);
+    }
+    Ok(axes)
+}
+
+fn parse_plot_axis(value: &Value, path: &str) -> Result<AxisSpec, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "min",
+            "max",
+            "tick_step",
+            "scale",
+            "unit",
+            "label",
+            "axis_style",
+        ],
+        path,
+    )?;
+    let scale = match object.get("scale") {
+        None | Some(Value::Null) => AxisScale::Linear,
+        Some(Value::String(token)) => match token.as_str() {
+            "linear" => AxisScale::Linear,
+            "log10" => AxisScale::Log10,
+            other => {
+                return Err(validation(
+                    child_path(path, "scale"),
+                    format!("unknown axis scale {other:?}"),
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(validation(child_path(path, "scale"), "expected a string"));
+        }
+    };
+    let axis_style = match object.get("axis_style") {
+        None | Some(Value::Null) => AxisStyle::Boxed,
+        Some(Value::String(token)) => match token.as_str() {
+            "boxed" => AxisStyle::Boxed,
+            "crossed" => AxisStyle::Crossed,
+            "zero_axes" => AxisStyle::ZeroAxes,
+            other => {
+                return Err(validation(
+                    child_path(path, "axis_style"),
+                    format!("unknown axis style {other:?}"),
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "axis_style"),
+                "expected a string",
+            ));
+        }
+    };
+    Ok(AxisSpec {
+        min: parse_plot_optional_f64(object, "min", path)?,
+        max: parse_plot_optional_f64(object, "max", path)?,
+        tick_step: parse_plot_optional_f64(object, "tick_step", path)?,
+        scale,
+        unit: parse_plot_optional_string(object, "unit", path)?,
+        label: parse_plot_optional_string(object, "label", path)?,
+        axis_style,
+    })
+}
+
+fn parse_plot_color(value: &Value, path: &str) -> Result<Color, McrabError> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| validation(path, "expected an RGBA array of four integers"))?;
+    if array.len() != 4 {
+        return Err(validation(path, "expected an RGBA array of four integers"));
+    }
+    let mut channels = [0u8; 4];
+    for (index, item) in array.iter().enumerate() {
+        let channel = item.as_u64().ok_or_else(|| {
+            validation(
+                index_path(path, index),
+                "expected an integer between 0 and 255",
+            )
+        })?;
+        if channel > 255 {
+            return Err(validation(
+                index_path(path, index),
+                "expected an integer between 0 and 255",
+            ));
+        }
+        channels[index] = channel as u8;
+    }
+    Ok(Color::rgba(
+        channels[0],
+        channels[1],
+        channels[2],
+        channels[3],
+    ))
+}
+
+fn parse_plot_line_style(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+    default: LineStyle,
+) -> Result<LineStyle, McrabError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::String(token)) => match token.as_str() {
+            "solid" => Ok(LineStyle::Solid),
+            "dashed" => Ok(LineStyle::Dashed),
+            "dotted" => Ok(LineStyle::Dotted),
+            "dash_dot" => Ok(LineStyle::DashDot),
+            other => Err(validation(
+                child_path(path, key),
+                format!("unknown line style {other:?}"),
+            )),
+        },
+        Some(_) => Err(validation(child_path(path, key), "expected a string")),
+    }
+}
+
+fn parse_plot_traces(value: &Value, path: &str) -> Result<Vec<TraceSpec>, McrabError> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| validation(path, "expected an array of traces"))?;
+    if array.len() > MAX_PLOT_TRACES {
+        return Err(validation(
+            path,
+            format!(
+                "trace count {} exceeds maximum {MAX_PLOT_TRACES}",
+                array.len()
+            ),
+        ));
+    }
+    let mut traces = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        traces.push(parse_plot_trace(item, &index_path(path, index))?);
+    }
+    Ok(traces)
+}
+
+fn parse_plot_trace(value: &Value, path: &str) -> Result<TraceSpec, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "name",
+            "x_expr",
+            "y_expr",
+            "r_expr",
+            "theta_expr",
+            "style",
+            "line_style",
+            "thickness",
+            "symbol",
+            "symbol_size",
+            "color",
+            "x_axis",
+            "y_axis",
+            "parameter",
+            "domain",
+        ],
+        path,
+    )?;
+    let style = match object.get("style") {
+        None | Some(Value::Null) => TraceStyle::Lines,
+        Some(Value::String(token)) => match token.as_str() {
+            "lines" => TraceStyle::Lines,
+            "points" => TraceStyle::Points,
+            "lines_and_points" => TraceStyle::LinesAndPoints,
+            "stem" => TraceStyle::Stem,
+            "bar" => TraceStyle::Bar,
+            "step" => TraceStyle::Step,
+            other => {
+                return Err(validation(
+                    child_path(path, "style"),
+                    format!("unknown trace style {other:?}"),
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(validation(child_path(path, "style"), "expected a string"));
+        }
+    };
+    let symbol = match object.get("symbol") {
+        None | Some(Value::Null) => SymbolKind::Circle,
+        Some(Value::String(token)) => match token.as_str() {
+            "circle" => SymbolKind::Circle,
+            "square" => SymbolKind::Square,
+            "diamond" => SymbolKind::Diamond,
+            "cross" => SymbolKind::Cross,
+            "plus" => SymbolKind::Plus,
+            "triangle" => SymbolKind::Triangle,
+            other => {
+                return Err(validation(
+                    child_path(path, "symbol"),
+                    format!("unknown trace symbol {other:?}"),
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(validation(child_path(path, "symbol"), "expected a string"));
+        }
+    };
+    let color = match object.get("color") {
+        None | Some(Value::Null) => Color::BLUE,
+        Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
+    };
+    let x_axis = parse_plot_optional_usize(object, "x_axis", path)?.unwrap_or(0);
+    let y_axis = parse_plot_optional_usize(object, "y_axis", path)?.unwrap_or(0);
+    let domain = match object.get("domain") {
+        None | Some(Value::Null) => TraceDomain::Auto,
+        Some(value) => parse_plot_domain(value, &child_path(path, "domain"))?,
+    };
+    Ok(TraceSpec {
+        name: parse_plot_optional_string(object, "name", path)?,
+        x_expr: parse_plot_optional_string(object, "x_expr", path)?,
+        y_expr: parse_plot_optional_string(object, "y_expr", path)?,
+        r_expr: parse_plot_optional_string(object, "r_expr", path)?,
+        theta_expr: parse_plot_optional_string(object, "theta_expr", path)?,
+        style,
+        line_style: parse_plot_line_style(object, "line_style", path, LineStyle::Solid)?,
+        thickness: parse_plot_optional_f64(object, "thickness", path)?.unwrap_or(1.0),
+        symbol,
+        symbol_size: parse_plot_optional_f64(object, "symbol_size", path)?.unwrap_or(3.0),
+        color,
+        x_axis,
+        y_axis,
+        parameter: parse_plot_optional_string(object, "parameter", path)?,
+        domain,
+    })
+}
+
+fn parse_plot_optional_usize(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<usize>, McrabError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let field_path = child_path(path, key);
+            let number = value
+                .as_u64()
+                .ok_or_else(|| validation(&field_path, "expected a non-negative integer"))?;
+            let value = usize::try_from(number)
+                .map_err(|_| validation(&field_path, "integer does not fit in usize"))?;
+            Ok(Some(value))
+        }
+    }
+}
+
+fn parse_plot_domain(value: &Value, path: &str) -> Result<TraceDomain, McrabError> {
+    match value {
+        Value::Null => Ok(TraceDomain::Auto),
+        Value::String(token) if token == "auto" => Ok(TraceDomain::Auto),
+        Value::Object(object) => {
+            let kind = require_string(object, "kind", path)?;
+            match kind {
+                "range" => {
+                    check_unknown_fields(object, &["kind", "min", "max"], path)?;
+                    Ok(TraceDomain::Range {
+                        min: require_f64(object, "min", path)?,
+                        max: require_f64(object, "max", path)?,
+                    })
+                }
+                "parameter" => {
+                    check_unknown_fields(object, &["kind", "name", "min", "max"], path)?;
+                    Ok(TraceDomain::Parameter {
+                        name: require_string(object, "name", path)?.to_string(),
+                        min: require_f64(object, "min", path)?,
+                        max: require_f64(object, "max", path)?,
+                    })
+                }
+                other => Err(validation(
+                    child_path(path, "kind"),
+                    format!("unknown trace domain kind {other:?}"),
+                )),
+            }
+        }
+        _ => Err(validation(
+            path,
+            "expected \"auto\" or a trace domain object",
+        )),
+    }
+}
+
+fn parse_plot_markers(value: &Value, path: &str) -> Result<Vec<MarkerSpec>, McrabError> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| validation(path, "expected an array of markers"))?;
+    if array.len() > MAX_PLOT_MARKERS {
+        return Err(validation(
+            path,
+            format!(
+                "marker count {} exceeds maximum {MAX_PLOT_MARKERS}",
+                array.len()
+            ),
+        ));
+    }
+    let mut markers = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        markers.push(parse_plot_marker(item, &index_path(path, index))?);
+    }
+    Ok(markers)
+}
+
+fn parse_plot_marker(value: &Value, path: &str) -> Result<MarkerSpec, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "orientation",
+            "value",
+            "axis",
+            "unit",
+            "label",
+            "color",
+            "line_style",
+            "thickness",
+        ],
+        path,
+    )?;
+    let orientation = match require_string(object, "orientation", path)? {
+        "horizontal" => MarkerOrientation::Horizontal,
+        "vertical" => MarkerOrientation::Vertical,
+        other => {
+            return Err(validation(
+                child_path(path, "orientation"),
+                format!("unknown marker orientation {other:?}"),
+            ));
+        }
+    };
+    let color = match object.get("color") {
+        None | Some(Value::Null) => Color::DARK_GRAY,
+        Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
+    };
+    Ok(MarkerSpec {
+        orientation,
+        value: require_f64(object, "value", path)?,
+        axis: parse_plot_optional_usize(object, "axis", path)?.unwrap_or(0),
+        unit: parse_plot_optional_string(object, "unit", path)?,
+        label: parse_plot_optional_string(object, "label", path)?,
+        color,
+        line_style: parse_plot_line_style(object, "line_style", path, LineStyle::Dashed)?,
+        thickness: parse_plot_optional_f64(object, "thickness", path)?.unwrap_or(1.0),
+    })
+}
+
+fn parse_plot_gridlines(value: &Value, path: &str) -> Result<GridSpec, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &["x", "y", "color", "thickness", "line_style"],
+        path,
+    )?;
+    let defaults = GridSpec::default();
+    Ok(GridSpec {
+        x: optional_bool(object, "x", path)?.unwrap_or(defaults.x),
+        y: optional_bool(object, "y", path)?.unwrap_or(defaults.y),
+        color: match object.get("color") {
+            None | Some(Value::Null) => defaults.color,
+            Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
+        },
+        thickness: parse_plot_optional_f64(object, "thickness", path)?
+            .unwrap_or(defaults.thickness),
+        line_style: parse_plot_line_style(object, "line_style", path, defaults.line_style)?,
+    })
+}
+
+fn parse_plot_background(value: &Value, path: &str) -> Result<BackgroundSpec, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["color"], path)?;
+    let defaults = BackgroundSpec::default();
+    let color = match object.get("color") {
+        None | Some(Value::Null) => defaults.color,
+        Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
+    };
+    Ok(BackgroundSpec { color })
+}
+
+fn parse_plot_legend(value: &Value, path: &str) -> Result<LegendSpec, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "visible",
+            "position",
+            "text_color",
+            "background",
+            "border_color",
+            "font_size",
+        ],
+        path,
+    )?;
+    let defaults = LegendSpec::default();
+    let position = match object.get("position") {
+        None | Some(Value::Null) => defaults.position,
+        Some(Value::String(token)) => match token.as_str() {
+            "top_right" => LegendPosition::TopRight,
+            "top_left" => LegendPosition::TopLeft,
+            "bottom_right" => LegendPosition::BottomRight,
+            "bottom_left" => LegendPosition::BottomLeft,
+            other => {
+                return Err(validation(
+                    child_path(path, "position"),
+                    format!("unknown legend position {other:?}"),
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "position"),
+                "expected a string",
+            ));
+        }
+    };
+    let text_color = match object.get("text_color") {
+        None | Some(Value::Null) => defaults.text_color,
+        Some(value) => parse_plot_color(value, &child_path(path, "text_color"))?,
+    };
+    let background = match object.get("background") {
+        None => defaults.background,
+        Some(Value::Null) => None,
+        Some(value) => Some(parse_plot_color(value, &child_path(path, "background"))?),
+    };
+    let border_color = match object.get("border_color") {
+        None | Some(Value::Null) => defaults.border_color,
+        Some(value) => parse_plot_color(value, &child_path(path, "border_color"))?,
+    };
+    Ok(LegendSpec {
+        visible: optional_bool(object, "visible", path)?.unwrap_or(defaults.visible),
+        position,
+        text_color,
+        background,
+        border_color,
+        font_size: parse_plot_optional_f64(object, "font_size", path)?
+            .unwrap_or(defaults.font_size),
+    })
+}
+
+fn validate_plot_string(value: &str, path: &str) -> Result<(), McrabError> {
+    if value.len() > MAX_PLOT_STRING_BYTES {
+        return Err(validation(
+            path,
+            format!("plot string length exceeds maximum {MAX_PLOT_STRING_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_plot_region(region: &PlotRegion, path: &str) -> Result<(), McrabError> {
+    validate_plot_string(&region.plot.title, &child_path(path, "title"))?;
+    if let Some(expression) = &region.x_expression {
+        validate_plot_string(expression, &child_path(path, "x_expression"))?;
+    }
+    let axis_expressions_path = child_path(path, "axis_expressions");
+    for (key, value) in [
+        ("x_min", &region.axis_expressions.x_min),
+        ("x_max", &region.axis_expressions.x_max),
+        ("x_tick_step", &region.axis_expressions.x_tick_step),
+        ("y_min", &region.axis_expressions.y_min),
+        ("y_max", &region.axis_expressions.y_max),
+        ("y_tick_step", &region.axis_expressions.y_tick_step),
+    ] {
+        if let Some(value) = value {
+            validate_plot_string(value, &child_path(&axis_expressions_path, key))?;
+        }
+    }
+
+    if !(1..=MAX_PLOT_AXES).contains(&region.plot.x_axes.len()) {
+        return Err(validation(
+            child_path(path, "x_axes"),
+            format!(
+                "plot must have between 1 and {MAX_PLOT_AXES} x axes, got {}",
+                region.plot.x_axes.len()
+            ),
+        ));
+    }
+    if !(1..=MAX_PLOT_AXES).contains(&region.plot.y_axes.len()) {
+        return Err(validation(
+            child_path(path, "y_axes"),
+            format!(
+                "plot must have between 1 and {MAX_PLOT_AXES} y axes, got {}",
+                region.plot.y_axes.len()
+            ),
+        ));
+    }
+    for (family, axes) in [
+        ("x_axes", &region.plot.x_axes),
+        ("y_axes", &region.plot.y_axes),
+    ] {
+        let family_path = child_path(path, family);
+        for (index, axis) in axes.iter().enumerate() {
+            validate_plot_axis(axis, &index_path(&family_path, index))?;
+        }
+    }
+
+    if region.plot.traces.len() > MAX_PLOT_TRACES {
+        return Err(validation(
+            child_path(path, "traces"),
+            format!(
+                "trace count {} exceeds maximum {MAX_PLOT_TRACES}",
+                region.plot.traces.len()
+            ),
+        ));
+    }
+    let traces_path = child_path(path, "traces");
+    for (index, trace) in region.plot.traces.iter().enumerate() {
+        let trace_path = index_path(&traces_path, index);
+        for (key, value) in [
+            ("name", &trace.name),
+            ("x_expr", &trace.x_expr),
+            ("y_expr", &trace.y_expr),
+            ("r_expr", &trace.r_expr),
+            ("theta_expr", &trace.theta_expr),
+            ("parameter", &trace.parameter),
+        ] {
+            if let Some(value) = value {
+                validate_plot_string(value, &child_path(&trace_path, key))?;
+            }
+        }
+        if !trace.thickness.is_finite() || trace.thickness <= 0.0 {
+            return Err(validation(
+                child_path(&trace_path, "thickness"),
+                "expected a finite positive number",
+            ));
+        }
+        if !trace.symbol_size.is_finite() || trace.symbol_size <= 0.0 {
+            return Err(validation(
+                child_path(&trace_path, "symbol_size"),
+                "expected a finite positive number",
+            ));
+        }
+        if trace.x_axis >= region.plot.x_axes.len() {
+            return Err(validation(
+                child_path(&trace_path, "x_axis"),
+                format!(
+                    "x axis index {} out of range for {} x axes",
+                    trace.x_axis,
+                    region.plot.x_axes.len()
+                ),
+            ));
+        }
+        if trace.y_axis >= region.plot.y_axes.len() {
+            return Err(validation(
+                child_path(&trace_path, "y_axis"),
+                format!(
+                    "y axis index {} out of range for {} y axes",
+                    trace.y_axis,
+                    region.plot.y_axes.len()
+                ),
+            ));
+        }
+        if region.plot.kind == PlotKind::Polar && (trace.x_axis != 0 || trace.y_axis != 0) {
+            return Err(validation(
+                &trace_path,
+                "polar traces must use primary axes (0, 0)",
+            ));
+        }
+        match &trace.domain {
+            TraceDomain::Auto => {}
+            TraceDomain::Range { min, max } => {
+                if !min.is_finite() || !max.is_finite() {
+                    return Err(validation(
+                        child_path(&trace_path, "domain"),
+                        "expected finite domain bounds",
+                    ));
+                }
+            }
+            TraceDomain::Parameter { name, min, max } => {
+                validate_plot_string(
+                    name,
+                    &child_path(&child_path(&trace_path, "domain"), "name"),
+                )?;
+                if name.trim().is_empty() {
+                    return Err(validation(
+                        child_path(&child_path(&trace_path, "domain"), "name"),
+                        "parameter name must not be empty",
+                    ));
+                }
+                if !min.is_finite() || !max.is_finite() {
+                    return Err(validation(
+                        child_path(&trace_path, "domain"),
+                        "expected finite domain bounds",
+                    ));
+                }
+            }
+        }
+    }
+
+    if region.plot.markers.len() > MAX_PLOT_MARKERS {
+        return Err(validation(
+            child_path(path, "markers"),
+            format!(
+                "marker count {} exceeds maximum {MAX_PLOT_MARKERS}",
+                region.plot.markers.len()
+            ),
+        ));
+    }
+    let markers_path = child_path(path, "markers");
+    for (index, marker) in region.plot.markers.iter().enumerate() {
+        let marker_path = index_path(&markers_path, index);
+        if !marker.value.is_finite() {
+            return Err(validation(
+                child_path(&marker_path, "value"),
+                "expected a finite number",
+            ));
+        }
+        if !marker.thickness.is_finite() || marker.thickness <= 0.0 {
+            return Err(validation(
+                child_path(&marker_path, "thickness"),
+                "expected a finite positive number",
+            ));
+        }
+        if let Some(unit) = &marker.unit {
+            validate_plot_string(unit, &child_path(&marker_path, "unit"))?;
+        }
+        if let Some(label) = &marker.label {
+            validate_plot_string(label, &child_path(&marker_path, "label"))?;
+        }
+        if region.plot.kind == PlotKind::Polar {
+            if marker.axis != 0 {
+                return Err(validation(
+                    child_path(&marker_path, "axis"),
+                    "polar markers must use the primary axis",
+                ));
+            }
+        } else {
+            let limit = match marker.orientation {
+                MarkerOrientation::Horizontal => region.plot.y_axes.len(),
+                MarkerOrientation::Vertical => region.plot.x_axes.len(),
+            };
+            if marker.axis >= limit {
+                return Err(validation(
+                    child_path(&marker_path, "axis"),
+                    format!("marker axis index {} out of range", marker.axis),
+                ));
+            }
+        }
+    }
+
+    if !region.plot.gridlines.thickness.is_finite() || region.plot.gridlines.thickness <= 0.0 {
+        return Err(validation(
+            child_path(&child_path(path, "gridlines"), "thickness"),
+            "expected a finite positive number",
+        ));
+    }
+    if !region.plot.legend.font_size.is_finite() || region.plot.legend.font_size <= 0.0 {
+        return Err(validation(
+            child_path(&child_path(path, "legend"), "font_size"),
+            "expected a finite positive number",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_plot_axis(axis: &AxisSpec, path: &str) -> Result<(), McrabError> {
+    for (key, value) in [("min", axis.min), ("max", axis.max)] {
+        if let Some(value) = value
+            && !value.is_finite()
+        {
+            return Err(validation(
+                child_path(path, key),
+                "expected a finite number",
+            ));
+        }
+    }
+    if let Some(value) = axis.min
+        && axis.scale == AxisScale::Log10
+        && value <= 0.0
+    {
+        return Err(validation(
+            child_path(path, "min"),
+            "logarithmic axis minimum must be positive",
+        ));
+    }
+    if let Some(value) = axis.max
+        && axis.scale == AxisScale::Log10
+        && value <= 0.0
+    {
+        return Err(validation(
+            child_path(path, "max"),
+            "logarithmic axis maximum must be positive",
+        ));
+    }
+    if let Some(step) = axis.tick_step
+        && (!step.is_finite() || step <= 0.0)
+    {
+        return Err(validation(
+            child_path(path, "tick_step"),
+            "expected a finite positive number",
+        ));
+    }
+    if let Some(unit) = &axis.unit {
+        validate_plot_string(unit, &child_path(path, "unit"))?;
+        if unit.trim().is_empty() {
+            return Err(validation(
+                child_path(path, "unit"),
+                "expected a non-empty unit symbol",
+            ));
+        }
+    }
+    if let Some(label) = &axis.label {
+        validate_plot_string(label, &child_path(path, "label"))?;
+    }
+    Ok(())
 }
 
 fn parse_position(value: &Value, path: &str) -> Result<Position, McrabError> {
@@ -3176,6 +4066,7 @@ fn validate_region_model(
         RegionKind::Include(include) => {
             validate_include_data(&include.path, &child_path(path, "path"))?;
         }
+        RegionKind::Plot(plot) => validate_plot_region(plot, path)?,
     }
     Ok(())
 }
@@ -3865,7 +4756,746 @@ impl CanonicalWriter {
                 self.push_json_string(&include.path, &child_path(path, "path"))?;
                 self.out.push('\n');
             }
+            RegionKind::Plot(plot) => {
+                self.out.push_str("\"plot\",\n");
+                self.write_plot_region_fields(plot, field_indent, json_depth + 1, path)?;
+                self.out.push('\n');
+            }
         }
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_plot_string_field(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        key: &str,
+        value: &str,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.push_json_string(key, path)?;
+        self.out.push_str(": ");
+        self.push_json_string(value, path)?;
+        Ok(())
+    }
+
+    fn write_plot_optional_string_field(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        key: &str,
+        value: Option<&str>,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.push_json_string(key, path)?;
+        self.out.push_str(": ");
+        match value {
+            Some(value) => self.push_json_string(value, path)?,
+            None => self.out.push_str("null"),
+        }
+        Ok(())
+    }
+
+    fn write_plot_f64_field(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        key: &str,
+        value: f64,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.push_json_string(key, path)?;
+        self.out.push_str(": ");
+        self.push_f64(value, path)
+    }
+
+    fn write_plot_optional_f64_field(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        key: &str,
+        value: Option<f64>,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.push_json_string(key, path)?;
+        self.out.push_str(": ");
+        match value {
+            Some(value) => self.push_f64(value, path)?,
+            None => self.out.push_str("null"),
+        }
+        Ok(())
+    }
+
+    fn write_plot_bool_field(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        key: &str,
+        value: bool,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.push_json_string(key, path)?;
+        self.out.push_str(": ");
+        self.push_bool(value);
+        let _ = path;
+        Ok(())
+    }
+
+    fn write_plot_usize_field(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        key: &str,
+        value: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.push_json_string(key, path)?;
+        self.out.push_str(": ");
+        let value_u64 =
+            u64::try_from(value).map_err(|_| validation(path, "integer does not fit in u64"))?;
+        self.out.push_str(&value_u64.to_string());
+        Ok(())
+    }
+
+    fn write_plot_color_field(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        key: &str,
+        color: Color,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.push_json_string(key, path)?;
+        self.out.push_str(": ");
+        self.push_plot_color(color);
+        Ok(())
+    }
+
+    fn push_plot_color(&mut self, color: Color) {
+        self.out.push('[');
+        self.out.push_str(&color.r.to_string());
+        self.out.push_str(", ");
+        self.out.push_str(&color.g.to_string());
+        self.out.push_str(", ");
+        self.out.push_str(&color.b.to_string());
+        self.out.push_str(", ");
+        self.out.push_str(&color.a.to_string());
+        self.out.push(']');
+    }
+
+    fn write_plot_region_fields(
+        &mut self,
+        region: &PlotRegion,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let mut first = true;
+        let plot_kind = match region.plot.kind {
+            PlotKind::Xy => "xy",
+            PlotKind::Polar => "polar",
+        };
+        self.write_plot_string_field(
+            &mut first,
+            indent,
+            "plot_kind",
+            plot_kind,
+            &child_path(path, "plot_kind"),
+        )?;
+        self.write_plot_string_field(
+            &mut first,
+            indent,
+            "title",
+            &region.plot.title,
+            &child_path(path, "title"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            indent,
+            "x_expression",
+            region.x_expression.as_deref(),
+            &child_path(path, "x_expression"),
+        )?;
+        self.write_plot_bool_field(
+            &mut first,
+            indent,
+            "show_axis_expressions",
+            region.show_axis_expressions,
+            &child_path(path, "show_axis_expressions"),
+        )?;
+        self.write_plot_bool_field(
+            &mut first,
+            indent,
+            "equal_scale",
+            region.equal_scale,
+            &child_path(path, "equal_scale"),
+        )?;
+
+        let axis_expressions_path = child_path(path, "axis_expressions");
+        self.separate_field(&mut first, indent);
+        self.out.push_str("\"axis_expressions\": {\n");
+        let expression_indent = indent + 1;
+        let mut expression_first = true;
+        for (key, value) in [
+            ("x_min", region.axis_expressions.x_min.as_deref()),
+            ("x_max", region.axis_expressions.x_max.as_deref()),
+            (
+                "x_tick_step",
+                region.axis_expressions.x_tick_step.as_deref(),
+            ),
+            ("y_min", region.axis_expressions.y_min.as_deref()),
+            ("y_max", region.axis_expressions.y_max.as_deref()),
+            (
+                "y_tick_step",
+                region.axis_expressions.y_tick_step.as_deref(),
+            ),
+        ] {
+            self.write_plot_optional_string_field(
+                &mut expression_first,
+                expression_indent,
+                key,
+                value,
+                &child_path(&axis_expressions_path, key),
+            )?;
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+
+        self.write_plot_axis_array(
+            &mut first,
+            indent,
+            "x_axes",
+            &region.plot.x_axes,
+            &child_path(path, "x_axes"),
+        )?;
+        self.write_plot_axis_array(
+            &mut first,
+            indent,
+            "y_axes",
+            &region.plot.y_axes,
+            &child_path(path, "y_axes"),
+        )?;
+        self.write_plot_traces(
+            &mut first,
+            indent,
+            &region.plot.traces,
+            &child_path(path, "traces"),
+        )?;
+        self.write_plot_markers(
+            &mut first,
+            indent,
+            &region.plot.markers,
+            &child_path(path, "markers"),
+        )?;
+
+        let gridlines_path = child_path(path, "gridlines");
+        self.separate_field(&mut first, indent);
+        self.out.push_str("\"gridlines\": {\n");
+        let grid_indent = indent + 1;
+        let mut grid_first = true;
+        self.write_plot_bool_field(
+            &mut grid_first,
+            grid_indent,
+            "x",
+            region.plot.gridlines.x,
+            &child_path(&gridlines_path, "x"),
+        )?;
+        self.write_plot_bool_field(
+            &mut grid_first,
+            grid_indent,
+            "y",
+            region.plot.gridlines.y,
+            &child_path(&gridlines_path, "y"),
+        )?;
+        self.write_plot_color_field(
+            &mut grid_first,
+            grid_indent,
+            "color",
+            region.plot.gridlines.color,
+            &child_path(&gridlines_path, "color"),
+        )?;
+        self.write_plot_f64_field(
+            &mut grid_first,
+            grid_indent,
+            "thickness",
+            region.plot.gridlines.thickness,
+            &child_path(&gridlines_path, "thickness"),
+        )?;
+        self.write_plot_string_field(
+            &mut grid_first,
+            grid_indent,
+            "line_style",
+            match region.plot.gridlines.line_style {
+                LineStyle::Solid => "solid",
+                LineStyle::Dashed => "dashed",
+                LineStyle::Dotted => "dotted",
+                LineStyle::DashDot => "dash_dot",
+            },
+            &child_path(&gridlines_path, "line_style"),
+        )?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+
+        let background_path = child_path(path, "background");
+        self.separate_field(&mut first, indent);
+        self.out.push_str("\"background\": {\n");
+        let mut background_first = true;
+        self.write_plot_color_field(
+            &mut background_first,
+            indent + 1,
+            "color",
+            region.plot.background.color,
+            &child_path(&background_path, "color"),
+        )?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+
+        let legend_path = child_path(path, "legend");
+        self.separate_field(&mut first, indent);
+        self.out.push_str("\"legend\": {\n");
+        let legend_indent = indent + 1;
+        let mut legend_first = true;
+        self.write_plot_bool_field(
+            &mut legend_first,
+            legend_indent,
+            "visible",
+            region.plot.legend.visible,
+            &child_path(&legend_path, "visible"),
+        )?;
+        self.write_plot_string_field(
+            &mut legend_first,
+            legend_indent,
+            "position",
+            match region.plot.legend.position {
+                LegendPosition::TopRight => "top_right",
+                LegendPosition::TopLeft => "top_left",
+                LegendPosition::BottomRight => "bottom_right",
+                LegendPosition::BottomLeft => "bottom_left",
+            },
+            &child_path(&legend_path, "position"),
+        )?;
+        self.write_plot_color_field(
+            &mut legend_first,
+            legend_indent,
+            "text_color",
+            region.plot.legend.text_color,
+            &child_path(&legend_path, "text_color"),
+        )?;
+        self.separate_field(&mut legend_first, legend_indent);
+        self.out.push_str("\"background\": ");
+        match region.plot.legend.background {
+            Some(color) => self.push_plot_color(color),
+            None => self.out.push_str("null"),
+        }
+        self.write_plot_color_field(
+            &mut legend_first,
+            legend_indent,
+            "border_color",
+            region.plot.legend.border_color,
+            &child_path(&legend_path, "border_color"),
+        )?;
+        self.write_plot_f64_field(
+            &mut legend_first,
+            legend_indent,
+            "font_size",
+            region.plot.legend.font_size,
+            &child_path(&legend_path, "font_size"),
+        )?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_plot_axis_array(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        key: &str,
+        axes: &[AxisSpec],
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.push_json_string(key, path)?;
+        self.out.push_str(": [");
+        if !axes.is_empty() {
+            self.out.push('\n');
+            for (index, axis) in axes.iter().enumerate() {
+                if index > 0 {
+                    self.out.push_str(",\n");
+                }
+                self.push_indent(indent + 1);
+                self.write_plot_axis_object(axis, indent + 1, &index_path(path, index))?;
+            }
+            self.out.push('\n');
+            self.push_indent(indent);
+        }
+        self.out.push(']');
+        Ok(())
+    }
+
+    fn write_plot_axis_object(
+        &mut self,
+        axis: &AxisSpec,
+        indent: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.out.push_str("{\n");
+        let field_indent = indent + 1;
+        let mut first = true;
+        self.write_plot_optional_f64_field(
+            &mut first,
+            field_indent,
+            "min",
+            axis.min,
+            &child_path(path, "min"),
+        )?;
+        self.write_plot_optional_f64_field(
+            &mut first,
+            field_indent,
+            "max",
+            axis.max,
+            &child_path(path, "max"),
+        )?;
+        self.write_plot_optional_f64_field(
+            &mut first,
+            field_indent,
+            "tick_step",
+            axis.tick_step,
+            &child_path(path, "tick_step"),
+        )?;
+        self.write_plot_string_field(
+            &mut first,
+            field_indent,
+            "scale",
+            match axis.scale {
+                AxisScale::Linear => "linear",
+                AxisScale::Log10 => "log10",
+            },
+            &child_path(path, "scale"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "unit",
+            axis.unit.as_deref(),
+            &child_path(path, "unit"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "label",
+            axis.label.as_deref(),
+            &child_path(path, "label"),
+        )?;
+        self.write_plot_string_field(
+            &mut first,
+            field_indent,
+            "axis_style",
+            match axis.axis_style {
+                AxisStyle::Boxed => "boxed",
+                AxisStyle::Crossed => "crossed",
+                AxisStyle::ZeroAxes => "zero_axes",
+            },
+            &child_path(path, "axis_style"),
+        )?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_plot_traces(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        traces: &[TraceSpec],
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.out.push_str("\"traces\": [");
+        if !traces.is_empty() {
+            self.out.push('\n');
+            for (index, trace) in traces.iter().enumerate() {
+                if index > 0 {
+                    self.out.push_str(",\n");
+                }
+                self.push_indent(indent + 1);
+                self.write_plot_trace_object(trace, indent + 1, &index_path(path, index))?;
+            }
+            self.out.push('\n');
+            self.push_indent(indent);
+        }
+        self.out.push(']');
+        Ok(())
+    }
+
+    fn write_plot_trace_object(
+        &mut self,
+        trace: &TraceSpec,
+        indent: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.out.push_str("{\n");
+        let field_indent = indent + 1;
+        let mut first = true;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "name",
+            trace.name.as_deref(),
+            &child_path(path, "name"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "x_expr",
+            trace.x_expr.as_deref(),
+            &child_path(path, "x_expr"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "y_expr",
+            trace.y_expr.as_deref(),
+            &child_path(path, "y_expr"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "r_expr",
+            trace.r_expr.as_deref(),
+            &child_path(path, "r_expr"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "theta_expr",
+            trace.theta_expr.as_deref(),
+            &child_path(path, "theta_expr"),
+        )?;
+        self.write_plot_string_field(
+            &mut first,
+            field_indent,
+            "style",
+            match trace.style {
+                TraceStyle::Lines => "lines",
+                TraceStyle::Points => "points",
+                TraceStyle::LinesAndPoints => "lines_and_points",
+                TraceStyle::Stem => "stem",
+                TraceStyle::Bar => "bar",
+                TraceStyle::Step => "step",
+            },
+            &child_path(path, "style"),
+        )?;
+        self.write_plot_string_field(
+            &mut first,
+            field_indent,
+            "line_style",
+            match trace.line_style {
+                LineStyle::Solid => "solid",
+                LineStyle::Dashed => "dashed",
+                LineStyle::Dotted => "dotted",
+                LineStyle::DashDot => "dash_dot",
+            },
+            &child_path(path, "line_style"),
+        )?;
+        self.write_plot_f64_field(
+            &mut first,
+            field_indent,
+            "thickness",
+            trace.thickness,
+            &child_path(path, "thickness"),
+        )?;
+        self.write_plot_string_field(
+            &mut first,
+            field_indent,
+            "symbol",
+            match trace.symbol {
+                SymbolKind::Circle => "circle",
+                SymbolKind::Square => "square",
+                SymbolKind::Diamond => "diamond",
+                SymbolKind::Cross => "cross",
+                SymbolKind::Plus => "plus",
+                SymbolKind::Triangle => "triangle",
+            },
+            &child_path(path, "symbol"),
+        )?;
+        self.write_plot_f64_field(
+            &mut first,
+            field_indent,
+            "symbol_size",
+            trace.symbol_size,
+            &child_path(path, "symbol_size"),
+        )?;
+        self.write_plot_color_field(
+            &mut first,
+            field_indent,
+            "color",
+            trace.color,
+            &child_path(path, "color"),
+        )?;
+        self.write_plot_usize_field(
+            &mut first,
+            field_indent,
+            "x_axis",
+            trace.x_axis,
+            &child_path(path, "x_axis"),
+        )?;
+        self.write_plot_usize_field(
+            &mut first,
+            field_indent,
+            "y_axis",
+            trace.y_axis,
+            &child_path(path, "y_axis"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "parameter",
+            trace.parameter.as_deref(),
+            &child_path(path, "parameter"),
+        )?;
+        let domain_path = child_path(path, "domain");
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"domain\": ");
+        match &trace.domain {
+            TraceDomain::Auto => self.out.push_str("\"auto\""),
+            TraceDomain::Range { min, max } => {
+                self.out.push_str("{\"kind\": \"range\", \"min\": ");
+                self.push_f64(*min, &child_path(&domain_path, "min"))?;
+                self.out.push_str(", \"max\": ");
+                self.push_f64(*max, &child_path(&domain_path, "max"))?;
+                self.out.push('}');
+            }
+            TraceDomain::Parameter { name, min, max } => {
+                self.out.push_str("{\"kind\": \"parameter\", \"name\": ");
+                self.push_json_string(name, &child_path(&domain_path, "name"))?;
+                self.out.push_str(", \"min\": ");
+                self.push_f64(*min, &child_path(&domain_path, "min"))?;
+                self.out.push_str(", \"max\": ");
+                self.push_f64(*max, &child_path(&domain_path, "max"))?;
+                self.out.push('}');
+            }
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_plot_markers(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        markers: &[MarkerSpec],
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.out.push_str("\"markers\": [");
+        if !markers.is_empty() {
+            self.out.push('\n');
+            for (index, marker) in markers.iter().enumerate() {
+                if index > 0 {
+                    self.out.push_str(",\n");
+                }
+                self.push_indent(indent + 1);
+                self.write_plot_marker_object(marker, indent + 1, &index_path(path, index))?;
+            }
+            self.out.push('\n');
+            self.push_indent(indent);
+        }
+        self.out.push(']');
+        Ok(())
+    }
+
+    fn write_plot_marker_object(
+        &mut self,
+        marker: &MarkerSpec,
+        indent: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.out.push_str("{\n");
+        let field_indent = indent + 1;
+        let mut first = true;
+        self.write_plot_string_field(
+            &mut first,
+            field_indent,
+            "orientation",
+            match marker.orientation {
+                MarkerOrientation::Horizontal => "horizontal",
+                MarkerOrientation::Vertical => "vertical",
+            },
+            &child_path(path, "orientation"),
+        )?;
+        self.write_plot_f64_field(
+            &mut first,
+            field_indent,
+            "value",
+            marker.value,
+            &child_path(path, "value"),
+        )?;
+        self.write_plot_usize_field(
+            &mut first,
+            field_indent,
+            "axis",
+            marker.axis,
+            &child_path(path, "axis"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "unit",
+            marker.unit.as_deref(),
+            &child_path(path, "unit"),
+        )?;
+        self.write_plot_optional_string_field(
+            &mut first,
+            field_indent,
+            "label",
+            marker.label.as_deref(),
+            &child_path(path, "label"),
+        )?;
+        self.write_plot_color_field(
+            &mut first,
+            field_indent,
+            "color",
+            marker.color,
+            &child_path(path, "color"),
+        )?;
+        self.write_plot_string_field(
+            &mut first,
+            field_indent,
+            "line_style",
+            match marker.line_style {
+                LineStyle::Solid => "solid",
+                LineStyle::Dashed => "dashed",
+                LineStyle::Dotted => "dotted",
+                LineStyle::DashDot => "dash_dot",
+            },
+            &child_path(path, "line_style"),
+        )?;
+        self.write_plot_f64_field(
+            &mut first,
+            field_indent,
+            "thickness",
+            marker.thickness,
+            &child_path(path, "thickness"),
+        )?;
+        self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
         Ok(())

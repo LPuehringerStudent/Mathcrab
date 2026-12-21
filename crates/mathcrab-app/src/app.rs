@@ -76,7 +76,11 @@ use eframe::egui::{
     text::{LayoutJob, TextFormat},
 };
 use mathcrab_core::{CompareOp, FormatOptions, Statement};
-use mathcrab_document::Size as DocSize;
+use mathcrab_document::{PlotRegion, Size as DocSize};
+use mathcrab_plot::{
+    AxisScale, AxisStyle, Color as PlotColor, LineStyle as PlotLineStyle, MarkerSpec, PlotDrawOp,
+    PlotKind, SymbolKind as PlotSymbolKind, TextAnchor, TraceStyle as PlotTraceStyle,
+};
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextRole, TextShaper, TextStyle, Width,
     layout_statement_with_options,
@@ -96,13 +100,17 @@ use crate::domain::{
     RegionDisplayKind, ResultPlacement, SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT,
     load_document, math_lines_for,
 };
-use crate::editor::Template;
+use crate::editor::{EditBuffer, Template};
 use crate::export::{
     PageSelection, export_pdf_from_regions_with_setup, export_pdf_to_path_with_setup,
 };
 use crate::icons::{Icon, IconRaster, rasterize};
 use crate::layout_map::MathGeometry;
 use crate::page_setup::{MAX_MARGIN_PT, PageOrientation, PageSetup, PageSize};
+use crate::plot_ui::{
+    self, PlotFieldId, PlotHover, PlotRenderData, add_trace as plot_add_trace,
+    remove_trace as plot_remove_trace,
+};
 use crate::prefs::{
     MAX_RECENT_DISPLAYED, Preferences, ThemePreference, default_preferences_path, load_preferences,
     save_preferences,
@@ -113,7 +121,8 @@ use crate::render_bridge::{
 };
 use crate::ribbon_model::{
     GREEK_PALETTE, MAX_PRECISION, MIN_PRECISION, NumberFormatStyle, OPERATOR_PALETTE,
-    OperatorPaletteKind, RibbonAction, RibbonState, RibbonTab, UNIT_PALETTE, UnitCategory,
+    OperatorPaletteKind, PLOT_COLORS, PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES,
+    PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab, UNIT_PALETTE, UnitCategory,
 };
 use crate::session::{
     EditorSession, ParseState, linear_source_for_statement, materialize_worksheet_for_save,
@@ -256,6 +265,39 @@ struct ResizeDrag {
     start_bounds: crate::domain::Size,
 }
 
+/// Active inline plot expression field editor.
+#[derive(Debug, Clone)]
+struct PlotFieldEdit {
+    region_id: u64,
+    field: PlotFieldId,
+    before: DocumentSnapshot,
+    buffer: EditBuffer,
+    original: String,
+    changed: bool,
+}
+
+/// Snapshot of active-plot ribbon state copied before building the ribbon UI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlotRibbonInfo {
+    kind: PlotKind,
+    trace_count: usize,
+    active_trace: usize,
+    trace_style: PlotTraceStyle,
+    line_style: PlotLineStyle,
+    thickness: f32,
+    symbol: PlotSymbolKind,
+    color: PlotColor,
+    log_x: bool,
+    log_y: bool,
+    boxed: bool,
+    gridlines_x: bool,
+    gridlines_y: bool,
+    marker_count: usize,
+    legend_visible: bool,
+    show_axis_expressions: bool,
+    equal_scale: bool,
+}
+
 /// Default egui animation duration when reduced motion is disabled.
 const DEFAULT_ANIMATION_TIME: f32 = 0.2;
 /// Font family for UI chrome (Inter first, then egui's defaults as fallback).
@@ -355,6 +397,10 @@ pub struct MathcrabApp {
     focus_is_canvas: bool,
     pending_region_focus: Option<u64>,
     last_focused_region: Option<u64>,
+    plot_field_edit: Option<PlotFieldEdit>,
+    plot_active_trace: usize,
+    plot_crosshair: bool,
+    plot_hover: Option<(u64, PlotHover)>,
 }
 
 impl MathcrabApp {
@@ -455,6 +501,10 @@ impl MathcrabApp {
             focus_is_canvas: true,
             pending_region_focus: None,
             last_focused_region: None,
+            plot_field_edit: None,
+            plot_active_trace: 0,
+            plot_crosshair: true,
+            plot_hover: None,
         };
         app.model.view = ViewState::new(app.preferences.zoom, DEFAULT_PAN);
         app.last_sheet_revision = app.editor.revision();
@@ -517,6 +567,152 @@ impl MathcrabApp {
     /// Persistent incremental evaluation engine for the open document.
     pub fn evaluator(&self) -> &IncrementalEngine {
         &self.evaluator
+    }
+
+    /// Active plot region id: the selected plot when one is selected,
+    /// otherwise the last plot in worksheet reading order.
+    pub fn active_plot_region_id(&self) -> Option<u64> {
+        if let Some(id) = self.model.selected_region
+            && self
+                .document
+                .worksheet
+                .region(id)
+                .is_some_and(|region| matches!(region.kind, mathcrab_document::RegionKind::Plot(_)))
+        {
+            return Some(id);
+        }
+        self.document
+            .worksheet
+            .in_reading_order()
+            .iter()
+            .rev()
+            .find_map(|region| {
+                matches!(region.kind, mathcrab_document::RegionKind::Plot(_)).then_some(region.id)
+            })
+    }
+
+    /// Load the full ribbon snapshot for the active plot region, if any.
+    fn active_plot_info(&self) -> Option<PlotRibbonInfo> {
+        let plot_id = self.active_plot_region_id()?;
+        let region = self.document.worksheet.region(plot_id)?;
+        let mathcrab_document::RegionKind::Plot(plot) = &region.kind else {
+            return None;
+        };
+        let active_trace = self
+            .plot_active_trace
+            .min(plot.plot.traces.len().saturating_sub(1));
+        let trace = plot.plot.traces.get(active_trace);
+        let default_trace = mathcrab_plot::TraceSpec::default();
+        let trace = trace.unwrap_or(&default_trace);
+        let x_scale = plot
+            .plot
+            .x_axes
+            .first()
+            .map_or(AxisScale::Linear, |axis| axis.scale);
+        let y_scale = plot
+            .plot
+            .y_axes
+            .first()
+            .map_or(AxisScale::Linear, |axis| axis.scale);
+        let boxed = plot
+            .plot
+            .x_axes
+            .first()
+            .map_or(AxisStyle::Boxed, |axis| axis.axis_style)
+            == AxisStyle::Boxed
+            && plot
+                .plot
+                .y_axes
+                .first()
+                .map_or(AxisStyle::Boxed, |axis| axis.axis_style)
+                == AxisStyle::Boxed;
+        Some(PlotRibbonInfo {
+            kind: plot.plot.kind,
+            trace_count: plot.plot.traces.len(),
+            active_trace,
+            trace_style: trace.style,
+            line_style: trace.line_style,
+            thickness: trace.thickness as f32,
+            symbol: trace.symbol,
+            color: trace.color,
+            log_x: x_scale == AxisScale::Log10,
+            log_y: y_scale == AxisScale::Log10,
+            boxed,
+            gridlines_x: plot.plot.gridlines.x,
+            gridlines_y: plot.plot.gridlines.y,
+            marker_count: plot.plot.markers.len(),
+            legend_visible: plot.plot.legend.visible,
+            show_axis_expressions: plot.show_axis_expressions,
+            equal_scale: plot.equal_scale,
+        })
+    }
+
+    /// Select the active trace index used by the Plots Ribbon trace actions.
+    pub fn select_plot_trace(&mut self, index: usize) {
+        let count = self
+            .active_plot_region_id()
+            .and_then(|id| self.document.worksheet.region(id))
+            .and_then(|region| match &region.kind {
+                mathcrab_document::RegionKind::Plot(plot) => Some(plot.plot.traces.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        self.plot_active_trace = index.min(count.saturating_sub(1));
+    }
+
+    /// Zero-based active trace index clamped to the active plot's trace list.
+    pub fn active_plot_trace(&self) -> usize {
+        let Some(plot_id) = self.active_plot_region_id() else {
+            return 0;
+        };
+        let trace_count = self
+            .document
+            .worksheet
+            .region(plot_id)
+            .and_then(|region| match &region.kind {
+                mathcrab_document::RegionKind::Plot(plot) => Some(plot.plot.traces.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        self.plot_active_trace.min(trace_count.saturating_sub(1))
+    }
+
+    /// Currently edited inline plot field `(region_id, field_id)`, if any.
+    pub fn plot_field_editing(&self) -> Option<(u64, PlotFieldId)> {
+        self.plot_field_edit
+            .as_ref()
+            .map(|edit| (edit.region_id, edit.field))
+    }
+
+    /// Whether the hover coordinate crosshair readout is enabled.
+    pub fn plot_crosshair_enabled(&self) -> bool {
+        self.plot_crosshair
+    }
+
+    /// Latest hover coordinate readout and plot region id, if hovering a plot.
+    pub fn plot_hover(&self) -> Option<(u64, &PlotHover)> {
+        self.plot_hover.as_ref().map(|(id, hover)| (*id, hover))
+    }
+
+    fn plot_field_at_doc(&self, doc_point: Point) -> Option<(u64, PlotFieldId)> {
+        let hit = self.sheet.hit_test(doc_point)?;
+        let region = self.sheet.regions.iter().find(|region| region.id == hit)?;
+        let RegionDisplayKind::Plot { plot, render } = &region.kind else {
+            return None;
+        };
+        if !plot.show_axis_expressions {
+            return None;
+        }
+        let page_origin = self.sheet.page_origin(region.page);
+        let content_origin = Point {
+            x: page_origin.x + region.pos.x + REGION_PADDING,
+            y: page_origin.y + region.pos.y + REGION_PADDING,
+        };
+        let local = Point {
+            x: doc_point.x - content_origin.x,
+            y: doc_point.y - content_origin.y,
+        };
+        plot_ui::pick_field(render, local).map(|field| (region.id, field))
     }
 
     /// Current preferences.
@@ -796,6 +992,9 @@ impl MathcrabApp {
         self.drag_selection_anchor = None;
         self.region_drag = None;
         self.resize_drag = None;
+        self.plot_field_edit = None;
+        self.plot_hover = None;
+        self.plot_active_trace = 0;
         self.history.clear();
         self.structure_revision = self.structure_revision.wrapping_add(1);
         self.last_structure_revision = self.structure_revision;
@@ -1263,6 +1462,8 @@ impl MathcrabApp {
         self.struct_editor = None;
         self.struct_select_all = false;
         self.active_slot_map = None;
+        self.plot_field_edit = None;
+        self.plot_hover = None;
         if let Some(active_id) = self.editor.active_region()
             && !self.editor.region_is_text(active_id)
         {
@@ -1419,6 +1620,7 @@ impl MathcrabApp {
                     geometry,
                 });
             }
+            RegionDisplayKind::Plot { .. } => {}
         }
     }
 
@@ -1702,6 +1904,9 @@ impl MathcrabApp {
     }
 
     fn start_editing_region(&mut self, region_id: u64) -> bool {
+        if self.plot_field_edit.is_some() {
+            self.finish_plot_field_edit();
+        }
         let Some(region) = self.document.worksheet.region(region_id) else {
             return false;
         };
@@ -1732,6 +1937,9 @@ impl MathcrabApp {
     }
 
     fn finish_editing(&mut self) {
+        if self.plot_field_edit.is_some() {
+            self.finish_plot_field_edit();
+        }
         self.editor.close_region();
         self.struct_editor = None;
         self.struct_select_all = false;
@@ -1989,6 +2197,372 @@ impl MathcrabApp {
         self.create_region(tool, page, pos)
     }
 
+    /// Insert a new interactive XY or polar plot at the insertion point, or at
+    /// a default cascading position on the current page.
+    pub fn create_plot_on_current_page(&mut self, kind: PlotKind) -> Option<u64> {
+        if let Some(point) = self.insertion_point() {
+            return self.create_plot(kind, point.page, point.pos);
+        }
+        let count = self.document.worksheet.regions().len() as f32;
+        let margins = self.preferences.page_setup.margins.sanitized();
+        let (default_w, default_h) = plot_ui::default_plot_size(kind);
+        let page = self
+            .current_page
+            .min(self.document.worksheet.pages.len().saturating_sub(1));
+        let (page_w, page_h) = self
+            .document
+            .worksheet
+            .pages
+            .get(page)
+            .map_or((612.0, 792.0), |p| (p.width, p.height));
+        let base_x = margins.left.max(72.0);
+        let base_y = margins.top.max(72.0);
+        let pos = mathcrab_document::Position {
+            x: (base_x + (count % 4.0) * 16.0)
+                .clamp(0.0, (page_w - default_w - 2.0 * REGION_PADDING).max(0.0)),
+            y: (base_y + (count % 8.0) * 24.0)
+                .clamp(0.0, (page_h - default_h - 2.0 * REGION_PADDING).max(0.0)),
+        };
+        self.create_plot(kind, page, pos)
+    }
+
+    /// Create a plot region of `kind` on `page` at `pos`, select it and focus
+    /// its first inline Y/r expression placeholder.
+    pub fn create_plot(
+        &mut self,
+        kind: PlotKind,
+        page: usize,
+        pos: mathcrab_document::Position,
+    ) -> Option<u64> {
+        self.finish_plot_field_edit();
+        self.finish_editing();
+        self.flush_editor_journal();
+        if page >= self.document.worksheet.pages.len() {
+            return None;
+        }
+        let before = self.capture_snapshot();
+        let (default_w, default_h) = plot_ui::default_plot_size(kind);
+        let clamped = clamp_position_to_page(
+            &self.document.worksheet,
+            page,
+            pos,
+            crate::domain::Size {
+                width: default_w + 2.0 * REGION_PADDING,
+                height: default_h + 2.0 * REGION_PADDING,
+            },
+        );
+        let plot = match kind {
+            PlotKind::Xy => PlotRegion::xy(),
+            PlotKind::Polar => PlotRegion::polar(),
+        };
+        let id = self
+            .document
+            .worksheet
+            .add(clamped, mathcrab_document::RegionKind::Plot(plot));
+        if page > 0 {
+            self.document.worksheet.set_region_page(id, page);
+        }
+        self.document.worksheet.set_region_size(
+            id,
+            Some(DocSize {
+                width: default_w,
+                height: default_h,
+            }),
+        );
+        self.model.selected_region = Some(id);
+        self.current_page = page;
+        self.placement = None;
+        self.insertion = None;
+        self.plot_active_trace = 0;
+        self.finish_structural("create plot", before);
+        let _ = self.begin_plot_field_edit(id, PlotFieldId::TraceY(0));
+        Some(id)
+    }
+
+    /// Begin editing one inline plot expression placeholder.
+    pub fn begin_plot_field_edit(&mut self, region_id: u64, field: PlotFieldId) -> bool {
+        let Some(region) = self.document.worksheet.region(region_id) else {
+            return false;
+        };
+        let mathcrab_document::RegionKind::Plot(plot) = &region.kind else {
+            return false;
+        };
+        let original = plot_ui::field_value(plot, field);
+        if self.plot_field_edit.is_some() {
+            self.finish_plot_field_edit();
+        }
+        if self.editor.is_editing() {
+            self.finish_editing();
+        }
+        let before = self.capture_snapshot();
+        let mut buffer = EditBuffer::from_source(&original);
+        buffer.set_caret(original.len());
+        self.plot_field_edit = Some(PlotFieldEdit {
+            region_id,
+            field,
+            before,
+            buffer,
+            original,
+            changed: false,
+        });
+        self.model.selected_region = Some(region_id);
+        if let Some(page) = self.document.worksheet.region_page(region_id) {
+            self.current_page = page;
+        }
+        if let PlotFieldId::TraceY(index) = field {
+            self.plot_active_trace = index;
+        }
+        self.history.break_coalescing();
+        true
+    }
+
+    fn apply_plot_field_value(&mut self, region_id: u64, field: PlotFieldId, value: &str) {
+        let Some(region) = self.document.worksheet.region_mut(region_id) else {
+            return;
+        };
+        let mathcrab_document::RegionKind::Plot(plot) = &mut region.kind else {
+            return;
+        };
+        plot_ui::set_field_value(plot, field, value);
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+        self.sync_sheet_if_needed();
+        self.document.mark_dirty();
+    }
+
+    fn sync_plot_field_edit(&mut self) {
+        let Some((region_id, field, value)) = self
+            .plot_field_edit
+            .as_ref()
+            .map(|edit| (edit.region_id, edit.field, edit.buffer.text().to_string()))
+        else {
+            return;
+        };
+        if let Some(edit) = self.plot_field_edit.as_mut() {
+            edit.changed = value != edit.original;
+        }
+        self.apply_plot_field_value(region_id, field, &value);
+    }
+
+    /// Commit and close the active inline plot placeholder editor, recording
+    /// one structural undo transaction when the value changed.
+    pub fn finish_plot_field_edit(&mut self) -> bool {
+        let Some(edit) = self.plot_field_edit.take() else {
+            return false;
+        };
+        let value = edit.buffer.text().to_string();
+        self.apply_plot_field_value(edit.region_id, edit.field, &value);
+        self.finish_structural("edit plot expression", edit.before)
+    }
+
+    /// Programmatically set one inline plot expression field.
+    pub fn set_plot_field_value(
+        &mut self,
+        region_id: u64,
+        field: PlotFieldId,
+        value: &str,
+    ) -> bool {
+        self.finish_plot_field_edit();
+        self.finish_editing();
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        let Some(region) = self.document.worksheet.region_mut(region_id) else {
+            return false;
+        };
+        let mathcrab_document::RegionKind::Plot(plot) = &mut region.kind else {
+            return false;
+        };
+        plot_ui::set_field_value(plot, field, value);
+        self.finish_structural("edit plot expression", before)
+    }
+
+    fn plot_axis_midpoints(&self, region_id: u64) -> (f64, f64) {
+        let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id) else {
+            return (0.0, 0.0);
+        };
+        let RegionDisplayKind::Plot { plot, render } = &region.kind else {
+            return (0.0, 0.0);
+        };
+        let midpoint = |axis: Option<&mathcrab_plot::ResolvedAxis>, fallback: f64| {
+            let Some(axis) = axis else {
+                return fallback;
+            };
+            if axis.spec.scale == AxisScale::Log10 && axis.min > 0.0 && axis.max > 0.0 {
+                (axis.min * axis.max).sqrt()
+            } else {
+                (axis.min + axis.max) * 0.5
+            }
+        };
+        let evaluated = render.evaluated.as_ref();
+        let x_axis = evaluated.and_then(|e| e.x_axes.first());
+        let y_axis = evaluated.and_then(|e| e.y_axes.first());
+        let fallback_x = plot
+            .plot
+            .x_axes
+            .first()
+            .and_then(|axis| Some((axis.min? + axis.max?) * 0.5));
+        let fallback_y = plot
+            .plot
+            .y_axes
+            .first()
+            .and_then(|axis| Some((axis.min? + axis.max?) * 0.5));
+        (
+            midpoint(x_axis, fallback_x.unwrap_or(0.0)),
+            midpoint(y_axis, fallback_y.unwrap_or(0.0)),
+        )
+    }
+
+    /// Apply one Plots Ribbon action to the active plot region.
+    ///
+    /// Returns `true` when the action was recognized and handled (including
+    /// plot insertion and crosshair toggles).
+    pub fn apply_plot_ribbon_action(&mut self, action: RibbonAction) -> bool {
+        match action {
+            RibbonAction::InsertXyPlot => {
+                return self.create_plot_on_current_page(PlotKind::Xy).is_some();
+            }
+            RibbonAction::InsertPolarPlot => {
+                return self.create_plot_on_current_page(PlotKind::Polar).is_some();
+            }
+            RibbonAction::PlotToggleCrosshair => {
+                self.plot_crosshair = !self.plot_crosshair;
+                return true;
+            }
+            _ => {}
+        }
+        let Some(plot_id) = self.active_plot_region_id() else {
+            return false;
+        };
+        self.finish_plot_field_edit();
+        self.flush_editor_journal();
+        let active_trace = self.active_plot_trace();
+        let hover = self
+            .plot_hover
+            .as_ref()
+            .filter(|(id, _)| *id == plot_id)
+            .map(|(_, hover)| hover.clone());
+        let (mid_x, mid_y) = self.plot_axis_midpoints(plot_id);
+        let before = self.capture_snapshot();
+        let mut new_active_trace: Option<usize> = None;
+        let mut handled = true;
+        if let Some(region) = self.document.worksheet.region_mut(plot_id)
+            && let mathcrab_document::RegionKind::Plot(plot) = &mut region.kind
+        {
+            match action {
+                RibbonAction::PlotAddTrace => {
+                    plot_add_trace(plot);
+                    new_active_trace = Some(plot.plot.traces.len().saturating_sub(1));
+                }
+                RibbonAction::PlotDeleteTrace => {
+                    plot_remove_trace(plot, active_trace);
+                    new_active_trace =
+                        Some(active_trace.min(plot.plot.traces.len().saturating_sub(1)));
+                }
+                RibbonAction::PlotSetTraceStyle(style) => {
+                    let trace = ensure_plot_trace(plot, active_trace);
+                    trace.style = style;
+                }
+                RibbonAction::PlotSetLineStyle(style) => {
+                    let trace = ensure_plot_trace(plot, active_trace);
+                    trace.line_style = style;
+                }
+                RibbonAction::PlotSetThickness(thickness)
+                    if thickness.is_finite() && thickness > 0.0 =>
+                {
+                    let trace = ensure_plot_trace(plot, active_trace);
+                    trace.thickness = f64::from(thickness);
+                }
+                RibbonAction::PlotSetSymbol(symbol) => {
+                    let trace = ensure_plot_trace(plot, active_trace);
+                    trace.symbol = symbol;
+                    if trace.style == PlotTraceStyle::Lines
+                        || trace.style == PlotTraceStyle::Bar
+                        || trace.style == PlotTraceStyle::Step
+                    {
+                        trace.style = PlotTraceStyle::LinesAndPoints;
+                    }
+                }
+                RibbonAction::PlotSetColor(color) => {
+                    let trace = ensure_plot_trace(plot, active_trace);
+                    trace.color = color;
+                }
+                RibbonAction::PlotToggleLogX => {
+                    if let Some(axis) = plot.primary_x_axis_mut() {
+                        toggle_axis_log_scale(axis);
+                    }
+                }
+                RibbonAction::PlotToggleLogY => {
+                    if let Some(axis) = plot.primary_y_axis_mut() {
+                        toggle_axis_log_scale(axis);
+                    }
+                }
+                RibbonAction::PlotToggleBoxedCrossed => {
+                    let currently_boxed = plot
+                        .plot
+                        .x_axes
+                        .first()
+                        .is_some_and(|axis| axis.axis_style == AxisStyle::Boxed)
+                        && plot
+                            .plot
+                            .y_axes
+                            .first()
+                            .is_some_and(|axis| axis.axis_style == AxisStyle::Boxed);
+                    let next = if currently_boxed {
+                        AxisStyle::Crossed
+                    } else {
+                        AxisStyle::Boxed
+                    };
+                    for axis in plot
+                        .plot
+                        .x_axes
+                        .iter_mut()
+                        .chain(plot.plot.y_axes.iter_mut())
+                    {
+                        axis.axis_style = next;
+                    }
+                }
+                RibbonAction::PlotToggleGridlines => {
+                    let enabled = plot.plot.gridlines.x || plot.plot.gridlines.y;
+                    plot.plot.gridlines.x = !enabled;
+                    plot.plot.gridlines.y = !enabled;
+                }
+                RibbonAction::PlotAddVerticalMarker | RibbonAction::PlotAddHorizontalMarker => {
+                    let vertical = matches!(action, RibbonAction::PlotAddVerticalMarker);
+                    let value = if plot.plot.kind == PlotKind::Polar {
+                        hover.as_ref().map_or(mid_y, |hover| hover.x_value)
+                    } else if vertical {
+                        hover.as_ref().map_or(mid_x, |hover| hover.x_value)
+                    } else {
+                        hover.as_ref().map_or(mid_y, |hover| hover.y_value)
+                    };
+                    let marker = if vertical {
+                        MarkerSpec::vertical(value)
+                    } else {
+                        MarkerSpec::horizontal(value)
+                    };
+                    plot.plot.markers.push(marker);
+                }
+                RibbonAction::PlotClearMarkers => {
+                    plot.plot.markers.clear();
+                }
+                RibbonAction::PlotToggleLegend => {
+                    plot.plot.legend.visible = !plot.plot.legend.visible;
+                }
+                RibbonAction::PlotToggleAxisExpressions => {
+                    plot.show_axis_expressions = !plot.show_axis_expressions;
+                }
+                _ => handled = false,
+            }
+        }
+        if let Some(index) = new_active_trace {
+            self.plot_active_trace = index;
+        }
+        if !handled {
+            return false;
+        }
+        self.finish_structural("edit plot", before);
+        true
+    }
+
     /// Duplicate the selected region with a fresh id and select the copy.
     pub fn duplicate_selected_region(&mut self) -> Option<u64> {
         let id = self.model.selected_region?;
@@ -2199,6 +2773,8 @@ impl MathcrabApp {
         let placement = self.placement;
         let show_grid = self.preferences.show_grid;
         let active_tab = self.ribbon_state.active_tab;
+        let active_plot = self.active_plot_info();
+        let plot_crosshair = self.plot_crosshair;
         let number_format = self.ribbon_state.number_format;
         let precision = self.ribbon_state.precision;
         let simplify_units = self.ribbon_state.simplify_units;
@@ -2587,6 +3163,210 @@ impl MathcrabApp {
                         ribbon_actions.push(RibbonAction::ToggleUnicodeExponents);
                     }
                 }
+                RibbonTab::Plots => {
+                    let plot_enabled = active_plot.is_some() && !editing;
+                    if ui
+                        .add_enabled(
+                            !editing,
+                            icon_button(Icon::PlotXy, "XY Plot"),
+                        )
+                        .on_hover_text("Insert an interactive XY plot at the insertion point (Ctrl+2)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::InsertXyPlot);
+                    }
+                    if ui
+                        .add_enabled(
+                            !editing,
+                            icon_button(Icon::PlotXy, "Polar Plot"),
+                        )
+                        .on_hover_text("Insert an interactive polar plot at the insertion point (Ctrl+7)")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::InsertPolarPlot);
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(plot_enabled, egui::Button::new("Add Trace"))
+                        .on_hover_text("Add another trace expression row to the active plot")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::PlotAddTrace);
+                    }
+                    let plot_info = active_plot;
+                    ui.add_enabled_ui(plot_enabled, |ui| {
+                        ui.menu_button("Trace Type", |ui| {
+                            if let Some(info) = plot_info {
+                                for &(style, label) in PLOT_TRACE_STYLES {
+                                    if ui
+                                        .selectable_label(info.trace_style == style, label)
+                                        .clicked()
+                                    {
+                                        ribbon_actions.push(RibbonAction::PlotSetTraceStyle(style));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Trace rendering style (Line, Bar, Scatter, …)");
+                        ui.menu_button("Line Style", |ui| {
+                            if let Some(info) = plot_info {
+                                for &(style, label) in PLOT_LINE_STYLES {
+                                    if ui
+                                        .selectable_label(info.line_style == style, label)
+                                        .clicked()
+                                    {
+                                        ribbon_actions.push(RibbonAction::PlotSetLineStyle(style));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Trace line dash style");
+                        ui.menu_button("Thickness", |ui| {
+                            if let Some(info) = plot_info {
+                                for &thickness in PLOT_THICKNESSES {
+                                    let label = format_thickness(thickness);
+                                    if ui
+                                        .selectable_label(
+                                            (info.thickness - thickness).abs() < 1e-6,
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        ribbon_actions.push(RibbonAction::PlotSetThickness(thickness));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Trace line thickness in points");
+                        ui.menu_button("Symbol", |ui| {
+                            if let Some(info) = plot_info {
+                                for &(symbol, label) in PLOT_SYMBOLS {
+                                    if ui
+                                        .selectable_label(info.symbol == symbol, label)
+                                        .clicked()
+                                    {
+                                        ribbon_actions.push(RibbonAction::PlotSetSymbol(symbol));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Trace point symbol marker");
+                        ui.menu_button("Color", |ui| {
+                            if let Some(info) = plot_info {
+                                for &(label, color) in PLOT_COLORS {
+                                    let text = egui::RichText::new(format!("■ {label}"))
+                                        .color(Color32::from_rgb(color.r, color.g, color.b));
+                                    if ui
+                                        .selectable_label(info.color == color, text)
+                                        .clicked()
+                                    {
+                                        ribbon_actions.push(RibbonAction::PlotSetColor(color));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Trace color");
+                        if ui
+                            .selectable_label(
+                                plot_info.is_some_and(|info| info.legend_visible),
+                                "Legend",
+                            )
+                            .on_hover_text("Toggle the plot legend")
+                            .clicked()
+                        {
+                            ribbon_actions.push(RibbonAction::PlotToggleLegend);
+                        }
+                    });
+                    ui.separator();
+                    ui.add_enabled_ui(plot_enabled, |ui| {
+                        if ui
+                            .selectable_label(
+                                plot_info.is_some_and(|info| info.log_x),
+                                "Log Scale X",
+                            )
+                            .on_hover_text("Toggle base-10 logarithmic X/θ axis scaling")
+                            .clicked()
+                        {
+                            ribbon_actions.push(RibbonAction::PlotToggleLogX);
+                        }
+                        if ui
+                            .selectable_label(
+                                plot_info.is_some_and(|info| info.log_y),
+                                "Log Scale Y",
+                            )
+                            .on_hover_text("Toggle base-10 logarithmic Y/r axis scaling")
+                            .clicked()
+                        {
+                            ribbon_actions.push(RibbonAction::PlotToggleLogY);
+                        }
+                        let boxed = plot_info.is_none_or(|info| info.boxed);
+                        if ui
+                            .selectable_label(false, if boxed { "Boxed" } else { "Crossed" })
+                            .on_hover_text("Toggle Crossed/Boxed axis style")
+                            .clicked()
+                        {
+                            ribbon_actions.push(RibbonAction::PlotToggleBoxedCrossed);
+                        }
+                        let gridlines = plot_info
+                            .is_some_and(|info| info.gridlines_x || info.gridlines_y);
+                        if ui
+                            .selectable_label(gridlines, "Gridlines")
+                            .on_hover_text("Toggle plot gridlines")
+                            .clicked()
+                        {
+                            ribbon_actions.push(RibbonAction::PlotToggleGridlines);
+                        }
+                        ui.menu_button("Markers", |ui| {
+                            if ui.button("Vertical Marker").clicked() {
+                                ribbon_actions.push(RibbonAction::PlotAddVerticalMarker);
+                                ui.close();
+                            }
+                            if ui.button("Horizontal Marker").clicked() {
+                                ribbon_actions.push(RibbonAction::PlotAddHorizontalMarker);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    plot_info.is_some_and(|info| info.marker_count > 0),
+                                    egui::Button::new("Clear Markers"),
+                                )
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotClearMarkers);
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Add or clear vertical/horizontal marker lines");
+                        if ui
+                            .selectable_label(plot_crosshair, "Crosshair")
+                            .on_hover_text("Toggle live hover crosshair and coordinate readout")
+                            .clicked()
+                        {
+                            ribbon_actions.push(RibbonAction::PlotToggleCrosshair);
+                        }
+                        if ui
+                            .selectable_label(
+                                plot_info.is_some_and(|info| info.show_axis_expressions),
+                                "Axis Expr",
+                            )
+                            .on_hover_text("Toggle inline axis-expression placeholders")
+                            .clicked()
+                        {
+                            ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                        }
+                    });
+                }
                 RibbonTab::Document => {
                     if ui
                         .add_enabled(current_page > 0, icon_button(Icon::PagePrev, "Prev page"))
@@ -2968,6 +3748,27 @@ impl MathcrabApp {
             RibbonAction::RecalculateNow => {
                 self.force_recalculate();
             }
+            RibbonAction::InsertXyPlot
+            | RibbonAction::InsertPolarPlot
+            | RibbonAction::PlotAddTrace
+            | RibbonAction::PlotDeleteTrace
+            | RibbonAction::PlotSetTraceStyle(_)
+            | RibbonAction::PlotSetLineStyle(_)
+            | RibbonAction::PlotSetThickness(_)
+            | RibbonAction::PlotSetSymbol(_)
+            | RibbonAction::PlotSetColor(_)
+            | RibbonAction::PlotToggleLogX
+            | RibbonAction::PlotToggleLogY
+            | RibbonAction::PlotToggleBoxedCrossed
+            | RibbonAction::PlotToggleGridlines
+            | RibbonAction::PlotAddVerticalMarker
+            | RibbonAction::PlotAddHorizontalMarker
+            | RibbonAction::PlotClearMarkers
+            | RibbonAction::PlotToggleCrosshair
+            | RibbonAction::PlotToggleLegend
+            | RibbonAction::PlotToggleAxisExpressions => {
+                self.apply_plot_ribbon_action(action);
+            }
         }
     }
 
@@ -3181,6 +3982,8 @@ impl MathcrabApp {
             create_text_box,
             create_text_block,
             recalculate,
+            create_xy_plot,
+            create_polar_plot,
         ) = ctx.input(|input| {
             let command = input.modifiers.command || input.modifiers.ctrl;
             let shift = input.modifiers.shift;
@@ -3197,6 +4000,8 @@ impl MathcrabApp {
                 command && !shift && input.key_pressed(egui::Key::T),
                 command && shift && input.key_pressed(egui::Key::T),
                 !shift && input.key_pressed(egui::Key::F5),
+                command && !shift && input.key_pressed(egui::Key::Num2),
+                command && !shift && input.key_pressed(egui::Key::Num7),
             )
         });
         if open {
@@ -3235,10 +4040,64 @@ impl MathcrabApp {
         if recalculate {
             self.force_recalculate();
         }
+        if create_xy_plot {
+            self.create_plot_on_current_page(PlotKind::Xy);
+        }
+        if create_polar_plot {
+            self.create_plot_on_current_page(PlotKind::Polar);
+        }
     }
 
     fn process_editor_events(&mut self, ctx: &egui::Context) {
         if self.any_dialog_open() {
+            return;
+        }
+        if self.plot_field_edit.is_some() {
+            let events = ctx.input(|input| input.events.clone());
+            for event in events {
+                match event {
+                    egui::Event::Text(text) => {
+                        if let Some(edit) = self.plot_field_edit.as_mut()
+                            && edit.buffer.insert_text(&text)
+                        {
+                            self.sync_plot_field_edit();
+                        }
+                    }
+                    egui::Event::Paste(text) => {
+                        if let Some(edit) = self.plot_field_edit.as_mut()
+                            && edit.buffer.paste(&text)
+                        {
+                            self.sync_plot_field_edit();
+                        }
+                    }
+                    egui::Event::Copy => {
+                        if let Some(edit) = self.plot_field_edit.as_ref()
+                            && let Some(text) = edit.buffer.copy_selection()
+                        {
+                            ctx.copy_text(text);
+                        }
+                    }
+                    egui::Event::Cut => {
+                        let copied = self
+                            .plot_field_edit
+                            .as_mut()
+                            .and_then(|edit| edit.buffer.cut_selection());
+                        if let Some(text) = copied {
+                            ctx.copy_text(text);
+                            self.sync_plot_field_edit();
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => {
+                        self.handle_plot_field_key(ctx, key, modifiers);
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         let events = ctx.input(|input| input.events.clone());
@@ -3333,6 +4192,73 @@ impl MathcrabApp {
         }
         if self.editor.dirty() {
             self.document.mark_dirty();
+        }
+    }
+
+    fn handle_plot_field_key(
+        &mut self,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let command = modifiers.command || modifiers.ctrl;
+        let extend = modifiers.shift;
+        if command {
+            match key {
+                egui::Key::A => {
+                    if let Some(edit) = self.plot_field_edit.as_mut() {
+                        edit.buffer.select_all();
+                    }
+                }
+                egui::Key::C => {
+                    if let Some(edit) = self.plot_field_edit.as_ref()
+                        && let Some(text) = edit.buffer.copy_selection()
+                    {
+                        ctx.copy_text(text);
+                    }
+                }
+                egui::Key::X => {
+                    let copied = self
+                        .plot_field_edit
+                        .as_mut()
+                        .and_then(|edit| edit.buffer.cut_selection());
+                    if let Some(text) = copied {
+                        ctx.copy_text(text);
+                        self.sync_plot_field_edit();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let mut mutated = false;
+        let mut finish = false;
+        if let Some(edit) = self.plot_field_edit.as_mut() {
+            match key {
+                egui::Key::Escape | egui::Key::Enter => {
+                    finish = true;
+                }
+                egui::Key::Tab => {
+                    ctx.input_mut(|input| {
+                        input.consume_key(modifiers, key);
+                    });
+                    finish = true;
+                }
+                egui::Key::Backspace => mutated = edit.buffer.delete_backward(),
+                egui::Key::Delete => mutated = edit.buffer.delete_forward(),
+                egui::Key::ArrowLeft => mutated = edit.buffer.move_left(extend),
+                egui::Key::ArrowRight => mutated = edit.buffer.move_right(extend),
+                egui::Key::Home => mutated = edit.buffer.move_home(extend),
+                egui::Key::End => mutated = edit.buffer.move_end(extend),
+                _ => {}
+            }
+        }
+        if mutated {
+            self.history.break_coalescing();
+            self.sync_plot_field_edit();
+        }
+        if finish {
+            self.finish_plot_field_edit();
         }
     }
 
@@ -4296,25 +5222,33 @@ impl MathcrabApp {
                 y: press_screen.y - canvas_min.y,
             };
             let press_doc = self.model.view.screen_to_doc(press_canvas);
+            let press_on_plot_field = self.plot_field_at_doc(press_doc).is_some();
+            if !press_on_plot_field && self.plot_field_edit.is_some() {
+                self.finish_plot_field_edit();
+            }
             let mut started = false;
 
-            let selected_handle = self.model.selected_region.and_then(|selected_id| {
-                let region = self
-                    .sheet
-                    .regions
-                    .iter()
-                    .find(|region| region.id == selected_id)?;
-                let rect = if matches!(region.kind, RegionDisplayKind::Math { .. }) {
-                    self.math_region_live_doc_rect(region, &shaper)
-                } else {
-                    self.sheet.region_rect(region)
-                };
-                Some((
-                    selected_id,
-                    resize_handle_grab_doc_rect(rect),
-                    region.bounds,
-                ))
-            });
+            let selected_handle = if press_on_plot_field {
+                None
+            } else {
+                self.model.selected_region.and_then(|selected_id| {
+                    let region = self
+                        .sheet
+                        .regions
+                        .iter()
+                        .find(|region| region.id == selected_id)?;
+                    let rect = if matches!(region.kind, RegionDisplayKind::Math { .. }) {
+                        self.math_region_live_doc_rect(region, &shaper)
+                    } else {
+                        self.sheet.region_rect(region)
+                    };
+                    Some((
+                        selected_id,
+                        resize_handle_grab_doc_rect(rect),
+                        region.bounds,
+                    ))
+                })
+            };
             if let Some((selected_id, handle, bounds)) = selected_handle
                 && handle.contains(press_doc)
             {
@@ -4329,10 +5263,14 @@ impl MathcrabApp {
                 started = true;
             }
 
-            let hit_info = self.sheet.hit_test(press_doc).and_then(|hit| {
-                let region = self.sheet.regions.iter().find(|region| region.id == hit)?;
-                Some((hit, region.page, self.sheet.region_rect(region)))
-            });
+            let hit_info = if press_on_plot_field {
+                None
+            } else {
+                self.sheet.hit_test(press_doc).and_then(|hit| {
+                    let region = self.sheet.regions.iter().find(|region| region.id == hit)?;
+                    Some((hit, region.page, self.sheet.region_rect(region)))
+                })
+            };
             if !started && let Some((hit, page, rect)) = hit_info {
                 self.model.selected_region = Some(hit);
                 self.current_page = page;
@@ -4452,7 +5390,23 @@ impl MathcrabApp {
                 y: position.y - canvas_min.y,
             };
             let doc_point = self.model.view.screen_to_doc(canvas_point);
-            if let Some(tool) = self.placement {
+            let clicked_plot_field = self.plot_field_at_doc(doc_point);
+            let current_plot_field = self
+                .plot_field_edit
+                .as_ref()
+                .map(|edit| (edit.region_id, edit.field));
+            if self.plot_field_edit.is_some() && clicked_plot_field != current_plot_field {
+                self.finish_plot_field_edit();
+            }
+            if let Some((region_id, field)) = clicked_plot_field {
+                if current_plot_field != Some((region_id, field)) || self.plot_field_edit.is_none()
+                {
+                    self.begin_plot_field_edit(region_id, field);
+                }
+                if let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id) {
+                    self.current_page = region.page;
+                }
+            } else if let Some(tool) = self.placement {
                 if let Some(page) = page_at_doc_point(&self.document.worksheet, doc_point) {
                     let origin = self.sheet.page_origin(page);
                     let pos = mathcrab_document::Position {
@@ -4497,7 +5451,9 @@ impl MathcrabApp {
                                 RegionDisplayKind::Math { outcome, .. } => {
                                     self.active_eval_embedded_text(region_id, outcome.as_ref())
                                 }
-                                RegionDisplayKind::Text { .. } => None,
+                                RegionDisplayKind::Text { .. } | RegionDisplayKind::Plot { .. } => {
+                                    None
+                                }
                             };
                             let defined_names = self.defined_names_up_to(region_id);
                             let unit_pred =
@@ -4641,6 +5597,30 @@ impl MathcrabApp {
                 self.sheet
                     .hit_test(self.model.view.screen_to_doc(canvas_point))
             });
+        let plot_hover_now: Option<(u64, PlotHover)> = pointer
+            .filter(|pointer| canvas_rect.contains(*pointer) && !dragging)
+            .and_then(|pointer| {
+                let canvas_point = Point {
+                    x: pointer.x - canvas_min.x,
+                    y: pointer.y - canvas_min.y,
+                };
+                let doc_point = self.model.view.screen_to_doc(canvas_point);
+                let hit = self.sheet.hit_test(doc_point)?;
+                let region = self.sheet.regions.iter().find(|r| r.id == hit)?;
+                let RegionDisplayKind::Plot { render, .. } = &region.kind else {
+                    return None;
+                };
+                let page_origin = self.sheet.page_origin(region.page);
+                let content_origin = Point {
+                    x: page_origin.x + region.pos.x + REGION_PADDING,
+                    y: page_origin.y + region.pos.y + REGION_PADDING,
+                };
+                let local = Point {
+                    x: doc_point.x - content_origin.x,
+                    y: doc_point.y - content_origin.y,
+                };
+                plot_ui::hover_plot(render, local).map(|hover| (region.id, hover))
+            });
         for region in &self.sheet.regions {
             let doc_rect = if matches!(region.kind, RegionDisplayKind::Math { .. }) {
                 self.math_region_live_doc_rect(region, &paint_shaper)
@@ -4686,7 +5666,18 @@ impl MathcrabApp {
                 let clip = screen.intersect(canvas_rect);
                 if clip.is_positive() {
                     let region_painter = painter.with_clip_rect(clip);
-                    self.paint_region(&region_painter, region, canvas_min, palette, &paint_shaper);
+                    let region_hover = plot_hover_now
+                        .as_ref()
+                        .filter(|(id, _)| *id == region.id)
+                        .map(|(_, hover)| hover);
+                    self.paint_region(
+                        &region_painter,
+                        region,
+                        canvas_min,
+                        palette,
+                        &paint_shaper,
+                        region_hover,
+                    );
                 }
 
                 if selected && !editing_region {
@@ -4744,6 +5735,38 @@ impl MathcrabApp {
                     };
                     (region.accessible_label(), text.clone(), role, *editing)
                 }
+                RegionDisplayKind::Plot { plot, render } => {
+                    let editing = self
+                        .plot_field_edit
+                        .as_ref()
+                        .is_some_and(|edit| edit.region_id == region.id);
+                    let value = if let Some(error) = &render.error {
+                        format!("error: {error}")
+                    } else {
+                        let expressions: Vec<&str> = plot
+                            .plot
+                            .traces
+                            .iter()
+                            .filter_map(|trace| match plot.plot.kind {
+                                PlotKind::Xy => trace
+                                    .y_expr
+                                    .as_deref()
+                                    .filter(|expression| !expression.trim().is_empty()),
+                                PlotKind::Polar => trace
+                                    .r_expr
+                                    .as_deref()
+                                    .filter(|expression| !expression.trim().is_empty()),
+                            })
+                            .collect();
+                        expressions.join(", ")
+                    };
+                    let role = if editing {
+                        egui::accesskit::Role::MultilineTextInput
+                    } else {
+                        egui::accesskit::Role::Button
+                    };
+                    (region.accessible_label(), value, role, editing)
+                }
             };
             let mut info = egui::WidgetInfo::new(role);
             info.label = Some(label);
@@ -4775,6 +5798,11 @@ impl MathcrabApp {
                 region_response.request_focus();
             }
         }
+        self.plot_hover = if self.plot_crosshair {
+            plot_hover_now
+        } else {
+            None
+        };
         if let Some(point) = self.insertion_point() {
             let origin = self.sheet.page_origin(point.page);
             let rect = DocRect::new(
@@ -4896,7 +5924,7 @@ impl MathcrabApp {
                 RegionDisplayKind::Math { outcome, .. } => {
                     self.active_eval_embedded_text(region.id, outcome.as_ref())
                 }
-                RegionDisplayKind::Text { .. } => None,
+                RegionDisplayKind::Text { .. } | RegionDisplayKind::Plot { .. } => None,
             };
             let embedded = eval_text.is_some();
             let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
@@ -5017,6 +6045,7 @@ impl MathcrabApp {
         canvas_min: Pos2,
         palette: Palette,
         shaper: &EguiShaper<'_>,
+        hover: Option<&PlotHover>,
     ) {
         let zoom = self.model.view.zoom();
         match &region.kind {
@@ -5372,6 +6401,191 @@ impl MathcrabApp {
                     }
                 }
             }
+            RegionDisplayKind::Plot { plot, render } => {
+                let page_origin = self.sheet.page_origin(region.page);
+                let content_origin = Point {
+                    x: page_origin.x + region.pos.x + REGION_PADDING,
+                    y: page_origin.y + region.pos.y + REGION_PADDING,
+                };
+                paint_plot_scene(
+                    painter,
+                    canvas_min,
+                    &self.model.view,
+                    render,
+                    content_origin,
+                );
+                if let Some(error) = &render.error {
+                    let content_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
+                    let content_height = (region.bounds.height - 2.0 * REGION_PADDING).max(1.0);
+                    let inner = plot_ui::plot_scene_inner_rect(content_width, content_height);
+                    let error_doc = Point {
+                        x: content_origin.x + inner.x + 8.0,
+                        y: content_origin.y + inner.y + 15.0,
+                    };
+                    let error_screen = doc_point_to_screen(&self.model.view, error_doc, canvas_min);
+                    let font_size = (9.5 * zoom).max(1.0);
+                    let mut job = LayoutJob::simple(
+                        format!("Plot error: {error}"),
+                        FontId::proportional(font_size),
+                        palette.error,
+                        (inner.width * zoom - 16.0).max(20.0),
+                    );
+                    job.wrap.max_rows = 3;
+                    let galley = painter.layout_job(job);
+                    painter.galley(error_screen, galley, palette.error);
+                }
+                if plot.show_axis_expressions {
+                    let active_edit = self
+                        .plot_field_edit
+                        .as_ref()
+                        .filter(|edit| edit.region_id == region.id);
+                    for field in &render.fields {
+                        let field_doc = DocRect::new(
+                            content_origin.x + field.rect.x,
+                            content_origin.y + field.rect.y,
+                            field.rect.width,
+                            field.rect.height,
+                        );
+                        let field_screen =
+                            doc_rect_to_screen(&self.model.view, field_doc, canvas_min);
+                        if !field_screen.intersects(painter.clip_rect()) {
+                            continue;
+                        }
+                        let is_active = active_edit.is_some_and(|edit| edit.field == field.id);
+                        let background = if is_active {
+                            palette.accent_fill
+                        } else {
+                            palette.page
+                        };
+                        painter.rect_filled(field_screen, 2.0, background);
+                        painter.rect_stroke(
+                            field_screen,
+                            2.0,
+                            Stroke::new(
+                                if is_active { 1.5 } else { 1.0 },
+                                if is_active {
+                                    palette.selection_border
+                                } else {
+                                    palette.region_border
+                                },
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        let mut text_x = field_screen.min.x + 4.0;
+                        if let Some(color) = field.swatch {
+                            let swatch = egui::Rect::from_min_size(
+                                Pos2::new(field_screen.min.x + 3.0, field_screen.min.y + 3.0),
+                                Vec2::new(3.0, (field_screen.height() - 6.0).max(1.0)),
+                            );
+                            painter.rect_filled(swatch, 1.0, plot_color32(color));
+                            text_x += 6.0;
+                        }
+                        let editing_this = if is_active { active_edit } else { None };
+                        let raw_value =
+                            editing_this.map_or(field.value.as_str(), |edit| edit.buffer.text());
+                        let display = if raw_value.is_empty() {
+                            field.placeholder.as_str()
+                        } else {
+                            raw_value
+                        };
+                        let mut text_format = TextFormat::simple(
+                            FontId::proportional((8.5 * zoom).max(1.0)),
+                            if raw_value.is_empty() && editing_this.is_none() {
+                                palette.ink.gamma_multiply(0.45)
+                            } else {
+                                palette.ink
+                            },
+                        );
+                        let _ = &mut text_format;
+                        let full_text = format!("{}{}", field.prefix, display);
+                        let color = text_format.color;
+                        let job = LayoutJob::simple_singleline(
+                            full_text,
+                            text_format.font_id.clone(),
+                            color,
+                        );
+                        let galley = painter.layout_job(job);
+                        let text_y = field_screen.center().y - galley.size().y * 0.5;
+                        let clip_painter = painter.with_clip_rect(field_screen.shrink(1.0));
+                        clip_painter.galley(Pos2::new(text_x, text_y), galley, color);
+                        if let Some(edit) = editing_this {
+                            let caret_byte = edit.buffer.caret().min(raw_value.len());
+                            let before = format!("{}{}", field.prefix, &raw_value[..caret_byte]);
+                            let caret_dx = shaper.measure_width(&before, 8.5) * zoom;
+                            let caret_x = (text_x + caret_dx).min(field_screen.max.x - 2.0);
+                            painter.line_segment(
+                                [
+                                    Pos2::new(caret_x, field_screen.min.y + 2.0),
+                                    Pos2::new(caret_x, field_screen.max.y - 2.0),
+                                ],
+                                Stroke::new((1.5 * zoom).max(1.0), palette.caret),
+                            );
+                        }
+                    }
+                }
+                if let Some(hover) = hover {
+                    let area_doc = DocRect::new(
+                        content_origin.x + render.scene.plot_area.x as f32,
+                        content_origin.y + render.scene.plot_area.y as f32,
+                        render.scene.plot_area.width as f32,
+                        render.scene.plot_area.height as f32,
+                    );
+                    let area_screen = doc_rect_to_screen(&self.model.view, area_doc, canvas_min);
+                    let pointer_doc = Point {
+                        x: content_origin.x + hover.content_point.x,
+                        y: content_origin.y + hover.content_point.y,
+                    };
+                    let pointer_screen =
+                        doc_point_to_screen(&self.model.view, pointer_doc, canvas_min);
+                    if area_screen.contains(pointer_screen) {
+                        let crosshair_color = palette.selection_border.gamma_multiply(0.78);
+                        let crosshair_stroke = Stroke::new(1.0, crosshair_color);
+                        painter.line_segment(
+                            [
+                                Pos2::new(pointer_screen.x, area_screen.min.y),
+                                Pos2::new(pointer_screen.x, area_screen.max.y),
+                            ],
+                            crosshair_stroke,
+                        );
+                        painter.line_segment(
+                            [
+                                Pos2::new(area_screen.min.x, pointer_screen.y),
+                                Pos2::new(area_screen.max.x, pointer_screen.y),
+                            ],
+                            crosshair_stroke,
+                        );
+                        painter.circle_filled(
+                            pointer_screen,
+                            (3.0 * zoom).max(2.0),
+                            palette.selection_border,
+                        );
+                        let font_size = (9.5 * zoom).max(1.0);
+                        let job = LayoutJob::simple_singleline(
+                            hover.readout.clone(),
+                            FontId::proportional(font_size),
+                            palette.ink,
+                        );
+                        let galley = painter.layout_job(job);
+                        let pad = 4.0;
+                        let readout_rect = egui::Rect::from_min_size(
+                            Pos2::new(area_screen.min.x + 4.0, area_screen.min.y + 4.0),
+                            Vec2::new(galley.size().x + 2.0 * pad, galley.size().y + 2.0 * pad),
+                        );
+                        painter.rect_filled(readout_rect, 2.0, palette.page.gamma_multiply(0.94));
+                        painter.rect_stroke(
+                            readout_rect,
+                            2.0,
+                            Stroke::new(1.0, palette.region_border),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            Pos2::new(readout_rect.min.x + pad, readout_rect.min.y + pad),
+                            galley,
+                            palette.ink,
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -5444,9 +6658,13 @@ fn region_accessibility_description(
     selected: bool,
     editing: bool,
 ) -> String {
-    let kind = match region.kind {
+    let kind = match &region.kind {
         RegionDisplayKind::Math { .. } => "Math region",
         RegionDisplayKind::Text { .. } => "Text region",
+        RegionDisplayKind::Plot { plot, .. } => match plot.plot.kind {
+            PlotKind::Xy => "XY plot region",
+            PlotKind::Polar => "Polar plot region",
+        },
     };
     let state = if editing {
         "editing"
@@ -5784,6 +7002,38 @@ fn paint_dashed_rect(painter: &egui::Painter, rect: egui::Rect, stroke: Stroke, 
 
 /// Snap a page-local position to the nearest grid point that keeps an
 /// insertion placeholder on the page.
+fn format_thickness(thickness: f32) -> String {
+    if (thickness.fract()).abs() < 1e-6 {
+        format!("{} pt", thickness as i32)
+    } else {
+        format!("{thickness:.1} pt")
+    }
+}
+
+fn ensure_plot_trace(plot: &mut PlotRegion, index: usize) -> &mut mathcrab_plot::TraceSpec {
+    while plot.plot.traces.len() <= index {
+        plot_add_trace(plot);
+    }
+    &mut plot.plot.traces[index]
+}
+
+fn toggle_axis_log_scale(axis: &mut mathcrab_plot::AxisSpec) {
+    if axis.scale == AxisScale::Log10 {
+        axis.scale = AxisScale::Linear;
+        return;
+    }
+    axis.scale = AxisScale::Log10;
+    if axis.min.is_none_or(|min| !min.is_finite() || min <= 0.0) {
+        axis.min = Some(0.01);
+    }
+    if axis
+        .max
+        .is_none_or(|max| !max.is_finite() || max <= 0.0 || axis.min.is_some_and(|min| max <= min))
+    {
+        axis.max = Some(10.0);
+    }
+}
+
 fn snap_to_grid(
     worksheet: &mathcrab_document::Worksheet,
     page: usize,
@@ -5873,6 +7123,300 @@ fn local_rect_to_screen(
             (local.height * view.zoom()).max(0.0),
         ),
     )
+}
+
+fn plot_color32(color: PlotColor) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a)
+}
+
+fn plot_stroke_to_egui(stroke: mathcrab_plot::Stroke, zoom: f32) -> Stroke {
+    Stroke::new(
+        ((stroke.thickness as f32) * zoom).max(0.5),
+        plot_color32(stroke.color),
+    )
+}
+
+fn paint_plot_polyline(
+    painter: &egui::Painter,
+    points: &[Pos2],
+    stroke: Stroke,
+    dash: Option<&[f64]>,
+    zoom: f32,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let Some(pattern) = dash else {
+        painter.add(egui::Shape::line(points.to_vec(), stroke));
+        return;
+    };
+    let screen_pattern: Vec<f32> = pattern
+        .iter()
+        .map(|value| (*value as f32 * zoom).max(0.5))
+        .collect();
+    if screen_pattern.is_empty() || !screen_pattern.len().is_multiple_of(2) {
+        painter.add(egui::Shape::line(points.to_vec(), stroke));
+        return;
+    }
+    let mut pattern_index = 0usize;
+    let mut remaining = screen_pattern[0];
+    let mut drawing = true;
+    for pair in points.windows(2) {
+        let mut start = pair[0];
+        let end = pair[1];
+        let mut remaining_segment = (end - start).length();
+        if remaining_segment <= f32::EPSILON {
+            continue;
+        }
+        let direction = (end - start) / remaining_segment;
+        while remaining_segment > f32::EPSILON {
+            let step = remaining.min(remaining_segment);
+            let next = start + direction * step;
+            if drawing {
+                painter.line_segment([start, next], stroke);
+            }
+            start = next;
+            remaining_segment -= step;
+            remaining -= step;
+            if remaining <= 1.0e-3 {
+                pattern_index = (pattern_index + 1) % screen_pattern.len();
+                remaining = screen_pattern[pattern_index];
+                drawing = pattern_index.is_multiple_of(2);
+            }
+        }
+    }
+}
+
+fn paint_plot_symbol(
+    painter: &egui::Painter,
+    center: Pos2,
+    symbol: PlotSymbolKind,
+    size: f32,
+    color: Color32,
+    zoom: f32,
+) {
+    let half = (size * zoom).max(0.8);
+    match symbol {
+        PlotSymbolKind::Circle => {
+            painter.circle_filled(center, half, color);
+        }
+        PlotSymbolKind::Square => {
+            painter.rect_filled(
+                egui::Rect::from_center_size(center, Vec2::splat(half * 2.0)),
+                0.0,
+                color,
+            );
+        }
+        PlotSymbolKind::Diamond => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(0.0, -half),
+                    center + Vec2::new(half, 0.0),
+                    center + Vec2::new(0.0, half),
+                    center + Vec2::new(-half, 0.0),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        PlotSymbolKind::Triangle => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(0.0, -half),
+                    center + Vec2::new(half, half),
+                    center + Vec2::new(-half, half),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        PlotSymbolKind::Cross => {
+            let r = half * 0.8;
+            let stroke = Stroke::new((0.8 * zoom).max(0.75), color);
+            painter.line_segment(
+                [center + Vec2::new(-r, -r), center + Vec2::new(r, r)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r, r), center + Vec2::new(r, -r)],
+                stroke,
+            );
+        }
+        PlotSymbolKind::Plus => {
+            let r = half * 0.8;
+            let stroke = Stroke::new((0.8 * zoom).max(0.75), color);
+            painter.line_segment(
+                [center + Vec2::new(-r, 0.0), center + Vec2::new(r, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(0.0, -r), center + Vec2::new(0.0, r)],
+                stroke,
+            );
+        }
+    }
+}
+
+fn paint_plot_scene(
+    painter: &egui::Painter,
+    canvas_min: Pos2,
+    view: &ViewState,
+    render: &PlotRenderData,
+    content_origin: Point,
+) {
+    let zoom = view.zoom();
+    for op in &render.scene.ops {
+        match op {
+            PlotDrawOp::Polyline { points, stroke } => {
+                let screen_points: Vec<Pos2> = points
+                    .iter()
+                    .map(|point| {
+                        doc_point_to_screen(
+                            view,
+                            Point {
+                                x: content_origin.x + point.x as f32,
+                                y: content_origin.y + point.y as f32,
+                            },
+                            canvas_min,
+                        )
+                    })
+                    .collect();
+                let pattern = stroke.line_style.dash_pattern();
+                paint_plot_polyline(
+                    painter,
+                    &screen_points,
+                    plot_stroke_to_egui(*stroke, zoom),
+                    (!pattern.is_empty()).then_some(pattern),
+                    zoom,
+                );
+            }
+            PlotDrawOp::Point {
+                center,
+                symbol,
+                size,
+                color,
+            } => {
+                let screen = doc_point_to_screen(
+                    view,
+                    Point {
+                        x: content_origin.x + center.x as f32,
+                        y: content_origin.y + center.y as f32,
+                    },
+                    canvas_min,
+                );
+                paint_plot_symbol(
+                    painter,
+                    screen,
+                    *symbol,
+                    *size as f32,
+                    plot_color32(*color),
+                    zoom,
+                );
+            }
+            PlotDrawOp::Bar { rect, color } => {
+                let doc_rect = DocRect::new(
+                    content_origin.x + rect.x as f32,
+                    content_origin.y + rect.y as f32,
+                    rect.width as f32,
+                    rect.height as f32,
+                );
+                let screen = doc_rect_to_screen(view, doc_rect, canvas_min);
+                painter.rect_filled(screen, 0.0, plot_color32(*color));
+            }
+            PlotDrawOp::Marker { from, to, stroke } | PlotDrawOp::Line { from, to, stroke } => {
+                let a = doc_point_to_screen(
+                    view,
+                    Point {
+                        x: content_origin.x + from.x as f32,
+                        y: content_origin.y + from.y as f32,
+                    },
+                    canvas_min,
+                );
+                let b = doc_point_to_screen(
+                    view,
+                    Point {
+                        x: content_origin.x + to.x as f32,
+                        y: content_origin.y + to.y as f32,
+                    },
+                    canvas_min,
+                );
+                let pattern = stroke.line_style.dash_pattern();
+                paint_plot_polyline(
+                    painter,
+                    &[a, b],
+                    plot_stroke_to_egui(*stroke, zoom),
+                    (!pattern.is_empty()).then_some(pattern),
+                    zoom,
+                );
+            }
+            PlotDrawOp::Rect { rect, fill, stroke } => {
+                let doc_rect = DocRect::new(
+                    content_origin.x + rect.x as f32,
+                    content_origin.y + rect.y as f32,
+                    rect.width as f32,
+                    rect.height as f32,
+                );
+                let screen = doc_rect_to_screen(view, doc_rect, canvas_min);
+                if let Some(fill) = fill {
+                    painter.rect_filled(screen, 0.0, plot_color32(*fill));
+                }
+                if let Some(stroke) = stroke {
+                    painter.rect_stroke(
+                        screen,
+                        0.0,
+                        plot_stroke_to_egui(*stroke, zoom),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            PlotDrawOp::Text {
+                position,
+                text,
+                color,
+                font_size,
+                anchor,
+                rotation_deg,
+            } => {
+                if text.is_empty() {
+                    continue;
+                }
+                let screen = doc_point_to_screen(
+                    view,
+                    Point {
+                        x: content_origin.x + position.x as f32,
+                        y: content_origin.y + position.y as f32,
+                    },
+                    canvas_min,
+                );
+                let font_size = ((*font_size as f32) * zoom).max(1.0);
+                let color = plot_color32(*color);
+                let job = LayoutJob::simple_singleline(
+                    text.clone(),
+                    FontId::proportional(font_size),
+                    color,
+                );
+                let galley = painter.layout_job(job);
+                let size = galley.size();
+                let horizontal_offset = match anchor {
+                    TextAnchor::Start => 0.0,
+                    TextAnchor::Middle => -size.x * 0.5,
+                    TextAnchor::End => -size.x,
+                };
+                if rotation_deg.abs() > 1.0e-6 {
+                    let top_left = Pos2::new(screen.x - size.x * 0.5, screen.y - size.y * 0.5);
+                    let shape = egui::epaint::TextShape::new(top_left, galley, color)
+                        .with_angle_and_anchor(
+                            (*rotation_deg as f32).to_radians(),
+                            egui::Align2::CENTER_CENTER,
+                        );
+                    painter.add(shape);
+                } else {
+                    let top_left = Pos2::new(screen.x + horizontal_offset, screen.y - size.y * 0.8);
+                    painter.galley(top_left, galley, color);
+                }
+            }
+        }
+    }
 }
 
 struct DrawOpPaintStyle<'a> {

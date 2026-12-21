@@ -6,6 +6,10 @@
 //! invariants can be tested headlessly.
 
 use mathcrab_core::FormatOptions;
+use mathcrab_plot::{
+    Color as PlotColor, LineStyle as PlotLineStyle, SymbolKind as PlotSymbolKind,
+    TraceStyle as PlotTraceStyle,
+};
 
 /// Minimum display precision (significant digits or fixed decimal places).
 pub const MIN_PRECISION: usize = 1;
@@ -26,11 +30,14 @@ pub enum RibbonTab {
     Formatting,
     /// Document and page layout: pages, page setup, grid, zoom, and theme.
     Document,
+    /// Plot authoring: insert plots, traces, styles, axes, markers and
+    /// crosshair controls.
+    Plots,
 }
 
 impl RibbonTab {
     /// All ribbon tabs in display order.
-    pub const ALL: &'static [Self] = &[Self::Math, Self::Formatting, Self::Document];
+    pub const ALL: &'static [Self] = &[Self::Math, Self::Formatting, Self::Document, Self::Plots];
 
     /// Human-readable tab title.
     pub const fn label(self) -> &'static str {
@@ -38,6 +45,7 @@ impl RibbonTab {
             Self::Math => "Math",
             Self::Formatting => "Formatting",
             Self::Document => "Document",
+            Self::Plots => "Plots",
         }
     }
 
@@ -47,9 +55,53 @@ impl RibbonTab {
             Self::Math => 0,
             Self::Formatting => 1,
             Self::Document => 2,
+            Self::Plots => 3,
         }
     }
 }
+
+/// Available trace line thicknesses in document points, matching Mathcad
+/// Prime's `PlotLineTicknessType` menu (`0.5`, `1`, `2`, `4`, `6`).
+pub const PLOT_THICKNESSES: &[f32] = &[0.5, 1.0, 2.0, 4.0, 6.0];
+
+/// Named trace colors matching Mathcad Prime's default plot color table.
+pub const PLOT_COLORS: &[(&str, PlotColor)] = &[
+    ("Dark Blue", PlotColor::rgb(0, 0, 139)),
+    ("Black", PlotColor::rgb(0, 0, 0)),
+    ("Red", PlotColor::rgb(255, 0, 0)),
+    ("Yellow", PlotColor::rgb(255, 255, 0)),
+    ("Orange", PlotColor::rgb(255, 165, 0)),
+    ("Green", PlotColor::rgb(0, 128, 0)),
+    ("Blue", PlotColor::rgb(0, 0, 255)),
+];
+
+/// Trace rendering styles offered by the Plots Ribbon tab.
+pub const PLOT_TRACE_STYLES: &[(PlotTraceStyle, &str)] = &[
+    (PlotTraceStyle::Lines, "Line"),
+    (PlotTraceStyle::Bar, "Bar"),
+    (PlotTraceStyle::Points, "Scatter"),
+    (PlotTraceStyle::LinesAndPoints, "Line + Symbol"),
+    (PlotTraceStyle::Stem, "Stem"),
+    (PlotTraceStyle::Step, "Step"),
+];
+
+/// Line dash styles offered by the Plots Ribbon tab.
+pub const PLOT_LINE_STYLES: &[(PlotLineStyle, &str)] = &[
+    (PlotLineStyle::Solid, "Solid"),
+    (PlotLineStyle::Dashed, "Dashed"),
+    (PlotLineStyle::Dotted, "Dotted"),
+    (PlotLineStyle::DashDot, "Dash Dot"),
+];
+
+/// Point symbol shapes offered by the Plots Ribbon tab.
+pub const PLOT_SYMBOLS: &[(PlotSymbolKind, &str)] = &[
+    (PlotSymbolKind::Circle, "Circle"),
+    (PlotSymbolKind::Square, "Square"),
+    (PlotSymbolKind::Diamond, "Diamond"),
+    (PlotSymbolKind::Cross, "Cross"),
+    (PlotSymbolKind::Plus, "Plus"),
+    (PlotSymbolKind::Triangle, "Triangle"),
+];
 
 /// Numeric result formatting style selectable from the Formatting ribbon tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -292,6 +344,44 @@ pub enum RibbonAction {
     CycleTheme,
     /// Trigger an immediate full worksheet recalculation.
     RecalculateNow,
+    /// Insert a new interactive 2D XY plot region at the insertion point.
+    InsertXyPlot,
+    /// Insert a new interactive polar plot region at the insertion point.
+    InsertPolarPlot,
+    /// Append a new empty trace to the active plot region.
+    PlotAddTrace,
+    /// Delete the active trace from the active plot region.
+    PlotDeleteTrace,
+    /// Change the active trace rendering style.
+    PlotSetTraceStyle(PlotTraceStyle),
+    /// Change the active trace line dash style.
+    PlotSetLineStyle(PlotLineStyle),
+    /// Change the active trace stroke thickness in points.
+    PlotSetThickness(f32),
+    /// Change the active trace point symbol shape.
+    PlotSetSymbol(PlotSymbolKind),
+    /// Change the active trace color.
+    PlotSetColor(PlotColor),
+    /// Toggle base-10 logarithmic scaling on the primary X (or θ) axis.
+    PlotToggleLogX,
+    /// Toggle base-10 logarithmic scaling on the primary Y (or radial) axis.
+    PlotToggleLogY,
+    /// Toggle crossed-at-origin versus boxed axes.
+    PlotToggleBoxedCrossed,
+    /// Toggle plot gridlines.
+    PlotToggleGridlines,
+    /// Add a vertical marker line at the plot midpoint or hovered X value.
+    PlotAddVerticalMarker,
+    /// Add a horizontal marker line at the plot midpoint or hovered Y value.
+    PlotAddHorizontalMarker,
+    /// Remove all marker lines from the active plot.
+    PlotClearMarkers,
+    /// Toggle the hover crosshair coordinate readout.
+    PlotToggleCrosshair,
+    /// Toggle the plot legend.
+    PlotToggleLegend,
+    /// Toggle inline axis-expression placeholders.
+    PlotToggleAxisExpressions,
 }
 
 /// Pure UI state owned by the Ribbon controller.
@@ -932,7 +1022,7 @@ mod tests {
 
     #[test]
     fn ribbon_tabs_all_and_indices_are_consistent() {
-        assert_eq!(RibbonTab::ALL.len(), 3);
+        assert_eq!(RibbonTab::ALL.len(), 4);
         for (expected_idx, &tab) in RibbonTab::ALL.iter().enumerate() {
             assert_eq!(tab.index(), expected_idx);
             assert!(!tab.label().is_empty());
