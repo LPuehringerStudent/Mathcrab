@@ -41,6 +41,7 @@ impl DocumentSnapshot {
             .map(|region| match &region.kind {
                 mathcrab_document::RegionKind::Text(text) => text.len(),
                 mathcrab_document::RegionKind::Math(_) => 128,
+                _ => 128,
             })
             .sum::<usize>()
             .saturating_add(self.worksheet.pages.len().saturating_mul(16))

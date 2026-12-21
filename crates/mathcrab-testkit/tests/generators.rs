@@ -721,6 +721,7 @@ fn generated_worksheets_cover_document_model_features() {
                     saw_text = true;
                     assert!(text.chars().count() <= GenConfig::default().max_string_chars);
                 }
+                _ => {}
             }
             if let Some(size) = worksheet.region_size(region.id) {
                 saw_size = true;
