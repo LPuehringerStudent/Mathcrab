@@ -918,16 +918,21 @@ fn arg_boundaries_non_utf8_args_unix() {
     assert_no_panic(&out, "legacy missing non-UTF-8 path");
 
     // Non-UTF-8 existing text file path can be opened and evaluated cleanly.
-    let existing_non_utf8 = temp
-        .path()
-        .join(OsString::from_vec(vec![b'f', 0xfe, b'.', b't', b'x', b't']));
-    fs::write(&existing_non_utf8, b"6 * 7 =\n").expect("write non-utf8 filename");
-    let out = mathcrab_os(&[
-        OsString::from("run"),
-        existing_non_utf8.as_os_str().to_os_string(),
-    ]);
-    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
-    assert_eq!(stdout_text(&out), expected_line("6 * 7 =", "42"));
+    // APFS rejects invalid UTF-8 byte sequences in filenames, so this part is
+    // only meaningful on Unix filesystems that allow arbitrary bytes.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let existing_non_utf8 = temp
+            .path()
+            .join(OsString::from_vec(vec![b'f', 0xfe, b'.', b't', b'x', b't']));
+        fs::write(&existing_non_utf8, b"6 * 7 =\n").expect("write non-utf8 filename");
+        let out = mathcrab_os(&[
+            OsString::from("run"),
+            existing_non_utf8.as_os_str().to_os_string(),
+        ]);
+        assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected_line("6 * 7 =", "42"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,7 +1033,7 @@ fn extension_detection_case_insensitive_and_overrides() {
 
     // `convert` accepts arbitrary input extension and case-insensitive `.mcrab` output extension.
     let bin_input = temp.write("raw.bin", &mcdx_raw);
-    for out_name in ["out.MCRAB", "out.McRaB"] {
+    for out_name in ["upper-out.MCRAB", "mixed-out.McRaB"] {
         let out_path = temp.path().join(out_name);
         let out = mathcrab(&["convert", utf8_path(&bin_input), utf8_path(&out_path)]);
         assert_eq!(
