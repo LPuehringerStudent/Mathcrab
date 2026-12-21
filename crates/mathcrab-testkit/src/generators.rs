@@ -1567,6 +1567,7 @@ impl Generator {
         worksheet.settings = settings;
         worksheet.metadata = metadata;
         let page_total = worksheet.pages.len();
+        let region_count = regions.len();
         for (index, kind) in regions.into_iter().enumerate() {
             let x = 36.0 + self.rng.below(1600) as f32 * 0.25;
             let y = 72.0 + index as f32 * 48.0 + self.rng.below(15) as f32 * 0.25;
@@ -1577,7 +1578,9 @@ impl Generator {
                 worksheet.set_region_size(id, Some(Size { width, height }));
             }
             if page_total > 1 {
-                let page = self.rng.below(page_total as u64) as usize;
+                // Non-decreasing page assignment preserves page-then-geometry
+                // reading order matching generation order.
+                let page = (index * page_total) / region_count.max(1);
                 worksheet.set_region_page(id, page);
             }
         }
