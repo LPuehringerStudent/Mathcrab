@@ -1,0 +1,1398 @@
+//! Toolkit-free interactive 2D plot region support for the Mathcrab app.
+//!
+//! This module bridges the persisted [`PlotRegion`] document payload to the
+//! deterministic `mathcrab-plot` engine: it resolves inline axis-limit
+//! expressions against the live worksheet environment, evaluates and lays out
+//! the plot into content-local drawing operations, computes editable inline
+//! placeholder boxes, performs field hit-testing, converts pointer positions
+//! to axis-unit hover readouts, and applies inline placeholder edits.
+//!
+//! No egui/eframe types appear here so plot evaluation, inline placeholder
+//! layout, live upstream recalculation, trace splitting and hover math are
+//! fully unit-testable without a display.
+
+use mathcrab_core::{Environment, is_valid_identifier};
+use mathcrab_document::{PlotRegion, RegionKind};
+use mathcrab_plot::{
+    AxisOverrideExpressions, AxisScale, AxisSpec, Color, EvaluatedPlot, Plot, PlotDrawOp, PlotKind,
+    PlotLayoutOptions, PlotLimits, PlotScene, Rect as PlotRect, Stroke, TraceSpec,
+    evaluate_plot_with_env, layout_plot, resolve_axis_expressions,
+};
+
+use crate::render_bridge::{Point, Rect};
+
+/// Default XY plot content width in points (excluding region padding).
+pub const DEFAULT_XY_WIDTH_PT: f32 = 300.0;
+/// Default XY plot content height in points (excluding region padding).
+pub const DEFAULT_XY_HEIGHT_PT: f32 = 230.0;
+/// Default polar plot content width in points (excluding region padding).
+pub const DEFAULT_POLAR_WIDTH_PT: f32 = 250.0;
+/// Default polar plot content height in points (excluding region padding).
+pub const DEFAULT_POLAR_HEIGHT_PT: f32 = 250.0;
+
+/// Minimum plot content width accepted for layout.
+pub const MIN_PLOT_WIDTH_PT: f32 = 120.0;
+/// Minimum plot content height accepted for layout.
+pub const MIN_PLOT_HEIGHT_PT: f32 = 100.0;
+
+/// Inline placeholder height in document points.
+const FIELD_HEIGHT: f32 = 16.0;
+/// Vertical gap between stacked inline placeholders.
+const FIELD_GAP: f32 = 3.0;
+/// Horizontal gap between bottom axis-limit placeholders.
+const FIELD_COLUMN_GAP: f32 = 4.0;
+/// Padding between plot content bounds and inline placeholders.
+const FIELD_PAD: f32 = 4.0;
+
+/// Identifies one editable inline placeholder on a plot region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlotFieldId {
+    /// Shared X-axis (or polar θ-axis) expression.
+    XExpression,
+    /// Y expression for XY plots or radius expression for polar plots.
+    TraceY(usize),
+    /// Primary X (or angular) minimum expression.
+    XMin,
+    /// Primary X (or angular) second-tick step expression.
+    XTickStep,
+    /// Primary X (or angular) maximum expression.
+    XMax,
+    /// Primary Y (or radial) minimum expression.
+    YMin,
+    /// Primary Y (or radial) second-tick step expression.
+    YTickStep,
+    /// Primary Y (or radial) maximum expression.
+    YMax,
+}
+
+impl PlotFieldId {
+    /// Human-readable category used in accessible names and tooltips.
+    pub fn category(self, kind: PlotKind) -> &'static str {
+        match self {
+            Self::XExpression => {
+                if kind == PlotKind::Polar {
+                    "θ expression"
+                } else {
+                    "X expression"
+                }
+            }
+            Self::TraceY(index) => {
+                if kind == PlotKind::Polar {
+                    if index == 0 {
+                        "r expression"
+                    } else {
+                        "r expression (additional trace)"
+                    }
+                } else if index == 0 {
+                    "Y expression"
+                } else {
+                    "Y expression (additional trace)"
+                }
+            }
+            Self::XMin => {
+                if kind == PlotKind::Polar {
+                    "θ minimum expression"
+                } else {
+                    "X minimum expression"
+                }
+            }
+            Self::XTickStep => {
+                if kind == PlotKind::Polar {
+                    "θ second-tick expression"
+                } else {
+                    "X second-tick expression"
+                }
+            }
+            Self::XMax => {
+                if kind == PlotKind::Polar {
+                    "θ maximum expression"
+                } else {
+                    "X maximum expression"
+                }
+            }
+            Self::YMin => {
+                if kind == PlotKind::Polar {
+                    "r minimum expression"
+                } else {
+                    "Y minimum expression"
+                }
+            }
+            Self::YTickStep => {
+                if kind == PlotKind::Polar {
+                    "r second-tick expression"
+                } else {
+                    "Y second-tick expression"
+                }
+            }
+            Self::YMax => {
+                if kind == PlotKind::Polar {
+                    "r maximum expression"
+                } else {
+                    "Y maximum expression"
+                }
+            }
+        }
+    }
+}
+
+/// One laid-out inline placeholder box in plot content-local points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotFieldBox {
+    /// Stable field identifier for editing and hit-testing.
+    pub id: PlotFieldId,
+    /// Accessible label (for example `"Y expression"`).
+    pub label: String,
+    /// Static prefix painted before the value (for example `"y = "`).
+    pub prefix: String,
+    /// Current persisted expression text, or empty when unset.
+    pub value: String,
+    /// Placeholder text painted when the field is empty.
+    pub placeholder: String,
+    /// Content-local bounding rectangle in document points.
+    pub rect: Rect,
+    /// Optional trace color swatch for trace-expression fields.
+    pub swatch: Option<Color>,
+}
+
+/// Hover coordinate readout in axis units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotHover {
+    /// Pointer position in plot content-local points.
+    pub content_point: Point,
+    /// Formatted live coordinate readout.
+    pub readout: String,
+    /// Primary/major coordinate value (X for XY, radius for polar).
+    pub x_value: f64,
+    /// Secondary coordinate value (Y for XY, angle for polar).
+    pub y_value: f64,
+    /// Optional display unit for the first coordinate.
+    pub x_unit: Option<String>,
+    /// Optional display unit for the second coordinate.
+    pub y_unit: Option<String>,
+}
+
+/// Result of evaluating and laying out one plot region.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotRenderData {
+    /// Shifted drawing operations in plot content-local document points.
+    pub scene: PlotScene,
+    /// Evaluated plot model when evaluation succeeded.
+    pub evaluated: Option<EvaluatedPlot>,
+    /// Inline placeholder boxes in plot content-local points.
+    pub fields: Vec<PlotFieldBox>,
+    /// Evaluation/layout error message when rendering failed.
+    pub error: Option<String>,
+}
+
+impl PlotRenderData {
+    /// Plot area rectangle in plot content-local points.
+    pub fn plot_area(&self) -> PlotRect {
+        self.scene.plot_area
+    }
+
+    /// Whether evaluation/layout succeeded without errors.
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// Collect all non-empty trace and axis expressions of a plot region.
+///
+/// Used for dependency tracking and spec cache keys so edits to any plot
+/// expression invalidate the region in the incremental engine graph.
+pub fn plot_region_expressions(region: &PlotRegion) -> Vec<String> {
+    let mut expressions = Vec::new();
+    let mut push = |value: &Option<String>| {
+        if let Some(value) = value
+            && !value.trim().is_empty()
+        {
+            expressions.push(value.clone());
+        }
+    };
+    push(&region.x_expression);
+    push(&region.axis_expressions.x_min);
+    push(&region.axis_expressions.x_max);
+    push(&region.axis_expressions.x_tick_step);
+    push(&region.axis_expressions.y_min);
+    push(&region.axis_expressions.y_max);
+    push(&region.axis_expressions.y_tick_step);
+    for trace in &region.plot.traces {
+        push(&trace.x_expr);
+        push(&trace.y_expr);
+        push(&trace.r_expr);
+        push(&trace.theta_expr);
+    }
+    expressions
+}
+
+/// Default content size for a new plot of `kind`.
+pub fn default_plot_size(kind: PlotKind) -> (f32, f32) {
+    match kind {
+        PlotKind::Xy => (DEFAULT_XY_WIDTH_PT, DEFAULT_XY_HEIGHT_PT),
+        PlotKind::Polar => (DEFAULT_POLAR_WIDTH_PT, DEFAULT_POLAR_HEIGHT_PT),
+    }
+}
+
+/// Content-local box reserved for the rendered plot scene.
+///
+/// Returns `(scene_x, scene_y, inner_width, inner_height)` where the plot
+/// scene is drawn inside the content bounds after reserving the left and
+/// bottom strips for inline axis placeholders.
+pub fn plot_scene_inner_rect(content_width: f32, content_height: f32) -> Rect {
+    let width = finite_non_negative(content_width);
+    let height = finite_non_negative(content_height);
+    let left_strip = left_strip_width(width);
+    let bottom_strip = bottom_strip_height(height);
+    let top_pad = 2.0_f32.min(height * 0.05);
+    let right_pad = 2.0_f32.min(width * 0.05);
+    let inner_width = (width - left_strip - right_pad).max(0.0);
+    let inner_height = (height - bottom_strip - top_pad).max(0.0);
+    Rect::new(left_strip, top_pad, inner_width, inner_height)
+}
+
+fn finite_non_negative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn left_strip_width(content_width: f32) -> f32 {
+    let desired = (content_width * 0.34).clamp(88.0, 112.0);
+    desired.min((content_width - 48.0).max(40.0))
+}
+
+fn bottom_strip_height(content_height: f32) -> f32 {
+    let desired = (content_height * 0.18).clamp(32.0, 44.0);
+    desired.min((content_height - 48.0).max(26.0))
+}
+
+/// Compute editable inline placeholder boxes for `region` and content size.
+pub fn layout_plot_fields(
+    region: &PlotRegion,
+    content_width: f32,
+    content_height: f32,
+) -> Vec<PlotFieldBox> {
+    if !region.show_axis_expressions {
+        return Vec::new();
+    }
+    let width = finite_non_negative(content_width);
+    let height = finite_non_negative(content_height);
+    let left_strip = left_strip_width(width);
+    let bottom_strip = bottom_strip_height(height);
+    let kind = region.plot.kind;
+    let (x_label, y_label) = match kind {
+        PlotKind::Xy => ("x", "y"),
+        PlotKind::Polar => ("θ", "r"),
+    };
+
+    let mut fields = Vec::new();
+
+    // Left strip: trace Y/r expressions on top, Y/r limit expressions below.
+    let limit_block_height = 3.0 * FIELD_HEIGHT + 2.0 * FIELD_GAP;
+    let limit_top = (height - bottom_strip - FIELD_PAD - limit_block_height).max(FIELD_PAD);
+    let trace_bottom = (limit_top - FIELD_GAP - FIELD_PAD).max(FIELD_PAD + FIELD_HEIGHT);
+    let trace_count = region.plot.traces.len().max(1);
+    let available_trace_height = (trace_bottom - FIELD_PAD).max(8.0);
+    let trace_gap = if trace_count <= 4 { FIELD_GAP } else { 1.0 };
+    let trace_rect_height = ((available_trace_height
+        - trace_gap * (trace_count.saturating_sub(1)) as f32)
+        / trace_count as f32)
+        .clamp(6.0, FIELD_HEIGHT);
+    let trace_stride = trace_rect_height + trace_gap;
+    let field_width = (left_strip - 2.0 * FIELD_PAD).max(24.0);
+    for index in 0..trace_count {
+        let color = region
+            .plot
+            .traces
+            .get(index)
+            .map_or_else(|| Color::palette(index), |trace| trace.color);
+        let value = region
+            .plot
+            .traces
+            .get(index)
+            .map(|trace| trace_value_text(kind, trace))
+            .unwrap_or_default();
+        let y = FIELD_PAD + trace_stride * index as f32;
+        fields.push(PlotFieldBox {
+            id: PlotFieldId::TraceY(index),
+            label: format!(
+                "{} (trace {})",
+                PlotFieldId::TraceY(index).category(kind),
+                index + 1
+            ),
+            prefix: String::new(),
+            value,
+            placeholder: if kind == PlotKind::Polar {
+                "r(θ)".to_string()
+            } else {
+                "y(x)".to_string()
+            },
+            rect: Rect::new(FIELD_PAD, y, field_width, trace_rect_height),
+            swatch: Some(color),
+        });
+    }
+
+    let y_limit_specs = [
+        (
+            PlotFieldId::YMax,
+            region.axis_expressions.y_max.clone().unwrap_or_default(),
+            "max",
+            format!("{y_label} max"),
+        ),
+        (
+            PlotFieldId::YTickStep,
+            region
+                .axis_expressions
+                .y_tick_step
+                .clone()
+                .unwrap_or_default(),
+            "tick",
+            format!("{y_label} tick"),
+        ),
+        (
+            PlotFieldId::YMin,
+            region.axis_expressions.y_min.clone().unwrap_or_default(),
+            "min",
+            format!("{y_label} min"),
+        ),
+    ];
+    for (row, (id, value, placeholder, _short)) in y_limit_specs.iter().enumerate() {
+        let y = limit_top + row as f32 * (FIELD_HEIGHT + FIELD_GAP);
+        fields.push(PlotFieldBox {
+            id: *id,
+            label: id.category(kind).to_string(),
+            prefix: String::new(),
+            value: value.clone(),
+            placeholder: (*placeholder).to_string(),
+            rect: Rect::new(FIELD_PAD, y, field_width, FIELD_HEIGHT),
+            swatch: None,
+        });
+    }
+
+    // Bottom strip: X/θ expression on top-left and X/θ limits along the bottom.
+    let bottom_top = (height - bottom_strip).max(0.0);
+    let max_x_expr_width = (width - 2.0 * FIELD_PAD).max(24.0);
+    let x_expr_width = (left_strip + 8.0).min(max_x_expr_width).max(24.0);
+    fields.push(PlotFieldBox {
+        id: PlotFieldId::XExpression,
+        label: PlotFieldId::XExpression.category(kind).to_string(),
+        prefix: String::new(),
+        value: region.x_expression.clone().unwrap_or_default(),
+        placeholder: x_label.to_string(),
+        rect: Rect::new(
+            FIELD_PAD,
+            bottom_top + FIELD_PAD,
+            x_expr_width,
+            FIELD_HEIGHT,
+        ),
+        swatch: None,
+    });
+
+    let limit_y = bottom_top + FIELD_PAD + FIELD_HEIGHT + FIELD_GAP;
+    let limit_height = (height - limit_y - FIELD_PAD).clamp(10.0, FIELD_HEIGHT);
+    let usable_width = (width - 2.0 * FIELD_PAD - 2.0 * FIELD_COLUMN_GAP).max(3.0);
+    let limit_width = usable_width / 3.0;
+    let x_limit_specs = [
+        (
+            PlotFieldId::XMin,
+            region.axis_expressions.x_min.clone().unwrap_or_default(),
+            "min",
+        ),
+        (
+            PlotFieldId::XTickStep,
+            region
+                .axis_expressions
+                .x_tick_step
+                .clone()
+                .unwrap_or_default(),
+            "tick",
+        ),
+        (
+            PlotFieldId::XMax,
+            region.axis_expressions.x_max.clone().unwrap_or_default(),
+            "max",
+        ),
+    ];
+    for (column, (id, value, placeholder)) in x_limit_specs.into_iter().enumerate() {
+        let x = FIELD_PAD + column as f32 * (limit_width + FIELD_COLUMN_GAP);
+        fields.push(PlotFieldBox {
+            id,
+            label: id.category(kind).to_string(),
+            prefix: String::new(),
+            value,
+            placeholder: placeholder.to_string(),
+            rect: Rect::new(x, limit_y, limit_width, limit_height),
+            swatch: None,
+        });
+    }
+
+    fields
+}
+
+fn trace_value_text(kind: PlotKind, trace: &TraceSpec) -> String {
+    match kind {
+        PlotKind::Xy => trace.y_expr.clone().unwrap_or_default(),
+        PlotKind::Polar => trace.r_expr.clone().unwrap_or_default(),
+    }
+}
+
+/// Return the current inline expression text for `id`.
+pub fn field_value(region: &PlotRegion, id: PlotFieldId) -> String {
+    match id {
+        PlotFieldId::XExpression => region.x_expression.clone().unwrap_or_default(),
+        PlotFieldId::TraceY(index) => region
+            .plot
+            .traces
+            .get(index)
+            .map(|trace| trace_value_text(region.plot.kind, trace))
+            .unwrap_or_default(),
+        PlotFieldId::XMin => region.axis_expressions.x_min.clone().unwrap_or_default(),
+        PlotFieldId::XTickStep => region
+            .axis_expressions
+            .x_tick_step
+            .clone()
+            .unwrap_or_default(),
+        PlotFieldId::XMax => region.axis_expressions.x_max.clone().unwrap_or_default(),
+        PlotFieldId::YMin => region.axis_expressions.y_min.clone().unwrap_or_default(),
+        PlotFieldId::YTickStep => region
+            .axis_expressions
+            .y_tick_step
+            .clone()
+            .unwrap_or_default(),
+        PlotFieldId::YMax => region.axis_expressions.y_max.clone().unwrap_or_default(),
+    }
+}
+
+fn clean_expression(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Split a comma-separated expression list at top-level commas only.
+///
+/// Parentheses, brackets and braces protect nested commas (for example
+/// `max(x, 1)` or `[1, 2, 3]`). Empty segments are discarded; an all-empty
+/// input returns a single empty segment so one trace slot remains.
+pub fn split_plot_expressions(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in input.chars() {
+        match ch {
+            '(' | '[' | '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth = (depth - 1).max(0);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    if parts.is_empty() {
+        parts.push(String::new());
+    }
+    parts
+}
+
+/// Apply an inline placeholder edit to `region`.
+///
+/// Editing [`PlotFieldId::TraceY`] with top-level comma-separated expressions
+/// splits the list into multiple traces (Mathcad comma convention), preserving
+/// style and assigning deterministic palette colors. Editing other fields
+/// stores the trimmed expression or clears it when empty.
+pub fn set_field_value(region: &mut PlotRegion, id: PlotFieldId, value: &str) {
+    match id {
+        PlotFieldId::XExpression => region.x_expression = clean_expression(value),
+        PlotFieldId::XMin => region.axis_expressions.x_min = clean_expression(value),
+        PlotFieldId::XTickStep => region.axis_expressions.x_tick_step = clean_expression(value),
+        PlotFieldId::XMax => region.axis_expressions.x_max = clean_expression(value),
+        PlotFieldId::YMin => region.axis_expressions.y_min = clean_expression(value),
+        PlotFieldId::YTickStep => region.axis_expressions.y_tick_step = clean_expression(value),
+        PlotFieldId::YMax => region.axis_expressions.y_max = clean_expression(value),
+        PlotFieldId::TraceY(index) => {
+            let kind = region.plot.kind;
+            while region.plot.traces.len() <= index {
+                region.plot.traces.push(TraceSpec {
+                    color: Color::palette(region.plot.traces.len()),
+                    ..TraceSpec::default()
+                });
+            }
+            let template = region.plot.traces[index].clone();
+            let expressions = split_plot_expressions(value);
+            set_trace_expression(&mut region.plot.traces[index], kind, &expressions[0]);
+            // A single expression edits only its own trace (never deletes other
+            // traces). Top-level comma-separated expressions fill subsequent
+            // trace slots or append new ones using the palette colors.
+            for (offset, expression) in expressions.iter().enumerate().skip(1) {
+                let mut trace = template.clone();
+                trace.name = None;
+                trace.color = Color::palette(index + offset);
+                trace.x_expr = None;
+                trace.r_expr = None;
+                trace.theta_expr = None;
+                trace.domain = mathcrab_plot::TraceDomain::Auto;
+                set_trace_expression(&mut trace, kind, expression);
+                if index + offset < region.plot.traces.len() {
+                    region.plot.traces[index + offset] = trace;
+                } else {
+                    region.plot.traces.push(trace);
+                }
+            }
+        }
+    }
+}
+
+fn set_trace_expression(trace: &mut TraceSpec, kind: PlotKind, expression: &str) {
+    let cleaned = clean_expression(expression);
+    match kind {
+        PlotKind::Xy => {
+            trace.y_expr = cleaned;
+            trace.name = None;
+        }
+        PlotKind::Polar => {
+            trace.r_expr = cleaned;
+            trace.name = None;
+        }
+    }
+}
+
+/// Append a fresh empty trace slot with the next palette color.
+pub fn add_trace(region: &mut PlotRegion) {
+    let index = region.plot.traces.len();
+    region.plot.traces.push(TraceSpec {
+        color: Color::palette(index),
+        ..TraceSpec::default()
+    });
+}
+
+/// Remove one trace when more than one trace exists.
+pub fn remove_trace(region: &mut PlotRegion, index: usize) -> bool {
+    if index >= region.plot.traces.len() {
+        return false;
+    }
+    if region.plot.traces.len() == 1 {
+        // Keep one empty placeholder trace so the inline Y field stays usable.
+        region.plot.traces[0] = TraceSpec {
+            color: Color::palette(0),
+            ..TraceSpec::default()
+        };
+        return true;
+    }
+    region.plot.traces.remove(index);
+    for (position, trace) in region.plot.traces.iter_mut().enumerate() {
+        trace.color = Color::palette(position);
+    }
+    true
+}
+
+/// Find the inline placeholder box containing `point` (content-local points).
+pub fn pick_field(data: &PlotRenderData, point: Point) -> Option<PlotFieldId> {
+    data.fields
+        .iter()
+        .rev()
+        .find(|field| field.rect.contains(point))
+        .map(|field| field.id)
+}
+
+/// Build a lookup environment from the worksheet's evaluated definitions.
+///
+/// Walking regions in reading order matches the worksheet evaluation scope:
+/// definitions and function definitions are reconstructed from the cached
+/// evaluation results (or live editor parse states) up to each plot region.
+/// This is used by [`crate::domain`] so plot trace expressions and axis-limit
+/// placeholders evaluate against the same upstream values as math regions.
+pub fn environment_for_region(
+    worksheet: &mathcrab_document::Worksheet,
+    region_id: u64,
+    evaluations: &std::collections::BTreeMap<u64, crate::recalc::RegionEvaluation>,
+    editor: Option<&crate::session::EditorSession>,
+) -> Environment {
+    let mut env = Environment::new();
+    for region in worksheet.in_reading_order() {
+        if let RegionKind::Math(statement) = &region.kind {
+            let effective = if let Some(editor) = editor {
+                match editor.region_parse_state(region.id) {
+                    Some(crate::session::ParseState::Valid(parsed)) => Some(parsed.clone()),
+                    Some(crate::session::ParseState::Invalid(_)) => {
+                        editor.region_last_valid_statement(region.id).cloned()
+                    }
+                    Some(crate::session::ParseState::Empty) => None,
+                    None => Some(statement.clone()),
+                }
+            } else {
+                Some(statement.clone())
+            };
+            if let Some(effective) = effective
+                && let Some(Ok(value)) = evaluations
+                    .get(&region.id)
+                    .and_then(|eval| eval.result.as_ref())
+            {
+                match &effective {
+                    mathcrab_core::Statement::Define { name, .. }
+                    | mathcrab_core::Statement::DefineFunction { name, .. } => {
+                        env.define(name.clone(), value.clone());
+                    }
+                    mathcrab_core::Statement::Evaluate(_) => {}
+                }
+            }
+        }
+        if region.id == region_id {
+            break;
+        }
+    }
+    env
+}
+
+fn ensure_unit_aware_label(axis: &mut AxisSpec, base: &str) {
+    let base_label = axis
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or(base);
+    let Some(unit) = axis
+        .unit
+        .as_deref()
+        .map(str::trim)
+        .filter(|unit| !unit.is_empty())
+    else {
+        axis.label = Some(base_label.to_string());
+        return;
+    };
+    if base_label.contains(unit) {
+        axis.label = Some(base_label.to_string());
+    } else {
+        axis.label = Some(format!("{base_label} ({unit})"));
+    }
+}
+
+fn filtered_trace(region: &PlotRegion, trace: &TraceSpec) -> bool {
+    match region.plot.kind {
+        PlotKind::Xy => trace
+            .y_expr
+            .as_deref()
+            .is_some_and(|expression| !expression.trim().is_empty()),
+        PlotKind::Polar => trace
+            .r_expr
+            .as_deref()
+            .is_some_and(|expression| !expression.trim().is_empty()),
+    }
+}
+
+fn resolve_axis_overrides_for_axis(
+    env: &Environment,
+    axis: &mut AxisSpec,
+    overrides: AxisOverrideExpressions<'_>,
+) -> Result<(), String> {
+    match resolve_axis_expressions(env, axis, overrides) {
+        Ok(resolved) => {
+            *axis = resolved;
+            Ok(())
+        }
+        Err(error) if axis.unit.is_some() => {
+            // Mathcad users commonly type bare numbers into dimensioned axis
+            // placeholders (for example `360` on a degree axis or `2` on a
+            // metre axis). Retry treating dimensionless values as axis display
+            // units while still honoring explicit units when supplied.
+            let unit = axis.unit.clone();
+            let mut unitless = axis.clone();
+            unitless.unit = None;
+            match resolve_axis_expressions(env, &unitless, overrides) {
+                Ok(mut resolved) => {
+                    resolved.unit = unit;
+                    *axis = resolved;
+                    Ok(())
+                }
+                Err(_) => Err(error.to_string()),
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn resolve_axis_overrides(
+    env: &Environment,
+    region: &PlotRegion,
+    plot: &mut Plot,
+) -> Result<(), String> {
+    let expressions = &region.axis_expressions;
+    let x_overrides = AxisOverrideExpressions {
+        min: expressions.x_min.as_deref(),
+        max: expressions.x_max.as_deref(),
+        tick_step: expressions.x_tick_step.as_deref(),
+    };
+    if let Some(axis) = plot.x_axes.first_mut() {
+        resolve_axis_overrides_for_axis(env, axis, x_overrides)?;
+    }
+    let y_overrides = AxisOverrideExpressions {
+        min: expressions.y_min.as_deref(),
+        max: expressions.y_max.as_deref(),
+        tick_step: expressions.y_tick_step.as_deref(),
+    };
+    if let Some(axis) = plot.y_axes.first_mut() {
+        resolve_axis_overrides_for_axis(env, axis, y_overrides)?;
+    }
+    Ok(())
+}
+
+/// Evaluate and lay out `region` against `env` at the given content size.
+///
+/// Inline empty trace slots and axis placeholders are retained in the returned
+/// field geometry; traces without a value expression are skipped during plot
+/// evaluation so a freshly inserted plot still renders axes and placeholders.
+pub fn evaluate_plot_region(
+    region: &PlotRegion,
+    env: &Environment,
+    content_width: f32,
+    content_height: f32,
+) -> PlotRenderData {
+    let width = finite_non_negative(content_width);
+    let height = finite_non_negative(content_height);
+    let fields = layout_plot_fields(region, width, height);
+    let inner = plot_scene_inner_rect(width, height);
+
+    let mut eval_plot = region.plot.clone();
+    let (x_base, y_base) = match eval_plot.kind {
+        PlotKind::Xy => ("x", "y"),
+        PlotKind::Polar => ("θ", "r"),
+    };
+    for axis in &mut eval_plot.x_axes {
+        ensure_unit_aware_label(axis, x_base);
+    }
+    for axis in &mut eval_plot.y_axes {
+        ensure_unit_aware_label(axis, y_base);
+    }
+
+    let active_hint = region
+        .x_expression
+        .as_deref()
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty() && is_valid_identifier(hint));
+    let default_parameter = match eval_plot.kind {
+        PlotKind::Xy => "x",
+        PlotKind::Polar => "theta",
+    };
+    if let Some(hint) = active_hint
+        && hint != default_parameter
+        && hint != "θ"
+    {
+        for trace in &mut eval_plot.traces {
+            if trace.parameter.is_none() {
+                trace.parameter = Some(hint.to_string());
+            }
+        }
+    }
+    eval_plot
+        .traces
+        .retain(|trace| filtered_trace(region, trace));
+
+    if let Err(error) = resolve_axis_overrides(env, region, &mut eval_plot) {
+        return plot_error_render(fields, width, height, error);
+    }
+
+    if inner.width < 20.0 || inner.height < 20.0 {
+        return plot_error_render(
+            fields,
+            width,
+            height,
+            "plot region is too small for axes and labels".to_string(),
+        );
+    }
+    let options = PlotLayoutOptions {
+        width: f64::from(inner.width),
+        height: f64::from(inner.height),
+        outer_margin: 6.0,
+        font_size: 9.0,
+        title_font_size: 11.0,
+        tick_length: 3.0,
+        label_gap: 3.0,
+        axis_line_width: 0.8,
+        bar_width_ratio: 0.8,
+    };
+    let evaluated = match evaluate_plot_with_env(&eval_plot, env, &PlotLimits::default()) {
+        Ok(evaluated) => evaluated,
+        Err(error) => return plot_error_render(fields, width, height, error.to_string()),
+    };
+    let scene = match layout_plot(&evaluated, &options) {
+        Ok(scene) => scene,
+        Err(error) => return plot_error_render(fields, width, height, error.to_string()),
+    };
+    let scene = shift_scene(scene, inner.x, inner.y, width, height);
+    PlotRenderData {
+        scene,
+        evaluated: Some(evaluated),
+        fields,
+        error: None,
+    }
+}
+
+fn plot_error_render(
+    fields: Vec<PlotFieldBox>,
+    width: f32,
+    height: f32,
+    error: String,
+) -> PlotRenderData {
+    let inner = plot_scene_inner_rect(width, height);
+    let scene = PlotScene {
+        width: f64::from(width),
+        height: f64::from(height),
+        plot_area: PlotRect::new(
+            f64::from(inner.x),
+            f64::from(inner.y),
+            f64::from(inner.width.max(0.0)),
+            f64::from(inner.height.max(0.0)),
+        ),
+        ops: Vec::new(),
+    };
+    PlotRenderData {
+        scene,
+        evaluated: None,
+        fields,
+        error: Some(error),
+    }
+}
+
+fn shift_point(point: mathcrab_plot::Point, dx: f64, dy: f64) -> mathcrab_plot::Point {
+    mathcrab_plot::Point::new(point.x + dx, point.y + dy)
+}
+
+fn shift_rect(rect: PlotRect, dx: f64, dy: f64) -> PlotRect {
+    PlotRect::new(rect.x + dx, rect.y + dy, rect.width, rect.height)
+}
+
+fn shift_stroke(stroke: Stroke) -> Stroke {
+    stroke
+}
+
+fn shift_scene(scene: PlotScene, dx: f32, dy: f32, width: f32, height: f32) -> PlotScene {
+    let dx = f64::from(dx);
+    let dy = f64::from(dy);
+    let mut ops = Vec::with_capacity(scene.ops.len());
+    for op in scene.ops {
+        let shifted = match op {
+            PlotDrawOp::Polyline { points, stroke } => PlotDrawOp::Polyline {
+                points: points.into_iter().map(|p| shift_point(p, dx, dy)).collect(),
+                stroke: shift_stroke(stroke),
+            },
+            PlotDrawOp::Point {
+                center,
+                symbol,
+                size,
+                color,
+            } => PlotDrawOp::Point {
+                center: shift_point(center, dx, dy),
+                symbol,
+                size,
+                color,
+            },
+            PlotDrawOp::Bar { rect, color } => PlotDrawOp::Bar {
+                rect: shift_rect(rect, dx, dy),
+                color,
+            },
+            PlotDrawOp::Marker { from, to, stroke } => PlotDrawOp::Marker {
+                from: shift_point(from, dx, dy),
+                to: shift_point(to, dx, dy),
+                stroke: shift_stroke(stroke),
+            },
+            PlotDrawOp::Line { from, to, stroke } => PlotDrawOp::Line {
+                from: shift_point(from, dx, dy),
+                to: shift_point(to, dx, dy),
+                stroke: shift_stroke(stroke),
+            },
+            PlotDrawOp::Rect { rect, fill, stroke } => PlotDrawOp::Rect {
+                rect: shift_rect(rect, dx, dy),
+                fill,
+                stroke: stroke.map(shift_stroke),
+            },
+            PlotDrawOp::Text {
+                position,
+                text,
+                color,
+                font_size,
+                anchor,
+                rotation_deg,
+            } => PlotDrawOp::Text {
+                position: shift_point(position, dx, dy),
+                text,
+                color,
+                font_size,
+                anchor,
+                rotation_deg,
+            },
+        };
+        ops.push(shifted);
+    }
+    PlotScene {
+        width: f64::from(width),
+        height: f64::from(height),
+        plot_area: shift_rect(scene.plot_area, dx, dy),
+        ops,
+    }
+}
+
+fn axis_value_at(axis: &mathcrab_plot::ResolvedAxis, t: f64) -> Option<f64> {
+    if !t.is_finite() || !axis.min.is_finite() || !axis.max.is_finite() || axis.min >= axis.max {
+        return None;
+    }
+    let t = t.clamp(0.0, 1.0);
+    match axis.spec.scale {
+        AxisScale::Linear => Some(axis.min + (axis.max - axis.min) * t),
+        AxisScale::Log10 => {
+            if axis.min <= 0.0 || axis.max <= 0.0 {
+                None
+            } else {
+                Some(axis.min * (axis.max / axis.min).powf(t))
+            }
+        }
+    }
+}
+
+fn format_hover_value(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".to_string();
+    }
+    let value = if value.abs() < 5.0e-5 { 0.0 } else { value };
+    let abs = value.abs();
+    if abs != 0.0 && (abs >= 1.0e6 || abs < 1.0e-4) {
+        format!("{value:.3e}")
+    } else {
+        let formatted = format!("{value:.4}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-0" {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+fn with_unit(value: f64, unit: Option<&str>) -> String {
+    let formatted = format_hover_value(value);
+    match unit.map(str::trim).filter(|unit| !unit.is_empty()) {
+        Some(unit) => format!("{formatted} {unit}"),
+        None => formatted,
+    }
+}
+
+/// Convert a content-local pointer point to a live axis-unit coordinate readout.
+///
+/// Returns `None` when the plot has no valid evaluation or the pointer lies
+/// outside the rendered plot area.
+pub fn hover_plot(data: &PlotRenderData, content_point: Point) -> Option<PlotHover> {
+    let evaluated = data.evaluated.as_ref()?;
+    let area = data.scene.plot_area;
+    if !area.is_valid() {
+        return None;
+    }
+    let pointer = mathcrab_plot::Point::new(f64::from(content_point.x), f64::from(content_point.y));
+    if !area.contains(pointer) {
+        return None;
+    }
+    let x_axis = evaluated.x_axes.first()?;
+    let y_axis = evaluated.y_axes.first()?;
+    let x_unit = x_axis.unit.clone();
+    let y_unit = y_axis.unit.clone();
+    match evaluated.kind {
+        PlotKind::Xy => {
+            let tx = ((pointer.x - area.left()) / area.width).clamp(0.0, 1.0);
+            let ty = ((area.bottom() - pointer.y) / area.height).clamp(0.0, 1.0);
+            let x = axis_value_at(x_axis, tx)?;
+            let y = axis_value_at(y_axis, ty)?;
+            let readout = format!(
+                "x = {}, y = {}",
+                with_unit(x, x_unit.as_deref()),
+                with_unit(y, y_unit.as_deref())
+            );
+            Some(PlotHover {
+                content_point,
+                readout,
+                x_value: x,
+                y_value: y,
+                x_unit,
+                y_unit,
+            })
+        }
+        PlotKind::Polar => {
+            let center =
+                mathcrab_plot::Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
+            let half = area.width.min(area.height) * 0.5;
+            if half <= 0.0 {
+                return None;
+            }
+            let dx = pointer.x - center.x;
+            let dy = center.y - pointer.y;
+            let radius_px = dx.hypot(dy);
+            let extent = y_axis.min.abs().max(y_axis.max.abs());
+            let extent = if extent.is_finite() && extent > 0.0 {
+                extent
+            } else {
+                1.0
+            };
+            let radius = radius_px / half * extent;
+            let theta_rad = dy.atan2(dx);
+            let theta_display = match x_axis
+                .unit
+                .as_deref()
+                .and_then(mathcrab_core::lookup_unit_info)
+            {
+                Some(info) => info.scale.from_si(theta_rad),
+                None => theta_rad,
+            };
+            let readout = format!(
+                "r = {}, θ = {}",
+                with_unit(radius, y_unit.as_deref()),
+                with_unit(theta_display, x_unit.as_deref())
+            );
+            Some(PlotHover {
+                content_point,
+                readout,
+                x_value: radius,
+                y_value: theta_display,
+                x_unit: y_unit,
+                y_unit: x_unit,
+            })
+        }
+    }
+}
+
+/// Convert a `PlotDrawOp` stroke color into a CSS-style hex string for tests.
+pub fn color_hex(color: Color) -> String {
+    if color.a == 255 {
+        format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+    } else {
+        format!(
+            "#{:02x}{:02x}{:02x}{:02x}",
+            color.r, color.g, color.b, color.a
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mathcrab_document::mcrab::{from_mcrab_str, to_mcrab_string};
+    use mathcrab_document::{PlotAxisExpressions, Position, RegionKind, Worksheet};
+    use mathcrab_parser::parse_statement;
+    use mathcrab_plot::{SymbolKind, TraceStyle};
+
+    fn expect_plot(data: PlotRenderData) -> PlotRenderData {
+        assert!(data.error.is_none(), "plot error: {:?}", data.error);
+        data
+    }
+
+    fn env_with(statements: &[&str]) -> Environment {
+        let mut env = Environment::new();
+        for source in statements {
+            env.exec(&parse_statement(source).expect("parse statement"))
+                .expect("exec statement");
+        }
+        env
+    }
+
+    fn xy_region_with(expressions: &[&str]) -> PlotRegion {
+        let mut region = PlotRegion::xy();
+        region.plot.x_axes[0] = AxisSpec::new()
+            .with_range(-std::f64::consts::TAU, std::f64::consts::TAU)
+            .with_label("x");
+        region.plot.y_axes[0] = AxisSpec::new().with_label("y");
+        for (index, expression) in expressions.iter().enumerate() {
+            let mut trace = TraceSpec::function(*expression);
+            trace.color = Color::palette(index);
+            region.plot.traces.push(trace);
+        }
+        region
+    }
+
+    #[test]
+    fn default_xy_and_polar_regions_round_trip_through_fields_and_layout() {
+        assert!(PlotRegion::xy().show_axis_expressions);
+        assert!(PlotRegion::polar().show_axis_expressions);
+        assert_eq!(PlotRegion::xy().kind(), PlotKind::Xy);
+        assert_eq!(PlotRegion::polar().kind(), PlotKind::Polar);
+        assert_eq!(PlotRegion::xy().plot.x_axes[0].unit.as_deref(), None);
+        assert_eq!(
+            PlotRegion::polar().plot.x_axes[0].unit.as_deref(),
+            Some("deg")
+        );
+        assert_eq!(PlotRegion::polar().plot.x_axes[0].max, Some(360.0));
+    }
+
+    #[test]
+    fn inline_fields_cover_edges_without_overlap_and_hit_test() {
+        let mut region = xy_region_with(&["sin(x)", "cos(x)"]);
+        let env = env_with(&[]);
+        let data = evaluate_plot_region(&region, &env, 360.0, 260.0);
+        assert!(data.is_ok(), "error: {:?}", data.error);
+        assert!(data.fields.len() >= 8);
+        for (index, field) in data.fields.iter().enumerate() {
+            assert!(field.rect.width > 0.0 && field.rect.height > 0.0);
+            for other in data.fields.iter().skip(index + 1) {
+                let overlap = field.rect.x < other.rect.right()
+                    && other.rect.x < field.rect.right()
+                    && field.rect.y < other.rect.bottom()
+                    && other.rect.y < field.rect.bottom();
+                assert!(!overlap, "fields {:?} and {:?} overlap", field.id, other.id);
+            }
+        }
+        let trace0 = data
+            .fields
+            .iter()
+            .find(|field| field.id == PlotFieldId::TraceY(0))
+            .unwrap();
+        let hit = Point {
+            x: trace0.rect.x + trace0.rect.width * 0.5,
+            y: trace0.rect.y + trace0.rect.height * 0.5,
+        };
+        assert_eq!(pick_field(&data, hit), Some(PlotFieldId::TraceY(0)));
+
+        let mut polar = PlotRegion::polar();
+        polar.plot.traces.push(TraceSpec::polar("2*cos(3*theta)"));
+        let data = evaluate_plot_region(&polar, &env, 280.0, 280.0);
+        assert!(data.is_ok(), "error: {:?}", data.error);
+        assert!(data.fields.iter().any(|f| f.label.contains("θ expression")));
+        assert!(data.fields.iter().any(|f| f.label.contains("r expression")));
+        assert!(
+            data.fields
+                .iter()
+                .any(|f| f.id == PlotFieldId::TraceY(0) && f.value == "2*cos(3*theta)")
+        );
+        region.x_expression = Some("t".into());
+        assert_eq!(field_value(&region, PlotFieldId::XExpression), "t");
+    }
+
+    #[test]
+    fn upward_environment_definitions_and_axis_expressions_evaluate_live() {
+        let mut region = xy_region_with(&["a*sin(x)"]);
+        region.plot.x_axes[0] = AxisSpec::new().with_label("x");
+        region.axis_expressions = PlotAxisExpressions {
+            x_min: Some("-a".into()),
+            x_max: Some("2*a".into()),
+            x_tick_step: Some("a/2".into()),
+            ..PlotAxisExpressions::default()
+        };
+        let env = env_with(&["a := 2"]);
+        let data = evaluate_plot_region(&region, &env, 360.0, 260.0);
+        assert!(data.is_ok(), "error: {:?}", data.error);
+        let evaluated = data.evaluated.as_ref().unwrap();
+        assert_eq!(evaluated.x_axes[0].min, -2.0);
+        assert_eq!(evaluated.x_axes[0].max, 4.0);
+        assert_eq!(evaluated.x_axes[0].spec.tick_step, Some(1.0));
+        assert!(evaluated.traces[0].point_count > 10);
+
+        // Changing the upstream definition changes the next render live.
+        let env_changed = env_with(&["a := 3"]);
+        let data_changed = expect_plot(evaluate_plot_region(&region, &env_changed, 360.0, 260.0));
+        let evaluated_changed = data_changed.evaluated.as_ref().unwrap();
+        assert_eq!(evaluated_changed.x_axes[0].min, -3.0);
+        assert_eq!(evaluated_changed.x_axes[0].max, 6.0);
+    }
+
+    #[test]
+    fn comma_expression_split_creates_multiple_traces_and_preserves_top_level_commas() {
+        let mut region = xy_region_with(&["sin(x)"]);
+        let parts = split_plot_expressions("max(x, 1), cos(x)");
+        assert_eq!(parts, vec!["max(x, 1)", "cos(x)"]);
+        set_field_value(&mut region, PlotFieldId::TraceY(0), "sin(x), cos(x)");
+        assert_eq!(region.plot.traces.len(), 2);
+        assert_eq!(region.plot.traces[0].y_expr.as_deref(), Some("sin(x)"));
+        assert_eq!(region.plot.traces[1].y_expr.as_deref(), Some("cos(x)"));
+        assert_eq!(region.plot.traces[1].color, Color::palette(1));
+        assert_eq!(field_value(&region, PlotFieldId::TraceY(1)), "cos(x)");
+
+        add_trace(&mut region);
+        assert_eq!(region.plot.traces.len(), 3);
+        assert_eq!(region.plot.traces[2].y_expr, None);
+        assert!(remove_trace(&mut region, 2));
+        assert_eq!(region.plot.traces.len(), 2);
+        set_field_value(&mut region, PlotFieldId::TraceY(0), "");
+        assert_eq!(region.plot.traces.len(), 2);
+        assert_eq!(region.plot.traces[0].y_expr, None);
+        assert_eq!(region.plot.traces[1].y_expr.as_deref(), Some("cos(x)"));
+        remove_trace(&mut region, 1);
+        set_field_value(&mut region, PlotFieldId::TraceY(0), "");
+        assert_eq!(region.plot.traces.len(), 1);
+        assert_eq!(region.plot.traces[0].y_expr, None);
+    }
+
+    #[test]
+    fn unit_aware_labels_log_axes_gridlines_markers_and_styles_render() {
+        let mut region = xy_region_with(&["x * 1 m"]);
+        region.plot.x_axes[0] = AxisSpec::new()
+            .with_range(1.0, 100.0)
+            .with_scale(AxisScale::Log10)
+            .with_label("x");
+        region.plot.y_axes[0] = AxisSpec::new()
+            .with_range(1.0, 100.0)
+            .with_scale(AxisScale::Log10)
+            .with_unit("cm")
+            .with_label("y");
+        region.plot.traces[0].x_expr = Some("[1, 10, 100]".into());
+        region.plot.traces[0].y_expr = Some("[0.01 m, 0.1 m, 1 m]".into());
+        region.plot.traces[0].style = TraceStyle::LinesAndPoints;
+        region.plot.traces[0].line_style = mathcrab_plot::LineStyle::Dashed;
+        region.plot.traces[0].thickness = 2.0;
+        region.plot.traces[0].symbol = mathcrab_plot::SymbolKind::Diamond;
+        region
+            .plot
+            .markers
+            .push(mathcrab_plot::MarkerSpec::horizontal(50.0).with_unit("cm"));
+        region
+            .plot
+            .markers
+            .push(mathcrab_plot::MarkerSpec::vertical(10.0));
+        let env = env_with(&[]);
+        let data = evaluate_plot_region(&region, &env, 400.0, 280.0);
+        assert!(data.is_ok(), "error: {:?}", data.error);
+        let evaluated = data.evaluated.as_ref().unwrap();
+        assert_eq!(evaluated.y_axes[0].spec.label.as_deref(), Some("y (cm)"));
+        assert!(
+            data.scene.ops.iter().any(|op| matches!(
+                op,
+                PlotDrawOp::Text { text, .. } if text == "y (cm)"
+            )),
+            "unit-aware axis label must be rendered"
+        );
+        assert!(data.scene.ops.iter().any(|op| matches!(
+            op,
+            PlotDrawOp::Point {
+                symbol: SymbolKind::Diamond,
+                ..
+            }
+        )));
+        assert!(
+            data.scene
+                .ops
+                .iter()
+                .any(|op| matches!(op, PlotDrawOp::Marker { .. }))
+        );
+        let polyline = data.scene.ops.iter().find_map(|op| match op {
+            PlotDrawOp::Polyline { stroke, .. } => Some(*stroke),
+            _ => None,
+        });
+        assert_eq!(polyline.unwrap().thickness, 2.0);
+    }
+
+    #[test]
+    fn hover_reports_axis_units_for_xy_and_polar() {
+        let mut region = xy_region_with(&["x * 1 m"]);
+        region.plot.x_axes[0] = AxisSpec::new().with_range(0.0, 10.0).with_label("x");
+        region.plot.y_axes[0] = AxisSpec::new()
+            .with_range(0.0, 2000.0)
+            .with_unit("cm")
+            .with_label("y");
+        region.plot.traces[0].x_expr = Some("x".into());
+        region.plot.traces[0].y_expr = Some("x * 1 m".into());
+        let env = env_with(&[]);
+        let data = expect_plot(evaluate_plot_region(&region, &env, 360.0, 260.0));
+        let area = data.plot_area();
+        let point = Point {
+            x: ((area.left() + area.width * 0.5) as f32),
+            y: ((area.top() + area.height * 0.25) as f32),
+        };
+        let hover = hover_plot(&data, point).expect("inside plot area");
+        assert!((hover.x_value - 5.0).abs() < 0.05, "{hover:?}");
+        assert!((hover.y_value - 1500.0).abs() < 0.5, "{hover:?}");
+        assert_eq!(hover.y_unit.as_deref(), Some("cm"));
+        assert!(hover.readout.contains("x = 5"));
+        assert!(hover.readout.contains("y = 1500 cm"));
+        assert!(hover_plot(&data, Point { x: 0.0, y: 0.0 }).is_none());
+
+        let mut polar = PlotRegion::polar();
+        polar.plot.traces.push(TraceSpec::polar("2*cos(3*theta)"));
+        let data = expect_plot(evaluate_plot_region(&polar, &env, 280.0, 280.0));
+        let area = data.plot_area();
+        let center = Point {
+            x: (area.x + area.width * 0.5) as f32,
+            y: (area.y + area.height * 0.5) as f32,
+        };
+        let right = Point {
+            x: (area.x + area.width * 0.75) as f32,
+            y: center.y,
+        };
+        let hover = hover_plot(&data, right).expect("inside polar area");
+        assert!(hover.readout.contains("θ = 0 deg"), "{hover:?}");
+        assert!(hover.x_value > 0.0);
+        assert!(hover_plot(&data, center).is_some());
+    }
+
+    #[test]
+    fn errors_render_as_messages_and_bad_axis_override_is_reported() {
+        let mut region = xy_region_with(&["sin(x)"]);
+        region.axis_expressions.x_max = Some("nope".into());
+        let env = env_with(&[]);
+        let data = evaluate_plot_region(&region, &env, 360.0, 260.0);
+        assert!(!data.is_ok());
+        assert!(data.error.as_deref().unwrap().contains("nope"));
+        assert!(data.fields.len() >= 8, "fields stay editable on errors");
+
+        let mut invalid = xy_region_with(&["sin(x)"]);
+        invalid.plot.x_axes[0] = AxisSpec::new()
+            .with_range(-10.0, 10.0)
+            .with_scale(AxisScale::Log10);
+        let data = evaluate_plot_region(&invalid, &env, 360.0, 260.0);
+        assert!(!data.is_ok());
+    }
+
+    #[test]
+    fn plot_region_mcrab_round_trip_and_environment_bridge() {
+        let mut ws = Worksheet::new("plots");
+        ws.add(
+            Position { x: 40.0, y: 40.0 },
+            RegionKind::Math(parse_statement("a := 2").unwrap()),
+        );
+        let mut region = xy_region_with(&["a*sin(x)", "cos(x)"]);
+        region.x_expression = Some("x".into());
+        region.equal_scale = true;
+        region.axis_expressions.x_min = Some("-a".into());
+        region.plot.title = "Live plot".into();
+        region
+            .plot
+            .markers
+            .push(mathcrab_plot::MarkerSpec::vertical(1.0));
+        let id = ws.add(
+            Position { x: 40.0, y: 90.0 },
+            RegionKind::Plot(region.clone()),
+        );
+        ws.set_region_size(
+            id,
+            Some(mathcrab_document::Size {
+                width: 360.0,
+                height: 260.0,
+            }),
+        );
+        let encoded = to_mcrab_string(&ws).unwrap();
+        let decoded = from_mcrab_str(&encoded).unwrap();
+        assert_eq!(decoded, ws);
+        let RegionKind::Plot(decoded_plot) = &decoded.region(id).unwrap().kind else {
+            panic!("plot expected");
+        };
+        assert_eq!(decoded_plot, &region);
+
+        let evaluations =
+            crate::recalc::full_recompute(&crate::domain::region_specs(&decoded, None));
+        let env = environment_for_region(&decoded, id, &evaluations, None);
+        let value = env
+            .eval(&mathcrab_plot::parse_expression("a*3").unwrap())
+            .unwrap();
+        assert!(matches!(value, mathcrab_core::Value::Number(_)));
+    }
+}

@@ -35,14 +35,19 @@ use krilla::Document as PdfDocument;
 use krilla::color::rgb;
 use krilla::embed::{AssociationKind, EmbeddedFile, MimeType};
 use krilla::error::KrillaError;
+use krilla::geom::Transform as PdfTransform;
 use krilla::geom::{PathBuilder, Point as PdfPoint};
 use krilla::metadata::{DateTime, Metadata};
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
-use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke};
+use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use krilla::text::{Font, TextDirection};
 use mathcrab_document::{Page, Worksheet};
+use mathcrab_plot::{
+    Color as PlotColor, LineStyle as PlotLineStyle, PlotDrawOp, SymbolKind as PlotSymbolKind,
+    TextAnchor as PlotTextAnchor, measure_text as measure_plot_text,
+};
 use mathcrab_render::LayoutStyle;
 
 use crate::document_io::write_bytes_atomic;
@@ -498,6 +503,366 @@ fn draw_draw_op(
     }
 }
 
+fn plot_paint(color: PlotColor) -> rgb::Color {
+    rgb::Color::new(color.r, color.g, color.b)
+}
+
+fn plot_opacity(color: PlotColor) -> NormalizedF32 {
+    NormalizedF32::new(f32::from(color.a) / 255.0).unwrap_or(NormalizedF32::ONE)
+}
+
+fn plot_fill(color: PlotColor) -> Fill {
+    Fill {
+        paint: plot_paint(color).into(),
+        opacity: plot_opacity(color),
+        rule: FillRule::NonZero,
+    }
+}
+
+fn plot_stroke(color: PlotColor, thickness: f64, line_style: PlotLineStyle) -> Stroke {
+    let width = finite_or_zero(thickness as f32).max(0.25);
+    let pattern = line_style.dash_pattern();
+    let dash = if pattern.is_empty() {
+        None
+    } else {
+        Some(StrokeDash {
+            array: pattern
+                .iter()
+                .map(|entry| (*entry * thickness) as f32)
+                .collect(),
+            offset: 0.0,
+        })
+    };
+    Stroke {
+        paint: plot_paint(color).into(),
+        width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        opacity: plot_opacity(color),
+        dash,
+        ..Stroke::default()
+    }
+}
+
+struct PlotTextSpec<'a> {
+    position: mathcrab_plot::Point,
+    text: &'a str,
+    color: PlotColor,
+    font_size: f64,
+    anchor: PlotTextAnchor,
+    rotation_deg: f64,
+}
+
+fn draw_plot_text(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    spec: PlotTextSpec<'_>,
+    origin: Point,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    let PlotTextSpec {
+        position,
+        text,
+        color,
+        font_size,
+        anchor,
+        rotation_deg,
+    } = spec;
+    budget.record_op()?;
+    if text.is_empty() {
+        return Ok(());
+    }
+    budget.record_text(text)?;
+    let font_size = finite_or_zero(font_size as f32);
+    if font_size <= 0.0 {
+        return Ok(());
+    }
+    let width = measure_plot_text(text, f64::from(font_size)).width as f32;
+    let offset_x = match anchor {
+        PlotTextAnchor::Start => 0.0,
+        PlotTextAnchor::Middle => -width * 0.5,
+        PlotTextAnchor::End => -width,
+    };
+    let x = finite_or_zero(position.x as f32) + origin.x;
+    let y = finite_or_zero(position.y as f32) + origin.y;
+    let paint = plot_paint(color);
+    let opacity = plot_opacity(color);
+    surface.set_fill(Some(Fill {
+        paint: paint.into(),
+        opacity,
+        rule: FillRule::NonZero,
+    }));
+    surface.set_stroke(None);
+    if rotation_deg.abs() > 1.0e-9 {
+        surface.push_transform(&PdfTransform::from_translate(x, y));
+        surface.push_transform(&PdfTransform::from_rotate(rotation_deg as f32));
+        surface.draw_text(
+            PdfPoint::from_xy(offset_x, 0.0),
+            fonts.select(false, false),
+            font_size,
+            text,
+            false,
+            TextDirection::Auto,
+        );
+        surface.pop();
+        surface.pop();
+    } else {
+        surface.draw_text(
+            PdfPoint::from_xy(x + offset_x, y),
+            fonts.select(false, false),
+            font_size,
+            text,
+            false,
+            TextDirection::Auto,
+        );
+    }
+    Ok(())
+}
+
+fn push_polygon_path(builder: &mut PathBuilder, points: &[(f32, f32)]) {
+    if points.is_empty() {
+        return;
+    }
+    builder.move_to(points[0].0, points[0].1);
+    for &(x, y) in &points[1..] {
+        builder.line_to(x, y);
+    }
+    builder.close();
+}
+
+fn draw_plot_symbol(
+    surface: &mut Surface<'_>,
+    center: mathcrab_plot::Point,
+    symbol: PlotSymbolKind,
+    size: f64,
+    color: PlotColor,
+    origin: Point,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    let cx = center.x as f32 + origin.x;
+    let cy = center.y as f32 + origin.y;
+    let r = finite_or_zero(size as f32).max(0.5);
+    match symbol {
+        PlotSymbolKind::Cross | PlotSymbolKind::Plus => {
+            let (a, b) = if symbol == PlotSymbolKind::Cross {
+                ((-r, -r, r, r), (-r, r, r, -r))
+            } else {
+                ((0.0, -r, 0.0, r), (-r, 0.0, r, 0.0))
+            };
+            for (x1, y1, x2, y2) in [a, b] {
+                budget.record_op()?;
+                let mut builder = PathBuilder::new();
+                builder.move_to(cx + x1, cy + y1);
+                builder.line_to(cx + x2, cy + y2);
+                if let Some(path) = builder.finish() {
+                    surface.set_fill(None);
+                    surface.set_stroke(Some(Stroke {
+                        paint: plot_paint(color).into(),
+                        width: (r * 0.35).max(0.5),
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        opacity: plot_opacity(color),
+                        ..Stroke::default()
+                    }));
+                    surface.draw_path(&path);
+                }
+            }
+            Ok(())
+        }
+        PlotSymbolKind::Circle => {
+            budget.record_op()?;
+            let points: Vec<(f32, f32)> = (0..16)
+                .map(|index| {
+                    let angle = std::f32::consts::TAU * index as f32 / 16.0;
+                    (cx + r * angle.cos(), cy + r * angle.sin())
+                })
+                .collect();
+            let mut builder = PathBuilder::new();
+            push_polygon_path(&mut builder, &points);
+            if let Some(path) = builder.finish() {
+                surface.set_fill(Some(plot_fill(color)));
+                surface.set_stroke(None);
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
+        PlotSymbolKind::Square => {
+            budget.record_op()?;
+            let mut builder = PathBuilder::new();
+            push_polygon_path(
+                &mut builder,
+                &[
+                    (cx - r, cy - r),
+                    (cx + r, cy - r),
+                    (cx + r, cy + r),
+                    (cx - r, cy + r),
+                ],
+            );
+            if let Some(path) = builder.finish() {
+                surface.set_fill(Some(plot_fill(color)));
+                surface.set_stroke(None);
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
+        PlotSymbolKind::Diamond => {
+            budget.record_op()?;
+            let mut builder = PathBuilder::new();
+            push_polygon_path(
+                &mut builder,
+                &[(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)],
+            );
+            if let Some(path) = builder.finish() {
+                surface.set_fill(Some(plot_fill(color)));
+                surface.set_stroke(None);
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
+        PlotSymbolKind::Triangle => {
+            budget.record_op()?;
+            let mut builder = PathBuilder::new();
+            push_polygon_path(
+                &mut builder,
+                &[(cx, cy - r), (cx + r, cy + r), (cx - r, cy + r)],
+            );
+            if let Some(path) = builder.finish() {
+                surface.set_fill(Some(plot_fill(color)));
+                surface.set_stroke(None);
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn draw_plot_op(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    op: &PlotDrawOp,
+    origin: Point,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    match op {
+        PlotDrawOp::Polyline { points, stroke } => {
+            budget.record_op()?;
+            if points.len() < 2 {
+                return Ok(());
+            }
+            let mut builder = PathBuilder::new();
+            builder.move_to(points[0].x as f32 + origin.x, points[0].y as f32 + origin.y);
+            for point in &points[1..] {
+                builder.line_to(point.x as f32 + origin.x, point.y as f32 + origin.y);
+            }
+            if let Some(path) = builder.finish() {
+                surface.set_fill(None);
+                surface.set_stroke(Some(plot_stroke(
+                    stroke.color,
+                    stroke.thickness,
+                    stroke.line_style,
+                )));
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
+        PlotDrawOp::Point {
+            center,
+            symbol,
+            size,
+            color,
+        } => draw_plot_symbol(surface, *center, *symbol, *size, *color, origin, budget),
+        PlotDrawOp::Bar { rect, color } => {
+            budget.record_op()?;
+            let mut builder = PathBuilder::new();
+            builder.move_to(rect.x as f32 + origin.x, rect.y as f32 + origin.y);
+            builder.line_to(
+                (rect.x + rect.width) as f32 + origin.x,
+                rect.y as f32 + origin.y,
+            );
+            builder.line_to(
+                (rect.x + rect.width) as f32 + origin.x,
+                (rect.y + rect.height) as f32 + origin.y,
+            );
+            builder.line_to(
+                rect.x as f32 + origin.x,
+                (rect.y + rect.height) as f32 + origin.y,
+            );
+            builder.close();
+            if let Some(path) = builder.finish() {
+                surface.set_fill(Some(plot_fill(*color)));
+                surface.set_stroke(None);
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
+        PlotDrawOp::Marker { from, to, stroke } | PlotDrawOp::Line { from, to, stroke } => {
+            budget.record_op()?;
+            let mut builder = PathBuilder::new();
+            builder.move_to(from.x as f32 + origin.x, from.y as f32 + origin.y);
+            builder.line_to(to.x as f32 + origin.x, to.y as f32 + origin.y);
+            if let Some(path) = builder.finish() {
+                surface.set_fill(None);
+                surface.set_stroke(Some(plot_stroke(
+                    stroke.color,
+                    stroke.thickness,
+                    stroke.line_style,
+                )));
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
+        PlotDrawOp::Rect { rect, fill, stroke } => {
+            budget.record_op()?;
+            let mut builder = PathBuilder::new();
+            builder.move_to(rect.x as f32 + origin.x, rect.y as f32 + origin.y);
+            builder.line_to(
+                (rect.x + rect.width) as f32 + origin.x,
+                rect.y as f32 + origin.y,
+            );
+            builder.line_to(
+                (rect.x + rect.width) as f32 + origin.x,
+                (rect.y + rect.height) as f32 + origin.y,
+            );
+            builder.line_to(
+                rect.x as f32 + origin.x,
+                (rect.y + rect.height) as f32 + origin.y,
+            );
+            builder.close();
+            if let Some(path) = builder.finish() {
+                surface.set_fill(fill.map(plot_fill));
+                surface.set_stroke(
+                    stroke.map(|stroke| {
+                        plot_stroke(stroke.color, stroke.thickness, stroke.line_style)
+                    }),
+                );
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
+        PlotDrawOp::Text {
+            position,
+            text,
+            color,
+            font_size,
+            anchor,
+            rotation_deg,
+        } => draw_plot_text(
+            surface,
+            fonts,
+            PlotTextSpec {
+                position: *position,
+                text,
+                color: *color,
+                font_size: *font_size,
+                anchor: *anchor,
+                rotation_deg: *rotation_deg,
+            },
+            origin,
+            budget,
+        ),
+    }
+}
+
 fn draw_region(
     surface: &mut Surface<'_>,
     fonts: &PdfFonts,
@@ -576,6 +941,26 @@ fn draw_region(
                 )?;
             }
         }
+        RegionDisplayKind::Plot { render, .. } => {
+            for op in &render.scene.ops {
+                draw_plot_op(surface, fonts, op, content_origin, budget)?;
+            }
+            if let Some(error) = &render.error {
+                draw_text_run(
+                    surface,
+                    fonts,
+                    TextRunSpec {
+                        x: content_origin.x + 6.0,
+                        baseline: content_origin.y + 16.0,
+                        text: &format!("Plot error: {error}"),
+                        font_size: 9.0,
+                        italic: false,
+                        bold: false,
+                    },
+                    budget,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -639,6 +1024,16 @@ fn export_pdf_from_regions_inner(
         let bytes = match &region.kind {
             RegionDisplayKind::Math { source, .. } => source.len(),
             RegionDisplayKind::Text { text, .. } => text.len(),
+            RegionDisplayKind::Plot { render, .. } => render
+                .scene
+                .ops
+                .iter()
+                .map(|op| match op {
+                    PlotDrawOp::Text { text, .. } => text.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+                .saturating_add(render.error.as_ref().map_or(0, String::len)),
         };
         preflight_text_bytes = preflight_text_bytes.saturating_add(bytes);
         if preflight_text_bytes > MAX_EXPORT_TEXT_BYTES {

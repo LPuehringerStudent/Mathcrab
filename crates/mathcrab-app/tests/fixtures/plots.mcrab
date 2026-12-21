@@ -1,0 +1,329 @@
+{
+  "format": "mathcrab.worksheet",
+  "version": 0,
+  "title": "Interactive plots",
+  "pages": [
+    {
+      "width": 792.0,
+      "height": 612.0
+    }
+  ],
+  "regions": [
+    {
+      "id": 0,
+      "page": 0,
+      "position": {
+        "x": 72.0,
+        "y": 36.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "a",
+        "expr": {
+          "kind": "number",
+          "value": 2.0
+        }
+      }
+    },
+    {
+      "id": 1,
+      "page": 0,
+      "position": {
+        "x": 72.0,
+        "y": 64.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "f",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "ident",
+            "name": "a"
+          },
+          "rhs": {
+            "kind": "call",
+            "name": "sin",
+            "args": [
+              {
+                "kind": "ident",
+                "name": "x"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "page": 0,
+      "position": {
+        "x": 72.0,
+        "y": 92.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "g",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 0.6
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "a"
+            }
+          },
+          "rhs": {
+            "kind": "call",
+            "name": "cos",
+            "args": [
+              {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "number",
+                  "value": 2.0
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "x"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "page": 0,
+      "position": {
+        "x": 72.0,
+        "y": 140.0
+      },
+      "size": {
+        "width": 336.0,
+        "height": 260.0
+      },
+      "kind": "plot",
+      "plot_kind": "xy",
+      "title": "Live XY plot",
+      "x_expression": "x",
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": "2*pi",
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": "1 m"
+      },
+      "x_axes": [
+        {
+          "min": -6.283185307179586,
+          "max": 6.283185307179586,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": null,
+          "label": "x",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": null,
+          "max": null,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": "m",
+          "label": "y",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "f(x) m",
+          "x_expr": null,
+          "y_expr": "f(x) * 1 m",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "solid",
+          "thickness": 2.0,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [31, 119, 180, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        },
+        {
+          "name": "g(x) m",
+          "x_expr": null,
+          "y_expr": "g(x) * 1 m",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines_and_points",
+          "line_style": "dashed",
+          "thickness": 1.0,
+          "symbol": "diamond",
+          "symbol_size": 3.0,
+          "color": [255, 127, 14, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        }
+      ],
+      "markers": [
+        {
+          "orientation": "horizontal",
+          "value": 100.0,
+          "axis": 0,
+          "unit": "cm",
+          "label": null,
+          "color": [64, 64, 64, 255],
+          "line_style": "dashed",
+          "thickness": 1.0
+        },
+        {
+          "orientation": "vertical",
+          "value": 1.0,
+          "axis": 0,
+          "unit": null,
+          "label": null,
+          "color": [64, 64, 64, 255],
+          "line_style": "dashed",
+          "thickness": 1.0
+        }
+      ],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": true,
+        "position": "top_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    },
+    {
+      "id": 4,
+      "page": 0,
+      "position": {
+        "x": 424.0,
+        "y": 140.0
+      },
+      "size": {
+        "width": 288.0,
+        "height": 280.0
+      },
+      "kind": "plot",
+      "plot_kind": "polar",
+      "title": "Polar rose",
+      "x_expression": null,
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": null,
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": null
+      },
+      "x_axes": [
+        {
+          "min": 0.0,
+          "max": 360.0,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": "deg",
+          "label": "θ",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": 0.0,
+          "max": 2.5,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": null,
+          "label": "r",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "2 cos(3θ)",
+          "x_expr": null,
+          "y_expr": null,
+          "r_expr": "2*cos(3*theta)",
+          "theta_expr": null,
+          "style": "lines_and_points",
+          "line_style": "solid",
+          "thickness": 1.5,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [44, 160, 44, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        }
+      ],
+      "markers": [],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": false,
+        "position": "top_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    }
+  ],
+  "settings": {
+    "unit_system": "si",
+    "show_units": true,
+    "precision": 4
+  }
+}
