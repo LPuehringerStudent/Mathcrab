@@ -6,9 +6,15 @@ use mathcrab_core::{Environment, FormatOptions, Value, format_value};
 use mathcrab_document::{McrabError, RegionKind, Worksheet, read_mcdx_bytes, read_mcrab_path};
 use mathcrab_parser::parse_statement;
 
-/// Format an evaluated value for human-readable output.
-pub(crate) fn format_result(value: &Value) -> String {
-    format_value(value, &FormatOptions::default())
+/// Format options matching the app's worksheet settings presentation rules.
+fn worksheet_format_options(worksheet: &Worksheet) -> FormatOptions {
+    FormatOptions {
+        significant_digits: worksheet.settings.precision.clamp(1, 15),
+        show_units: worksheet.settings.show_units,
+        simplify_units: true,
+        unicode_exponents: true,
+        ..FormatOptions::default()
+    }
 }
 
 /// Which input format produced an evaluation report.
@@ -56,11 +62,16 @@ pub(crate) struct EvalReport {
     pub(crate) successes: Vec<Success>,
     pub(crate) failures: Vec<Failure>,
     pub(crate) checked: usize,
+    pub(crate) options: FormatOptions,
 }
 
 impl EvalReport {
     pub(crate) fn is_ok(&self) -> bool {
         self.failures.is_empty()
+    }
+
+    pub(crate) fn format_result(&self, value: &Value) -> String {
+        format_value(value, &self.options)
     }
 }
 
@@ -145,7 +156,10 @@ pub(crate) fn evaluate_text(src: &str) -> EvalReport {
 /// reading order.
 pub(crate) fn evaluate_worksheet(worksheet: &Worksheet) -> EvalReport {
     let mut env = Environment::new();
-    let mut report = EvalReport::default();
+    let mut report = EvalReport {
+        options: worksheet_format_options(worksheet),
+        ..EvalReport::default()
+    };
     for region in worksheet.in_reading_order() {
         let RegionKind::Math(statement) = &region.kind else {
             continue;
@@ -172,7 +186,7 @@ mod tests {
     use super::*;
 
     fn eval_rendered(env: &mut Environment, line: &str) -> Result<String, String> {
-        eval_statement(env, line).map(|value| format_result(&value))
+        eval_statement(env, line).map(|value| format_value(&value, &FormatOptions::default()))
     }
 
     #[test]

@@ -56,7 +56,9 @@ Evaluation rules:
   (text regions skipped); definitions accumulate; one failed region reports
   `region <id> (<x>, <y>): <message>` and continues; `check` outputs no
   per-region success lines, only summary on success/JSON; exit `1` if any
-  failure.
+  failure. Display formatting of worksheet results uses the worksheet
+  `settings.precision` (clamped `1..=15`) and `settings.show_units`, with
+  derived-SI simplification and Unicode exponents as in the desktop app.
 - `-e`: same statement evaluation/formatting as legacy line, exit 0/1.
 - Deep recursion near RFC limit must not overflow the default thread stack:
   CLI runs on a larger (16 MiB) stack thread; test `fact(100000)` reports

@@ -88,7 +88,7 @@ follows:
 
 | AST node                         | Layout node(s)                                                                 |
 |----------------------------------|--------------------------------------------------------------------------------|
-| `Expr::Number(n)`                | `Text` with `n.to_string()`, normal style.                                     |
+| `Expr::Number(n)`                | `Text` with canonical number text (`-0.0` renders as `0`), normal style.       |
 | `Expr::Ident(s)`                 | `Text` with `s`, italic when `italic_identifiers` is set (default).            |
 | `Expr::Neg(e)`                   | `Row` of `Text("−")` (`U+2212`) and the operand, possibly parenthesized.       |
 | `Expr::Call{name, args}`         | `Row` of name, `(`, comma-separated args and `)`; name is upright.              |
@@ -120,7 +120,7 @@ Precedence levels, lowest to highest:
 |-----------------------------------|-------|
 | `+`, `-`                          | 1     |
 | `*`, `/`                          | 2     |
-| unary `-`                         | 3     |
+| unary `-`, `!` (`Not`)            | 3     |
 | `^`                               | 4     |
 | numbers, identifiers, calls       | 5     |
 

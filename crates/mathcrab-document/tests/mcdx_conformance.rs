@@ -760,17 +760,13 @@ fn parens_function_calls_and_function_definitions_map_to_ast() {
 fn unsupported_elements_operators_function_calls_and_region_families_return_explicit_error() {
     // Unsupported expression elements
     let expr_elements = [
-        "str",
-        "imag",
         "placeholder",
         "program",
         "sequence",
-        "range",
         "indexer",
         "lambda",
         "function",
         "boundVars",
-        "provenance",
     ];
     for elem in expr_elements {
         let xml = worksheet_xml(&format!("<region><math><ml:{elem}/></math></region>"));
@@ -780,16 +776,27 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         }
     }
 
-    // Nested `eval` and `define` inside expressions are outside the supported subset.
-    for nested in ["eval", "define"] {
-        let xml = worksheet_xml(&format!(
-            "<region><math><ml:apply><ml:plus/><ml:{nested}><ml:real>1</ml:real></ml:{nested}><ml:real>2</ml:real></ml:apply></math></region>"
-        ));
-        match read_mcdx_bytes(&mcdx_with_xml(&xml)).unwrap_err() {
-            McdxError::Unsupported { element } => assert_eq!(element, nested),
-            other => panic!("nested <{nested}>: expected Unsupported, got {other:?}"),
-        }
+    // Nested `define` inside expressions is outside the supported subset;
+    // nested `eval` is unwrapped as evaluation metadata.
+    let xml = worksheet_xml(
+        "<region><math><ml:apply><ml:plus/><ml:define><ml:id>x</ml:id><ml:real>1</ml:real></ml:define><ml:real>2</ml:real></ml:apply></math></region>",
+    );
+    match read_mcdx_bytes(&mcdx_with_xml(&xml)).unwrap_err() {
+        McdxError::Unsupported { element } => assert_eq!(element, "define"),
+        other => panic!("nested <define>: expected Unsupported, got {other:?}"),
     }
+    let xml = worksheet_xml(
+        "<region><math><ml:apply><ml:plus/><ml:eval><ml:real>1</ml:real></ml:eval><ml:real>2</ml:real></ml:apply></math></region>",
+    );
+    let ws = read_mcdx_bytes(&mcdx_with_xml(&xml)).expect("nested eval should unwrap");
+    assert_eq!(
+        ws.regions()[0].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Number(1.0)),
+            rhs: Box::new(Expr::Number(2.0)),
+        }))
+    );
 
     // Unsupported operators in <apply>
     let operators = [
@@ -804,14 +811,8 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         "integral",
         "summation",
         "product",
-        "equal",
-        "lessThan",
-        "greaterThan",
         "transpose",
         "vectorize",
-        "and",
-        "or",
-        "not",
     ];
     for op in operators {
         let xml = worksheet_xml(&format!(
@@ -823,18 +824,31 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         }
     }
 
-    // Function application in <apply> where first child is not a plain id -> Unsupported("apply").
+    // Function application in <apply> where first child is not a plain id
+    // reports the offending callee element.
     let call_forms = [
-        "<ml:apply><ml:real>2</ml:real><ml:real>3</ml:real></ml:apply>",
-        "<ml:apply><ml:apply><ml:id>f</ml:id><ml:real>1</ml:real></ml:apply><ml:real>2</ml:real></ml:apply>",
-        "<ml:apply><ml:define><ml:id>x</ml:id><ml:real>1</ml:real></ml:define><ml:real>2</ml:real></ml:apply>",
-        "<ml:apply><ml:eval><ml:real>1</ml:real></ml:eval><ml:real>2</ml:real></ml:apply>",
+        (
+            "<ml:apply><ml:real>2</ml:real><ml:real>3</ml:real></ml:apply>",
+            "real",
+        ),
+        (
+            "<ml:apply><ml:apply><ml:id>f</ml:id><ml:real>1</ml:real></ml:apply><ml:real>2</ml:real></ml:apply>",
+            "apply",
+        ),
+        (
+            "<ml:apply><ml:define><ml:id>x</ml:id><ml:real>1</ml:real></ml:define><ml:real>2</ml:real></ml:apply>",
+            "define",
+        ),
+        (
+            "<ml:apply><ml:eval><ml:real>1</ml:real></ml:eval><ml:real>2</ml:real></ml:apply>",
+            "eval",
+        ),
     ];
-    for form in call_forms {
+    for (form, expected) in call_forms {
         let xml = worksheet_xml(&format!("<region><math>{form}</math></region>"));
         match read_mcdx_bytes(&mcdx_with_xml(&xml)).unwrap_err() {
-            McdxError::Unsupported { element } => assert_eq!(element, "apply", "form: {form}"),
-            other => panic!("apply form '{form}': expected Unsupported(apply), got {other:?}"),
+            McdxError::Unsupported { element } => assert_eq!(element, expected, "form: {form}"),
+            other => panic!("apply form '{form}': expected Unsupported({expected}), got {other:?}"),
         }
     }
 

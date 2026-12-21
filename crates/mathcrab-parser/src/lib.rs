@@ -201,10 +201,10 @@ fn lex(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
                 });
             }
             out.push((start, Tok::Num(n)));
-        } else if c.is_alphabetic() || c == '_' || c == '°' {
+        } else if c.is_alphabetic() || matches!(c, '_' | '°' | '℃' | '℉') {
             let start = i;
             while i < chars.len()
-                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '°')
+                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '°' | '℃' | '℉'))
             {
                 i += 1;
             }

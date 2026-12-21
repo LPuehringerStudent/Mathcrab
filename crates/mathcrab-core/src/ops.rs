@@ -821,6 +821,60 @@ pub(crate) fn logical_not(value: &Value) -> Result<Value, ValueError> {
     }
 }
 
+/// Mathcad's default comparison fuzz factor (`NumVal.default_fuzz`).
+const COMPARISON_FUZZ: f64 = 5e-13;
+
+fn fuzzy_equal_real(x: f64, y: f64) -> bool {
+    if x == y {
+        return true;
+    }
+    (x - y).abs() < COMPARISON_FUZZ * (x + y).abs()
+}
+
+fn fuzzy_equal_number(a: Number, b: Number) -> bool {
+    if a.is_real() && b.is_real() {
+        return fuzzy_equal_real(a.re(), b.re());
+    }
+    if a.re() == b.re() && a.im() == b.im() {
+        return true;
+    }
+    (a.re() - b.re()).abs() + (a.im() - b.im()).abs()
+        < COMPARISON_FUZZ * ((a.re() + b.re()).abs() + (a.im() + b.im()).abs())
+}
+
+fn fuzzy_lt(n1: f64, n2: f64) -> bool {
+    n1 < n2 && n2 - n1 >= COMPARISON_FUZZ * (n1 + n2).abs()
+}
+
+fn fuzzy_gt(n1: f64, n2: f64) -> bool {
+    n1 > n2 && n1 - n2 >= COMPARISON_FUZZ * (n1 + n2).abs()
+}
+
+fn fuzzy_le(n1: f64, n2: f64) -> bool {
+    n1 <= n2 || (n1 - n2 < COMPARISON_FUZZ * (n1 + n2).abs())
+}
+
+fn fuzzy_ge(n1: f64, n2: f64) -> bool {
+    n1 >= n2 || (n2 - n1 < COMPARISON_FUZZ * (n1 + n2).abs())
+}
+
+fn compare_numbers(op: CompareOp, a: Number, b: Number) -> Result<bool, ValueError> {
+    let (n1, n2) = if a.im() == 0.0 && b.im() == 0.0 {
+        (a.re(), b.re())
+    } else if a.re() == 0.0 && b.re() == 0.0 {
+        (a.im(), b.im())
+    } else {
+        return Err(type_mismatch("a real number", ValueKind::Number));
+    };
+    Ok(match op {
+        CompareOp::Lt => fuzzy_lt(n1, n2),
+        CompareOp::Le => fuzzy_le(n1, n2),
+        CompareOp::Gt => fuzzy_gt(n1, n2),
+        CompareOp::Ge => fuzzy_ge(n1, n2),
+        CompareOp::Eq | CompareOp::Ne => false,
+    })
+}
+
 /// Evaluate a comparison operator on two values.
 pub(crate) fn compare_values(op: CompareOp, lhs: &Value, rhs: &Value) -> Result<Value, ValueError> {
     if let Some(sentinel) = sentinel_pair(lhs, rhs) {
@@ -829,12 +883,12 @@ pub(crate) fn compare_values(op: CompareOp, lhs: &Value, rhs: &Value) -> Result<
     match op {
         CompareOp::Eq | CompareOp::Ne => {
             let equal = match (lhs, rhs) {
-                (Value::Number(a), Value::Number(b)) => a == b,
+                (Value::Number(a), Value::Number(b)) => fuzzy_equal_number(*a, *b),
                 (Value::Quantity(a), Value::Quantity(b)) => {
                     if a.dim != b.dim {
                         return Err(ValueError::DimensionMismatch);
                     }
-                    a.value == b.value
+                    fuzzy_equal_number(a.value, b.value)
                 }
                 (Value::Bool(a), Value::Bool(b)) => a == b,
                 (Value::String(a), Value::String(b)) => a == b,
@@ -853,22 +907,27 @@ pub(crate) fn compare_values(op: CompareOp, lhs: &Value, rhs: &Value) -> Result<
             }))
         }
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
-            let (a, b) = match (lhs, rhs) {
-                (Value::Number(a), Value::Number(b)) => {
-                    let (Number::Real(x), Number::Real(y)) = (a, b) else {
-                        return Err(type_mismatch("a real number", ValueKind::Number));
-                    };
-                    (*x, *y)
-                }
+            let result = match (lhs, rhs) {
+                (Value::Number(a), Value::Number(b)) => compare_numbers(op, *a, *b)?,
                 (Value::Quantity(a), Value::Quantity(b)) => {
                     if a.dim != b.dim {
                         return Err(ValueError::DimensionMismatch);
                     }
-                    let (Number::Real(x), Number::Real(y)) = (&a.value, &b.value) else {
+                    if a.value.im() == 0.0 && b.value.im() == 0.0
+                        || a.value.re() == 0.0 && b.value.re() == 0.0
+                    {
+                        compare_numbers(op, a.value, b.value)?
+                    } else {
                         return Err(type_mismatch("a real quantity", ValueKind::Quantity));
-                    };
-                    (*x, *y)
+                    }
                 }
+                (Value::String(a), Value::String(b)) => match op {
+                    CompareOp::Lt => a.encode_utf16().lt(b.encode_utf16()),
+                    CompareOp::Le => a.encode_utf16().le(b.encode_utf16()),
+                    CompareOp::Gt => a.encode_utf16().gt(b.encode_utf16()),
+                    CompareOp::Ge => a.encode_utf16().ge(b.encode_utf16()),
+                    CompareOp::Eq | CompareOp::Ne => false,
+                },
                 (a, b) if is_numeric(a) && is_numeric(b) => {
                     return Err(ValueError::DimensionMismatch);
                 }
@@ -878,13 +937,6 @@ pub(crate) fn compare_values(op: CompareOp, lhs: &Value, rhs: &Value) -> Result<
                         non_numeric_kind(a, b),
                     ));
                 }
-            };
-            let result = match op {
-                CompareOp::Lt => a < b,
-                CompareOp::Le => a <= b,
-                CompareOp::Gt => a > b,
-                CompareOp::Ge => a >= b,
-                CompareOp::Eq | CompareOp::Ne => false,
             };
             Ok(Value::Bool(result))
         }

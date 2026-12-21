@@ -342,7 +342,7 @@ Expression node kinds (all tagged with `"kind"`):
 | JSON node | Rust AST | Validation |
 |---|---|---|
 | `{ "kind": "number", "value": <finite JSON number> }` | `Expr::Number(f64)` | Must be finite; parsed as `f64`. `-0.0` and `0.0` are semantic equals, canonical writer emits `0.0` for zero. Non-finite/overflow is rejected. |
-| `{ "kind": "ident", "name": "<string>" }` | `Expr::Ident(String)` | Must match the parser's identifier grammar: ASCII letter or `_` followed by ASCII alphanumerics or `_`; non-empty; no whitespace/operators. Unknown identifiers are allowed at the format layer (semantic/evaluation errors belong to the evaluator, not the file parser). |
+| `{ "kind": "ident", "name": "<string>" }` | `Expr::Ident(String)` | Must match the parser's shared identifier grammar (`mathcrab_core::is_valid_identifier`): Unicode letter, `_`, `°`, `℃`, or `℉` followed by Unicode alphanumerics or those symbol characters; non-empty; no whitespace/operators. Unknown identifiers are allowed at the format layer (semantic/evaluation errors belong to the evaluator, not the file parser). |
 | `{ "kind": "neg", "expr": <expr> }` | `Expr::Neg(Box<Expr>)` | Exactly one required child. |
 | `{ "kind": "binary", "op": "<op>", "lhs": <expr>, "rhs": <expr> }` | `Expr::Binary { op, lhs, rhs }` | `op` is one of `"add"`, `"sub"`, `"mul"`, `"div"`, `"pow"` mapping to `BinOp::{Add, Sub, Mul, Div, Pow}`. Both children required. |
 

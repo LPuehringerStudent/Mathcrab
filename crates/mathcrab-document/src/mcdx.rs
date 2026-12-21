@@ -8,18 +8,22 @@
 //!
 //! # Supported content
 //!
-//! - Math regions containing the `math50` subset: `real`, `id`, `parens`,
-//!   `apply` (`plus`, `minus`, `mult`, `div`, `pow`, `neg`, `sqrt`, `absval`,
-//!   and function application where the callee is an `id`), `define`
-//!   (variable and simple identifier-parameter function definitions), and
-//!   `eval` (the wrapped expression is returned as an evaluation).
+//! - Math regions containing the common `math50` subset: `real` (including
+//!   hex/octal/binary literals), `imag`, `complex`, `str`, `parens`,
+//!   `unitedValue` with `u:unitMonomial`/`u:unitReference`, `range` (plain
+//!   and stepped), `apply` (`plus`, `minus`, `mult`, `div`, `pow`, `neg`,
+//!   `sqrt`, `absval`, `not`, comparisons, `and`/`or`, and identifier
+//!   function application), `define` (variable and function definitions in
+//!   both `function`/`boundVars` and `apply` target forms), and `eval`,
+//!   `provenance`, and result metadata wrappers.
 //! - Text regions: plain text is extracted from an inline XAML
 //!   `FlowDocument`/`Run` tree. When `item-idref` resolves through
 //!   `mathcad/_rels/worksheet.xml.rels` to a `*.XamlPackage` part, text is
 //!   extracted from its `Xaml/Document.xaml` member (WPF XAML package). A
 //!   missing relationship or part falls back to inline text or `""`.
 //! - Nested `<regions>` elements, such as math regions embedded inside a text
-//!   region, are flattened recursively. Mathcad stores region geometry in
+//!   region, are flattened recursively; embedded regions without coordinates
+//!   inherit their parent region position. Mathcad stores region geometry in
 //!   WPF device-independent pixels (96 per inch); `left`, `top`, `width`, and
 //!   `height` are converted to document points (72 per inch) with the same
 //!   `72/96` factor as `WpfUtils.DipsToPoints`. Missing coordinates default to
@@ -48,7 +52,7 @@ use std::fs::File;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
-use mathcrab_core::{BinOp, Expr, Statement};
+use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement, lookup_unit_info};
 use roxmltree::{Document, Node};
 use zip::ZipArchive;
 
@@ -628,7 +632,7 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
             })?;
             if local_name(callee) != "id" {
                 return Err(McdxError::Unsupported {
-                    element: "apply".to_string(),
+                    element: local_name(callee).to_string(),
                 });
             }
             let name = parse_id(callee)?;
@@ -653,10 +657,87 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
             let body = parse_expr(value, depth + 1)?;
             Ok(Statement::DefineFunction { name, params, body })
         }
+        "function" => parse_function_define(target, value, depth),
         other => Err(McdxError::Unsupported {
             element: other.to_string(),
         }),
     }
+}
+
+fn parse_function_define(
+    function: Node<'_, '_>,
+    value: Node<'_, '_>,
+    depth: usize,
+) -> Result<Statement, McdxError> {
+    let mut children = function.children().filter(|child| child.is_element());
+    let name_node = children
+        .next()
+        .ok_or_else(|| McdxError::Invalid("function definition has no name".to_string()))?;
+    let bound_vars = children.next().ok_or_else(|| {
+        McdxError::Invalid("function definition has no bound variables".to_string())
+    })?;
+    if let Some(extra) = children.next() {
+        return Err(McdxError::Invalid(format!(
+            "unexpected extra <{}> in function definition",
+            local_name(extra)
+        )));
+    }
+    if local_name(name_node) != "id" {
+        return Err(McdxError::Unsupported {
+            element: local_name(name_node).to_string(),
+        });
+    }
+    if local_name(bound_vars) != "boundVars" {
+        return Err(McdxError::Invalid(format!(
+            "expected <boundVars> in function definition, found <{}>",
+            local_name(bound_vars)
+        )));
+    }
+    let name = parse_id(name_node)?;
+    let mut params = Vec::new();
+    for param_node in bound_vars.children().filter(|child| child.is_element()) {
+        let param_node = unwrap_parens(param_node)?;
+        if local_name(param_node) != "id" {
+            return Err(McdxError::Invalid(format!(
+                "function parameter must be an <id>, found <{}>",
+                local_name(param_node)
+            )));
+        }
+        let param_name = parse_id(param_node)?;
+        if params.iter().any(|existing| existing == &param_name) {
+            return Err(McdxError::Invalid(format!(
+                "duplicate function parameter '{param_name}' in define"
+            )));
+        }
+        params.push(param_name);
+    }
+    let body = parse_expr(value, depth + 1)?;
+    Ok(Statement::DefineFunction { name, params, body })
+}
+
+fn unwrap_parens<'a, 'input>(mut node: Node<'a, 'input>) -> Result<Node<'a, 'input>, McdxError> {
+    let mut levels = 0usize;
+    while local_name(node) == "parens" {
+        levels += 1;
+        if levels > MAX_EXPR_DEPTH {
+            return Err(McdxError::Invalid(
+                "math expression nesting is too deep".to_string(),
+            ));
+        }
+        let mut children = node.children().filter(|child| child.is_element());
+        let Some(inner) = children.next() else {
+            return Err(McdxError::Invalid(
+                "parens has no inner expression".to_string(),
+            ));
+        };
+        if children.next().is_some() {
+            return Err(McdxError::Invalid(
+                "parens expects exactly one expression".to_string(),
+            ));
+        }
+        node = inner;
+    }
+    Ok(node)
 }
 
 fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
@@ -667,8 +748,15 @@ fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     }
     match local_name(node) {
         "real" => parse_real(node),
-        "id" => Ok(Expr::Ident(parse_id(node)?)),
+        "imag" => parse_imag(node),
+        "complex" => parse_complex(node, depth),
+        "str" => Ok(Expr::String(element_text(node))),
         "parens" => parse_parens(node, depth),
+        "range" => parse_range(node, depth),
+        "unitedValue" => parse_united_value(node, depth),
+        "eval" => parse_eval(node, depth),
+        "provenance" => parse_provenance(node, depth),
+        "id" => Ok(Expr::Ident(parse_id(node)?)),
         "apply" => parse_apply(node, depth),
         other => Err(McdxError::Unsupported {
             element: other.to_string(),
@@ -690,6 +778,14 @@ fn parse_parens(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     parse_expr(inner, depth + 1)
 }
 
+fn parse_provenance(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let last = node
+        .children()
+        .rfind(|child| child.is_element())
+        .ok_or_else(|| McdxError::Invalid("provenance has no expression".to_string()))?;
+    parse_expr(last, depth + 1)
+}
+
 fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     let mut children = node.children().filter(|child| child.is_element());
     let operator_node = children
@@ -698,39 +794,53 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     let operator = local_name(operator_node);
     let operands: Vec<Node<'_, '_>> = children.collect();
 
-    if operator == "id" {
-        let name = parse_id(operator_node)?;
-        let mut args = Vec::with_capacity(operands.len());
-        for operand in operands {
-            args.push(parse_expr(operand, depth + 1)?);
-        }
-        return Ok(Expr::Call { name, args });
-    }
-
     match operator {
-        "plus" | "minus" | "mult" | "div" | "pow" => {
+        "plus" | "minus" | "mult" | "div" | "pow" | "equal" | "notEqual" | "lessThan"
+        | "lessOrEqual" | "greaterThan" | "greaterOrEqual" | "and" | "or" => {
             if operands.len() != 2 {
                 return Err(McdxError::Invalid(format!(
                     "binary operator <{operator}> expects 2 operands, got {}",
                     operands.len()
                 )));
             }
-            let op = match operator {
-                "plus" => BinOp::Add,
-                "minus" => BinOp::Sub,
-                "mult" => BinOp::Mul,
-                "div" => BinOp::Div,
-                _ => BinOp::Pow,
-            };
             let lhs = parse_expr(operands[0], depth + 1)?;
             let rhs = parse_expr(operands[1], depth + 1)?;
-            Ok(Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
+            Ok(match operator {
+                "plus" | "minus" | "mult" | "div" | "pow" => Expr::Binary {
+                    op: match operator {
+                        "plus" => BinOp::Add,
+                        "minus" => BinOp::Sub,
+                        "mult" => BinOp::Mul,
+                        "div" => BinOp::Div,
+                        _ => BinOp::Pow,
+                    },
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                "and" | "or" => Expr::Logical {
+                    op: if operator == "and" {
+                        LogicalOp::And
+                    } else {
+                        LogicalOp::Or
+                    },
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                _ => Expr::Compare {
+                    op: match operator {
+                        "equal" => CompareOp::Eq,
+                        "notEqual" => CompareOp::Ne,
+                        "lessThan" => CompareOp::Lt,
+                        "lessOrEqual" => CompareOp::Le,
+                        "greaterThan" => CompareOp::Gt,
+                        _ => CompareOp::Ge,
+                    },
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
             })
         }
-        "neg" | "sqrt" | "absval" => {
+        "neg" | "sqrt" | "absval" | "not" => {
             if operands.len() != 1 {
                 return Err(McdxError::Invalid(format!(
                     "unary operator <{operator}> expects 1 operand, got {}",
@@ -740,6 +850,7 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
             let argument = parse_expr(operands[0], depth + 1)?;
             Ok(match operator {
                 "neg" => Expr::Neg(Box::new(argument)),
+                "not" => Expr::Not(Box::new(argument)),
                 "sqrt" => Expr::Call {
                     name: "sqrt".to_string(),
                     args: vec![argument],
@@ -750,10 +861,31 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
                 },
             })
         }
-        // Function application whose callee is not a plain identifier has no
-        // direct AST representation; keep it explicit rather than guessing.
-        "real" | "apply" | "define" | "eval" | "parens" => Err(McdxError::Unsupported {
-            element: "apply".to_string(),
+        "id" => {
+            let name = parse_id(operator_node)?;
+            let mut args = Vec::new();
+            for operand in operands {
+                if local_name(operand) == "sequence" {
+                    let mut saw_child = false;
+                    for child in operand.children().filter(|child| child.is_element()) {
+                        saw_child = true;
+                        args.push(parse_expr(child, depth + 1)?);
+                    }
+                    if !saw_child {
+                        return Err(McdxError::Invalid("sequence has no arguments".to_string()));
+                    }
+                } else {
+                    args.push(parse_expr(operand, depth + 1)?);
+                }
+            }
+            Ok(Expr::Call { name, args })
+        }
+        // Function application has an expression as its first child; a
+        // non-identifier callee cannot be represented in the Mathcrab AST, so
+        // report the offending callee element.
+        "real" | "imag" | "complex" | "str" | "parens" | "range" | "unitedValue" | "sequence"
+        | "apply" | "define" | "eval" | "function" => Err(McdxError::Unsupported {
+            element: operator.to_string(),
         }),
         other => Err(McdxError::Unsupported {
             element: other.to_string(),
@@ -761,43 +893,441 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     }
 }
 
+fn parse_range(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let children: Vec<Node<'_, '_>> = node.children().filter(|child| child.is_element()).collect();
+    if children.len() != 2 {
+        return Err(McdxError::Invalid(format!(
+            "range expects 2 children, got {}",
+            children.len()
+        )));
+    }
+    if local_name(children[0]) == "sequence" {
+        let seq: Vec<Node<'_, '_>> = children[0]
+            .children()
+            .filter(|child| child.is_element())
+            .collect();
+        if seq.len() != 2 {
+            return Err(McdxError::Invalid(format!(
+                "stepped range sequence expects 2 expressions, got {}",
+                seq.len()
+            )));
+        }
+        let start = parse_expr(seq[0], depth + 1)?;
+        let next = parse_expr(seq[1], depth + 1)?;
+        let end = parse_expr(children[1], depth + 1)?;
+        Ok(Expr::Range {
+            start: Box::new(start),
+            next: Some(Box::new(next)),
+            end: Box::new(end),
+        })
+    } else {
+        let start = parse_expr(children[0], depth + 1)?;
+        let end = parse_expr(children[1], depth + 1)?;
+        Ok(Expr::Range {
+            start: Box::new(start),
+            next: None,
+            end: Box::new(end),
+        })
+    }
+}
+
+fn parse_united_value(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let children: Vec<Node<'_, '_>> = node.children().filter(|child| child.is_element()).collect();
+    if children.len() != 2 {
+        return Err(McdxError::Invalid(format!(
+            "unitedValue expects a base value and unitMonomial, got {} children",
+            children.len()
+        )));
+    }
+    if local_name(children[1]) != "unitMonomial" {
+        return Err(McdxError::Invalid(format!(
+            "unitedValue expects unitMonomial after base value, found <{}>",
+            local_name(children[1])
+        )));
+    }
+    let base = parse_expr(children[0], depth + 1)?;
+    let monomial = parse_unit_monomial(children[1])?;
+    if let Some(unit) = monomial.single_affine
+        && let Some(value) = signed_real_literal(&base)
+    {
+        return Ok(Expr::AffineQuantity { value, unit });
+    }
+    Ok(Expr::Binary {
+        op: BinOp::Mul,
+        lhs: Box::new(base),
+        rhs: Box::new(monomial.expr),
+    })
+}
+
+fn signed_real_literal(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Number(value) => Some(*value),
+        Expr::Neg(inner) => signed_real_literal(inner).map(|value| -value),
+        _ => None,
+    }
+}
+
+struct ParsedUnitMonomial {
+    expr: Expr,
+    single_affine: Option<String>,
+}
+
+fn parse_unit_monomial(node: Node<'_, '_>) -> Result<ParsedUnitMonomial, McdxError> {
+    let references: Vec<Node<'_, '_>> =
+        node.children().filter(|child| child.is_element()).collect();
+    if references.is_empty() {
+        return Err(McdxError::Invalid(
+            "unitMonomial has no unitReference".to_string(),
+        ));
+    }
+    let mut numerator: Option<Expr> = None;
+    let mut denominator: Option<Expr> = None;
+    let mut single_affine = None;
+    let single_reference = references.len() == 1;
+    for reference in references {
+        if local_name(reference) != "unitReference" {
+            return Err(McdxError::Invalid(format!(
+                "expected <unitReference> inside unitMonomial, found <{}>",
+                local_name(reference)
+            )));
+        }
+        let canonical = attr_local(reference, "unit")
+            .ok_or_else(|| McdxError::Invalid("unitReference has no unit attribute".to_string()))?;
+        let symbol = canonical_unit_symbol(canonical).ok_or_else(|| {
+            McdxError::Invalid(format!("unknown Mathcad unit reference '{canonical}'"))
+        })?;
+        let mut numerator_power = parse_power_attribute(reference, "power-numerator")?;
+        let mut denominator_power = parse_power_attribute(reference, "power-denominator")?;
+        if denominator_power == 0 {
+            return Err(McdxError::Invalid(
+                "unitReference power-denominator must be non-zero".to_string(),
+            ));
+        }
+        if denominator_power < 0 {
+            numerator_power = numerator_power.checked_neg().ok_or_else(|| {
+                McdxError::Invalid("unitReference power-numerator overflows".to_string())
+            })?;
+            denominator_power = denominator_power.checked_neg().ok_or_else(|| {
+                McdxError::Invalid("unitReference power-denominator overflows".to_string())
+            })?;
+        }
+        if single_reference
+            && numerator_power == 1
+            && denominator_power == 1
+            && lookup_unit_info(&symbol).is_some_and(|info| info.scale.is_affine())
+        {
+            single_affine = Some(symbol.clone());
+        }
+        let numerator_magnitude = numerator_power.checked_abs().ok_or_else(|| {
+            McdxError::Invalid("unitReference power-numerator overflows".to_string())
+        })?;
+        let power = unit_power_expr(&symbol, numerator_magnitude, denominator_power)?;
+        if numerator_power < 0 {
+            denominator = Some(match denominator {
+                Some(existing) => multiply_expr(existing, power),
+                None => power,
+            });
+        } else {
+            numerator = Some(match numerator {
+                Some(existing) => multiply_expr(existing, power),
+                None => power,
+            });
+        }
+    }
+    let numerator = numerator.unwrap_or(Expr::Number(1.0));
+    let expr = match denominator {
+        Some(denominator) => Expr::Binary {
+            op: BinOp::Div,
+            lhs: Box::new(numerator),
+            rhs: Box::new(denominator),
+        },
+        None => numerator,
+    };
+    Ok(ParsedUnitMonomial {
+        expr,
+        single_affine,
+    })
+}
+
+fn parse_power_attribute(node: Node<'_, '_>, name: &str) -> Result<i64, McdxError> {
+    let Some(raw) = attr_local(node, name) else {
+        return Ok(1);
+    };
+    raw.trim()
+        .parse::<i64>()
+        .map_err(|_| McdxError::Invalid(format!("invalid {name} value '{raw}' on unitReference")))
+}
+
+fn multiply_expr(lhs: Expr, rhs: Expr) -> Expr {
+    Expr::Binary {
+        op: BinOp::Mul,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    }
+}
+
+fn unit_power_expr(symbol: &str, numerator: i64, denominator: i64) -> Result<Expr, McdxError> {
+    let base = Expr::Ident(symbol.to_string());
+    if numerator == 1 && denominator == 1 {
+        return Ok(base);
+    }
+    let exponent = if denominator == 1 {
+        Expr::Number(numerator as f64)
+    } else {
+        Expr::Binary {
+            op: BinOp::Div,
+            lhs: Box::new(Expr::Number(numerator as f64)),
+            rhs: Box::new(Expr::Number(denominator as f64)),
+        }
+    };
+    Ok(Expr::Binary {
+        op: BinOp::Pow,
+        lhs: Box::new(base),
+        rhs: Box::new(exponent),
+    })
+}
+
+/// Resolve Mathcad's unit canonical names to Mathcrab unit symbols.
+fn canonical_unit_symbol(canonical: &str) -> Option<String> {
+    let name = canonical.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if lookup_unit_info(name).is_some() {
+        return Some(name.to_string());
+    }
+    let lower = name.to_ascii_lowercase();
+    let direct = match lower.as_str() {
+        "meter" | "metre" => Some("m"),
+        "kilogram" => Some("kg"),
+        "gram" => Some("g"),
+        "second" | "sec" => Some("s"),
+        "ampere" | "amp" => Some("A"),
+        "kelvin" => Some("K"),
+        "mole" | "mol" => Some("mol"),
+        "candela" => Some("cd"),
+        "hertz" => Some("Hz"),
+        "newton" => Some("N"),
+        "pascal" => Some("Pa"),
+        "joule" => Some("J"),
+        "watt" => Some("W"),
+        "coulomb" => Some("C"),
+        "volt" => Some("V"),
+        "farad" => Some("F"),
+        "ohm" => Some("Ω"),
+        "siemens" => Some("S"),
+        "weber" => Some("Wb"),
+        "tesla" => Some("T"),
+        "henry" => Some("H"),
+        "lumen" => Some("lm"),
+        "lux" => Some("lx"),
+        "becquerel" => Some("Bq"),
+        "gray" => Some("Gy"),
+        "sievert" => Some("Sv"),
+        "katal" => Some("kat"),
+        "liter" | "litre" => Some("L"),
+        "bar" => Some("bar"),
+        "minute" => Some("min"),
+        "hour" => Some("hr"),
+        "radian" => Some("rad"),
+        "steradian" => Some("sr"),
+        "degree" => Some("deg"),
+        "gradian" | "grad" => Some("grad"),
+        "revolution" => Some("rev"),
+        "inch" => Some("in"),
+        "foot" | "feet" => Some("ft"),
+        "yard" => Some("yd"),
+        "mile" => Some("mi"),
+        "nautical_mile" | "nauticalmile" => Some("nmi"),
+        "pound" | "pound_mass" | "poundmass" => Some("lb"),
+        "ounce" => Some("oz"),
+        "slug" => Some("slug"),
+        "ton" | "short_ton" => Some("ton"),
+        "tonne" | "metric_ton" => Some("tonne"),
+        "pound_force" | "poundforce" => Some("lbf"),
+        "psi" => Some("psi"),
+        "psf" => Some("psf"),
+        "btu" => Some("BTU"),
+        "horsepower" => Some("hp"),
+        "gallon" => Some("gal"),
+        "fluid_ounce" | "fluidounce" => Some("fl_oz"),
+        "dyne" => Some("dyn"),
+        "erg" => Some("erg"),
+        "galileo" => Some("Gal"),
+        "barye" => Some("Ba"),
+        "poise" => Some("P"),
+        "stokes" => Some("St"),
+        "celsius" | "degree_celsius" | "degreecelsius" => Some("°C"),
+        "fahrenheit" | "degree_fahrenheit" | "degreefahrenheit" => Some("°F"),
+        "rankine" | "degree_rankine" | "degreerankine" => Some("°R"),
+        "delta_celsius" | "deltacelsius" | "celsius_delta" => Some("Δ°C"),
+        "delta_fahrenheit" | "deltafahrenheit" | "fahrenheit_delta" => Some("Δ°F"),
+        _ => None,
+    };
+    if let Some(symbol) = direct {
+        return Some(symbol.to_string());
+    }
+    // Metric prefix names used by Mathcad's unit descriptor canonical names
+    // (for example `kilometer`, `millimeter`, `microsecond`, `megawatt`).
+    const PREFIX_NAMES: &[(&str, &str)] = &[
+        ("yotta", "Y"),
+        ("zetta", "Z"),
+        ("exa", "E"),
+        ("peta", "P"),
+        ("tera", "T"),
+        ("giga", "G"),
+        ("mega", "M"),
+        ("kilo", "k"),
+        ("hecto", "h"),
+        ("deka", "da"),
+        ("deca", "da"),
+        ("deci", "d"),
+        ("centi", "c"),
+        ("milli", "m"),
+        ("micro", "µ"),
+        ("nano", "n"),
+        ("pico", "p"),
+        ("femto", "f"),
+        ("atto", "a"),
+        ("zepto", "z"),
+        ("yocto", "y"),
+    ];
+    for (prefix_name, prefix_symbol) in PREFIX_NAMES {
+        let Some(rest) = lower.strip_prefix(prefix_name) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let Some(base_symbol) = canonical_unit_symbol(rest) else {
+            continue;
+        };
+        let Some(base_info) = lookup_unit_info(&base_symbol) else {
+            continue;
+        };
+        if !base_info.prefixable || base_info.scale.is_affine() {
+            continue;
+        }
+        let candidate = format!("{prefix_symbol}{base_symbol}");
+        if lookup_unit_info(&candidate).is_some() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn parse_complex(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let children: Vec<Node<'_, '_>> = node.children().filter(|child| child.is_element()).collect();
+    match children.len() {
+        0 => Err(McdxError::Invalid("complex has no components".to_string())),
+        1 => parse_expr(children[0], depth + 1),
+        _ => {
+            if children.len() != 2 {
+                return Err(McdxError::Invalid(format!(
+                    "complex expects at most 2 components, got {}",
+                    children.len()
+                )));
+            }
+            let real_part = parse_expr(children[0], depth + 1)?;
+            if local_name(children[1]) == "imag" {
+                let (negative, magnitude, symbol) = parse_imag_parts(children[1])?;
+                let imag = imag_literal(magnitude, &symbol);
+                if negative {
+                    Ok(Expr::Binary {
+                        op: BinOp::Sub,
+                        lhs: Box::new(real_part),
+                        rhs: Box::new(imag),
+                    })
+                } else {
+                    Ok(Expr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(real_part),
+                        rhs: Box::new(imag),
+                    })
+                }
+            } else {
+                let second = parse_expr(children[1], depth + 1)?;
+                Ok(Expr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(real_part),
+                    rhs: Box::new(second),
+                })
+            }
+        }
+    }
+}
+
+fn parse_imag(node: Node<'_, '_>) -> Result<Expr, McdxError> {
+    let (negative, magnitude, symbol) = parse_imag_parts(node)?;
+    let literal = imag_literal(magnitude, &symbol);
+    if negative {
+        Ok(Expr::Neg(Box::new(literal)))
+    } else {
+        Ok(literal)
+    }
+}
+
+fn parse_imag_parts(node: Node<'_, '_>) -> Result<(bool, f64, String), McdxError> {
+    let (value, raw_negative) = parse_numeric_node(node, "imag")?;
+    let symbol = attr_local(node, "symbol").unwrap_or("i");
+    if symbol != "i" && symbol != "j" {
+        return Err(McdxError::Invalid(format!(
+            "unsupported imaginary symbol '{symbol}'"
+        )));
+    }
+    let negative = raw_negative || value < 0.0;
+    Ok((negative, value.abs(), symbol.to_string()))
+}
+
+fn imag_literal(magnitude: f64, symbol: &str) -> Expr {
+    Expr::Binary {
+        op: BinOp::Mul,
+        lhs: Box::new(Expr::Number(magnitude)),
+        rhs: Box::new(Expr::Ident(symbol.to_string())),
+    }
+}
+
 fn parse_real(node: Node<'_, '_>) -> Result<Expr, McdxError> {
+    parse_numeric_node(node, "real").map(|(value, _)| Expr::Number(value))
+}
+
+fn parse_numeric_node(node: Node<'_, '_>, kind: &str) -> Result<(f64, bool), McdxError> {
     let text = element_text(node);
     let text = text.trim();
     if text.is_empty() {
-        return Err(McdxError::Invalid("empty <real> value".to_string()));
+        return Err(McdxError::Invalid(format!("empty <{kind}> value")));
     }
 
     let base = attr_local(node, "base").unwrap_or("10").trim();
     let value = match base {
         "" | "10" => text
             .parse::<f64>()
-            .map_err(|_| McdxError::Invalid(format!("invalid <real> value '{text}'")))?,
-        "2" | "8" | "16" => parse_radix_real(text, base)?,
+            .map_err(|_| McdxError::Invalid(format!("invalid <{kind}> value '{text}'")))?,
+        "2" | "8" | "16" => parse_radix_real(text, base, kind)?,
         other => {
             return Err(McdxError::Invalid(format!(
-                "unsupported <real> base '{other}'"
+                "unsupported <{kind}> base '{other}'"
             )));
         }
     };
     if !value.is_finite() {
         return Err(McdxError::Invalid(format!(
-            "non-finite <real> value '{text}'"
+            "non-finite <{kind}> value '{text}'"
         )));
     }
-    Ok(Expr::Number(value))
+    Ok((value, text.starts_with('-')))
 }
 
-fn parse_radix_real(text: &str, base: &str) -> Result<f64, McdxError> {
+fn parse_radix_real(text: &str, base: &str, kind: &str) -> Result<f64, McdxError> {
     let radix: u32 = base
         .parse()
-        .map_err(|_| McdxError::Invalid(format!("invalid <real> base '{base}'")))?;
+        .map_err(|_| McdxError::Invalid(format!("invalid <{kind}> base '{base}'")))?;
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
     let magnitude = u128::from_str_radix(digits, radix).map_err(|_| {
-        McdxError::Invalid(format!("invalid <real> value '{text}' for base {base}"))
+        McdxError::Invalid(format!("invalid <{kind}> value '{text}' for base {base}"))
     })?;
     let value = magnitude as f64;
     Ok(if negative { -value } else { value })
