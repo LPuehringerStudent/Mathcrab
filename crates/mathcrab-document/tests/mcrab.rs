@@ -793,7 +793,7 @@ fn rejects_unknown_fields_and_reserved_tags_with_paths() {
 
 #[test]
 fn validates_identifiers_and_ast_shapes() {
-    for invalid_name in ["", "1x", "a-b", "a b", "π", "x.y"] {
+    for invalid_name in ["", "1x", "a-b", "a b", "$x", "x.y"] {
         let mut doc = minimal_doc();
         doc["regions"] = json!([{
             "id": 0,
@@ -2017,4 +2017,35 @@ fn mutated_worksheet_round_trips_canonically() {
     assert_eq!(worksheet.pages.len(), 1);
     assert_eq!(worksheet.regions().len(), 5);
     assert_canonical_round_trip(&worksheet);
+}
+
+#[test]
+fn round_trips_unicode_and_greek_identifiers() {
+    let mut worksheet = Worksheet::new("Greek identifiers");
+    worksheet.add(
+        Position { x: 24.0, y: 24.0 },
+        RegionKind::Math(Statement::Define {
+            name: "α".to_string(),
+            expr: Expr::Ident("π".to_string()),
+        }),
+    );
+    worksheet.add(
+        Position { x: 24.0, y: 60.0 },
+        RegionKind::Math(Statement::Define {
+            name: "R".to_string(),
+            expr: Expr::Binary {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Number(100.0)),
+                rhs: Box::new(Expr::Ident("Ω".to_string())),
+            },
+        }),
+    );
+    worksheet.add(
+        Position { x: 24.0, y: 96.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Ident("α".to_string()))),
+    );
+
+    let serialized = to_mcrab_string(&worksheet).expect("Greek identifiers must serialize cleanly");
+    let decoded = from_mcrab_str(&serialized).expect("Greek identifiers must deserialize cleanly");
+    assert_eq!(decoded, worksheet);
 }

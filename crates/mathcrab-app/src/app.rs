@@ -75,7 +75,7 @@ use eframe::egui::{
     self, Color32, FontId, Pos2, Stroke, StrokeKind, Vec2,
     text::{LayoutJob, TextFormat},
 };
-use mathcrab_core::{FormatOptions, Statement};
+use mathcrab_core::{CompareOp, FormatOptions, Statement};
 use mathcrab_document::Size as DocSize;
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextRole, TextShaper, TextStyle, Width,
@@ -1462,6 +1462,10 @@ impl MathcrabApp {
     }
 
     fn sync_struct_editor_to_session(&mut self) {
+        self.sync_struct_editor_to_session_inner(true);
+    }
+
+    fn sync_struct_editor_to_session_inner(&mut self, record_history: bool) {
         let Some((region_id, se)) = &self.struct_editor else {
             return;
         };
@@ -1498,7 +1502,11 @@ impl MathcrabApp {
         } else {
             se.to_canonical_source()
         };
-        self.editor.set_active_source(&canonical);
+        if record_history {
+            self.editor.set_active_source(&canonical);
+        } else {
+            self.editor.set_active_source_without_history(&canonical);
+        }
         if self.editor.dirty() {
             self.document.mark_dirty();
         }
@@ -1507,6 +1515,7 @@ impl MathcrabApp {
     }
 
     fn apply_math_action(&mut self, action: MathEditAction) -> MathEditOutcome {
+        let is_history_action = matches!(action, MathEditAction::Undo | MathEditAction::Redo);
         if self.struct_select_all {
             match action {
                 MathEditAction::Backspace | MathEditAction::Delete => {
@@ -1557,7 +1566,7 @@ impl MathcrabApp {
                 self.insertion = next_insertion;
             }
             MathEditOutcome::Changed | MathEditOutcome::RequestEval => {
-                self.sync_struct_editor_to_session();
+                self.sync_struct_editor_to_session_inner(!is_history_action);
             }
             MathEditOutcome::NoOp => {}
         }
@@ -2989,28 +2998,25 @@ impl MathcrabApp {
                 self.apply_math_action(MathEditAction::InsertMatrix { rows: 2, cols: 2 });
             }
             OperatorPaletteKind::Vector => {
-                self.apply_math_action(MathEditAction::InsertMatrix { rows: 3, cols: 1 });
+                self.apply_math_action(MathEditAction::InsertVector);
             }
             OperatorPaletteKind::Index => {
                 self.apply_math_action(MathEditAction::InsertChar('['));
             }
             OperatorPaletteKind::Range => {
-                self.apply_math_action(MathEditAction::InsertChar(';'));
+                self.apply_math_action(MathEditAction::InsertRange);
             }
             OperatorPaletteKind::Equal => {
-                self.apply_math_action(MathEditAction::InsertChar('='));
+                self.apply_math_action(MathEditAction::InsertCompare(CompareOp::Eq));
             }
             OperatorPaletteKind::NotEqual => {
-                self.apply_math_action(MathEditAction::InsertChar('!'));
-                self.apply_math_action(MathEditAction::InsertChar('='));
+                self.apply_math_action(MathEditAction::InsertCompare(CompareOp::Ne));
             }
             OperatorPaletteKind::LessEqual => {
-                self.apply_math_action(MathEditAction::InsertChar('<'));
-                self.apply_math_action(MathEditAction::InsertChar('='));
+                self.apply_math_action(MathEditAction::InsertCompare(CompareOp::Le));
             }
             OperatorPaletteKind::GreaterEqual => {
-                self.apply_math_action(MathEditAction::InsertChar('>'));
-                self.apply_math_action(MathEditAction::InsertChar('='));
+                self.apply_math_action(MathEditAction::InsertCompare(CompareOp::Ge));
             }
         }
     }
@@ -4281,7 +4287,11 @@ impl MathcrabApp {
                     .regions
                     .iter()
                     .find(|region| region.id == selected_id)?;
-                let rect = self.sheet.region_rect(region);
+                let rect = if matches!(region.kind, RegionDisplayKind::Math { .. }) {
+                    self.math_region_live_doc_rect(region, &shaper)
+                } else {
+                    self.sheet.region_rect(region)
+                };
                 Some((
                     selected_id,
                     resize_handle_grab_doc_rect(rect),
@@ -4472,11 +4482,15 @@ impl MathcrabApp {
                                 }
                                 RegionDisplayKind::Text { .. } => None,
                             };
+                            let defined_names = self.defined_names_up_to(region_id);
+                            let unit_pred =
+                                |name: &str| is_unit_symbol_in_scope(name, &defined_names);
                             if let Some((_, se)) = &mut self.struct_editor {
-                                let (_, slot_map) = se.to_layout_box_with_eval(
+                                let (_, slot_map) = se.to_layout_box_with_eval_and_units(
                                     &style,
                                     &shaper,
                                     eval_text.as_deref(),
+                                    Some(&unit_pred),
                                 );
                                 se.place_cursor_at_point(local, &slot_map, &shaper);
                             }
@@ -4868,8 +4882,13 @@ impl MathcrabApp {
                 RegionDisplayKind::Text { .. } => None,
             };
             let embedded = eval_text.is_some();
-            let (layout_box, slot_map) =
-                se.to_layout_box_with_eval(&style, shaper, eval_text.as_deref());
+            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
+            let (layout_box, slot_map) = se.to_layout_box_with_eval_and_units(
+                &style,
+                shaper,
+                eval_text.as_deref(),
+                Some(&unit_pred),
+            );
             return Some((layout_box, Some(slot_map), embedded));
         }
         let stmt = match self.editor.region_parse_state(region.id) {
@@ -5030,14 +5049,35 @@ impl MathcrabApp {
                         } else {
                             None
                         };
+                        let embedded_eval_text = if eval_embedded {
+                            self.active_eval_embedded_text(region.id, outcome.as_ref())
+                        } else {
+                            None
+                        };
+                        let embedded_eval_color = outcome.as_ref().map_or(palette.result, |out| {
+                            if out.is_error() || out.stale_was_error() {
+                                palette.error
+                            } else if out.is_pending() {
+                                palette.pending
+                            } else if out.is_stale() {
+                                palette.stale
+                            } else {
+                                palette.result
+                            }
+                        });
                         paint_draw_ops(
                             painter,
                             canvas_min,
                             &self.model.view,
                             &ops,
                             palette,
-                            override_color,
-                            &unit_pred,
+                            DrawOpPaintStyle {
+                                override_color,
+                                is_unit: &unit_pred,
+                                embedded_eval: embedded_eval_text
+                                    .as_deref()
+                                    .map(|text| (text, embedded_eval_color)),
+                            },
                         );
                         (
                             layout_box.width().0.max(0.0),
@@ -5059,8 +5099,11 @@ impl MathcrabApp {
                             &self.model.view,
                             &ops,
                             palette,
-                            override_color,
-                            &unit_pred,
+                            DrawOpPaintStyle {
+                                override_color,
+                                is_unit: &unit_pred,
+                                embedded_eval: None,
+                            },
                         );
                         (
                             layout.content_width(&style),
@@ -5171,8 +5214,11 @@ impl MathcrabApp {
                                     &self.model.view,
                                     &[run],
                                     palette,
-                                    Some(color),
-                                    &unit_pred,
+                                    DrawOpPaintStyle {
+                                        override_color: Some(color),
+                                        is_unit: &unit_pred,
+                                        embedded_eval: None,
+                                    },
                                 );
                             }
                         }
@@ -5196,8 +5242,11 @@ impl MathcrabApp {
                                     &self.model.view,
                                     &[run],
                                     palette,
-                                    Some(color),
-                                    &unit_pred,
+                                    DrawOpPaintStyle {
+                                        override_color: Some(color),
+                                        is_unit: &unit_pred,
+                                        embedded_eval: None,
+                                    },
                                 );
                             }
                         }
@@ -5808,17 +5857,28 @@ fn local_rect_to_screen(
     )
 }
 
+struct DrawOpPaintStyle<'a> {
+    override_color: Option<Color32>,
+    is_unit: &'a dyn Fn(&str) -> bool,
+    embedded_eval: Option<(&'a str, Color32)>,
+}
+
 fn paint_draw_ops(
     painter: &egui::Painter,
     canvas_min: Pos2,
     view: &ViewState,
     ops: &[DrawOp],
     palette: Palette,
-    override_color: Option<Color32>,
-    is_unit: &dyn Fn(&str) -> bool,
+    style: DrawOpPaintStyle<'_>,
 ) {
+    let DrawOpPaintStyle {
+        override_color,
+        is_unit,
+        mut embedded_eval,
+    } = style;
     let zoom = view.zoom();
     let stroke_ink = override_color.unwrap_or(palette.ink);
+    let mut seen_eval_eq = false;
     for op in ops {
         match op {
             DrawOp::TextRun {
@@ -5863,7 +5923,21 @@ fn paint_draw_ops(
                     );
                     continue;
                 }
-                let run_color = if let Some(color) = override_color {
+                let is_embedded_eval_run = if seen_eval_eq
+                    && !*italic
+                    && let Some((eval_str, _)) = embedded_eval
+                    && text == eval_str
+                {
+                    true
+                } else {
+                    false
+                };
+                if text == "=" && !*italic {
+                    seen_eval_eq = true;
+                }
+                let run_color = if is_embedded_eval_run {
+                    embedded_eval.take().map_or(palette.result, |(_, c)| c)
+                } else if let Some(color) = override_color {
                     color
                 } else {
                     match role {
@@ -6203,6 +6277,61 @@ mod tests {
                 .accessible_label()
                 .contains("parse error")
         );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn struct_editor_undo_does_not_pollute_document_history() {
+        let path = temp_path("struct-undo-history");
+        fs::write(&path, to_mcrab_string(&synthetic_worksheet()).unwrap()).unwrap();
+        let mut app = MathcrabApp::with_preferences_path(
+            StartupOptions {
+                open: Some(path.clone()),
+            },
+            None,
+        );
+        app.model.selected_region = Some(1);
+        assert!(app.start_editing_selected());
+        app.sync_sheet_if_needed();
+        let initial_source = app.editor.active_source().unwrap().to_string();
+
+        // Perform a structural edit (`+` then `9`), which pushes forward history.
+        assert_eq!(
+            app.apply_math_action(MathEditAction::InsertChar('+')),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            app.apply_math_action(MathEditAction::InsertChar('9')),
+            MathEditOutcome::Changed
+        );
+        app.flush_editor_journal();
+        let edited_source = app.editor.active_source().unwrap().to_string();
+        assert_ne!(edited_source, initial_source);
+
+        let history_len_before_undo = app.history.undo_len();
+
+        // Undo through StructEditor until its local undo stack empties.
+        while app
+            .struct_editor
+            .as_ref()
+            .is_some_and(|(_, se)| se.can_undo())
+        {
+            assert_eq!(
+                app.apply_math_action(MathEditAction::Undo),
+                MathEditOutcome::Changed
+            );
+            app.flush_editor_journal();
+        }
+        assert_eq!(
+            mathcrab_parser::parse_statement(app.editor.active_source().unwrap()).unwrap(),
+            mathcrab_parser::parse_statement(&initial_source).unwrap()
+        );
+        // StructEditor::Undo must NOT have pushed synthetic forward entries into DocumentHistory.
+        assert_eq!(app.history.undo_len(), history_len_before_undo);
+
+        // One more undo falls through to DocumentHistory and must NOT re-apply `edited_source`.
+        app.perform_undo();
+        assert_ne!(app.editor.active_source(), Some(edited_source.as_str()));
         let _ = fs::remove_file(path);
     }
 }

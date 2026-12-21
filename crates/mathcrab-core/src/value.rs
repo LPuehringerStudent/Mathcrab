@@ -512,6 +512,10 @@ pub struct FormatOptions {
     /// Render ASCII exponent sequences in unit suffixes (e.g. `^-2`, `^2`)
     /// using Unicode superscript characters (`⁻²`, `²`) (default false).
     pub unicode_exponents: bool,
+    /// Format numbers in engineering notation with base-10 exponents rounded
+    /// down to a multiple of 3 (e.g. `12345` -> `12.35e3`, `0.00456` ->
+    /// `4.56e-3`) (default false).
+    pub engineering: bool,
 }
 
 impl Default for FormatOptions {
@@ -525,6 +529,7 @@ impl Default for FormatOptions {
             complex_form: ComplexForm::Rectangular,
             simplify_units: false,
             unicode_exponents: false,
+            engineering: false,
         }
     }
 }
@@ -929,6 +934,9 @@ fn format_f64(x: f64, opts: &FormatOptions) -> String {
     }
     let abs = x.abs();
     let significant = usize::from(opts.significant_digits.clamp(1, 17));
+    if opts.engineering {
+        return format_engineering(x, significant);
+    }
     let use_scientific = match opts.scientific {
         Some(flag) => flag,
         None => abs >= 1e12 || abs < 1e-6,
@@ -946,6 +954,36 @@ fn format_f64(x: f64, opts: &FormatOptions) -> String {
     } else {
         trimmed
     }
+}
+
+fn format_engineering(x: f64, significant: usize) -> String {
+    let abs = x.abs();
+    let exp10 = abs.log10().floor() as i32;
+    let mut eng_exp = exp10.div_euclid(3) * 3;
+    let mut scaled = x / 10_f64.powi(eng_exp);
+    let scaled_abs = scaled.abs();
+    let int_digits = if scaled_abs >= 100.0 {
+        3
+    } else if scaled_abs >= 10.0 {
+        2
+    } else {
+        1
+    };
+    let frac_digits = significant.saturating_sub(int_digits);
+    let mut raw = format!("{scaled:.frac_digits$}");
+    if raw.parse::<f64>().is_ok_and(|v| v.abs() >= 1000.0) {
+        eng_exp += 3;
+        scaled /= 1000.0;
+        let rolled_frac = significant.saturating_sub(1);
+        raw = format!("{scaled:.rolled_frac$}");
+    }
+    let mantissa = trim_decimal(&raw);
+    let mantissa = if mantissa == "-0" {
+        "0".to_string()
+    } else {
+        mantissa
+    };
+    format!("{mantissa}e{eng_exp}")
 }
 
 fn normalize_scientific(raw: &str) -> String {
@@ -1238,5 +1276,29 @@ mod tests {
             format_value_in_unit(&Value::Bool(true), "m", &opts),
             Err(ValueError::TypeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn engineering_notation_uses_multiples_of_three_exponents() {
+        let opts = FormatOptions {
+            significant_digits: 4,
+            engineering: true,
+            ..FormatOptions::default()
+        };
+        assert_eq!(format_f64(0.0, &opts), "0");
+        assert_eq!(format_f64(12345.0, &opts), "12.35e3");
+        assert_eq!(format_f64(-12345.0, &opts), "-12.35e3");
+        assert_eq!(format_f64(0.00456, &opts), "4.56e-3");
+        assert_eq!(format_f64(0.000_045_67, &opts), "45.67e-6");
+        assert_eq!(format_f64(1_000_000.0, &opts), "1e6");
+        assert_eq!(format_f64(5.0, &opts), "5e0");
+
+        let opts_3 = FormatOptions {
+            significant_digits: 3,
+            engineering: true,
+            ..FormatOptions::default()
+        };
+        assert_eq!(format_f64(999.99, &opts_3), "1e3");
+        assert_eq!(format_f64(-999.99, &opts_3), "-1e3");
     }
 }
