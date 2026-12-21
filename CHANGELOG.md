@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Single-surface 2D structural math editor (`StructEditor`) replacing linear text boxes
+  in math regions, with Mathcad-style keyboard shortcuts (`:` define, `=` evaluate, `/`
+  stacked fraction, `^` superscript power, `\` square root, `Ctrl+\` nth root, `Ctrl+G`
+  Latin-to-Greek toggle, `Ctrl+M` matrix, `Space` structural selection expansion).
+- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Document`) with Operators, Greek
+  Symbols, and Engineering Units palettes plus live number formatting controls (General,
+  Decimal, Scientific, Engineering with multiples-of-3 exponents, precision, derived SI
+  unit simplification, and Unicode superscript exponents).
+- Derived SI unit simplification (e.g. `m·kg·s^-2` → `N`) and inline display-unit
+  conversion slot after `=` in evaluation regions.
+- Centered worksheet page canvas with Mathcad-style upright blue unit styling and
+  defined-variable shadowing.
+- Unicode and Greek identifier support (`π`, `α`, `Ω`, `°`) in `.mcrab` serialization and
+  autosave.
+
+### Fixed
+- Proportional font metrics for text regions, eliminating caret drift.
+
 ## [0.1.0] - 2026-12-21
 
 First usable release: a desktop worksheet app (`mathcrab-app`) and a command-line

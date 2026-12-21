@@ -67,6 +67,56 @@ impl LayoutBox {
     pub fn baseline(&self) -> Baseline {
         self.metrics().baseline
     }
+
+    /// Return `true` when this node represents an interactive placeholder slot.
+    pub fn is_placeholder(&self) -> bool {
+        matches!(self, Self::Text(text) if text.is_placeholder())
+    }
+}
+
+/// Glyph used to represent an interactive placeholder slot in a [`Text`] node.
+///
+/// Using a dedicated Unicode white vertical rectangle (`U+25AF`) lets
+/// [`LayoutBox::Text`] carry placeholder boxes while keeping the [`LayoutBox`]
+/// enum 100% compatible with exhaustive downstream matches.
+pub const PLACEHOLDER_GLYPH: &str = "▯";
+
+/// Semantic role of a text run in a laid-out math expression.
+///
+/// Rendering backends can use this classification to apply semantic colors and
+/// font faces (for example, upright units vs. italic variables).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextRole {
+    /// A mathematical variable or identifier (typically italic).
+    Variable,
+    /// A numeric literal (upright).
+    Number,
+    /// A physical unit symbol such as `kg`, `m`, or `°C` (upright).
+    Unit,
+    /// An operator, delimiter, or punctuation mark (upright).
+    #[default]
+    Operator,
+    /// A function name such as `sin` or `cos` (upright).
+    Function,
+    /// A language keyword such as `true` or `false` (upright).
+    Keyword,
+    /// A quoted string literal (upright).
+    StringLiteral,
+    /// An empty interactive placeholder slot (upright).
+    Placeholder,
+}
+
+/// Metadata describing an interactive placeholder slot box.
+///
+/// [`crate::layout_placeholder`] emits a [`LayoutBox::Text`] node using
+/// [`PLACEHOLDER_GLYPH`] with these exact dimensions so existing backends that
+/// exhaustively match [`LayoutBox`] continue to compile and render cleanly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placeholder {
+    /// Bounding metrics of the placeholder slot.
+    pub metrics: Metrics,
+    /// Optional editor slot identifier associated with this placeholder.
+    pub slot_id: Option<usize>,
 }
 
 /// Style flags applied to a text run.
@@ -93,6 +143,84 @@ impl TextStyle {
         italic: true,
         bold: false,
     };
+
+    /// Upright, bold-weight text.
+    pub const BOLD: Self = Self {
+        italic: false,
+        bold: true,
+    };
+
+    /// Italic, bold-weight text.
+    pub const BOLD_ITALIC: Self = Self {
+        italic: true,
+        bold: true,
+    };
+
+    /// Select the font style flags for a semantic [`TextRole`].
+    ///
+    /// Variables follow `italic_identifiers`; numbers, units, operators,
+    /// functions, keywords, string literals, and placeholders are always
+    /// upright.
+    pub const fn for_role(role: TextRole, italic_identifiers: bool) -> Self {
+        match role {
+            TextRole::Variable => Self {
+                italic: italic_identifiers,
+                bold: false,
+            },
+            TextRole::Number
+            | TextRole::Unit
+            | TextRole::Operator
+            | TextRole::Function
+            | TextRole::Keyword
+            | TextRole::StringLiteral
+            | TextRole::Placeholder => Self::NORMAL,
+        }
+    }
+
+    /// Infer the semantic [`TextRole`] of a text run from its content and
+    /// style flags.
+    pub fn infer_role(text: &str, style: Self) -> TextRole {
+        Self::infer_role_with(text, style, None)
+    }
+
+    /// Infer the semantic [`TextRole`] of a text run, optionally consulting a
+    /// unit predicate to distinguish upright units from function names.
+    pub fn infer_role_with(
+        text: &str,
+        style: Self,
+        is_unit: Option<&dyn Fn(&str) -> bool>,
+    ) -> TextRole {
+        if text == PLACEHOLDER_GLYPH {
+            return TextRole::Placeholder;
+        }
+        if style.italic {
+            return TextRole::Variable;
+        }
+        if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+            return TextRole::StringLiteral;
+        }
+        if text == "true" || text == "false" {
+            return TextRole::Keyword;
+        }
+        if is_number_token(text) {
+            return TextRole::Number;
+        }
+        if is_unit.is_some_and(|pred| pred(text)) || text.starts_with('°') {
+            return TextRole::Unit;
+        }
+        if text.chars().all(|ch| !ch.is_alphanumeric() && ch != '_') {
+            return TextRole::Operator;
+        }
+        TextRole::Function
+    }
+}
+
+fn is_number_token(text: &str) -> bool {
+    let trimmed = text.strip_prefix('-').unwrap_or(text);
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    first.is_ascii_digit()
 }
 
 /// A single-line text run.
@@ -111,6 +239,34 @@ pub struct Text {
     /// The current core AST has no spans, so the layout engine sets this to
     /// `None`; the field is present for source-mapped editing layers.
     pub source: Option<Range<usize>>,
+}
+
+impl Text {
+    /// Return `true` when this text run represents an interactive placeholder
+    /// slot created by [`crate::layout_placeholder`].
+    pub fn is_placeholder(&self) -> bool {
+        self.text == PLACEHOLDER_GLYPH
+    }
+
+    /// Return the editor slot identifier encoded on a placeholder node, if any.
+    pub fn placeholder_slot_id(&self) -> Option<usize> {
+        if self.is_placeholder() {
+            self.source.as_ref().map(|range| range.start)
+        } else {
+            None
+        }
+    }
+
+    /// Infer the semantic [`TextRole`] for this run without a unit predicate.
+    pub fn role(&self) -> TextRole {
+        TextStyle::infer_role(&self.text, self.style)
+    }
+
+    /// Infer the semantic [`TextRole`] for this run using an optional unit
+    /// predicate.
+    pub fn role_with(&self, is_unit: Option<&dyn Fn(&str) -> bool>) -> TextRole {
+        TextStyle::infer_role_with(&self.text, self.style, is_unit)
+    }
 }
 
 /// A horizontal row of boxes aligned on a common baseline.

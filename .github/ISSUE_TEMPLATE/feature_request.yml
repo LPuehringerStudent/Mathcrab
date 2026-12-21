@@ -12,7 +12,7 @@ body:
     id: proposal
     attributes:
       label: Proposed solution
-      description: Describe the behaviour in your own words (no screenshots of proprietary software, please).
+      description: Describe the expected behaviour, workflow, or reference feature.
   - type: textarea
     id: alternatives
     attributes:

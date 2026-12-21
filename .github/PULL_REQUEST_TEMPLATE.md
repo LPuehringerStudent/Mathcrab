@@ -9,4 +9,4 @@
 - [ ] `cargo test --workspace` passes
 - [ ] Tests added/updated for new behaviour
 - [ ] `CHANGELOG.md` updated (if user-visible)
-- [ ] I followed the [clean-room policy](../CONTRIBUTING.md#clean-room-policy)
+- [ ] Reference source consulted per [AGENTS.md](../AGENTS.md)
