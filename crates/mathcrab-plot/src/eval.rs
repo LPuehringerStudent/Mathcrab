@@ -1,0 +1,2067 @@
+//! Trace evaluation, adaptive sampling, unit-aware axis resolution, and
+//! deterministic tick generation.
+
+use std::f64::consts::TAU;
+
+use mathcrab_core::{
+    Dimension, Environment, Expr, Number, Statement, UnitInfo, Value, ValueError, lookup_unit_info,
+};
+use mathcrab_parser::parse_statement;
+
+use crate::error::PlotError;
+use crate::model::{
+    AxisScale, AxisSpec, BackgroundSpec, GridSpec, LegendSpec, MarkerOrientation, MarkerSpec, Plot,
+    PlotKind, PlotLimits, SamplingConfig, TraceDomain, TraceSpec, TraceStyle,
+};
+use crate::ticks::{
+    auto_range_for_axis, format_tick, format_tick_with_step, linear_ticks_with_step, log10_ticks,
+    nice_linear_step,
+};
+
+/// One resolved tick on an axis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AxisTick {
+    /// Tick value in the axis display unit.
+    pub value: f64,
+    /// Deterministic formatted label.
+    pub label: String,
+}
+
+/// Axis after dimensional resolution, auto-ranging, and tick generation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedAxis {
+    /// Original axis specification.
+    pub spec: AxisSpec,
+    /// Physical dimension shared by all data on this axis.
+    pub dimension: Dimension,
+    /// Optional display unit symbol.
+    pub unit: Option<String>,
+    /// Resolved minimum in the display unit.
+    pub min: f64,
+    /// Resolved maximum in the display unit.
+    pub max: f64,
+    /// Resolved ticks in the display unit.
+    pub ticks: Vec<AxisTick>,
+}
+
+/// A plotted point in axis display coordinates.
+///
+/// For XY plots `(x, y)` are in the respective axis display units. For polar
+/// plots points are already converted to Cartesian coordinates in the radial
+/// axis display unit (`x = r cos θ`, `y = r sin θ`, with `θ` in radians).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PlotPoint {
+    /// Horizontal coordinate in axis display units.
+    pub x: f64,
+    /// Vertical coordinate in axis display units.
+    pub y: f64,
+}
+
+/// Evaluated trace with gap-split segments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedTrace {
+    /// Optional trace name.
+    pub name: Option<String>,
+    /// Trace rendering style.
+    pub style: TraceStyle,
+    /// Stroke dash style.
+    pub line_style: crate::model::LineStyle,
+    /// Stroke thickness in document points.
+    pub thickness: f64,
+    /// Point symbol kind.
+    pub symbol: crate::model::SymbolKind,
+    /// Point symbol half-extent in document points.
+    pub symbol_size: f64,
+    /// Trace color.
+    pub color: crate::model::Color,
+    /// X axis index.
+    pub x_axis: usize,
+    /// Y axis index.
+    pub y_axis: usize,
+    /// Contiguous valid segments; gaps split segments.
+    pub segments: Vec<Vec<PlotPoint>>,
+    /// Total number of valid points across all segments.
+    pub point_count: usize,
+}
+
+/// Evaluated marker line in axis display coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedMarker {
+    /// Horizontal or vertical orientation.
+    pub orientation: MarkerOrientation,
+    /// Resolved value in the target axis display unit (or Cartesian radial
+    /// display unit for polar plots).
+    pub value: f64,
+    /// Axis index used for range checks.
+    pub axis: usize,
+    /// Optional label.
+    pub label: Option<String>,
+    /// Line color.
+    pub color: crate::model::Color,
+    /// Line dash style.
+    pub line_style: crate::model::LineStyle,
+    /// Line thickness in document points.
+    pub thickness: f64,
+}
+
+/// Fully evaluated plot ready for deterministic layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedPlot {
+    /// Plot kind.
+    pub kind: PlotKind,
+    /// Plot title.
+    pub title: String,
+    /// Resolved X axes (primary, optional secondary).
+    pub x_axes: Vec<ResolvedAxis>,
+    /// Resolved Y axes (primary, optional secondary).
+    pub y_axes: Vec<ResolvedAxis>,
+    /// Evaluated traces in original order.
+    pub traces: Vec<EvaluatedTrace>,
+    /// Evaluated markers in original order.
+    pub markers: Vec<EvaluatedMarker>,
+    /// Gridline settings.
+    pub gridlines: GridSpec,
+    /// Background settings.
+    pub background: BackgroundSpec,
+    /// Legend settings.
+    pub legend: LegendSpec,
+}
+
+/// Optional expression overrides for an axis range or tick step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AxisOverrideExpressions<'a> {
+    /// Expression producing the axis minimum.
+    pub min: Option<&'a str>,
+    /// Expression producing the axis maximum.
+    pub max: Option<&'a str>,
+    /// Expression producing the tick step.
+    pub tick_step: Option<&'a str>,
+}
+
+/// Parse a single plot expression.
+///
+/// Definitions are rejected; only expressions are accepted.
+pub fn parse_expression(source: &str) -> Result<Expr, PlotError> {
+    let statement = parse_statement(source).map_err(|err| PlotError::Parse {
+        expression: source.to_string(),
+        message: err.to_string(),
+    })?;
+    match statement {
+        Statement::Evaluate(expr) => Ok(expr),
+        Statement::Define { .. } | Statement::DefineFunction { .. } => Err(PlotError::Parse {
+            expression: source.to_string(),
+            message: "expected an expression, found a definition".to_string(),
+        }),
+    }
+}
+
+/// Resolve user-expression overrides for an axis specification.
+///
+/// Expressions are evaluated against `env`. If the axis declares a display
+/// unit, expression values must have the same dimension and are converted to
+/// that display unit; otherwise SI/dimensionless values are used directly.
+pub fn resolve_axis_expressions(
+    env: &Environment,
+    spec: &AxisSpec,
+    overrides: AxisOverrideExpressions<'_>,
+) -> Result<AxisSpec, PlotError> {
+    let mut out = spec.clone();
+    let unit = axis_unit_info(spec)?;
+    if let Some(expr) = overrides.min {
+        out.min = Some(eval_axis_override(env, expr, unit.as_ref())?);
+    }
+    if let Some(expr) = overrides.max {
+        out.max = Some(eval_axis_override(env, expr, unit.as_ref())?);
+    }
+    if let Some(expr) = overrides.tick_step {
+        let step = eval_axis_override(env, expr, unit.as_ref())?;
+        if !step.is_finite() || step <= 0.0 {
+            return Err(PlotError::InvalidConfiguration(format!(
+                "tick step override must be finite and positive, got {step}"
+            )));
+        }
+        out.tick_step = Some(step);
+    }
+    Ok(out)
+}
+
+fn eval_axis_override(
+    env: &Environment,
+    source: &str,
+    unit: Option<&UnitInfo>,
+) -> Result<f64, PlotError> {
+    let expr = parse_expression(source)?;
+    let value = env.eval(&expr).map_err(|err| PlotError::Evaluation {
+        context: format!("axis override {source:?}"),
+        message: err.to_string(),
+    })?;
+    let scalar = match value_to_scalar_opt(&value, usize::MAX, "axis override")? {
+        Some(scalar) => scalar,
+        None => {
+            return Err(PlotError::NonReal {
+                trace: usize::MAX,
+                context: "axis override",
+            });
+        }
+    };
+    let result = if let Some(info) = unit {
+        if scalar.dim != info.dim {
+            return Err(PlotError::DimensionMismatch {
+                trace: usize::MAX,
+                axis: "axis",
+                axis_index: 0,
+                expected: info.dim,
+                found: scalar.dim,
+            });
+        }
+        info.scale.from_si(scalar.value)
+    } else {
+        scalar.value
+    };
+    if !result.is_finite() {
+        return Err(PlotError::InvalidConfiguration(format!(
+            "axis override {source:?} evaluated to a non-finite value"
+        )));
+    }
+    Ok(result)
+}
+
+/// Convert polar coordinates to Cartesian coordinates.
+pub fn polar_to_cartesian(radius: f64, theta_radians: f64) -> (f64, f64) {
+    (radius * theta_radians.cos(), radius * theta_radians.sin())
+}
+
+/// Evaluate a plot with an empty environment and default limits.
+pub fn evaluate_plot_default(plot: &Plot) -> Result<EvaluatedPlot, PlotError> {
+    let env = Environment::new();
+    let limits = PlotLimits::default();
+    evaluate_plot_with_env(plot, &env, &limits)
+}
+
+/// Evaluate a plot with an empty environment and explicit limits.
+pub fn evaluate_plot(plot: &Plot, limits: &PlotLimits) -> Result<EvaluatedPlot, PlotError> {
+    let env = Environment::new();
+    evaluate_plot_with_env(plot, &env, limits)
+}
+
+/// Evaluate a plot against an environment and explicit limits.
+///
+/// The function is deterministic: the same inputs always produce identical
+/// traces, ranges, ticks, and errors.
+pub fn evaluate_plot_with_env(
+    plot: &Plot,
+    env: &Environment,
+    limits: &PlotLimits,
+) -> Result<EvaluatedPlot, PlotError> {
+    validate_plot_config(plot, limits)?;
+    let mut budget = EvalBudget::new(limits.max_eval_calls);
+
+    let mut x_units = Vec::with_capacity(plot.x_axes.len());
+    for spec in &plot.x_axes {
+        x_units.push(axis_unit_info(spec)?);
+    }
+    let mut y_units = Vec::with_capacity(plot.y_axes.len());
+    for spec in &plot.y_axes {
+        y_units.push(axis_unit_info(spec)?);
+    }
+
+    if plot.kind == PlotKind::Polar {
+        for (index, unit) in x_units.iter().enumerate() {
+            if let Some(info) = unit
+                && !info.dim.is_dimensionless()
+            {
+                return Err(PlotError::DimensionMismatch {
+                    trace: usize::MAX,
+                    axis: "x",
+                    axis_index: index,
+                    expected: Dimension::DIMENSIONLESS,
+                    found: info.dim,
+                });
+            }
+        }
+    }
+
+    let mut raw_traces = Vec::with_capacity(plot.traces.len());
+    let mut total_points = 0usize;
+    for (index, trace) in plot.traces.iter().enumerate() {
+        if trace.x_axis >= plot.x_axes.len() {
+            return Err(PlotError::AxisOutOfBounds {
+                trace: index,
+                axis: "x",
+                index: trace.x_axis,
+                count: plot.x_axes.len(),
+            });
+        }
+        if trace.y_axis >= plot.y_axes.len() {
+            return Err(PlotError::AxisOutOfBounds {
+                trace: index,
+                axis: "y",
+                index: trace.y_axis,
+                count: plot.y_axes.len(),
+            });
+        }
+        if plot.kind == PlotKind::Polar && (trace.x_axis != 0 || trace.y_axis != 0) {
+            return Err(PlotError::InvalidConfiguration(format!(
+                "polar trace {index} must use primary axes (0, 0)"
+            )));
+        }
+        let segments = evaluate_trace_raw(plot, index, trace, env, limits, &mut budget)?;
+        let count: usize = segments.iter().map(Vec::len).sum();
+        if count == 0 {
+            return Err(PlotError::NoValidSamples { trace: index });
+        }
+        total_points = total_points.saturating_add(count);
+        if total_points > limits.max_total_points {
+            return Err(PlotError::LimitExceeded {
+                what: "total points",
+                limit: limits.max_total_points,
+                requested: total_points,
+            });
+        }
+        raw_traces.push(segments);
+    }
+
+    let mut x_dims: Vec<Option<Dimension>> = x_units
+        .iter()
+        .map(|unit| unit.as_ref().map(|info| info.dim))
+        .collect();
+    let mut y_dims: Vec<Option<Dimension>> = y_units
+        .iter()
+        .map(|unit| unit.as_ref().map(|info| info.dim))
+        .collect();
+
+    if plot.kind == PlotKind::Polar {
+        for dim in &mut x_dims {
+            if dim.is_none() {
+                *dim = Some(Dimension::DIMENSIONLESS);
+            }
+        }
+    }
+
+    for (index, trace) in plot.traces.iter().enumerate() {
+        let segments = &raw_traces[index];
+        match plot.kind {
+            PlotKind::Xy => {
+                check_coordinate_dimensions(segments, index, "x", trace.x_axis, &mut x_dims, 0)?;
+                check_coordinate_dimensions(segments, index, "y", trace.y_axis, &mut y_dims, 1)?;
+            }
+            PlotKind::Polar => {
+                for segment in segments {
+                    for point in segment {
+                        if point.1.dim != Dimension::DIMENSIONLESS {
+                            return Err(PlotError::DimensionMismatch {
+                                trace: index,
+                                axis: "theta",
+                                axis_index: trace.x_axis,
+                                expected: Dimension::DIMENSIONLESS,
+                                found: point.1.dim,
+                            });
+                        }
+                    }
+                }
+                check_coordinate_dimensions(segments, index, "r", trace.y_axis, &mut y_dims, 0)?;
+            }
+        }
+    }
+
+    let mut x_values: Vec<Vec<f64>> = vec![Vec::new(); plot.x_axes.len()];
+    let mut y_values: Vec<Vec<f64>> = vec![Vec::new(); plot.y_axes.len()];
+    let mut evaluated_traces = Vec::with_capacity(plot.traces.len());
+
+    for (index, trace) in plot.traces.iter().enumerate() {
+        let segments = &raw_traces[index];
+        let evaluated = match plot.kind {
+            PlotKind::Xy => {
+                let x_unit = x_units[trace.x_axis].as_ref();
+                let y_unit = y_units[trace.y_axis].as_ref();
+                let x_log = plot.x_axes[trace.x_axis].scale == AxisScale::Log10;
+                let y_log = plot.y_axes[trace.y_axis].scale == AxisScale::Log10;
+                let mut out_segments = Vec::new();
+                for segment in segments {
+                    let mut current = Vec::new();
+                    for (x_raw, y_raw) in segment {
+                        let x_disp = to_display(*x_raw, x_unit, index, "x", trace.x_axis)?;
+                        let y_disp = to_display(*y_raw, y_unit, index, "y", trace.y_axis)?;
+                        let valid = match (x_disp, y_disp) {
+                            (Some(x), Some(y)) => (!x_log || x > 0.0) && (!y_log || y > 0.0),
+                            _ => false,
+                        };
+                        if valid {
+                            let (x, y) = (x_disp.unwrap_or(0.0), y_disp.unwrap_or(0.0));
+                            current.push(PlotPoint { x, y });
+                            x_values[trace.x_axis].push(x);
+                            y_values[trace.y_axis].push(y);
+                        } else if !current.is_empty() {
+                            out_segments.push(std::mem::take(&mut current));
+                        }
+                    }
+                    if !current.is_empty() {
+                        out_segments.push(current);
+                    }
+                }
+                let point_count: usize = out_segments.iter().map(Vec::len).sum();
+                if point_count == 0 {
+                    return Err(PlotError::NoValidSamples { trace: index });
+                }
+                EvaluatedTrace {
+                    name: trace.name.clone(),
+                    style: trace.style,
+                    line_style: trace.line_style,
+                    thickness: trace.thickness,
+                    symbol: trace.symbol,
+                    symbol_size: trace.symbol_size,
+                    color: trace.color,
+                    x_axis: trace.x_axis,
+                    y_axis: trace.y_axis,
+                    segments: out_segments,
+                    point_count,
+                }
+            }
+            PlotKind::Polar => {
+                let r_unit = y_units[trace.y_axis].as_ref();
+                let r_log = plot.y_axes[trace.y_axis].scale == AxisScale::Log10;
+                let mut out_segments = Vec::new();
+                for segment in segments {
+                    let mut current = Vec::new();
+                    for (r_raw, theta_raw) in segment {
+                        let r_disp = to_display(*r_raw, r_unit, index, "r", trace.y_axis)?;
+                        let Some(r) = r_disp else {
+                            if !current.is_empty() {
+                                out_segments.push(std::mem::take(&mut current));
+                            }
+                            continue;
+                        };
+                        if !theta_raw.value.is_finite() || (r_log && r <= 0.0) {
+                            if !current.is_empty() {
+                                out_segments.push(std::mem::take(&mut current));
+                            }
+                            continue;
+                        }
+                        let (x, y) = polar_to_cartesian(r, theta_raw.value);
+                        if x.is_finite() && y.is_finite() {
+                            current.push(PlotPoint { x, y });
+                            y_values[trace.y_axis].push(r.abs());
+                        } else if !current.is_empty() {
+                            out_segments.push(std::mem::take(&mut current));
+                        }
+                    }
+                    if !current.is_empty() {
+                        out_segments.push(current);
+                    }
+                }
+                let point_count: usize = out_segments.iter().map(Vec::len).sum();
+                if point_count == 0 {
+                    return Err(PlotError::NoValidSamples { trace: index });
+                }
+                EvaluatedTrace {
+                    name: trace.name.clone(),
+                    style: trace.style,
+                    line_style: trace.line_style,
+                    thickness: trace.thickness,
+                    symbol: trace.symbol,
+                    symbol_size: trace.symbol_size,
+                    color: trace.color,
+                    x_axis: trace.x_axis,
+                    y_axis: trace.y_axis,
+                    segments: out_segments,
+                    point_count,
+                }
+            }
+        };
+        evaluated_traces.push(evaluated);
+    }
+
+    let mut evaluated_markers = Vec::with_capacity(plot.markers.len());
+    for (index, marker) in plot.markers.iter().enumerate() {
+        if !marker.value.is_finite() {
+            return Err(PlotError::InvalidMarker {
+                index,
+                message: "marker value must be finite".to_string(),
+            });
+        }
+        let (axis_spec, axis_dim, axis_unit) = match plot.kind {
+            PlotKind::Xy => match marker.orientation {
+                MarkerOrientation::Horizontal => {
+                    if marker.axis >= plot.y_axes.len() {
+                        return Err(PlotError::InvalidMarker {
+                            index,
+                            message: format!(
+                                "marker references y axis {}, but only {} exist",
+                                marker.axis,
+                                plot.y_axes.len()
+                            ),
+                        });
+                    }
+                    let dim = y_dims[marker.axis].unwrap_or(Dimension::DIMENSIONLESS);
+                    (
+                        &plot.y_axes[marker.axis],
+                        dim,
+                        y_units[marker.axis].as_ref(),
+                    )
+                }
+                MarkerOrientation::Vertical => {
+                    if marker.axis >= plot.x_axes.len() {
+                        return Err(PlotError::InvalidMarker {
+                            index,
+                            message: format!(
+                                "marker references x axis {}, but only {} exist",
+                                marker.axis,
+                                plot.x_axes.len()
+                            ),
+                        });
+                    }
+                    let dim = x_dims[marker.axis].unwrap_or(Dimension::DIMENSIONLESS);
+                    (
+                        &plot.x_axes[marker.axis],
+                        dim,
+                        x_units[marker.axis].as_ref(),
+                    )
+                }
+            },
+            PlotKind::Polar => {
+                if marker.axis != 0 {
+                    return Err(PlotError::InvalidMarker {
+                        index,
+                        message: "polar markers must use the primary axis".to_string(),
+                    });
+                }
+                let dim = y_dims[0].unwrap_or(Dimension::DIMENSIONLESS);
+                (&plot.y_axes[0], dim, y_units[0].as_ref())
+            }
+        };
+        let value = resolve_marker_value(index, marker, axis_spec, axis_dim, axis_unit)?;
+        if axis_spec.scale == AxisScale::Log10 && value <= 0.0 {
+            return Err(PlotError::InvalidMarker {
+                index,
+                message: "marker must be positive on a logarithmic axis".to_string(),
+            });
+        }
+        if plot.kind == PlotKind::Polar {
+            y_values[0].push(value.abs());
+        } else {
+            match marker.orientation {
+                MarkerOrientation::Horizontal => y_values[marker.axis].push(value),
+                MarkerOrientation::Vertical => x_values[marker.axis].push(value),
+            }
+        }
+        evaluated_markers.push(EvaluatedMarker {
+            orientation: marker.orientation,
+            value,
+            axis: marker.axis,
+            label: marker.label.clone(),
+            color: marker.color,
+            line_style: marker.line_style,
+            thickness: marker.thickness,
+        });
+    }
+
+    let mut resolved_x = Vec::with_capacity(plot.x_axes.len());
+    let mut resolved_y = Vec::with_capacity(plot.y_axes.len());
+    match plot.kind {
+        PlotKind::Xy => {
+            for (index, spec) in plot.x_axes.iter().enumerate() {
+                let dim = x_dims[index].unwrap_or(Dimension::DIMENSIONLESS);
+                resolved_x.push(resolve_axis(
+                    "x",
+                    spec,
+                    dim,
+                    &x_values[index],
+                    limits,
+                    None,
+                    false,
+                )?);
+            }
+            for (index, spec) in plot.y_axes.iter().enumerate() {
+                let dim = y_dims[index].unwrap_or(Dimension::DIMENSIONLESS);
+                resolved_y.push(resolve_axis(
+                    "y",
+                    spec,
+                    dim,
+                    &y_values[index],
+                    limits,
+                    None,
+                    false,
+                )?);
+            }
+        }
+        PlotKind::Polar => {
+            for (index, spec) in plot.x_axes.iter().enumerate() {
+                let full_turn = polar_full_turn(spec);
+                let dim = x_dims[index].unwrap_or(Dimension::DIMENSIONLESS);
+                resolved_x.push(resolve_axis(
+                    "x",
+                    spec,
+                    dim,
+                    &x_values[index],
+                    limits,
+                    Some((0.0, full_turn)),
+                    false,
+                )?);
+            }
+            for (index, spec) in plot.y_axes.iter().enumerate() {
+                let dim = y_dims[index].unwrap_or(Dimension::DIMENSIONLESS);
+                resolved_y.push(resolve_axis(
+                    "r",
+                    spec,
+                    dim,
+                    &y_values[index],
+                    limits,
+                    Some((0.0, 1.0)),
+                    true,
+                )?);
+            }
+        }
+    }
+
+    Ok(EvaluatedPlot {
+        kind: plot.kind,
+        title: plot.title.clone(),
+        x_axes: resolved_x,
+        y_axes: resolved_y,
+        traces: evaluated_traces,
+        markers: evaluated_markers,
+        gridlines: plot.gridlines.clone(),
+        background: plot.background.clone(),
+        legend: plot.legend.clone(),
+    })
+}
+
+fn polar_full_turn(spec: &AxisSpec) -> f64 {
+    match spec.unit.as_deref().and_then(lookup_unit_info) {
+        Some(info) => {
+            let factor = info.scale.scale_factor();
+            if factor.is_finite() && factor > 0.0 {
+                TAU / factor
+            } else {
+                TAU
+            }
+        }
+        None => TAU,
+    }
+}
+
+fn resolve_marker_value(
+    index: usize,
+    marker: &MarkerSpec,
+    axis_spec: &AxisSpec,
+    axis_dim: Dimension,
+    axis_unit: Option<&UnitInfo>,
+) -> Result<f64, PlotError> {
+    let value = if let Some(symbol) = &marker.unit {
+        let info = lookup_unit_info(symbol).ok_or_else(|| PlotError::UnknownUnit {
+            unit: symbol.clone(),
+        })?;
+        if info.dim != axis_dim {
+            return Err(PlotError::IncompatibleUnit {
+                unit: symbol.clone(),
+                expected: axis_dim,
+                found: info.dim,
+            });
+        }
+        let si = info.scale.to_si(marker.value);
+        if !si.is_finite() {
+            return Err(PlotError::InvalidMarker {
+                index,
+                message: "marker unit conversion produced a non-finite value".to_string(),
+            });
+        }
+        match axis_unit {
+            Some(unit) => unit.scale.from_si(si),
+            None => si,
+        }
+    } else {
+        let _ = axis_spec;
+        marker.value
+    };
+    if !value.is_finite() {
+        return Err(PlotError::InvalidMarker {
+            index,
+            message: "marker value is not finite after conversion".to_string(),
+        });
+    }
+    Ok(value)
+}
+
+fn check_coordinate_dimensions(
+    segments: &[Vec<(Scalar, Scalar)>],
+    trace: usize,
+    axis: &'static str,
+    axis_index: usize,
+    dims: &mut [Option<Dimension>],
+    component: usize,
+) -> Result<(), PlotError> {
+    for segment in segments {
+        for point in segment {
+            let scalar = if component == 0 { point.0 } else { point.1 };
+            match dims[axis_index] {
+                Some(expected) => {
+                    if scalar.dim != expected {
+                        return Err(PlotError::DimensionMismatch {
+                            trace,
+                            axis,
+                            axis_index,
+                            expected,
+                            found: scalar.dim,
+                        });
+                    }
+                }
+                None => dims[axis_index] = Some(scalar.dim),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn to_display(
+    scalar: Scalar,
+    unit: Option<&UnitInfo>,
+    trace: usize,
+    axis: &'static str,
+    axis_index: usize,
+) -> Result<Option<f64>, PlotError> {
+    if !scalar.value.is_finite() {
+        return Ok(None);
+    }
+    match unit {
+        Some(info) => {
+            if scalar.dim != info.dim {
+                return Err(PlotError::DimensionMismatch {
+                    trace,
+                    axis,
+                    axis_index,
+                    expected: info.dim,
+                    found: scalar.dim,
+                });
+            }
+            let value = info.scale.from_si(scalar.value);
+            if value.is_finite() {
+                Ok(Some(value))
+            } else {
+                Ok(None)
+            }
+        }
+        None => Ok(Some(scalar.value)),
+    }
+}
+
+fn resolve_axis(
+    axis: &'static str,
+    spec: &AxisSpec,
+    dimension: Dimension,
+    values: &[f64],
+    limits: &PlotLimits,
+    default_range: Option<(f64, f64)>,
+    zero_floor: bool,
+) -> Result<ResolvedAxis, PlotError> {
+    let unit = axis_unit_info(spec)?;
+    let scale = spec.scale;
+    let mut data: Vec<f64> = values
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .collect();
+    if scale == AxisScale::Log10 {
+        data.retain(|value| *value > 0.0);
+    }
+    let data_min = data.iter().copied().reduce(f64::min);
+    let data_max = data.iter().copied().reduce(f64::max);
+
+    let (auto_min, auto_max) = match (data_min, data_max) {
+        (Some(_), Some(max)) if zero_floor && scale == AxisScale::Linear => {
+            let (_, hi) = auto_range_for_axis(axis, 0.0, max, limits.auto_range_padding, scale)?;
+            (0.0, hi)
+        }
+        (Some(min), Some(max)) => {
+            auto_range_for_axis(axis, min, max, limits.auto_range_padding, scale)?
+        }
+        _ => default_range.unwrap_or(match scale {
+            AxisScale::Linear => (0.0, 1.0),
+            AxisScale::Log10 => (1.0, 10.0),
+        }),
+    };
+
+    let mut min = spec.min.unwrap_or(auto_min);
+    let max = spec.max.unwrap_or(auto_max);
+    if !min.is_finite() || !max.is_finite() {
+        return Err(PlotError::InvalidRange { axis, min, max });
+    }
+    if zero_floor && spec.min.is_none() && scale == AxisScale::Linear {
+        min = min.max(0.0);
+    }
+    if scale == AxisScale::Log10 && (min <= 0.0 || max <= 0.0) {
+        return Err(PlotError::InvalidLogRange { axis, min, max });
+    }
+    if min >= max {
+        return Err(PlotError::InvalidRange { axis, min, max });
+    }
+    if let Some(value) = spec.min
+        && !value.is_finite()
+    {
+        return Err(PlotError::InvalidRange { axis, min, max });
+    }
+    if let Some(value) = spec.max
+        && !value.is_finite()
+    {
+        return Err(PlotError::InvalidRange { axis, min, max });
+    }
+
+    let ticks = if let Some(step) = spec.tick_step {
+        let ticks = linear_ticks_with_step(min, max, step, limits.max_ticks_per_axis)?;
+        ticks
+            .into_iter()
+            .map(|value| AxisTick {
+                value,
+                label: format_tick_with_step(value, step),
+            })
+            .collect()
+    } else {
+        match scale {
+            AxisScale::Linear => {
+                let step = nice_linear_step(max - min, limits.target_ticks);
+                let ticks = linear_ticks_with_step(min, max, step, limits.max_ticks_per_axis)?;
+                ticks
+                    .into_iter()
+                    .map(|value| AxisTick {
+                        value,
+                        label: format_tick_with_step(value, step),
+                    })
+                    .collect()
+            }
+            AxisScale::Log10 => {
+                let ticks = log10_ticks(min, max);
+                if ticks.len() > limits.max_ticks_per_axis {
+                    return Err(PlotError::LimitExceeded {
+                        what: "ticks per axis",
+                        limit: limits.max_ticks_per_axis,
+                        requested: ticks.len(),
+                    });
+                }
+                ticks
+                    .into_iter()
+                    .map(|value| AxisTick {
+                        value,
+                        label: format_tick(value),
+                    })
+                    .collect()
+            }
+        }
+    };
+
+    Ok(ResolvedAxis {
+        spec: spec.clone(),
+        dimension,
+        unit: unit.map(|info| info.symbol),
+        min,
+        max,
+        ticks,
+    })
+}
+
+fn axis_unit_info(spec: &AxisSpec) -> Result<Option<UnitInfo>, PlotError> {
+    match &spec.unit {
+        Some(symbol) => lookup_unit_info(symbol)
+            .map(Some)
+            .ok_or_else(|| PlotError::UnknownUnit {
+                unit: symbol.clone(),
+            }),
+        None => Ok(None),
+    }
+}
+
+fn validate_plot_config(plot: &Plot, limits: &PlotLimits) -> Result<(), PlotError> {
+    if plot.x_axes.is_empty() || plot.x_axes.len() > 2 {
+        return Err(PlotError::InvalidConfiguration(format!(
+            "plot must have one or two x axes, got {}",
+            plot.x_axes.len()
+        )));
+    }
+    if plot.y_axes.is_empty() || plot.y_axes.len() > 2 {
+        return Err(PlotError::InvalidConfiguration(format!(
+            "plot must have one or two y axes, got {}",
+            plot.y_axes.len()
+        )));
+    }
+    if plot.traces.len() > limits.max_traces {
+        return Err(PlotError::LimitExceeded {
+            what: "traces",
+            limit: limits.max_traces,
+            requested: plot.traces.len(),
+        });
+    }
+    let sampling = &limits.sampling;
+    if sampling.initial_intervals == 0 {
+        return Err(PlotError::InvalidConfiguration(
+            "sampling.initial_intervals must be at least 1".to_string(),
+        ));
+    }
+    if sampling.max_points == 0 {
+        return Err(PlotError::InvalidConfiguration(
+            "sampling.max_points must be at least 1".to_string(),
+        ));
+    }
+    if !sampling.tolerance.is_finite() || sampling.tolerance <= 0.0 {
+        return Err(PlotError::InvalidConfiguration(
+            "sampling.tolerance must be finite and positive".to_string(),
+        ));
+    }
+    if !sampling.discontinuity_factor.is_finite() || sampling.discontinuity_factor <= 0.0 {
+        return Err(PlotError::InvalidConfiguration(
+            "sampling.discontinuity_factor must be finite and positive".to_string(),
+        ));
+    }
+    if sampling.max_depth > limits.max_refinement_depth {
+        return Err(PlotError::LimitExceeded {
+            what: "refinement depth",
+            limit: limits.max_refinement_depth,
+            requested: sampling.max_depth,
+        });
+    }
+    if sampling.max_points > limits.max_points_per_trace {
+        return Err(PlotError::LimitExceeded {
+            what: "points per trace",
+            limit: limits.max_points_per_trace,
+            requested: sampling.max_points,
+        });
+    }
+    let initial_points = sampling.initial_intervals.saturating_add(1);
+    if initial_points > sampling.max_points {
+        return Err(PlotError::LimitExceeded {
+            what: "initial sample points",
+            limit: sampling.max_points,
+            requested: initial_points,
+        });
+    }
+    if limits.max_eval_calls == 0 {
+        return Err(PlotError::InvalidConfiguration(
+            "max_eval_calls must be at least 1".to_string(),
+        ));
+    }
+    if limits.target_ticks < 2 {
+        return Err(PlotError::InvalidConfiguration(
+            "target_ticks must be at least 2".to_string(),
+        ));
+    }
+    if limits.max_ticks_per_axis == 0 {
+        return Err(PlotError::InvalidConfiguration(
+            "max_ticks_per_axis must be at least 1".to_string(),
+        ));
+    }
+    if !limits.auto_range_padding.is_finite() || limits.auto_range_padding < 0.0 {
+        return Err(PlotError::InvalidConfiguration(
+            "auto_range_padding must be finite and non-negative".to_string(),
+        ));
+    }
+    for (index, trace) in plot.traces.iter().enumerate() {
+        if !trace.thickness.is_finite() || trace.thickness <= 0.0 {
+            return Err(PlotError::InvalidConfiguration(format!(
+                "trace {index} thickness must be finite and positive"
+            )));
+        }
+        if !trace.symbol_size.is_finite() || trace.symbol_size <= 0.0 {
+            return Err(PlotError::InvalidConfiguration(format!(
+                "trace {index} symbol_size must be finite and positive"
+            )));
+        }
+    }
+    for (index, marker) in plot.markers.iter().enumerate() {
+        if !marker.thickness.is_finite() || marker.thickness <= 0.0 {
+            return Err(PlotError::InvalidConfiguration(format!(
+                "marker {index} thickness must be finite and positive"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Scalar {
+    value: f64,
+    dim: Dimension,
+}
+
+struct EvalBudget {
+    used: usize,
+    max: usize,
+}
+
+impl EvalBudget {
+    fn new(max: usize) -> Self {
+        Self { used: 0, max }
+    }
+
+    fn tick(&mut self) -> Result<(), PlotError> {
+        self.used = self.used.saturating_add(1);
+        if self.used > self.max {
+            return Err(PlotError::LimitExceeded {
+                what: "evaluation calls",
+                limit: self.max,
+                requested: self.used,
+            });
+        }
+        Ok(())
+    }
+}
+
+enum InputEval {
+    Scalar(Scalar),
+    Gap,
+    Series(Vec<Option<Scalar>>),
+    Undefined(String),
+}
+
+fn value_to_scalar_opt(
+    value: &Value,
+    trace: usize,
+    context: &'static str,
+) -> Result<Option<Scalar>, PlotError> {
+    match value {
+        Value::Number(Number::Real(x)) => {
+            if x.is_finite() {
+                Ok(Some(Scalar {
+                    value: *x,
+                    dim: Dimension::DIMENSIONLESS,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        Value::Number(Number::Complex(_)) => Ok(None),
+        Value::Quantity(quantity) => match quantity.value {
+            Number::Real(x) if x.is_finite() => Ok(Some(Scalar {
+                value: x,
+                dim: quantity.dim,
+            })),
+            _ => Ok(None),
+        },
+        Value::Bool(_) | Value::String(_) => Err(PlotError::NonScalar { trace, context }),
+        Value::Vector(_) | Value::Matrix(_) | Value::Range(_) | Value::Function(_) => {
+            Err(PlotError::NonScalar { trace, context })
+        }
+        Value::Error(err) => Err(PlotError::Evaluation {
+            context: format!("trace {trace} {context}"),
+            message: err.to_string(),
+        }),
+        Value::Undefined => Err(PlotError::Evaluation {
+            context: format!("trace {trace} {context}"),
+            message: "undefined value".to_string(),
+        }),
+    }
+}
+
+fn input_from_value(
+    value: &Value,
+    trace: usize,
+    context: &'static str,
+    max_points: usize,
+    budget: &mut EvalBudget,
+) -> Result<InputEval, PlotError> {
+    match value {
+        Value::Vector(items) => {
+            if items.len() > max_points {
+                return Err(PlotError::LimitExceeded {
+                    what: "points per trace",
+                    limit: max_points,
+                    requested: items.len(),
+                });
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                budget.tick()?;
+                out.push(value_to_scalar_opt(item, trace, context)?);
+            }
+            Ok(InputEval::Series(out))
+        }
+        Value::Range(range) => {
+            let len = range.len();
+            if len > max_points {
+                return Err(PlotError::LimitExceeded {
+                    what: "points per trace",
+                    limit: max_points,
+                    requested: len,
+                });
+            }
+            let mut out = Vec::with_capacity(len);
+            for index in 0..len {
+                budget.tick()?;
+                let item = range.element(index).map_err(|err| PlotError::Evaluation {
+                    context: format!("trace {trace} {context}"),
+                    message: err.to_string(),
+                })?;
+                out.push(value_to_scalar_opt(&item, trace, context)?);
+            }
+            Ok(InputEval::Series(out))
+        }
+        _ => match value_to_scalar_opt(value, trace, context)? {
+            Some(scalar) => Ok(InputEval::Scalar(scalar)),
+            None => Ok(InputEval::Gap),
+        },
+    }
+}
+
+fn eval_input(
+    env: &Environment,
+    expr: &Expr,
+    trace: usize,
+    context: &'static str,
+    max_points: usize,
+    budget: &mut EvalBudget,
+) -> Result<InputEval, PlotError> {
+    budget.tick()?;
+    match env.eval(expr) {
+        Ok(value) => input_from_value(&value, trace, context, max_points, budget),
+        Err(ValueError::UndefinedVariable(name)) => Ok(InputEval::Undefined(name)),
+        Err(err) if is_domain_error(&err) => Ok(InputEval::Gap),
+        Err(err) => Err(PlotError::Evaluation {
+            context: format!("trace {trace} {context}"),
+            message: err.to_string(),
+        }),
+    }
+}
+
+fn is_domain_error(err: &ValueError) -> bool {
+    matches!(
+        err,
+        ValueError::DivisionByZero | ValueError::NonFiniteResult | ValueError::InvalidArgument(_)
+    )
+}
+
+fn scalar_to_value(
+    scalar: Scalar,
+    trace: usize,
+    context: &'static str,
+) -> Result<Value, PlotError> {
+    let number = Number::real(scalar.value).map_err(|err| PlotError::Evaluation {
+        context: format!("trace {trace} {context}"),
+        message: err.to_string(),
+    })?;
+    Value::quantity(number, scalar.dim, None).map_err(|err| PlotError::Evaluation {
+        context: format!("trace {trace} {context}"),
+        message: err.to_string(),
+    })
+}
+
+fn eval_scalar_expr(
+    env: &Environment,
+    expr: &Expr,
+    trace: usize,
+    context: &'static str,
+    budget: &mut EvalBudget,
+) -> Result<Option<Scalar>, PlotError> {
+    budget.tick()?;
+    match env.eval(expr) {
+        Ok(value) => value_to_scalar_opt(&value, trace, context),
+        Err(err) if is_domain_error(&err) => Ok(None),
+        Err(err) => Err(PlotError::Evaluation {
+            context: format!("trace {trace} {context}"),
+            message: err.to_string(),
+        }),
+    }
+}
+
+fn eval_against_series(
+    env: &Environment,
+    expr: &Expr,
+    series: &[Option<Scalar>],
+    parameter: &str,
+    trace: usize,
+    context: &'static str,
+    budget: &mut EvalBudget,
+) -> Result<Vec<Option<Scalar>>, PlotError> {
+    let mut local = env.clone();
+    let mut out = Vec::with_capacity(series.len());
+    for item in series {
+        let Some(scalar) = item else {
+            out.push(None);
+            continue;
+        };
+        let bound = scalar_to_value(*scalar, trace, context)?;
+        local.define(parameter.to_string(), bound);
+        out.push(eval_scalar_expr(&local, expr, trace, context, budget)?);
+    }
+    Ok(out)
+}
+
+fn pair_series(
+    xs: &[Option<Scalar>],
+    ys: &[Option<Scalar>],
+    trace: usize,
+) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
+    if xs.len() != ys.len() {
+        return Err(PlotError::ShapeMismatch {
+            trace,
+            x_len: xs.len(),
+            y_len: ys.len(),
+        });
+    }
+    let mut segments = Vec::new();
+    let mut current = Vec::new();
+    for (x, y) in xs.iter().zip(ys.iter()) {
+        match (x, y) {
+            (Some(x), Some(y)) => current.push((*x, *y)),
+            _ => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    if segments.is_empty() {
+        return Err(PlotError::NoValidSamples { trace });
+    }
+    Ok(segments)
+}
+
+fn broadcast_pair(
+    scalar: Option<Scalar>,
+    series: &[Option<Scalar>],
+    scalar_is_first: bool,
+    trace: usize,
+) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
+    let Some(scalar) = scalar else {
+        return Err(PlotError::NoValidSamples { trace });
+    };
+    let mut segments = Vec::new();
+    let mut current = Vec::new();
+    for item in series {
+        match item {
+            Some(other) => {
+                if scalar_is_first {
+                    current.push((scalar, *other));
+                } else {
+                    current.push((*other, scalar));
+                }
+            }
+            None => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    if segments.is_empty() {
+        return Err(PlotError::NoValidSamples { trace });
+    }
+    Ok(segments)
+}
+
+fn single_point(
+    x: Option<Scalar>,
+    y: Option<Scalar>,
+    trace: usize,
+) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
+    match (x, y) {
+        (Some(x), Some(y)) => Ok(vec![vec![(x, y)]]),
+        _ => Err(PlotError::NoValidSamples { trace }),
+    }
+}
+
+fn domain_bounds(
+    domain: &TraceDomain,
+    trace: usize,
+) -> Result<Option<(String, f64, f64)>, PlotError> {
+    match domain {
+        TraceDomain::Auto => Ok(None),
+        TraceDomain::Range { min, max } => {
+            if !min.is_finite() || !max.is_finite() || min >= max {
+                return Err(PlotError::InvalidDomain {
+                    trace,
+                    min: *min,
+                    max: *max,
+                });
+            }
+            Ok(Some((String::new(), *min, *max)))
+        }
+        TraceDomain::Parameter { name, min, max } => {
+            if !min.is_finite() || !max.is_finite() || min >= max {
+                return Err(PlotError::InvalidDomain {
+                    trace,
+                    min: *min,
+                    max: *max,
+                });
+            }
+            Ok(Some((name.clone(), *min, *max)))
+        }
+    }
+}
+
+fn evaluate_trace_raw(
+    plot: &Plot,
+    index: usize,
+    trace: &TraceSpec,
+    env: &Environment,
+    limits: &PlotLimits,
+    budget: &mut EvalBudget,
+) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
+    match plot.kind {
+        PlotKind::Xy => evaluate_xy_trace_raw(plot, index, trace, env, limits, budget),
+        PlotKind::Polar => evaluate_polar_trace_raw(plot, index, trace, env, limits, budget),
+    }
+}
+
+fn evaluate_xy_trace_raw(
+    plot: &Plot,
+    index: usize,
+    trace: &TraceSpec,
+    env: &Environment,
+    limits: &PlotLimits,
+    budget: &mut EvalBudget,
+) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
+    let max_points = limits.sampling.max_points;
+    match (&trace.x_expr, &trace.y_expr) {
+        (None, None) => Err(PlotError::MissingExpression {
+            trace: index,
+            expected: "y_expr",
+        }),
+        (None, Some(y_source)) => {
+            let y_expr = parse_expression(y_source)?;
+            let axis = &plot.x_axes[trace.x_axis];
+            let (param_name, min, max) = function_domain(axis, trace, index)?;
+            let unit = axis_unit_info(axis)?;
+            let x_dim = unit
+                .as_ref()
+                .map_or(Dimension::DIMENSIONLESS, |info| info.dim);
+            let start = min;
+            let end = max;
+            if axis.scale == AxisScale::Log10 && (start <= 0.0 || end <= 0.0) {
+                return Err(PlotError::InvalidLogRange {
+                    axis: "x",
+                    min: start,
+                    max: end,
+                });
+            }
+            let mut local = env.clone();
+            let eval_params = AdaptiveParams::from_limits(limits)?;
+            adaptive_sample(start, end, &eval_params, |t_display| {
+                let x_si = match &unit {
+                    Some(info) => info.scale.to_si(t_display),
+                    None => t_display,
+                };
+                if !x_si.is_finite() {
+                    return Ok(None);
+                }
+                let x_scalar = Scalar {
+                    value: x_si,
+                    dim: x_dim,
+                };
+                let bound = scalar_to_value(x_scalar, index, "x parameter")?;
+                local.define(param_name.clone(), bound);
+                let y = eval_scalar_expr(&local, &y_expr, index, "y", budget)?;
+                Ok(y.map(|y| (x_scalar, y)))
+            })
+        }
+        (Some(x_source), None) => {
+            let _ = x_source;
+            Err(PlotError::MissingExpression {
+                trace: index,
+                expected: "y_expr",
+            })
+        }
+        (Some(x_source), Some(y_source)) => {
+            let x_expr = parse_expression(x_source)?;
+            let y_expr = parse_expression(y_source)?;
+            let x_result = eval_input(env, &x_expr, index, "x", max_points, budget);
+            let y_result = eval_input(env, &y_expr, index, "y", max_points, budget);
+            match (x_result, y_result) {
+                (Ok(x_input), Ok(y_input)) => match (x_input, y_input) {
+                    (InputEval::Series(xs), InputEval::Series(ys)) => pair_series(&xs, &ys, index),
+                    (InputEval::Series(xs), InputEval::Scalar(y)) => {
+                        broadcast_pair(Some(y), &xs, false, index)
+                    }
+                    (InputEval::Series(_), InputEval::Gap) => {
+                        Err(PlotError::NoValidSamples { trace: index })
+                    }
+                    (InputEval::Scalar(x), InputEval::Series(ys)) => {
+                        broadcast_pair(Some(x), &ys, true, index)
+                    }
+                    (InputEval::Gap, InputEval::Series(_)) => {
+                        Err(PlotError::NoValidSamples { trace: index })
+                    }
+                    (InputEval::Scalar(x), InputEval::Scalar(y)) => {
+                        single_point(Some(x), Some(y), index)
+                    }
+                    (InputEval::Scalar(_), InputEval::Gap)
+                    | (InputEval::Gap, InputEval::Scalar(_))
+                    | (InputEval::Gap, InputEval::Gap) => {
+                        Err(PlotError::NoValidSamples { trace: index })
+                    }
+                    (InputEval::Series(xs), InputEval::Undefined(undefined)) => {
+                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                            if undefined.is_empty() {
+                                "x".to_string()
+                            } else {
+                                undefined
+                            }
+                        });
+                        let ys =
+                            eval_against_series(env, &y_expr, &xs, &parameter, index, "y", budget)?;
+                        pair_series(&xs, &ys, index)
+                    }
+                    (InputEval::Undefined(undefined), InputEval::Series(ys)) => {
+                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                            if undefined.is_empty() {
+                                "x".to_string()
+                            } else {
+                                undefined
+                            }
+                        });
+                        let xs =
+                            eval_against_series(env, &x_expr, &ys, &parameter, index, "x", budget)?;
+                        pair_series(&xs, &ys, index)
+                    }
+                    (InputEval::Undefined(x_undef), InputEval::Undefined(y_undef)) => {
+                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                            if !x_undef.is_empty() {
+                                x_undef
+                            } else if !y_undef.is_empty() {
+                                y_undef
+                            } else {
+                                "t".to_string()
+                            }
+                        });
+                        parametric_sample(
+                            env, &x_expr, &y_expr, &parameter, trace, index, limits, budget,
+                        )
+                    }
+                    (InputEval::Scalar(_), InputEval::Undefined(undefined))
+                    | (InputEval::Undefined(undefined), InputEval::Scalar(_))
+                    | (InputEval::Gap, InputEval::Undefined(undefined))
+                    | (InputEval::Undefined(undefined), InputEval::Gap) => {
+                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                            if undefined.is_empty() {
+                                "t".to_string()
+                            } else {
+                                undefined
+                            }
+                        });
+                        parametric_sample(
+                            env, &x_expr, &y_expr, &parameter, trace, index, limits, budget,
+                        )
+                    }
+                },
+                (Ok(InputEval::Series(xs)), Err(y_err)) => {
+                    let parameter = trace.parameter.clone().unwrap_or_else(|| "x".to_string());
+                    match eval_against_series(env, &y_expr, &xs, &parameter, index, "y", budget) {
+                        Ok(ys) => pair_series(&xs, &ys, index),
+                        Err(_) => Err(y_err),
+                    }
+                }
+                (Err(x_err), Ok(InputEval::Series(ys))) => {
+                    let parameter = trace.parameter.clone().unwrap_or_else(|| "x".to_string());
+                    match eval_against_series(env, &x_expr, &ys, &parameter, index, "x", budget) {
+                        Ok(xs) => pair_series(&xs, &ys, index),
+                        Err(_) => Err(x_err),
+                    }
+                }
+                (Err(err), _) | (_, Err(err)) => Err(err),
+            }
+        }
+    }
+}
+
+fn function_domain(
+    axis: &AxisSpec,
+    trace: &TraceSpec,
+    trace_index: usize,
+) -> Result<(String, f64, f64), PlotError> {
+    if let Some((name, min, max)) = domain_bounds(&trace.domain, trace_index)? {
+        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+            if name.is_empty() {
+                "x".to_string()
+            } else {
+                name
+            }
+        });
+        return Ok((parameter, min, max));
+    }
+    match (axis.min, axis.max) {
+        (Some(min), Some(max)) => {
+            if !min.is_finite() || !max.is_finite() || min >= max {
+                return Err(PlotError::InvalidDomain {
+                    trace: trace_index,
+                    min,
+                    max,
+                });
+            }
+            let parameter = trace.parameter.clone().unwrap_or_else(|| "x".to_string());
+            Ok((parameter, min, max))
+        }
+        _ => Err(PlotError::MissingDomain { trace: trace_index }),
+    }
+}
+
+fn parametric_domain(
+    trace: &TraceSpec,
+    trace_index: usize,
+    default_parameter: &str,
+) -> Result<(String, f64, f64), PlotError> {
+    match domain_bounds(&trace.domain, trace_index)? {
+        Some((name, min, max)) => {
+            let parameter = if !name.is_empty() {
+                name
+            } else {
+                trace
+                    .parameter
+                    .clone()
+                    .unwrap_or_else(|| default_parameter.to_string())
+            };
+            Ok((parameter, min, max))
+        }
+        None => {
+            let parameter = trace
+                .parameter
+                .clone()
+                .unwrap_or_else(|| default_parameter.to_string());
+            Ok((parameter, 0.0, TAU))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parametric_sample(
+    env: &Environment,
+    x_expr: &Expr,
+    y_expr: &Expr,
+    parameter: &str,
+    trace: &TraceSpec,
+    trace_index: usize,
+    limits: &PlotLimits,
+    budget: &mut EvalBudget,
+) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
+    let (domain_parameter, min, max) = parametric_domain(trace, trace_index, parameter)?;
+    let param_name = trace
+        .parameter
+        .clone()
+        .or({
+            if domain_parameter.is_empty() {
+                None
+            } else {
+                Some(domain_parameter)
+            }
+        })
+        .unwrap_or_else(|| parameter.to_string());
+    let eval_params = AdaptiveParams::from_limits(limits)?;
+    let mut local = env.clone();
+    adaptive_sample(min, max, &eval_params, |t| {
+        let bound = scalar_to_value(
+            Scalar {
+                value: t,
+                dim: Dimension::DIMENSIONLESS,
+            },
+            trace_index,
+            "parameter",
+        )?;
+        local.define(param_name.clone(), bound);
+        let x = eval_scalar_expr(&local, x_expr, trace_index, "x", budget)?;
+        let y = eval_scalar_expr(&local, y_expr, trace_index, "y", budget)?;
+        match (x, y) {
+            (Some(x), Some(y)) => Ok(Some((x, y))),
+            _ => Ok(None),
+        }
+    })
+}
+
+fn evaluate_polar_trace_raw(
+    plot: &Plot,
+    index: usize,
+    trace: &TraceSpec,
+    env: &Environment,
+    limits: &PlotLimits,
+    budget: &mut EvalBudget,
+) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
+    let max_points = limits.sampling.max_points;
+    match (&trace.r_expr, &trace.theta_expr) {
+        (None, _) => Err(PlotError::MissingExpression {
+            trace: index,
+            expected: "r_expr",
+        }),
+        (Some(r_source), None) => {
+            let r_expr = parse_expression(r_source)?;
+            let axis = &plot.x_axes[trace.x_axis];
+            let (param_name, start, end) = polar_theta_domain(axis, trace, index)?;
+            let mut local = env.clone();
+            let eval_params = AdaptiveParams::from_limits(limits)?;
+            adaptive_sample(start, end, &eval_params, |theta| {
+                let theta_scalar = Scalar {
+                    value: theta,
+                    dim: Dimension::DIMENSIONLESS,
+                };
+                let bound = scalar_to_value(theta_scalar, index, "theta")?;
+                local.define(param_name.clone(), bound);
+                let r = eval_scalar_expr(&local, &r_expr, index, "r", budget)?;
+                Ok(r.map(|r| (r, theta_scalar)))
+            })
+        }
+        (Some(r_source), Some(theta_source)) => {
+            let r_expr = parse_expression(r_source)?;
+            let theta_expr = parse_expression(theta_source)?;
+            let r_result = eval_input(env, &r_expr, index, "r", max_points, budget);
+            let theta_result = eval_input(env, &theta_expr, index, "theta", max_points, budget);
+            match (r_result, theta_result) {
+                (Ok(r_input), Ok(theta_input)) => match (r_input, theta_input) {
+                    (InputEval::Series(rs), InputEval::Series(ts)) => pair_series(&rs, &ts, index),
+                    (InputEval::Series(rs), InputEval::Scalar(t)) => {
+                        broadcast_pair(Some(t), &rs, false, index)
+                    }
+                    (InputEval::Series(_), InputEval::Gap)
+                    | (InputEval::Gap, InputEval::Series(_)) => {
+                        Err(PlotError::NoValidSamples { trace: index })
+                    }
+                    (InputEval::Scalar(r), InputEval::Series(ts)) => {
+                        broadcast_pair(Some(r), &ts, true, index)
+                    }
+                    (InputEval::Scalar(r), InputEval::Scalar(t)) => {
+                        single_point(Some(r), Some(t), index)
+                    }
+                    (InputEval::Scalar(_), InputEval::Gap)
+                    | (InputEval::Gap, InputEval::Scalar(_))
+                    | (InputEval::Gap, InputEval::Gap) => {
+                        Err(PlotError::NoValidSamples { trace: index })
+                    }
+                    (InputEval::Undefined(undefined), InputEval::Series(ts)) => {
+                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                            if undefined.is_empty() {
+                                "theta".to_string()
+                            } else {
+                                undefined
+                            }
+                        });
+                        let rs =
+                            eval_against_series(env, &r_expr, &ts, &parameter, index, "r", budget)?;
+                        pair_series(&rs, &ts, index)
+                    }
+                    (InputEval::Series(rs), InputEval::Undefined(undefined)) => {
+                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                            if undefined.is_empty() {
+                                "theta".to_string()
+                            } else {
+                                undefined
+                            }
+                        });
+                        let ts = eval_against_series(
+                            env,
+                            &theta_expr,
+                            &rs,
+                            &parameter,
+                            index,
+                            "theta",
+                            budget,
+                        )?;
+                        pair_series(&rs, &ts, index)
+                    }
+                    (InputEval::Undefined(r_undef), InputEval::Undefined(t_undef)) => {
+                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                            if !r_undef.is_empty() {
+                                r_undef
+                            } else if !t_undef.is_empty() {
+                                t_undef
+                            } else {
+                                "theta".to_string()
+                            }
+                        });
+                        parametric_polar_sample(
+                            env,
+                            &r_expr,
+                            &theta_expr,
+                            &parameter,
+                            trace,
+                            index,
+                            limits,
+                            budget,
+                        )
+                    }
+                    (InputEval::Scalar(_), InputEval::Undefined(undefined))
+                    | (InputEval::Undefined(undefined), InputEval::Scalar(_))
+                    | (InputEval::Gap, InputEval::Undefined(undefined))
+                    | (InputEval::Undefined(undefined), InputEval::Gap) => {
+                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                            if undefined.is_empty() {
+                                "theta".to_string()
+                            } else {
+                                undefined
+                            }
+                        });
+                        parametric_polar_sample(
+                            env,
+                            &r_expr,
+                            &theta_expr,
+                            &parameter,
+                            trace,
+                            index,
+                            limits,
+                            budget,
+                        )
+                    }
+                },
+                (Err(r_err), Ok(InputEval::Series(ts))) => {
+                    let parameter = trace
+                        .parameter
+                        .clone()
+                        .unwrap_or_else(|| "theta".to_string());
+                    match eval_against_series(env, &r_expr, &ts, &parameter, index, "r", budget) {
+                        Ok(rs) => pair_series(&rs, &ts, index),
+                        Err(_) => Err(r_err),
+                    }
+                }
+                (Ok(InputEval::Series(rs)), Err(theta_err)) => {
+                    let parameter = trace
+                        .parameter
+                        .clone()
+                        .unwrap_or_else(|| "theta".to_string());
+                    match eval_against_series(
+                        env,
+                        &theta_expr,
+                        &rs,
+                        &parameter,
+                        index,
+                        "theta",
+                        budget,
+                    ) {
+                        Ok(ts) => pair_series(&rs, &ts, index),
+                        Err(_) => Err(theta_err),
+                    }
+                }
+                (Err(err), _) | (_, Err(err)) => Err(err),
+            }
+        }
+    }
+}
+
+fn polar_theta_domain(
+    axis: &AxisSpec,
+    trace: &TraceSpec,
+    trace_index: usize,
+) -> Result<(String, f64, f64), PlotError> {
+    if let Some((name, min, max)) = domain_bounds(&trace.domain, trace_index)? {
+        let parameter = trace.parameter.clone().unwrap_or_else(|| {
+            if name.is_empty() {
+                "theta".to_string()
+            } else {
+                name
+            }
+        });
+        return Ok((parameter, min, max));
+    }
+    let parameter = trace
+        .parameter
+        .clone()
+        .unwrap_or_else(|| "theta".to_string());
+    if let (Some(min), Some(max)) = (axis.min, axis.max) {
+        if !min.is_finite() || !max.is_finite() || min >= max {
+            return Err(PlotError::InvalidDomain {
+                trace: trace_index,
+                min,
+                max,
+            });
+        }
+        let unit = axis_unit_info(axis)?;
+        let (start, end) = match unit {
+            Some(info) => (info.scale.to_si(min), info.scale.to_si(max)),
+            None => (min, max),
+        };
+        return Ok((parameter, start, end));
+    }
+    Ok((parameter, 0.0, TAU))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parametric_polar_sample(
+    env: &Environment,
+    r_expr: &Expr,
+    theta_expr: &Expr,
+    parameter: &str,
+    trace: &TraceSpec,
+    trace_index: usize,
+    limits: &PlotLimits,
+    budget: &mut EvalBudget,
+) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
+    let (domain_parameter, min, max) = parametric_domain(trace, trace_index, parameter)?;
+    let param_name = trace
+        .parameter
+        .clone()
+        .or({
+            if domain_parameter.is_empty() {
+                None
+            } else {
+                Some(domain_parameter)
+            }
+        })
+        .unwrap_or_else(|| parameter.to_string());
+    let eval_params = AdaptiveParams::from_limits(limits)?;
+    let mut local = env.clone();
+    adaptive_sample(min, max, &eval_params, |t| {
+        let bound = scalar_to_value(
+            Scalar {
+                value: t,
+                dim: Dimension::DIMENSIONLESS,
+            },
+            trace_index,
+            "parameter",
+        )?;
+        local.define(param_name.clone(), bound);
+        let r = eval_scalar_expr(&local, r_expr, trace_index, "r", budget)?;
+        let theta = eval_scalar_expr(&local, theta_expr, trace_index, "theta", budget)?;
+        match (r, theta) {
+            (Some(r), Some(theta)) => Ok(Some((r, theta))),
+            _ => Ok(None),
+        }
+    })
+}
+
+struct AdaptiveParams {
+    initial_intervals: usize,
+    max_points: usize,
+    max_depth: usize,
+    tolerance: f64,
+    discontinuity_factor: f64,
+}
+
+impl AdaptiveParams {
+    fn from_limits(limits: &PlotLimits) -> Result<Self, PlotError> {
+        let sampling: &SamplingConfig = &limits.sampling;
+        Ok(Self {
+            initial_intervals: sampling.initial_intervals,
+            max_points: sampling.max_points,
+            max_depth: sampling.max_depth,
+            tolerance: sampling.tolerance,
+            discontinuity_factor: sampling.discontinuity_factor,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Event {
+    Point(Scalar, Scalar),
+    Gap,
+}
+
+struct Refiner<'a, F>
+where
+    F: FnMut(f64) -> Result<Option<(Scalar, Scalar)>, PlotError>,
+{
+    eval: &'a mut F,
+    emitted: usize,
+    max_points: usize,
+    max_depth: usize,
+    tolerance: f64,
+    discontinuity_factor: f64,
+    span_x: f64,
+    span_y: f64,
+}
+
+impl<F> Refiner<'_, F>
+where
+    F: FnMut(f64) -> Result<Option<(Scalar, Scalar)>, PlotError>,
+{
+    fn scale_x(&self) -> f64 {
+        if self.span_x > 0.0 && self.span_x.is_finite() {
+            self.span_x
+        } else {
+            1.0
+        }
+    }
+
+    fn scale_y(&self) -> f64 {
+        if self.span_y > 0.0 && self.span_y.is_finite() {
+            self.span_y
+        } else {
+            1.0
+        }
+    }
+
+    fn error_norm(&self, m: (Scalar, Scalar), a: (Scalar, Scalar), b: (Scalar, Scalar)) -> f64 {
+        let mid_x = a.0.value + (b.0.value - a.0.value) * 0.5;
+        let mid_y = a.1.value + (b.1.value - a.1.value) * 0.5;
+        let dx = (m.0.value - mid_x).abs() / self.scale_x();
+        let dy = (m.1.value - mid_y).abs() / self.scale_y();
+        dx.max(dy)
+    }
+
+    fn jump_norm(&self, a: (Scalar, Scalar), b: (Scalar, Scalar)) -> f64 {
+        let dx = (b.0.value - a.0.value).abs() / self.scale_x();
+        let dy = (b.1.value - a.1.value).abs() / self.scale_y();
+        dx.max(dy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refine(
+        &mut self,
+        t0: f64,
+        p0: Option<(Scalar, Scalar)>,
+        t1: f64,
+        p1: Option<(Scalar, Scalar)>,
+        depth: usize,
+    ) -> Result<Vec<Event>, PlotError> {
+        if p0.is_none() && p1.is_none() {
+            return Ok(Vec::new());
+        }
+        if self.emitted >= self.max_points {
+            return Ok(Vec::new());
+        }
+        if depth >= self.max_depth {
+            if let (Some(a), Some(b)) = (p0, p1)
+                && self.jump_norm(a, b) > self.discontinuity_factor
+            {
+                return Ok(vec![Event::Gap]);
+            }
+            return Ok(Vec::new());
+        }
+        let tm = t0 + (t1 - t0) * 0.5;
+        let pm = (self.eval)(tm)?;
+        match (p0, p1, pm) {
+            (None, None, _) => Ok(Vec::new()),
+            (None, Some(b), Some(m)) => {
+                let mut out = self.refine(t0, None, tm, Some(m), depth + 1)?;
+                if self.emitted < self.max_points {
+                    self.emitted += 1;
+                    out.push(Event::Point(m.0, m.1));
+                }
+                let right = self.refine(tm, Some(m), t1, Some(b), depth + 1)?;
+                out.extend(right);
+                Ok(out)
+            }
+            (None, Some(b), None) => self.refine(tm, None, t1, Some(b), depth + 1),
+            (Some(a), None, Some(m)) => {
+                let mut out = self.refine(t0, Some(a), tm, Some(m), depth + 1)?;
+                if self.emitted < self.max_points {
+                    self.emitted += 1;
+                    out.push(Event::Point(m.0, m.1));
+                }
+                let right = self.refine(tm, Some(m), t1, None, depth + 1)?;
+                out.extend(right);
+                Ok(out)
+            }
+            (Some(a), None, None) => self.refine(t0, Some(a), tm, None, depth + 1),
+            (Some(a), Some(b), None) => {
+                let mut out = self.refine(t0, Some(a), tm, None, depth + 1)?;
+                out.push(Event::Gap);
+                let right = self.refine(tm, None, t1, Some(b), depth + 1)?;
+                out.extend(right);
+                Ok(out)
+            }
+            (Some(a), Some(b), Some(m)) => {
+                let need = self.error_norm(m, a, b) > self.tolerance
+                    || self.jump_norm(a, b) > self.discontinuity_factor;
+                if !need {
+                    return Ok(Vec::new());
+                }
+                let mut out = self.refine(t0, Some(a), tm, Some(m), depth + 1)?;
+                if self.emitted < self.max_points {
+                    self.emitted += 1;
+                    out.push(Event::Point(m.0, m.1));
+                }
+                let right = self.refine(tm, Some(m), t1, Some(b), depth + 1)?;
+                out.extend(right);
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn adaptive_sample<F>(
+    start: f64,
+    end: f64,
+    params: &AdaptiveParams,
+    mut eval: F,
+) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError>
+where
+    F: FnMut(f64) -> Result<Option<(Scalar, Scalar)>, PlotError>,
+{
+    if !start.is_finite() || !end.is_finite() || start >= end {
+        return Err(PlotError::InvalidDomain {
+            trace: 0,
+            min: start,
+            max: end,
+        });
+    }
+    let intervals = params.initial_intervals;
+    let initial_points = intervals.saturating_add(1);
+    if intervals == 0 || initial_points > params.max_points {
+        return Err(PlotError::LimitExceeded {
+            what: "initial sample points",
+            limit: params.max_points,
+            requested: initial_points,
+        });
+    }
+    let mut ts = Vec::with_capacity(initial_points);
+    let mut ps = Vec::with_capacity(initial_points);
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut valid_initial = 0usize;
+    for i in 0..initial_points {
+        let t = if i == intervals {
+            end
+        } else {
+            start + (end - start) * (i as f64) / (intervals as f64)
+        };
+        let point = eval(t)?;
+        ts.push(t);
+        ps.push(point);
+        if let Some((x, y)) = point {
+            valid_initial += 1;
+            min_x = min_x.min(x.value);
+            max_x = max_x.max(x.value);
+            min_y = min_y.min(y.value);
+            max_y = max_y.max(y.value);
+        }
+    }
+    if valid_initial == 0 {
+        return Ok(Vec::new());
+    }
+    let span_x = if min_x.is_finite() && max_x.is_finite() {
+        max_x - min_x
+    } else {
+        0.0
+    };
+    let span_y = if min_y.is_finite() && max_y.is_finite() {
+        max_y - min_y
+    } else {
+        0.0
+    };
+    let mut refiner = Refiner {
+        eval: &mut eval,
+        emitted: valid_initial,
+        max_points: params.max_points,
+        max_depth: params.max_depth,
+        tolerance: params.tolerance,
+        discontinuity_factor: params.discontinuity_factor,
+        span_x,
+        span_y,
+    };
+    let mut events = Vec::new();
+    match ps[0] {
+        Some((x, y)) => events.push(Event::Point(x, y)),
+        None => events.push(Event::Gap),
+    }
+    for i in 0..intervals {
+        let interior = refiner.refine(ts[i], ps[i], ts[i + 1], ps[i + 1], 0)?;
+        events.extend(interior);
+        match ps[i + 1] {
+            Some((x, y)) => events.push(Event::Point(x, y)),
+            None => events.push(Event::Gap),
+        }
+    }
+    let mut segments = Vec::new();
+    let mut current = Vec::new();
+    for event in events {
+        match event {
+            Event::Point(x, y) => current.push((x, y)),
+            Event::Gap => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    Ok(segments)
+}
