@@ -82,6 +82,8 @@ pub struct Preferences {
     pub page_setup: PageSetup,
     /// Whether non-essential animations and smooth scrolling are disabled.
     pub reduce_motion: bool,
+    /// Whether the worksheet page shows its layout grid.
+    pub show_grid: bool,
 }
 
 impl Default for Preferences {
@@ -93,6 +95,7 @@ impl Default for Preferences {
             autosave: true,
             page_setup: PageSetup::default(),
             reduce_motion: false,
+            show_grid: true,
         }
     }
 }
@@ -205,6 +208,7 @@ pub fn parse_preferences(text: &str) -> Preferences {
             }
             "autosave" => prefs.autosave = parse_bool(value, prefs.autosave),
             "reduce_motion" => prefs.reduce_motion = parse_bool(value, prefs.reduce_motion),
+            "show_grid" => prefs.show_grid = parse_bool(value, prefs.show_grid),
             "page_size" => {
                 if let Some(size) = PageSize::parse(value) {
                     prefs.page_setup.size = size;
@@ -252,10 +256,11 @@ pub fn serialize_preferences(prefs: &Preferences) -> String {
     let setup = prefs.page_setup.sanitized();
     let margins = setup.margins;
     let mut out = format!(
-        "theme={}\nzoom={zoom}\nautosave={}\nreduce_motion={}\npage_size={}\norientation={}\nmargin_top={}\nmargin_right={}\nmargin_bottom={}\nmargin_left={}\n",
+        "theme={}\nzoom={zoom}\nautosave={}\nreduce_motion={}\nshow_grid={}\npage_size={}\norientation={}\nmargin_top={}\nmargin_right={}\nmargin_bottom={}\nmargin_left={}\n",
         prefs.theme.as_str(),
         prefs.autosave,
         prefs.reduce_motion,
+        prefs.show_grid,
         setup.size.as_str(),
         setup.orientation.as_str(),
         margins.top,
@@ -332,6 +337,7 @@ mod tests {
                 },
             },
             reduce_motion: true,
+            show_grid: false,
         };
         save_preferences(&path, &prefs).unwrap();
         assert_eq!(load_preferences(&path), prefs);
@@ -386,6 +392,7 @@ mod tests {
         assert_eq!(legacy.theme, ThemePreference::Dark);
         assert_eq!(legacy.page_setup, PageSetup::default());
         assert!(!legacy.reduce_motion);
+        assert!(legacy.show_grid);
     }
 
     #[test]

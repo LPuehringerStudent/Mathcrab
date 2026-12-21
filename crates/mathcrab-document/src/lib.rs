@@ -299,13 +299,13 @@ impl Worksheet {
         Some(new_id)
     }
 
-    /// Regions in evaluation order.
+    /// Regions in evaluation order: page index first, then geometry.
     pub fn in_reading_order(&self) -> Vec<&Region> {
         let mut v: Vec<&Region> = self.regions.iter().collect();
         v.sort_by(|a, b| {
-            a.pos
-                .y
-                .total_cmp(&b.pos.y)
+            self.region_page(a.id)
+                .cmp(&self.region_page(b.id))
+                .then(a.pos.y.total_cmp(&b.pos.y))
                 .then(a.pos.x.total_cmp(&b.pos.x))
         });
         v
