@@ -1407,7 +1407,6 @@ fn precedence_matrix_pow_base_and_exponent_both_directions() {
         ("bool", Expr::Bool(true)),
         ("string", Expr::String("s".into())),
         ("affine", affine(20.0, "°C")),
-        ("not", not(ident("p"))),
         ("vector", Expr::Vector(vec![num(1.0), num(2.0)])),
         (
             "matrix",
@@ -1437,6 +1436,7 @@ fn precedence_matrix_pow_base_and_exponent_both_directions() {
     // Bases that MUST be parenthesized (precedence < 5).
     let parenthesized_bases = vec![
         ("neg", neg(ident("x"))),
+        ("not", not(ident("p"))),
         ("pow", bin(BinOp::Pow, ident("a"), ident("b"))),
         ("mul", bin(BinOp::Mul, ident("a"), ident("b"))),
         ("div", bin(BinOp::Div, ident("a"), ident("b"))),

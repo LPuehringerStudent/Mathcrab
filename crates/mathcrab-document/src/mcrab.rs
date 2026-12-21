@@ -88,7 +88,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
+use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement, is_valid_identifier};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
@@ -238,7 +238,7 @@ fn index_path(parent: &str, index: usize) -> String {
 }
 
 fn validate_identifier(name: &str, path: &str) -> Result<(), McrabError> {
-    if mathcrab_core::is_valid_identifier(name) {
+    if is_valid_identifier(name) {
         Ok(())
     } else {
         Err(validation(

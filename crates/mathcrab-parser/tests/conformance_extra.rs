@@ -1281,7 +1281,7 @@ fn affine_unary_minus_folding_and_negative_values() {
 
 #[test]
 fn standalone_affine_symbols_parse_as_ident_and_non_affine_units_multiply() {
-    for unit in ["°C", "degC", "°F", "degF"] {
+    for unit in ["°C", "degC", "℃", "°F", "degF", "℉"] {
         assert_eval(unit, ident(unit));
     }
 

@@ -793,7 +793,7 @@ fn rejects_unknown_fields_and_reserved_tags_with_paths() {
 
 #[test]
 fn validates_identifiers_and_ast_shapes() {
-    for invalid_name in ["", "1x", "a-b", "a b", "$x", "x.y"] {
+    for invalid_name in ["", "1x", "a-b", "a b", "$x", "x.y", "α β"] {
         let mut doc = minimal_doc();
         doc["regions"] = json!([{
             "id": 0,
@@ -2048,4 +2048,39 @@ fn round_trips_unicode_and_greek_identifiers() {
     let serialized = to_mcrab_string(&worksheet).expect("Greek identifiers must serialize cleanly");
     let decoded = from_mcrab_str(&serialized).expect("Greek identifiers must deserialize cleanly");
     assert_eq!(decoded, worksheet);
+}
+
+#[test]
+fn unicode_identifiers_round_trip_like_parser_and_core() {
+    let mut worksheet = Worksheet::new("unicode");
+    worksheet.add(
+        Position { x: 1.0, y: 2.0 },
+        RegionKind::Math(Statement::Define {
+            name: "π₂".into(),
+            expr: Expr::Ident("α_1".into()),
+        }),
+    );
+    worksheet.add(
+        Position { x: 3.0, y: 4.0 },
+        RegionKind::Math(Statement::DefineFunction {
+            name: "φ".into(),
+            params: vec!["β".into()],
+            body: Expr::Call {
+                name: "sin".into(),
+                args: vec![Expr::Ident("β".into())],
+            },
+        }),
+    );
+    worksheet.add(
+        Position { x: 5.0, y: 6.0 },
+        RegionKind::Math(Statement::Define {
+            name: "t℃".into(),
+            expr: Expr::Ident("t℉".into()),
+        }),
+    );
+    let text = to_mcrab_string(&worksheet).unwrap();
+    let loaded = from_mcrab_str(&text).unwrap();
+    assert_eq!(loaded, worksheet);
+    let reparsed = from_mcrab_str(&to_mcrab_string(&loaded).unwrap()).unwrap();
+    assert_eq!(reparsed, worksheet);
 }

@@ -79,12 +79,20 @@ impl RenderText for Statement {
     }
 }
 
+pub(crate) fn format_number(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
 fn render_expr(expr: &Expr) -> String {
     match expr {
-        Expr::Number(n) => n.to_string(),
+        Expr::Number(n) => format_number(*n),
         Expr::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
         Expr::String(text) => format!("{text:?}"),
-        Expr::AffineQuantity { value, unit } => format!("{value} {unit}"),
+        Expr::AffineQuantity { value, unit } => format!("{} {unit}", format_number(*value)),
         Expr::Ident(s) => s.clone(),
         Expr::Neg(e) => format!("-{}", render_expr(e)),
         Expr::Not(e) => format!("!{}", render_expr(e)),
@@ -247,6 +255,58 @@ mod tests {
             data: vec![Expr::Number(1.0)],
         };
         assert_eq!(to_text(&malformed), "[1]");
+    }
+
+    #[test]
+    fn negative_zero_numbers_render_without_minus_sign() {
+        assert_eq!(to_text(&Expr::Number(-0.0)), "0");
+        assert_eq!(
+            to_text(&Expr::AffineQuantity {
+                value: -0.0,
+                unit: "°C".into(),
+            }),
+            "0 °C"
+        );
+        let laid = layout(&Expr::Number(-0.0), &LayoutStyle::default());
+        match laid {
+            LayoutBox::Text(text) => assert_eq!(text.text, "0"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+        let affine = layout(
+            &Expr::AffineQuantity {
+                value: -0.0,
+                unit: "°C".into(),
+            },
+            &LayoutStyle::default(),
+        );
+        match affine {
+            LayoutBox::Text(text) => assert_eq!(text.text, "0 °C"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        // Rich 2-D app layout path must canonicalize negative zero too.
+        let rich = layout_with_options(
+            &Expr::AffineQuantity {
+                value: -0.0,
+                unit: "°C".into(),
+            },
+            &LayoutStyle::default(),
+            &DeterministicShaper::default(),
+            layout::LayoutOptions::default(),
+        );
+        match rich {
+            LayoutBox::Row(row) => {
+                let LayoutBox::Text(number) = &row.children[0] else {
+                    panic!("expected number text, got {:?}", row.children[0]);
+                };
+                assert_eq!(number.text, "0");
+                let LayoutBox::Text(unit) = &row.children[2] else {
+                    panic!("expected unit text, got {:?}", row.children[2]);
+                };
+                assert_eq!(unit.text, "°C");
+            }
+            other => panic!("expected Rich Row for affine, got {other:?}"),
+        }
     }
 
     #[test]

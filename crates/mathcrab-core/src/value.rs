@@ -286,7 +286,7 @@ impl RangeValue {
                 len,
             });
         }
-        let raw = finite_component(self.start + index as f64 * self.step)?;
+        let raw = finite_component(range_element_raw(self, index, len))?;
         if self.dim.is_dimensionless() {
             Number::real(raw).map(Value::Number)
         } else {
@@ -304,24 +304,46 @@ fn finite_component(value: f64) -> Result<f64, ValueError> {
     }
 }
 
+/// True when this range uses Mathcad's `RngValInterpolate` endpoint-exact
+/// interpolation instead of a direct `start + i * step` walk.
+fn range_uses_interpolation(start: f64, step: f64, end: f64, len: usize) -> bool {
+    if len <= 1 || step.floor() == step {
+        return false;
+    }
+    let intervals = (len - 1) as f64;
+    let direct_last = start + intervals * step;
+    // Mathcad uses the signed span here, so descending ranges stay direct.
+    (direct_last - end).abs() <= (end - start) * 5e-12
+}
+
+fn range_element_raw(range: &RangeValue, index: usize, len: usize) -> f64 {
+    if range_uses_interpolation(range.start, range.step, range.end, len) {
+        let intervals = (len - 1) as f64;
+        let i = index as f64;
+        (range.start * (intervals - i) + range.end * i) / intervals
+    } else {
+        range.start + index as f64 * range.step
+    }
+}
+
 fn range_count(start: f64, step: f64, end: f64) -> Result<usize, ValueError> {
     let steps = (end - start) / step;
     if !steps.is_finite() {
         return Err(ValueError::NonFiniteResult);
     }
-    let tolerance = steps.abs() * 1e-12 + 1e-12;
-    let count_f = (steps + tolerance).floor() + 1.0;
-    if !count_f.is_finite() || count_f < 1.0 {
+    // Mathcad RngVal.IncrRange: int(1.00000000001 * (last - first) / incr).
+    let num_f = (1.000_000_000_01 * steps).trunc();
+    if num_f < 0.0 {
         return Err(ValueError::InvalidRange(
             "range does not contain any elements".into(),
         ));
     }
-    if count_f > MAX_RANGE_LEN as f64 {
+    if num_f >= MAX_RANGE_LEN as f64 {
         return Err(ValueError::RangeTooLong {
             limit: MAX_RANGE_LEN,
         });
     }
-    Ok(count_f as usize)
+    Ok(num_f as usize + 1)
 }
 
 /// Named or anonymous user function value with a lexical capture snapshot.
@@ -812,7 +834,8 @@ fn convert_number_to_scale(number: Number, scale: UnitScale) -> Option<Number> {
 
 fn format_range(range: &RangeValue, opts: &FormatOptions) -> String {
     let mut start = range.start;
-    let next_raw = range.start + range.step;
+    let len = range.len();
+    let next_raw = range_element_raw(range, usize::from(len > 1), len);
     let mut next = next_raw;
     let mut end = range.end;
     let mut suffix: Option<String> = None;

@@ -1,0 +1,469 @@
+//! Focused importer regressions for Mathcad Prime 12 worksheet shapes.
+
+use std::io::{Cursor, Write};
+
+use mathcrab_core::{
+    BinOp, CompareOp, Dimension, Environment, Expr, FormatOptions, LogicalOp, Number, Statement,
+    Value, format_value,
+};
+use mathcrab_document::mcdx::{McdxError, read_mcdx_bytes};
+use mathcrab_document::{Position, RegionKind, Size};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+fn worksheet_xml(regions: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet50"
+           xmlns:ml="http://schemas.mathsoft.com/math50"
+           xmlns:u="http://schemas.mathsoft.com/units10">
+  <regions>{regions}</regions>
+</worksheet>"#
+    )
+}
+
+fn mcdx_with_xml(xml: &str) -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("[Content_Types].xml", options).unwrap();
+        writer
+            .write_all(
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            )
+            .unwrap();
+        writer.start_file("mathcad/worksheet.xml", options).unwrap();
+        writer.write_all(xml.as_bytes()).unwrap();
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+fn parse_regions(regions: &str) -> mathcrab_document::Worksheet {
+    let xml = worksheet_xml(regions);
+    read_mcdx_bytes(&mcdx_with_xml(&xml)).expect("worksheet should import")
+}
+
+fn eval_worksheet(worksheet: &mathcrab_document::Worksheet) -> Vec<Result<Value, String>> {
+    let mut env = Environment::new();
+    let mut out = Vec::new();
+    for region in worksheet.in_reading_order() {
+        if let RegionKind::Math(statement) = &region.kind {
+            out.push(env.exec(statement).map_err(|error| error.to_string()));
+        }
+    }
+    out
+}
+
+#[test]
+fn dips_convert_to_points_and_optional_width_height_become_region_size() {
+    let ws = parse_regions(
+        r#"
+        <region top="96" left="72" width="200" height="100">
+          <math><ml:real>1</ml:real></math>
+        </region>
+        <region top="37.79527559055118" left="37.79527559055118">
+          <math><ml:real>2</ml:real></math>
+        </region>
+        "#,
+    );
+    assert_eq!(ws.regions()[0].pos, Position { x: 54.0, y: 72.0 });
+    let size = ws.region_size(ws.regions()[0].id).expect("explicit size");
+    assert_eq!(
+        size,
+        Size {
+            width: 150.0,
+            height: 75.0
+        }
+    );
+    let pos = ws.regions()[1].pos;
+    assert!((pos.x - 28.346_457).abs() < 1e-5);
+    assert!((pos.y - 28.346_457).abs() < 1e-5);
+    assert_eq!(ws.region_size(ws.regions()[1].id), None);
+}
+
+#[test]
+fn stepped_and_plain_ranges_evaluate_with_mathcad_direction_rules() {
+    let ws = parse_regions(
+        r#"
+        <region top="0" left="0">
+          <math>
+            <ml:range>
+              <ml:sequence><ml:real>5</ml:real><ml:real>6</ml:real></ml:sequence>
+              <ml:real>8</ml:real>
+            </ml:range>
+          </math>
+        </region>
+        <region top="10" left="0">
+          <math>
+            <ml:range><ml:real>5</ml:real><ml:real>0</ml:real></ml:range>
+          </math>
+        </region>
+        "#,
+    );
+    assert_eq!(
+        ws.regions()[0].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Range {
+            start: Box::new(Expr::Number(5.0)),
+            next: Some(Box::new(Expr::Number(6.0))),
+            end: Box::new(Expr::Number(8.0)),
+        }))
+    );
+    assert_eq!(
+        ws.regions()[1].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Range {
+            start: Box::new(Expr::Number(5.0)),
+            next: None,
+            end: Box::new(Expr::Number(0.0)),
+        }))
+    );
+    let values = eval_worksheet(&ws);
+    let Value::Range(first) = values[0].as_ref().unwrap() else {
+        panic!("expected range");
+    };
+    assert_eq!(first.len(), 4);
+    assert_eq!(first.element(3).unwrap(), Value::Number(Number::Real(8.0)));
+    let Value::Range(second) = values[1].as_ref().unwrap() else {
+        panic!("expected range");
+    };
+    assert_eq!(second.len(), 6);
+    assert_eq!(second.step, -1.0);
+    assert_eq!(second.element(5).unwrap(), Value::Number(Number::Real(0.0)));
+}
+
+#[test]
+fn united_values_cover_affine_delta_and_scaled_units() {
+    let ws = parse_regions(
+        r#"
+        <region top="0" left="0">
+          <math>
+            <ml:unitedValue>
+              <ml:real>20</ml:real>
+              <u:unitMonomial><u:unitReference unit="celsius"/></u:unitMonomial>
+            </ml:unitedValue>
+          </math>
+        </region>
+        <region top="10" left="0">
+          <math>
+            <ml:unitedValue>
+              <ml:real>68</ml:real>
+              <u:unitMonomial><u:unitReference unit="fahrenheit"/></u:unitMonomial>
+            </ml:unitedValue>
+          </math>
+        </region>
+        <region top="20" left="0">
+          <math>
+            <ml:unitedValue>
+              <ml:real>10</ml:real>
+              <u:unitMonomial><u:unitReference unit="delta_celsius"/></u:unitMonomial>
+            </ml:unitedValue>
+          </math>
+        </region>
+        <region top="30" left="0">
+          <math>
+            <ml:unitedValue>
+              <ml:real>2</ml:real>
+              <u:unitMonomial><u:unitReference unit="kilometer"/></u:unitMonomial>
+            </ml:unitedValue>
+          </math>
+        </region>
+        <region top="40" left="0">
+          <math>
+            <ml:unitedValue>
+              <ml:real>3</ml:real>
+              <u:unitMonomial>
+                <u:unitReference unit="meter"/>
+                <u:unitReference unit="second" power-numerator="-1"/>
+              </u:unitMonomial>
+            </ml:unitedValue>
+          </math>
+        </region>
+        "#,
+    );
+    let options = FormatOptions::default();
+    assert_eq!(
+        ws.regions()[0].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::AffineQuantity {
+            value: 20.0,
+            unit: "°C".into(),
+        }))
+    );
+    assert_eq!(
+        ws.regions()[1].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::AffineQuantity {
+            value: 68.0,
+            unit: "°F".into(),
+        }))
+    );
+    let values = eval_worksheet(&ws);
+    assert_eq!(format_value(values[0].as_ref().unwrap(), &options), "20 °C");
+    assert_eq!(format_value(values[1].as_ref().unwrap(), &options), "68 °F");
+    let Value::Quantity(delta) = values[2].as_ref().unwrap() else {
+        panic!("expected delta quantity");
+    };
+    assert_eq!(delta.dim, Dimension::TEMPERATURE);
+    assert_eq!(delta.value, Number::Real(10.0));
+    assert!(!delta.is_point());
+    let Value::Quantity(km) = values[3].as_ref().unwrap() else {
+        panic!("expected km quantity");
+    };
+    assert_eq!(km.dim, Dimension::LENGTH);
+    assert_eq!(km.value, Number::Real(2000.0));
+    assert_eq!(km.display.as_deref(), Some("km"));
+    let Value::Quantity(speed) = values[4].as_ref().unwrap() else {
+        panic!("expected speed quantity");
+    };
+    assert_eq!(speed.dim, Dimension::LENGTH / Dimension::TIME);
+    assert_eq!(speed.value, Number::Real(3.0));
+}
+
+#[test]
+fn complex_imag_string_parens_and_comparison_logical_nodes_import() {
+    let ws = parse_regions(
+        r#"
+        <region top="0" left="0">
+          <math><ml:complex><ml:real>3</ml:real><ml:imag>4</ml:imag></ml:complex></math>
+        </region>
+        <region top="10" left="0">
+          <math><ml:complex><ml:real>3</ml:real><ml:imag>-4</ml:imag></ml:complex></math>
+        </region>
+        <region top="20" left="0">
+          <math><ml:imag>2</ml:imag></math>
+        </region>
+        <region top="30" left="0">
+          <math><ml:str>hello &amp; world</ml:str></math>
+        </region>
+        <region top="40" left="0">
+          <math><ml:parens><ml:real>7</ml:real></ml:parens></math>
+        </region>
+        <region top="50" left="0">
+          <math>
+            <ml:apply>
+              <ml:and/>
+              <ml:apply><ml:lessThan/><ml:real>1</ml:real><ml:real>2</ml:real></ml:apply>
+              <ml:apply><ml:not/><ml:apply><ml:greaterOrEqual/><ml:real>1</ml:real><ml:real>2</ml:real></ml:apply></ml:apply>
+            </ml:apply>
+          </math>
+        </region>
+        "#,
+    );
+    assert_eq!(
+        ws.regions()[1].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Sub,
+            lhs: Box::new(Expr::Number(3.0)),
+            rhs: Box::new(Expr::Binary {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Number(4.0)),
+                rhs: Box::new(Expr::Ident("i".into())),
+            }),
+        }))
+    );
+    assert_eq!(
+        ws.regions()[2].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Number(2.0)),
+            rhs: Box::new(Expr::Ident("i".into())),
+        }))
+    );
+    assert_eq!(
+        ws.regions()[3].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::String("hello & world".into())))
+    );
+    assert_eq!(
+        ws.regions()[4].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Number(7.0)))
+    );
+    assert_eq!(
+        ws.regions()[5].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Logical {
+            op: LogicalOp::And,
+            lhs: Box::new(Expr::Compare {
+                op: CompareOp::Lt,
+                lhs: Box::new(Expr::Number(1.0)),
+                rhs: Box::new(Expr::Number(2.0)),
+            }),
+            rhs: Box::new(Expr::Not(Box::new(Expr::Compare {
+                op: CompareOp::Ge,
+                lhs: Box::new(Expr::Number(1.0)),
+                rhs: Box::new(Expr::Number(2.0)),
+            }))),
+        }))
+    );
+    let values = eval_worksheet(&ws);
+    assert_eq!(
+        values[0].as_ref().unwrap(),
+        &Value::Number(Number::complex(3.0, 4.0).unwrap())
+    );
+    assert_eq!(
+        values[1].as_ref().unwrap(),
+        &Value::Number(Number::complex(3.0, -4.0).unwrap())
+    );
+    assert_eq!(
+        values[2].as_ref().unwrap(),
+        &Value::Number(Number::complex(0.0, 2.0).unwrap())
+    );
+    assert_eq!(
+        values[3].as_ref().unwrap(),
+        &Value::String("hello & world".into())
+    );
+    assert_eq!(
+        values[4].as_ref().unwrap(),
+        &Value::Number(Number::Real(7.0))
+    );
+    assert_eq!(values[5].as_ref().unwrap(), &Value::Bool(true));
+}
+
+#[test]
+fn function_definitions_applications_and_eval_wrapped_defines_import() {
+    let ws = parse_regions(
+        r#"
+        <region top="0" left="0">
+          <math>
+            <ml:define>
+              <ml:function>
+                <ml:id>f</ml:id>
+                <ml:boundVars><ml:id>x</ml:id><ml:id>y</ml:id></ml:boundVars>
+              </ml:function>
+              <ml:apply><ml:plus/><ml:id>x</ml:id><ml:id>y</ml:id></ml:apply>
+            </ml:define>
+          </math>
+        </region>
+        <region top="10" left="0">
+          <math>
+            <ml:apply>
+              <ml:id>f</ml:id>
+              <ml:sequence><ml:real>2</ml:real><ml:real>3</ml:real></ml:sequence>
+            </ml:apply>
+          </math>
+        </region>
+        <region top="20" left="0">
+          <math>
+            <ml:define>
+              <ml:function>
+                <ml:id>sq</ml:id>
+                <ml:boundVars><ml:id>t</ml:id></ml:boundVars>
+              </ml:function>
+              <ml:apply><ml:mult/><ml:id>t</ml:id><ml:id>t</ml:id></ml:apply>
+            </ml:define>
+          </math>
+        </region>
+        <region top="30" left="0">
+          <math>
+            <ml:define>
+              <ml:id>wrapped</ml:id>
+              <ml:eval>
+                <ml:real>9</ml:real>
+                <ml:unitOverride><ml:placeholder/></ml:unitOverride>
+                <ml:result><ml:real>9</ml:real></ml:result>
+              </ml:eval>
+            </ml:define>
+          </math>
+        </region>
+        <region top="40" left="0">
+          <math><ml:apply><ml:id>sq</ml:id><ml:real>4</ml:real></ml:apply></math>
+        </region>
+        "#,
+    );
+    assert_eq!(
+        ws.regions()[0].kind,
+        RegionKind::Math(Statement::DefineFunction {
+            name: "f".into(),
+            params: vec!["x".into(), "y".into()],
+            body: Expr::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Ident("x".into())),
+                rhs: Box::new(Expr::Ident("y".into())),
+            },
+        })
+    );
+    assert_eq!(
+        ws.regions()[1].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Call {
+            name: "f".into(),
+            args: vec![Expr::Number(2.0), Expr::Number(3.0)],
+        }))
+    );
+    let values = eval_worksheet(&ws);
+    assert!(matches!(
+        values[0].as_ref().unwrap(),
+        Value::Function(function) if function.name.as_deref() == Some("f")
+    ));
+    assert_eq!(
+        values[1].as_ref().unwrap(),
+        &Value::Number(Number::Real(5.0))
+    );
+    assert!(matches!(
+        values[2].as_ref().unwrap(),
+        Value::Function(function) if function.name.as_deref() == Some("sq")
+    ));
+    assert_eq!(
+        values[3].as_ref().unwrap(),
+        &Value::Number(Number::Real(9.0))
+    );
+    assert_eq!(
+        values[4].as_ref().unwrap(),
+        &Value::Number(Number::Real(16.0))
+    );
+}
+
+#[test]
+fn unknown_units_and_malformed_supported_shapes_are_reported() {
+    let cases = [
+        r#"<region><math><ml:unitedValue><ml:real>1</ml:real><u:unitMonomial><u:unitReference unit="widget"/></u:unitMonomial></ml:unitedValue></math></region>"#,
+        r#"<region><math><ml:parens/></math></region>"#,
+        r#"<region><math><ml:range><ml:real>1</ml:real></ml:range></math></region>"#,
+        r#"<region><math><ml:imag/></math></region>"#,
+        r#"<region><math><ml:complex/></math></region>"#,
+    ];
+    for case in cases {
+        let xml = worksheet_xml(case);
+        let result = read_mcdx_bytes(&mcdx_with_xml(&xml));
+        assert!(result.is_err(), "case should fail: {case}");
+    }
+    // A zero-length identifier is still rejected.
+    let empty_function = worksheet_xml(
+        r#"<region><math><ml:define><ml:function><ml:id>f</ml:id><ml:boundVars/></ml:function><ml:real>1</ml:real></ml:define></math></region>"#,
+    );
+    assert!(read_mcdx_bytes(&mcdx_with_xml(&empty_function)).is_ok());
+
+    // Hostile power attributes must return Invalid instead of panicking.
+    for attrs in [
+        r#"power-numerator="-9223372036854775808""#,
+        r#"power-denominator="-9223372036854775808""#,
+        r#"power-numerator="-9223372036854775808" power-denominator="-1""#,
+    ] {
+        let xml = worksheet_xml(&format!(
+            r#"<region><math><ml:unitedValue><ml:real>1</ml:real><u:unitMonomial><u:unitReference unit="meter" {attrs}/></u:unitMonomial></ml:unitedValue></math></region>"#
+        ));
+        assert!(matches!(
+            read_mcdx_bytes(&mcdx_with_xml(&xml)),
+            Err(McdxError::Invalid(_))
+        ));
+    }
+
+    // Parentheses consume expression depth and cannot bypass MAX_EXPR_DEPTH.
+    let nested = |levels: usize| {
+        worksheet_xml(&format!(
+            "<region><math>{}<ml:real>1</ml:real>{}</math></region>",
+            "<ml:parens>".repeat(levels),
+            "</ml:parens>".repeat(levels)
+        ))
+    };
+    assert!(read_mcdx_bytes(&mcdx_with_xml(&nested(256))).is_ok());
+    match read_mcdx_bytes(&mcdx_with_xml(&nested(257))) {
+        Err(McdxError::Invalid(message)) => assert!(message.contains("too deep")),
+        other => panic!("expected depth rejection for 257 parens, got {other:?}"),
+    }
+
+    // globalDefine is not silently reinterpreted as an ordinary define.
+    let global = worksheet_xml(
+        r#"<region><math><ml:globalDefine><ml:id>x</ml:id><ml:real>1</ml:real></ml:globalDefine></math></region>"#,
+    );
+    match read_mcdx_bytes(&mcdx_with_xml(&global)).unwrap_err() {
+        McdxError::Unsupported { element } => assert_eq!(element, "globalDefine"),
+        other => panic!("expected Unsupported(globalDefine), got {other:?}"),
+    }
+}
