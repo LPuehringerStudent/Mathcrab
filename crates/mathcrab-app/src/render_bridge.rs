@@ -120,6 +120,29 @@ pub enum DrawOp {
     },
 }
 
+impl DrawOp {
+    /// Infer the semantic [`mathcrab_render::TextRole`] for a [`DrawOp::TextRun`],
+    /// returning `None` for non-text draw operations.
+    pub fn text_role(
+        &self,
+        is_unit: Option<&dyn Fn(&str) -> bool>,
+    ) -> Option<mathcrab_render::TextRole> {
+        match self {
+            Self::TextRun {
+                text, italic, bold, ..
+            } => Some(mathcrab_render::TextStyle::infer_role_with(
+                text,
+                mathcrab_render::TextStyle {
+                    italic: *italic,
+                    bold: *bold,
+                },
+                is_unit,
+            )),
+            _ => None,
+        }
+    }
+}
+
 fn finite_or_zero(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }

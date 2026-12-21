@@ -4,11 +4,14 @@
 //! window's `pixels_per_point` only when painting, so high-DPI behaviour and
 //! interaction math share this single model.
 
+use std::collections::HashMap;
+
+use mathcrab_core::FormatOptions;
 use mathcrab_document::Worksheet;
 
 use crate::domain::{
     PageLayout, RegionDisplay, evaluate_worksheet, evaluate_worksheet_with_editor,
-    evaluate_worksheet_with_engine, page_layouts,
+    evaluate_worksheet_with_engine, evaluate_worksheet_with_engine_and_options, page_layouts,
 };
 use crate::recalc::{IncrementalEngine, RegionState};
 use crate::render_bridge::{Point, Rect};
@@ -79,6 +82,27 @@ impl WorksheetView {
         Self {
             pages: page_layouts(&worksheet.pages),
             regions: evaluate_worksheet_with_engine(worksheet, editor, engine),
+        }
+    }
+
+    /// Build a display model from a persistent incremental evaluation engine
+    /// using explicit formatting options and per-region display-unit overrides.
+    pub fn from_worksheet_with_engine_and_options(
+        worksheet: &Worksheet,
+        editor: &EditorSession,
+        engine: &mut IncrementalEngine,
+        opts: &FormatOptions,
+        display_units: &HashMap<u64, String>,
+    ) -> Self {
+        Self {
+            pages: page_layouts(&worksheet.pages),
+            regions: evaluate_worksheet_with_engine_and_options(
+                worksheet,
+                editor,
+                engine,
+                opts,
+                display_units,
+            ),
         }
     }
 
@@ -260,6 +284,24 @@ impl ViewState {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
+    /// Horizontally center a page of `page_width` points inside a canvas
+    /// viewport of `viewport_width` points whenever the scaled page fits in
+    /// the viewport. Preserves manual horizontal pan when zoomed in wider than
+    /// the viewport.
+    pub fn center_horizontally(&mut self, viewport_width: f32, page_width: f32) {
+        if !viewport_width.is_finite()
+            || !page_width.is_finite()
+            || viewport_width <= 0.0
+            || page_width <= 0.0
+        {
+            return;
+        }
+        let scaled_width = page_width * self.zoom;
+        if scaled_width <= viewport_width {
+            self.pan.x = ((viewport_width - scaled_width) * 0.5).max(0.0);
+        }
+    }
 }
 
 /// Canvas interaction state: zoom/pan plus the selected region id.
@@ -426,5 +468,19 @@ mod tests {
             }),
             Some(id)
         );
+    }
+
+    #[test]
+    fn center_horizontally_centers_when_fitting_and_preserves_pan_when_wider() {
+        let mut view = ViewState::default();
+        view.center_horizontally(1280.0, 612.0);
+        assert!((view.pan().x - 334.0).abs() < 1e-4);
+        assert_eq!(view.pan().y, DEFAULT_PAN.y);
+
+        // When zoomed in wider than viewport, manual pan.x is preserved.
+        view.set_zoom(3.0);
+        view.set_pan(Point { x: -120.0, y: 20.0 });
+        view.center_horizontally(1280.0, 612.0);
+        assert_eq!(view.pan().x, -120.0);
     }
 }

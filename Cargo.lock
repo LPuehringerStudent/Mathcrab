@@ -1888,6 +1888,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathcrab-io"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "roxmltree",
+ "zip",
+]
+
+[[package]]
 name = "mathcrab-parser"
 version = "0.1.0"
 dependencies = [
