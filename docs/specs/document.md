@@ -20,9 +20,9 @@
 - `Region { id, pos, kind }` with `RegionKind::Math(Statement)` or
   `RegionKind::Text(String)`. IDs are unique, monotonic, never reused after
   removal; `add` appends in insertion order.
-- Reading order: derived top-to-bottom then left-to-right by geometry, not
-  insertion order, and never persisted. Equal-position ties must be stable per
-  implementation/model contract (`tests` cover reading order).
+- Reading order: page index first, then top-to-bottom and left-to-right by
+  geometry, not insertion order, and never persisted. Equal-position ties must
+  be stable per implementation/model contract (`tests` cover reading order).
 - Equality compares title/pages/settings/metadata/region sizes/pages/regions
   and ignores internal monotonic allocator (recomputed from max ID on load).
 - Mutation API: `regions`, `region(id)`, `replace_region_kind`,

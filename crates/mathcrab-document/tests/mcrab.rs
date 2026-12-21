@@ -1897,7 +1897,7 @@ fn mutated_worksheet_round_trips_canonically() {
     assert!(worksheet.set_region_page(eval_id, 1));
     assert_canonical_round_trip(&worksheet);
 
-    // Move and replace AST content; reading order follows the new geometry.
+    // Move and replace AST content; reading order follows page then geometry.
     assert!(worksheet.move_region(text_id, 10.5, -20.0));
     assert!(worksheet.set_region_position(eval_id, Position { x: 0.0, y: -5.0 }));
     let old_kind = worksheet
@@ -1925,7 +1925,7 @@ fn mutated_worksheet_round_trips_canonically() {
             .iter()
             .map(|region| region.id)
             .collect::<Vec<_>>(),
-        vec![text_id, eval_id, fn_id]
+        vec![text_id, fn_id, eval_id]
     );
     assert_canonical_round_trip(&worksheet);
 
