@@ -1,7 +1,8 @@
 # Architecture
 
 Implementation sequencing and work-package ownership live in [`plan.md`](plan.md);
-design decisions are recorded as RFCs in [`rfcs/`](rfcs/README.md).
+design decisions are recorded as RFCs in [`rfcs/`](rfcs/README.md); visual identity and
+bundled assets are tracked in [`assets.md`](assets.md).
 
 ```
             ┌──────────────┐

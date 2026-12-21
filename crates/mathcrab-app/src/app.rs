@@ -61,6 +61,7 @@
 //!   structural transaction); new blank documents, newly added pages and PDF
 //!   export always use the persisted setup.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,6 +73,7 @@ use eframe::egui::{
 use mathcrab_document::Size as DocSize;
 use mathcrab_render::LayoutStyle;
 
+use crate::branding::{self, SPLASH_PNG, SPLASH_TEXT_STRIP};
 use crate::document_history::{
     DocumentHistory, DocumentSnapshot, HistoryEntry, StructuralTransaction,
 };
@@ -88,6 +90,7 @@ use crate::editor::Template;
 use crate::export::{
     PageSelection, export_pdf_from_regions_with_setup, export_pdf_to_path_with_setup,
 };
+use crate::icons::{Icon, IconRaster, rasterize};
 use crate::layout_map::MathGeometry;
 use crate::page_setup::{MAX_MARGIN_PT, PageOrientation, PageSetup, PageSize};
 use crate::prefs::{
@@ -172,6 +175,15 @@ struct ResizeDrag {
 
 /// Default egui animation duration when reduced motion is disabled.
 const DEFAULT_ANIMATION_TIME: f32 = 0.2;
+/// Font family for UI chrome (Inter first, then egui's defaults as fallback).
+/// The worksheet canvas keeps the proportional family.
+const UI_FONT_FAMILY: &str = "mathcrab-ui";
+/// Logical edge length of toolbar and menu icons, in points.
+const ICON_PT: f32 = 16.0;
+/// Seconds the startup splash stays fully visible.
+const SPLASH_HOLD_S: f64 = 1.4;
+/// Seconds the startup splash fades out (skipped with reduce motion).
+const SPLASH_FADE_S: f64 = 0.3;
 
 /// Resize and draft state for the display preferences dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +225,11 @@ pub struct MathcrabApp {
     page_setup_dialog: Option<PageSetup>,
     display_dialog: Option<DisplaySettingsDraft>,
     shortcuts_dialog_open: bool,
+    about_dialog_open: bool,
     dialog_focus_pending: bool,
+    art: Art,
+    splash: Splash,
+    fonts_installed: bool,
     last_applied_theme: Option<ThemePreference>,
     last_applied_reduce_motion: Option<bool>,
     focus_is_canvas: bool,
@@ -225,6 +241,25 @@ impl MathcrabApp {
     /// Construct the application using default OS preferences and recovery paths.
     pub fn new(options: StartupOptions) -> Self {
         Self::with_paths(options, default_preferences_path(), default_autosave_dir())
+    }
+
+    /// Show the startup splash over the first frames (the desktop binary does;
+    /// headless tests do not, so it never covers their first clicks). Any
+    /// click or key press dismisses it early.
+    #[must_use]
+    pub fn with_splash(mut self) -> Self {
+        self.splash = Splash::Pending;
+        self
+    }
+
+    /// Whether the startup splash is currently shown or about to be.
+    pub fn splash_visible(&self) -> bool {
+        !matches!(self.splash, Splash::Off)
+    }
+
+    /// Whether the About dialog is open.
+    pub fn about_dialog_open(&self) -> bool {
+        self.about_dialog_open
     }
 
     /// Construct the application with an explicit (or disabled) preferences path.
@@ -284,7 +319,11 @@ impl MathcrabApp {
             page_setup_dialog: None,
             display_dialog: None,
             shortcuts_dialog_open: false,
+            about_dialog_open: false,
             dialog_focus_pending: false,
+            art: Art::default(),
+            splash: Splash::Off,
+            fonts_installed: false,
             last_applied_theme: None,
             last_applied_reduce_motion: None,
             focus_is_canvas: true,
@@ -474,6 +513,7 @@ impl MathcrabApp {
         self.page_setup_dialog = Some(self.preferences.page_setup.sanitized());
         self.display_dialog = None;
         self.shortcuts_dialog_open = false;
+        self.about_dialog_open = false;
         self.dialog_focus_pending = true;
     }
 
@@ -486,6 +526,7 @@ impl MathcrabApp {
         });
         self.page_setup_dialog = None;
         self.shortcuts_dialog_open = false;
+        self.about_dialog_open = false;
         self.dialog_focus_pending = true;
     }
 
@@ -493,8 +534,17 @@ impl MathcrabApp {
     pub fn open_shortcuts_dialog(&mut self) {
         self.finish_editing();
         self.shortcuts_dialog_open = true;
+        self.about_dialog_open = false;
         self.page_setup_dialog = None;
         self.display_dialog = None;
+        self.dialog_focus_pending = true;
+    }
+
+    /// Open the About dialog (artwork, version, licence).
+    pub fn open_about_dialog(&mut self) {
+        self.finish_editing();
+        self.close_dialogs();
+        self.about_dialog_open = true;
         self.dialog_focus_pending = true;
     }
 
@@ -503,6 +553,7 @@ impl MathcrabApp {
         self.page_setup_dialog = None;
         self.display_dialog = None;
         self.shortcuts_dialog_open = false;
+        self.about_dialog_open = false;
         self.dialog_focus_pending = false;
     }
 
@@ -525,6 +576,7 @@ impl MathcrabApp {
         self.page_setup_dialog.is_some()
             || self.display_dialog.is_some()
             || self.shortcuts_dialog_open
+            || self.about_dialog_open
     }
 
     /// Active placement tool, if waiting for a canvas click.
@@ -1475,6 +1527,10 @@ impl MathcrabApp {
     /// Render one frame of the application.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if !self.fonts_installed {
+            install_ui_font(&ctx);
+            self.fonts_installed = true;
+        }
         self.apply_theme(&ctx);
         self.apply_display_preferences(&ctx);
         let now_ms = SystemTime::now()
@@ -1500,6 +1556,7 @@ impl MathcrabApp {
         let mut page_setup_clicked = false;
         let mut display_clicked = false;
         let mut shortcuts_clicked = false;
+        let mut about_clicked = false;
         let mut undo_clicked = false;
         let mut redo_clicked = false;
         let mut duplicate_clicked = false;
@@ -1529,39 +1586,47 @@ impl MathcrabApp {
         let recent_files = self.preferences.recent_files.clone();
         let recovery_first = self.recovery_pending.first().cloned();
         let recovery_count = self.recovery_pending.len();
+        let icon_color = ui.visuals().text_color();
+        let icon_textures: HashMap<Icon, egui::load::SizedTexture> = Icon::ALL
+            .iter()
+            .map(|&icon| (icon, self.art.icon(&ctx, icon, icon_color)))
+            .collect();
+        let img = |icon: Icon| egui::Image::from_texture(icon_textures[&icon]);
+        let icon_button =
+            |icon: Icon, text: &str| egui::Button::image_and_text(img(icon), text.to_owned());
 
         egui::Panel::top("mathcrab_toolbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button("Open…")
+                    .add(icon_button(Icon::FileOpen, "Open…"))
                     .on_hover_text("Open a .mcrab worksheet (Ctrl/Cmd+O); files can also be dropped on the window")
                     .clicked()
                 {
                     open_clicked = true;
                 }
                 if ui
-                    .button("New")
+                    .add(icon_button(Icon::FileNew, "New"))
                     .on_hover_text("Create a blank worksheet using the current page setup (Ctrl/Cmd+N)")
                     .clicked()
                 {
                     new_clicked = true;
                 }
                 if ui
-                    .button("Save")
+                    .add(icon_button(Icon::Save, "Save"))
                     .on_hover_text("Save the worksheet (Ctrl/Cmd+S)")
                     .clicked()
                 {
                     save_clicked = true;
                 }
                 if ui
-                    .button("Save As…")
+                    .add(icon_button(Icon::SaveAs, "Save As…"))
                     .on_hover_text("Save to a new .mcrab path (Shift+Ctrl/Cmd+S)")
                     .clicked()
                 {
                     save_as_clicked = true;
                 }
                 if ui
-                    .button("Export PDF…")
+                    .add(icon_button(Icon::ExportPdf, "Export PDF…"))
                     .on_hover_text("Export all pages to vector PDF using page setup (Shift+Ctrl/Cmd+E)")
                     .clicked()
                 {
@@ -1569,7 +1634,7 @@ impl MathcrabApp {
                 }
                 ui.menu_button("PDF", |ui| {
                     if ui
-                        .button("Export all pages…")
+                        .add(icon_button(Icon::ExportPdf, "Export all pages…"))
                         .on_hover_text("Export every page to vector PDF (Shift+Ctrl/Cmd+E)")
                         .clicked()
                     {
@@ -1577,7 +1642,7 @@ impl MathcrabApp {
                         ui.close();
                     }
                     if ui
-                        .button("Export current page…")
+                        .add(icon_button(Icon::ExportPdf, "Export current page…"))
                         .on_hover_text("Export only the active page to vector PDF")
                         .clicked()
                     {
@@ -1585,7 +1650,7 @@ impl MathcrabApp {
                         ui.close();
                     }
                     if ui
-                        .button("Print / Open PDF…")
+                        .add(icon_button(Icon::Print, "Print / Open PDF…"))
                         .on_hover_text(
                             "Generate a temporary PDF and print it or open it in the system viewer",
                         )
@@ -1596,7 +1661,7 @@ impl MathcrabApp {
                     }
                 });
                 let recent_label = format!("Recent ({})", recent_files.len());
-                ui.menu_button(recent_label, |ui| {
+                ui.menu_image_text_button(img(Icon::History), recent_label, |ui| {
                     if recent_files.is_empty() {
                         ui.label("No recent files");
                     }
@@ -1617,14 +1682,14 @@ impl MathcrabApp {
                 });
                 ui.separator();
                 if ui
-                    .add_enabled(can_undo, egui::Button::new("Undo"))
+                    .add_enabled(can_undo, icon_button(Icon::Undo, "Undo"))
                     .on_hover_text("Undo the latest edit (Ctrl/Cmd+Z)")
                     .clicked()
                 {
                     undo_clicked = true;
                 }
                 if ui
-                    .add_enabled(can_redo, egui::Button::new("Redo"))
+                    .add_enabled(can_redo, icon_button(Icon::Redo, "Redo"))
                     .on_hover_text("Redo the latest undone edit (Shift+Ctrl/Cmd+Z or Ctrl+Y)")
                     .clicked()
                 {
@@ -1636,7 +1701,16 @@ impl MathcrabApp {
                     let response = ui
                         .add_enabled(
                             !editing,
-                            egui::Button::selectable(selected_tool, tool.label()),
+                            egui::Button::selectable(
+                                selected_tool,
+                                (
+                                    img(match tool {
+                                        RegionTool::Math => Icon::MathRegion,
+                                        RegionTool::Text => Icon::TextRegion,
+                                    }),
+                                    tool.label(),
+                                ),
+                            ),
                         )
                         .on_hover_text(format!(
                             "{} · Ctrl/Cmd+Shift+{}",
@@ -1653,7 +1727,7 @@ impl MathcrabApp {
                 if ui
                     .add_enabled(
                         selected.is_some() && !editing,
-                        egui::Button::new("Duplicate"),
+                        icon_button(Icon::Duplicate, "Duplicate"),
                     )
                     .on_hover_text("Duplicate selected region (Ctrl/Cmd+D)")
                     .clicked()
@@ -1661,7 +1735,7 @@ impl MathcrabApp {
                     duplicate_clicked = true;
                 }
                 if ui
-                    .add_enabled(selected.is_some() && !editing, egui::Button::new("Delete"))
+                    .add_enabled(selected.is_some() && !editing, icon_button(Icon::Delete, "Delete"))
                     .on_hover_text("Delete selected region (Delete or Backspace)")
                     .clicked()
                 {
@@ -1669,7 +1743,7 @@ impl MathcrabApp {
                 }
                 ui.separator();
                 if ui
-                    .add_enabled(current_page > 0, egui::Button::new("Prev page"))
+                    .add_enabled(current_page > 0, icon_button(Icon::PagePrev, "Prev page"))
                     .on_hover_text("Previous page (PageUp)")
                     .clicked()
                 {
@@ -1679,7 +1753,7 @@ impl MathcrabApp {
                 if ui
                     .add_enabled(
                         current_page + 1 < page_count,
-                        egui::Button::new("Next page"),
+                        icon_button(Icon::PageNext, "Next page"),
                     )
                     .on_hover_text("Next page (PageDown)")
                     .clicked()
@@ -1687,21 +1761,21 @@ impl MathcrabApp {
                     next_page_clicked = true;
                 }
                 if ui
-                    .button("Add page")
+                    .add(icon_button(Icon::PageAdd, "Add page"))
                     .on_hover_text("Add a page using the current page setup after the active page")
                     .clicked()
                 {
                     add_page_clicked = true;
                 }
                 if ui
-                    .add_enabled(page_count > 1, egui::Button::new("Remove page"))
+                    .add_enabled(page_count > 1, icon_button(Icon::PageRemove, "Remove page"))
                     .on_hover_text("Remove the active page, keeping at least one page")
                     .clicked()
                 {
                     remove_page_clicked = true;
                 }
                 if ui
-                    .button("Page setup…")
+                    .add(icon_button(Icon::PageSetup, "Page setup…"))
                     .on_hover_text(format!(
                         "Page size, orientation and margins (Ctrl/Cmd+Shift+P) · current: {page_setup_summary}"
                     ))
@@ -1711,7 +1785,7 @@ impl MathcrabApp {
                 }
                 ui.separator();
                 if ui
-                    .button("Zoom −")
+                    .add(icon_button(Icon::ZoomOut, "Zoom −"))
                     .on_hover_text("Zoom out (Ctrl/Cmd+Minus)")
                     .clicked()
                 {
@@ -1725,7 +1799,7 @@ impl MathcrabApp {
                     zoom_reset = true;
                 }
                 if ui
-                    .button("Zoom +")
+                    .add(icon_button(Icon::ZoomIn, "Zoom +"))
                     .on_hover_text("Zoom in (Ctrl/Cmd+Plus)")
                     .clicked()
                 {
@@ -1733,34 +1807,42 @@ impl MathcrabApp {
                 }
                 ui.separator();
                 if ui
-                    .button(&theme_label)
+                    .add(icon_button(Icon::Theme, &theme_label))
                     .on_hover_text("Cycle appearance theme: System, Light, Dark")
                     .clicked()
                 {
                     theme_clicked = true;
                 }
                 if ui
-                    .button("Display…")
+                    .add(icon_button(Icon::Preferences, "Display…"))
                     .on_hover_text("Theme and reduce-motion preferences (Ctrl/Cmd+,)")
                     .clicked()
                 {
                     display_clicked = true;
                 }
-                ui.menu_button("Help", |ui| {
+                ui.menu_image_text_button(img(Icon::Help), "Help", |ui| {
                     if ui
-                        .button("Keyboard shortcuts…")
+                        .add(icon_button(Icon::Keyboard, "Keyboard shortcuts…"))
                         .on_hover_text("Show all keyboard shortcuts (F1)")
                         .clicked()
                     {
                         shortcuts_clicked = true;
                         ui.close();
                     }
-                    if ui.button("Page setup…").clicked() {
+                    if ui.add(icon_button(Icon::PageSetup, "Page setup…")).clicked() {
                         page_setup_clicked = true;
                         ui.close();
                     }
-                    if ui.button("Display preferences…").clicked() {
+                    if ui
+                        .add(icon_button(Icon::Preferences, "Display preferences…"))
+                        .clicked()
+                    {
                         display_clicked = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("About Mathcrab…").clicked() {
+                        about_clicked = true;
                         ui.close();
                     }
                 });
@@ -1872,6 +1954,9 @@ impl MathcrabApp {
         if shortcuts_clicked {
             self.open_shortcuts_dialog();
         }
+        if about_clicked {
+            self.open_about_dialog();
+        }
         if undo_clicked {
             self.perform_undo();
         }
@@ -1908,6 +1993,7 @@ impl MathcrabApp {
         }
         self.sync_sheet_if_needed();
         self.update_window_title(&ctx);
+        self.show_splash(&ctx);
 
         if self.preferences.autosave
             && self.autosave_dir.is_some()
@@ -2037,6 +2123,26 @@ impl MathcrabApp {
             style.visuals.widgets.active.fg_stroke.width =
                 style.visuals.widgets.active.fg_stroke.width.max(1.5);
             style.visuals.selection.stroke = Stroke::new(2.0, palette.focus);
+            // Mathcrab look: warm neutral chrome, brand-orange accent, softer corners.
+            let visuals = &mut style.visuals;
+            visuals.panel_fill = palette.chrome;
+            visuals.window_fill = palette.chrome_raised;
+            visuals.selection.bg_fill = palette.accent_fill;
+            visuals.selection.stroke.color = palette.accent_text;
+            visuals.hyperlink_color = palette.accent_text;
+            visuals.text_cursor.stroke.color = palette.accent_text;
+            visuals.window_corner_radius = egui::CornerRadius::same(12);
+            visuals.menu_corner_radius = egui::CornerRadius::same(8);
+            for widget in [
+                &mut visuals.widgets.noninteractive,
+                &mut visuals.widgets.inactive,
+                &mut visuals.widgets.hovered,
+                &mut visuals.widgets.active,
+                &mut visuals.widgets.open,
+            ] {
+                widget.corner_radius = egui::CornerRadius::same(6);
+            }
+            style.spacing.button_padding = Vec2::new(6.0, 3.0);
         });
         self.last_applied_theme = Some(theme);
         self.last_applied_reduce_motion = Some(reduce_motion);
@@ -2403,6 +2509,7 @@ impl MathcrabApp {
         self.show_page_setup_dialog(ctx);
         self.show_display_dialog(ctx);
         self.show_shortcuts_dialog(ctx);
+        self.show_about_dialog(ctx);
     }
 
     fn show_page_setup_dialog(&mut self, ctx: &egui::Context) {
@@ -2613,6 +2720,141 @@ impl MathcrabApp {
         } else {
             self.dialog_focus_pending = false;
         }
+    }
+
+    fn show_about_dialog(&mut self, ctx: &egui::Context) {
+        if !self.about_dialog_open {
+            return;
+        }
+        let splash = self.art.splash(ctx);
+        let mut close = false;
+        let focus_pending = self.dialog_focus_pending;
+        egui::Modal::new(egui::Id::unique("mathcrab-about-dialog")).show(ctx, |ui| {
+            let width = 560.0;
+            ui.set_max_width(width);
+            if let Some(texture) = splash {
+                ui.add(
+                    egui::Image::from_texture(texture)
+                        .fit_to_exact_size(Vec2::new(width, width * 10.0 / 16.0))
+                        .corner_radius(10),
+                );
+            }
+            ui.add_space(6.0);
+            ui.heading("Mathcrab");
+            ui.label(branding::version_line());
+            ui.label("Live engineering calculations with units, written in Rust.");
+            ui.label(format!("Licence: {}", env!("CARGO_PKG_LICENSE")));
+            ui.hyperlink(env!("CARGO_PKG_REPOSITORY"));
+            ui.separator();
+            let button = ui.button("Close").on_hover_text("Close (Esc)");
+            if focus_pending {
+                button.request_focus();
+            }
+            if button.clicked() {
+                close = true;
+            }
+        });
+        if close {
+            self.close_dialogs();
+        } else {
+            self.dialog_focus_pending = false;
+        }
+    }
+
+    /// Paints the startup splash over everything; it holds, then fades (or
+    /// disappears at once with reduce motion). Clicks and keys dismiss it.
+    fn show_splash(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|input| input.time);
+        let since = match self.splash {
+            Splash::Off => return,
+            Splash::Pending | Splash::Uploaded => None,
+            Splash::Since(since) => Some(since),
+        };
+        let fade = if self.preferences.reduce_motion {
+            0.0
+        } else {
+            SPLASH_FADE_S
+        };
+        let dismissed = ctx.input(|input| {
+            input.pointer.any_pressed()
+                || input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+        });
+        let Some(texture) = self.art.splash(ctx) else {
+            self.splash = Splash::Off;
+            return;
+        };
+        // Start the clock one frame after the upload: decoding the artwork can
+        // take a noticeable moment (especially in debug builds).
+        self.splash = match self.splash {
+            Splash::Pending => Splash::Uploaded,
+            Splash::Uploaded => Splash::Since(now),
+            other => other,
+        };
+        let elapsed = since.map_or(0.0, |since| now - since);
+        if dismissed || elapsed >= SPLASH_HOLD_S + fade {
+            self.splash = Splash::Off;
+            ctx.request_repaint();
+            return;
+        }
+        let opacity = if elapsed <= SPLASH_HOLD_S {
+            1.0
+        } else {
+            (1.0 - (elapsed - SPLASH_HOLD_S) / fade) as f32
+        };
+        let screen = ctx.viewport_rect();
+        let width = (screen.width() * 0.72)
+            .min(screen.height() * 0.72 * 16.0 / 10.0)
+            .min(720.0);
+        let rect =
+            egui::Rect::from_center_size(screen.center(), Vec2::new(width, width * 10.0 / 16.0));
+        egui::Area::new(egui::Id::unique("mathcrab-splash"))
+            .order(egui::Order::Foreground)
+            .constrain(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                // Swallow clicks so they do not reach the worksheet underneath.
+                let _ = ui.allocate_rect(screen, egui::Sense::click());
+                let painter = ui.painter();
+                painter.rect_filled(screen, 0.0, Color32::from_black_alpha(70));
+                painter.add(
+                    egui::Shadow {
+                        offset: [0, 10],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    }
+                    .as_shape(rect, 14),
+                );
+                egui::Image::from_texture(texture)
+                    .corner_radius(14)
+                    .paint_at(ui, rect);
+                let strip_center_y = rect.bottom() - rect.height() * SPLASH_TEXT_STRIP * 0.5;
+                let inset = rect.width() * 0.045;
+                let font = FontId::new(
+                    (rect.height() * 0.032).max(11.0),
+                    egui::FontFamily::Name(UI_FONT_FAMILY.into()),
+                );
+                let ink = Color32::from_white_alpha(225);
+                painter.text(
+                    egui::pos2(rect.left() + inset, strip_center_y),
+                    egui::Align2::LEFT_CENTER,
+                    branding::version_line(),
+                    font.clone(),
+                    ink,
+                );
+                painter.text(
+                    egui::pos2(rect.right() - inset, strip_center_y),
+                    egui::Align2::RIGHT_CENTER,
+                    "Starting…",
+                    font,
+                    ink,
+                );
+            });
+        ctx.request_repaint();
     }
 
     fn update_window_title(&mut self, ctx: &egui::Context) {
@@ -3576,6 +3818,118 @@ fn region_accessibility_description(
     )
 }
 
+/// Registers Inter as the UI chrome font. Text styles (buttons, labels,
+/// headings) use it; painter text on the worksheet canvas does not.
+fn install_ui_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "Inter".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(branding::UI_FONT_TTF)),
+    );
+    let mut chain = vec!["Inter".to_owned()];
+    chain.extend(
+        fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default(),
+    );
+    let family = egui::FontFamily::Name(UI_FONT_FAMILY.into());
+    fonts.families.insert(family.clone(), chain);
+    ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| {
+        for (text_style, font_id) in &mut style.text_styles {
+            if *text_style != egui::TextStyle::Monospace {
+                font_id.family = family.clone();
+            }
+        }
+    });
+}
+
+/// Startup splash state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Splash {
+    Off,
+    /// Requested; the artwork is decoded and uploaded on the next frame.
+    Pending,
+    /// Artwork uploaded; timing starts on the next frame.
+    Uploaded,
+    /// Shown since this `egui` input time (seconds).
+    Since(f64),
+}
+
+/// GPU textures for the bundled art, created lazily and cached per theme
+/// colour and pixel density.
+#[derive(Default)]
+struct Art {
+    icons: HashMap<(Icon, [u8; 4], u32), egui::TextureHandle>,
+    splash: Option<egui::TextureHandle>,
+    splash_failed: bool,
+}
+
+impl std::fmt::Debug for Art {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Art")
+            .field("icon_textures", &self.icons.len())
+            .field("splash_loaded", &self.splash.is_some())
+            .finish()
+    }
+}
+
+impl Art {
+    /// Texture for `icon` with base strokes in `color`, sized [`ICON_PT`].
+    fn icon(
+        &mut self,
+        ctx: &egui::Context,
+        icon: Icon,
+        color: Color32,
+    ) -> egui::load::SizedTexture {
+        let px = (ICON_PT * ctx.pixels_per_point()).round().max(1.0) as u32;
+        let rgba = color.to_srgba_unmultiplied();
+        let handle = self.icons.entry((icon, rgba, px)).or_insert_with(|| {
+            // The bundled set is covered by tests; an empty image keeps the
+            // button usable if a future icon ever fails to parse.
+            let raster = rasterize(icon, px, rgba).unwrap_or_else(|_| IconRaster {
+                size: px,
+                rgba_premultiplied: vec![0; (px * px * 4) as usize],
+            });
+            let image = egui::ColorImage::from_rgba_premultiplied(
+                [px as usize, px as usize],
+                &raster.rgba_premultiplied,
+            );
+            ctx.load_texture(
+                format!("mathcrab-icon-{}-{px}", icon.name()),
+                image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        egui::load::SizedTexture::new(handle.id(), Vec2::splat(ICON_PT))
+    }
+
+    /// Splash artwork texture, decoded on first use.
+    fn splash(&mut self, ctx: &egui::Context) -> Option<egui::load::SizedTexture> {
+        if self.splash.is_none() && !self.splash_failed {
+            match branding::decode_png(SPLASH_PNG) {
+                Ok(image) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width as usize, image.height as usize],
+                        &image.rgba,
+                    );
+                    let options = egui::TextureOptions {
+                        mipmap_mode: Some(egui::TextureFilter::Linear),
+                        ..egui::TextureOptions::LINEAR
+                    };
+                    self.splash = Some(ctx.load_texture("mathcrab-splash", image, options));
+                }
+                Err(_) => self.splash_failed = true,
+            }
+        }
+        self.splash
+            .as_ref()
+            .map(egui::load::SizedTexture::from_handle)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Palette {
     canvas_bg: Color32,
@@ -3596,6 +3950,14 @@ struct Palette {
     focus: Color32,
     status_error: Color32,
     status_success: Color32,
+    /// Panel/toolbar background (warm neutral).
+    chrome: Color32,
+    /// Dialog and menu background.
+    chrome_raised: Color32,
+    /// Background of selected buttons and text selections in the UI.
+    accent_fill: Color32,
+    /// Links and accent text; readable on `chrome` and `accent_fill`.
+    accent_text: Color32,
 }
 
 impl Palette {
@@ -3608,18 +3970,22 @@ impl Palette {
                 ink: Color32::from_rgb(24, 26, 30),
                 stale_ink: Color32::from_rgba_unmultiplied(24, 26, 30, 120),
                 region_border: Color32::from_rgba_unmultiplied(60, 70, 90, 70),
-                selection_fill: Color32::from_rgba_unmultiplied(70, 130, 240, 36),
-                selection_border: Color32::from_rgb(70, 130, 240),
-                editor_selection: Color32::from_rgba_unmultiplied(70, 130, 240, 90),
+                selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 36),
+                selection_border: Color32::from_rgb(242, 107, 29),
+                editor_selection: Color32::from_rgba_unmultiplied(242, 107, 29, 80),
                 error_fill: Color32::from_rgba_unmultiplied(190, 40, 40, 80),
-                caret: Color32::from_rgb(20, 90, 200),
+                caret: Color32::from_rgb(196, 78, 10),
                 result: Color32::from_rgb(30, 100, 180),
                 stale: Color32::from_rgb(170, 110, 20),
                 pending: Color32::from_rgb(110, 90, 170),
                 error: Color32::from_rgb(190, 40, 40),
-                focus: Color32::from_rgb(130, 190, 255),
+                focus: Color32::from_rgb(255, 140, 70),
                 status_error: Color32::from_rgb(255, 150, 150),
                 status_success: Color32::from_rgb(130, 235, 165),
+                chrome: Color32::from_rgb(30, 30, 33),
+                chrome_raised: Color32::from_rgb(38, 38, 42),
+                accent_fill: Color32::from_rgb(110, 50, 15),
+                accent_text: Color32::from_rgb(255, 140, 70),
             }
         } else {
             Self {
@@ -3629,18 +3995,22 @@ impl Palette {
                 ink: Color32::from_rgb(20, 22, 26),
                 stale_ink: Color32::from_rgba_unmultiplied(20, 22, 26, 110),
                 region_border: Color32::from_rgba_unmultiplied(60, 70, 90, 55),
-                selection_fill: Color32::from_rgba_unmultiplied(70, 130, 240, 28),
-                selection_border: Color32::from_rgb(40, 100, 220),
-                editor_selection: Color32::from_rgba_unmultiplied(70, 130, 240, 80),
+                selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 28),
+                selection_border: Color32::from_rgb(217, 86, 15),
+                editor_selection: Color32::from_rgba_unmultiplied(242, 107, 29, 70),
                 error_fill: Color32::from_rgba_unmultiplied(180, 30, 30, 70),
-                caret: Color32::from_rgb(30, 90, 200),
+                caret: Color32::from_rgb(196, 78, 10),
                 result: Color32::from_rgb(20, 90, 170),
                 stale: Color32::from_rgb(160, 100, 20),
                 pending: Color32::from_rgb(100, 80, 160),
                 error: Color32::from_rgb(180, 30, 30),
-                focus: Color32::from_rgb(0, 90, 200),
+                focus: Color32::from_rgb(196, 78, 10),
                 status_error: Color32::from_rgb(175, 30, 30),
                 status_success: Color32::from_rgb(20, 115, 60),
+                chrome: Color32::from_rgb(247, 245, 242),
+                chrome_raised: Color32::from_rgb(252, 251, 249),
+                accent_fill: Color32::from_rgb(252, 222, 200),
+                accent_text: Color32::from_rgb(176, 68, 8),
             }
         }
     }

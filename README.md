@@ -40,7 +40,8 @@ cargo run -p mathcrab-cli -- check --format json examples/worksheets/newton.mcra
 | [`mathcrab-cli`](crates/mathcrab-cli) | `mathcrab` command-line runner/checker |
 | [`mathcrab-app`](crates/mathcrab-app) | Desktop GUI (egui/eframe) |
 
-See [`docs/architecture.md`](docs/architecture.md) for how they fit together.
+See [`docs/architecture.md`](docs/architecture.md) for how they fit together and
+[`docs/assets.md`](docs/assets.md) for the visual identity and asset plan.
 
 ## Building
 
