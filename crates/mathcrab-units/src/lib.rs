@@ -5,6 +5,8 @@
 //! units are a presentation concern. [`lookup_unit`] resolves a unit symbol
 //! (including SI-prefixed metric units) to its SI value and dimension, and
 //! [`Quantity::to_unit`] / [`convert`] handle explicit unit conversion.
+//! [`systems`] provides selectable worksheet unit systems (`SI`, `USCS`, `CGS`,
+//! `None`, and [`CustomUnitSystem`]) via [`canonical_unit_for_dimension`].
 //!
 //! # Temperature units
 //! [`Quantity`] is purely multiplicative (no offset). `°C`/`degC` and
@@ -17,9 +19,13 @@
 use std::fmt;
 use std::ops::{Div, Mul};
 
+pub mod systems;
+
+pub use systems::{BaseUnitSystem, CustomUnitSystem, UnitSystem, canonical_unit_for_dimension};
+
 /// Exponents of the SI base dimensions:
 /// length, mass, time, electric current, temperature, amount of substance, luminous intensity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Dimension(pub [i8; 7]);
 
 impl Dimension {
