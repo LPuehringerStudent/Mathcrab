@@ -2628,6 +2628,18 @@ impl CanonicalWriter {
                 )?;
                 self.out.push('\n');
             }
+            Expr::Derivative { .. }
+            | Expr::PartialDerivative { .. }
+            | Expr::Integral { .. }
+            | Expr::Summation { .. }
+            | Expr::Product { .. }
+            | Expr::Gradient { .. }
+            | Expr::Limit { .. } => {
+                return Err(unsupported_feature(
+                    path,
+                    "calculus AST serialization is not yet supported in .mcrab v0",
+                ));
+            }
             Expr::Call { name, args } => {
                 validate_identifier(name, &child_path(path, "name"))?;
                 self.push_indent(field_indent);

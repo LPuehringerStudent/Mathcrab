@@ -6,7 +6,13 @@ use std::sync::Arc;
 
 use mathcrab_units::{Dimension, Quantity, UnitError, UnitScale, lookup_unit_info};
 
-use crate::ast::{BinOp, Expr, LogicalOp, Statement, is_reserved_name, is_valid_identifier};
+use crate::ast::{
+    BinOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp, Statement,
+    is_reserved_name, is_valid_identifier,
+};
+use crate::calculus::{
+    self, DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_SUM_PRODUCT_ITERATIONS, RealBound,
+};
 pub use crate::error::{EvalError, ValueError};
 use crate::linalg::{self, MatrixNorm};
 use crate::numeric::{
@@ -31,15 +37,24 @@ struct CallFrame {
     params: HashMap<String, Value>,
 }
 
-/// Evaluation context carrying the active function frame and call depth.
+/// Stack-allocated lexical binding for bound calculus variables (`x` in
+/// derivatives/integrals/limits, loop index in summations/products).
+struct LocalBinding<'a> {
+    name: &'a str,
+    value: Value,
+    parent: Option<&'a LocalBinding<'a>>,
+}
+
+/// Evaluation context carrying the active function frame, local bindings, and call depth.
 #[derive(Clone, Copy, Default)]
 struct EvalContext<'a> {
     frame: Option<&'a CallFrame>,
+    local: Option<&'a LocalBinding<'a>>,
     depth: usize,
     vectorized: bool,
 }
 
-impl EvalContext<'_> {
+impl<'a> EvalContext<'a> {
     fn top_level() -> Self {
         Self::default()
     }
@@ -47,6 +62,7 @@ impl EvalContext<'_> {
     fn scalar(&self) -> Self {
         Self {
             frame: self.frame,
+            local: self.local,
             depth: self.depth,
             vectorized: false,
         }
@@ -55,22 +71,43 @@ impl EvalContext<'_> {
     fn vectorized(&self) -> Self {
         Self {
             frame: self.frame,
+            local: self.local,
             depth: self.depth,
             vectorized: true,
+        }
+    }
+
+    fn with_local<'b>(&'b self, binding: &'b LocalBinding<'b>) -> EvalContext<'b> {
+        EvalContext {
+            frame: self.frame,
+            local: Some(binding),
+            depth: self.depth,
+            vectorized: false,
         }
     }
 }
 
 /// Variables defined so far. Worksheets are evaluated top-to-bottom,
 /// left-to-right, so a region only sees definitions above it.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct Environment {
     vars: HashMap<String, Value>,
     origin: i64,
+    tol: f64,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            vars: HashMap::new(),
+            origin: 0,
+            tol: DEFAULT_TOL,
+        }
+    }
 }
 
 impl Environment {
-    /// Create an empty environment.
+    /// Create an empty environment with Mathcad defaults (`ORIGIN = 0`, `TOL = 1e-3`).
     pub fn new() -> Self {
         Self::default()
     }
@@ -96,6 +133,30 @@ impl Environment {
         self
     }
 
+    /// Convergence tolerance used by numerical integration and limit solvers
+    /// (Mathcad `TOL`, default `1e-3`).
+    pub fn tol(&self) -> f64 {
+        self.tol
+    }
+
+    /// Set the convergence tolerance used by subsequent numerical calculus evaluations.
+    ///
+    /// Returns [`ValueError::InvalidArgument`] when `tol` is not finite or outside `(0, 1]`.
+    pub fn set_tol(&mut self, tol: f64) -> Result<(), ValueError> {
+        let tol = calculus::validate_tol(tol)?;
+        self.tol = tol;
+        if let Some(slot) = self.vars.get_mut("TOL") {
+            *slot = Value::Number(Number::Real(self.tol));
+        }
+        Ok(())
+    }
+
+    /// Builder-style convergence tolerance configuration.
+    pub fn with_tol(mut self, tol: f64) -> Result<Self, ValueError> {
+        self.set_tol(tol)?;
+        Ok(self)
+    }
+
     /// Execute a statement. Definitions insert eagerly and return the value.
     pub fn exec(&mut self, stmt: &Statement) -> Result<Value, ValueError> {
         match stmt {
@@ -104,6 +165,9 @@ impl Environment {
                 if name == "ORIGIN" {
                     let origin = origin_from_value(&value)?;
                     self.origin = origin;
+                } else if name == "TOL" {
+                    let tol = tol_from_value(&value)?;
+                    self.tol = tol;
                 }
                 self.vars.insert(name.clone(), value.clone());
                 Ok(value)
@@ -151,6 +215,44 @@ impl Environment {
             Expr::Matrix { rows, cols, data } => self.eval_matrix(*rows, *cols, data, ctx),
             Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end, ctx),
             Expr::Index { target, indices } => self.eval_index(target, indices, ctx),
+            Expr::Derivative { .. }
+            | Expr::PartialDerivative { .. }
+            | Expr::Integral { .. }
+            | Expr::Summation { .. }
+            | Expr::Product { .. }
+            | Expr::Gradient { .. }
+            | Expr::Limit { .. } => self.eval_calculus_expr(expr, ctx),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_calculus_expr(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        match expr {
+            Expr::Derivative { var, order, body }
+            | Expr::PartialDerivative { var, order, body } => {
+                self.eval_derivative(var, order.as_deref(), body, ctx)
+            }
+            Expr::Integral {
+                var,
+                lower,
+                upper,
+                body,
+                algorithm,
+            } => self.eval_integral(var, lower, upper, body, *algorithm, ctx),
+            Expr::Summation { var, bounds, body } => {
+                self.eval_iteration(var, bounds, body, false, ctx)
+            }
+            Expr::Product { var, bounds, body } => {
+                self.eval_iteration(var, bounds, body, true, ctx)
+            }
+            Expr::Gradient { vars, body } => self.eval_gradient(vars, body, ctx),
+            Expr::Limit {
+                var,
+                target,
+                direction,
+                body,
+            } => self.eval_limit(var, target, *direction, body, ctx),
+            _ => unreachable!("eval_calculus_expr called with non-calculus expression"),
         }
     }
 
@@ -161,7 +263,14 @@ impl Environment {
             | Expr::Bool(_)
             | Expr::String(_)
             | Expr::AffineQuantity { .. }
-            | Expr::Ident(_) => self.eval_in(expr, &ctx.scalar()),
+            | Expr::Ident(_)
+            | Expr::Derivative { .. }
+            | Expr::PartialDerivative { .. }
+            | Expr::Integral { .. }
+            | Expr::Summation { .. }
+            | Expr::Product { .. }
+            | Expr::Gradient { .. }
+            | Expr::Limit { .. } => self.eval_in(expr, &ctx.scalar()),
             Expr::Neg(inner) => {
                 let value = self.eval_in(inner, ctx)?;
                 value.checked_neg()
@@ -284,6 +393,17 @@ impl Environment {
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
         let left = self.eval_in(lhs, ctx)?;
+        self.eval_binary_rhs(op, left, rhs, ctx)
+    }
+
+    #[inline(never)]
+    fn eval_binary_rhs(
+        &self,
+        op: BinOp,
+        left: Value,
+        rhs: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
         let right = self.eval_in(rhs, ctx)?;
         apply_binary_op(op, &left, &right)
     }
@@ -327,16 +447,26 @@ impl Environment {
             && let Ok(origin) = origin_from_value(&value)
         {
             self.origin = origin;
+        } else if name == "TOL"
+            && let Ok(tol) = tol_from_value(&value)
+        {
+            self.tol = tol;
         }
         self.vars.insert(name, value);
     }
 
     fn lookup_ident(&self, name: &str, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        if let Some(value) = lookup_local(name, ctx) {
+            return Ok(value);
+        }
         if let Some(value) = lookup_scoped(name, ctx) {
             return Ok(value);
         }
         if name == "ORIGIN" {
             return Number::real(self.origin as f64).map(Value::Number);
+        }
+        if name == "TOL" {
+            return Number::real(self.tol).map(Value::Number);
         }
         if ctx.frame.is_none()
             && let Some(value) = self.vars.get(name)
@@ -671,10 +801,261 @@ impl Environment {
         let body = Arc::clone(&function.body);
         let inner = EvalContext {
             frame: Some(&frame),
+            local: None,
             depth: ctx.depth + 1,
             vectorized: false,
         };
         self.eval_in(&body, &inner)
+    }
+
+    #[inline(never)]
+    fn eval_real_bound(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Result<RealBound, ValueError> {
+        match expr {
+            Expr::Number(x) if x.is_infinite() => {
+                if x.is_sign_positive() {
+                    return Ok(RealBound::PosInfinity);
+                }
+                return Ok(RealBound::NegInfinity);
+            }
+            Expr::Neg(inner) => match inner.as_ref() {
+                Expr::Number(x) if x.is_infinite() => {
+                    return Ok(if x.is_sign_positive() {
+                        RealBound::NegInfinity
+                    } else {
+                        RealBound::PosInfinity
+                    });
+                }
+                Expr::Ident(name) if matches!(name.as_str(), "∞" | "infinity") => {
+                    return Ok(RealBound::NegInfinity);
+                }
+                _ => {}
+            },
+            Expr::Ident(name) if matches!(name.as_str(), "∞" | "infinity") => {
+                return Ok(RealBound::PosInfinity);
+            }
+            _ => {}
+        }
+        let val = self.eval_in(expr, &ctx.scalar())?;
+        RealBound::from_value(&val)
+    }
+
+    #[inline(never)]
+    fn eval_derivative(
+        &self,
+        var: &str,
+        order_expr: Option<&Expr>,
+        body: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let scalar_ctx = ctx.scalar();
+        let order = match order_expr {
+            Some(expr) => {
+                let ord_val = self.eval_in(expr, &scalar_ctx)?;
+                if let Some(sentinel) = sentinel_single(&ord_val) {
+                    return Ok(sentinel);
+                }
+                calculus::validate_derivative_order(&ord_val)?
+            }
+            None => 1,
+        };
+        let point = self.lookup_ident(var, &scalar_ctx)?;
+        if let Some(sentinel) = sentinel_single(&point) {
+            return Ok(sentinel);
+        }
+        calculus::numeric_derivative(&point, order, |sample_val| {
+            let binding = LocalBinding {
+                name: var,
+                value: sample_val,
+                parent: scalar_ctx.local,
+            };
+            let inner = scalar_ctx.with_local(&binding);
+            self.eval_in(body, &inner)
+        })
+    }
+
+    #[inline(never)]
+    fn eval_integral(
+        &self,
+        var: &str,
+        lower_expr: &Expr,
+        upper_expr: &Expr,
+        body: &Expr,
+        algorithm: IntegralAlgorithm,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let scalar_ctx = ctx.scalar();
+        let lower = self.eval_real_bound(lower_expr, &scalar_ctx)?;
+        let upper = self.eval_real_bound(upper_expr, &scalar_ctx)?;
+        calculus::numeric_integral(lower, upper, self.tol, algorithm, |sample_val| {
+            let binding = LocalBinding {
+                name: var,
+                value: sample_val,
+                parent: scalar_ctx.local,
+            };
+            let inner = scalar_ctx.with_local(&binding);
+            self.eval_in(body, &inner)
+        })
+    }
+
+    #[inline(never)]
+    fn eval_iteration(
+        &self,
+        var: &str,
+        bounds: &IterationBounds,
+        body: &Expr,
+        is_product: bool,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let scalar_ctx = ctx.scalar();
+        let mut acc: Option<Value> = None;
+
+        let mut step_value = |iter_val: Value| -> Result<Option<Value>, ValueError> {
+            let binding = LocalBinding {
+                name: var,
+                value: iter_val,
+                parent: scalar_ctx.local,
+            };
+            let inner = scalar_ctx.with_local(&binding);
+            let term = self.eval_in(body, &inner)?;
+            if let Some(sentinel) = sentinel_single(&term) {
+                return Ok(Some(sentinel));
+            }
+            acc = Some(match acc.take() {
+                None => term,
+                Some(prev) => {
+                    if is_product {
+                        prev.checked_mul(&term)?
+                    } else {
+                        prev.checked_add(&term)?
+                    }
+                }
+            });
+            Ok(None)
+        };
+
+        match bounds {
+            IterationBounds::Bounds { lower, upper } => {
+                let lo_val = self.eval_in(lower, &scalar_ctx)?;
+                let hi_val = self.eval_in(upper, &scalar_ctx)?;
+                if let Some(sentinel) = sentinel_many([&lo_val, &hi_val]) {
+                    return Ok(sentinel);
+                }
+                let lo = integer_bound(&lo_val, "lower bound")?;
+                let hi = integer_bound(&hi_val, "upper bound")?;
+                if lo > hi {
+                    return Ok(Value::Number(Number::Real(if is_product {
+                        1.0
+                    } else {
+                        0.0
+                    })));
+                }
+                let count = hi.checked_sub(lo).and_then(|d| d.checked_add(1)).ok_or(
+                    ValueError::RangeTooLong {
+                        limit: MAX_SUM_PRODUCT_ITERATIONS,
+                    },
+                )?;
+                if count as usize > MAX_SUM_PRODUCT_ITERATIONS {
+                    return Err(ValueError::RangeTooLong {
+                        limit: MAX_SUM_PRODUCT_ITERATIONS,
+                    });
+                }
+                for k in lo..=hi {
+                    if let Some(sentinel) = step_value(Value::Number(Number::Real(k as f64)))? {
+                        return Ok(sentinel);
+                    }
+                }
+            }
+            IterationBounds::Range(range_expr) => {
+                let source = self.eval_in(range_expr, &scalar_ctx)?;
+                if let Some(sentinel) = sentinel_single(&source) {
+                    return Ok(sentinel);
+                }
+                match source {
+                    Value::Range(range) => {
+                        if range.len() > MAX_SUM_PRODUCT_ITERATIONS {
+                            return Err(ValueError::RangeTooLong {
+                                limit: MAX_SUM_PRODUCT_ITERATIONS,
+                            });
+                        }
+                        for idx in 0..range.len() {
+                            let elem = range.element(idx)?;
+                            if let Some(sentinel) = step_value(elem)? {
+                                return Ok(sentinel);
+                            }
+                        }
+                    }
+                    Value::Vector(items) => {
+                        if items.len() > MAX_SUM_PRODUCT_ITERATIONS {
+                            return Err(ValueError::RangeTooLong {
+                                limit: MAX_SUM_PRODUCT_ITERATIONS,
+                            });
+                        }
+                        for item in items {
+                            if let Some(sentinel) = step_value(item)? {
+                                return Ok(sentinel);
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(ValueError::TypeMismatch {
+                            expected: "a range or vector",
+                            found: other.kind(),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(acc.unwrap_or(Value::Number(Number::Real(if is_product {
+            1.0
+        } else {
+            0.0
+        }))))
+    }
+
+    #[inline(never)]
+    fn eval_gradient(
+        &self,
+        vars: &[String],
+        body: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        if vars.is_empty() {
+            return Err(ValueError::InvalidArgument(
+                "gradient requires at least one variable".into(),
+            ));
+        }
+        let mut components = Vec::with_capacity(vars.len());
+        for var in vars {
+            let partial = self.eval_derivative(var, None, body, ctx)?;
+            if let Some(sentinel) = sentinel_single(&partial) {
+                return Ok(sentinel);
+            }
+            components.push(partial);
+        }
+        Value::vector(components)
+    }
+
+    #[inline(never)]
+    fn eval_limit(
+        &self,
+        var: &str,
+        target_expr: &Expr,
+        direction: LimitDirection,
+        body: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let scalar_ctx = ctx.scalar();
+        let target = self.eval_real_bound(target_expr, &scalar_ctx)?;
+        calculus::numeric_limit(target, direction, self.tol, |sample_val| {
+            let binding = LocalBinding {
+                name: var,
+                value: sample_val,
+                parent: scalar_ctx.local,
+            };
+            let inner = scalar_ctx.with_local(&binding);
+            self.eval_in(body, &inner)
+        })
     }
 
     #[inline(never)]
@@ -853,6 +1234,15 @@ impl Environment {
             "vector_product" | "vectorproduct" | "sigmaproduct" | "∏" | "op_sigmaproduct" => {
                 builtin_sigma_sum_product(name, args, true)
             }
+            "deriv" | "pderiv" | "derivative" => self.eval_deriv_builtin(name, args, ctx),
+            "integral" | "integrate" => {
+                self.eval_integral_builtin(name, args, IntegralAlgorithm::Auto, ctx)
+            }
+            "romberg" => self.eval_integral_builtin(name, args, IntegralAlgorithm::Romberg, ctx),
+            "limit" => self.eval_limit_builtin(name, args, LimitDirection::TwoSided, ctx),
+            "limitleft" => self.eval_limit_builtin(name, args, LimitDirection::Left, ctx),
+            "limitright" => self.eval_limit_builtin(name, args, LimitDirection::Right, ctx),
+            "gradient" | "grad" => self.eval_gradient_builtin(name, args, ctx),
             _ => {
                 if let Some(kind) = constant_or_unit_kind(original) {
                     Err(ValueError::TypeMismatch {
@@ -898,6 +1288,136 @@ impl Environment {
                 &scalar_ctx,
             )
         })
+    }
+
+    #[inline(never)]
+    fn eval_deriv_builtin(
+        &self,
+        name: &str,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        if !(args.len() == 2 || args.len() == 3) {
+            return Err(wrong_arity(name, "2 or 3", args.len()));
+        }
+        if let Some(sentinel) = sentinel_many(args.iter()) {
+            return Ok(sentinel);
+        }
+        let function = match &args[0] {
+            Value::Function(function) => Arc::clone(function),
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a function",
+                    found: other.kind(),
+                });
+            }
+        };
+        let order = if args.len() == 3 {
+            calculus::validate_derivative_order(&args[2])?
+        } else {
+            1
+        };
+        let scalar_ctx = ctx.scalar();
+        calculus::numeric_derivative(&args[1], order, |sample_val| {
+            self.call_function(name, Arc::clone(&function), vec![sample_val], &scalar_ctx)
+        })
+    }
+
+    #[inline(never)]
+    fn eval_integral_builtin(
+        &self,
+        name: &str,
+        args: &[Value],
+        algorithm: IntegralAlgorithm,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        if args.len() != 3 {
+            return Err(wrong_arity(name, "3", args.len()));
+        }
+        if let Some(sentinel) = sentinel_many(args.iter()) {
+            return Ok(sentinel);
+        }
+        let function = match &args[0] {
+            Value::Function(function) => Arc::clone(function),
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a function",
+                    found: other.kind(),
+                });
+            }
+        };
+        let lower = RealBound::from_value(&args[1])?;
+        let upper = RealBound::from_value(&args[2])?;
+        let scalar_ctx = ctx.scalar();
+        calculus::numeric_integral(lower, upper, self.tol, algorithm, |sample_val| {
+            self.call_function(name, Arc::clone(&function), vec![sample_val], &scalar_ctx)
+        })
+    }
+
+    #[inline(never)]
+    fn eval_limit_builtin(
+        &self,
+        name: &str,
+        args: &[Value],
+        direction: LimitDirection,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        if args.len() != 2 {
+            return Err(wrong_arity(name, "2", args.len()));
+        }
+        if let Some(sentinel) = sentinel_many(args.iter()) {
+            return Ok(sentinel);
+        }
+        let function = match &args[0] {
+            Value::Function(function) => Arc::clone(function),
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a function",
+                    found: other.kind(),
+                });
+            }
+        };
+        let target = RealBound::from_value(&args[1])?;
+        let scalar_ctx = ctx.scalar();
+        calculus::numeric_limit(target, direction, self.tol, |sample_val| {
+            self.call_function(name, Arc::clone(&function), vec![sample_val], &scalar_ctx)
+        })
+    }
+
+    #[inline(never)]
+    fn eval_gradient_builtin(
+        &self,
+        name: &str,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        if args.len() < 2 {
+            return Err(wrong_arity(name, "at least 2", args.len()));
+        }
+        if let Some(sentinel) = sentinel_many(args.iter()) {
+            return Ok(sentinel);
+        }
+        let function = match &args[0] {
+            Value::Function(function) => Arc::clone(function),
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a function",
+                    found: other.kind(),
+                });
+            }
+        };
+        let point = &args[1..];
+        let scalar_ctx = ctx.scalar();
+        let mut components = Vec::with_capacity(point.len());
+        for idx in 0..point.len() {
+            let partial = calculus::numeric_derivative(&point[idx], 1, |sample_val| {
+                let mut call_args = point.to_vec();
+                call_args[idx] = sample_val;
+                self.call_function(name, Arc::clone(&function), call_args, &scalar_ctx)
+            })?;
+            components.push(partial);
+        }
+        Value::vector(components)
     }
 }
 
@@ -1680,18 +2200,62 @@ fn build_call_frame(function: &Arc<FunctionValue>, args: Vec<Value>) -> CallFram
     }
 }
 
-/// Look up a bound name in the active call frame (parameters, captured
-/// snapshot, implicit self-binding) or, at top level, the global map.
+/// Look up a bound name in local calculus bindings, the active call frame
+/// (parameters, captured snapshot, implicit self-binding), or at top level
+/// the global map.
 fn lookup_callable(
     name: &str,
     ctx: &EvalContext<'_>,
     globals: &HashMap<String, Value>,
 ) -> Option<Value> {
+    if let Some(value) = lookup_local(name, ctx) {
+        return Some(value);
+    }
     if ctx.frame.is_some() {
         lookup_scoped(name, ctx)
     } else {
         globals.get(name).cloned()
     }
+}
+
+fn lookup_local(name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
+    let mut current = ctx.local;
+    while let Some(binding) = current {
+        if binding.name == name {
+            return Some(binding.value.clone());
+        }
+        current = binding.parent;
+    }
+    None
+}
+
+fn tol_from_value(value: &Value) -> Result<f64, ValueError> {
+    match value {
+        Value::Number(Number::Real(x)) => calculus::validate_tol(*x),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a real scalar",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn integer_bound(value: &Value, label: &str) -> Result<i64, ValueError> {
+    let raw = match value {
+        Value::Number(Number::Real(x)) => *x,
+        other => {
+            return Err(ValueError::TypeMismatch {
+                expected: "an integer",
+                found: other.kind(),
+            });
+        }
+    };
+    if !raw.is_finite() || raw.fract() != 0.0 || raw < (i64::MIN as f64) || raw >= (i64::MAX as f64)
+    {
+        return Err(ValueError::InvalidArgument(format!(
+            "{label} must be a finite integer"
+        )));
+    }
+    Ok(raw as i64)
 }
 
 fn lookup_scoped(name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
@@ -1714,6 +2278,7 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
         "e" => return Number::real(E).map(Value::Number),
         "γ" => return Number::real(std::f64::consts::EULER_GAMMA).map(Value::Number),
         "Catalan" => return Number::real(0.915_965_594_177_219).map(Value::Number),
+        "∞" | "infinity" => return Number::real(INFINITE_BOUND_THRESHOLD).map(Value::Number),
         "i" | "j" => return Number::complex(0.0, 1.0).map(Value::Number),
         "ℤ" => return Ok(Value::String("the integers".into())),
         "ℝ" => return Ok(Value::String("the real numbers".into())),
@@ -1738,7 +2303,9 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
 
 fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {
     match name {
-        "pi" | "π" | "e" | "γ" | "Catalan" | "i" | "j" => Some(ValueKind::Number),
+        "pi" | "π" | "e" | "γ" | "Catalan" | "∞" | "infinity" | "i" | "j" => {
+            Some(ValueKind::Number)
+        }
         "ℤ" | "ℝ" | "ℚ" | "ℂ" => Some(ValueKind::String),
         _ => lookup_unit_info(name).map(|info| {
             if info.dim.is_dimensionless() {
