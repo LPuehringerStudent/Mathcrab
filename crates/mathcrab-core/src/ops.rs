@@ -578,7 +578,7 @@ pub(crate) fn compare_values(op: CompareOp, lhs: &Value, rhs: &Value) -> Result<
                 }
                 (Value::Bool(_), b) => return Err(type_mismatch("a boolean", b.kind())),
                 (Value::String(_), b) => return Err(type_mismatch("a string", b.kind())),
-                (a, b) if !is_numeric(a) => return Err(type_mismatch("a scalar value", b.kind())),
+                (a, _) if !is_numeric(a) => return Err(type_mismatch("a scalar value", a.kind())),
                 (_, b) => return Err(type_mismatch("a number or quantity", b.kind())),
             };
             Ok(Value::Bool(if op == CompareOp::Eq {
