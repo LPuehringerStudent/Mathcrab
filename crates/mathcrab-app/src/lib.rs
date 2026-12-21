@@ -35,6 +35,7 @@ pub mod platform;
 pub mod prefs;
 pub mod recalc;
 pub mod render_bridge;
+pub mod ribbon_model;
 pub mod scheduler;
 pub mod session;
 pub mod startup;
