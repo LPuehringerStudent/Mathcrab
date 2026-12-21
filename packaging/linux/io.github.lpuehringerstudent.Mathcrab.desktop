@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Mathcrab
+GenericName=Engineering Calculation Worksheet
+Comment=Write live engineering calculations with units on a page
+Exec=mathcrab-app %f
+Icon=io.github.lpuehringerstudent.Mathcrab
+Terminal=false
+Categories=Education;Science;Math;Engineering;
+MimeType=application/x-mathcrab-worksheet;
+Keywords=math;calculation;worksheet;units;engineering;
+StartupWMClass=io.github.lpuehringerstudent.Mathcrab
