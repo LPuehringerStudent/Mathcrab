@@ -472,10 +472,10 @@ fn imports_and_runs_synthetic_mcdx() {
     let forced = temp.write("forced.bin", valid_mcdx_fixture());
     let forced_str = utf8_path(&forced);
     let expected_text = concat!(
-        "region 1 (36, 72) → 2\n",
-        "region 3 (10, 150) → 6\n",
-        "region 0 (12, 200) → 8\n",
-        "region 4 (0, 220) → 8 m\n"
+        "region 1 (27, 54) → 2\n",
+        "region 3 (7.5, 112.5) → 6\n",
+        "region 0 (9, 150) → 8\n",
+        "region 4 (0, 165) → 8 m\n"
     );
 
     let out = mathcrab(&["import", path_str]);
@@ -514,10 +514,10 @@ fn imports_and_runs_synthetic_mcdx() {
         stdout_text(&out),
         concat!(
             "{\"ok\":true,\"command\":\"import\",\"source_kind\":\"mcdx\",\"results\":[",
-            "{\"region_id\":1,\"x\":36,\"y\":72,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
-            "{\"region_id\":3,\"x\":10,\"y\":150,\"value\":6,\"dimension\":\"\",\"display\":\"6\"},",
-            "{\"region_id\":0,\"x\":12,\"y\":200,\"value\":8,\"dimension\":\"\",\"display\":\"8\"},",
-            "{\"region_id\":4,\"x\":0,\"y\":220,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
+            "{\"region_id\":1,\"x\":27,\"y\":54,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
+            "{\"region_id\":3,\"x\":7.5,\"y\":112.5,\"value\":6,\"dimension\":\"\",\"display\":\"6\"},",
+            "{\"region_id\":0,\"x\":9,\"y\":150,\"value\":8,\"dimension\":\"\",\"display\":\"8\"},",
+            "{\"region_id\":4,\"x\":0,\"y\":165,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
             "],\"errors\":[]}\n"
         )
     );
@@ -537,7 +537,7 @@ fn mcdx_eval_errors_report_region_locations() {
     let temp = TempDir::new();
     let path = temp.write("error.mcdx", error_mcdx_fixture());
     let path_str = utf8_path(&path);
-    let expected_stderr = "region 0 (20, 10): this variable is undefined: missing\n";
+    let expected_stderr = "region 0 (15, 7.5): this variable is undefined: missing\n";
 
     let out = mathcrab(&["import", path_str]);
     assert_eq!(exit_code(&out), 1);
@@ -550,7 +550,7 @@ fn mcdx_eval_errors_report_region_locations() {
         stdout_text(&out),
         concat!(
             "{\"ok\":false,\"command\":\"import\",\"source_kind\":\"mcdx\",\"results\":[],\"errors\":[",
-            "{\"region_id\":0,\"x\":20,\"y\":10,\"message\":\"this variable is undefined: missing\"}",
+            "{\"region_id\":0,\"x\":15,\"y\":7.5,\"message\":\"this variable is undefined: missing\"}",
             "]}\n"
         )
     );
@@ -1206,10 +1206,10 @@ fn convert_mcdx_to_mcrab_is_canonical_and_runs() {
     );
 
     let expected_run = concat!(
-        "region 1 (36, 72) → 2\n",
-        "region 3 (10, 150) → 6\n",
-        "region 0 (12, 200) → 8\n",
-        "region 4 (0, 220) → 8 m\n"
+        "region 1 (27, 54) → 2\n",
+        "region 3 (7.5, 112.5) → 6\n",
+        "region 0 (9, 150) → 8\n",
+        "region 4 (0, 165) → 8 m\n"
     );
     let out = mathcrab(&["run", input_str]);
     assert_eq!(exit_code(&out), 0);
@@ -1226,10 +1226,10 @@ fn convert_mcdx_to_mcrab_is_canonical_and_runs() {
         stdout_text(&out),
         concat!(
             "{\"ok\":true,\"command\":\"run\",\"source_kind\":\"mcrab\",\"results\":[",
-            "{\"region_id\":1,\"x\":36,\"y\":72,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
-            "{\"region_id\":3,\"x\":10,\"y\":150,\"value\":6,\"dimension\":\"\",\"display\":\"6\"},",
-            "{\"region_id\":0,\"x\":12,\"y\":200,\"value\":8,\"dimension\":\"\",\"display\":\"8\"},",
-            "{\"region_id\":4,\"x\":0,\"y\":220,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
+            "{\"region_id\":1,\"x\":27,\"y\":54,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
+            "{\"region_id\":3,\"x\":7.5,\"y\":112.5,\"value\":6,\"dimension\":\"\",\"display\":\"6\"},",
+            "{\"region_id\":0,\"x\":9,\"y\":150,\"value\":8,\"dimension\":\"\",\"display\":\"8\"},",
+            "{\"region_id\":4,\"x\":0,\"y\":165,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
             "],\"errors\":[]}\n"
         )
     );

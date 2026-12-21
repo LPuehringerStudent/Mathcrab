@@ -2044,9 +2044,9 @@ fn render_bridge_is_deterministic_across_repeated_calls() {
 
 #[test]
 fn view_model_constants_non_finite_sanitization_zoom_edges_and_reset() {
-    assert_eq!(MIN_ZOOM, 0.25);
-    assert_eq!(MAX_ZOOM, 4.0);
-    assert_eq!(DEFAULT_ZOOM, 1.0);
+    assert_eq!(MIN_ZOOM, 0.125);
+    assert_eq!(MAX_ZOOM, 8.0);
+    assert_eq!(DEFAULT_ZOOM, 1.3);
     assert_eq!(DEFAULT_PAN, Point { x: 40.0, y: 40.0 });
 
     let mut view = ViewState::new(
@@ -2296,7 +2296,7 @@ fn page_setup_constants_tokens_display_summary_and_epsilon_matching() {
     assert_eq!(LETTER_HEIGHT_PT, 792.0);
     assert_eq!(A4_WIDTH_PT, 595.276);
     assert_eq!(A4_HEIGHT_PT, 841.89);
-    assert_eq!(DEFAULT_MARGIN_PT, 36.0);
+    assert_eq!(DEFAULT_MARGIN_PT, 72.0);
     assert_eq!(MAX_MARGIN_PT, 144.0);
     assert_eq!(MIN_CONTENT_WIDTH_PT, 72.0);
     assert_eq!(MIN_CONTENT_HEIGHT_PT, 72.0);
@@ -2424,7 +2424,7 @@ fn page_setup_apply_to_worksheet_pages_preserves_regions_and_handles_empty_pages
 #[test]
 fn prefs_constants_theme_tokens_boolean_aliases_comments_and_zoom_bounds() {
     assert_eq!(PREFERENCES_FILE, "preferences.conf");
-    assert_eq!(MAX_RECENT_FILES, 10);
+    assert_eq!(MAX_RECENT_FILES, 25);
 
     assert_eq!(
         ThemePreference::parse(" SYSTEM "),

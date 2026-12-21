@@ -841,6 +841,40 @@ fn precedence_matrix_add_both_sides() {
     }
     assert_eq!(texts(&rhs_neg), vec!["a", "+", "(", "−", "b", ")"]);
 
+    // Ranges bind looser than addition, so a range operand must be wrapped.
+    for (label, expr, expect_lhs_paren, expect_rhs_paren) in [
+        (
+            "lhs range",
+            bin(BinOp::Add, sample_rng.clone(), ident("a")),
+            true,
+            false,
+        ),
+        (
+            "rhs range",
+            bin(BinOp::Add, ident("a"), sample_rng.clone()),
+            false,
+            true,
+        ),
+    ] {
+        let laid = layout(&expr, &style);
+        assert_invariants(&laid);
+        match &laid {
+            LayoutBox::Row(r) => {
+                assert_eq!(
+                    is_paren_row(&r.children[0]),
+                    expect_lhs_paren,
+                    "{label} lhs"
+                );
+                assert_eq!(
+                    is_paren_row(&r.children[2]),
+                    expect_rhs_paren,
+                    "{label} rhs"
+                );
+            }
+            other => panic!("{label}: expected Row, got {other:?}"),
+        }
+    }
+
     // Must NOT parenthesize: left-hand negation, Add/Sub/Mul/Div/Pow/Call/sqrt/prec-1 fallbacks.
     let no_wrap_cases: Vec<(&str, Expr, bool, bool)> = vec![
         (
@@ -944,12 +978,6 @@ fn precedence_matrix_add_both_sides() {
         (
             "rhs logical",
             bin(BinOp::Add, ident("a"), sample_log),
-            false,
-            false,
-        ),
-        (
-            "rhs range",
-            bin(BinOp::Add, ident("a"), sample_rng),
             false,
             false,
         ),
@@ -1061,8 +1089,8 @@ fn precedence_matrix_sub_both_sides() {
         ),
         (
             "lhs range",
-            bin(BinOp::Sub, sample_rng, ident("a")),
-            false,
+            bin(BinOp::Sub, sample_rng.clone(), ident("a")),
+            true,
             false,
         ),
         (
@@ -1709,44 +1737,45 @@ fn radical_geometry_all_four_index_size_quadrants_and_nesting() {
     let style = LayoutStyle::new(10.0);
     // At fs = 10:
     // nominal_sign = 7.0, gap = 1.5, rule = 0.6, clearance = 1.5 => radicand_top = 2.1.
-    // index padding = 0.05 * 10 = 0.5.
+    // Mathcad places an nth-root index left of the radical sign: reserved left
+    // width = index width + nominal sign width.
     let rad = make_box(10.0, 10.0, 8.0);
 
-    // Quadrant 1: narrow (iw + 0.5 <= 7.0) and short (ih <= 2.1) -> nominal sign, no top_extra.
+    // Quadrant 1: narrow (iw = 3.0) and short (ih = 2.0 <= 2.1) -> 10.0 left reservation, no top_extra.
     let q1 = layout_radical(rad.clone(), Some(make_box(3.0, 2.0, 1.5)), &style);
     assert_invariants(&q1);
     match &q1 {
-        LayoutBox::Radical(r) => assert_close(r.sign_width.0, 7.0, 1e-5),
+        LayoutBox::Radical(r) => assert_close(r.sign_width.0, 10.0, 1e-5),
         other => panic!("expected Radical, got {other:?}"),
     }
-    assert_metrics(&q1, 18.5, 12.1, 10.1);
+    assert_metrics(&q1, 21.5, 12.1, 10.1);
 
-    // Quadrant 2: wide (iw + 0.5 = 10.5 > 7.0) and short (ih = 1.8 <= 2.1) -> wider sign, no top_extra.
+    // Quadrant 2: wide (iw = 10.0) and short (ih = 1.8 <= 2.1) -> 17.0 left reservation, no top_extra.
     let q2 = layout_radical(rad.clone(), Some(make_box(10.0, 1.8, 1.0)), &style);
     assert_invariants(&q2);
     match &q2 {
-        LayoutBox::Radical(r) => assert_close(r.sign_width.0, 10.5, 1e-5),
+        LayoutBox::Radical(r) => assert_close(r.sign_width.0, 17.0, 1e-5),
         other => panic!("expected Radical, got {other:?}"),
     }
-    assert_metrics(&q2, 22.0, 12.1, 10.1);
+    assert_metrics(&q2, 28.5, 12.1, 10.1);
 
-    // Quadrant 3: narrow (iw + 0.5 = 4.5 <= 7.0) and tall (ih = 6.1 > 2.1 -> top_extra = 4.0).
+    // Quadrant 3: narrow (iw = 4.0) and tall (ih = 6.1 > 2.1 -> top_extra = 4.0).
     let q3 = layout_radical(rad.clone(), Some(make_box(4.0, 6.1, 5.0)), &style);
     assert_invariants(&q3);
     match &q3 {
-        LayoutBox::Radical(r) => assert_close(r.sign_width.0, 7.0, 1e-5),
+        LayoutBox::Radical(r) => assert_close(r.sign_width.0, 11.0, 1e-5),
         other => panic!("expected Radical, got {other:?}"),
     }
-    assert_metrics(&q3, 18.5, 16.1, 14.1);
+    assert_metrics(&q3, 22.5, 16.1, 14.1);
 
-    // Quadrant 4: wide (iw + 0.5 = 9.5 > 7.0) and tall (ih = 5.1 > 2.1 -> top_extra = 3.0).
+    // Quadrant 4: wide (iw = 9.0) and tall (ih = 5.1 > 2.1 -> top_extra = 3.0).
     let q4 = layout_radical(rad, Some(make_box(9.0, 5.1, 4.0)), &style);
     assert_invariants(&q4);
     match &q4 {
-        LayoutBox::Radical(r) => assert_close(r.sign_width.0, 9.5, 1e-5),
+        LayoutBox::Radical(r) => assert_close(r.sign_width.0, 16.0, 1e-5),
         other => panic!("expected Radical, got {other:?}"),
     }
-    assert_metrics(&q4, 21.0, 15.1, 13.1);
+    assert_metrics(&q4, 27.5, 15.1, 13.1);
 
     // Nested radicals: sqrt(sqrt(x)) at fs=10.
     // Inner: w = 7.0 + 1.5 + 6.0 = 14.5; h = 2.1 + 10.0 = 12.1; b = 2.1 + 8.0 = 10.1.

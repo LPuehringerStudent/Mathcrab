@@ -256,7 +256,7 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
     assert_eq!(saved.page_setup.size, PageSize::A4);
     assert_eq!(saved.page_setup.orientation, PageOrientation::Landscape);
     assert_eq!(saved.page_setup.margins.top, 48.0);
-    assert_eq!(saved.page_setup.margins.left, 36.0);
+    assert_eq!(saved.page_setup.margins.left, 72.0);
 
     // Existing source document pages are untouched and remain clean.
     let original_pages = harness.state().document().worksheet.pages.clone();

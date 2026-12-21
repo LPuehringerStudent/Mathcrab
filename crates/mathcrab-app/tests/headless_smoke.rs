@@ -89,7 +89,10 @@ fn opens_fixture_renders_regions_and_interacts_headless() {
     assert!(zoom_after > zoom_before);
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
     harness.run();
-    assert!((harness.state().view_model().view.zoom() - 1.0).abs() < 1e-4);
+    assert!(
+        (harness.state().view_model().view.zoom() - mathcrab_app::view_model::DEFAULT_ZOOM).abs()
+            < 1e-4
+    );
 
     // Primary-button drag on empty canvas pans the page.
     let pan_before = harness.state().view_model().view.pan();
