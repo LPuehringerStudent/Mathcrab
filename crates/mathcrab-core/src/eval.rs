@@ -2419,7 +2419,7 @@ fn builtin_log(args: &[Value]) -> Result<Value, ValueError> {
     let base = if let Some(base_arg) = args.get(1) {
         match base_arg {
             Value::Number(Number::Real(b)) => {
-                if *b < 1e-15 || *b == 1.0 {
+                if !b.is_finite() || *b <= 0.0 || *b == 1.0 {
                     return Err(ValueError::InvalidArgument("Invalid base".into()));
                 }
                 Some(*b)
@@ -2825,6 +2825,37 @@ fn builtin_round_places(args: &[Value]) -> Result<Value, ValueError> {
     apply_round_places(number, places).map(Value::Number)
 }
 
+fn round_multiple_magnitude(value: &Value) -> Result<Value, ValueError> {
+    match value {
+        Value::Number(Number::Real(x)) => {
+            if *x == 0.0 {
+                return Err(ValueError::DivisionByZero);
+            }
+            Number::real(x.abs()).map(Value::Number)
+        }
+        Value::Number(Number::Complex(_)) => Err(ValueError::TypeMismatch {
+            expected: "a real number",
+            found: ValueKind::Number,
+        }),
+        Value::Quantity(q) => match q.value {
+            Number::Real(x) => {
+                if x == 0.0 {
+                    return Err(ValueError::DivisionByZero);
+                }
+                Value::quantity(Number::real(x.abs())?, q.dim, q.display.clone())
+            }
+            Number::Complex(_) => Err(ValueError::TypeMismatch {
+                expected: "a real quantity",
+                found: ValueKind::Quantity,
+            }),
+        },
+        other => Err(ValueError::TypeMismatch {
+            expected: "a real number or quantity",
+            found: other.kind(),
+        }),
+    }
+}
+
 fn builtin_multiple_round(
     name: &str,
     args: &[Value],
@@ -2833,11 +2864,10 @@ fn builtin_multiple_round(
     if args.len() != 2 {
         return Err(wrong_arity(name, "2", args.len()));
     }
-    let multiple = &args[1];
-    if matches!(multiple, Value::Number(Number::Real(x)) if *x == 0.0) {
-        return Err(ValueError::DivisionByZero);
-    }
-    let quotient = args[0].checked_div(multiple)?;
+    // Reference `Efi.Core::{Ceil,Floor,Round,Trunc}` validate that the second
+    // argument is real and apply it through its absolute magnitude.
+    let multiple = round_multiple_magnitude(&args[1])?;
+    let quotient = args[0].checked_div(&multiple)?;
     let rounded = match quotient {
         Value::Number(number) => Value::Number(apply_round_mode(number, mode)?),
         Value::Quantity(q) => {
@@ -2851,7 +2881,7 @@ fn builtin_multiple_round(
             });
         }
     };
-    rounded.checked_mul(multiple)
+    rounded.checked_mul(&multiple)
 }
 
 fn builtin_sign(name: &str, args: &[Value]) -> Result<Value, ValueError> {

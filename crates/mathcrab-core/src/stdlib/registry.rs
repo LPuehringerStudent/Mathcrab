@@ -14,6 +14,8 @@ pub enum FunctionCategory {
     Hyperbolic,
     /// Complex-number functions.
     Complex,
+    /// Derivatives, integrals, limits, and gradients.
+    Calculus,
     /// Rounding and truncation functions.
     Rounding,
     /// Logarithmic functions.
@@ -55,6 +57,7 @@ impl FunctionCategory {
             Self::Trig => "Trigonometric",
             Self::Hyperbolic => "Hyperbolic",
             Self::Complex => "Complex",
+            Self::Calculus => "Calculus",
             Self::Rounding => "Rounding",
             Self::Logarithm => "Logarithmic",
             Self::Exponential => "Exponential",
@@ -128,8 +131,8 @@ pub fn function_doc(name: &str) -> Option<&'static FunctionDoc> {
 }
 
 use FunctionCategory::{
-    Arithmetic, Array, Bessel, Complex, Exponential, Finance, Hyperbolic, Logarithm, Logic, Lookup,
-    Matrix, Operator, Piecewise, Rounding, Special, String, Trig, Type, Vector,
+    Arithmetic, Array, Bessel, Calculus, Complex, Exponential, Finance, Hyperbolic, Logarithm,
+    Logic, Lookup, Matrix, Operator, Piecewise, Rounding, Special, String, Trig, Type, Vector,
 };
 
 const FUNCTION_DOCS: &[FunctionDoc] = &[
@@ -247,6 +250,32 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "polar(r, theta)",
         "Complex number from magnitude and angle.",
     ),
+    FunctionDoc::new(
+        "conj_op",
+        Complex,
+        "conj(z)",
+        "Complex conjugate operator alias.",
+    ),
+    FunctionDoc::new(
+        "op_conjugate",
+        Complex,
+        "conj(z)",
+        "Complex conjugate operator alias.",
+    ),
+    FunctionDoc::new("x̄", Complex, "conj(z)", "Complex conjugate operator alias."),
+    FunctionDoc::new(
+        "op_polar",
+        Complex,
+        "polar(r, theta)",
+        "Polar complex constructor operator alias.",
+    ),
+    FunctionDoc::new(
+        "∠",
+        Complex,
+        "polar(r, theta)",
+        "Polar complex constructor operator alias.",
+    ),
+    FunctionDoc::new("phi", Piecewise, "phi(x)", "Alias of Heaviside."),
     // Rounding, signs, piecewise
     FunctionDoc::new(
         "ceil",
@@ -351,6 +380,73 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "cbrt(x)",
         "Real or principal cube root.",
     ),
+    // Calculus
+    FunctionDoc::new(
+        "deriv",
+        Calculus,
+        "deriv(f, x, [n])",
+        "Numerical derivative of f at x.",
+    ),
+    FunctionDoc::new(
+        "pderiv",
+        Calculus,
+        "pderiv(f, x, [n])",
+        "Numerical partial derivative of f at x.",
+    ),
+    FunctionDoc::new(
+        "derivative",
+        Calculus,
+        "derivative(f, x, [n])",
+        "Numerical derivative of f at x.",
+    ),
+    FunctionDoc::new(
+        "integral",
+        Calculus,
+        "integral(f, a, b)",
+        "Numerical definite integral of f over [a, b].",
+    ),
+    FunctionDoc::new(
+        "integrate",
+        Calculus,
+        "integrate(f, a, b)",
+        "Numerical definite integral of f over [a, b].",
+    ),
+    FunctionDoc::new(
+        "romberg",
+        Calculus,
+        "romberg(f, a, b)",
+        "Romberg numerical definite integral of f over [a, b].",
+    ),
+    FunctionDoc::new(
+        "limit",
+        Calculus,
+        "limit(f, x)",
+        "Two-sided numerical limit of f at x.",
+    ),
+    FunctionDoc::new(
+        "limitleft",
+        Calculus,
+        "limitleft(f, x)",
+        "Left-sided numerical limit of f at x.",
+    ),
+    FunctionDoc::new(
+        "limitright",
+        Calculus,
+        "limitright(f, x)",
+        "Right-sided numerical limit of f at x.",
+    ),
+    FunctionDoc::new(
+        "gradient",
+        Calculus,
+        "gradient(f, x, ...)",
+        "Numerical gradient of f at a point.",
+    ),
+    FunctionDoc::new(
+        "grad",
+        Calculus,
+        "grad(f, x, ...)",
+        "Numerical gradient of f at a point.",
+    ),
     // Special
     FunctionDoc::new("erf", Special, "erf(x)", "Error function of a real scalar."),
     FunctionDoc::new(
@@ -381,6 +477,12 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "lnGamma",
         Special,
         "lnGamma(z)",
+        "Natural logarithm of the gamma function.",
+    ),
+    FunctionDoc::new(
+        "lnγ",
+        Special,
+        "lnγ(z)",
         "Natural logarithm of the gamma function.",
     ),
     FunctionDoc::new("Psi", Special, "Psi(x)", "Digamma function psi(x)."),
@@ -930,6 +1032,150 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
     FunctionDoc::new("matcol", Matrix, "matcol(M, j)", "Extract a matrix column."),
     FunctionDoc::new("col", Matrix, "col(M, j)", "Extract a matrix column."),
     FunctionDoc::new("column", Matrix, "column(M, j)", "Extract a matrix column."),
+    FunctionDoc::new(
+        "matrix_transpose",
+        Matrix,
+        "matrix_transpose(M)",
+        "Matrix transpose alias.",
+    ),
+    FunctionDoc::new(
+        "transpose_op",
+        Matrix,
+        "transpose(M)",
+        "Matrix transpose operator alias.",
+    ),
+    FunctionDoc::new(
+        "ᵀ",
+        Matrix,
+        "transpose(M)",
+        "Matrix transpose operator alias.",
+    ),
+    FunctionDoc::new(
+        "row_selector",
+        Matrix,
+        "row(M, i)",
+        "Matrix row selector alias.",
+    ),
+    FunctionDoc::new(
+        "matrix_row",
+        Matrix,
+        "row(M, i)",
+        "Matrix row selector alias.",
+    ),
+    FunctionDoc::new(
+        "matrixrow",
+        Matrix,
+        "row(M, i)",
+        "Matrix row selector alias.",
+    ),
+    FunctionDoc::new(
+        "op_matrow",
+        Matrix,
+        "row(M, i)",
+        "Matrix row selector alias.",
+    ),
+    FunctionDoc::new(
+        "column_selector",
+        Matrix,
+        "col(M, j)",
+        "Matrix column selector alias.",
+    ),
+    FunctionDoc::new(
+        "matrix_column",
+        Matrix,
+        "col(M, j)",
+        "Matrix column selector alias.",
+    ),
+    FunctionDoc::new(
+        "matrixcol",
+        Matrix,
+        "col(M, j)",
+        "Matrix column selector alias.",
+    ),
+    FunctionDoc::new(
+        "op_matcol",
+        Matrix,
+        "col(M, j)",
+        "Matrix column selector alias.",
+    ),
+    FunctionDoc::new(
+        "matrix_inverse",
+        Matrix,
+        "inverse(M)",
+        "Matrix inverse alias.",
+    ),
+    FunctionDoc::new(
+        "m_inv",
+        Matrix,
+        "inverse(M)",
+        "Matrix inverse operator alias.",
+    ),
+    FunctionDoc::new(
+        "op_inverse",
+        Matrix,
+        "inverse(M)",
+        "Matrix inverse operator alias.",
+    ),
+    FunctionDoc::new(
+        "op_det",
+        Matrix,
+        "det(M)",
+        "Matrix determinant operator alias.",
+    ),
+    FunctionDoc::new(
+        "op_cross",
+        Vector,
+        "cross(u, v)",
+        "Vector cross product operator alias.",
+    ),
+    FunctionDoc::new(
+        "×",
+        Vector,
+        "cross(u, v)",
+        "Vector cross product operator alias.",
+    ),
+    FunctionDoc::new(
+        "op_transpose",
+        Matrix,
+        "transpose(M)",
+        "Matrix transpose operator alias.",
+    ),
+    FunctionDoc::new(
+        "op_factorial",
+        Arithmetic,
+        "factor(n)",
+        "Factorial operator alias.",
+    ),
+    FunctionDoc::new("!", Arithmetic, "factor(n)", "Factorial operator alias."),
+    FunctionDoc::new(
+        "op_percent",
+        Arithmetic,
+        "percent(x)",
+        "Percent operator alias.",
+    ),
+    FunctionDoc::new("%", Arithmetic, "percent(x)", "Percent operator alias."),
+    FunctionDoc::new("op_xor", Logic, "xor(a, b)", "Exclusive OR operator alias."),
+    FunctionDoc::new("⊕", Logic, "xor(a, b)", "Exclusive OR operator alias."),
+    FunctionDoc::new(
+        "∈",
+        Logic,
+        "element_of(x, set)",
+        "Set membership operator alias.",
+    ),
+    FunctionDoc::new("∑", Vector, "sigmasum(v)", "Summation operator alias."),
+    FunctionDoc::new(
+        "op_sigmasum",
+        Vector,
+        "sigmasum(v)",
+        "Summation operator alias.",
+    ),
+    FunctionDoc::new("∏", Vector, "sigmaproduct(v)", "Product operator alias."),
+    FunctionDoc::new(
+        "op_sigmaproduct",
+        Vector,
+        "sigmaproduct(v)",
+        "Product operator alias.",
+    ),
     FunctionDoc::new(
         "sort",
         Lookup,
