@@ -8,6 +8,7 @@ use mathcrab_units::{Dimension, Quantity, UnitError, UnitScale, lookup_unit_info
 
 use crate::ast::{BinOp, Expr, LogicalOp, Statement, is_reserved_name, is_valid_identifier};
 pub use crate::error::{EvalError, ValueError};
+use crate::linalg::{self, MatrixNorm};
 use crate::numeric::{
     Number, RoundMode, checked_atan2, checked_rem, checked_round, polar_components, real_sign,
 };
@@ -33,11 +34,28 @@ struct CallFrame {
 struct EvalContext<'a> {
     frame: Option<&'a CallFrame>,
     depth: usize,
+    vectorized: bool,
 }
 
 impl EvalContext<'_> {
     fn top_level() -> Self {
         Self::default()
+    }
+
+    fn scalar(&self) -> Self {
+        Self {
+            frame: self.frame,
+            depth: self.depth,
+            vectorized: false,
+        }
+    }
+
+    fn vectorized(&self) -> Self {
+        Self {
+            frame: self.frame,
+            depth: self.depth,
+            vectorized: true,
+        }
     }
 }
 
@@ -46,6 +64,7 @@ impl EvalContext<'_> {
 #[derive(Debug, Default, Clone)]
 pub struct Environment {
     vars: HashMap<String, Value>,
+    origin: i64,
 }
 
 impl Environment {
@@ -54,11 +73,36 @@ impl Environment {
         Self::default()
     }
 
+    /// Array origin used by indexing, row/column selectors, `submatrix`,
+    /// `csort`/`rsort`, `last`, and lookup functions (Mathcad `ORIGIN`,
+    /// default `0`).
+    pub fn origin(&self) -> i64 {
+        self.origin
+    }
+
+    /// Set the array origin used for subsequent evaluations.
+    pub fn set_origin(&mut self, origin: i64) {
+        self.origin = origin;
+        if let Some(slot) = self.vars.get_mut("ORIGIN") {
+            *slot = Value::Number(Number::Real(self.origin as f64));
+        }
+    }
+
+    /// Builder-style array origin configuration.
+    pub fn with_origin(mut self, origin: i64) -> Self {
+        self.set_origin(origin);
+        self
+    }
+
     /// Execute a statement. Definitions insert eagerly and return the value.
     pub fn exec(&mut self, stmt: &Statement) -> Result<Value, ValueError> {
         match stmt {
             Statement::Define { name, expr } => {
                 let value = self.eval(expr)?;
+                if name == "ORIGIN" {
+                    let origin = origin_from_value(&value)?;
+                    self.origin = origin;
+                }
                 self.vars.insert(name.clone(), value.clone());
                 Ok(value)
             }
@@ -86,6 +130,9 @@ impl Environment {
     }
 
     fn eval_in(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        if ctx.vectorized {
+            return self.eval_vectorized(expr, ctx);
+        }
         match expr {
             Expr::Number(n) => Number::real(*n).map(Value::Number),
             Expr::Bool(flag) => Ok(Value::Bool(*flag)),
@@ -102,6 +149,115 @@ impl Environment {
             Expr::Matrix { rows, cols, data } => self.eval_matrix(*rows, *cols, data, ctx),
             Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end, ctx),
             Expr::Index { target, indices } => self.eval_index(target, indices, ctx),
+        }
+    }
+
+    fn eval_vectorized(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        match expr {
+            Expr::Number(_)
+            | Expr::Bool(_)
+            | Expr::String(_)
+            | Expr::AffineQuantity { .. }
+            | Expr::Ident(_) => self.eval_in(expr, &ctx.scalar()),
+            Expr::Neg(inner) => {
+                let value = self.eval_in(inner, ctx)?;
+                value.checked_neg()
+            }
+            Expr::Not(inner) => {
+                let value = self.eval_in(inner, ctx)?;
+                map_unary_value(&value, logical_not)
+            }
+            Expr::Call { name, args } => self.eval_vectorized_call(name, args, ctx),
+            Expr::Binary { op, lhs, rhs } => {
+                let left = self.eval_in(lhs, ctx)?;
+                let right = self.eval_in(rhs, ctx)?;
+                vectorized_binary(*op, &left, &right)
+            }
+            Expr::Compare { op, lhs, rhs } => {
+                let left = self.eval_in(lhs, ctx)?;
+                let right = self.eval_in(rhs, ctx)?;
+                vectorized_binary_values(&left, &right, |a, b| compare_values(*op, a, b))
+            }
+            Expr::Logical { op, lhs, rhs } => {
+                let left = self.eval_in(lhs, ctx)?;
+                let right = self.eval_in(rhs, ctx)?;
+                vectorized_binary_values(&left, &right, |a, b| match (a, b) {
+                    (Value::Bool(x), Value::Bool(y)) => Ok(Value::Bool(match op {
+                        LogicalOp::And => *x && *y,
+                        LogicalOp::Or => *x || *y,
+                    })),
+                    (Value::Bool(_), other) => Err(ValueError::TypeMismatch {
+                        expected: "a boolean",
+                        found: other.kind(),
+                    }),
+                    (other, _) => Err(ValueError::TypeMismatch {
+                        expected: "a boolean",
+                        found: other.kind(),
+                    }),
+                })
+            }
+            Expr::Vector(elements) => match self.eval_sequence(elements, ctx)? {
+                EvaluatedSequence::Values(values) => Value::vector(values),
+                EvaluatedSequence::Sentinel(sentinel) => Ok(sentinel),
+            },
+            Expr::Matrix { rows, cols, data } => match self.eval_sequence(data, ctx)? {
+                EvaluatedSequence::Values(values) => Value::matrix(*rows, *cols, values),
+                EvaluatedSequence::Sentinel(sentinel) => Ok(sentinel),
+            },
+            Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end, ctx),
+            Expr::Index { target, indices } => self.eval_index(target, indices, ctx),
+        }
+    }
+
+    fn eval_vectorized_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let lowered = name.to_ascii_lowercase();
+        if matches!(
+            lowered.as_str(),
+            "vectorize" | "vectorise" | "→" | "op_vectorize"
+        ) {
+            if args.len() != 1 {
+                return Err(wrong_arity("vectorize", "1", args.len()));
+            }
+            return self.eval_in(&args[0], ctx);
+        }
+        if lowered == "if" {
+            return self.eval_if(args, ctx);
+        }
+        let values = match self.eval_sequence(args, ctx)? {
+            EvaluatedSequence::Values(values) => values,
+            EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
+        };
+        if let Some(bound) = lookup_callable(name, ctx, &self.vars) {
+            let bound = bound_callable(bound)?;
+            return match bound {
+                BoundCallable::Sentinel(sentinel) => Ok(sentinel),
+                BoundCallable::Function(function) => {
+                    if values.iter().any(is_array_value) {
+                        map_over_value_args(&values, |scalar_args| {
+                            self.call_function(
+                                name,
+                                Arc::clone(&function),
+                                scalar_args,
+                                &ctx.scalar(),
+                            )
+                        })
+                    } else {
+                        self.call_function(name, function, values, &ctx.scalar())
+                    }
+                }
+            };
+        }
+        if values.iter().any(is_array_value) {
+            map_over_value_args(&values, |scalar_args| {
+                self.dispatch_builtin(name, &lowered, &scalar_args, ctx)
+            })
+        } else {
+            self.dispatch_builtin(name, &lowered, &values, ctx)
         }
     }
 
@@ -131,7 +287,12 @@ impl Environment {
             BinOp::Sub => left.checked_sub(&right),
             BinOp::Mul => left.checked_mul(&right),
             BinOp::Div => left.checked_div(&right),
-            BinOp::Pow => left.checked_pow(&right),
+            BinOp::Pow => match (&left, &right) {
+                (Value::Matrix(_), Value::Number(Number::Real(x))) if *x == -1.0 => {
+                    left.checked_inverse()
+                }
+                _ => left.checked_pow(&right),
+            },
         }
     }
 
@@ -169,12 +330,21 @@ impl Environment {
 
     /// Bind a value directly (used by hosts and worksheet adapters).
     pub fn define(&mut self, name: impl Into<String>, value: Value) {
-        self.vars.insert(name.into(), value);
+        let name = name.into();
+        if name == "ORIGIN"
+            && let Ok(origin) = origin_from_value(&value)
+        {
+            self.origin = origin;
+        }
+        self.vars.insert(name, value);
     }
 
     fn lookup_ident(&self, name: &str, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
         if let Some(value) = lookup_scoped(name, ctx) {
             return Ok(value);
+        }
+        if name == "ORIGIN" {
+            return Number::real(self.origin as f64).map(Value::Number);
         }
         if ctx.frame.is_none()
             && let Some(value) = self.vars.get(name)
@@ -316,7 +486,7 @@ impl Environment {
                         index_values.len()
                     )));
                 }
-                let index = checked_index(&index_values[0], "index", items.len())?;
+                let index = checked_index(&index_values[0], "index", items.len(), self.origin)?;
                 items
                     .get(index)
                     .cloned()
@@ -330,8 +500,8 @@ impl Environment {
                         index_values.len()
                     )));
                 }
-                let row = checked_index(&index_values[0], "row", matrix.rows)?;
-                let col = checked_index(&index_values[1], "column", matrix.cols)?;
+                let row = checked_index(&index_values[0], "row", matrix.rows, self.origin)?;
+                let col = checked_index(&index_values[1], "column", matrix.cols, self.origin)?;
                 matrix
                     .data
                     .get(row * matrix.cols + col)
@@ -349,7 +519,7 @@ impl Environment {
                         index_values.len()
                     )));
                 }
-                let index = checked_index(&index_values[0], "index", range.len())?;
+                let index = checked_index(&index_values[0], "index", range.len(), self.origin)?;
                 range.element(index)
             }
             other => Err(ValueError::TypeMismatch {
@@ -407,6 +577,15 @@ impl Environment {
         if lowered == "if" {
             return self.eval_if(args, ctx);
         }
+        if matches!(
+            lowered.as_str(),
+            "vectorize" | "vectorise" | "→" | "op_vectorize"
+        ) {
+            if args.len() != 1 {
+                return Err(wrong_arity("vectorize", "1", args.len()));
+            }
+            return self.eval_in(&args[0], &ctx.vectorized());
+        }
         if let Some(bound) = lookup_callable(name, ctx, &self.vars) {
             return self.eval_bound_call(name, bound, args, ctx);
         }
@@ -452,7 +631,7 @@ impl Environment {
             EvaluatedSequence::Values(values) => values,
             EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
         };
-        self.dispatch_builtin(name, lowered, &values)
+        self.dispatch_builtin(name, lowered, &values, ctx)
     }
 
     #[inline(never)]
@@ -480,6 +659,7 @@ impl Environment {
         let inner = EvalContext {
             frame: Some(&frame),
             depth: ctx.depth + 1,
+            vectorized: false,
         };
         self.eval_in(&body, &inner)
     }
@@ -491,6 +671,13 @@ impl Environment {
         let condition = self.eval_in(&args[0], ctx)?;
         if let Some(sentinel) = sentinel_single(&condition) {
             return Ok(sentinel);
+        }
+        if ctx.vectorized
+            && let Some(shape) = array_shape(&condition)
+        {
+            let then_value = self.eval_in(&args[1], ctx)?;
+            let else_value = self.eval_in(&args[2], ctx)?;
+            return vectorized_select(shape, &condition, &then_value, &else_value);
         }
         let flag = match condition {
             Value::Bool(flag) => flag,
@@ -513,6 +700,7 @@ impl Environment {
         original: &str,
         name: &str,
         args: &[Value],
+        ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
         match name {
             "sin" => unary_number(name, args, Number::sin),
@@ -536,9 +724,9 @@ impl Environment {
             "abs" => builtin_abs(args),
             "re" => builtin_re(args),
             "im" => builtin_im(args),
-            "conj" | "conjugate" => builtin_conj(args),
+            "conj" | "conjugate" | "op_conjugate" | "conj_op" | "x̄" => builtin_conj(args),
             "arg" => builtin_arg(args),
-            "polar" => builtin_polar(args),
+            "polar" | "∠" | "op_polar" => builtin_polar(args),
             "to_unit" => builtin_to_unit(args),
             "ceil" => builtin_round(name, args, RoundMode::Ceil),
             "floor" => builtin_round(name, args, RoundMode::Floor),
@@ -546,18 +734,76 @@ impl Environment {
             "trunc" => builtin_round(name, args, RoundMode::Trunc),
             "sign" | "signum" => builtin_sign(name, args),
             "atan2" => builtin_atan2(args),
-            "mod" => builtin_mod(args),
+            "mod" | "modulo" => builtin_mod(args),
             "min" => builtin_minmax(name, args, false),
             "max" => builtin_minmax(name, args, true),
+            "factor" | "factorial" | "fact" | "!" | "op_factorial" => builtin_factorial(args),
+            "percent" | "%" | "op_percent" => builtin_percent(args),
+            "xor" | "⊕" | "op_xor" => builtin_xor(args),
+            "element_of" | "elementof" | "∈" | "is_element_of" => builtin_element_of(args),
             "rows" => builtin_rows(args),
             "cols" => builtin_cols(args),
             "length" => builtin_length(args),
-            "transpose" => builtin_transpose(args),
+            "last" => builtin_last(args, self.origin),
+            "identity" => builtin_identity(args),
+            "diag" => builtin_diag(args),
+            "submatrix" => builtin_submatrix(args, self.origin),
+            "augment" => builtin_augment(args),
+            "stack" => builtin_stack(args),
+            "reverse" => builtin_reverse(args),
+            "matrix" => self.eval_matrix_builtin(args, ctx),
+            "transpose" | "op_transpose" | "matrix_transpose" | "ᵀ" | "transpose_op" => {
+                builtin_transpose(args)
+            }
+            "det" | "determinant" | "op_det" => builtin_determinant(args),
+            "inverse" | "inv" | "matrix_inverse" | "op_inverse" | "m_inv" => builtin_inverse(args),
+            "matrow" | "matrixrow" | "matrix_row" | "row_selector" | "row" | "op_matrow" => {
+                builtin_matrow(args, self.origin)
+            }
+            "matcol" | "matrixcol" | "matrix_column" | "column_selector" | "col" | "column"
+            | "op_matcol" => builtin_matcol(args, self.origin),
+            "tr" | "trace" => builtin_trace(args),
+            "rank" => builtin_rank(args),
+            "rref" => builtin_rref(args),
+            "norm1" => builtin_norm(args, MatrixNorm::One),
+            "norm2" => builtin_norm(args, MatrixNorm::Two),
+            "norme" => builtin_norm(args, MatrixNorm::Euclidean),
+            "normi" => builtin_norm(args, MatrixNorm::Infinity),
+            "cond1" => builtin_cond(args, MatrixNorm::One),
+            "cond2" => builtin_cond(args, MatrixNorm::Two),
+            "conde" => builtin_cond(args, MatrixNorm::Euclidean),
+            "condi" => builtin_cond(args, MatrixNorm::Infinity),
+            "lsolve" => builtin_lsolve(args),
+            "lu" => builtin_lu(args),
+            "qr" => builtin_qr(args),
+            "cholesky" => builtin_cholesky(args),
+            "svd" => builtin_svd(args),
+            "svds" => builtin_svds(args),
+            "geninv" => builtin_geninv(args),
+            "eigenvals" => builtin_eigenvals(args),
+            "eigenvecs" => builtin_eigenvecs(args),
+            "eigenvec" => builtin_eigenvec(args),
+            "sort" => builtin_sort(args),
+            "csort" => builtin_csort(args, self.origin),
+            "rsort" => builtin_rsort(args, self.origin),
+            "match" => builtin_match(args, self.origin),
+            "lookup" => builtin_lookup(args, self.origin),
+            "vlookup" => builtin_vlookup(args, self.origin),
+            "hlookup" => builtin_hlookup(args, self.origin),
+            "vhlookup" => builtin_vhlookup(args, self.origin),
+            "gcd" => builtin_gcd(args),
+            "lcm" => builtin_lcm(args),
             "dot" => builtin_dot(args),
-            "cross" => builtin_cross(args),
+            "cross" | "cross_product" | "crossprod" | "×" | "op_cross" => builtin_cross(args),
             "values" => builtin_values(args),
             "sum" => builtin_sum_product(name, args, false),
             "product" => builtin_sum_product(name, args, true),
+            "vector_sum" | "vectorsum" | "vsum" | "sigmasum" | "∑" | "op_sigmasum" => {
+                builtin_sigma_sum_product(name, args, false)
+            }
+            "vector_product" | "vectorproduct" | "sigmaproduct" | "∏" | "op_sigmaproduct" => {
+                builtin_sigma_sum_product(name, args, true)
+            }
             _ => {
                 if let Some(kind) = constant_or_unit_kind(original) {
                     Err(ValueError::TypeMismatch {
@@ -569,6 +815,690 @@ impl Environment {
                 }
             }
         }
+    }
+
+    fn eval_matrix_builtin(
+        &self,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        if args.len() != 3 {
+            return Err(wrong_arity("matrix", "3", args.len()));
+        }
+        if let Some(sentinel) = sentinel_many(args.iter()) {
+            return Ok(sentinel);
+        }
+        let function = match &args[2] {
+            Value::Function(function) => Arc::clone(function),
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a function",
+                    found: other.kind(),
+                });
+            }
+        };
+        let scalar_ctx = ctx.scalar();
+        linalg::matrix_from_fn(&args[0], &args[1], |row, col| {
+            self.call_function(
+                "matrix",
+                Arc::clone(&function),
+                vec![
+                    Value::Number(Number::Real(row as f64)),
+                    Value::Number(Number::Real(col as f64)),
+                ],
+                &scalar_ctx,
+            )
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueArrayShape {
+    Vector(usize),
+    Matrix(usize, usize),
+}
+
+impl ValueArrayShape {
+    fn len(self) -> usize {
+        match self {
+            Self::Vector(len) => len,
+            Self::Matrix(rows, cols) => rows * cols,
+        }
+    }
+}
+
+fn is_array_value(value: &Value) -> bool {
+    matches!(value, Value::Vector(_) | Value::Matrix(_))
+}
+
+fn array_shape(value: &Value) -> Option<ValueArrayShape> {
+    match value {
+        Value::Vector(items) => Some(ValueArrayShape::Vector(items.len())),
+        Value::Matrix(matrix) => Some(ValueArrayShape::Matrix(matrix.rows, matrix.cols)),
+        _ => None,
+    }
+}
+
+fn array_element_at(value: &Value, index: usize) -> Result<Value, ValueError> {
+    match value {
+        Value::Vector(items) => items
+            .get(index)
+            .cloned()
+            .ok_or_else(|| ValueError::InvalidArgument("vector index out of range".into())),
+        Value::Matrix(matrix) => {
+            validate_matrix(matrix)?;
+            matrix
+                .data
+                .get(index)
+                .cloned()
+                .ok_or_else(|| ValueError::InvalidArgument("matrix index out of range".into()))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn build_array(shape: ValueArrayShape, data: Vec<Value>) -> Result<Value, ValueError> {
+    match shape {
+        ValueArrayShape::Vector(_) => Value::vector(data),
+        ValueArrayShape::Matrix(rows, cols) => Value::matrix(rows, cols, data),
+    }
+}
+
+fn broadcast_value_shape(lhs: &Value, rhs: &Value) -> Result<Option<ValueArrayShape>, ValueError> {
+    let lhs_shape = array_shape(lhs);
+    let rhs_shape = array_shape(rhs);
+    match (lhs_shape, rhs_shape) {
+        (None, None) => Ok(None),
+        (Some(shape), None) | (None, Some(shape)) => Ok(Some(shape)),
+        (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        (Some(_), Some(_)) => Err(ValueError::InvalidArgument(
+            "vectorized arguments must have conforming shapes".into(),
+        )),
+    }
+}
+
+fn vectorized_binary_values(
+    lhs: &Value,
+    rhs: &Value,
+    mut op: impl FnMut(&Value, &Value) -> Result<Value, ValueError>,
+) -> Result<Value, ValueError> {
+    if let Some(sentinel) = sentinel_single(lhs) {
+        return Ok(sentinel);
+    }
+    if let Some(sentinel) = sentinel_single(rhs) {
+        return Ok(sentinel);
+    }
+    let Some(shape) = broadcast_value_shape(lhs, rhs)? else {
+        return op(lhs, rhs);
+    };
+    let mut data = Vec::with_capacity(shape.len());
+    for index in 0..shape.len() {
+        let left = array_element_at(lhs, index)?;
+        let right = array_element_at(rhs, index)?;
+        data.push(op(&left, &right)?);
+    }
+    build_array(shape, data)
+}
+
+fn vectorized_binary(op: BinOp, lhs: &Value, rhs: &Value) -> Result<Value, ValueError> {
+    vectorized_binary_values(lhs, rhs, |a, b| match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => a.checked_mul(b),
+        BinOp::Div => a.checked_div(b),
+        BinOp::Pow => a.checked_pow(b),
+    })
+}
+
+fn vectorized_select(
+    shape: ValueArrayShape,
+    condition: &Value,
+    then_value: &Value,
+    else_value: &Value,
+) -> Result<Value, ValueError> {
+    for branch in [then_value, else_value] {
+        if let Some(branch_shape) = array_shape(branch)
+            && branch_shape != shape
+        {
+            return Err(ValueError::InvalidArgument(
+                "vectorized arguments must have conforming shapes".into(),
+            ));
+        }
+    }
+    let mut data = Vec::with_capacity(shape.len());
+    for index in 0..shape.len() {
+        let cond = array_element_at(condition, index)?;
+        let Value::Bool(flag) = cond else {
+            return Err(ValueError::TypeMismatch {
+                expected: "a boolean",
+                found: cond.kind(),
+            });
+        };
+        let chosen = if flag {
+            array_element_at(then_value, index)?
+        } else {
+            array_element_at(else_value, index)?
+        };
+        if let Some(sentinel) = sentinel_single(&chosen) {
+            return Ok(sentinel);
+        }
+        data.push(chosen);
+    }
+    build_array(shape, data)
+}
+
+fn map_unary_value(
+    value: &Value,
+    mut op: impl FnMut(&Value) -> Result<Value, ValueError>,
+) -> Result<Value, ValueError> {
+    if let Some(sentinel) = sentinel_single(value) {
+        return Ok(sentinel);
+    }
+    let Some(shape) = array_shape(value) else {
+        return op(value);
+    };
+    let mut data = Vec::with_capacity(shape.len());
+    for index in 0..shape.len() {
+        let item = array_element_at(value, index)?;
+        data.push(op(&item)?);
+    }
+    build_array(shape, data)
+}
+
+fn map_over_value_args(
+    values: &[Value],
+    mut op: impl FnMut(Vec<Value>) -> Result<Value, ValueError>,
+) -> Result<Value, ValueError> {
+    let mut shape: Option<ValueArrayShape> = None;
+    for value in values {
+        if let Some(candidate) = array_shape(value) {
+            match shape {
+                Some(existing) if existing != candidate => {
+                    return Err(ValueError::InvalidArgument(
+                        "vectorized arguments must have conforming shapes".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => shape = Some(candidate),
+            }
+        }
+    }
+    let Some(shape) = shape else {
+        return op(values.to_vec());
+    };
+    let mut data = Vec::with_capacity(shape.len());
+    for index in 0..shape.len() {
+        let mut scalar_args = Vec::with_capacity(values.len());
+        for value in values {
+            scalar_args.push(if is_array_value(value) {
+                array_element_at(value, index)?
+            } else {
+                value.clone()
+            });
+        }
+        data.push(op(scalar_args)?);
+    }
+    build_array(shape, data)
+}
+
+fn builtin_factorial(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("factorial", args)?;
+    value.checked_factorial()
+}
+
+fn builtin_percent(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("percent", args)?;
+    value.checked_percent()
+}
+
+fn builtin_xor(args: &[Value]) -> Result<Value, ValueError> {
+    if args.len() != 2 {
+        return Err(wrong_arity("xor", "2", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    match (&args[0], &args[1]) {
+        (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(*a ^ *b)),
+        (Value::Bool(_), other) => Err(ValueError::TypeMismatch {
+            expected: "a boolean",
+            found: other.kind(),
+        }),
+        (other, _) => Err(ValueError::TypeMismatch {
+            expected: "a boolean",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_element_of(args: &[Value]) -> Result<Value, ValueError> {
+    if args.len() != 2 {
+        return Err(wrong_arity("element_of", "2", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    let Value::String(set) = &args[1] else {
+        return Err(ValueError::TypeMismatch {
+            expected: "a string",
+            found: args[1].kind(),
+        });
+    };
+    let set_key = set.trim().to_ascii_lowercase();
+    let is_complex = matches!(args[0], Value::Number(Number::Complex(_)));
+    let is_real = matches!(args[0], Value::Number(Number::Real(_)));
+    let is_quantity = matches!(args[0], Value::Quantity(_));
+    let result = match set_key.as_str() {
+        "the integers" | "integers" | "z" | "ℤ" => {
+            is_real && matches!(args[0], Value::Number(Number::Real(x)) if x.fract() == 0.0)
+        }
+        "the real numbers" | "real numbers" | "reals" | "real" | "r" | "ℝ" => is_real,
+        "the rational numbers" | "rational numbers" | "rationals" | "q" | "ℚ" => {
+            is_real && !is_complex
+        }
+        "the complex numbers" | "complex numbers" | "complex" | "c" | "ℂ" => {
+            (is_real || is_complex) && !is_quantity
+        }
+        _ => return Err(ValueError::InvalidArgument("invalid argument".into())),
+    };
+    Ok(Value::Bool(result))
+}
+
+fn checked_origin_index(
+    value: &Value,
+    origin: i64,
+    len: usize,
+    axis: &'static str,
+) -> Result<usize, ValueError> {
+    match value {
+        Value::Number(Number::Real(x)) => {
+            if x.fract() != 0.0 {
+                return Err(ValueError::TypeMismatch {
+                    expected: "an integer index",
+                    found: ValueKind::Number,
+                });
+            }
+            if *x < i64::MIN as f64 || *x > i64::MAX as f64 {
+                return Err(ValueError::IndexOutOfBounds {
+                    axis,
+                    index: usize::MAX,
+                    len,
+                });
+            }
+            let index = *x as i64;
+            let max = origin + len as i64 - 1;
+            if index < origin || index > max {
+                let encoded = if index < 0 {
+                    usize::MAX
+                } else {
+                    usize::try_from(index).unwrap_or(usize::MAX)
+                };
+                return Err(ValueError::IndexOutOfBounds {
+                    axis,
+                    index: encoded,
+                    len,
+                });
+            }
+            Ok((index - origin) as usize)
+        }
+        Value::Number(Number::Complex(_)) => Err(ValueError::TypeMismatch {
+            expected: "a real number",
+            found: ValueKind::Number,
+        }),
+        Value::Quantity(_) => Err(ValueError::DimensionMismatch),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a real number",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_last(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    let value = one_arg("last", args)?;
+    linalg::last(value, origin)
+}
+
+fn builtin_identity(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("identity", args)?;
+    linalg::identity(value)
+}
+
+fn builtin_diag(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("diag", args)?;
+    linalg::diag(value)
+}
+
+fn builtin_submatrix(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    if args.len() != 5 {
+        return Err(wrong_arity("submatrix", "5", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    let column_matrix;
+    let matrix = match &args[0] {
+        Value::Matrix(matrix) => matrix,
+        Value::Vector(items) => {
+            column_matrix = crate::value::Matrix::new(items.len(), 1, items.clone())?;
+            &column_matrix
+        }
+        other => {
+            return Err(ValueError::TypeMismatch {
+                expected: "a matrix",
+                found: other.kind(),
+            });
+        }
+    };
+    linalg::submatrix(matrix, &args[1], &args[2], &args[3], &args[4], origin)
+}
+
+fn builtin_augment(args: &[Value]) -> Result<Value, ValueError> {
+    if args.is_empty() {
+        return Err(wrong_arity("augment", "at least 1", 0));
+    }
+    linalg::augment(args)
+}
+
+fn builtin_stack(args: &[Value]) -> Result<Value, ValueError> {
+    if args.is_empty() {
+        return Err(wrong_arity("stack", "at least 1", 0));
+    }
+    linalg::stack(args)
+}
+
+fn builtin_reverse(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("reverse", args)?;
+    linalg::reverse(value)
+}
+
+fn builtin_determinant(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("det", args)?;
+    linalg::determinant(value)
+}
+
+fn builtin_inverse(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("inverse", args)?;
+    linalg::inverse(value)
+}
+
+fn row_col_selector(args: &[Value], origin: i64, row: bool) -> Result<Value, ValueError> {
+    let name = if row { "matrow" } else { "matcol" };
+    if args.len() != 2 {
+        return Err(wrong_arity(name, "2", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    let (array_arg, index_arg) = if is_array_value(&args[0]) && !is_array_value(&args[1]) {
+        (&args[0], &args[1])
+    } else if is_array_value(&args[1]) && !is_array_value(&args[0]) {
+        (&args[1], &args[0])
+    } else {
+        (&args[0], &args[1])
+    };
+    match array_arg {
+        Value::Matrix(matrix) => {
+            validate_matrix(matrix)?;
+            if row {
+                let index = checked_origin_index(index_arg, origin, matrix.rows, "row")?;
+                let start = index * matrix.cols;
+                Value::vector(matrix.data[start..start + matrix.cols].to_vec())
+            } else {
+                let index = checked_origin_index(index_arg, origin, matrix.cols, "column")?;
+                let mut data = Vec::with_capacity(matrix.rows);
+                for r in 0..matrix.rows {
+                    data.push(matrix.data[r * matrix.cols + index].clone());
+                }
+                Value::vector(data)
+            }
+        }
+        Value::Vector(items) => {
+            if row {
+                let index = checked_origin_index(index_arg, origin, items.len(), "row")?;
+                Ok(items[index].clone())
+            } else {
+                let _index = checked_origin_index(index_arg, origin, 1, "column")?;
+                Value::vector(items.clone())
+            }
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a matrix or vector",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_matrow(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    row_col_selector(args, origin, true)
+}
+
+fn builtin_matcol(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    row_col_selector(args, origin, false)
+}
+
+fn builtin_trace(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("tr", args)?;
+    linalg::trace(value)
+}
+
+fn builtin_rank(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("rank", args)?;
+    linalg::rank(value)
+}
+
+fn builtin_rref(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("rref", args)?;
+    linalg::rref(value)
+}
+
+fn builtin_norm(args: &[Value], kind: MatrixNorm) -> Result<Value, ValueError> {
+    let value = one_arg("norm", args)?;
+    linalg::norm_of(value, kind)
+}
+
+fn builtin_cond(args: &[Value], kind: MatrixNorm) -> Result<Value, ValueError> {
+    let value = one_arg("cond", args)?;
+    linalg::condition_number(value, kind)
+}
+
+fn builtin_lsolve(args: &[Value]) -> Result<Value, ValueError> {
+    if args.len() != 2 {
+        return Err(wrong_arity("lsolve", "2", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::lsolve(&args[0], &args[1])
+}
+
+fn builtin_lu(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("lu", args)?;
+    linalg::lu(value)
+}
+
+fn builtin_qr(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("qr", args)?;
+    linalg::qr(value)
+}
+
+fn builtin_cholesky(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("cholesky", args)?;
+    linalg::cholesky(value)
+}
+
+fn builtin_svd(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("svd", args)?;
+    linalg::svd(value)
+}
+
+fn builtin_svds(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("svds", args)?;
+    linalg::svds(value)
+}
+
+fn builtin_geninv(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("geninv", args)?;
+    linalg::geninv(value)
+}
+
+fn builtin_eigenvals(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("eigenvals", args)?;
+    linalg::eigenvals(value)
+}
+
+fn builtin_eigenvecs(args: &[Value]) -> Result<Value, ValueError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(wrong_arity("eigenvecs", "1 or 2", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::eigenvecs(args)
+}
+
+fn builtin_eigenvec(args: &[Value]) -> Result<Value, ValueError> {
+    if args.len() != 2 {
+        return Err(wrong_arity("eigenvec", "2", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::eigenvec(args)
+}
+
+fn builtin_sort(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("sort", args)?;
+    linalg::sort(value)
+}
+
+fn builtin_csort(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    if args.len() != 2 {
+        return Err(wrong_arity("csort", "2", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::csort(args, origin)
+}
+
+fn builtin_rsort(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    if args.len() != 2 {
+        return Err(wrong_arity("rsort", "2", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::rsort(args, origin)
+}
+
+fn builtin_match(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    if args.len() != 2 && args.len() != 3 {
+        return Err(wrong_arity("match", "2 or 3", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::match_values(args, origin)
+}
+
+fn builtin_lookup(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    if args.len() != 3 && args.len() != 4 {
+        return Err(wrong_arity("lookup", "3 or 4", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::lookup(args, origin)
+}
+
+fn builtin_vlookup(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    if args.len() != 3 && args.len() != 4 {
+        return Err(wrong_arity("vlookup", "3 or 4", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::vlookup(args, origin)
+}
+
+fn builtin_hlookup(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    if args.len() != 3 && args.len() != 4 {
+        return Err(wrong_arity("hlookup", "3 or 4", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::hlookup(args, origin)
+}
+
+fn builtin_vhlookup(args: &[Value], origin: i64) -> Result<Value, ValueError> {
+    if args.len() != 3 && args.len() != 4 {
+        return Err(wrong_arity("vhlookup", "3 or 4", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::vhlookup(args, origin)
+}
+
+fn builtin_gcd(args: &[Value]) -> Result<Value, ValueError> {
+    if args.is_empty() {
+        return Err(wrong_arity("gcd", "at least 1", 0));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::gcd(args)
+}
+
+fn builtin_lcm(args: &[Value]) -> Result<Value, ValueError> {
+    if args.is_empty() {
+        return Err(wrong_arity("lcm", "at least 1", 0));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
+    }
+    linalg::lcm(args)
+}
+
+fn builtin_sigma_sum_product(
+    name: &str,
+    args: &[Value],
+    product: bool,
+) -> Result<Value, ValueError> {
+    let value = one_arg(name, args)?;
+    if let Some(sentinel) = sentinel_single(value) {
+        return Ok(sentinel);
+    }
+    match value {
+        Value::Vector(items) => {
+            for item in items {
+                if !matches!(item, Value::Number(_) | Value::Quantity(_)) {
+                    return Err(ValueError::TypeMismatch {
+                        expected: "a number or quantity",
+                        found: item.kind(),
+                    });
+                }
+            }
+            fold_numeric(items.iter(), product)
+        }
+        Value::Range(range) => fold_range(range, product),
+        Value::Matrix(matrix) => {
+            validate_matrix(matrix)?;
+            for item in &matrix.data {
+                if !matches!(item, Value::Number(_) | Value::Quantity(_)) {
+                    return Err(ValueError::TypeMismatch {
+                        expected: "a number or quantity",
+                        found: item.kind(),
+                    });
+                }
+            }
+            fold_numeric(matrix.data.iter(), product)
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a vector, range or matrix",
+            found: other.kind(),
+        }),
     }
 }
 
@@ -699,6 +1629,10 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
         "pi" | "π" => return Number::real(PI).map(Value::Number),
         "e" => return Number::real(E).map(Value::Number),
         "i" | "j" => return Number::complex(0.0, 1.0).map(Value::Number),
+        "ℤ" => return Ok(Value::String("the integers".into())),
+        "ℝ" => return Ok(Value::String("the real numbers".into())),
+        "ℚ" => return Ok(Value::String("the rational numbers".into())),
+        "ℂ" => return Ok(Value::String("the complex numbers".into())),
         _ => {}
     }
     if let Some(info) = lookup_unit_info(name) {
@@ -719,6 +1653,7 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
 fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {
     match name {
         "pi" | "π" | "e" | "i" | "j" => Some(ValueKind::Number),
+        "ℤ" | "ℝ" | "ℚ" | "ℂ" => Some(ValueKind::String),
         _ => lookup_unit_info(name).map(|info| {
             if info.dim.is_dimensionless() {
                 ValueKind::Number
@@ -759,6 +1694,28 @@ fn eval_affine_literal(value: f64, unit: &str) -> Result<Value, ValueError> {
     };
     let si = Number::real(info.scale.to_si(raw))?;
     QuantityValue::new(si, info.dim, Some(unit.to_string())).map(Value::Quantity)
+}
+
+fn origin_from_value(value: &Value) -> Result<i64, ValueError> {
+    match value {
+        Value::Number(Number::Real(x)) => {
+            if !x.is_finite() || x.fract() != 0.0 || *x < i64::MIN as f64 || *x > i64::MAX as f64 {
+                return Err(ValueError::InvalidArgument(
+                    "ORIGIN must be an integer".into(),
+                ));
+            }
+            Ok(*x as i64)
+        }
+        Value::Number(Number::Complex(_)) => Err(ValueError::TypeMismatch {
+            expected: "a real integer",
+            found: ValueKind::Number,
+        }),
+        Value::Quantity(_) => Err(ValueError::DimensionMismatch),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a real integer",
+            found: other.kind(),
+        }),
+    }
 }
 
 fn wrong_arity(name: &str, expected: &'static str, got: usize) -> ValueError {
@@ -833,10 +1790,87 @@ fn builtin_abs(args: &[Value]) -> Result<Value, ValueError> {
             let magnitude = q.value.abs()?;
             Value::quantity(magnitude, q.dim, q.display.clone())
         }
+        Value::Vector(_) => {
+            let extracted = extract_vector_for_linalg(value)?;
+            vector_norm_value(&extracted)
+        }
+        Value::Matrix(matrix) => {
+            validate_matrix(matrix)?;
+            if matrix.cols == 1 && matrix.rows > 1 {
+                let items = matrix.data.clone();
+                let vector = Value::Vector(items);
+                let extracted = extract_vector_for_linalg(&vector)?;
+                vector_norm_value(&extracted)
+            } else if matrix.rows == matrix.cols {
+                linalg::determinant(value)
+            } else {
+                Err(ValueError::InvalidArgument("must be square".into()))
+            }
+        }
         other => Err(ValueError::TypeMismatch {
             expected: "a number or quantity",
             found: other.kind(),
         }),
+    }
+}
+
+fn extract_vector_for_linalg(value: &Value) -> Result<Vec<Value>, ValueError> {
+    let Value::Vector(items) = value else {
+        return Err(ValueError::InvalidArgument("expected a vector".into()));
+    };
+    Ok(items.clone())
+}
+
+fn vector_norm_value(items: &[Value]) -> Result<Value, ValueError> {
+    if items.is_empty() {
+        return Number::real(0.0).map(Value::Number);
+    }
+    let mut dimension: Option<Dimension> = None;
+    let mut display: Option<String> = None;
+    let mut display_consistent = true;
+    let mut sum = 0.0_f64;
+    for (index, item) in items.iter().enumerate() {
+        let (magnitude, item_dim) = match item {
+            Value::Number(number) => (number.magnitude()?, Dimension::DIMENSIONLESS),
+            Value::Quantity(q) => {
+                if q.is_point() {
+                    return Err(ValueError::InvalidTemperatureOperation);
+                }
+                let magnitude = q.value.magnitude()?;
+                if index == 0 {
+                    display = q.display.clone();
+                } else if display != q.display {
+                    display_consistent = false;
+                }
+                (magnitude, q.dim)
+            }
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a number or quantity",
+                    found: other.kind(),
+                });
+            }
+        };
+        match dimension {
+            None => dimension = Some(item_dim),
+            Some(existing) if existing != item_dim => return Err(ValueError::DimensionMismatch),
+            Some(_) => {}
+        }
+        if matches!(item, Value::Number(_)) && dimension != Some(Dimension::DIMENSIONLESS) {
+            return Err(ValueError::DimensionMismatch);
+        }
+        sum += magnitude * magnitude;
+    }
+    let norm = sum.sqrt();
+    if !norm.is_finite() {
+        return Err(ValueError::NonFiniteResult);
+    }
+    let dim = dimension.unwrap_or(Dimension::DIMENSIONLESS);
+    let display = if display_consistent { display } else { None };
+    if dim.is_dimensionless() {
+        Number::real(norm).map(Value::Number)
+    } else {
+        QuantityValue::new(Number::real(norm)?, dim, display).map(Value::Quantity)
     }
 }
 
@@ -875,19 +1909,7 @@ fn builtin_im(args: &[Value]) -> Result<Value, ValueError> {
 
 fn builtin_conj(args: &[Value]) -> Result<Value, ValueError> {
     let value = one_arg("conj", args)?;
-    match value {
-        Value::Number(number) => Ok(Value::Number(number.conj())),
-        Value::Quantity(q) => {
-            if q.is_point() {
-                return Ok(Value::Quantity(q.clone()));
-            }
-            Value::quantity(q.value.conj(), q.dim, q.display.clone())
-        }
-        other => Err(ValueError::TypeMismatch {
-            expected: "a number or quantity",
-            found: other.kind(),
-        }),
-    }
+    value.checked_conjugate()
 }
 
 fn builtin_arg(args: &[Value]) -> Result<Value, ValueError> {
@@ -902,9 +1924,19 @@ fn builtin_arg(args: &[Value]) -> Result<Value, ValueError> {
     }
 }
 
+fn check_non_negative_radius(radius: f64) -> Result<(), ValueError> {
+    if radius < 0.0 {
+        return Err(ValueError::InvalidArgument("must be non-negative".into()));
+    }
+    Ok(())
+}
+
 fn builtin_polar(args: &[Value]) -> Result<Value, ValueError> {
     if args.len() != 2 {
         return Err(wrong_arity("polar", "2", args.len()));
+    }
+    if let Some(sentinel) = sentinel_many(args.iter()) {
+        return Ok(sentinel);
     }
     let theta = match &args[1] {
         Value::Number(Number::Real(theta)) => *theta,
@@ -924,6 +1956,7 @@ fn builtin_polar(args: &[Value]) -> Result<Value, ValueError> {
     };
     match &args[0] {
         Value::Number(Number::Real(radius)) => {
+            check_non_negative_radius(*radius)?;
             let (re, im) = polar_components(*radius, theta)?;
             Number::complex(re, im).map(Value::Number)
         }
@@ -941,6 +1974,7 @@ fn builtin_polar(args: &[Value]) -> Result<Value, ValueError> {
                     found: ValueKind::Quantity,
                 });
             };
+            check_non_negative_radius(radius)?;
             let (re, im) = polar_components(radius, theta)?;
             let value = Number::complex(re, im)?;
             Value::quantity(value, q.dim, q.display.clone())
@@ -1287,7 +2321,12 @@ fn real_endpoint(value: &Value) -> Result<RealEndpoint, ValueError> {
     }
 }
 
-fn checked_index(value: &Value, axis: &'static str, len: usize) -> Result<usize, ValueError> {
+fn checked_index(
+    value: &Value,
+    axis: &'static str,
+    len: usize,
+    origin: i64,
+) -> Result<usize, ValueError> {
     match value {
         Value::Number(Number::Real(x)) => {
             if x.fract() != 0.0 {
@@ -1296,20 +2335,29 @@ fn checked_index(value: &Value, axis: &'static str, len: usize) -> Result<usize,
                     found: ValueKind::Number,
                 });
             }
-            if *x < 0.0 {
-                // Negative indices are never wrapped; encode the rejection in
-                // the same out-of-bounds diagnostic variant.
+            if !x.is_finite() || *x < i64::MIN as f64 || *x > i64::MAX as f64 {
                 return Err(ValueError::IndexOutOfBounds {
                     axis,
                     index: usize::MAX,
                     len,
                 });
             }
-            let index = *x as usize;
-            if index >= len {
-                return Err(ValueError::IndexOutOfBounds { axis, index, len });
+            let raw = *x as i64;
+            let min = origin as i128;
+            let max = origin as i128 + len as i128 - 1;
+            if (raw as i128) < min || (raw as i128) > max {
+                let encoded = if raw < 0 {
+                    usize::MAX
+                } else {
+                    usize::try_from(raw).unwrap_or(usize::MAX)
+                };
+                return Err(ValueError::IndexOutOfBounds {
+                    axis,
+                    index: encoded,
+                    len,
+                });
             }
-            Ok(index)
+            Ok((raw - origin) as usize)
         }
         Value::Number(Number::Complex(_)) => Err(ValueError::TypeMismatch {
             expected: "a real number",
