@@ -1129,6 +1129,9 @@ impl Environment {
             "Trunc" => return builtin_multiple_round("Trunc", args, RoundMode::Trunc),
             _ => {}
         }
+        if let Some(result) = crate::stdlib::dispatch(original, name, args, self.origin) {
+            return result;
+        }
         match name {
             "sin" => unary_number(name, args, Number::sin),
             "cos" => unary_number(name, args, Number::cos),
