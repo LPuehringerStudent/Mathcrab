@@ -1,0 +1,129 @@
+//! Piecewise, sign-step, Kronecker delta, and expression type predicates.
+
+use crate::error::ValueError;
+use crate::numeric::Number;
+use crate::value::{Value, ValueKind};
+
+use super::util::{one_arg, real_f64, two_args};
+
+#[inline(never)]
+pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Result<Value, ValueError>> {
+    Some(match name {
+        "Φ" | "phi" | "heaviside" => builtin_heaviside(args),
+        "δ" | "delta" => builtin_kronecker_delta(args),
+        "isnan" => builtin_is_type(args, "IsNaN", |v| match v {
+            Value::Number(n) => n.re().is_nan() || n.im().is_nan(),
+            _ => false,
+        }),
+        "isscalar" => builtin_is_type(args, "IsScalar", |v| {
+            matches!(v, Value::Number(_) | Value::Quantity(_))
+        }),
+        "isarray" => builtin_is_type(args, "IsArray", |v| {
+            matches!(v, Value::Vector(_) | Value::Matrix(_))
+        }),
+        "isstring" => builtin_is_type(args, "IsString", |v| matches!(v, Value::String(_))),
+        "isrange" => builtin_is_type(args, "IsRange", |v| matches!(v, Value::Range(_))),
+        "isfunction" => builtin_is_type(args, "IsFunction", |v| matches!(v, Value::Function(_))),
+        _ => return None,
+    })
+}
+
+fn builtin_heaviside(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("Φ", args)?;
+    match value {
+        Value::Number(Number::Real(x)) => heaviside_scalar(*x),
+        Value::Number(Number::Complex(_)) => Err(ValueError::TypeMismatch {
+            expected: "a real number",
+            found: ValueKind::Number,
+        }),
+        Value::Quantity(q) => match q.value {
+            Number::Real(x) => heaviside_scalar(x),
+            Number::Complex(_) => Err(ValueError::TypeMismatch {
+                expected: "a real quantity",
+                found: ValueKind::Quantity,
+            }),
+        },
+        Value::Vector(items) => {
+            let mut data = Vec::with_capacity(items.len());
+            for item in items {
+                data.push(builtin_heaviside(std::slice::from_ref(item))?);
+            }
+            Value::vector(data)
+        }
+        Value::Matrix(matrix) => {
+            let mut data = Vec::with_capacity(matrix.data.len());
+            for item in &matrix.data {
+                data.push(builtin_heaviside(std::slice::from_ref(item))?);
+            }
+            Value::matrix(matrix.rows, matrix.cols, data)
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a number or quantity",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn heaviside_scalar(x: f64) -> Result<Value, ValueError> {
+    let result = if x < 0.0 {
+        0.0
+    } else if x > 0.0 {
+        1.0
+    } else {
+        0.5
+    };
+    real_f64(result)
+}
+
+fn builtin_kronecker_delta(args: &[Value]) -> Result<Value, ValueError> {
+    let (m, n) = two_args("δ", args)?;
+    let equal = match (m, n) {
+        (Value::Number(Number::Real(a)), Value::Number(Number::Real(b))) => a == b,
+        (Value::Number(Number::Real(_)), Value::Quantity(_))
+        | (Value::Quantity(_), Value::Number(Number::Real(_))) => {
+            return Err(ValueError::DimensionMismatch);
+        }
+        (Value::Quantity(a), Value::Quantity(b)) => {
+            if a.dim != b.dim {
+                return Err(ValueError::DimensionMismatch);
+            }
+            match (a.value, b.value) {
+                (Number::Real(x), Number::Real(y)) => x == y,
+                _ => {
+                    return Err(ValueError::TypeMismatch {
+                        expected: "a real quantity",
+                        found: ValueKind::Quantity,
+                    });
+                }
+            }
+        }
+        (Value::Number(Number::Complex(_)), _) | (_, Value::Number(Number::Complex(_))) => {
+            return Err(ValueError::TypeMismatch {
+                expected: "a real number",
+                found: ValueKind::Number,
+            });
+        }
+        (Value::Number(_), other) | (Value::Quantity(_), other) => {
+            return Err(ValueError::TypeMismatch {
+                expected: "a number or quantity",
+                found: other.kind(),
+            });
+        }
+        (other, _) => {
+            return Err(ValueError::TypeMismatch {
+                expected: "a number or quantity",
+                found: other.kind(),
+            });
+        }
+    };
+    real_f64(if equal { 1.0 } else { 0.0 })
+}
+
+fn builtin_is_type(
+    args: &[Value],
+    name: &str,
+    predicate: impl Fn(&Value) -> bool,
+) -> Result<Value, ValueError> {
+    let value = one_arg(name, args)?;
+    Ok(Value::Bool(predicate(value)))
+}

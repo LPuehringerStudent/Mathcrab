@@ -1243,16 +1243,19 @@ impl Environment {
             "limitleft" => self.eval_limit_builtin(name, args, LimitDirection::Left, ctx),
             "limitright" => self.eval_limit_builtin(name, args, LimitDirection::Right, ctx),
             "gradient" | "grad" => self.eval_gradient_builtin(name, args, ctx),
-            _ => {
-                if let Some(kind) = constant_or_unit_kind(original) {
-                    Err(ValueError::TypeMismatch {
-                        expected: "a function",
-                        found: kind,
-                    })
-                } else {
-                    Err(ValueError::UnknownFunction(original.to_string()))
+            _ => match crate::stdlib::dispatch(original, name, args, self.origin) {
+                Some(result) => result,
+                None => {
+                    if let Some(kind) = constant_or_unit_kind(original) {
+                        Err(ValueError::TypeMismatch {
+                            expected: "a function",
+                            found: kind,
+                        })
+                    } else {
+                        Err(ValueError::UnknownFunction(original.to_string()))
+                    }
                 }
-            }
+            },
         }
     }
 
