@@ -446,7 +446,57 @@ impl IncrementalEngine {
             }
         }
 
-        let affected = new_graph.transitive_dependents(dirty_roots.iter().copied(), true);
+        // A consumer whose latest defining region is failing (or about to be
+        // re-evaluated) may fall back to an earlier definition of the same name
+        // if the latest redefinition errors. Include those earlier definitions
+        // in dirty propagation without changing the public latest-binding graph.
+        let propagation_graph = {
+            let mut graph = new_graph.clone();
+            let mut definitions_by_name: BTreeMap<String, Vec<RegionId>> = BTreeMap::new();
+            for id in &new_graph.order {
+                if let Some(symbols) = new_graph.statements.get(id) {
+                    for definition in &symbols.defines {
+                        definitions_by_name
+                            .entry(definition.name.clone())
+                            .or_default()
+                            .push(*id);
+                    }
+                }
+            }
+            for (&consumer, resolved) in &new_graph.resolved_bindings {
+                for (name, &latest) in resolved {
+                    let latest_failing = matches!(
+                        self.entries
+                            .get(&latest)
+                            .and_then(|entry| entry.result.as_ref()),
+                        Some(Err(_))
+                    );
+                    if !latest_failing && !dirty_roots.contains(&latest) {
+                        continue;
+                    }
+                    let Some(definitions) = definitions_by_name.get(name) else {
+                        continue;
+                    };
+                    for &fallback in definitions.iter().take_while(|&&id| id != latest) {
+                        if fallback == consumer {
+                            continue;
+                        }
+                        graph
+                            .dependencies
+                            .entry(consumer)
+                            .or_default()
+                            .insert(fallback);
+                        graph
+                            .dependents
+                            .entry(fallback)
+                            .or_default()
+                            .insert(consumer);
+                    }
+                }
+            }
+            graph
+        };
+        let affected = propagation_graph.transitive_dependents(dirty_roots.iter().copied(), true);
         let mut pending_dirty = BTreeSet::new();
         for id in &affected {
             let Some(entry) = self.entries.get(id) else {
@@ -462,11 +512,13 @@ impl IncrementalEngine {
                     entry.state = RegionState::Pending;
                 }
             } else if let Some(entry) = self.entries.get_mut(id) {
-                if !entry.spec.is_text && entry.spec.statement.is_none() {
-                    // Empty or parse-invalid-without-last-valid regions cannot
-                    // retain an older expression's raw value.
+                if entry.spec.is_text || entry.spec.statement.is_none() {
+                    // Text and empty/parse-invalid-without-last-valid regions
+                    // cannot retain an older expression's raw value.
                     entry.result = None;
-                    entry.state = if entry.spec.parse_invalid {
+                    entry.state = if entry.spec.is_text {
+                        RegionState::Empty
+                    } else if entry.spec.parse_invalid {
                         RegionState::Error
                     } else {
                         RegionState::Empty

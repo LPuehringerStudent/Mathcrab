@@ -267,6 +267,7 @@ pub fn is_builtin_function(name: &str) -> bool {
             | "log10"
             | "log2"
             | "sqrt"
+            | "cbrt"
             | "abs"
             | "re"
             | "im"
