@@ -170,14 +170,17 @@ fn lex(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
                 if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
                     j += 1;
                 }
-                let mut has_digits = false;
+                let digits_start = j;
                 while j < chars.len() && chars[j].is_ascii_digit() {
                     j += 1;
-                    has_digits = true;
                 }
-                if has_digits {
-                    i = j;
+                if j == digits_start {
+                    return Err(ParseError {
+                        pos: start,
+                        message: "incomplete exponent in number literal".into(),
+                    });
                 }
+                i = j;
             }
             let s: String = chars[start..i].iter().collect();
             let n: f64 = s.parse().map_err(|_| ParseError {
@@ -673,11 +676,12 @@ fn try_function_header(
 /// Parse one math region.
 pub fn parse_statement(src: &str) -> Result<Statement, ParseError> {
     let toks = lex(src)?;
+    let end = src.chars().count();
     if let Some((name, params, after_define)) = try_function_header(&toks)? {
         let mut p = Parser {
             toks,
             i: after_define,
-            end: src.len(),
+            end,
         };
         let body = p.expr()?;
         if p.i != p.toks.len() {
@@ -685,11 +689,7 @@ pub fn parse_statement(src: &str) -> Result<Statement, ParseError> {
         }
         return Ok(Statement::DefineFunction { name, params, body });
     }
-    let mut p = Parser {
-        toks,
-        i: 0,
-        end: src.len(),
-    };
+    let mut p = Parser { toks, i: 0, end };
 
     if let (Some(Tok::Ident(name)), Some(Tok::Define)) =
         (p.toks.first().map(|t| &t.1), p.toks.get(1).map(|t| &t.1))
@@ -860,5 +860,32 @@ mod tests {
         assert!(env.exec(&parse_statement("1e308 * 10 =").unwrap()).is_err());
         assert_eq!(formatted("2e3 ="), "2000");
         assert!((run_quantity(&["sin(90 deg) ="]) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn incomplete_exponents_are_rejected() {
+        for src in ["1e", "1E", "1.5e", "2e+", "2e-", "1efoo"] {
+            let err = parse_statement(src).unwrap_err();
+            assert!(
+                err.message.contains("incomplete exponent"),
+                "{src:?}: {err}"
+            );
+        }
+        assert_eq!(
+            parse_statement("2e3").unwrap(),
+            Statement::Evaluate(Expr::Number(2000.0))
+        );
+        assert!(parse_statement("2 e").is_ok());
+        assert!(parse_statement("2 E").is_ok());
+    }
+
+    #[test]
+    fn unicode_end_positions_use_char_offsets() {
+        let err = parse_statement("α +").unwrap_err();
+        assert_eq!(err.pos, 3, "{err}");
+        let err = parse_statement("(α").unwrap_err();
+        assert_eq!(err.pos, 2, "{err}");
+        let err = parse_statement("α + @").unwrap_err();
+        assert_eq!(err.pos, 4, "{err}");
     }
 }
