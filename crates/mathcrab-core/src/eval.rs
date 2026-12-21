@@ -532,6 +532,7 @@ impl Environment {
             "log" | "log10" => unary_number(name, args, Number::log10),
             "log2" => unary_number(name, args, Number::log2),
             "sqrt" => builtin_sqrt(args),
+            "cbrt" => unary_number(name, args, Number::cbrt),
             "abs" => builtin_abs(args),
             "re" => builtin_re(args),
             "im" => builtin_im(args),
