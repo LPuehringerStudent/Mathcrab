@@ -1802,7 +1802,8 @@ mod tests {
             | Expr::Summation { .. }
             | Expr::Product { .. }
             | Expr::Gradient { .. }
-            | Expr::Limit { .. } => {}
+            | Expr::Limit { .. }
+            | Expr::Program(_) => {}
         }
     }
 
