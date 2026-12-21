@@ -6,8 +6,11 @@ Mathcrab aims to be a free, cross-platform alternative to PTC Mathcad Prime:
 write math the way it looks on paper, with live evaluation and real units,
 on a free-form page that doubles as documentation.
 
-> **Status: early development.** Nothing here is usable for real engineering work yet.
-> Contributions and ideas are very welcome. See [`docs/roadmap.md`](docs/roadmap.md).
+> **Status: 0.1 – first usable release.** The desktop app and the `mathcrab` CLI can
+> write, evaluate, save and export worksheets with units. It is still early software:
+> check results before relying on them for real engineering work. Plots, solve blocks
+> and symbolic math come later; see [`docs/roadmap.md`](docs/roadmap.md).
+> Contributions and ideas are very welcome.
 
 ## Goals
 
@@ -19,13 +22,24 @@ on a free-form page that doubles as documentation.
 
 ## Try it
 
-The CLI already evaluates plain-text worksheets:
+Download an archive for Linux, Windows or macOS from the
+[releases page](https://github.com/LPuehringerStudent/Mathcrab/releases), or build from
+source (see [`docs/release.md`](docs/release.md)). Each archive holds both programs.
+
+The desktop app opens and edits `.mcrab` worksheets and exports them to PDF:
+
+```sh
+cargo run -p mathcrab-app -- examples/worksheets/newton.mcrab
+```
+
+The CLI evaluates plain-text, `.mcrab` and `.mcdx` worksheets:
 
 ```sh
 cargo run -p mathcrab-cli -- examples/worksheets/newton.mcrab
 cargo run -p mathcrab-cli -- -e "2 kg * 3 m/s^2 ="
 cargo run -p mathcrab-cli -- run examples/worksheets/newton.mcrab
 cargo run -p mathcrab-cli -- check --format json examples/worksheets/newton.mcrab
+cargo run -p mathcrab-cli -- convert input.mcdx output.mcrab
 ```
 
 ## Repository layout
@@ -39,6 +53,7 @@ cargo run -p mathcrab-cli -- check --format json examples/worksheets/newton.mcra
 | [`mathcrab-render`](crates/mathcrab-render) | Structured math typesetting layout boxes |
 | [`mathcrab-cli`](crates/mathcrab-cli) | `mathcrab` command-line runner/checker |
 | [`mathcrab-app`](crates/mathcrab-app) | Desktop GUI (egui/eframe) |
+| [`mathcrab-testkit`](crates/mathcrab-testkit) | Deterministic generators and round-trip test harnesses (tests only) |
 
 See [`docs/architecture.md`](docs/architecture.md) for how they fit together and
 [`docs/assets.md`](docs/assets.md) for the visual identity and asset plan.
@@ -53,6 +68,9 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
+
+Release builds, archives and the release workflow are described in
+[`docs/release.md`](docs/release.md).
 
 ## Contributing
 

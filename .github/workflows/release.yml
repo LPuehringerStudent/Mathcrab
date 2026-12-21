@@ -1,0 +1,137 @@
+name: Release
+
+# Builds the `mathcrab` CLI and `mathcrab-app` desktop binaries for Linux, Windows and
+# macOS and uploads one archive per platform as a workflow artifact.
+#
+# - Pushing a `v*` tag also attaches the archives to a *draft* GitHub release, which a
+#   maintainer reviews and publishes by hand. The tag must match the workspace version.
+# - `workflow_dispatch` only builds and uploads workflow artifacts (a dry run); it never
+#   creates a release.
+#
+# No signing, no secrets beyond the built-in GITHUB_TOKEN, no crates.io publishing.
+# See docs/release.md.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - id: version
+        name: Read workspace version and check the tag
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "mathcrab-cli") | .version')
+          echo "Workspace version: $version"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match workspace version v$version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check host target
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          echo "rustc host: $host"
+          test "$host" = "${{ matrix.target }}"
+      - name: Build release binaries
+        run: cargo build --release --locked -p mathcrab-cli -p mathcrab-app
+      - name: Smoke test
+        shell: bash
+        run: |
+          ./target/release/mathcrab --version
+          ./target/release/mathcrab-app --version
+          ./target/release/mathcrab check examples/worksheets/newton.mcrab
+      - name: Package
+        shell: bash
+        run: |
+          tools/package-release.sh "${{ needs.version.outputs.version }}" \
+            "${{ matrix.target }}" target/release dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mathcrab-${{ needs.version.outputs.version }}-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Draft GitHub release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mathcrab-*
+          path: dist
+          merge-multiple: true
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on && /^\[[^]]+\]: / { next }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          if [[ ! -s notes.md ]]; then
+            echo "::error::CHANGELOG.md has no section for [$VERSION]"
+            exit 1
+          fi
+          cat notes.md
+      - name: Create or update draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          ls -l dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --draft --verify-tag \
+              --title "Mathcrab $VERSION" --notes-file notes.md
+          fi
