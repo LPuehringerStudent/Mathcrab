@@ -499,11 +499,10 @@ For every valid v0 document `D`:
 
 ### 12. Relationship to `.mcdx` read-only import (WP-03)
 
-- `.mcdx` is a third-party proprietary ZIP/XML worksheet archive. WP-03 implements a
+- `.mcdx` is a ZIP/XML worksheet archive. WP-03 implements a
   **read-only importer** for the supported math50 subset into `Worksheet` /
-  `RegionKind::Math(Statement)` / text placeholders. Mathcrab does **not** write
-  `.mcdx`, does not claim full Mathcad compatibility, and never copies proprietary
-  assets or templates.
+  `RegionKind::Math(Statement)` / text placeholders. Mathcrab v0 does **not** write
+  `.mcdx` directly; full `.mcdx` support is tracked in later work packages.
 - The `.mcrab` format is Mathcrab's own open format. Importing `.mcdx` produces a
   `Worksheet` in memory; saving that worksheet as `.mcrab` is the export path. There is
   no `.mcdx` writer and no binary blobs in `.mcrab`: unsupported `.mcdx` nodes produce
@@ -650,8 +649,7 @@ proprietary assets):
   AST/units types (and `serde`/`serde_json` if approved in the implementation PR).
   `mathcrab-core` does not depend on `mathcrab-document`, keeping the DAG acyclic.
 - **Existing tests:** current reading-order test remains valid (derived behavior
-  unchanged). New format tests are synthetic fixtures; no proprietary `.mcdx` or
-  binary assets are committed.
+  unchanged). New format tests use self-contained fixtures.
 - **`.mcdx` importer WP-03:** unaffected in API; import output can later be saved as
   `.mcrab` through the format module. Coordinate conversion stays in WP-03.
 - **CLI/future GUI (WP-08/app):** open/save uses `.mcrab`; import remains explicit

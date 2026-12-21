@@ -236,24 +236,13 @@ fn index_path(parent: &str, index: usize) -> String {
     format!("{parent}[{index}]")
 }
 
-fn is_valid_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
-
 fn validate_identifier(name: &str, path: &str) -> Result<(), McrabError> {
-    if is_valid_identifier(name) {
+    if mathcrab_core::is_valid_identifier(name) {
         Ok(())
     } else {
         Err(validation(
             path,
-            format!("identifier {name:?} must match [A-Za-z_][A-Za-z0-9_]*"),
+            format!("identifier {name:?} is not a valid Mathcrab identifier"),
         ))
     }
 }

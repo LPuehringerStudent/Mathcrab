@@ -34,8 +34,8 @@ alternatives, and proposes follow-up implementation work packages.
 
 The table separates **public project commitments** (README, roadmap, RFC 0001 or existing
 workspace code) from **design proposals** for a Mathcad-style engineering worksheet.
-Proposals marked "design" are not claimed to exist today and are not copied from any
-proprietary implementation.
+Proposals marked "design" are not claimed to exist today; consult the reference source
+per `AGENTS.md` when implementing them.
 
 | ID | Capability | Source | Why it matters |
 |---|---|---|---|
@@ -52,7 +52,7 @@ proprietary implementation.
 | S11 | Concurrency and no global mutable state | Repository parallel work/test model; design | Multiple evaluations may run in parallel (desktop threads, future workers); the engine must be reentrant and `Send + Sync` where appropriate, with no process-wide mutable caches. |
 | S12 | Desktop and WebAssembly portability | README "WebAssembly build later"; design | The core must not require external processes, native shared libraries, JIT or OS-specific services unless explicitly isolated in an optional adapter. |
 | S13 | Deterministic user-facing integration | Design; future worksheet/parser/render/CLI work | Symbolic commands and values need one canonical representation across parser, renderer, CLI and future GUI/document code. |
-| S14 | Licensing and clean-room compliance | README/CONTRIBUTING MIT OR Apache-2.0 and clean-room policy | No proprietary code, rule tables or assets; third-party dependencies must be license-reviewed before use. |
+| S14 | Dependency licensing | README/CONTRIBUTING MIT OR Apache-2.0 | Third-party Rust crate dependencies must be license-reviewed before use. |
 
 ### Facts checked for this RFC
 
@@ -1169,8 +1169,7 @@ disable the hard checks for input size/non-finite values.
 
 - **Unit/golden vectors:** hand-curated exact inputs/outputs for every rule, assumption
   guard, unit operation, error variant and canonical text render; golden files are
-  plain UTF-8 text in the repository (never proprietary `.mcdx` fixtures or copied
-  CAS rule tables).
+  plain UTF-8 text in the repository.
 - **Property vectors (deterministic):** canonicalization idempotence; equality/hash
   consistency for canonical nodes; order-independence under reversed insertion orders;
   parse(render(e)) canonical equivalence; certificate-style algebraic checks where
@@ -1189,9 +1188,9 @@ disable the hard checks for input size/non-finite values.
 - **Determinism/concurrency tests:** same operations repeated in parallel threads and
   with shuffled hash-map construction produce identical canonical output; test suite
   runs with default settings and documents thread-safety of contexts.
-- **Offline oracle (optional):** SymPy (BSD-3-Clause) may be used offline by a developer
-  to cross-check generated expectations, but no Python runtime or generated proprietary
-  data is a repository dependency; any fixture is committed as plain reviewed test data.
+- **Offline oracle (optional):** SymPy (BSD-3-Clause) or the Mathcad reference build may
+  be used offline by a developer to cross-check generated expectations without adding a
+  runtime dependency; fixtures are committed as plain reviewed test data.
 - **CI/quality gates for future WPs:** `cargo fmt --all --check`, workspace clippy with
   `-D warnings`, workspace tests, docs build for public items, and a dependency/license
   review on any manifest change. This RFC itself only requires markdown cleanliness and
@@ -1377,9 +1376,9 @@ benchmarks; unknown behaviors are marked accordingly.
   documented PR rationale. `edition = "2024"`, `unsafe_code = "forbid"` and
   `missing_debug_implementations` apply to the new crate.
 - **Security/licensing impact:** reduces supply-chain exposure compared with embedding a
-  native CAS; no new external process/FFI/network surface in the core; no proprietary
-  assets or code. Future optional external backends require separate review and cannot
-  become required dependencies of the core.
+  native CAS; no new external process/FFI/network surface in the core. Future optional
+  external backends require separate review and cannot become required dependencies of
+  the core.
 
 ## Risks and mitigations
 
