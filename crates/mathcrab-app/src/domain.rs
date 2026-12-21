@@ -212,6 +212,35 @@ impl EvalOutcome {
         }
     }
 
+    /// Text drawn on the worksheet: values read `= 9` whether they are
+    /// current, stale or pending (`= …`); colour tells the states apart.
+    pub fn sheet_text(&self) -> String {
+        match self {
+            Self::Value(text)
+            | Self::Stale {
+                text,
+                was_error: false,
+            } => format!("= {text}"),
+            Self::Error(text)
+            | Self::Stale {
+                text,
+                was_error: true,
+            } => text.clone(),
+            Self::Pending => "= …".to_string(),
+        }
+    }
+
+    /// Whether this outcome sits inline after the expression or below it.
+    pub fn placement(&self) -> ResultPlacement {
+        match self {
+            Self::Error(_)
+            | Self::Stale {
+                was_error: true, ..
+            } => ResultPlacement::Below,
+            _ => ResultPlacement::Inline,
+        }
+    }
+
     fn into_stale(self) -> Self {
         match self {
             Self::Value(text) => Self::Stale {
@@ -228,31 +257,71 @@ impl EvalOutcome {
     }
 }
 
-/// Vertical positions of optional lines below a math layout, in points
-/// relative to the region's content origin.
+/// Gap between an expression and its inline result, in points.
+pub const RESULT_GAP: f32 = 6.0;
+
+/// Where a math region's evaluation outcome is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultPlacement {
+    /// On the expression's baseline, to the right of it (`x² = 9`).
+    Inline,
+    /// On its own smaller line below the expression (error messages).
+    Below,
+}
+
+/// Positions of the optional lines around a math layout, in points relative
+/// to the region's content origin.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MathLineLayout {
     /// Y offset of the active linear source line, when editing.
     pub source_y: Option<f32>,
     /// Y offset of the inline parse diagnostic, when invalid.
     pub diagnostic_y: Option<f32>,
-    /// Y offset of the evaluation result/error line, when present.
-    pub result_y: Option<f32>,
+    /// Top-left corner of the evaluation result or error text, when present.
+    pub result_origin: Option<Point>,
+    /// Baseline of the result text, when present.
+    pub result_baseline: Option<f32>,
+    /// Font size of the result text in points.
+    pub result_font_size: f32,
     /// Combined height of layout plus optional lines.
     pub total_height: f32,
 }
 
-/// Compute vertical positions for a math region's optional lines.
+/// Compute positions for a math region's result and optional editor lines.
 ///
-/// When not editing and with no diagnostic the result line stays at the M1
-/// position (`layout_height + 2.0`).
+/// `layout_width`, `layout_height` and `layout_baseline` describe the laid-out
+/// expression (head included). Values sit inline to the right of the
+/// expression on its baseline, at the math font size; errors go on a smaller
+/// line below the expression and any editor lines.
 pub fn math_line_layout(
+    layout_width: f32,
     layout_height: f32,
+    layout_baseline: f32,
     editing: bool,
     has_parse_error: bool,
-    has_outcome: bool,
+    result: Option<ResultPlacement>,
 ) -> MathLineLayout {
-    let mut y = finite_non_negative(layout_height);
+    let layout_height = finite_non_negative(layout_height);
+    let mut y = layout_height;
+    let mut result_origin = None;
+    let mut result_baseline = None;
+    let mut result_font_size = RESULT_FONT_SIZE;
+    if result == Some(ResultPlacement::Inline) {
+        let baseline = finite_non_negative(layout_baseline).min(layout_height.max(0.0));
+        let baseline = if baseline > 0.0 {
+            baseline
+        } else {
+            MATH_FONT_SIZE * 0.8
+        };
+        result_font_size = MATH_FONT_SIZE;
+        result_baseline = Some(baseline);
+        result_origin = Some(Point {
+            x: finite_non_negative(layout_width) + RESULT_GAP,
+            y: baseline - MATH_FONT_SIZE * 0.8,
+        });
+        // Descenders of the result text must stay inside the region.
+        y = y.max(baseline + MATH_FONT_SIZE * 0.25);
+    }
     let source_y = if editing {
         let at = y + 2.0;
         y = at + SOURCE_LINE_HEIGHT;
@@ -267,19 +336,37 @@ pub fn math_line_layout(
     } else {
         None
     };
-    let result_y = if has_outcome {
+    if result == Some(ResultPlacement::Below) {
         let at = y + 2.0;
         y = at + RESULT_LINE_HEIGHT;
-        Some(at)
-    } else {
-        None
-    };
+        result_origin = Some(Point { x: 0.0, y: at });
+        result_baseline = Some(at + RESULT_FONT_SIZE * 0.8);
+    }
     MathLineLayout {
         source_y,
         diagnostic_y,
-        result_y,
+        result_origin,
+        result_baseline,
+        result_font_size,
         total_height: y,
     }
+}
+
+/// [`math_line_layout`] for a prepared [`MathLayout`] and outcome.
+pub fn math_lines_for(
+    layout: &MathLayout,
+    editing: bool,
+    has_parse_error: bool,
+    outcome: Option<&EvalOutcome>,
+) -> MathLineLayout {
+    math_line_layout(
+        layout.content_width(&LayoutStyle::new(MATH_FONT_SIZE)),
+        layout.content_height(),
+        layout.baseline(),
+        editing,
+        has_parse_error,
+        outcome.map(EvalOutcome::placement),
+    )
 }
 
 /// Definition head and laid-out expression body for a math region.
@@ -304,6 +391,11 @@ impl MathLayout {
     /// Height of the body box in points.
     pub fn content_height(&self) -> f32 {
         finite_non_negative(self.body.metrics().height.0)
+    }
+
+    /// Distance from the top of the body box to its baseline in points.
+    pub fn baseline(&self) -> f32 {
+        finite_non_negative(self.body.metrics().baseline.0)
     }
 }
 
@@ -612,18 +704,13 @@ fn math_region_size(
             RESULT_FONT_SIZE,
         ));
     }
-    if let Some(outcome) = outcome {
-        width = width.max(text_width_estimate(
-            &outcome.display_text(),
-            RESULT_FONT_SIZE,
-        ));
+    let lines = math_lines_for(layout, editing, parse_error.is_some(), outcome);
+    if let Some(outcome) = outcome
+        && let Some(origin) = lines.result_origin
+    {
+        width = width
+            .max(origin.x + text_width_estimate(&outcome.sheet_text(), lines.result_font_size));
     }
-    let lines = math_line_layout(
-        layout.content_height(),
-        editing,
-        parse_error.is_some(),
-        outcome.is_some(),
-    );
     let explicit_width = explicit_size.map_or(0.0, |size| finite_positive(size.width));
     let explicit_height = explicit_size.map_or(0.0, |size| finite_positive(size.height));
     Size {
@@ -843,6 +930,81 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn values_sit_inline_on_the_expression_baseline() {
+        let lines = math_line_layout(
+            40.0,
+            30.0,
+            18.0,
+            false,
+            false,
+            Some(ResultPlacement::Inline),
+        );
+        let origin = lines.result_origin.expect("inline result");
+        assert_eq!(origin.x, 40.0 + RESULT_GAP);
+        assert_eq!(lines.result_baseline, Some(18.0));
+        assert_eq!(lines.result_font_size, MATH_FONT_SIZE);
+        // No extra line below the expression.
+        assert_eq!(lines.total_height, 30.0);
+
+        let editing =
+            math_line_layout(40.0, 30.0, 18.0, true, false, Some(ResultPlacement::Inline));
+        assert_eq!(editing.result_baseline, Some(18.0));
+        assert!(editing.source_y.unwrap() >= 30.0, "source line goes below");
+    }
+
+    #[test]
+    fn errors_go_on_a_small_line_below() {
+        let lines = math_line_layout(40.0, 30.0, 18.0, false, true, Some(ResultPlacement::Below));
+        let origin = lines.result_origin.expect("error line");
+        assert_eq!(origin.x, 0.0);
+        assert!(origin.y > lines.diagnostic_y.unwrap());
+        assert_eq!(lines.result_font_size, RESULT_FONT_SIZE);
+        assert!(lines.total_height > 30.0 + 2.0 * RESULT_LINE_HEIGHT);
+    }
+
+    #[test]
+    fn sheet_text_and_placement_per_outcome() {
+        let value = EvalOutcome::Value("9".into());
+        assert_eq!(value.sheet_text(), "= 9");
+        assert_eq!(value.placement(), ResultPlacement::Inline);
+        let stale = value.clone().into_stale();
+        assert_eq!(stale.sheet_text(), "= 9");
+        assert_eq!(
+            stale.display_text(),
+            "stale: 9",
+            "screen readers keep the marker"
+        );
+        assert_eq!(stale.placement(), ResultPlacement::Inline);
+        assert_eq!(EvalOutcome::Pending.sheet_text(), "= …");
+        let error = EvalOutcome::Error("undefined".into());
+        assert_eq!(error.placement(), ResultPlacement::Below);
+        assert_eq!(error.into_stale().placement(), ResultPlacement::Below);
+    }
+
+    #[test]
+    fn inline_result_widens_the_region_instead_of_adding_a_line() {
+        let ws = sample_worksheet();
+        let regions = evaluate_worksheet(&ws);
+        let region = regions.iter().find(|region| region.id == 1).unwrap();
+        let RegionDisplayKind::Math {
+            layout, outcome, ..
+        } = &region.kind
+        else {
+            panic!("math region expected");
+        };
+        assert_eq!(outcome.as_ref().unwrap().sheet_text(), "= 2");
+        let lines = math_lines_for(layout, false, false, outcome.as_ref());
+        let origin = lines.result_origin.unwrap();
+        assert!(origin.x >= layout.content_width(&LayoutStyle::new(MATH_FONT_SIZE)));
+        assert!(region.bounds.width >= origin.x + 2.0 * REGION_PADDING);
+        assert!(
+            (region.bounds.height - (layout.content_height() + 2.0 * REGION_PADDING)).abs() < 4.0,
+            "height stays close to the expression: {:?}",
+            region.bounds
+        );
+    }
 
     fn temp_path(label: &str) -> PathBuf {
         let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
