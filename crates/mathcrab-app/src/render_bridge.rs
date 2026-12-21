@@ -344,6 +344,7 @@ fn emit_layout(node: &LayoutBox, origin: Point, depth: usize, out: &mut Vec<Draw
             let radicand_baseline = non_negative(radicand_metrics.baseline.0);
 
             let index_metrics = radical.index.as_ref().map(|index| index.metrics());
+            let index_width = index_metrics.map_or(0.0, |metrics| non_negative(metrics.width.0));
             let top_extra = index_metrics.map_or(0.0, |metrics| {
                 (non_negative(metrics.height.0) - radicand_top).max(0.0)
             });
@@ -370,21 +371,26 @@ fn emit_layout(node: &LayoutBox, origin: Point, depth: usize, out: &mut Vec<Draw
                 rect: Rect::new(ox + sign_width, top, bar_width, rule_thickness),
             });
 
+            let sign_x = ox + index_width;
+            let glyph_width = (sign_width - index_width).max(0.0);
             let mid_y = radicand_y + radicand_baseline * 0.6;
             let low_y = radicand_y + radicand_height.max(radicand_baseline);
-            let sign_stroke = rule_thickness.max(0.5).min(sign_width.max(0.5));
+            let sign_stroke = rule_thickness.max(0.5).min(glyph_width.max(0.5));
             let points = vec![
-                Point { x: ox, y: mid_y },
                 Point {
-                    x: ox + sign_width * 0.22,
+                    x: sign_x,
+                    y: mid_y,
+                },
+                Point {
+                    x: sign_x + glyph_width * 0.22,
                     y: mid_y - radicand_baseline * 0.08,
                 },
                 Point {
-                    x: ox + sign_width * 0.48,
+                    x: sign_x + glyph_width * 0.48,
                     y: low_y,
                 },
                 Point {
-                    x: ox + sign_width,
+                    x: sign_x + glyph_width,
                     y: top + rule_thickness * 0.5,
                 },
             ];
@@ -588,6 +594,35 @@ mod tests {
                 .any(|op| matches!(op, DrawOp::TextRun { text, .. } if text == "8"))
         );
         assert!(ops.iter().any(|op| matches!(op, DrawOp::Polyline { .. })));
+    }
+
+    #[test]
+    fn indexed_radical_places_sign_right_of_index() {
+        let style = LayoutStyle::default();
+        let radicand = sample_number(8.0);
+        let index = sample_number(3.0);
+        let index_width = index.width().0;
+        let boxed = layout_radical(radicand, Some(index), &style);
+        let ops = layout_to_draw_ops(&boxed, Point::default());
+        let index_x = ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::TextRun { origin, text, .. } if text == "3" => Some(origin.x),
+                _ => None,
+            })
+            .expect("index run");
+        let sign_x = ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Polyline { points, .. } => points.first().map(|point| point.x),
+                _ => None,
+            })
+            .expect("radical sign polyline");
+        assert!((index_x - 0.0).abs() < 1e-4);
+        assert!(
+            (sign_x - index_width).abs() < 1e-4,
+            "radical sign starts after the index: {sign_x} vs {index_width}"
+        );
     }
 
     #[test]
