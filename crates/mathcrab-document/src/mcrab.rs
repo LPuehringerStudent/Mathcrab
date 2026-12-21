@@ -18,7 +18,9 @@
 //!   optional `size`, optional per-region flags/formatting (`disable_calc`,
 //!   `show_border`, `optimize`, `display_unit`, `result_format`; each omitted
 //!   when at its default/absent), `kind`, then the kind payload (`statement`
-//!   for math, `text` for text, `collapsed`/`height`/`locked`/`children` for
+//!   for math, `text` for plain text, `rich_text` for styled rich text
+//!   (`{"paragraphs":[...]}` with paragraph styles, runs, hyperlinks, and
+//!   embedded math statements), `collapsed`/`height`/`locked`/`children` for
 //!   areas, `source`/`display_*` for images, `columns`/`rows` for tables,
 //!   `children` for solve blocks, `path` for includes, and the full plot model
 //!   (`plot_kind`, `title`, `x_expression`, axis styles/limits, traces,
@@ -53,6 +55,11 @@
 //!   `{"kind":"call","name":...,"args":[...]}`.
 //! - Text regions preserve the exact UTF-8 string, including newlines,
 //!   quotes, backslashes and non-ASCII characters. No trimming is performed.
+//!   Plain `kind: "text"` regions remain byte-identical to earlier v0 output;
+//!   rich text uses `kind: "rich_text"` with a `rich_text.paragraphs` array.
+//!   Default paragraph/run style fields are omitted in canonical output.
+//!   Hyperlink URLs, font families/sizes, HTML colors, embedded math ids, and
+//!   embedded statement ASTs are strictly validated.
 //! - `metadata` keys are sorted recursively in canonical output. No volatile
 //!   fields are synthesized on save.
 //!
@@ -110,6 +117,13 @@ use mathcrab_plot::{
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
+use crate::richtext::{
+    InlineNode, ListKind, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE_PT, MAX_HYPERLINK_URL_BYTES,
+    MAX_INDENT_LEVEL, MAX_RICH_TEXT_EMBEDDED_MATH, MAX_RICH_TEXT_HYPERLINK_RUNS,
+    MAX_RICH_TEXT_INLINES_PER_PARAGRAPH, MAX_RICH_TEXT_PARAGRAPHS, MAX_RICH_TEXT_TEXT_BYTES,
+    NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument, TextAlignment, TextRun,
+    TextRunStyle, TextScript,
+};
 use crate::settings::{
     CalculationSettings, ComplexDisplay, MatrixFormat, MatrixFormatOverride, NumberStyle, Radix,
     ResultFormat, ResultFormatOverride, SettingsError, TableCoordinate, TableSize, UnitFormat,
@@ -1344,23 +1358,33 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
     })
 }
 
+fn max_rich_text_embedded_id(document: &RichTextDocument) -> Option<u64> {
+    document.embedded_math().map(|embedded| embedded.id).max()
+}
+
 fn max_nested_region_id(kind: &RegionKind) -> Option<u64> {
+    fn record(max_id: &mut Option<u64>, candidate: u64) {
+        if max_id.is_none_or(|current| candidate > current) {
+            *max_id = Some(candidate);
+        }
+    }
     fn walk(region: &Region, max_id: &mut Option<u64>) {
         match &region.kind {
             RegionKind::Area(area) => {
                 for child in &area.children {
-                    if max_id.is_none_or(|current| child.id > current) {
-                        *max_id = Some(child.id);
-                    }
+                    record(max_id, child.id);
                     walk(child, max_id);
                 }
             }
             RegionKind::SolveBlock(block) => {
                 for child in &block.children {
-                    if max_id.is_none_or(|current| child.region.id > current) {
-                        *max_id = Some(child.region.id);
-                    }
+                    record(max_id, child.region.id);
                     walk(&child.region, max_id);
+                }
+            }
+            RegionKind::RichText(document) => {
+                if let Some(id) = max_rich_text_embedded_id(document) {
+                    record(max_id, id);
                 }
             }
             _ => {}
@@ -1370,18 +1394,19 @@ fn max_nested_region_id(kind: &RegionKind) -> Option<u64> {
     match kind {
         RegionKind::Area(area) => {
             for child in &area.children {
-                if max_id.is_none_or(|current| child.id > current) {
-                    max_id = Some(child.id);
-                }
+                record(&mut max_id, child.id);
                 walk(child, &mut max_id);
             }
         }
         RegionKind::SolveBlock(block) => {
             for child in &block.children {
-                if max_id.is_none_or(|current| child.region.id > current) {
-                    max_id = Some(child.region.id);
-                }
+                record(&mut max_id, child.region.id);
                 walk(&child.region, &mut max_id);
+            }
+        }
+        RegionKind::RichText(document) => {
+            if let Some(id) = max_rich_text_embedded_id(document) {
+                record(&mut max_id, id);
             }
         }
         _ => {}
@@ -2378,6 +2403,35 @@ fn parse_region_body(
         "text" => {
             let text = require_string(object, "text", path)?.to_string();
             (&["text"][..], RegionKind::Text(text))
+        }
+        "rich_text" => {
+            let rich_text_path = child_path(path, "rich_text");
+            let document = parse_rich_text_document(
+                require_field(object, "rich_text", path)?,
+                &rich_text_path,
+            )?;
+            validate_rich_text_document(&document, &rich_text_path)?;
+            // Embedded math ids share the worksheet id space with region ids so
+            // reading/evaluation order items have unique stable identifiers.
+            for embedded in document.embedded_math() {
+                if !seen_ids.insert(embedded.id) {
+                    let inline_path = index_path(
+                        &child_path(
+                            &index_path(
+                                &child_path(&rich_text_path, "paragraphs"),
+                                embedded.paragraph,
+                            ),
+                            "inlines",
+                        ),
+                        embedded.inline,
+                    );
+                    return Err(validation(
+                        child_path(&inline_path, "id"),
+                        format!("duplicate embedded math id {}", embedded.id),
+                    ));
+                }
+            }
+            (&["rich_text"][..], RegionKind::RichText(document))
         }
         "area" => {
             let collapsed = optional_bool(object, "collapsed", path)?.unwrap_or(false);
@@ -3520,6 +3574,627 @@ fn parse_size(value: &Value, path: &str) -> Result<Size, McrabError> {
     Ok(Size { width, height })
 }
 
+const SUPPORTED_HYPERLINK_SCHEMES: &[&str] = &[
+    "about", "blob", "callto", "ed2k", "file", "ftp", "git", "http", "https", "mailto", "ms-help",
+    "news", "nntp", "res", "sftp", "sip", "sips", "skype", "snmp", "spotify", "ssh", "svn", "tag",
+    "tel", "telnet", "tftp", "urn",
+];
+
+fn validate_rich_text_text(text: &str, path: &str) -> Result<(), McrabError> {
+    if text.len() > MAX_RICH_TEXT_TEXT_BYTES {
+        return Err(validation(
+            path,
+            format!(
+                "rich text run length {} bytes exceeds maximum {MAX_RICH_TEXT_TEXT_BYTES} bytes",
+                text.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_font_family(family: &str, path: &str) -> Result<(), McrabError> {
+    if family.trim().is_empty() {
+        return Err(validation(path, "font family must not be empty"));
+    }
+    if family.len() > MAX_FONT_FAMILY_BYTES {
+        return Err(validation(
+            path,
+            format!(
+                "font family length {} bytes exceeds maximum {MAX_FONT_FAMILY_BYTES} bytes",
+                family.len()
+            ),
+        ));
+    }
+    if family.chars().any(char::is_control) {
+        return Err(validation(
+            path,
+            "font family must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hex_color(color: &str, path: &str) -> Result<(), McrabError> {
+    let bytes = color.as_bytes();
+    let valid = bytes.first() == Some(&b'#')
+        && matches!(bytes.len(), 4 | 7 | 9)
+        && bytes[1..].iter().all(|byte| byte.is_ascii_hexdigit());
+    if valid {
+        Ok(())
+    } else {
+        Err(validation(
+            path,
+            "expected an HTML color in #rgb, #rrggbb, or #aarrggbb form",
+        ))
+    }
+}
+
+fn validate_percent_escapes(url: &str, path: &str) -> Result<(), McrabError> {
+    let bytes = url.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return Err(validation(
+                    path,
+                    "hyperlink URL contains a malformed percent escape",
+                ));
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn validate_hyperlink_url(url: &str, path: &str) -> Result<(), McrabError> {
+    if url.is_empty() {
+        return Err(validation(path, "expected a non-empty hyperlink URL"));
+    }
+    if url.len() > MAX_HYPERLINK_URL_BYTES {
+        return Err(validation(
+            path,
+            format!(
+                "hyperlink URL length {} bytes exceeds maximum {MAX_HYPERLINK_URL_BYTES} bytes",
+                url.len()
+            ),
+        ));
+    }
+    if url.chars().any(char::is_control) {
+        return Err(validation(
+            path,
+            "hyperlink URL must not contain control characters",
+        ));
+    }
+    if url.chars().any(|character| character.is_ascii_whitespace()) {
+        return Err(validation(
+            path,
+            "hyperlink URL must not contain whitespace",
+        ));
+    }
+    if url.starts_with('#') {
+        if url.len() == 1 {
+            return Err(validation(
+                path,
+                "internal hyperlink anchor must not be empty",
+            ));
+        }
+        validate_percent_escapes(url, path)?;
+        return Ok(());
+    }
+    if url.starts_with(':') {
+        return Err(validation(path, "hyperlink URL is missing a scheme"));
+    }
+    if let Some(colon) = url.find(':') {
+        let prefix = &url[..colon];
+        let scheme_like = !prefix.is_empty()
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+        if scheme_like {
+            let rest = &url[colon + 1..];
+            let is_windows_drive_path =
+                prefix.len() == 1 && (rest.starts_with('/') || rest.starts_with('\\'));
+            if !is_windows_drive_path {
+                let lowered = prefix.to_ascii_lowercase();
+                if !SUPPORTED_HYPERLINK_SCHEMES.contains(&lowered.as_str()) {
+                    return Err(validation(
+                        path,
+                        format!("unsupported hyperlink URL scheme {prefix:?}"),
+                    ));
+                }
+                if rest.is_empty() {
+                    return Err(validation(
+                        path,
+                        "hyperlink URL is missing a destination after the scheme",
+                    ));
+                }
+                if matches!(lowered.as_str(), "http" | "https" | "ftp") {
+                    let Some(authority_and_path) = rest.strip_prefix("//") else {
+                        return Err(validation(
+                            path,
+                            format!("{lowered} hyperlink URL must start with // after the scheme"),
+                        ));
+                    };
+                    let authority = authority_and_path
+                        .split(['/', '?', '#'])
+                        .next()
+                        .unwrap_or("");
+                    if authority.is_empty() {
+                        return Err(validation(path, "hyperlink URL is missing a host"));
+                    }
+                }
+                validate_percent_escapes(url, path)?;
+                return Ok(());
+            }
+        }
+    }
+    validate_percent_escapes(url, path)?;
+    Ok(())
+}
+
+fn validate_text_run_style(style: &TextRunStyle, path: &str) -> Result<(), McrabError> {
+    if let Some(family) = &style.font_family {
+        validate_font_family(family, &child_path(path, "font_family"))?;
+    }
+    if let Some(size) = style.font_size {
+        validate_positive_f32(size, &child_path(path, "font_size"), Some(MAX_FONT_SIZE_PT))?;
+    }
+    if let Some(color) = &style.color {
+        validate_hex_color(color, &child_path(path, "color"))?;
+    }
+    if let Some(highlight) = &style.highlight {
+        validate_hex_color(highlight, &child_path(path, "highlight"))?;
+    }
+    Ok(())
+}
+
+fn validate_text_run(run: &TextRun, path: &str) -> Result<(), McrabError> {
+    validate_rich_text_text(&run.text, &child_path(path, "text"))?;
+    validate_text_run_style(&run.style, &child_path(path, "style"))
+}
+
+fn validate_rich_text_document(document: &RichTextDocument, path: &str) -> Result<(), McrabError> {
+    let paragraphs_path = child_path(path, "paragraphs");
+    if document.paragraphs.len() > MAX_RICH_TEXT_PARAGRAPHS {
+        return Err(validation(
+            &paragraphs_path,
+            format!(
+                "paragraph count {} exceeds maximum {MAX_RICH_TEXT_PARAGRAPHS}",
+                document.paragraphs.len()
+            ),
+        ));
+    }
+    let mut seen_embedded_ids = BTreeSet::new();
+    let mut embedded_count = 0usize;
+    for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
+        let paragraph_path = index_path(&paragraphs_path, paragraph_index);
+        if paragraph.style.indent_level > MAX_INDENT_LEVEL {
+            return Err(validation(
+                child_path(&child_path(&paragraph_path, "style"), "indent_level"),
+                format!(
+                    "indent level {} exceeds maximum {MAX_INDENT_LEVEL}",
+                    paragraph.style.indent_level
+                ),
+            ));
+        }
+        let inlines_path = child_path(&paragraph_path, "inlines");
+        if paragraph.inlines.len() > MAX_RICH_TEXT_INLINES_PER_PARAGRAPH {
+            return Err(validation(
+                &inlines_path,
+                format!(
+                    "inline count {} exceeds maximum {MAX_RICH_TEXT_INLINES_PER_PARAGRAPH}",
+                    paragraph.inlines.len()
+                ),
+            ));
+        }
+        for (inline_index, inline) in paragraph.inlines.iter().enumerate() {
+            let inline_path = index_path(&inlines_path, inline_index);
+            match inline {
+                InlineNode::Run { text, style } => {
+                    validate_rich_text_text(text, &child_path(&inline_path, "text"))?;
+                    validate_text_run_style(style, &child_path(&inline_path, "style"))?;
+                }
+                InlineNode::Hyperlink { url, runs } => {
+                    validate_hyperlink_url(url, &child_path(&inline_path, "url"))?;
+                    let runs_path = child_path(&inline_path, "runs");
+                    if runs.is_empty() {
+                        return Err(validation(
+                            &runs_path,
+                            "hyperlink must contain at least one run",
+                        ));
+                    }
+                    if runs.len() > MAX_RICH_TEXT_HYPERLINK_RUNS {
+                        return Err(validation(
+                            &runs_path,
+                            format!(
+                                "hyperlink run count {} exceeds maximum {MAX_RICH_TEXT_HYPERLINK_RUNS}",
+                                runs.len()
+                            ),
+                        ));
+                    }
+                    for (run_index, run) in runs.iter().enumerate() {
+                        validate_text_run(run, &index_path(&runs_path, run_index))?;
+                    }
+                }
+                InlineNode::EmbeddedMath { id, .. } => {
+                    let id_path = child_path(&inline_path, "id");
+                    if *id == u64::MAX {
+                        return Err(validation(
+                            id_path,
+                            "embedded math id u64::MAX leaves no representable next id",
+                        ));
+                    }
+                    if !seen_embedded_ids.insert(*id) {
+                        return Err(validation(
+                            id_path,
+                            format!("duplicate embedded math id {id}"),
+                        ));
+                    }
+                    embedded_count = embedded_count.checked_add(1).ok_or_else(|| {
+                        validation(&inline_path, "embedded math count overflow".to_string())
+                    })?;
+                    if embedded_count > MAX_RICH_TEXT_EMBEDDED_MATH {
+                        return Err(validation(
+                            &inline_path,
+                            format!(
+                                "embedded math count exceeds maximum {MAX_RICH_TEXT_EMBEDDED_MATH}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct RichTextParseState {
+    seen_embedded_ids: HashSet<u64>,
+    embedded_count: usize,
+}
+
+fn parse_rich_text_document(value: &Value, path: &str) -> Result<RichTextDocument, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["paragraphs"], path)?;
+    let paragraphs_path = child_path(path, "paragraphs");
+    let paragraphs_array = require_field(object, "paragraphs", path)?
+        .as_array()
+        .ok_or_else(|| validation(&paragraphs_path, "expected an array of paragraphs"))?;
+    if paragraphs_array.len() > MAX_RICH_TEXT_PARAGRAPHS {
+        return Err(validation(
+            &paragraphs_path,
+            format!(
+                "paragraph count {} exceeds maximum {MAX_RICH_TEXT_PARAGRAPHS}",
+                paragraphs_array.len()
+            ),
+        ));
+    }
+    let mut state = RichTextParseState {
+        seen_embedded_ids: HashSet::new(),
+        embedded_count: 0,
+    };
+    let mut paragraphs = Vec::with_capacity(paragraphs_array.len());
+    for (index, value) in paragraphs_array.iter().enumerate() {
+        paragraphs.push(parse_paragraph(
+            value,
+            &index_path(&paragraphs_path, index),
+            &mut state,
+        )?);
+    }
+    Ok(RichTextDocument { paragraphs })
+}
+
+fn parse_paragraph(
+    value: &Value,
+    path: &str,
+    state: &mut RichTextParseState,
+) -> Result<Paragraph, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["style", "inlines"], path)?;
+    let style = match object.get("style") {
+        Some(value) => parse_paragraph_style(value, &child_path(path, "style"))?,
+        None => ParagraphStyle::default(),
+    };
+    let inlines_path = child_path(path, "inlines");
+    let inlines_array = require_field(object, "inlines", path)?
+        .as_array()
+        .ok_or_else(|| validation(&inlines_path, "expected an array of inline nodes"))?;
+    if inlines_array.len() > MAX_RICH_TEXT_INLINES_PER_PARAGRAPH {
+        return Err(validation(
+            &inlines_path,
+            format!(
+                "inline count {} exceeds maximum {MAX_RICH_TEXT_INLINES_PER_PARAGRAPH}",
+                inlines_array.len()
+            ),
+        ));
+    }
+    let mut inlines = Vec::with_capacity(inlines_array.len());
+    for (index, value) in inlines_array.iter().enumerate() {
+        inlines.push(parse_inline(
+            value,
+            &index_path(&inlines_path, index),
+            state,
+        )?);
+    }
+    Ok(Paragraph { style, inlines })
+}
+
+fn parse_paragraph_style(value: &Value, path: &str) -> Result<ParagraphStyle, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &["alignment", "list_kind", "indent_level", "style_name"],
+        path,
+    )?;
+    let alignment = match object.get("alignment") {
+        None => TextAlignment::Left,
+        Some(Value::String(token)) => TextAlignment::parse(token).ok_or_else(|| {
+            validation(
+                child_path(path, "alignment"),
+                format!("unknown paragraph alignment {token:?}"),
+            )
+        })?,
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "alignment"),
+                "expected a string",
+            ));
+        }
+    };
+    let list_kind = match object.get("list_kind") {
+        None => ListKind::None,
+        Some(Value::String(token)) => ListKind::parse(token).ok_or_else(|| {
+            validation(
+                child_path(path, "list_kind"),
+                format!("unknown list kind {token:?}"),
+            )
+        })?,
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "list_kind"),
+                "expected a string",
+            ));
+        }
+    };
+    let indent_level = match optional_u64(object, "indent_level", path)? {
+        None => 0,
+        Some(value) => {
+            if value > u64::from(MAX_INDENT_LEVEL) {
+                return Err(validation(
+                    child_path(path, "indent_level"),
+                    format!("indent level {value} exceeds maximum {MAX_INDENT_LEVEL}"),
+                ));
+            }
+            u8::try_from(value).map_err(|_| {
+                validation(
+                    child_path(path, "indent_level"),
+                    "indent level does not fit in u8",
+                )
+            })?
+        }
+    };
+    let style_name = match object.get("style_name") {
+        None => NamedTextStyle::Normal,
+        Some(Value::String(token)) => NamedTextStyle::parse(token).ok_or_else(|| {
+            validation(
+                child_path(path, "style_name"),
+                format!("unknown named text style {token:?}"),
+            )
+        })?,
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "style_name"),
+                "expected a string",
+            ));
+        }
+    };
+    Ok(ParagraphStyle {
+        alignment,
+        list_kind,
+        indent_level,
+        style_name,
+    })
+}
+
+fn parse_inline(
+    value: &Value,
+    path: &str,
+    state: &mut RichTextParseState,
+) -> Result<InlineNode, McrabError> {
+    let object = expect_object(value, path)?;
+    let kind_path = child_path(path, "kind");
+    let kind = require_field(object, "kind", path)?
+        .as_str()
+        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+    match kind {
+        "run" => {
+            check_unknown_fields(object, &["kind", "text", "style"], path)?;
+            let text = require_string(object, "text", path)?.to_string();
+            validate_rich_text_text(&text, &child_path(path, "text"))?;
+            let style = match object.get("style") {
+                Some(value) => parse_text_run_style(value, &child_path(path, "style"))?,
+                None => TextRunStyle::default(),
+            };
+            Ok(InlineNode::Run { text, style })
+        }
+        "hyperlink" => {
+            check_unknown_fields(object, &["kind", "url", "runs"], path)?;
+            let url = require_string(object, "url", path)?.to_string();
+            validate_hyperlink_url(&url, &child_path(path, "url"))?;
+            let runs_path = child_path(path, "runs");
+            let runs_array = require_field(object, "runs", path)?
+                .as_array()
+                .ok_or_else(|| validation(&runs_path, "expected an array of hyperlink runs"))?;
+            if runs_array.is_empty() {
+                return Err(validation(
+                    &runs_path,
+                    "hyperlink must contain at least one run",
+                ));
+            }
+            if runs_array.len() > MAX_RICH_TEXT_HYPERLINK_RUNS {
+                return Err(validation(
+                    &runs_path,
+                    format!(
+                        "hyperlink run count {} exceeds maximum {MAX_RICH_TEXT_HYPERLINK_RUNS}",
+                        runs_array.len()
+                    ),
+                ));
+            }
+            let mut runs = Vec::with_capacity(runs_array.len());
+            for (index, value) in runs_array.iter().enumerate() {
+                runs.push(parse_text_run(value, &index_path(&runs_path, index))?);
+            }
+            Ok(InlineNode::Hyperlink { url, runs })
+        }
+        "embedded_math" => {
+            check_unknown_fields(object, &["kind", "id", "statement"], path)?;
+            let id = require_u64(object, "id", path)?;
+            let id_path = child_path(path, "id");
+            if id == u64::MAX {
+                return Err(validation(
+                    id_path,
+                    "embedded math id u64::MAX leaves no representable next id",
+                ));
+            }
+            if !state.seen_embedded_ids.insert(id) {
+                return Err(validation(
+                    id_path,
+                    format!("duplicate embedded math id {id}"),
+                ));
+            }
+            state.embedded_count = state
+                .embedded_count
+                .checked_add(1)
+                .ok_or_else(|| validation(&id_path, "embedded math count overflow".to_string()))?;
+            if state.embedded_count > MAX_RICH_TEXT_EMBEDDED_MATH {
+                return Err(validation(
+                    &id_path,
+                    format!("embedded math count exceeds maximum {MAX_RICH_TEXT_EMBEDDED_MATH}"),
+                ));
+            }
+            let statement = parse_statement(
+                require_field(object, "statement", path)?,
+                &child_path(path, "statement"),
+            )?;
+            Ok(InlineNode::EmbeddedMath { id, statement })
+        }
+        other => Err(unsupported_feature(
+            kind_path,
+            format!("unknown or reserved inline kind {other:?}"),
+        )),
+    }
+}
+
+fn parse_text_run(value: &Value, path: &str) -> Result<TextRun, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["text", "style"], path)?;
+    let text = require_string(object, "text", path)?.to_string();
+    validate_rich_text_text(&text, &child_path(path, "text"))?;
+    let style = match object.get("style") {
+        Some(value) => parse_text_run_style(value, &child_path(path, "style"))?,
+        None => TextRunStyle::default(),
+    };
+    Ok(TextRun { text, style })
+}
+
+fn parse_text_run_style(value: &Value, path: &str) -> Result<TextRunStyle, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "font_family",
+            "font_size",
+            "bold",
+            "italic",
+            "underline",
+            "strikethrough",
+            "script",
+            "color",
+            "highlight",
+        ],
+        path,
+    )?;
+    let font_family = match object.get("font_family") {
+        None => None,
+        Some(Value::String(family)) => {
+            validate_font_family(family, &child_path(path, "font_family"))?;
+            Some(family.clone())
+        }
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "font_family"),
+                "expected a string",
+            ));
+        }
+    };
+    let font_size = match object.get("font_size") {
+        None => None,
+        Some(value) => {
+            let number = value.as_f64().ok_or_else(|| {
+                validation(child_path(path, "font_size"), "expected a JSON number")
+            })?;
+            Some(parse_positive_f32(
+                number,
+                &child_path(path, "font_size"),
+                Some(MAX_FONT_SIZE_PT),
+            )?)
+        }
+    };
+    let bold = optional_bool(object, "bold", path)?.unwrap_or(false);
+    let italic = optional_bool(object, "italic", path)?.unwrap_or(false);
+    let underline = optional_bool(object, "underline", path)?.unwrap_or(false);
+    let strikethrough = optional_bool(object, "strikethrough", path)?.unwrap_or(false);
+    let script = match object.get("script") {
+        None => TextScript::Normal,
+        Some(Value::String(token)) => TextScript::parse(token).ok_or_else(|| {
+            validation(
+                child_path(path, "script"),
+                format!("unknown text script {token:?}"),
+            )
+        })?,
+        Some(_) => return Err(validation(child_path(path, "script"), "expected a string")),
+    };
+    let color = match object.get("color") {
+        None => None,
+        Some(Value::String(value)) => {
+            validate_hex_color(value, &child_path(path, "color"))?;
+            Some(value.clone())
+        }
+        Some(_) => return Err(validation(child_path(path, "color"), "expected a string")),
+    };
+    let highlight = match object.get("highlight") {
+        None => None,
+        Some(Value::String(value)) => {
+            validate_hex_color(value, &child_path(path, "highlight"))?;
+            Some(value.clone())
+        }
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "highlight"),
+                "expected a string",
+            ));
+        }
+    };
+    Ok(TextRunStyle {
+        font_family,
+        font_size,
+        bold,
+        italic,
+        underline,
+        strikethrough,
+        script,
+        color,
+        highlight,
+    })
+}
+
 fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
     let object = expect_object(value, path)?;
     let kind_path = child_path(path, "kind");
@@ -4035,6 +4710,26 @@ fn validate_region_model(
     }
     match &region.kind {
         RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::PageBreak => {}
+        RegionKind::RichText(document) => {
+            let rich_text_path = child_path(path, "rich_text");
+            validate_rich_text_document(document, &rich_text_path)?;
+            let paragraphs_path = child_path(&rich_text_path, "paragraphs");
+            for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
+                let paragraph_path = index_path(&paragraphs_path, paragraph_index);
+                let inlines_path = child_path(&paragraph_path, "inlines");
+                for (inline_index, inline) in paragraph.inlines.iter().enumerate() {
+                    if let InlineNode::EmbeddedMath { id, .. } = inline
+                        && !seen.insert(*id)
+                    {
+                        let inline_path = index_path(&inlines_path, inline_index);
+                        return Err(validation(
+                            child_path(&inline_path, "id"),
+                            format!("duplicate embedded math id {id}"),
+                        ));
+                    }
+                }
+            }
+        }
         RegionKind::Image(image) => validate_image_content(image, path)?,
         RegionKind::Table(table) => validate_table_data(table, path)?,
         RegionKind::Area(area) => {
@@ -4591,6 +5286,18 @@ impl CanonicalWriter {
                 self.push_json_string(text, &child_path(path, "text"))?;
                 self.out.push('\n');
             }
+            RegionKind::RichText(document) => {
+                self.out.push_str("\"rich_text\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"rich_text\": ");
+                self.write_rich_text_document(
+                    document,
+                    field_indent,
+                    json_depth + 1,
+                    &child_path(path, "rich_text"),
+                )?;
+                self.out.push('\n');
+            }
             RegionKind::Area(area) => {
                 self.out.push_str("\"area\",\n");
                 let mut first = true;
@@ -4762,6 +5469,295 @@ impl CanonicalWriter {
                 self.out.push('\n');
             }
         }
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_rich_text_document(
+        &mut self,
+        document: &RichTextDocument,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"paragraphs\": ");
+        let paragraphs_path = child_path(path, "paragraphs");
+        if document.paragraphs.is_empty() {
+            self.out.push_str("[]");
+        } else {
+            self.out.push_str("[\n");
+            for (index, paragraph) in document.paragraphs.iter().enumerate() {
+                if index > 0 {
+                    self.out.push_str(",\n");
+                }
+                let paragraph_path = index_path(&paragraphs_path, index);
+                self.push_indent(field_indent + 1);
+                self.write_paragraph(paragraph, field_indent + 1, json_depth + 2, &paragraph_path)?;
+            }
+            self.out.push('\n');
+            self.push_indent(field_indent);
+            self.out.push(']');
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_paragraph(
+        &mut self,
+        paragraph: &Paragraph,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        let mut first = true;
+        if !paragraph.style.is_default() {
+            self.push_indent(field_indent);
+            self.out.push_str("\"style\": ");
+            self.write_paragraph_style(
+                &paragraph.style,
+                field_indent,
+                json_depth + 1,
+                &child_path(path, "style"),
+            )?;
+            first = false;
+        }
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"inlines\": ");
+        let inlines_path = child_path(path, "inlines");
+        if paragraph.inlines.is_empty() {
+            self.out.push_str("[]");
+        } else {
+            self.out.push_str("[\n");
+            for (index, inline) in paragraph.inlines.iter().enumerate() {
+                if index > 0 {
+                    self.out.push_str(",\n");
+                }
+                let inline_path = index_path(&inlines_path, index);
+                self.push_indent(field_indent + 1);
+                self.write_inline(inline, field_indent + 1, json_depth + 2, &inline_path)?;
+            }
+            self.out.push('\n');
+            self.push_indent(field_indent);
+            self.out.push(']');
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_paragraph_style(
+        &mut self,
+        style: &ParagraphStyle,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        let mut first = true;
+        if style.alignment != TextAlignment::Left {
+            self.push_indent(field_indent);
+            self.out.push_str("\"alignment\": ");
+            self.push_json_string(style.alignment.as_str(), &child_path(path, "alignment"))?;
+            first = false;
+        }
+        if style.list_kind != ListKind::None {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"list_kind\": ");
+            self.push_json_string(style.list_kind.as_str(), &child_path(path, "list_kind"))?;
+        }
+        if style.indent_level != 0 {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"indent_level\": ");
+            self.out.push_str(&style.indent_level.to_string());
+        }
+        if style.style_name != NamedTextStyle::Normal {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"style_name\": ");
+            self.push_json_string(style.style_name.as_str(), &child_path(path, "style_name"))?;
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_inline(
+        &mut self,
+        inline: &InlineNode,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        match inline {
+            InlineNode::Run { text, style } => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"run\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"text\": ");
+                self.push_json_string(text, &child_path(path, "text"))?;
+                if !style.is_default() {
+                    self.out.push_str(",\n");
+                    self.push_indent(field_indent);
+                    self.out.push_str("\"style\": ");
+                    self.write_text_run_style(
+                        style,
+                        field_indent,
+                        json_depth + 1,
+                        &child_path(path, "style"),
+                    )?;
+                }
+                self.out.push('\n');
+            }
+            InlineNode::Hyperlink { url, runs } => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"hyperlink\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"url\": ");
+                self.push_json_string(url, &child_path(path, "url"))?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"runs\": ");
+                let runs_path = child_path(path, "runs");
+                if runs.is_empty() {
+                    self.out.push_str("[]\n");
+                } else {
+                    self.out.push_str("[\n");
+                    for (index, run) in runs.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        let run_path = index_path(&runs_path, index);
+                        self.push_indent(field_indent + 1);
+                        self.write_text_run(run, field_indent + 1, json_depth + 2, &run_path)?;
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push_str("]\n");
+                }
+            }
+            InlineNode::EmbeddedMath { id, statement } => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"embedded_math\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"id\": ");
+                self.out.push_str(&id.to_string());
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"statement\": ");
+                self.write_statement(
+                    statement,
+                    field_indent,
+                    json_depth + 1,
+                    &child_path(path, "statement"),
+                )?;
+                self.out.push('\n');
+            }
+        }
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_text_run(
+        &mut self,
+        run: &TextRun,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"text\": ");
+        self.push_json_string(&run.text, &child_path(path, "text"))?;
+        if !run.style.is_default() {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"style\": ");
+            self.write_text_run_style(
+                &run.style,
+                field_indent,
+                json_depth + 1,
+                &child_path(path, "style"),
+            )?;
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_text_run_style(
+        &mut self,
+        style: &TextRunStyle,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        let mut first = true;
+        if let Some(family) = &style.font_family {
+            self.push_indent(field_indent);
+            self.out.push_str("\"font_family\": ");
+            self.push_json_string(family, &child_path(path, "font_family"))?;
+            first = false;
+        }
+        if let Some(size) = style.font_size {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"font_size\": ");
+            self.push_f32(size, &child_path(path, "font_size"))?;
+        }
+        if style.bold {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"bold\": true");
+        }
+        if style.italic {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"italic\": true");
+        }
+        if style.underline {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"underline\": true");
+        }
+        if style.strikethrough {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"strikethrough\": true");
+        }
+        if style.script != TextScript::Normal {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"script\": ");
+            self.push_json_string(style.script.as_str(), &child_path(path, "script"))?;
+        }
+        if let Some(color) = &style.color {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"color\": ");
+            self.push_json_string(color, &child_path(path, "color"))?;
+        }
+        if let Some(highlight) = &style.highlight {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"highlight\": ");
+            self.push_json_string(highlight, &child_path(path, "highlight"))?;
+        }
+        self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
         Ok(())
@@ -5957,6 +6953,12 @@ impl CanonicalWriter {
                 return Err(unsupported_feature(
                     path,
                     "calculus AST serialization is not yet supported in .mcrab v0",
+                ));
+            }
+            Expr::Program(_) => {
+                return Err(unsupported_feature(
+                    path,
+                    "program AST serialization is not yet supported in .mcrab v0",
                 ));
             }
             Expr::Call { name, args } => {
