@@ -22,3 +22,4 @@ Thumbs.db
 # Blender backups and local tool state
 *.blend1
 .serena/
+/dist/
