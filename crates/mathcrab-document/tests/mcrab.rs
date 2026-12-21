@@ -733,8 +733,8 @@ fn rejects_unknown_fields_and_reserved_tags_with_paths() {
     let error = parse_value(&doc).unwrap_err();
     expect_validation_path(error, "regions[0].statement.expr.extra");
 
-    // Reserved future region kinds fail closed.
-    for kind in ["plot", "solve_block", "image", "container", "unknown"] {
+    // Reserved or unknown region kinds fail closed.
+    for kind in ["plot", "container", "chart", "unknown"] {
         let mut doc = minimal_doc();
         doc["regions"] = json!([{
             "id": 0,
