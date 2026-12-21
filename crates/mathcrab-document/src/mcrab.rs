@@ -14,8 +14,16 @@
 //!
 //! - Top-level fields, in canonical order: `format`, `version`, `title`,
 //!   `pages`, `regions`, `settings`, and optional `metadata` (omitted when
-//!   empty). Region fields: `id`, `page`, `position`, optional `size`, `kind`,
-//!   then the kind payload (`statement` for math, `text` for text).
+//!   empty). Region fields: `id`, `page`, `position`, optional `size`, optional
+//!   per-region flags/formatting (`disable_calc`, `show_border`, `optimize`,
+//!   `display_unit`, `result_format`; each omitted when at its default/absent),
+//!   `kind`, then the kind payload (`statement` for math, `text` for text).
+//! - `settings` always emits the legacy v0 `unit_system`, `show_units`, and
+//!   `precision` fields. Optional `calculation` and `result_format` objects
+//!   carry [`CalculationSettings`] and [`crate::ResultFormat`];
+//!   they are omitted when equal to their Prime 12 defaults so existing v0
+//!   files keep byte-identical canonical output. When present, missing
+//!   subfields default to those same Prime 12 values.
 //! - Regions are written sorted by ascending `id`; IDs are unique and stable.
 //!   `Worksheet::next_id` is not stored and is recomputed as `max(id) + 1`
 //!   (or `0` for an empty worksheet) when loading.
@@ -47,7 +55,10 @@
 //!
 //! Current limits: [`MAX_FILE_BYTES`], [`MAX_REGIONS`], [`MAX_JSON_DEPTH`],
 //! [`MAX_AST_DEPTH`], [`MAX_METADATA_BYTES`], page dimensions up to
-//! [`MAX_PAGE_DIMENSION_PT`], and settings precision `1..=15`.
+//! [`MAX_PAGE_DIMENSION_PT`], legacy settings precision `1..=15`, calculation
+//! tolerances `0..=1`, result-format precision/exponential threshold `0..=15`,
+//! zero/complex thresholds `0..=307`, and matrix viewport dimensions at least
+//! `1`.
 //!
 //! # Example
 //!
@@ -80,6 +91,11 @@ use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
+use crate::settings::{
+    CalculationSettings, ComplexDisplay, MatrixFormat, MatrixFormatOverride, NumberStyle, Radix,
+    ResultFormat, ResultFormatOverride, SettingsError, TableCoordinate, TableSize, UnitFormat,
+    UnitFormatOverride, ZeroOverZeroPolicy,
+};
 use crate::{Metadata, Page, Position, Region, RegionKind, Settings, Size, UnitSystem, Worksheet};
 
 /// Literal value of the top-level `format` field.
@@ -622,7 +638,8 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
     let title = require_string(object, "title", "")?.to_string();
     let pages = parse_pages(require_field(object, "pages", "")?)?;
     let regions = parse_regions(require_field(object, "regions", "")?, pages.len())?;
-    let settings = parse_settings(require_field(object, "settings", "")?)?;
+    let (settings, calculation, result_format) =
+        parse_worksheet_settings(require_field(object, "settings", "")?)?;
     let metadata = match object.get("metadata") {
         Some(value) => parse_metadata(value)?,
         None => Metadata::new(),
@@ -653,6 +670,8 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
         title,
         pages,
         settings,
+        calculation,
+        result_format,
         metadata,
         region_sizes,
         region_pages,
@@ -697,11 +716,19 @@ fn parse_pages(value: &Value) -> Result<Vec<Page>, McrabError> {
     Ok(pages)
 }
 
-fn parse_settings(value: &Value) -> Result<Settings, McrabError> {
+fn parse_worksheet_settings(
+    value: &Value,
+) -> Result<(Settings, CalculationSettings, ResultFormat), McrabError> {
     let object = expect_object(value, "settings")?;
     check_unknown_fields(
         object,
-        &["unit_system", "show_units", "precision"],
+        &[
+            "unit_system",
+            "show_units",
+            "precision",
+            "calculation",
+            "result_format",
+        ],
         "settings",
     )?;
     let unit_system = match require_string(object, "unit_system", "settings")? {
@@ -723,11 +750,464 @@ fn parse_settings(value: &Value) -> Result<Settings, McrabError> {
             format!("precision {precision_value} is outside 1..=15"),
         ));
     }
-    Ok(Settings {
-        unit_system,
-        show_units,
-        precision: precision_value as u8,
+    let calculation = match object.get("calculation") {
+        Some(value) => parse_calculation_settings(value, "settings.calculation")?,
+        None => CalculationSettings::default(),
+    };
+    let result_format = match object.get("result_format") {
+        Some(value) => parse_result_format(value, "settings.result_format")?,
+        None => ResultFormat::default(),
+    };
+    Ok((
+        Settings {
+            unit_system,
+            show_units,
+            precision: precision_value as u8,
+        },
+        calculation,
+        result_format,
+    ))
+}
+
+fn optional_bool(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<bool>, McrabError> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(validation(child_path(path, key), "expected a boolean")),
+    }
+}
+
+fn optional_u64(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<u64>, McrabError> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            validation(
+                child_path(path, key),
+                "expected a non-negative integer representable as u64",
+            )
+        }),
+    }
+}
+
+fn optional_i32(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<i32>, McrabError> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let Some(integer) = value.as_i64() else {
+                return Err(validation(
+                    child_path(path, key),
+                    "expected a signed 32-bit integer",
+                ));
+            };
+            i32::try_from(integer).map(Some).map_err(|_| {
+                validation(
+                    child_path(path, key),
+                    format!("integer {integer} is outside the i32 range"),
+                )
+            })
+        }
+    }
+}
+
+fn optional_u8(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<u8>, McrabError> {
+    match optional_u64(object, key, path)? {
+        None => Ok(None),
+        Some(value) => u8::try_from(value).map(Some).map_err(|_| {
+            validation(
+                child_path(path, key),
+                format!("integer {value} is outside the u8 range"),
+            )
+        }),
+    }
+}
+
+fn optional_u16(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<u16>, McrabError> {
+    match optional_u64(object, key, path)? {
+        None => Ok(None),
+        Some(value) => u16::try_from(value).map(Some).map_err(|_| {
+            validation(
+                child_path(path, key),
+                format!("integer {value} is outside the u16 range"),
+            )
+        }),
+    }
+}
+
+fn optional_f64(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<f64>, McrabError> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| validation(child_path(path, key), "expected a JSON number"))?;
+            if !number.is_finite() {
+                return Err(validation(
+                    child_path(path, key),
+                    "expected a finite number",
+                ));
+            }
+            Ok(Some(number))
+        }
+    }
+}
+
+fn optional_token<T>(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<T>, McrabError>
+where
+    T: std::str::FromStr<Err = SettingsError>,
+{
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(token)) => token
+            .parse::<T>()
+            .map(Some)
+            .map_err(|error| validation(child_path(path, key), error.message)),
+        Some(_) => Err(validation(child_path(path, key), "expected a string")),
+    }
+}
+
+fn validate_parsed_settings<T>(
+    result: &T,
+    path: &str,
+    validate: impl FnOnce(&T) -> Result<(), SettingsError>,
+) -> Result<(), McrabError> {
+    validate(result).map_err(|error| validation(child_path(path, &error.field), error.message))
+}
+
+fn parse_calculation_settings(
+    value: &Value,
+    path: &str,
+) -> Result<CalculationSettings, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "origin",
+            "tol",
+            "ctol",
+            "random_seed",
+            "auto_recalculate",
+            "strict_singularity_check",
+            "exact_boolean",
+            "units_in_symbolics",
+            "constants_in_symbolics",
+            "zero_over_zero",
+        ],
+        path,
+    )?;
+    let defaults = CalculationSettings::default();
+    let result = CalculationSettings {
+        origin: optional_i32(object, "origin", path)?.unwrap_or(defaults.origin),
+        tol: optional_f64(object, "tol", path)?.unwrap_or(defaults.tol),
+        ctol: optional_f64(object, "ctol", path)?.unwrap_or(defaults.ctol),
+        random_seed: optional_u64(object, "random_seed", path)?.unwrap_or(defaults.random_seed),
+        auto_recalculate: optional_bool(object, "auto_recalculate", path)?
+            .unwrap_or(defaults.auto_recalculate),
+        strict_singularity_check: optional_bool(object, "strict_singularity_check", path)?
+            .unwrap_or(defaults.strict_singularity_check),
+        exact_boolean: optional_bool(object, "exact_boolean", path)?
+            .unwrap_or(defaults.exact_boolean),
+        units_in_symbolics: optional_bool(object, "units_in_symbolics", path)?
+            .unwrap_or(defaults.units_in_symbolics),
+        constants_in_symbolics: optional_bool(object, "constants_in_symbolics", path)?
+            .unwrap_or(defaults.constants_in_symbolics),
+        zero_over_zero: optional_token::<ZeroOverZeroPolicy>(object, "zero_over_zero", path)?
+            .unwrap_or(defaults.zero_over_zero),
+    };
+    validate_parsed_settings(&result, path, CalculationSettings::validate)?;
+    Ok(result)
+}
+
+fn parse_number_style(object: &Map<String, Value>, path: &str) -> Result<NumberStyle, McrabError> {
+    Ok(
+        optional_token::<NumberStyle>(object, "number_style", path)?
+            .unwrap_or(NumberStyle::General),
+    )
+}
+
+fn parse_radix(object: &Map<String, Value>, path: &str) -> Result<Radix, McrabError> {
+    Ok(optional_token::<Radix>(object, "radix", path)?.unwrap_or(Radix::Decimal))
+}
+
+fn parse_complex_display(
+    object: &Map<String, Value>,
+    path: &str,
+) -> Result<ComplexDisplay, McrabError> {
+    Ok(
+        optional_token::<ComplexDisplay>(object, "complex_display", path)?
+            .unwrap_or(ComplexDisplay::CartesianI),
+    )
+}
+
+fn parse_result_format(value: &Value, path: &str) -> Result<ResultFormat, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "number_style",
+            "precision",
+            "show_trailing_zeros",
+            "use_e_notation",
+            "use_mixed_numbers",
+            "radix",
+            "complex_display",
+            "exponential_threshold",
+            "zero_threshold",
+            "complex_threshold",
+            "matrix",
+            "unit",
+        ],
+        path,
+    )?;
+    let defaults = ResultFormat::default();
+    let matrix = match object.get("matrix") {
+        Some(value) => parse_matrix_format(value, &child_path(path, "matrix"))?,
+        None => defaults.matrix,
+    };
+    let unit = match object.get("unit") {
+        Some(value) => parse_unit_format(value, &child_path(path, "unit"))?,
+        None => defaults.unit,
+    };
+    let result = ResultFormat {
+        number_style: parse_number_style(object, path)?,
+        precision: optional_u8(object, "precision", path)?.unwrap_or(defaults.precision),
+        show_trailing_zeros: optional_bool(object, "show_trailing_zeros", path)?
+            .unwrap_or(defaults.show_trailing_zeros),
+        use_e_notation: optional_bool(object, "use_e_notation", path)?
+            .unwrap_or(defaults.use_e_notation),
+        use_mixed_numbers: optional_bool(object, "use_mixed_numbers", path)?
+            .unwrap_or(defaults.use_mixed_numbers),
+        radix: parse_radix(object, path)?,
+        complex_display: parse_complex_display(object, path)?,
+        exponential_threshold: optional_u8(object, "exponential_threshold", path)?
+            .unwrap_or(defaults.exponential_threshold),
+        zero_threshold: optional_u16(object, "zero_threshold", path)?
+            .unwrap_or(defaults.zero_threshold),
+        complex_threshold: optional_u16(object, "complex_threshold", path)?
+            .unwrap_or(defaults.complex_threshold),
+        matrix,
+        unit,
+    };
+    validate_parsed_settings(&result, path, ResultFormat::validate)?;
+    Ok(result)
+}
+
+fn parse_matrix_format(value: &Value, path: &str) -> Result<MatrixFormat, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &["expand_nested_arrays", "show_indices", "offset", "size"],
+        path,
+    )?;
+    let defaults = MatrixFormat::default();
+    let offset = match object.get("offset") {
+        Some(value) => parse_table_coordinate(value, &child_path(path, "offset"))?,
+        None => defaults.offset,
+    };
+    let size = match object.get("size") {
+        Some(value) => parse_table_size(value, &child_path(path, "size"))?,
+        None => defaults.size,
+    };
+    let result = MatrixFormat {
+        expand_nested_arrays: optional_bool(object, "expand_nested_arrays", path)?
+            .unwrap_or(defaults.expand_nested_arrays),
+        show_indices: optional_bool(object, "show_indices", path)?.unwrap_or(defaults.show_indices),
+        offset,
+        size,
+    };
+    validate_parsed_settings(&result, path, MatrixFormat::validate)?;
+    Ok(result)
+}
+
+fn parse_unit_format(value: &Value, path: &str) -> Result<UnitFormat, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &["format_units", "simplify_units", "fractional_unit_exponent"],
+        path,
+    )?;
+    let defaults = UnitFormat::default();
+    Ok(UnitFormat {
+        format_units: optional_bool(object, "format_units", path)?.unwrap_or(defaults.format_units),
+        simplify_units: optional_bool(object, "simplify_units", path)?
+            .unwrap_or(defaults.simplify_units),
+        fractional_unit_exponent: optional_bool(object, "fractional_unit_exponent", path)?
+            .unwrap_or(defaults.fractional_unit_exponent),
     })
+}
+
+fn parse_table_coordinate(value: &Value, path: &str) -> Result<TableCoordinate, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["row", "column"], path)?;
+    let row = usize::try_from(require_u64(object, "row", path)?)
+        .map_err(|_| validation(child_path(path, "row"), "row index does not fit in usize"))?;
+    let column = usize::try_from(require_u64(object, "column", path)?).map_err(|_| {
+        validation(
+            child_path(path, "column"),
+            "column index does not fit in usize",
+        )
+    })?;
+    Ok(TableCoordinate { row, column })
+}
+
+fn parse_table_size(value: &Value, path: &str) -> Result<TableSize, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["rows", "columns"], path)?;
+    let rows = usize::try_from(require_u64(object, "rows", path)?)
+        .map_err(|_| validation(child_path(path, "rows"), "row count does not fit in usize"))?;
+    let columns = usize::try_from(require_u64(object, "columns", path)?).map_err(|_| {
+        validation(
+            child_path(path, "columns"),
+            "column count does not fit in usize",
+        )
+    })?;
+    Ok(TableSize { rows, columns })
+}
+
+fn parse_result_format_override(
+    value: &Value,
+    path: &str,
+) -> Result<ResultFormatOverride, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "number_style",
+            "precision",
+            "show_trailing_zeros",
+            "use_e_notation",
+            "use_mixed_numbers",
+            "radix",
+            "complex_display",
+            "exponential_threshold",
+            "zero_threshold",
+            "complex_threshold",
+            "matrix",
+            "unit",
+        ],
+        path,
+    )?;
+    let matrix = match object.get("matrix") {
+        Some(value) => Some(parse_matrix_format_override(
+            value,
+            &child_path(path, "matrix"),
+        )?),
+        None => None,
+    };
+    let unit = match object.get("unit") {
+        Some(value) => Some(parse_unit_format_override(
+            value,
+            &child_path(path, "unit"),
+        )?),
+        None => None,
+    };
+    let result = ResultFormatOverride {
+        number_style: optional_token::<NumberStyle>(object, "number_style", path)?,
+        precision: optional_u8(object, "precision", path)?,
+        show_trailing_zeros: optional_bool(object, "show_trailing_zeros", path)?,
+        use_e_notation: optional_bool(object, "use_e_notation", path)?,
+        use_mixed_numbers: optional_bool(object, "use_mixed_numbers", path)?,
+        radix: optional_token::<Radix>(object, "radix", path)?,
+        complex_display: optional_token::<ComplexDisplay>(object, "complex_display", path)?,
+        exponential_threshold: optional_u8(object, "exponential_threshold", path)?,
+        zero_threshold: optional_u16(object, "zero_threshold", path)?,
+        complex_threshold: optional_u16(object, "complex_threshold", path)?,
+        matrix,
+        unit,
+    };
+    validate_parsed_settings(&result, path, ResultFormatOverride::validate)?;
+    Ok(result)
+}
+
+fn parse_matrix_format_override(
+    value: &Value,
+    path: &str,
+) -> Result<MatrixFormatOverride, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &["expand_nested_arrays", "show_indices", "offset", "size"],
+        path,
+    )?;
+    let offset = match object.get("offset") {
+        Some(value) => Some(parse_table_coordinate(value, &child_path(path, "offset"))?),
+        None => None,
+    };
+    let size = match object.get("size") {
+        Some(value) => Some(parse_table_size(value, &child_path(path, "size"))?),
+        None => None,
+    };
+    let result = MatrixFormatOverride {
+        expand_nested_arrays: optional_bool(object, "expand_nested_arrays", path)?,
+        show_indices: optional_bool(object, "show_indices", path)?,
+        offset,
+        size,
+    };
+    validate_parsed_settings(&result, path, MatrixFormatOverride::validate)?;
+    Ok(result)
+}
+
+fn parse_unit_format_override(value: &Value, path: &str) -> Result<UnitFormatOverride, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &["format_units", "simplify_units", "fractional_unit_exponent"],
+        path,
+    )?;
+    Ok(UnitFormatOverride {
+        format_units: optional_bool(object, "format_units", path)?,
+        simplify_units: optional_bool(object, "simplify_units", path)?,
+        fractional_unit_exponent: optional_bool(object, "fractional_unit_exponent", path)?,
+    })
+}
+
+fn parse_optional_display_unit(
+    object: &Map<String, Value>,
+    path: &str,
+) -> Result<Option<String>, McrabError> {
+    match object.get("display_unit") {
+        None => Ok(None),
+        Some(Value::String(unit)) => {
+            if unit.trim().is_empty() {
+                return Err(validation(
+                    child_path(path, "display_unit"),
+                    "expected a non-empty unit symbol",
+                ));
+            }
+            Ok(Some(unit.clone()))
+        }
+        Some(_) => Err(validation(
+            child_path(path, "display_unit"),
+            "expected a string",
+        )),
+    }
 }
 
 fn parse_metadata(value: &Value) -> Result<Metadata, McrabError> {
@@ -788,6 +1268,17 @@ fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, 
             Some(value) => Some(parse_size(value, &size_path)?),
             None => None,
         };
+        let disable_calc = optional_bool(object, "disable_calc", &path)?.unwrap_or(false);
+        let show_border = optional_bool(object, "show_border", &path)?.unwrap_or(false);
+        let optimize = optional_bool(object, "optimize", &path)?.unwrap_or(false);
+        let display_unit = parse_optional_display_unit(object, &path)?;
+        let result_format = match object.get("result_format") {
+            Some(value) => Some(parse_result_format_override(
+                value,
+                &child_path(&path, "result_format"),
+            )?),
+            None => None,
+        };
         let kind_path = child_path(&path, "kind");
         let kind = require_field(object, "kind", &path)?
             .as_str()
@@ -799,14 +1290,38 @@ fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, 
                     &child_path(&path, "statement"),
                 )?;
                 (
-                    &["id", "page", "position", "size", "kind", "statement"][..],
+                    &[
+                        "id",
+                        "page",
+                        "position",
+                        "size",
+                        "kind",
+                        "statement",
+                        "disable_calc",
+                        "show_border",
+                        "optimize",
+                        "display_unit",
+                        "result_format",
+                    ][..],
                     RegionKind::Math(statement),
                 )
             }
             "text" => {
                 let text = require_string(object, "text", &path)?.to_string();
                 (
-                    &["id", "page", "position", "size", "kind", "text"][..],
+                    &[
+                        "id",
+                        "page",
+                        "position",
+                        "size",
+                        "kind",
+                        "text",
+                        "disable_calc",
+                        "show_border",
+                        "optimize",
+                        "display_unit",
+                        "result_format",
+                    ][..],
                     RegionKind::Text(text),
                 )
             }
@@ -826,6 +1341,11 @@ fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, 
                 id,
                 pos: position,
                 kind: region_kind,
+                disable_calc,
+                show_border,
+                optimize,
+                display_unit,
+                result_format,
             },
         });
     }
@@ -1264,6 +1784,16 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
             ),
         ));
     }
+    validate_parsed_settings(
+        &worksheet.calculation,
+        "settings.calculation",
+        CalculationSettings::validate,
+    )?;
+    validate_parsed_settings(
+        &worksheet.result_format,
+        "settings.result_format",
+        ResultFormat::validate,
+    )?;
     if worksheet.regions.len() > MAX_REGIONS {
         return Err(validation(
             "regions",
@@ -1314,6 +1844,21 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
                 size.height,
                 &child_path(&child_path(&path, "size"), "height"),
                 None,
+            )?;
+        }
+        if let Some(display_unit) = &region.display_unit
+            && display_unit.trim().is_empty()
+        {
+            return Err(validation(
+                child_path(&path, "display_unit"),
+                "expected a non-empty unit symbol",
+            ));
+        }
+        if let Some(result_format) = &region.result_format {
+            validate_parsed_settings(
+                result_format,
+                &child_path(&path, "result_format"),
+                ResultFormatOverride::validate,
             )?;
         }
     }
@@ -1507,6 +2052,18 @@ impl CanonicalWriter {
         self.push_indent(2);
         self.out.push_str("\"precision\": ");
         self.out.push_str(&worksheet.settings.precision.to_string());
+        if worksheet.calculation != CalculationSettings::default() {
+            self.out.push_str(",\n");
+            self.push_indent(2);
+            self.out.push_str("\"calculation\": ");
+            self.write_calculation_settings(&worksheet.calculation, 2, 3, "settings.calculation")?;
+        }
+        if worksheet.result_format != ResultFormat::default() {
+            self.out.push_str(",\n");
+            self.push_indent(2);
+            self.out.push_str("\"result_format\": ");
+            self.write_result_format(&worksheet.result_format, 2, 3, "settings.result_format")?;
+        }
         self.out.push('\n');
         self.push_indent(1);
         self.out.push('}');
@@ -1582,6 +2139,38 @@ impl CanonicalWriter {
             self.out.push('\n');
             self.push_indent(field_indent);
             self.out.push('}');
+        }
+        if region.disable_calc {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"disable_calc\": true");
+        }
+        if region.show_border {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"show_border\": true");
+        }
+        if region.optimize {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"optimize\": true");
+        }
+        if let Some(display_unit) = &region.display_unit {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"display_unit\": ");
+            self.push_json_string(display_unit, &child_path(path, "display_unit"))?;
+        }
+        if let Some(result_format) = &region.result_format {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"result_format\": ");
+            self.write_result_format_override(
+                result_format,
+                field_indent,
+                json_depth + 1,
+                &child_path(path, "result_format"),
+            )?;
         }
         self.out.push_str(",\n");
 
@@ -2105,6 +2694,460 @@ impl CanonicalWriter {
         Ok(())
     }
 
+    fn push_bool(&mut self, value: bool) {
+        self.out.push_str(if value { "true" } else { "false" });
+    }
+
+    fn separate_field(&mut self, first: &mut bool, indent: usize) {
+        if *first {
+            *first = false;
+        } else {
+            self.out.push_str(",\n");
+        }
+        self.push_indent(indent);
+    }
+
+    fn write_calculation_settings(
+        &mut self,
+        settings: &CalculationSettings,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"origin\": ");
+        self.out.push_str(&settings.origin.to_string());
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"tol\": ");
+        self.push_f64(settings.tol, &child_path(path, "tol"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"ctol\": ");
+        self.push_f64(settings.ctol, &child_path(path, "ctol"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"random_seed\": ");
+        self.out.push_str(&settings.random_seed.to_string());
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"auto_recalculate\": ");
+        self.push_bool(settings.auto_recalculate);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"strict_singularity_check\": ");
+        self.push_bool(settings.strict_singularity_check);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"exact_boolean\": ");
+        self.push_bool(settings.exact_boolean);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"units_in_symbolics\": ");
+        self.push_bool(settings.units_in_symbolics);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"constants_in_symbolics\": ");
+        self.push_bool(settings.constants_in_symbolics);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"zero_over_zero\": ");
+        self.push_json_string(
+            settings.zero_over_zero.as_str(),
+            &child_path(path, "zero_over_zero"),
+        )?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_result_format(
+        &mut self,
+        format: &ResultFormat,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"number_style\": ");
+        self.push_json_string(
+            format.number_style.as_str(),
+            &child_path(path, "number_style"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"precision\": ");
+        self.out.push_str(&format.precision.to_string());
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"show_trailing_zeros\": ");
+        self.push_bool(format.show_trailing_zeros);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"use_e_notation\": ");
+        self.push_bool(format.use_e_notation);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"use_mixed_numbers\": ");
+        self.push_bool(format.use_mixed_numbers);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"radix\": ");
+        self.push_json_string(format.radix.as_str(), &child_path(path, "radix"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"complex_display\": ");
+        self.push_json_string(
+            format.complex_display.as_str(),
+            &child_path(path, "complex_display"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"exponential_threshold\": ");
+        self.out.push_str(&format.exponential_threshold.to_string());
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"zero_threshold\": ");
+        self.out.push_str(&format.zero_threshold.to_string());
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"complex_threshold\": ");
+        self.out.push_str(&format.complex_threshold.to_string());
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"matrix\": ");
+        self.write_matrix_format(
+            &format.matrix,
+            field_indent,
+            json_depth + 1,
+            &child_path(path, "matrix"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"unit\": ");
+        self.write_unit_format(
+            &format.unit,
+            field_indent,
+            json_depth + 1,
+            &child_path(path, "unit"),
+        )?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_table_coordinate(
+        &mut self,
+        coordinate: TableCoordinate,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"row\": ");
+        self.out.push_str(&coordinate.row.to_string());
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"column\": ");
+        self.out.push_str(&coordinate.column.to_string());
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_table_size(
+        &mut self,
+        size: TableSize,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"rows\": ");
+        self.out.push_str(&size.rows.to_string());
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"columns\": ");
+        self.out.push_str(&size.columns.to_string());
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_matrix_format(
+        &mut self,
+        matrix: &MatrixFormat,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"expand_nested_arrays\": ");
+        self.push_bool(matrix.expand_nested_arrays);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"show_indices\": ");
+        self.push_bool(matrix.show_indices);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"offset\": ");
+        self.write_table_coordinate(
+            matrix.offset,
+            field_indent,
+            json_depth + 1,
+            &child_path(path, "offset"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"size\": ");
+        self.write_table_size(
+            matrix.size,
+            field_indent,
+            json_depth + 1,
+            &child_path(path, "size"),
+        )?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_unit_format(
+        &mut self,
+        unit: &UnitFormat,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"format_units\": ");
+        self.push_bool(unit.format_units);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"simplify_units\": ");
+        self.push_bool(unit.simplify_units);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"fractional_unit_exponent\": ");
+        self.push_bool(unit.fractional_unit_exponent);
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_result_format_override(
+        &mut self,
+        format: &ResultFormatOverride,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let has_fields = format.number_style.is_some()
+            || format.precision.is_some()
+            || format.show_trailing_zeros.is_some()
+            || format.use_e_notation.is_some()
+            || format.use_mixed_numbers.is_some()
+            || format.radix.is_some()
+            || format.complex_display.is_some()
+            || format.exponential_threshold.is_some()
+            || format.zero_threshold.is_some()
+            || format.complex_threshold.is_some()
+            || format.matrix.is_some()
+            || format.unit.is_some();
+        if !has_fields {
+            self.out.push_str("{}");
+            return Ok(());
+        }
+        let field_indent = indent + 1;
+        let mut first = true;
+        self.out.push_str("{\n");
+        if let Some(value) = format.number_style {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"number_style\": ");
+            self.push_json_string(value.as_str(), &child_path(path, "number_style"))?;
+        }
+        if let Some(value) = format.precision {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"precision\": ");
+            self.out.push_str(&value.to_string());
+        }
+        if let Some(value) = format.show_trailing_zeros {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"show_trailing_zeros\": ");
+            self.push_bool(value);
+        }
+        if let Some(value) = format.use_e_notation {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"use_e_notation\": ");
+            self.push_bool(value);
+        }
+        if let Some(value) = format.use_mixed_numbers {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"use_mixed_numbers\": ");
+            self.push_bool(value);
+        }
+        if let Some(value) = format.radix {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"radix\": ");
+            self.push_json_string(value.as_str(), &child_path(path, "radix"))?;
+        }
+        if let Some(value) = format.complex_display {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"complex_display\": ");
+            self.push_json_string(value.as_str(), &child_path(path, "complex_display"))?;
+        }
+        if let Some(value) = format.exponential_threshold {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"exponential_threshold\": ");
+            self.out.push_str(&value.to_string());
+        }
+        if let Some(value) = format.zero_threshold {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"zero_threshold\": ");
+            self.out.push_str(&value.to_string());
+        }
+        if let Some(value) = format.complex_threshold {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"complex_threshold\": ");
+            self.out.push_str(&value.to_string());
+        }
+        if let Some(matrix) = &format.matrix {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"matrix\": ");
+            self.write_matrix_format_override(
+                matrix,
+                field_indent,
+                json_depth + 1,
+                &child_path(path, "matrix"),
+            )?;
+        }
+        if let Some(unit) = &format.unit {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"unit\": ");
+            self.write_unit_format_override(
+                unit,
+                field_indent,
+                json_depth + 1,
+                &child_path(path, "unit"),
+            )?;
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_matrix_format_override(
+        &mut self,
+        format: &MatrixFormatOverride,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        if format.is_empty() {
+            self.out.push_str("{}");
+            return Ok(());
+        }
+        let field_indent = indent + 1;
+        let mut first = true;
+        self.out.push_str("{\n");
+        if let Some(value) = format.expand_nested_arrays {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"expand_nested_arrays\": ");
+            self.push_bool(value);
+        }
+        if let Some(value) = format.show_indices {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"show_indices\": ");
+            self.push_bool(value);
+        }
+        if let Some(offset) = format.offset {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"offset\": ");
+            self.write_table_coordinate(
+                offset,
+                field_indent,
+                json_depth + 1,
+                &child_path(path, "offset"),
+            )?;
+        }
+        if let Some(size) = format.size {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"size\": ");
+            self.write_table_size(
+                size,
+                field_indent,
+                json_depth + 1,
+                &child_path(path, "size"),
+            )?;
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_unit_format_override(
+        &mut self,
+        format: &UnitFormatOverride,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        if format.is_empty() {
+            self.out.push_str("{}");
+            return Ok(());
+        }
+        let field_indent = indent + 1;
+        let mut first = true;
+        self.out.push_str("{\n");
+        if let Some(value) = format.format_units {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"format_units\": ");
+            self.push_bool(value);
+        }
+        if let Some(value) = format.simplify_units {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"simplify_units\": ");
+            self.push_bool(value);
+        }
+        if let Some(value) = format.fractional_unit_exponent {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"fractional_unit_exponent\": ");
+            self.push_bool(value);
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
     fn write_metadata_value(
         &mut self,
         value: &Value,
@@ -2198,6 +3241,11 @@ mod tests {
                 id,
                 pos: Position::default(),
                 kind: RegionKind::Text(String::new()),
+                disable_calc: false,
+                show_border: false,
+                optimize: false,
+                display_unit: None,
+                result_format: None,
             });
         }
         let error = to_mcrab_string(&worksheet).unwrap_err();
