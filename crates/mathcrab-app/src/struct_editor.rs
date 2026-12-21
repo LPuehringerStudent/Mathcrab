@@ -1175,7 +1175,7 @@ impl StructEditor {
     }
 
     /// Convert the primary expression into a core [`Expr`] suitable for
-    /// [`mathcrab_render::layout`], returning `None` if incomplete.
+    /// [`mathcrab_render::layout()`], returning `None` if incomplete.
     pub fn to_render_expr(&self) -> Option<Expr> {
         match &self.stmt {
             MathEditStmt::Bare(node) => node.to_expr(),
