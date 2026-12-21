@@ -1795,7 +1795,14 @@ mod tests {
             | Expr::Bool(_)
             | Expr::String(_)
             | Expr::AffineQuantity { .. }
-            | Expr::Ident(_) => {}
+            | Expr::Ident(_)
+            | Expr::Derivative { .. }
+            | Expr::PartialDerivative { .. }
+            | Expr::Integral { .. }
+            | Expr::Summation { .. }
+            | Expr::Product { .. }
+            | Expr::Gradient { .. }
+            | Expr::Limit { .. } => {}
         }
     }
 
