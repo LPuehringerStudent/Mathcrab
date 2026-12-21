@@ -85,6 +85,124 @@ pub enum Expr {
     },
 }
 
+/// Canonical evaluator call names for Mathcad operators without dedicated
+/// [`Expr`] variants.
+///
+/// Extended operators are represented as [`Expr::Call`] nodes so the public
+/// AST stays source-compatible with parser, renderer, and document crates.
+/// The evaluator accepts these names (and common aliases) through its builtin
+/// dispatch.
+pub mod operator_names {
+    /// Factorial `n!` (alias for the `factorial` builtin).
+    pub const FACTORIAL: &str = "factorial";
+    /// Percent `x%` (alias for the `percent` builtin).
+    pub const PERCENT: &str = "percent";
+    /// Complex conjugate `x̄` (alias for the `conjugate` builtin).
+    pub const CONJUGATE: &str = "conjugate";
+    /// Matrix transpose `Mᵀ` (alias for the `transpose` builtin).
+    pub const TRANSPOSE: &str = "transpose";
+    /// Matrix determinant `|M|` (alias for the `det` builtin).
+    pub const DETERMINANT: &str = "det";
+    /// Vector sum `∑v` (alias for the `vector_sum` builtin).
+    pub const VECTOR_SUM: &str = "vector_sum";
+    /// Element-wise vectorization operator `→`.
+    pub const VECTORIZE: &str = "vectorize";
+    /// Polar composition `r ∠ θ` (alias for the `polar` builtin).
+    pub const POLAR: &str = "polar";
+    /// Cross product `u × v` (alias for the `cross` builtin).
+    pub const CROSS: &str = "cross";
+    /// Matrix inverse `M⁻¹` (alias for the `inverse` builtin).
+    pub const INVERSE: &str = "inverse";
+    /// Matrix row selector `M^<r>` (alias for the `matrow` builtin).
+    pub const MATRIX_ROW: &str = "matrow";
+    /// Matrix column selector `M^<c>` (alias for the `matcol` builtin).
+    pub const MATRIX_COL: &str = "matcol";
+    /// Logical exclusive-or `⊕` (alias for the `xor` builtin).
+    pub const XOR: &str = "xor";
+    /// Set membership `∈` (alias for the `element_of` builtin).
+    pub const ELEMENT_OF: &str = "element_of";
+}
+
+impl Expr {
+    /// Build a call expression for a builtin or operator name.
+    pub fn operator_call(name: impl Into<String>, args: Vec<Expr>) -> Expr {
+        Expr::Call {
+            name: name.into(),
+            args,
+        }
+    }
+
+    /// Build a factorial expression `n!`.
+    pub fn factorial(operand: Expr) -> Expr {
+        Self::operator_call(operator_names::FACTORIAL, vec![operand])
+    }
+
+    /// Build a percent expression `x%`.
+    pub fn percent(operand: Expr) -> Expr {
+        Self::operator_call(operator_names::PERCENT, vec![operand])
+    }
+
+    /// Build a complex conjugate expression `x̄`.
+    pub fn conjugate(operand: Expr) -> Expr {
+        Self::operator_call(operator_names::CONJUGATE, vec![operand])
+    }
+
+    /// Build a matrix transpose expression `Mᵀ`.
+    pub fn matrix_transpose(operand: Expr) -> Expr {
+        Self::operator_call(operator_names::TRANSPOSE, vec![operand])
+    }
+
+    /// Build a determinant expression `|M|`.
+    pub fn determinant(operand: Expr) -> Expr {
+        Self::operator_call(operator_names::DETERMINANT, vec![operand])
+    }
+
+    /// Build a vector-sum expression `∑v`.
+    pub fn vector_sum(operand: Expr) -> Expr {
+        Self::operator_call(operator_names::VECTOR_SUM, vec![operand])
+    }
+
+    /// Build a vectorization expression applying `expr` element-wise.
+    pub fn vectorize(expr: Expr) -> Expr {
+        Self::operator_call(operator_names::VECTORIZE, vec![expr])
+    }
+
+    /// Build a polar composition expression `radius ∠ angle`.
+    pub fn polar(radius: Expr, angle: Expr) -> Expr {
+        Self::operator_call(operator_names::POLAR, vec![radius, angle])
+    }
+
+    /// Build a cross-product expression `lhs × rhs`.
+    pub fn cross(lhs: Expr, rhs: Expr) -> Expr {
+        Self::operator_call(operator_names::CROSS, vec![lhs, rhs])
+    }
+
+    /// Build a matrix inverse expression `M⁻¹`.
+    pub fn matrix_inverse(operand: Expr) -> Expr {
+        Self::operator_call(operator_names::INVERSE, vec![operand])
+    }
+
+    /// Build a matrix row selector expression `M^<row>`.
+    pub fn matrix_row(matrix: Expr, row: Expr) -> Expr {
+        Self::operator_call(operator_names::MATRIX_ROW, vec![matrix, row])
+    }
+
+    /// Build a matrix column selector expression `M^<col>`.
+    pub fn matrix_column(matrix: Expr, col: Expr) -> Expr {
+        Self::operator_call(operator_names::MATRIX_COL, vec![matrix, col])
+    }
+
+    /// Build a logical xor expression `lhs ⊕ rhs`.
+    pub fn xor(lhs: Expr, rhs: Expr) -> Expr {
+        Self::operator_call(operator_names::XOR, vec![lhs, rhs])
+    }
+
+    /// Build a set-membership expression `element ∈ set`.
+    pub fn element_of(element: Expr, set: Expr) -> Expr {
+        Self::operator_call(operator_names::ELEMENT_OF, vec![element, set])
+    }
+}
+
 /// Arithmetic binary operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {

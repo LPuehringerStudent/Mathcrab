@@ -501,6 +501,133 @@ impl Value {
             other => Err(type_mismatch("a number or quantity", other.kind())),
         }
     }
+
+    /// Complex conjugate, preserving quantities and mapping element-wise over
+    /// vectors and matrices.
+    pub fn checked_conjugate(&self) -> Result<Value, ValueError> {
+        if let Some(sentinel) = sentinel_single(self) {
+            return Ok(sentinel);
+        }
+        match self {
+            Value::Number(number) => Ok(Value::Number(number.conj())),
+            Value::Quantity(quantity) => {
+                if quantity.is_point() {
+                    return Ok(Value::Quantity(quantity.clone()));
+                }
+                Value::quantity(
+                    quantity.value.conj(),
+                    quantity.dim,
+                    quantity.display.clone(),
+                )
+            }
+            Value::Vector(items) => {
+                let mut data = Vec::with_capacity(items.len());
+                for item in items {
+                    data.push(item.checked_conjugate()?);
+                }
+                Value::vector(data)
+            }
+            Value::Matrix(matrix) => {
+                validate_matrix(matrix)?;
+                let mut data = Vec::with_capacity(matrix.data.len());
+                for item in &matrix.data {
+                    data.push(item.checked_conjugate()?);
+                }
+                Value::matrix(matrix.rows, matrix.cols, data)
+            }
+            other => Err(type_mismatch("a number or quantity", other.kind())),
+        }
+    }
+
+    /// Matrix transpose.
+    pub fn checked_transpose(&self) -> Result<Value, ValueError> {
+        if let Some(sentinel) = sentinel_single(self) {
+            return Ok(sentinel);
+        }
+        match self {
+            Value::Matrix(matrix) => matrix_transpose(matrix).map(Value::Matrix),
+            other => Err(type_mismatch("a matrix", other.kind())),
+        }
+    }
+
+    /// Matrix determinant (`|M|`).
+    pub fn checked_determinant(&self) -> Result<Value, ValueError> {
+        if let Some(sentinel) = sentinel_single(self) {
+            return Ok(sentinel);
+        }
+        crate::linalg::determinant(self)
+    }
+
+    /// Matrix inverse (`M⁻¹`).
+    pub fn checked_inverse(&self) -> Result<Value, ValueError> {
+        if let Some(sentinel) = sentinel_single(self) {
+            return Ok(sentinel);
+        }
+        crate::linalg::inverse(self)
+    }
+
+    /// Percent operator `x%` = `x / 100`.
+    pub fn checked_percent(&self) -> Result<Value, ValueError> {
+        if let Some(sentinel) = sentinel_single(self) {
+            return Ok(sentinel);
+        }
+        let hundredth = Value::Number(Number::Real(0.01));
+        self.checked_mul(&hundredth)
+    }
+
+    /// Factorial operator `n!`.
+    ///
+    /// Exact for dimensionless non-negative integer-valued reals up to the
+    /// IEEE-754 overflow guard (`170!`); negative or non-integer values report
+    /// a domain error and values above `170` report a non-finite result.
+    pub fn checked_factorial(&self) -> Result<Value, ValueError> {
+        if let Some(sentinel) = sentinel_single(self) {
+            return Ok(sentinel);
+        }
+        match self {
+            Value::Number(Number::Real(x)) => {
+                let x = *x;
+                if !x.is_finite() {
+                    return Err(ValueError::NonFiniteResult);
+                }
+                if x < 0.0 {
+                    return Err(invalid_argument("factorial domain error"));
+                }
+                if (x - (x + 0.1).floor()).abs() > 1e-10 {
+                    return Err(invalid_argument("factorial domain error"));
+                }
+                if x > 170.0 {
+                    return Err(ValueError::NonFiniteResult);
+                }
+                let n = (x + 1.5e-10).floor() as u32;
+                let mut acc = 1.0_f64;
+                for k in 2..=n {
+                    acc *= f64::from(k);
+                }
+                Number::real(acc).map(Value::Number)
+            }
+            Value::Number(Number::Complex(_)) => {
+                Err(type_mismatch("a real number", ValueKind::Number))
+            }
+            Value::Quantity(_) => Err(ValueError::DimensionMismatch),
+            Value::Vector(items) => {
+                let mut data = Vec::with_capacity(items.len());
+                for item in items {
+                    data.push(item.checked_factorial()?);
+                }
+                Value::vector(data)
+            }
+            Value::Matrix(matrix) => {
+                validate_matrix(matrix)?;
+                let mut data = Vec::with_capacity(matrix.data.len());
+                for item in &matrix.data {
+                    data.push(item.checked_factorial()?);
+                }
+                Value::matrix(matrix.rows, matrix.cols, data)
+            }
+            other => Err(type_mismatch("a number or quantity", other.kind())),
+        }
+    }
 }
 
 fn add_sub_quantities(
