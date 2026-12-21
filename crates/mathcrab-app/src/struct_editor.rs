@@ -20,11 +20,10 @@ use mathcrab_render::{
     layout_fraction, layout_matrix, layout_radical, layout_subscript, layout_superscript,
 };
 
+pub use mathcrab_render::PLACEHOLDER_GLYPH;
+
 use crate::greek;
 use crate::render_bridge::{Point, Rect};
-
-/// Placeholder glyph used when rendering or serializing an unfilled edit slot.
-pub const PLACEHOLDER_GLYPH: &str = "▯";
 
 /// Default maximum number of undo snapshots retained by [`StructEditor`].
 pub const DEFAULT_MAX_HISTORY: usize = 200;
@@ -835,6 +834,14 @@ pub enum MathEditAction {
         /// Number of columns (clamped to at least 1).
         cols: usize,
     },
+    /// Insert a 2×1 column vector, wrapping the active operand/selection if any.
+    InsertVector,
+    /// Insert a comparison operator (`=`, `≠`, `≤`, `≥`, `<`, `>`), wrapping
+    /// the active operand/selection into `lhs` and placing the cursor on `rhs`.
+    InsertCompare(CompareOp),
+    /// Insert a range (`start..end`), wrapping the active operand/selection
+    /// into `start` and placing the cursor on `end`.
+    InsertRange,
     /// Insert a column to the right of the current matrix cell (`Shift+Space`).
     MatrixAddCol,
     /// Insert a row below the current matrix cell (`Shift+Enter`).
@@ -1239,7 +1246,21 @@ impl StructEditor {
         shaper: &dyn TextShaper,
         eval_text: Option<&str>,
     ) -> (LayoutBox, SlotMap) {
-        let annotated = layout_stmt(&self.stmt, style, shaper, eval_text);
+        self.to_layout_box_with_eval_and_units(style, shaper, eval_text, None)
+    }
+
+    /// Lay out the current structural tree with an optional inline evaluation
+    /// result and an optional unit predicate so unit tokens (and non-empty
+    /// `unit_slot` tokens) emit upright (`italic: false`) styling during active
+    /// editing.
+    pub fn to_layout_box_with_eval_and_units(
+        &self,
+        style: &LayoutStyle,
+        shaper: &dyn TextShaper,
+        eval_text: Option<&str>,
+        is_unit: Option<&dyn Fn(&str) -> bool>,
+    ) -> (LayoutBox, SlotMap) {
+        let annotated = layout_stmt(&self.stmt, style, shaper, eval_text, is_unit);
         let mut entries = Vec::new();
         collect_slots(Point { x: 0.0, y: 0.0 }, &annotated, &mut entries);
         (annotated.layout, SlotMap { entries })
@@ -1334,6 +1355,9 @@ impl StructEditor {
             MathEditAction::ToggleGreek => self.toggle_greek(),
             MathEditAction::NthRoot => self.insert_nth_root(),
             MathEditAction::InsertMatrix { rows, cols } => self.insert_matrix(rows, cols),
+            MathEditAction::InsertVector => self.insert_matrix(2, 1),
+            MathEditAction::InsertCompare(op) => self.insert_compare(op),
+            MathEditAction::InsertRange => self.insert_range(),
             MathEditAction::MatrixAddCol => self.matrix_add_col(),
             MathEditAction::MatrixAddRow => self.matrix_add_row(),
             MathEditAction::Backspace => self.backspace(),
@@ -2075,6 +2099,80 @@ impl StructEditor {
         MathEditOutcome::Changed
     }
 
+    fn insert_compare(&mut self, op: CompareOp) -> MathEditOutcome {
+        let mut target_path = self.cursor.selected_path();
+        if self.node_at(&target_path).is_none() {
+            return MathEditOutcome::NoOp;
+        }
+        if self.cursor.selection_depth == 0 {
+            while let Some(parent_path) = target_path.parent() {
+                let last_step = target_path.last();
+                let should_climb = matches!(
+                    (self.node_at(&parent_path), last_step),
+                    (Some(MathEditNode::Binary { .. }), Some(PathStep::BinaryRhs))
+                        | (
+                            Some(MathEditNode::Unary { .. }),
+                            Some(PathStep::UnaryOperand)
+                        )
+                );
+                if should_climb {
+                    target_path = parent_path;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.push_undo();
+        if let Some(slot) = self.node_at_mut(&target_path) {
+            let lhs = std::mem::replace(slot, MathEditNode::Placeholder);
+            *slot = MathEditNode::Compare {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(MathEditNode::Placeholder),
+            };
+        }
+        self.cursor = EditCursor::new(target_path.with(PathStep::CompareRhs), 0);
+        MathEditOutcome::Changed
+    }
+
+    fn insert_range(&mut self) -> MathEditOutcome {
+        let mut target_path = self.cursor.selected_path();
+        if self.node_at(&target_path).is_none() {
+            return MathEditOutcome::NoOp;
+        }
+        if self.cursor.selection_depth == 0 {
+            while let Some(parent_path) = target_path.parent() {
+                let last_step = target_path.last();
+                let should_climb = matches!(
+                    (self.node_at(&parent_path), last_step),
+                    (Some(MathEditNode::Binary { .. }), Some(PathStep::BinaryRhs))
+                        | (
+                            Some(MathEditNode::Unary { .. }),
+                            Some(PathStep::UnaryOperand)
+                        )
+                );
+                if should_climb {
+                    target_path = parent_path;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.push_undo();
+        if let Some(slot) = self.node_at_mut(&target_path) {
+            let start = std::mem::replace(slot, MathEditNode::Placeholder);
+            *slot = MathEditNode::Range {
+                start: Box::new(start),
+                next: None,
+                end: Box::new(MathEditNode::Placeholder),
+            };
+        }
+        self.cursor = EditCursor::new(target_path.with(PathStep::RangeEnd), 0);
+        MathEditOutcome::Changed
+    }
+
     fn insert_token_char(&mut self, ch: char) -> MathEditOutcome {
         if self.cursor.selection_depth > 0 {
             let target_path = self.cursor.selected_path();
@@ -2667,17 +2765,23 @@ fn layout_stmt(
     style: &LayoutStyle,
     shaper: &dyn TextShaper,
     eval_text: Option<&str>,
+    is_unit: Option<&dyn Fn(&str) -> bool>,
 ) -> AnnotatedBox {
     match stmt {
-        MathEditStmt::Bare(node) => {
-            layout_node(node, &NodePath::single(PathStep::StmtBare), style, shaper)
-        }
+        MathEditStmt::Bare(node) => layout_node(
+            node,
+            &NodePath::single(PathStep::StmtBare),
+            style,
+            shaper,
+            is_unit,
+        ),
         MathEditStmt::Define { lhs, rhs } => {
             let lhs_box = layout_node(
                 lhs,
                 &NodePath::single(PathStep::StmtDefineLhs),
                 style,
                 shaper,
+                is_unit,
             );
             let op_box = make_text_annotated(
                 ":=",
@@ -2692,6 +2796,7 @@ fn layout_stmt(
                 &NodePath::single(PathStep::StmtDefineRhs),
                 style,
                 shaper,
+                is_unit,
             );
             make_row_annotated(
                 vec![lhs_box, op_box, rhs_box],
@@ -2706,6 +2811,7 @@ fn layout_stmt(
                 &NodePath::single(PathStep::StmtEvalExpr),
                 style,
                 shaper,
+                is_unit,
             );
             let eq_box =
                 make_text_annotated("=", style.font_size, TextStyle::NORMAL, shaper, None, false);
@@ -2721,11 +2827,13 @@ fn layout_stmt(
                 ));
             }
             if let Some(unit) = unit_slot {
+                let unit_slot_pred = |s: &str| !s.trim().is_empty();
                 items.push(layout_node(
                     unit,
                     &NodePath::single(PathStep::StmtEvalUnit),
                     style,
                     shaper,
+                    Some(&unit_slot_pred),
                 ));
             }
             make_row_annotated(
@@ -2776,6 +2884,7 @@ fn layout_node(
     path: &NodePath,
     style: &LayoutStyle,
     shaper: &dyn TextShaper,
+    is_unit: Option<&dyn Fn(&str) -> bool>,
 ) -> AnnotatedBox {
     match node {
         MathEditNode::Placeholder => make_text_annotated(
@@ -2787,7 +2896,10 @@ fn layout_node(
             true,
         ),
         MathEditNode::Token(text) => {
-            let is_ident = is_valid_identifier(text.trim()) && !is_reserved_name(text.trim());
+            let trimmed = text.trim();
+            let is_unit_token = is_unit.is_some_and(|pred| pred(trimmed));
+            let is_ident =
+                is_valid_identifier(trimmed) && !is_reserved_name(trimmed) && !is_unit_token;
             let ts = TextStyle {
                 italic: style.italic_identifiers && is_ident,
                 bold: false,
@@ -2812,7 +2924,7 @@ fn layout_node(
         MathEditNode::Unary { op, operand } => {
             let glyph = match op {
                 UnaryOp::Neg => "−",
-                UnaryOp::Not => "!",
+                UnaryOp::Not => "¬",
             };
             let op_box = make_text_annotated(
                 glyph,
@@ -2822,8 +2934,13 @@ fn layout_node(
                 None,
                 false,
             );
-            let mut operand_box =
-                layout_node(operand, &path.with(PathStep::UnaryOperand), style, shaper);
+            let mut operand_box = layout_node(
+                operand,
+                &path.with(PathStep::UnaryOperand),
+                style,
+                shaper,
+                is_unit,
+            );
             if operand.precedence() < 3 {
                 operand_box = wrap_delimiters(operand_box, "(", ")", style, shaper, None);
             }
@@ -2835,11 +2952,13 @@ fn layout_node(
             )
         }
         MathEditNode::Binary { op, lhs, rhs } => {
-            let mut left = layout_node(lhs, &path.with(PathStep::BinaryLhs), style, shaper);
+            let mut left =
+                layout_node(lhs, &path.with(PathStep::BinaryLhs), style, shaper, is_unit);
             if lhs.precedence() < op.precedence() {
                 left = wrap_delimiters(left, "(", ")", style, shaper, None);
             }
-            let mut right = layout_node(rhs, &path.with(PathStep::BinaryRhs), style, shaper);
+            let mut right =
+                layout_node(rhs, &path.with(PathStep::BinaryRhs), style, shaper, is_unit);
             let right_needs_parens = rhs.precedence() < op.precedence()
                 || (*op == BinaryOp::Sub && rhs.precedence() == 1);
             if right_needs_parens {
@@ -2861,8 +2980,20 @@ fn layout_node(
             )
         }
         MathEditNode::Fraction { num, den } => {
-            let num_box = layout_node(num, &path.with(PathStep::FractionNum), style, shaper);
-            let den_box = layout_node(den, &path.with(PathStep::FractionDen), style, shaper);
+            let num_box = layout_node(
+                num,
+                &path.with(PathStep::FractionNum),
+                style,
+                shaper,
+                is_unit,
+            );
+            let den_box = layout_node(
+                den,
+                &path.with(PathStep::FractionDen),
+                style,
+                shaper,
+                is_unit,
+            );
             let frac_layout =
                 layout_fraction(num_box.layout.clone(), den_box.layout.clone(), style);
             let LayoutBox::Fraction(ref frac) = frac_layout else {
@@ -2892,12 +3023,24 @@ fn layout_node(
             }
         }
         MathEditNode::Power { base, exp } => {
-            let mut base_box = layout_node(base, &path.with(PathStep::PowerBase), style, shaper);
+            let mut base_box = layout_node(
+                base,
+                &path.with(PathStep::PowerBase),
+                style,
+                shaper,
+                is_unit,
+            );
             if base.precedence() < 5 {
                 base_box = wrap_delimiters(base_box, "(", ")", style, shaper, None);
             }
             let exp_style = script_style(style);
-            let exp_box = layout_node(exp, &path.with(PathStep::PowerExp), &exp_style, shaper);
+            let exp_box = layout_node(
+                exp,
+                &path.with(PathStep::PowerExp),
+                &exp_style,
+                shaper,
+                is_unit,
+            );
             let sup_layout =
                 layout_superscript(base_box.layout.clone(), exp_box.layout.clone(), style);
             let LayoutBox::Superscript(ref sup) = sup_layout else {
@@ -2922,7 +3065,13 @@ fn layout_node(
             }
         }
         MathEditNode::Sqrt(radicand) => {
-            let rad_box = layout_node(radicand, &path.with(PathStep::SqrtRadicand), style, shaper);
+            let rad_box = layout_node(
+                radicand,
+                &path.with(PathStep::SqrtRadicand),
+                style,
+                shaper,
+                is_unit,
+            );
             let rad_layout = layout_radical(rad_box.layout.clone(), None, style);
             let LayoutBox::Radical(ref rad) = rad_layout else {
                 unreachable!();
@@ -2944,12 +3093,14 @@ fn layout_node(
                 &path.with(PathStep::NthRootIndex),
                 &idx_style,
                 shaper,
+                is_unit,
             );
             let rad_box = layout_node(
                 radicand,
                 &path.with(PathStep::NthRootRadicand),
                 style,
                 shaper,
+                is_unit,
             );
             let rad_layout =
                 layout_radical(rad_box.layout.clone(), Some(idx_box.layout.clone()), style);
@@ -2972,11 +3123,23 @@ fn layout_node(
             }
         }
         MathEditNode::Parens(inner) => {
-            let inner_box = layout_node(inner, &path.with(PathStep::ParensInner), style, shaper);
+            let inner_box = layout_node(
+                inner,
+                &path.with(PathStep::ParensInner),
+                style,
+                shaper,
+                is_unit,
+            );
             wrap_delimiters(inner_box, "(", ")", style, shaper, Some(path.clone()))
         }
         MathEditNode::Abs(inner) => {
-            let inner_box = layout_node(inner, &path.with(PathStep::AbsInner), style, shaper);
+            let inner_box = layout_node(
+                inner,
+                &path.with(PathStep::AbsInner),
+                style,
+                shaper,
+                is_unit,
+            );
             wrap_delimiters(inner_box, "|", "|", style, shaper, Some(path.clone()))
         }
         MathEditNode::Call { name, args } => {
@@ -3013,6 +3176,7 @@ fn layout_node(
                     &path.with(PathStep::CallArg(i)),
                     style,
                     shaper,
+                    is_unit,
                 ));
             }
             items.push(make_text_annotated(
@@ -3026,7 +3190,13 @@ fn layout_node(
             make_row_annotated(items, 0.0, style.font_size, Some(path.clone()))
         }
         MathEditNode::Index { target, indices } => {
-            let base_box = layout_node(target, &path.with(PathStep::IndexTarget), style, shaper);
+            let base_box = layout_node(
+                target,
+                &path.with(PathStep::IndexTarget),
+                style,
+                shaper,
+                is_unit,
+            );
             let sub_style = script_style(style);
             let script_box = if indices.len() == 1 {
                 layout_node(
@@ -3034,6 +3204,7 @@ fn layout_node(
                     &path.with(PathStep::IndexArg(0)),
                     &sub_style,
                     shaper,
+                    is_unit,
                 )
             } else {
                 let mut items = Vec::with_capacity(indices.len() * 2);
@@ -3053,6 +3224,7 @@ fn layout_node(
                         &path.with(PathStep::IndexArg(i)),
                         &sub_style,
                         shaper,
+                        is_unit,
                     ));
                 }
                 make_row_annotated(items, 0.0, sub_style.font_size, None)
@@ -3102,6 +3274,7 @@ fn layout_node(
                         &path.with(PathStep::MatrixCell { row: r, col: c }),
                         style,
                         shaper,
+                        is_unit,
                     );
                     l_row.push(a_cell.layout.clone());
                     a_row.push(a_cell);
@@ -3153,7 +3326,13 @@ fn layout_node(
             wrap_delimiters(grid_box, "[", "]", style, shaper, Some(path.clone()))
         }
         MathEditNode::Compare { op, lhs, rhs } => {
-            let left = layout_node(lhs, &path.with(PathStep::CompareLhs), style, shaper);
+            let left = layout_node(
+                lhs,
+                &path.with(PathStep::CompareLhs),
+                style,
+                shaper,
+                is_unit,
+            );
             let op_box = make_text_annotated(
                 compare_op_str(*op),
                 style.font_size,
@@ -3162,7 +3341,13 @@ fn layout_node(
                 None,
                 false,
             );
-            let right = layout_node(rhs, &path.with(PathStep::CompareRhs), style, shaper);
+            let right = layout_node(
+                rhs,
+                &path.with(PathStep::CompareRhs),
+                style,
+                shaper,
+                is_unit,
+            );
             make_row_annotated(
                 vec![left, op_box, right],
                 style.font_size * style.operator_gap,
@@ -3171,10 +3356,16 @@ fn layout_node(
             )
         }
         MathEditNode::Logical { op, lhs, rhs } => {
-            let left = layout_node(lhs, &path.with(PathStep::LogicalLhs), style, shaper);
+            let left = layout_node(
+                lhs,
+                &path.with(PathStep::LogicalLhs),
+                style,
+                shaper,
+                is_unit,
+            );
             let glyph = match op {
-                LogicalOp::And => "&&",
-                LogicalOp::Or => "||",
+                LogicalOp::And => "∧",
+                LogicalOp::Or => "∨",
             };
             let op_box = make_text_annotated(
                 glyph,
@@ -3184,7 +3375,13 @@ fn layout_node(
                 None,
                 false,
             );
-            let right = layout_node(rhs, &path.with(PathStep::LogicalRhs), style, shaper);
+            let right = layout_node(
+                rhs,
+                &path.with(PathStep::LogicalRhs),
+                style,
+                shaper,
+                is_unit,
+            );
             make_row_annotated(
                 vec![left, op_box, right],
                 style.font_size * style.operator_gap,
@@ -3198,6 +3395,7 @@ fn layout_node(
                 &path.with(PathStep::RangeStart),
                 style,
                 shaper,
+                is_unit,
             )];
             if let Some(n) = next {
                 items.push(make_text_annotated(
@@ -3213,6 +3411,7 @@ fn layout_node(
                     &path.with(PathStep::RangeNext),
                     style,
                     shaper,
+                    is_unit,
                 ));
             }
             items.push(make_text_annotated(
@@ -3228,6 +3427,7 @@ fn layout_node(
                 &path.with(PathStep::RangeEnd),
                 style,
                 shaper,
+                is_unit,
             ));
             make_row_annotated(items, 0.0, style.font_size, Some(path.clone()))
         }
@@ -3922,6 +4122,139 @@ mod tests {
             "unit slot must shift cleanly to the right of embedded eval text: plain={} eval={}",
             plain_rect.x,
             eval_rect.x
+        );
+    }
+
+    #[test]
+    fn insert_compare_range_and_vector_actions() {
+        for (op, sym) in [
+            (CompareOp::Eq, "=="),
+            (CompareOp::Ne, "!="),
+            (CompareOp::Le, "<="),
+            (CompareOp::Ge, ">="),
+        ] {
+            let mut ed = StructEditor::new_empty();
+            type_chars(&mut ed, "x");
+            assert_eq!(
+                ed.apply(MathEditAction::InsertCompare(op)),
+                MathEditOutcome::Changed
+            );
+            type_chars(&mut ed, "5");
+            assert_eq!(ed.to_canonical_source(), format!("x {sym} 5"));
+        }
+
+        let mut ed_range = StructEditor::new_empty();
+        type_chars(&mut ed_range, "0");
+        assert_eq!(
+            ed_range.apply(MathEditAction::InsertRange),
+            MathEditOutcome::Changed
+        );
+        type_chars(&mut ed_range, "10");
+        assert_eq!(ed_range.to_canonical_source(), "0..10");
+
+        let mut ed_vec = StructEditor::new_empty();
+        type_chars(&mut ed_vec, "3");
+        assert_eq!(
+            ed_vec.apply(MathEditAction::InsertVector),
+            MathEditOutcome::Changed
+        );
+        assert!(matches!(
+            ed_vec.stmt(),
+            MathEditStmt::Bare(MathEditNode::Matrix {
+                rows: 2,
+                cols: 1,
+                ..
+            })
+        ));
+        assert_eq!(
+            ed_vec.apply(MathEditAction::NextSlot),
+            MathEditOutcome::Changed
+        );
+        type_chars(&mut ed_vec, "4");
+        assert_eq!(ed_vec.to_canonical_source(), "[3; 4]");
+    }
+
+    #[test]
+    fn logical_glyphs_and_active_edit_unit_styling() {
+        let style = LayoutStyle::default();
+        let shaper = DeterministicShaper::default();
+
+        // Logical glyphs match mathcrab-render: ∧, ∨, ¬
+        let stmt = mathcrab_parser::parse_statement("(!a && b) || c").unwrap();
+        let ed = StructEditor::from_statement(&stmt);
+        let (layout, _) = ed.to_layout_box(&style, &shaper);
+        let mut texts = Vec::new();
+        fn collect_texts(b: &LayoutBox, out: &mut Vec<(String, bool)>) {
+            match b {
+                LayoutBox::Text(t) => out.push((t.text.clone(), t.style.italic)),
+                LayoutBox::Row(r) => {
+                    for c in &r.children {
+                        collect_texts(c, out);
+                    }
+                }
+                LayoutBox::Fraction(f) => {
+                    collect_texts(&f.numerator, out);
+                    collect_texts(&f.denominator, out);
+                }
+                LayoutBox::Superscript(s) => {
+                    collect_texts(&s.base, out);
+                    collect_texts(&s.script, out);
+                }
+                LayoutBox::Subscript(s) => {
+                    collect_texts(&s.base, out);
+                    collect_texts(&s.script, out);
+                }
+                LayoutBox::Radical(r) => {
+                    if let Some(i) = &r.index {
+                        collect_texts(i, out);
+                    }
+                    collect_texts(&r.radicand, out);
+                }
+                LayoutBox::Matrix(m) => {
+                    for row in &m.rows {
+                        for cell in row {
+                            collect_texts(cell, out);
+                        }
+                    }
+                }
+            }
+        }
+        collect_texts(&layout, &mut texts);
+        assert!(texts.iter().any(|(t, _)| t == "¬"));
+        assert!(texts.iter().any(|(t, _)| t == "∧"));
+        assert!(texts.iter().any(|(t, _)| t == "∨"));
+
+        // Unit tokens and non-empty unit_slot tokens emit upright (`italic: false`).
+        let mut ed_unit = StructEditor::new_empty();
+        type_chars(&mut ed_unit, "F:=10*N");
+        let unit_pred = |s: &str| s == "N";
+        let (unit_layout, _) =
+            ed_unit.to_layout_box_with_eval_and_units(&style, &shaper, None, Some(&unit_pred));
+        let mut unit_texts = Vec::new();
+        collect_texts(&unit_layout, &mut unit_texts);
+        assert!(
+            unit_texts.iter().any(|(t, italic)| t == "F" && *italic),
+            "variable F should be italic"
+        );
+        assert!(
+            unit_texts.iter().any(|(t, italic)| t == "N" && !*italic),
+            "unit N should be upright"
+        );
+
+        let mut ed_eval = StructEditor::new_empty();
+        type_chars(&mut ed_eval, "F=");
+        type_chars(&mut ed_eval, "kN");
+        let (eval_layout, _) = ed_eval.to_layout_box_with_eval_and_units(
+            &style,
+            &shaper,
+            Some("10 N"),
+            Some(&unit_pred),
+        );
+        let mut eval_texts = Vec::new();
+        collect_texts(&eval_layout, &mut eval_texts);
+        assert!(
+            eval_texts.iter().any(|(t, italic)| t == "kN" && !*italic),
+            "unit_slot token kN should be upright"
         );
     }
 }

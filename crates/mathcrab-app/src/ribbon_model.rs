@@ -61,8 +61,7 @@ pub enum NumberFormatStyle {
     Decimal,
     /// Forced scientific notation (`a × 10^b`).
     Scientific,
-    /// Engineering notation (currently mapped to scientific notation in
-    /// [`FormatOptions`] until exponent-multiple-of-3 formatting is added).
+    /// Engineering notation (base-10 exponent rounded down to a multiple of 3).
     Engineering,
 }
 
@@ -340,20 +339,24 @@ impl RibbonState {
     ///   significant digits.
     /// - [`NumberFormatStyle::Decimal`]: fixed `precision` decimal places with
     ///   scientific notation disabled.
-    /// - [`NumberFormatStyle::Scientific`] / [`NumberFormatStyle::Engineering`]:
-    ///   forced scientific notation with `precision` significant digits.
+    /// - [`NumberFormatStyle::Scientific`]: forced scientific notation with
+    ///   `precision` significant digits.
+    /// - [`NumberFormatStyle::Engineering`]: engineering notation (multiples of
+    ///   3 exponent) with `precision` significant digits.
     pub fn to_format_options(&self) -> FormatOptions {
         let clamped = self.precision.clamp(MIN_PRECISION, MAX_PRECISION) as u8;
-        let (fixed_decimals, scientific) = match self.number_format {
-            NumberFormatStyle::General => (None, None),
-            NumberFormatStyle::Decimal => (Some(clamped), Some(false)),
-            NumberFormatStyle::Scientific | NumberFormatStyle::Engineering => (None, Some(true)),
+        let (fixed_decimals, scientific, engineering) = match self.number_format {
+            NumberFormatStyle::General => (None, None, false),
+            NumberFormatStyle::Decimal => (Some(clamped), Some(false), false),
+            NumberFormatStyle::Scientific => (None, Some(true), false),
+            NumberFormatStyle::Engineering => (None, None, true),
         };
 
         FormatOptions {
             significant_digits: clamped,
             fixed_decimals,
             scientific,
+            engineering,
             simplify_units: self.simplify_units,
             unicode_exponents: self.unicode_exponents,
             ..FormatOptions::default()
@@ -421,7 +424,7 @@ pub const OPERATOR_PALETTE: &[OperatorPaletteItem] = &[
         kind: OperatorPaletteKind::Vector,
         glyph: "[v]",
         label: "Vector",
-        shortcut: "Ctrl+Shift+M",
+        shortcut: "[a, b]",
     },
     OperatorPaletteItem {
         kind: OperatorPaletteKind::Index,
@@ -1067,6 +1070,7 @@ mod tests {
         assert_eq!(general.significant_digits, 6);
         assert_eq!(general.fixed_decimals, None);
         assert_eq!(general.scientific, None);
+        assert!(!general.engineering);
         assert!(general.simplify_units);
         assert!(!general.unicode_exponents);
 
@@ -1077,6 +1081,7 @@ mod tests {
         assert_eq!(decimal.significant_digits, 6);
         assert_eq!(decimal.fixed_decimals, Some(6));
         assert_eq!(decimal.scientific, Some(false));
+        assert!(!decimal.engineering);
         assert!(!decimal.simplify_units);
         assert!(decimal.unicode_exponents);
 
@@ -1086,12 +1091,14 @@ mod tests {
         assert_eq!(scientific.significant_digits, 15);
         assert_eq!(scientific.fixed_decimals, None);
         assert_eq!(scientific.scientific, Some(true));
+        assert!(!scientific.engineering);
 
         state.number_format = NumberFormatStyle::Engineering;
         state.precision = 0; // clamped up to 1
         let engineering = state.to_format_options();
         assert_eq!(engineering.significant_digits, 1);
         assert_eq!(engineering.fixed_decimals, None);
-        assert_eq!(engineering.scientific, Some(true));
+        assert_eq!(engineering.scientific, None);
+        assert!(engineering.engineering);
     }
 }
