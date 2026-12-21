@@ -245,7 +245,8 @@ impl AstStats {
             | Expr::Summation { .. }
             | Expr::Product { .. }
             | Expr::Gradient { .. }
-            | Expr::Limit { .. } => depth,
+            | Expr::Limit { .. }
+            | Expr::Program(_) => depth,
         }
     }
 }
@@ -278,7 +279,8 @@ fn contains_affine(expr: &Expr) -> bool {
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => false,
+        | Expr::Limit { .. }
+        | Expr::Program(_) => false,
     }
 }
 
@@ -663,7 +665,8 @@ fn expr_uses_ident(expr: &Expr, name: &str) -> bool {
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => false,
+        | Expr::Limit { .. }
+        | Expr::Program(_) => false,
     }
 }
 
