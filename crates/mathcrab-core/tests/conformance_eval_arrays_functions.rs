@@ -29,7 +29,7 @@
 //!    evaluation, and hostile/extreme AST no-panic checks.
 
 use std::collections::HashMap;
-use std::f64::consts::{E, FRAC_PI_2, FRAC_PI_4, PI};
+use std::f64::consts::{E, FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
 use std::sync::Arc;
 
 use mathcrab_core::{
@@ -1605,7 +1605,7 @@ fn builtins_exp_ln_log_log2_log10_real_complex_and_errors() {
         );
     }
 
-    for name in ["exp", "ln", "log", "log10", "log2"] {
+    for name in ["exp", "ln", "log10", "log2"] {
         assert_eq!(
             eval_top(call(name, vec![qty_expr(2.0, "m")])),
             Err(ValueError::DimensionMismatch)
@@ -1619,6 +1619,38 @@ fn builtins_exp_ln_log_log2_log10_real_complex_and_errors() {
             })
         );
     }
+    // Reference `log(z, [b])`: optional positive real base (default 10).
+    assert_eq!(
+        eval_top(call("log", vec![qty_expr(2.0, "m")])),
+        Err(ValueError::DimensionMismatch)
+    );
+    assert_eq!(
+        eval_top(call("log", vec![])),
+        Err(ValueError::WrongArity {
+            name: "log".into(),
+            expected: "1 or 2",
+            got: 0,
+        })
+    );
+    assert_real_close(
+        &eval_top(call("log", vec![num(8.0), num(2.0)])).unwrap(),
+        3.0,
+        "log(8, 2)",
+    );
+    assert_complex_close(
+        &eval_top(call("log", vec![num(-10.0), num(10.0)])).unwrap(),
+        1.0,
+        PI / 10.0_f64.ln(),
+        "log(-10, 10)",
+    );
+    assert_eq!(
+        eval_top(call("log", vec![num(8.0), num(1.0)])),
+        Err(ValueError::InvalidArgument("Invalid base".into()))
+    );
+    assert_eq!(
+        eval_top(call("log", vec![num(8.0), num(-2.0)])),
+        Err(ValueError::InvalidArgument("Invalid base".into()))
+    );
 }
 
 #[test]
@@ -1729,34 +1761,63 @@ fn builtins_abs_sign_and_rounding_family() {
         Err(ValueError::InvalidTemperatureOperation)
     );
 
-    // sign and alias signum.
-    for name in ["sign", "signum"] {
-        assert_eq!(eval_top(call(name, vec![num(4.2)])).unwrap(), real(1.0));
-        assert_eq!(eval_top(call(name, vec![num(-4.2)])).unwrap(), real(-1.0));
-        assert_eq!(eval_top(call(name, vec![num(0.0)])).unwrap(), real(0.0));
-        assert_eq!(eval_top(call(name, vec![num(-0.0)])).unwrap(), real(0.0));
+    // sign (real only, zero -> 0) and signum (complex sign, zero -> optional fallback).
+    for (input, expected) in [(4.2, 1.0), (-4.2, -1.0), (0.0, 0.0), (-0.0, 0.0)] {
         assert_eq!(
-            eval_top(call(name, vec![qty_expr(-3.0, "m")])).unwrap(),
-            real(-1.0)
-        );
-        assert_eq!(
-            eval_top(call(name, vec![complex_expr(1.0, 1.0)])),
-            Err(ValueError::TypeMismatch {
-                expected: "a real number",
-                found: ValueKind::Number,
-            })
-        );
-        assert_eq!(
-            eval_top(call(
-                name,
-                vec![binary(BinOp::Mul, complex_expr(1.0, 1.0), ident("m"))]
-            )),
-            Err(ValueError::TypeMismatch {
-                expected: "a real quantity",
-                found: ValueKind::Quantity,
-            })
+            eval_top(call("sign", vec![num(input)])).unwrap(),
+            real(expected)
         );
     }
+    assert_eq!(
+        eval_top(call("sign", vec![qty_expr(-3.0, "m")])).unwrap(),
+        real(-1.0)
+    );
+    assert_eq!(
+        eval_top(call("sign", vec![complex_expr(1.0, 1.0)])),
+        Err(ValueError::TypeMismatch {
+            expected: "a real number",
+            found: ValueKind::Number,
+        })
+    );
+    assert_eq!(
+        eval_top(call(
+            "sign",
+            vec![binary(BinOp::Mul, complex_expr(1.0, 1.0), ident("m"))]
+        )),
+        Err(ValueError::TypeMismatch {
+            expected: "a real quantity",
+            found: ValueKind::Quantity,
+        })
+    );
+    assert_eq!(eval_top(call("signum", vec![num(4.2)])).unwrap(), real(1.0));
+    assert_eq!(
+        eval_top(call("signum", vec![num(-4.2)])).unwrap(),
+        real(-1.0)
+    );
+    assert_eq!(eval_top(call("signum", vec![num(0.0)])).unwrap(), real(1.0));
+    assert_eq!(
+        eval_top(call("signum", vec![num(0.0), num(5.0)])).unwrap(),
+        real(5.0)
+    );
+    assert_eq!(
+        eval_top(call("signum", vec![num(0.0), num(-2.0), num(3.0)])),
+        Err(ValueError::WrongArity {
+            name: "signum".into(),
+            expected: "1 or 2",
+            got: 3,
+        })
+    );
+    let root_half = FRAC_1_SQRT_2;
+    assert_complex_close(
+        &eval_top(call("signum", vec![complex_expr(1.0, 1.0)])).unwrap(),
+        root_half,
+        root_half,
+        "signum(1+i)",
+    );
+    assert_eq!(
+        eval_top(call("signum", vec![qty_expr(-3.0, "m")])).unwrap(),
+        real(-1.0)
+    );
 
     // Rounding family: floor, ceil, round (half away from zero), trunc.
     assert_eq!(eval_top(call("floor", vec![num(2.9)])).unwrap(), real(2.0));
@@ -1782,6 +1843,65 @@ fn builtins_abs_sign_and_rounding_family() {
         real(-2.0)
     );
 
+    // Reference `round(z, [n])` optional decimal places and uppercase multiples.
+    assert_eq!(
+        eval_top(call("round", vec![num(1.2345), num(2.0)])).unwrap(),
+        real(1.23)
+    );
+    assert_eq!(
+        eval_top(call("round", vec![num(1250.0), num(-2.0)])).unwrap(),
+        real(1300.0)
+    );
+    assert_eq!(
+        eval_top(call("round", vec![num(1.26), num(1.0)])).unwrap(),
+        real(1.3)
+    );
+    assert_eq!(
+        eval_top(call("round", vec![num(1.0), num(1.5)])),
+        Err(ValueError::InvalidArgument("must be integer".into()))
+    );
+    assert_eq!(
+        eval_top(call("Round", vec![num(1.234), num(0.01)])).unwrap(),
+        real(1.23)
+    );
+    assert_qty_real_close(
+        &eval_top(call(
+            "Floor",
+            vec![qty_expr(3.23, "m"), qty_expr(1.0, "ft")],
+        ))
+        .unwrap(),
+        10.0 * 0.3048,
+        Dimension::LENGTH,
+        Some("ft"),
+        "Floor(3.23 m, 1 ft)",
+    );
+
+    // Complex values round each component independently.
+    assert_complex_close(
+        &eval_top(call("floor", vec![complex_expr(-1.2, 2.7)])).unwrap(),
+        -2.0,
+        2.0,
+        "floor(-1.2+2.7i)",
+    );
+    assert_complex_close(
+        &eval_top(call("ceil", vec![complex_expr(-1.2, 2.7)])).unwrap(),
+        -1.0,
+        3.0,
+        "ceil(-1.2+2.7i)",
+    );
+    assert_complex_close(
+        &eval_top(call("round", vec![complex_expr(1.26, 2.34), num(1.0)])).unwrap(),
+        1.3,
+        2.3,
+        "round(1.26+2.34i, 1)",
+    );
+    assert_complex_close(
+        &eval_top(call("trunc", vec![complex_expr(-1.2, 2.7)])).unwrap(),
+        -1.0,
+        2.0,
+        "trunc(-1.2+2.7i)",
+    );
+
     // Negative zero canonicalisation on rounding to zero.
     for (name, input) in [("round", -0.4), ("trunc", -0.5), ("ceil", -0.5)] {
         let val = eval_top(call(name, vec![num(input)])).unwrap();
@@ -1793,21 +1913,15 @@ fn builtins_abs_sign_and_rounding_family() {
 
     for name in ["floor", "ceil", "round", "trunc"] {
         assert_eq!(
-            eval_top(call(name, vec![complex_expr(1.0, 1.0)])),
-            Err(ValueError::TypeMismatch {
-                expected: "a real number",
-                found: ValueKind::Number,
-            })
-        );
-        assert_eq!(
             eval_top(call(name, vec![qty_expr(1.5, "m")])),
             Err(ValueError::DimensionMismatch)
         );
+        let expected = if name == "round" { "1 or 2" } else { "1" };
         assert_eq!(
             eval_top(call(name, vec![])),
             Err(ValueError::WrongArity {
                 name: name.into(),
-                expected: "1",
+                expected,
                 got: 0,
             })
         );
@@ -1816,7 +1930,7 @@ fn builtins_abs_sign_and_rounding_family() {
 
 #[test]
 fn builtins_atan2_mod_min_max_real_units_and_errors() {
-    // atan2 across quadrants and same-dimension quantities.
+    // atan2(x, y) = arg(x + yi) per Mathcad polar_angles reference help.
     assert_real_close(
         &eval_top(call("atan2", vec![num(1.0), num(1.0)])).unwrap(),
         FRAC_PI_4,
@@ -1824,7 +1938,7 @@ fn builtins_atan2_mod_min_max_real_units_and_errors() {
     );
     assert_real_close(
         &eval_top(call("atan2", vec![num(1.0), num(-1.0)])).unwrap(),
-        3.0 * FRAC_PI_4,
+        -FRAC_PI_4,
         "atan2(1, -1)",
     );
     assert_real_close(
@@ -1834,8 +1948,14 @@ fn builtins_atan2_mod_min_max_real_units_and_errors() {
     );
     assert_real_close(
         &eval_top(call("atan2", vec![num(-1.0), num(1.0)])).unwrap(),
-        -FRAC_PI_4,
+        3.0 * FRAC_PI_4,
         "atan2(-1, 1)",
+    );
+    assert_eq!(
+        eval_top(call("atan2", vec![num(0.0), num(0.0)])),
+        Err(ValueError::InvalidArgument(
+            "atan2(0, 0) is undefined".into()
+        ))
     );
     assert_real_close(
         &eval_top(call(
@@ -1977,18 +2097,11 @@ fn builtins_atan2_mod_min_max_real_units_and_errors() {
             eval_top(call(name, vec![])),
             Err(ValueError::WrongArity {
                 name: name.into(),
-                expected: "at least 2",
+                expected: "at least 1",
                 got: 0,
             })
         );
-        assert_eq!(
-            eval_top(call(name, vec![num(1.0)])),
-            Err(ValueError::WrongArity {
-                name: name.into(),
-                expected: "at least 2",
-                got: 1,
-            })
-        );
+        assert_eq!(eval_top(call(name, vec![num(1.0)])).unwrap(), real(1.0));
         assert_eq!(
             eval_top(call(name, vec![qty_expr(1.0, "m"), qty_expr(1.0, "s")])),
             Err(ValueError::DimensionMismatch)
@@ -1998,13 +2111,6 @@ fn builtins_atan2_mod_min_max_real_units_and_errors() {
             Err(ValueError::DimensionMismatch)
         );
         assert_eq!(
-            eval_top(call(name, vec![complex_expr(1.0, 1.0), num(2.0)])),
-            Err(ValueError::TypeMismatch {
-                expected: "a real number",
-                found: ValueKind::Number,
-            })
-        );
-        assert_eq!(
             eval_top(call(name, vec![Expr::Bool(true), Expr::Bool(false)])),
             Err(ValueError::TypeMismatch {
                 expected: "numbers or quantities",
@@ -2012,6 +2118,58 @@ fn builtins_atan2_mod_min_max_real_units_and_errors() {
             })
         );
     }
+    // Arrays, strings, and independent real/imaginary complex extrema.
+    assert_eq!(
+        eval_top(call(
+            "min",
+            vec![Expr::Vector(vec![num(3.0), num(-2.0), num(7.0)])]
+        ))
+        .unwrap(),
+        real(-2.0)
+    );
+    assert_eq!(
+        eval_top(call(
+            "max",
+            vec![Expr::Matrix {
+                rows: 2,
+                cols: 2,
+                data: vec![num(1.0), num(8.0), num(5.0), num(2.0)],
+            }]
+        ))
+        .unwrap(),
+        real(8.0)
+    );
+    assert_eq!(
+        eval_top(call(
+            "min",
+            vec![Expr::Vector(vec![
+                complex_expr(3.0, 4.0),
+                complex_expr(2.0, 1.0),
+                complex_expr(-5.0, 7.0),
+            ])]
+        ))
+        .unwrap(),
+        cplx(-5.0, 1.0)
+    );
+    assert_eq!(
+        eval_top(call(
+            "max",
+            vec![Expr::Vector(vec![
+                complex_expr(3.0, 4.0),
+                complex_expr(2.0, 1.0),
+            ])]
+        ))
+        .unwrap(),
+        cplx(3.0, 4.0)
+    );
+    assert_eq!(
+        eval_top(call(
+            "min",
+            vec![Expr::String("pear".into()), Expr::String("apple".into())]
+        ))
+        .unwrap(),
+        Value::String("apple".into())
+    );
 }
 
 #[test]
@@ -2729,15 +2887,24 @@ fn ranges_default_vs_explicit_step_units_display_and_direction() {
         Value::vector(vec![real(10.0), real(7.0), real(4.0), real(1.0)]).unwrap()
     );
 
-    // Unitful range with display (km -> default step 1000 m).
+    // Unitful range without an explicit step is rejected (Mathcad reference
+    // range_operators help), whether or not a display unit is present.
+    assert!(matches!(
+        env.eval(&range_expr(qty_expr(0.0, "km"), None, qty_expr(3.0, "km"))),
+        Err(ValueError::InvalidRange(_))
+    ));
     let km_range = env
-        .eval(&range_expr(qty_expr(0.0, "km"), None, qty_expr(3.0, "km")))
+        .eval(&range_expr(
+            qty_expr(0.0, "km"),
+            Some(qty_expr(1.0, "km")),
+            qty_expr(3.0, "km"),
+        ))
         .unwrap();
     let Value::Range(kr) = &km_range else {
         panic!("expected range");
     };
     assert_eq!(kr.len(), 4);
-    assert_f64_close(kr.step, 1000.0, TOL, "1 km default step");
+    assert_f64_close(kr.step, 1000.0, TOL, "1 km explicit step");
     assert_eq!(kr.display.as_deref(), Some("km"));
     assert_qty_real_close(
         &kr.element(2).unwrap(),
@@ -2747,22 +2914,35 @@ fn ranges_default_vs_explicit_step_units_display_and_direction() {
         "km range element 2",
     );
 
-    // Unitful range WITHOUT display falls back to 1 SI base unit.
+    // Unitful range WITHOUT display likewise requires an explicit step.
     let area_0 = binary(BinOp::Mul, qty_expr(0.0, "m"), qty_expr(1.0, "s"));
+    let area_1 = binary(BinOp::Mul, qty_expr(1.0, "m"), qty_expr(1.0, "s"));
     let area_3 = binary(BinOp::Mul, qty_expr(3.0, "m"), qty_expr(1.0, "s"));
-    let si_range = env.eval(&range_expr(area_0, None, area_3)).unwrap();
+    assert!(matches!(
+        env.eval(&range_expr(area_0.clone(), None, area_3.clone())),
+        Err(ValueError::InvalidRange(_))
+    ));
+    let si_range = env.eval(&range_expr(area_0, Some(area_1), area_3)).unwrap();
     let Value::Range(sr) = &si_range else {
         panic!("expected range");
     };
     assert_eq!(sr.len(), 4);
-    assert_f64_close(sr.step, 1.0, TOL, "SI default step");
+    assert_f64_close(sr.step, 1.0, TOL, "SI explicit step");
     assert_eq!(sr.display, None);
 
-    // Linear Kelvin range is valid; affine °C in any endpoint is rejected.
+    // Linear Kelvin range needs an explicit step; affine °C in any endpoint is rejected.
+    assert!(matches!(
+        env.eval(&range_expr(
+            qty_expr(273.15, "K"),
+            None,
+            qty_expr(275.15, "K")
+        )),
+        Err(ValueError::InvalidRange(_))
+    ));
     let k_range = env
         .eval(&range_expr(
             qty_expr(273.15, "K"),
-            None,
+            Some(qty_expr(274.15, "K")),
             qty_expr(275.15, "K"),
         ))
         .unwrap();
@@ -2771,7 +2951,7 @@ fn ranges_default_vs_explicit_step_units_display_and_direction() {
             "length",
             vec![range_expr(
                 qty_expr(273.15, "K"),
-                None,
+                Some(qty_expr(274.15, "K")),
                 qty_expr(275.15, "K")
             )]
         ))
@@ -2996,7 +3176,7 @@ fn array_and_range_builtins_gaps_units_complex_and_overflow() {
             ]
         ))
         .unwrap(),
-        cplx(12.0, 7.0)
+        cplx(8.0, 9.0)
     );
     assert_eq!(
         env.eval(&call(
@@ -3070,13 +3250,17 @@ fn array_and_range_builtins_gaps_units_complex_and_overflow() {
     assert_qty_real_close(
         &env.eval(&call(
             "product",
-            vec![range_expr(qty_expr(1.0, "m"), None, qty_expr(3.0, "m"))],
+            vec![range_expr(
+                qty_expr(1.0, "m"),
+                Some(qty_expr(2.0, "m")),
+                qty_expr(3.0, "m"),
+            )],
         ))
         .unwrap(),
         6.0,
         Dimension([3, 0, 0, 0, 0, 0, 0]),
         None,
-        "product(1 m..3 m)",
+        "product(1 m, 2 m..3 m)",
     );
     assert_eq!(
         env.eval(&call(
@@ -3092,7 +3276,11 @@ fn array_and_range_builtins_gaps_units_complex_and_overflow() {
     assert_eq!(
         env.eval(&call(
             "product",
-            vec![range_expr(qty_expr(1.0, "m"), None, qty_expr(200.0, "m"))]
+            vec![range_expr(
+                qty_expr(1.0, "m"),
+                Some(qty_expr(2.0, "m")),
+                qty_expr(200.0, "m")
+            )]
         )),
         Err(ValueError::DimensionOverflow)
     );

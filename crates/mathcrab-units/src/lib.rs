@@ -11,10 +11,12 @@
 //! # Temperature units
 //! [`Quantity`] is purely multiplicative (no offset). `°C`/`degC` and
 //! `°F`/`degF` are therefore provided only as **scale-only** factors (useful
-//! for temperature *differences* and for parsing the symbol); converting an
-//! absolute Celsius/Fahrenheit reading requires a dedicated affine-aware
-//! conversion API, which is planned with the value-model RFC. Kelvin and
-//! Rankine are absolute-scale units and work directly.
+//! for temperature *differences* and for parsing the symbol); the reference
+//! `Δ°C`/`Δ°F` interval units are also linear (`1 K` and `5/9 K`).
+//! Converting an absolute Celsius/Fahrenheit point uses
+//! [`UnitInfo::scale`]'s [`UnitScale`] affine mapping (and is implemented by
+//! `mathcrab-core` for literals, `to_unit`, and display). Kelvin and Rankine
+//! are absolute-scale units and work directly.
 
 use std::fmt;
 use std::ops::{Div, Mul};
@@ -778,7 +780,7 @@ const UNITS: &[UnitDef] = &[
     UnitDef {
         symbol: "slug",
         name: "slug",
-        factor: 14.593_902_937_2,
+        factor: 14.593_902_937_206_4,
         dim: Dimension::MASS,
         prefixable: false,
         affine: false,
@@ -810,7 +812,7 @@ const UNITS: &[UnitDef] = &[
     UnitDef {
         symbol: "psi",
         name: "pound per square inch",
-        factor: 6_894.757_293_168,
+        factor: 4.448_221_615_260_5 / (0.0254 * 0.0254),
         dim: dim(-1, 1, -2, 0, 0, 0, 0),
         prefixable: false,
         affine: false,
@@ -834,7 +836,7 @@ const UNITS: &[UnitDef] = &[
     UnitDef {
         symbol: "hp",
         name: "horsepower",
-        factor: 745.699_871_582_3,
+        factor: 550.0 * 0.3048 * 4.448_221_615_260_5,
         dim: dim(2, 1, -3, 0, 0, 0, 0),
         prefixable: false,
         affine: false,
@@ -901,6 +903,168 @@ const UNITS: &[UnitDef] = &[
         name: "degree Rankine",
         factor: 5.0 / 9.0,
         dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: false,
+    },
+    // Temperature intervals (reference: mcdunitsystemsi `mc_Δ_00B0C` / `mc_Δ_00B0F`).
+    UnitDef {
+        symbol: "Δ°C",
+        name: "degree Celsius interval",
+        factor: 1.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Δ°F",
+        name: "degree Fahrenheit interval",
+        factor: 5.0 / 9.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: false,
+    },
+    // --- Additional reference catalogue units (mcdstaticunitsystem) ----
+    UnitDef {
+        symbol: "day",
+        name: "day",
+        factor: 86_400.0,
+        dim: Dimension::TIME,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "yr",
+        name: "year",
+        factor: 31_556_925.974_7,
+        dim: Dimension::TIME,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "atm",
+        name: "standard atmosphere",
+        factor: 101_325.0,
+        dim: dim(-1, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "torr",
+        name: "torr",
+        factor: 101_325.0 / 760.0,
+        dim: dim(-1, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "knot",
+        name: "knot",
+        factor: 1852.0 / 3600.0,
+        dim: dim(1, 0, -1, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "acre",
+        name: "acre",
+        factor: 4_046.856_422_4,
+        dim: dim(2, 0, 0, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "hectare",
+        name: "hectare",
+        factor: 10_000.0,
+        dim: dim(2, 0, 0, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "cal",
+        name: "calorie",
+        factor: 4.1868,
+        dim: dim(2, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "kcal",
+        name: "kilocalorie",
+        factor: 4_186.8,
+        dim: dim(2, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "mil",
+        name: "mil",
+        factor: 0.001 * 0.0254,
+        dim: Dimension::LENGTH,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "micron",
+        name: "micron",
+        factor: 1e-6,
+        dim: Dimension::LENGTH,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "bohr",
+        name: "bohr radius",
+        factor: 5.291_772_108e-11,
+        dim: Dimension::LENGTH,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "rpm",
+        name: "revolutions per minute",
+        factor: std::f64::consts::TAU / 60.0,
+        dim: dim(0, 0, -1, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "mph",
+        name: "mile per hour",
+        factor: 1609.344 / 3600.0,
+        dim: dim(1, 0, -1, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "kph",
+        name: "kilometre per hour",
+        factor: 1000.0 / 3600.0,
+        dim: dim(1, 0, -1, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "ksi",
+        name: "kip per square inch",
+        factor: 1000.0 * 4.448_221_615_260_5 / (0.0254 * 0.0254),
+        dim: dim(-1, 1, -2, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "galUK",
+        name: "imperial gallon",
+        factor: 4.546_09e-3,
+        dim: dim(3, 0, 0, 0, 0, 0, 0),
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "dpi",
+        name: "dots per inch",
+        factor: 1.0 / 0.0254,
+        dim: dim(-1, 0, 0, 0, 0, 0, 0),
         prefixable: false,
         affine: false,
     },

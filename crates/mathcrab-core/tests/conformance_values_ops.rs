@@ -539,12 +539,10 @@ fn real_arg_matches_principal_branch() {
         TOL,
         "Number::real(-1.0).arg()",
     );
-    assert_approx(
-        Number::real(0.0).unwrap().arg().unwrap(),
-        0.0,
-        TOL,
-        "Number::real(0.0).arg()",
-    );
+    assert!(matches!(
+        Number::real(0.0).unwrap().arg(),
+        Err(ValueError::InvalidArgument(_))
+    ));
 
     // Same contract through the `arg` builtin.
     let arg_pos = eval_fresh(call("arg", vec![Expr::Number(5.0)])).unwrap();
@@ -1895,20 +1893,27 @@ fn matrix_and_vector_invariants_row_major_arithmetic_powers_and_indexing() {
         })
     );
     assert_eq!(
-        real(2.0).checked_div(&rect),
-        Err(ValueError::TypeMismatch {
-            expected: "a number or quantity",
-            found: ValueKind::Matrix
-        })
+        real(2.0).checked_div(&rect).unwrap(),
+        Value::matrix(
+            2,
+            3,
+            vec![
+                real(0.2),
+                real(0.1),
+                real(2.0 / 30.0),
+                real(0.05),
+                real(0.04),
+                real(2.0 / 60.0),
+            ]
+        )
+        .unwrap()
     );
     assert_eq!(
-        Value::vector(vec![real(1.0)])
+        Value::vector(vec![real(2.0), real(4.0)])
             .unwrap()
-            .checked_div(&Value::vector(vec![real(1.0)]).unwrap()),
-        Err(ValueError::TypeMismatch {
-            expected: "a scalar divisor",
-            found: ValueKind::Vector
-        })
+            .checked_div(&Value::vector(vec![real(1.0), real(2.0)]).unwrap())
+            .unwrap(),
+        Value::vector(vec![real(2.0), real(2.0)]).unwrap()
     );
 }
 

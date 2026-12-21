@@ -325,6 +325,18 @@ impl Generator {
         number_expr(value)
     }
 
+    /// Generate `atan2(x, y)` with a defined (non-origin) argument pair.
+    fn atan2_expr(&mut self) -> Expr {
+        let x = self.small_real_literal();
+        let mut y = self.small_real_literal();
+        if matches!(&x, Expr::Number(value) if *value == 0.0)
+            && matches!(&y, Expr::Number(value) if *value == 0.0)
+        {
+            y = number_expr(1.0);
+        }
+        call("atan2", vec![x, y])
+    }
+
     fn positive_log_literal(&mut self) -> Expr {
         number_expr(*self.pick_one(POSITIVE_LOG_ARGS))
     }
@@ -607,10 +619,7 @@ impl Generator {
             }
             10 => {
                 if self.rng.next_bool() {
-                    call(
-                        "atan2",
-                        vec![self.small_real_literal(), self.small_real_literal()],
-                    )
+                    self.atan2_expr()
                 } else {
                     call(
                         "mod",
@@ -678,10 +687,7 @@ impl Generator {
             }
             10 => {
                 if self.rng.next_bool() {
-                    call(
-                        "atan2",
-                        vec![self.small_real_literal(), self.small_real_literal()],
-                    )
+                    self.atan2_expr()
                 } else {
                     call(
                         "mod",
@@ -913,32 +919,23 @@ impl Generator {
         let max_len = self.config.max_range_len;
         let unit_mode = self.rng.next_bool();
         if unit_mode {
+            // Mathcad reference `range_operators` help: unitful ranges always
+            // include an explicit second value (step).
             let unit = self.linear_unit();
             let start = self.rng.below(5);
-            if self.rng.next_bool() {
-                let step = 1 + self.rng.below(3);
-                let elements = 1 + self.rng.below(max_len);
-                let end = start + step * (elements.saturating_sub(1));
-                let start_expr = bin(BinOp::Mul, Expr::Number(start as f64), ident(&unit));
-                let next_expr = bin(
-                    BinOp::Mul,
-                    Expr::Number((start + step) as f64),
-                    ident(&unit),
-                );
-                let end_expr = bin(BinOp::Mul, Expr::Number(end as f64), ident(&unit));
-                return Expr::Range {
-                    start: Box::new(start_expr),
-                    next: Some(Box::new(next_expr)),
-                    end: Box::new(end_expr),
-                };
-            }
-            let span = self.rng.below(max_len);
-            let end = start + span;
+            let step = 1 + self.rng.below(3);
+            let elements = 1 + self.rng.below(max_len);
+            let end = start + step * (elements.saturating_sub(1));
             let start_expr = bin(BinOp::Mul, Expr::Number(start as f64), ident(&unit));
+            let next_expr = bin(
+                BinOp::Mul,
+                Expr::Number((start + step) as f64),
+                ident(&unit),
+            );
             let end_expr = bin(BinOp::Mul, Expr::Number(end as f64), ident(&unit));
             return Expr::Range {
                 start: Box::new(start_expr),
-                next: None,
+                next: Some(Box::new(next_expr)),
                 end: Box::new(end_expr),
             };
         }
