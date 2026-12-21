@@ -12,7 +12,9 @@ use crate::linalg::{self, MatrixNorm};
 use crate::numeric::{
     Number, RoundMode, checked_atan2, checked_rem, checked_round, polar_components, real_sign,
 };
-use crate::ops::{compare_values, logical_not, matrix_transpose, sentinel_single, validate_matrix};
+use crate::ops::{
+    compare_values, logical_not, matrix_transpose, sentinel_single, validate_matrix, vector_dot,
+};
 use crate::value::{
     FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, QuantityValue, RangeValue, Value, ValueKind,
 };
@@ -429,20 +431,17 @@ impl Environment {
         }
         let step = match &next_ep {
             Some(next_ep) => next_ep.si - start_ep.si,
-            None => match &start_ep.display {
-                Some(symbol) => {
-                    let info = lookup_unit_info(symbol)
-                        .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(symbol.clone())))?;
-                    if info.dim != start_ep.dim {
-                        return Err(ValueError::DimensionMismatch);
-                    }
-                    if info.scale.is_affine() {
-                        return Err(ValueError::InvalidTemperatureOperation);
-                    }
-                    info.scale.scale_factor()
+            None => {
+                // Reference Mathcad Help `range_operators.html`: a range with
+                // units must provide an explicit second value; default step 1
+                // applies only to plain dimensionless numbers.
+                if !start_ep.dim.is_dimensionless() || start_ep.display.is_some() {
+                    return Err(ValueError::InvalidRange(
+                        "a range with units requires an explicit step".into(),
+                    ));
                 }
-                None => 1.0,
-            },
+                1.0
+            }
         };
         let display = start_ep
             .display
@@ -739,6 +738,15 @@ impl Environment {
         args: &[Value],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
+        // Mathcad's uppercase truncation functions take a second argument with
+        // units (`Floor(z, y) = y * floor(z / y)`), distinct from lowercase.
+        match original {
+            "Floor" => return builtin_multiple_round("Floor", args, RoundMode::Floor),
+            "Ceil" => return builtin_multiple_round("Ceil", args, RoundMode::Ceil),
+            "Round" => return builtin_multiple_round("Round", args, RoundMode::Round),
+            "Trunc" => return builtin_multiple_round("Trunc", args, RoundMode::Trunc),
+            _ => {}
+        }
         match name {
             "sin" => unary_number(name, args, Number::sin),
             "cos" => unary_number(name, args, Number::cos),
@@ -754,7 +762,8 @@ impl Environment {
             "atanh" => unary_number(name, args, Number::atanh),
             "exp" => unary_number(name, args, Number::exp),
             "ln" => unary_number(name, args, Number::ln),
-            "log" | "log10" => unary_number(name, args, Number::log10),
+            "log" => builtin_log(args),
+            "log10" => unary_number(name, args, Number::log10),
             "log2" => unary_number(name, args, Number::log2),
             "sqrt" => builtin_sqrt(args),
             "cbrt" => unary_number(name, args, Number::cbrt),
@@ -767,9 +776,11 @@ impl Environment {
             "to_unit" => builtin_to_unit(args),
             "ceil" => builtin_round(name, args, RoundMode::Ceil),
             "floor" => builtin_round(name, args, RoundMode::Floor),
-            "round" => builtin_round(name, args, RoundMode::Round),
+            "round" => builtin_round_places(args),
             "trunc" => builtin_round(name, args, RoundMode::Trunc),
-            "sign" | "signum" => builtin_sign(name, args),
+            "sign" => builtin_sign(name, args),
+            "signum" => builtin_signum(args),
+            "csgn" => builtin_csgn(args),
             "atan2" => builtin_atan2(args),
             "mod" | "modulo" => builtin_mod(args),
             "min" => builtin_minmax(name, args, false),
@@ -1700,6 +1711,8 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
     match name {
         "pi" | "π" => return Number::real(PI).map(Value::Number),
         "e" => return Number::real(E).map(Value::Number),
+        "γ" => return Number::real(std::f64::consts::EULER_GAMMA).map(Value::Number),
+        "Catalan" => return Number::real(0.915_965_594_177_219).map(Value::Number),
         "i" | "j" => return Number::complex(0.0, 1.0).map(Value::Number),
         "ℤ" => return Ok(Value::String("the integers".into())),
         "ℝ" => return Ok(Value::String("the real numbers".into())),
@@ -1724,7 +1737,7 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
 
 fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {
     match name {
-        "pi" | "π" | "e" | "i" | "j" => Some(ValueKind::Number),
+        "pi" | "π" | "e" | "γ" | "Catalan" | "i" | "j" => Some(ValueKind::Number),
         "ℤ" | "ℝ" | "ℚ" | "ℂ" => Some(ValueKind::String),
         _ => lookup_unit_info(name).map(|info| {
             if info.dim.is_dimensionless() {
@@ -1824,6 +1837,50 @@ fn unary_number(
     let value = one_arg(name, args)?;
     let number = require_dimensionless_number(value)?;
     operation(number).map(Value::Number)
+}
+
+fn builtin_log(args: &[Value]) -> Result<Value, ValueError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(wrong_arity("log", "1 or 2", args.len()));
+    }
+    let value = &args[0];
+    let number = require_dimensionless_number(value)?;
+    let base = if let Some(base_arg) = args.get(1) {
+        match base_arg {
+            Value::Number(Number::Real(b)) => {
+                if *b < 1e-15 || *b == 1.0 {
+                    return Err(ValueError::InvalidArgument("Invalid base".into()));
+                }
+                Some(*b)
+            }
+            Value::Number(Number::Complex(_)) => {
+                return Err(ValueError::InvalidArgument("Invalid base".into()));
+            }
+            Value::Quantity(_) => return Err(ValueError::DimensionMismatch),
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a real number",
+                    found: other.kind(),
+                });
+            }
+        }
+    } else {
+        None
+    };
+    if number.is_zero() {
+        return Err(ValueError::InvalidArgument("log(0) is undefined".into()));
+    }
+    match base {
+        None => number.log10().map(Value::Number),
+        Some(b) => {
+            if b == 10.0 {
+                return number.log10().map(Value::Number);
+            }
+            let ln_value = number.ln()?;
+            let ln_base = Number::real(b)?.ln()?;
+            ln_value.checked_div(ln_base).map(Value::Number)
+        }
+    }
 }
 
 fn builtin_sqrt(args: &[Value]) -> Result<Value, ValueError> {
@@ -2110,16 +2167,120 @@ fn builtin_to_unit(args: &[Value]) -> Result<Value, ValueError> {
     }
 }
 
+fn apply_round_mode(number: Number, mode: RoundMode) -> Result<Number, ValueError> {
+    match number {
+        Number::Real(x) => Number::real(checked_round(x, mode)?),
+        Number::Complex(c) => {
+            let re = checked_round(c.re, mode)?;
+            let im = checked_round(c.im, mode)?;
+            Number::complex(re, im)
+        }
+    }
+}
+
 fn builtin_round(name: &str, args: &[Value], mode: RoundMode) -> Result<Value, ValueError> {
     let value = one_arg(name, args)?;
     let number = require_dimensionless_number(value)?;
-    match number {
-        Number::Real(x) => Number::real(checked_round(x, mode)?).map(Value::Number),
-        Number::Complex(_) => Err(ValueError::TypeMismatch {
-            expected: "a real number",
-            found: ValueKind::Number,
-        }),
+    apply_round_mode(number, mode).map(Value::Number)
+}
+
+fn round_places_component(x: f64, places: i32) -> Result<f64, ValueError> {
+    if places == 0 {
+        return checked_round(x, RoundMode::Round);
     }
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let magnitude = x.abs();
+    if magnitude > 4_503_599_627_370_495.0 {
+        return Number::real(x).map(|n| n.re());
+    }
+    let out = if places > 0 {
+        let scale = 10f64.powi(places);
+        let scaled = scale * magnitude;
+        if !scaled.is_finite() {
+            return Err(ValueError::NonFiniteResult);
+        }
+        checked_round(scaled, RoundMode::Round)? / scale
+    } else {
+        let scale = 10f64.powi(-places);
+        checked_round(magnitude / scale, RoundMode::Round)? * scale
+    };
+    Number::real(sign * out).map(|n| n.re())
+}
+
+fn apply_round_places(number: Number, places: i32) -> Result<Number, ValueError> {
+    match number {
+        Number::Real(x) => Number::real(round_places_component(x, places)?),
+        Number::Complex(c) => {
+            let re = round_places_component(c.re, places)?;
+            let im = round_places_component(c.im, places)?;
+            Number::complex(re, im)
+        }
+    }
+}
+
+fn builtin_round_places(args: &[Value]) -> Result<Value, ValueError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(wrong_arity("round", "1 or 2", args.len()));
+    }
+    let number = require_dimensionless_number(&args[0])?;
+    let places = if let Some(place_arg) = args.get(1) {
+        match place_arg {
+            Value::Number(Number::Real(x)) => {
+                if x.fract() != 0.0 {
+                    return Err(ValueError::InvalidArgument("must be integer".into()));
+                }
+                if *x < -307.0 {
+                    return Ok(Value::Number(Number::Real(0.0)));
+                }
+                if *x > 307.0 {
+                    return Ok(Value::Number(number));
+                }
+                *x as i32
+            }
+            Value::Number(Number::Complex(_)) => {
+                return Err(ValueError::InvalidArgument("must be real".into()));
+            }
+            Value::Quantity(_) => return Err(ValueError::DimensionMismatch),
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a real number",
+                    found: other.kind(),
+                });
+            }
+        }
+    } else {
+        0
+    };
+    apply_round_places(number, places).map(Value::Number)
+}
+
+fn builtin_multiple_round(
+    name: &str,
+    args: &[Value],
+    mode: RoundMode,
+) -> Result<Value, ValueError> {
+    if args.len() != 2 {
+        return Err(wrong_arity(name, "2", args.len()));
+    }
+    let multiple = &args[1];
+    if matches!(multiple, Value::Number(Number::Real(x)) if *x == 0.0) {
+        return Err(ValueError::DivisionByZero);
+    }
+    let quotient = args[0].checked_div(multiple)?;
+    let rounded = match quotient {
+        Value::Number(number) => Value::Number(apply_round_mode(number, mode)?),
+        Value::Quantity(q) => {
+            let rounded = apply_round_mode(q.value, mode)?;
+            Value::quantity(rounded, q.dim, q.display)?
+        }
+        other => {
+            return Err(ValueError::TypeMismatch {
+                expected: "a number or quantity",
+                found: other.kind(),
+            });
+        }
+    };
+    rounded.checked_mul(multiple)
 }
 
 fn builtin_sign(name: &str, args: &[Value]) -> Result<Value, ValueError> {
@@ -2144,23 +2305,89 @@ fn builtin_sign(name: &str, args: &[Value]) -> Result<Value, ValueError> {
     }
 }
 
+fn builtin_signum(args: &[Value]) -> Result<Value, ValueError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(wrong_arity("signum", "1 or 2", args.len()));
+    }
+    let fallback = if let Some(arg) = args.get(1) {
+        match arg {
+            Value::Number(_) | Value::Quantity(_) => arg.clone(),
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a number or quantity",
+                    found: other.kind(),
+                });
+            }
+        }
+    } else {
+        Number::real(1.0).map(Value::Number)?
+    };
+    let sign_unit = |number: Number| -> Result<Value, ValueError> {
+        if number.is_zero() {
+            return Ok(fallback.clone());
+        }
+        match number {
+            Number::Real(x) => Number::real(real_sign(x)?).map(Value::Number),
+            Number::Complex(c) => {
+                let magnitude = c.magnitude()?;
+                Number::complex(c.re / magnitude, c.im / magnitude).map(Value::Number)
+            }
+        }
+    };
+    match &args[0] {
+        Value::Number(number) => sign_unit(*number),
+        Value::Quantity(q) => match q.value {
+            Number::Real(x) if q.is_point() => {
+                if x == 0.0 {
+                    Ok(fallback)
+                } else {
+                    Number::real(real_sign(x)?).map(Value::Number)
+                }
+            }
+            Number::Real(x) => Number::real(real_sign(x)?).map(Value::Number),
+            Number::Complex(c) => {
+                let magnitude = c.magnitude()?;
+                Number::complex(c.re / magnitude, c.im / magnitude).map(Value::Number)
+            }
+        },
+        other => Err(ValueError::TypeMismatch {
+            expected: "a number or quantity",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_csgn(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("csgn", args)?;
+    let number = require_dimensionless_number(value)?;
+    if number.is_zero() {
+        return Number::real(0.0).map(Value::Number);
+    }
+    let sign = if number.re() > 0.0 || (number.re() == 0.0 && number.im() > 0.0) {
+        1.0
+    } else {
+        -1.0
+    };
+    Number::real(sign).map(Value::Number)
+}
+
 fn builtin_atan2(args: &[Value]) -> Result<Value, ValueError> {
     if args.len() != 2 {
         return Err(wrong_arity("atan2", "2", args.len()));
     }
-    let angle = match (&args[0], &args[1]) {
-        (Value::Number(Number::Real(y)), Value::Number(Number::Real(x))) => checked_atan2(*y, *x)?,
-        (Value::Quantity(y), Value::Quantity(x)) => {
-            if y.dim != x.dim {
+    let (x, y) = match (&args[0], &args[1]) {
+        (Value::Number(Number::Real(x)), Value::Number(Number::Real(y))) => (*x, *y),
+        (Value::Quantity(x), Value::Quantity(y)) => {
+            if x.dim != y.dim {
                 return Err(ValueError::DimensionMismatch);
             }
-            let (Number::Real(yv), Number::Real(xv)) = (&y.value, &x.value) else {
+            let (Number::Real(xv), Number::Real(yv)) = (&x.value, &y.value) else {
                 return Err(ValueError::TypeMismatch {
                     expected: "a real quantity",
                     found: ValueKind::Quantity,
                 });
             };
-            checked_atan2(*yv, *xv)?
+            (*xv, *yv)
         }
         (Value::Number(Number::Complex(_)), _) | (_, Value::Number(Number::Complex(_))) => {
             return Err(ValueError::TypeMismatch {
@@ -2199,6 +2426,13 @@ fn builtin_atan2(args: &[Value]) -> Result<Value, ValueError> {
             });
         }
     };
+    if x == 0.0 && y == 0.0 {
+        return Err(ValueError::InvalidArgument(
+            "atan2(0, 0) is undefined".into(),
+        ));
+    }
+    // Mathcad `atan2(x, y)` = arg(x + yi): first argument is x, second is y.
+    let angle = checked_atan2(y, x)?;
     Number::real(angle).map(Value::Number)
 }
 
@@ -2259,76 +2493,131 @@ fn builtin_mod(args: &[Value]) -> Result<Value, ValueError> {
 }
 
 fn builtin_minmax(name: &str, args: &[Value], maximum: bool) -> Result<Value, ValueError> {
-    if args.len() < 2 {
-        return Err(wrong_arity(name, "at least 2", args.len()));
+    if args.is_empty() {
+        return Err(wrong_arity(name, "at least 1", 0));
     }
-    if args.iter().all(|v| matches!(v, Value::Number(_))) {
-        let mut best: Option<f64> = None;
-        for value in args {
-            let Value::Number(Number::Real(x)) = value else {
-                return Err(ValueError::TypeMismatch {
-                    expected: "a real number",
-                    found: ValueKind::Number,
-                });
-            };
-            best = Some(match best {
-                Some(current) => choose(current, *x, maximum),
-                None => *x,
-            });
+    let mut items: Vec<&Value> = Vec::new();
+    for arg in args {
+        match arg {
+            Value::Vector(items_vec) => items.extend(items_vec.iter()),
+            Value::Matrix(matrix) => {
+                validate_matrix(matrix)?;
+                items.extend(matrix.data.iter());
+            }
+            other => items.push(other),
         }
-        return Number::real(best.unwrap_or(0.0)).map(Value::Number);
     }
-    if args.iter().all(|v| matches!(v, Value::Quantity(_))) {
-        let mut dimension = None;
-        let mut best: Option<(f64, Option<String>)> = None;
-        for value in args {
-            let Value::Quantity(q) = value else {
+    if items.is_empty() {
+        return Err(ValueError::InvalidArgument(
+            "cannot take the minimum or maximum of an empty array".into(),
+        ));
+    }
+    if items.iter().all(|v| matches!(v, Value::String(_))) {
+        let mut best: Option<&str> = None;
+        for item in &items {
+            let Value::String(text) = item else {
                 continue;
             };
-            match dimension {
-                Some(expected) if expected != q.dim => return Err(ValueError::DimensionMismatch),
-                None => dimension = Some(q.dim),
-                _ => {}
-            }
-            let Number::Real(x) = q.value else {
-                return Err(ValueError::TypeMismatch {
-                    expected: "a real quantity",
-                    found: ValueKind::Quantity,
-                });
-            };
-            let replace = match &best {
-                Some((current, _)) => {
+            best = Some(match best {
+                None => text.as_str(),
+                Some(current) => {
                     if maximum {
-                        x > *current
+                        if text.as_str() > current {
+                            text
+                        } else {
+                            current
+                        }
+                    } else if text.as_str() < current {
+                        text
                     } else {
-                        x < *current
+                        current
                     }
                 }
-                None => true,
-            };
-            if replace {
-                best = Some((x, q.display.clone()));
-            }
+            });
         }
-        let (selected, display) = best.unwrap_or((0.0, None));
-        let dimension = dimension.unwrap_or(Dimension::DIMENSIONLESS);
-        return Value::quantity(Number::real(selected)?, dimension, display);
+        return Ok(Value::String(best.unwrap_or("").to_string()));
     }
-    let all_numeric = args
+    let all_numeric = items
         .iter()
         .all(|v| matches!(v, Value::Number(_) | Value::Quantity(_)));
-    if all_numeric {
+    if !all_numeric {
+        let bad = items
+            .iter()
+            .find(|v| !matches!(v, Value::Number(_) | Value::Quantity(_)))
+            .map(|v| v.kind())
+            .unwrap_or(ValueKind::Number);
+        return Err(ValueError::TypeMismatch {
+            expected: "numbers or quantities",
+            found: bad,
+        });
+    }
+    let has_quantity = items.iter().any(|v| matches!(v, Value::Quantity(_)));
+    let has_number = items.iter().any(|v| matches!(v, Value::Number(_)));
+    if has_quantity && has_number {
         return Err(ValueError::DimensionMismatch);
     }
-    let bad = args
-        .iter()
-        .find(|v| !matches!(v, Value::Number(_) | Value::Quantity(_)))
-        .map(Value::kind)
-        .unwrap_or(ValueKind::Number);
-    Err(ValueError::TypeMismatch {
-        expected: "numbers or quantities",
-        found: bad,
-    })
+    let mut dimension = Dimension::DIMENSIONLESS;
+    if has_quantity {
+        for item in &items {
+            if let Value::Quantity(q) = item {
+                if dimension.is_dimensionless() {
+                    dimension = q.dim;
+                } else if dimension != q.dim {
+                    return Err(ValueError::DimensionMismatch);
+                }
+            }
+        }
+        if let Some(Value::Quantity(q)) = items.first()
+            && !q.dim.is_dimensionless()
+        {
+            dimension = q.dim;
+        }
+    }
+    let mut best_re: Option<f64> = None;
+    let mut best_im: Option<f64> = None;
+    let mut display: Option<String> = None;
+    let mut any_imaginary = false;
+    for item in &items {
+        let (number, item_display) = match item {
+            Value::Number(number) => (*number, None),
+            Value::Quantity(q) => (q.value, q.display.clone()),
+            _ => unreachable!("validated numeric items above"),
+        };
+        let re = number.re();
+        let replace = match best_re {
+            None => true,
+            Some(current) => {
+                if maximum {
+                    re > current
+                } else {
+                    re < current
+                }
+            }
+        };
+        if replace {
+            best_re = Some(re);
+            display = item_display;
+        }
+        let im = number.im();
+        if im != 0.0 {
+            any_imaginary = true;
+            best_im = Some(match best_im {
+                None => im,
+                Some(current) => choose(current, im, maximum),
+            });
+        }
+    }
+    let real_part = best_re.unwrap_or(0.0);
+    let imag_part = if any_imaginary {
+        best_im.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    if has_quantity {
+        Value::quantity(Number::complex(real_part, imag_part)?, dimension, display)
+    } else {
+        Number::complex(real_part, imag_part).map(Value::Number)
+    }
 }
 
 fn choose(a: f64, b: f64, maximum: bool) -> f64 {
@@ -2445,30 +2734,29 @@ fn checked_index(
 
 fn builtin_rows(args: &[Value]) -> Result<Value, ValueError> {
     let value = one_arg("rows", args)?;
-    match value {
+    let rows = match value {
+        Value::Vector(items) => items.len(),
         Value::Matrix(matrix) => {
             validate_matrix(matrix)?;
-            Number::real(matrix.rows as f64).map(Value::Number)
+            matrix.rows
         }
-        other => Err(ValueError::TypeMismatch {
-            expected: "a matrix",
-            found: other.kind(),
-        }),
-    }
+        // Reference `dimensions_of_a_matrix`: non-array values return zero.
+        _ => 0,
+    };
+    Number::real(rows as f64).map(Value::Number)
 }
 
 fn builtin_cols(args: &[Value]) -> Result<Value, ValueError> {
     let value = one_arg("cols", args)?;
-    match value {
+    let cols = match value {
+        Value::Vector(_) => 1,
         Value::Matrix(matrix) => {
             validate_matrix(matrix)?;
-            Number::real(matrix.cols as f64).map(Value::Number)
+            matrix.cols
         }
-        other => Err(ValueError::TypeMismatch {
-            expected: "a matrix",
-            found: other.kind(),
-        }),
-    }
+        _ => 0,
+    };
+    Number::real(cols as f64).map(Value::Number)
 }
 
 fn builtin_length(args: &[Value]) -> Result<Value, ValueError> {
@@ -2513,25 +2801,7 @@ fn builtin_dot(args: &[Value]) -> Result<Value, ValueError> {
     }
     let lhs = vector_arg(&args[0])?;
     let rhs = vector_arg(&args[1])?;
-    if lhs.len() != rhs.len() {
-        return Err(ValueError::InvalidArgument(format!(
-            "dot product requires equal vector lengths, got {} and {}",
-            lhs.len(),
-            rhs.len()
-        )));
-    }
-    let mut acc: Option<Value> = None;
-    for (left, right) in lhs.iter().zip(rhs) {
-        let product = left.checked_mul(right)?;
-        acc = Some(match acc {
-            Some(previous) => previous.checked_add(&product)?,
-            None => product,
-        });
-    }
-    match acc {
-        Some(value) => Ok(value),
-        None => Number::real(0.0).map(Value::Number),
-    }
+    vector_dot(lhs, rhs)
 }
 
 fn builtin_cross(args: &[Value]) -> Result<Value, ValueError> {

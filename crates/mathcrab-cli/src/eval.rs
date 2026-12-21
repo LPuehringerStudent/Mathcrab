@@ -236,7 +236,7 @@ mod tests {
         assert_eq!(eval_rendered(&mut env, "length(r)").unwrap(), "6");
         assert_eq!(eval_rendered(&mut env, "sum(r)").unwrap(), "30");
         assert_eq!(
-            eval_rendered(&mut env, "q := 0 cm..10 cm").unwrap(),
+            eval_rendered(&mut env, "q := 0 cm, 1 cm .. 10 cm").unwrap(),
             "0, 1 .. 10 cm"
         );
         assert_eq!(eval_rendered(&mut env, "values(q)[2]").unwrap(), "2 cm");
@@ -274,9 +274,10 @@ mod tests {
             eval_rendered(&mut env, "r[6]").unwrap_err(),
             "index 6 out of bounds for index (length 6)"
         );
+        assert_eq!(eval_rendered(&mut env, "[1, 2] * [3, 4]").unwrap(), "11");
         assert_eq!(
-            eval_rendered(&mut env, "[1, 2] * [3, 4]").unwrap_err(),
-            "expected a matrix or scalar for vector multiplication, found a vector"
+            eval_rendered(&mut env, "[1, 2] * [3, 4, 5]").unwrap_err(),
+            "invalid function argument: dot product requires equal vector lengths, got 2 and 3"
         );
         assert_eq!(
             eval_rendered(&mut env, "[1, 2; 3]").unwrap_err(),
