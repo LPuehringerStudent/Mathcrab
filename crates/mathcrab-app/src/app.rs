@@ -199,6 +199,10 @@ const GRID_MAJOR_EVERY: i32 = 6;
 /// Grid lines closer than this many screen pixels are not drawn.
 const MIN_GRID_SCREEN_PX: f32 = 5.0;
 
+/// Visible rows of a status-bar error/notice before it is elided with `…`.
+/// Assistive technology and the hover tooltip still get the full message.
+const STATUS_BANNER_MAX_ROWS: usize = 3;
+
 /// Size of the dashed insertion placeholder in points.
 const INSERTION_BOX: DocSize = DocSize {
     width: 24.0,
@@ -2107,37 +2111,34 @@ impl MathcrabApp {
 
         egui::Panel::bottom("mathcrab_status").show(ui, |ui| {
             let status_palette = Palette::for_theme(ui.visuals().dark_mode);
+            if let Some(error) = &error_text {
+                dismiss_error = status_banner(
+                    ui,
+                    &format!("Error: {error}"),
+                    status_palette.status_error,
+                    egui::accesskit::Live::Assertive,
+                    "Error notification. Activate Dismiss to clear the message.",
+                    "Dismiss the error message",
+                );
+                return;
+            }
+            if let Some(notice) = &notice_text {
+                dismiss_notice = status_banner(
+                    ui,
+                    notice,
+                    status_palette.status_success,
+                    egui::accesskit::Live::Polite,
+                    "Status notification.",
+                    "Dismiss the status notice",
+                );
+                return;
+            }
+            // No banner: forget the last message so showing the same one
+            // again still triggers the re-layout pass in `status_banner`.
+            ui.ctx()
+                .data_mut(|data| data.remove_temp::<u64>(status_banner_hash_id()));
             ui.horizontal(|ui| {
-                if let Some(error) = &error_text {
-                    let response =
-                        ui.colored_label(status_palette.status_error, format!("Error: {error}"));
-                    ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_live(egui::accesskit::Live::Assertive);
-                        node.set_description(
-                            "Error notification. Activate Dismiss to clear the message.",
-                        );
-                    });
-                    if ui
-                        .button("Dismiss")
-                        .on_hover_text("Dismiss the error message")
-                        .clicked()
-                    {
-                        dismiss_error = true;
-                    }
-                } else if let Some(notice) = &notice_text {
-                    let response = ui.colored_label(status_palette.status_success, notice);
-                    ui.ctx().accesskit_node_builder(response.id, |node| {
-                        node.set_live(egui::accesskit::Live::Polite);
-                        node.set_description("Status notification.");
-                    });
-                    if ui
-                        .button("Dismiss")
-                        .on_hover_text("Dismiss the status notice")
-                        .clicked()
-                    {
-                        dismiss_notice = true;
-                    }
-                } else if let Some(region_id) = active_region {
+                if let Some(region_id) = active_region {
                     let response = ui.label(format!(
                         "{document_name}{dirty_marker} · {region_count} region(s) · Editing region {region_id} (Esc to finish) · {page_status} · {eval_status} · {:.0}%",
                         zoom * 100.0
@@ -3944,6 +3945,63 @@ impl eframe::App for MathcrabApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
+}
+
+/// Status-bar banner: the Dismiss button is laid out first on the right so it
+/// is always on screen; the message wraps (and is elided after
+/// [`STATUS_BANNER_MAX_ROWS`]) in the remaining width. Returns `true` when
+/// Dismiss was clicked.
+fn status_banner(
+    ui: &mut egui::Ui,
+    message: &str,
+    color: Color32,
+    live: egui::accesskit::Live,
+    description: &'static str,
+    dismiss_hint: &'static str,
+) -> bool {
+    // A new message can change the banner's wrapped height, but the bottom
+    // panel only adopts its content height on the next pass. Re-run this
+    // frame once so the first displayed frame is laid out at the final size
+    // (otherwise the banner can overflow the window until the next input).
+    let message_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        message.hash(&mut hasher);
+        hasher.finish()
+    };
+    let last_hash_id = status_banner_hash_id();
+    let changed = ui.ctx().data_mut(|data| {
+        let changed = data.get_temp::<u64>(last_hash_id) != Some(message_hash);
+        data.insert_temp(last_hash_id, message_hash);
+        changed
+    });
+    if changed {
+        ui.ctx().request_discard("status banner message changed");
+    }
+    let (_, dismissed) = egui::Sides::new().shrink_left().wrap().show(
+        ui,
+        |ui| {
+            let mut job = LayoutJob::single_section(
+                message.to_owned(),
+                TextFormat::simple(egui::TextStyle::Body.resolve(ui.style()), color),
+            );
+            job.wrap.max_rows = STATUS_BANNER_MAX_ROWS;
+            job.wrap.overflow_character = Some('…');
+            let response = ui.add(egui::Label::new(job));
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_live(live);
+                node.set_description(description);
+            });
+            response.on_hover_text(message);
+        },
+        |ui| ui.button("Dismiss").on_hover_text(dismiss_hint).clicked(),
+    );
+    dismissed
+}
+
+/// Temp-memory key holding the hash of the banner message shown last frame.
+fn status_banner_hash_id() -> egui::Id {
+    egui::Id::unique("mathcrab-status-banner-message")
 }
 
 fn region_accessibility_description(
