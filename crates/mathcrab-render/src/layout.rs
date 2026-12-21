@@ -732,6 +732,19 @@ fn layout_rich_expr(
             };
             subscript_box(base, script, style)
         }
+        Expr::Derivative { .. }
+        | Expr::PartialDerivative { .. }
+        | Expr::Integral { .. }
+        | Expr::Summation { .. }
+        | Expr::Product { .. }
+        | Expr::Gradient { .. }
+        | Expr::Limit { .. } => text_box(
+            crate::to_text(expr),
+            style.font_size,
+            TextStyle::NORMAL,
+            shaper,
+            None,
+        ),
         Expr::Number(_)
         | Expr::Ident(_)
         | Expr::Neg(_)
@@ -849,7 +862,14 @@ fn legacy_precedence(expr: &Expr) -> u8 {
         | Expr::AffineQuantity { .. }
         | Expr::Vector(_)
         | Expr::Matrix { .. }
-        | Expr::Index { .. } => 5,
+        | Expr::Index { .. }
+        | Expr::Derivative { .. }
+        | Expr::PartialDerivative { .. }
+        | Expr::Integral { .. }
+        | Expr::Summation { .. }
+        | Expr::Product { .. }
+        | Expr::Gradient { .. }
+        | Expr::Limit { .. } => 5,
         Expr::Binary { op: BinOp::Pow, .. } => 4,
         // `!x^2` parses as `!(x^2)`; `Not` binds below `Pow` for this edge.
         Expr::Neg(_) | Expr::Not(_) => 3,
@@ -880,7 +900,14 @@ fn rich_precedence(expr: &Expr) -> u8 {
         | Expr::AffineQuantity { .. }
         | Expr::Vector(_)
         | Expr::Matrix { .. }
-        | Expr::Index { .. } => 8,
+        | Expr::Index { .. }
+        | Expr::Derivative { .. }
+        | Expr::PartialDerivative { .. }
+        | Expr::Integral { .. }
+        | Expr::Summation { .. }
+        | Expr::Product { .. }
+        | Expr::Gradient { .. }
+        | Expr::Limit { .. } => 8,
         Expr::Binary { op: BinOp::Pow, .. } => 7,
         Expr::Neg(_) | Expr::Not(_) => 6,
         Expr::Binary {
@@ -952,7 +979,14 @@ fn needs_neg_parens(child: &Expr) -> bool {
         | Expr::Not(_)
         | Expr::Vector(_)
         | Expr::Matrix { .. }
-        | Expr::Index { .. } => false,
+        | Expr::Index { .. }
+        | Expr::Derivative { .. }
+        | Expr::PartialDerivative { .. }
+        | Expr::Integral { .. }
+        | Expr::Summation { .. }
+        | Expr::Product { .. }
+        | Expr::Gradient { .. }
+        | Expr::Limit { .. } => false,
     }
 }
 

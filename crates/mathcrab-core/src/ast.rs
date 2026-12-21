@@ -83,6 +83,118 @@ pub enum Expr {
         /// Index expressions in source order (one for vectors/ranges, two for matrices).
         indices: Vec<Expr>,
     },
+    /// Numeric total derivative `d/dx body` or `dⁿ/dxⁿ body` evaluated at the
+    /// current binding of `var` (order `0..=5`, default `1`).
+    Derivative {
+        /// Variable of differentiation.
+        var: String,
+        /// Optional derivative order expression (integer in `0..=5`; `None` means `1`).
+        order: Option<Box<Expr>>,
+        /// Differentiated expression.
+        body: Box<Expr>,
+    },
+    /// Numeric partial derivative `∂/∂x body` or `∂ⁿ/∂xⁿ body` holding all other
+    /// bound variables constant at their current environment values.
+    PartialDerivative {
+        /// Variable of partial differentiation.
+        var: String,
+        /// Optional derivative order expression (integer in `0..=5`; `None` means `1`).
+        order: Option<Box<Expr>>,
+        /// Differentiated expression.
+        body: Box<Expr>,
+    },
+    /// Definite numerical integral `∫_{lower}^{upper} body d(var)`.
+    Integral {
+        /// Bound integration variable.
+        var: String,
+        /// Lower limit of integration.
+        lower: Box<Expr>,
+        /// Upper limit of integration.
+        upper: Box<Expr>,
+        /// Integrand expression.
+        body: Box<Expr>,
+        /// Numerical quadrature algorithm selector.
+        algorithm: IntegralAlgorithm,
+    },
+    /// Finite summation `∑_{var=lower}^{upper} body` or range summation `∑_{var ∈ range} body`.
+    Summation {
+        /// Bound summation index variable.
+        var: String,
+        /// Integer bounds or range-variable iteration source.
+        bounds: IterationBounds,
+        /// Summand expression.
+        body: Box<Expr>,
+    },
+    /// Finite product `∏_{var=lower}^{upper} body` or range product `∏_{var ∈ range} body`.
+    Product {
+        /// Bound product index variable.
+        var: String,
+        /// Integer bounds or range-variable iteration source.
+        bounds: IterationBounds,
+        /// Factor expression.
+        body: Box<Expr>,
+    },
+    /// Numeric gradient vector `∇ body` with first-order partial derivatives over `vars`
+    /// evaluated at their current environment bindings.
+    Gradient {
+        /// Variables to differentiate with respect to, in output-vector order.
+        vars: Vec<String>,
+        /// Scalar expression whose gradient is computed.
+        body: Box<Expr>,
+    },
+    /// Numeric limit estimate `lim_{var → target} body` (two-sided, left, or right).
+    Limit {
+        /// Bound limit variable.
+        var: String,
+        /// Limit target point (finite real value or `±∞`).
+        target: Box<Expr>,
+        /// Approach direction.
+        direction: LimitDirection,
+        /// Expression whose limit is estimated.
+        body: Box<Expr>,
+    },
+}
+
+/// Numerical quadrature algorithm selector (mirrors Mathcad Prime 12 `integral@algorithm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IntegralAlgorithm {
+    /// Automatic selection: infinite-endpoint transformation when either bound is
+    /// infinite (`±∞` / `|bound| >= 1e307`), otherwise adaptive Gauss-Kronrod `G10/K21`.
+    #[default]
+    Auto,
+    /// Adaptive 21-point Gauss-Kronrod (`G10/K21`) quadrature.
+    Adaptive,
+    /// Romberg Richardson-extrapolated trapezoidal quadrature (with open-midpoint
+    /// fallback when an endpoint fails to evaluate).
+    Romberg,
+    /// Infinite-endpoint variable transformation (QUADPACK `QAGI`) with adaptive `G10/K21`.
+    Infinite,
+}
+
+/// Approach direction for numeric limit evaluation (mirrors Mathcad Prime 12 `limit@direction`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LimitDirection {
+    /// Two-sided limit (`x → a`): requires left and right limits to exist and agree.
+    #[default]
+    TwoSided,
+    /// Left-hand limit (`x → a⁻`).
+    Left,
+    /// Right-hand limit (`x → a⁺`).
+    Right,
+}
+
+/// Iteration specification for [`Expr::Summation`] (`∑`) and [`Expr::Product`] (`∏`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum IterationBounds {
+    /// Explicit inclusive integer bounds `var = lower .. upper` with step `1`.
+    Bounds {
+        /// Lower integer bound expression.
+        lower: Box<Expr>,
+        /// Upper integer bound expression.
+        upper: Box<Expr>,
+    },
+    /// Range-variable or vector iteration over an evaluated expression.
+    Range(Box<Expr>),
 }
 
 /// Canonical evaluator call names for Mathcad operators without dedicated
