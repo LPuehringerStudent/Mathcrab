@@ -74,7 +74,7 @@ Release builds, archives and the release workflow are described in
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first. By participating you agree to the
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) first. By participating you agree to the
 [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
@@ -88,8 +88,7 @@ at your option. Unless you explicitly state otherwise, any contribution intentio
 submitted for inclusion in this work, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.
 
-## Disclaimer
+## Trademarks
 
-Mathcrab is an independent project. It is not affiliated with, endorsed by, or
-sponsored by PTC Inc. Mathcad and PTC are trademarks of PTC Inc. Mathcrab
-contains no PTC code; see [CONTRIBUTING.md](CONTRIBUTING.md#clean-room-policy).
+Mathcad and PTC are trademarks of PTC Inc. See [AGENTS.md](AGENTS.md) for reference-source
+and contributor workflow guidelines.

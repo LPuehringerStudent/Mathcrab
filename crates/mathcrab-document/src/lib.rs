@@ -12,6 +12,7 @@ use mathcrab_core::Statement;
 
 pub mod mcdx;
 pub mod mcrab;
+pub mod settings;
 
 pub use mcdx::{McdxError, read_mcdx_bytes, read_mcdx_path, read_mcdx_reader};
 pub use mcrab::{
@@ -19,6 +20,14 @@ pub use mcrab::{
     MAX_PAGE_DIMENSION_PT, MAX_REGIONS, MAX_SUPPORTED_VERSION, McrabError, from_mcrab_bytes,
     from_mcrab_str, read_mcrab_path, read_mcrab_reader, to_mcrab_bytes, to_mcrab_string,
     write_mcrab_path,
+};
+pub use settings::{
+    CalculationSettings, ComplexDisplay, DEFAULT_COMPLEX_THRESHOLD, DEFAULT_CTOL,
+    DEFAULT_EXPONENTIAL_THRESHOLD, DEFAULT_ORIGIN, DEFAULT_PRECISION, DEFAULT_RANDOM_SEED,
+    DEFAULT_TOL, DEFAULT_ZERO_THRESHOLD, MAX_EXPONENTIAL_THRESHOLD, MAX_PRECISION, MAX_THRESHOLD,
+    MAX_TOLERANCE, MIN_EXPONENTIAL_THRESHOLD, MIN_PRECISION, MIN_THRESHOLD, MIN_TOLERANCE,
+    MatrixFormat, MatrixFormatOverride, NumberStyle, Radix, ResultFormat, ResultFormatOverride,
+    SettingsError, TableCoordinate, TableSize, UnitFormat, UnitFormatOverride, ZeroOverZeroPolicy,
 };
 
 /// Default page width in points (US Letter).
@@ -63,7 +72,11 @@ impl Default for Page {
     }
 }
 
-/// Preferred display unit system stored in worksheet settings.
+/// Preferred display unit system stored in legacy worksheet settings.
+///
+/// The full Mathcad unit-system model (SI, USCS, CGS, None, and custom
+/// overrides) lives in `mathcrab_units::UnitSystem`; this v0 enum is kept
+/// unchanged for `.mcrab` backwards compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnitSystem {
     /// SI units.
@@ -119,6 +132,17 @@ pub struct Region {
     pub pos: Position,
     /// Math or text content of the region.
     pub kind: RegionKind,
+    /// Disable evaluation of this region (Mathcad `disable-calc`), default `false`.
+    pub disable_calc: bool,
+    /// Draw a border around this region (Mathcad `show-border`), default `false`.
+    pub show_border: bool,
+    /// Enable symbolic optimization for this region (Mathcad `optimize`),
+    /// default `false`.
+    pub optimize: bool,
+    /// Optional per-region display unit symbol.
+    pub display_unit: Option<String>,
+    /// Optional per-region result-format override.
+    pub result_format: Option<ResultFormatOverride>,
 }
 
 fn is_valid_position(pos: Position) -> bool {
@@ -149,8 +173,12 @@ pub struct Worksheet {
     pub title: String,
     /// Page geometry; the index is the page number used by regions.
     pub pages: Vec<Page>,
-    /// Worksheet-wide presentation settings.
+    /// Worksheet-wide legacy v0 presentation settings.
     pub settings: Settings,
+    /// Worksheet calculation options (`ORIGIN`, `TOL`, `CTOL`, behavior flags).
+    pub calculation: CalculationSettings,
+    /// Worksheet-wide default result-formatting schema.
+    pub result_format: ResultFormat,
     /// Free-form provenance/annotation map; omitted from canonical output when empty.
     pub metadata: Metadata,
     pub(crate) region_sizes: BTreeMap<u64, Size>,
@@ -165,6 +193,8 @@ impl Default for Worksheet {
             title: String::new(),
             pages: vec![Page::default()],
             settings: Settings::default(),
+            calculation: CalculationSettings::default(),
+            result_format: ResultFormat::default(),
             metadata: Metadata::new(),
             region_sizes: BTreeMap::new(),
             region_pages: BTreeMap::new(),
@@ -179,6 +209,8 @@ impl PartialEq for Worksheet {
         self.title == other.title
             && self.pages == other.pages
             && self.settings == other.settings
+            && self.calculation == other.calculation
+            && self.result_format == other.result_format
             && self.metadata == other.metadata
             && self.region_sizes == other.region_sizes
             && self.region_pages == other.region_pages
@@ -201,7 +233,16 @@ impl Worksheet {
     pub fn add(&mut self, pos: Position, kind: RegionKind) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.regions.push(Region { id, pos, kind });
+        self.regions.push(Region {
+            id,
+            pos,
+            kind,
+            disable_calc: false,
+            show_border: false,
+            optimize: false,
+            display_unit: None,
+            result_format: None,
+        });
         id
     }
 
@@ -212,6 +253,12 @@ impl Worksheet {
     /// Look up a region by its stable id.
     pub fn region(&self, id: u64) -> Option<&Region> {
         self.regions.iter().find(|region| region.id == id)
+    }
+
+    /// Mutably look up a region by its stable id, e.g. to edit per-region
+    /// flags, display unit, or result-format overrides.
+    pub fn region_mut(&mut self, id: u64) -> Option<&mut Region> {
+        self.regions.iter_mut().find(|region| region.id == id)
     }
 
     /// Replace the content kind of the region with `id`, returning the old kind.
@@ -288,6 +335,11 @@ impl Worksheet {
             id: new_id,
             pos: source.pos,
             kind: source.kind,
+            disable_calc: source.disable_calc,
+            show_border: source.show_border,
+            optimize: source.optimize,
+            display_unit: source.display_unit,
+            result_format: source.result_format,
         });
         if let Some(size) = size {
             self.region_sizes.insert(new_id, size);
@@ -571,6 +623,11 @@ mod tests {
                 id: second,
                 pos: Position::default(),
                 kind: RegionKind::Text("second".into()),
+                disable_calc: false,
+                show_border: false,
+                optimize: false,
+                display_unit: None,
+                result_format: None,
             })
         );
         assert_eq!(ws.remove_region(first), None);

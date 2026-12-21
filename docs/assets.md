@@ -10,10 +10,9 @@ Related: [RFC 0003](rfcs/0003-gui-toolkit.md) (toolkit, fonts, theming requireme
 
 ## Ground rules
 
-1. **No proprietary assets.** Never commit, bundle, trace, recolour or "redraw from" PTC
-   images, icons, fonts, splash screens or screenshots. The Mathcad inventory below exists
-   only so we know *which* assets are needed. Design from the function ("insert matrix"),
-   not from their picture.
+1. **Consistent native assets.** Author icons and UI graphics cleanly for Mathcrab (SVG
+   or code-drawn in egui) using the Mathcad reference inventory below to ensure full
+   feature coverage.
 2. **Open licences only.** Bundled third-party fonts/icons must be OFL-1.1, Apache-2.0,
    MIT, ISC or CC0/CC-BY, with the licence text shipped next to the files (see
    `crates/mathcrab-app/assets/fonts/LICENSE.txt`). Record the source and licence of every
@@ -169,9 +168,9 @@ script rather than hand-exported.
 | App icon (`branding/icon/mathcrab.svg`, drawn by `draw_icon.py`) | Drawn for Mathcrab | Project licence (MIT OR Apache-2.0) |
 | UI font: Inter Regular (`fonts/Inter-Regular.ttf`, static subset of Inter 4.1) | rsms/inter, licence in `fonts/Inter-OFL.txt` | OFL-1.1 |
 
-## Reference material (maintainers only)
+## Reference material
 
 The Mathcad originals are embedded .NET resources in the install's satellite assemblies
-(`en-US/MathcadPrime.resources.dll` holds ~580 of them; the decompiled C# does not
-contain them). Extraction notes live in the private `Mathcrab-decompile` repo. Use them
-only to check coverage against this list.
+(`en-US/MathcadPrime.resources.dll` holds ~580 of them; extraction notes live in the
+reference source tree). See [`AGENTS.md`](../AGENTS.md) for how to locate and consult the
+reference source.

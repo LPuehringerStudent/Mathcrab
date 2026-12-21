@@ -33,12 +33,14 @@ pub mod tree;
 
 pub use geometry::{Baseline, Height, Metrics, Width};
 pub use layout::{
-    LayoutStyle, MAX_LAYOUT_DEPTH, layout, layout_fraction, layout_matrix, layout_radical,
-    layout_subscript, layout_superscript, layout_with_shaper,
+    LayoutOptions, LayoutStyle, MAX_LAYOUT_DEPTH, layout, layout_fraction, layout_matrix,
+    layout_placeholder, layout_radical, layout_statement, layout_statement_with_options,
+    layout_subscript, layout_superscript, layout_with_options, layout_with_shaper,
 };
 pub use shaper::{DeterministicShaper, TextShaper};
 pub use tree::{
-    Box, Fraction, LayoutBox, Matrix, Radical, Row, Subscript, Superscript, Text, TextStyle,
+    Box, Fraction, LayoutBox, Matrix, PLACEHOLDER_GLYPH, Placeholder, Radical, Row, Subscript,
+    Superscript, Text, TextRole, TextStyle,
 };
 
 use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
