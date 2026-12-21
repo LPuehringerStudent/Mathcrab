@@ -397,9 +397,12 @@ fn is_resolved_builtin(reference: &SymbolRef) -> bool {
 impl DependencyIndex {
     /// Build the static dependency index from regions in reading order.
     ///
-    /// Each item is `(region_id, statement)`. Use `None` for text or empty
-    /// math regions; those still appear in [`Self::order`] so callers can keep
-    /// deterministic plans and reading-order positions.
+    /// Each item is `(region_id, statement)`. Inline embedded math from rich
+    /// text regions participates using its stable embedded id at its exact
+    /// paragraph/inline position (see
+    /// [`crate::recalc::RegionSpec::embedded_math`]). Use `None` for text or
+    /// empty math regions; those still appear in [`Self::order`] so callers
+    /// can keep deterministic plans and reading-order positions.
     pub fn build(regions: &[(RegionId, Option<Statement>)]) -> Self {
         let mut index = Self::default();
         let mut current: BTreeMap<String, RegionId> = BTreeMap::new();
