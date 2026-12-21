@@ -163,6 +163,13 @@ pub fn expr_to_source(expr: &Expr) -> String {
             expr_to_source(target),
             join_parenthesized(indices, ", ")
         ),
+        Expr::Derivative { .. }
+        | Expr::PartialDerivative { .. }
+        | Expr::Integral { .. }
+        | Expr::Summation { .. }
+        | Expr::Product { .. }
+        | Expr::Gradient { .. }
+        | Expr::Limit { .. } => format!("{expr:?}"),
     }
 }
 
