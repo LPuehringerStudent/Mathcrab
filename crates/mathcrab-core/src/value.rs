@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use mathcrab_units::{Dimension, Quantity, UnitError, UnitScale, lookup_unit_info};
+use mathcrab_units::{
+    Dimension, Quantity, UnitError, UnitScale, canonical_si_unit_for_dimension, lookup_unit_info,
+};
 
 use crate::ast::Expr;
 pub use crate::error::{EvalError, ValueError};
@@ -504,6 +506,16 @@ pub struct FormatOptions {
     pub use_display_unit: bool,
     /// Rectangular or polar display for complex values.
     pub complex_form: ComplexForm,
+    /// Simplify canonical SI base-unit dimensions to coherent derived SI
+    /// symbols (e.g. `m·kg·s^-2` -> `N`) when no display unit is set (default false).
+    pub simplify_units: bool,
+    /// Render ASCII exponent sequences in unit suffixes (e.g. `^-2`, `^2`)
+    /// using Unicode superscript characters (`⁻²`, `²`) (default false).
+    pub unicode_exponents: bool,
+    /// Format numbers in engineering notation with base-10 exponents rounded
+    /// down to a multiple of 3 (e.g. `12345` -> `12.35e3`, `0.00456` ->
+    /// `4.56e-3`) (default false).
+    pub engineering: bool,
 }
 
 impl Default for FormatOptions {
@@ -515,6 +527,9 @@ impl Default for FormatOptions {
             show_units: true,
             use_display_unit: true,
             complex_form: ComplexForm::Rectangular,
+            simplify_units: false,
+            unicode_exponents: false,
+            engineering: false,
         }
     }
 }
@@ -563,9 +578,174 @@ pub fn format_value(value: &Value, opts: &FormatOptions) -> String {
     }
 }
 
+/// Convert `value` into the requested display unit symbol and format it
+/// according to `opts`.
+///
+/// Supports dimensioned quantities, dimensionless numbers (with dimensionless
+/// units such as `deg` or `rad`), vectors, matrices, and ranges. Returns an
+/// error if `unit_symbol` is unknown, dimensionally incompatible, or
+/// unsupported for the value's kind.
+pub fn format_value_in_unit(
+    value: &Value,
+    unit_symbol: &str,
+    opts: &FormatOptions,
+) -> Result<String, ValueError> {
+    let info = lookup_unit_info(unit_symbol)
+        .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(unit_symbol.to_string())))?;
+    let mut fmt_opts = *opts;
+    fmt_opts.use_display_unit = true;
+
+    match value {
+        Value::Quantity(q) => {
+            let converted = QuantityValue::new(q.value, q.dim, Some(unit_symbol.to_string()))?;
+            Ok(format_quantity(&converted, &fmt_opts))
+        }
+        Value::Number(n) => {
+            if !info.dim.is_dimensionless() {
+                return Err(ValueError::DimensionMismatch);
+            }
+            let converted =
+                convert_number_to_scale(*n, info.scale).ok_or(ValueError::NonFiniteResult)?;
+            let rendered = format_number(converted, &fmt_opts);
+            if fmt_opts.show_units {
+                let unit = maybe_unicode_exponents(unit_symbol, &fmt_opts);
+                let needs_parens = match converted {
+                    Number::Complex(c) => {
+                        c.re != 0.0 || fmt_opts.complex_form == ComplexForm::Polar
+                    }
+                    Number::Real(_) => false,
+                };
+                if needs_parens {
+                    Ok(format!("({rendered}) {unit}"))
+                } else {
+                    Ok(format!("{rendered} {unit}"))
+                }
+            } else {
+                Ok(rendered)
+            }
+        }
+        Value::Vector(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(format_value_in_unit(item, unit_symbol, &fmt_opts)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        Value::Matrix(matrix) => {
+            let expected = matrix.rows.checked_mul(matrix.cols);
+            if matrix.rows == 0 || matrix.cols == 0 || expected != Some(matrix.data.len()) {
+                let mut parts = Vec::with_capacity(matrix.data.len());
+                for item in &matrix.data {
+                    parts.push(format_value_in_unit(item, unit_symbol, &fmt_opts)?);
+                }
+                return Ok(format!("[{}]", parts.join(", ")));
+            }
+            let mut rows = Vec::with_capacity(matrix.rows);
+            for r in 0..matrix.rows {
+                let start = r * matrix.cols;
+                let mut parts = Vec::with_capacity(matrix.cols);
+                for item in &matrix.data[start..start + matrix.cols] {
+                    parts.push(format_value_in_unit(item, unit_symbol, &fmt_opts)?);
+                }
+                rows.push(parts.join(", "));
+            }
+            Ok(format!("[{}]", rows.join("; ")))
+        }
+        Value::Range(range) => {
+            let converted = RangeValue::new(
+                range.start,
+                range.step,
+                range.end,
+                range.dim,
+                Some(unit_symbol.to_string()),
+            )?;
+            Ok(format_range(&converted, &fmt_opts))
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a quantity, number, vector, matrix, or range",
+            found: other.kind(),
+        }),
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&format_value(self, &FormatOptions::default()))
+    }
+}
+
+fn format_dimension_suffix(dim: Dimension, opts: &FormatOptions) -> String {
+    if opts.simplify_units
+        && let Some(sym) = canonical_si_unit_for_dimension(dim)
+    {
+        return sym.to_string();
+    }
+    dim.to_string()
+}
+
+fn maybe_unicode_exponents(unit: &str, opts: &FormatOptions) -> String {
+    if opts.unicode_exponents {
+        format_unicode_exponents(unit)
+    } else {
+        unit.to_string()
+    }
+}
+
+fn format_unicode_exponents(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '^' {
+            out.push(ch);
+            continue;
+        }
+        let mut lookahead = chars.clone();
+        let sign = match lookahead.peek().copied() {
+            Some('-') => {
+                lookahead.next();
+                Some('⁻')
+            }
+            Some('+') => {
+                lookahead.next();
+                Some('⁺')
+            }
+            _ => None,
+        };
+        let mut digits = String::new();
+        while let Some(&d) = lookahead.peek() {
+            if let Some(sup) = superscript_digit(d) {
+                digits.push(sup);
+                lookahead.next();
+            } else {
+                break;
+            }
+        }
+        if digits.is_empty() {
+            out.push('^');
+        } else {
+            if let Some(s) = sign {
+                out.push(s);
+            }
+            out.push_str(&digits);
+            chars = lookahead;
+        }
+    }
+    out
+}
+
+fn superscript_digit(ch: char) -> Option<char> {
+    match ch {
+        '0' => Some('⁰'),
+        '1' => Some('¹'),
+        '2' => Some('²'),
+        '3' => Some('³'),
+        '4' => Some('⁴'),
+        '5' => Some('⁵'),
+        '6' => Some('⁶'),
+        '7' => Some('⁷'),
+        '8' => Some('⁸'),
+        '9' => Some('⁹'),
+        _ => None,
     }
 }
 
@@ -582,21 +762,22 @@ fn format_quantity(quantity: &QuantityValue, opts: &FormatOptions) -> String {
                         suffix = Some(symbol.clone());
                     }
                 } else if opts.show_units {
-                    suffix = Some(quantity.dim.to_string());
+                    suffix = Some(format_dimension_suffix(quantity.dim, opts));
                 }
             } else if opts.show_units {
-                suffix = Some(quantity.dim.to_string());
+                suffix = Some(format_dimension_suffix(quantity.dim, opts));
             }
         } else if opts.show_units {
-            suffix = Some(quantity.dim.to_string());
+            suffix = Some(format_dimension_suffix(quantity.dim, opts));
         }
     } else if opts.show_units {
-        suffix = Some(quantity.dim.to_string());
+        suffix = Some(format_dimension_suffix(quantity.dim, opts));
     }
 
     let rendered = format_number(number, opts);
     match suffix {
         Some(unit) => {
+            let unit = maybe_unicode_exponents(&unit, opts);
             let needs_parens = match number {
                 Number::Complex(c) => c.re != 0.0 || opts.complex_form == ComplexForm::Polar,
                 Number::Real(_) => false,
@@ -654,10 +835,12 @@ fn format_range(range: &RangeValue, opts: &FormatOptions) -> String {
     }
 
     if suffix.is_none() && opts.show_units && !range.dim.is_dimensionless() {
-        suffix = Some(range.dim.to_string());
+        suffix = Some(format_dimension_suffix(range.dim, opts));
     }
 
-    let unit = suffix.map(|u| format!(" {u}")).unwrap_or_default();
+    let unit = suffix
+        .map(|u| format!(" {}", maybe_unicode_exponents(&u, opts)))
+        .unwrap_or_default();
     if range.step == 1.0 {
         format!(
             "{}..{}{unit}",
@@ -751,6 +934,9 @@ fn format_f64(x: f64, opts: &FormatOptions) -> String {
     }
     let abs = x.abs();
     let significant = usize::from(opts.significant_digits.clamp(1, 17));
+    if opts.engineering {
+        return format_engineering(x, significant);
+    }
     let use_scientific = match opts.scientific {
         Some(flag) => flag,
         None => abs >= 1e12 || abs < 1e-6,
@@ -768,6 +954,36 @@ fn format_f64(x: f64, opts: &FormatOptions) -> String {
     } else {
         trimmed
     }
+}
+
+fn format_engineering(x: f64, significant: usize) -> String {
+    let abs = x.abs();
+    let exp10 = abs.log10().floor() as i32;
+    let mut eng_exp = exp10.div_euclid(3) * 3;
+    let mut scaled = x / 10_f64.powi(eng_exp);
+    let scaled_abs = scaled.abs();
+    let int_digits = if scaled_abs >= 100.0 {
+        3
+    } else if scaled_abs >= 10.0 {
+        2
+    } else {
+        1
+    };
+    let frac_digits = significant.saturating_sub(int_digits);
+    let mut raw = format!("{scaled:.frac_digits$}");
+    if raw.parse::<f64>().is_ok_and(|v| v.abs() >= 1000.0) {
+        eng_exp += 3;
+        scaled /= 1000.0;
+        let rolled_frac = significant.saturating_sub(1);
+        raw = format!("{scaled:.rolled_frac$}");
+    }
+    let mantissa = trim_decimal(&raw);
+    let mantissa = if mantissa == "-0" {
+        "0".to_string()
+    } else {
+        mantissa
+    };
+    format!("{mantissa}e{eng_exp}")
 }
 
 fn normalize_scientific(raw: &str) -> String {
@@ -871,5 +1087,218 @@ mod tests {
             format_value(&Value::Matrix(m), &FormatOptions::default()),
             "[1, 2; 3, 4]"
         );
+    }
+
+    #[test]
+    fn format_options_default_unchanged() {
+        let opts = FormatOptions::default();
+        assert!(!opts.simplify_units);
+        assert!(!opts.unicode_exponents);
+
+        let force = Value::quantity(
+            Number::real(735.75).unwrap(),
+            lookup_unit_info("N").unwrap().dim,
+            None,
+        )
+        .unwrap();
+        assert_eq!(format_value(&force, &opts), "735.75 m·kg·s^-2");
+    }
+
+    #[test]
+    fn simplify_units_derived_si_and_fallback() {
+        let opts = FormatOptions {
+            significant_digits: 4,
+            simplify_units: true,
+            ..FormatOptions::default()
+        };
+
+        let force = Value::quantity(
+            Number::real(735.75).unwrap(),
+            lookup_unit_info("N").unwrap().dim,
+            None,
+        )
+        .unwrap();
+        assert_eq!(format_value(&force, &opts), "735.8 N");
+
+        let energy = Value::quantity(
+            Number::real(2207.25).unwrap(),
+            lookup_unit_info("J").unwrap().dim,
+            None,
+        )
+        .unwrap();
+        assert_eq!(format_value(&energy, &opts), "2207 J");
+
+        // Explicit display unit still wins over simplify_units when use_display_unit is true.
+        let force_kn = Value::quantity(
+            Number::real(1500.0).unwrap(),
+            lookup_unit_info("N").unwrap().dim,
+            Some("kN".to_string()),
+        )
+        .unwrap();
+        assert_eq!(format_value(&force_kn, &opts), "1.5 kN");
+
+        // Dimensions without a canonical derived SI symbol fall back to base units.
+        let accel = Value::quantity(
+            Number::real(9.81).unwrap(),
+            Dimension::LENGTH / Dimension::TIME.powi(2),
+            None,
+        )
+        .unwrap();
+        assert_eq!(format_value(&accel, &opts), "9.81 m·s^-2");
+    }
+
+    #[test]
+    fn unicode_exponents_formatting() {
+        let opts = FormatOptions {
+            unicode_exponents: true,
+            ..FormatOptions::default()
+        };
+
+        let accel = Value::quantity(
+            Number::real(9.81).unwrap(),
+            Dimension::LENGTH / Dimension::TIME.powi(2),
+            None,
+        )
+        .unwrap();
+        assert_eq!(format_value(&accel, &opts), "9.81 m·s⁻²");
+
+        let volume =
+            Value::quantity(Number::real(2.5).unwrap(), Dimension::LENGTH.powi(3), None).unwrap();
+        assert_eq!(format_value(&volume, &opts), "2.5 m³");
+
+        let energy = Value::quantity(
+            Number::real(10.0).unwrap(),
+            lookup_unit_info("J").unwrap().dim,
+            None,
+        )
+        .unwrap();
+        assert_eq!(format_value(&energy, &opts), "10 m²·kg·s⁻²");
+
+        // Combined with simplify_units, derived SI symbol has no exponents to rewrite.
+        let simplified = FormatOptions {
+            simplify_units: true,
+            unicode_exponents: true,
+            ..FormatOptions::default()
+        };
+        assert_eq!(format_value(&energy, &simplified), "10 J");
+        assert_eq!(format_value(&accel, &simplified), "9.81 m·s⁻²");
+
+        // Non-exponent caret sequences stay untouched.
+        assert_eq!(format_unicode_exponents("m^"), "m^");
+        assert_eq!(format_unicode_exponents("m^-"), "m^-");
+        assert_eq!(format_unicode_exponents("m^+2·s^-10"), "m⁺²·s⁻¹⁰");
+    }
+
+    #[test]
+    fn format_value_in_unit_scalar_temperature_collections_and_errors() {
+        let opts = FormatOptions::default();
+        let force_dim = lookup_unit_info("N").unwrap().dim;
+        let force = Value::quantity(Number::real(1000.0).unwrap(), force_dim, None).unwrap();
+
+        assert_eq!(format_value_in_unit(&force, "kN", &opts).unwrap(), "1 kN");
+
+        let opts_4sig = FormatOptions {
+            significant_digits: 4,
+            ..FormatOptions::default()
+        };
+        assert_eq!(
+            format_value_in_unit(&force, "lbf", &opts_4sig).unwrap(),
+            "224.8 lbf"
+        );
+
+        // Temperature conversions (K -> °C, °C -> °F, °C -> K).
+        let temp_k = Value::quantity(
+            Number::real(293.15).unwrap(),
+            Dimension::TEMPERATURE,
+            Some("K".to_string()),
+        )
+        .unwrap();
+        assert_eq!(format_value_in_unit(&temp_k, "°C", &opts).unwrap(), "20 °C");
+        let temp_c = Value::quantity(
+            Number::real(293.15).unwrap(),
+            Dimension::TEMPERATURE,
+            Some("°C".to_string()),
+        )
+        .unwrap();
+        assert_eq!(format_value_in_unit(&temp_c, "°F", &opts).unwrap(), "68 °F");
+        assert_eq!(
+            format_value_in_unit(&temp_c, "K", &opts).unwrap(),
+            "293.15 K"
+        );
+
+        // Vector, matrix, and range conversion.
+        let vec_val = Value::vector(vec![
+            Value::quantity(Number::real(500.0).unwrap(), force_dim, None).unwrap(),
+            Value::quantity(Number::real(1500.0).unwrap(), force_dim, None).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(
+            format_value_in_unit(&vec_val, "kN", &opts).unwrap(),
+            "[0.5 kN, 1.5 kN]"
+        );
+
+        let mat_val = Value::matrix(
+            2,
+            2,
+            vec![
+                Value::quantity(Number::real(1000.0).unwrap(), force_dim, None).unwrap(),
+                Value::quantity(Number::real(2000.0).unwrap(), force_dim, None).unwrap(),
+                Value::quantity(Number::real(3000.0).unwrap(), force_dim, None).unwrap(),
+                Value::quantity(Number::real(4000.0).unwrap(), force_dim, None).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            format_value_in_unit(&mat_val, "kN", &opts).unwrap(),
+            "[1 kN, 2 kN; 3 kN, 4 kN]"
+        );
+
+        let range_val = Value::range(0.0, 500.0, 1000.0, force_dim, None).unwrap();
+        assert_eq!(
+            format_value_in_unit(&range_val, "kN", &opts).unwrap(),
+            "0, 0.5 .. 1 kN"
+        );
+
+        // Unknown unit, incompatible dimension, and non-numeric value errors.
+        assert!(matches!(
+            format_value_in_unit(&force, "bogus", &opts),
+            Err(ValueError::Unit(UnitError::UnknownUnit(_)))
+        ));
+        assert_eq!(
+            format_value_in_unit(&force, "m", &opts),
+            Err(ValueError::DimensionMismatch)
+        );
+        assert_eq!(
+            format_value_in_unit(&Value::Number(Number::Real(1.0)), "m", &opts),
+            Err(ValueError::DimensionMismatch)
+        );
+        assert!(matches!(
+            format_value_in_unit(&Value::Bool(true), "m", &opts),
+            Err(ValueError::TypeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn engineering_notation_uses_multiples_of_three_exponents() {
+        let opts = FormatOptions {
+            significant_digits: 4,
+            engineering: true,
+            ..FormatOptions::default()
+        };
+        assert_eq!(format_f64(0.0, &opts), "0");
+        assert_eq!(format_f64(12345.0, &opts), "12.35e3");
+        assert_eq!(format_f64(-12345.0, &opts), "-12.35e3");
+        assert_eq!(format_f64(0.00456, &opts), "4.56e-3");
+        assert_eq!(format_f64(0.000_045_67, &opts), "45.67e-6");
+        assert_eq!(format_f64(1_000_000.0, &opts), "1e6");
+        assert_eq!(format_f64(5.0, &opts), "5e0");
+
+        let opts_3 = FormatOptions {
+            significant_digits: 3,
+            engineering: true,
+            ..FormatOptions::default()
+        };
+        assert_eq!(format_f64(999.99, &opts_3), "1e3");
+        assert_eq!(format_f64(-999.99, &opts_3), "-1e3");
     }
 }

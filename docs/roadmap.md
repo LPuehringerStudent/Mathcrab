@@ -55,4 +55,4 @@ shipped together in the first usable release, **v0.1.0**; see
 ## Later
 - [ ] Signed binaries and installers (`.msi`, `.dmg`/`.app`, AppImage/Flatpak)
 - [ ] WebAssembly / browser version
-- [ ] Import of other worksheet formats where legally possible
+- [ ] Import of additional worksheet formats

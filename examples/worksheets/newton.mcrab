@@ -13,8 +13,8 @@
       "id": 0,
       "page": 0,
       "position": {
-        "x": 12.0,
-        "y": 12.0
+        "x": 36.0,
+        "y": 36.0
       },
       "kind": "text",
       "text": "# Example worksheet: one statement per line.\n# `:=` defines a variable, a trailing `=` evaluates."
@@ -23,8 +23,8 @@
       "id": 1,
       "page": 0,
       "position": {
-        "x": 12.0,
-        "y": 40.0
+        "x": 36.0,
+        "y": 88.0
       },
       "kind": "math",
       "statement": {
@@ -48,8 +48,8 @@
       "id": 2,
       "page": 0,
       "position": {
-        "x": 12.0,
-        "y": 70.0
+        "x": 36.0,
+        "y": 124.0
       },
       "kind": "math",
       "statement": {
@@ -89,8 +89,8 @@
       "id": 3,
       "page": 0,
       "position": {
-        "x": 12.0,
-        "y": 100.0
+        "x": 36.0,
+        "y": 176.0
       },
       "kind": "math",
       "statement": {
@@ -114,8 +114,8 @@
       "id": 4,
       "page": 0,
       "position": {
-        "x": 12.0,
-        "y": 130.0
+        "x": 36.0,
+        "y": 212.0
       },
       "kind": "math",
       "statement": {
@@ -130,8 +130,8 @@
       "id": 5,
       "page": 0,
       "position": {
-        "x": 12.0,
-        "y": 160.0
+        "x": 36.0,
+        "y": 256.0
       },
       "kind": "math",
       "statement": {
@@ -155,8 +155,8 @@
       "id": 6,
       "page": 0,
       "position": {
-        "x": 12.0,
-        "y": 190.0
+        "x": 36.0,
+        "y": 292.0
       },
       "kind": "math",
       "statement": {
@@ -180,8 +180,8 @@
       "id": 7,
       "page": 0,
       "position": {
-        "x": 12.0,
-        "y": 220.0
+        "x": 36.0,
+        "y": 328.0
       },
       "kind": "math",
       "statement": {

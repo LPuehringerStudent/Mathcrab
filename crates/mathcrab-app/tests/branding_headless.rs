@@ -22,7 +22,15 @@ fn toolbar_buttons_keep_their_labels_with_icons() {
         None,
     ));
     harness.run();
-    for label in ["Open…", "New", "Save", "Undo", "Add page", "Display…"] {
+    harness.get_by_label("Undo");
+    harness.get_by_label("File").click();
+    harness.run();
+    for label in ["Open…", "New", "Save"] {
+        harness.get_by_label(label);
+    }
+    harness.get_by_label("Document").click();
+    harness.run();
+    for label in ["Add page", "Display…"] {
         harness.get_by_label(label);
     }
 }
@@ -34,7 +42,7 @@ fn splash_shows_on_start_and_a_click_dismisses_it() {
     harness.step();
     assert!(harness.state().splash_visible());
 
-    harness.get_by_label("New").click();
+    harness.get_by_label("File").click();
     harness.step();
     harness.step();
     assert!(!harness.state().splash_visible());
@@ -70,7 +78,7 @@ fn about_dialog_opens_from_help_menu_and_closes() {
         None,
     ));
     harness.run();
-    harness.get_by_label("Help").click();
+    harness.get_by_label("File").click();
     harness.run();
     harness.get_by_label("About Mathcrab…").click();
     harness.run();
