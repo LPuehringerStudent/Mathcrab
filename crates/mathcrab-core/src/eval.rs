@@ -299,14 +299,13 @@ impl Environment {
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
         let target_value = self.eval_in(target, ctx)?;
-        if let Some(sentinel) = sentinel_single(&target_value) {
-            return Ok(sentinel);
-        }
         let mut index_values = Vec::with_capacity(indices.len());
         for index in indices {
             index_values.push(self.eval_in(index, ctx)?);
         }
-        if let Some(sentinel) = sentinel_many(index_values.iter()) {
+        if let Some(sentinel) =
+            sentinel_many(std::iter::once(&target_value).chain(index_values.iter()))
+        {
             return Ok(sentinel);
         }
         match target_value {
@@ -422,15 +421,23 @@ impl Environment {
         args: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
-        let function = match bound_callable(bound)? {
-            BoundCallable::Sentinel(sentinel) => return Ok(sentinel),
-            BoundCallable::Function(function) => function,
-        };
-        let values = match self.eval_call_args(args, ctx)? {
-            EvaluatedSequence::Values(values) => values,
-            EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
-        };
-        self.call_function(name, function, values, ctx)
+        let bound = bound_callable(bound)?;
+        let args = self.eval_call_args(args, ctx)?;
+        match (bound, args) {
+            (
+                BoundCallable::Sentinel(bound_sentinel),
+                EvaluatedSequence::Sentinel(arg_sentinel),
+            ) => Ok(sentinel_many([&bound_sentinel, &arg_sentinel]).unwrap_or(arg_sentinel)),
+            (BoundCallable::Sentinel(bound_sentinel), EvaluatedSequence::Values(_)) => {
+                Ok(bound_sentinel)
+            }
+            (BoundCallable::Function(_), EvaluatedSequence::Sentinel(arg_sentinel)) => {
+                Ok(arg_sentinel)
+            }
+            (BoundCallable::Function(function), EvaluatedSequence::Values(values)) => {
+                self.call_function(name, function, values, ctx)
+            }
+        }
     }
 
     #[inline(never)]

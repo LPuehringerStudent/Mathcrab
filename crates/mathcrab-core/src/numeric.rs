@@ -41,7 +41,10 @@ impl Complex {
     /// Prefer [`Number::complex`] when validation and real canonicalisation are
     /// needed; this constructor only canonicalises negative zero.
     pub const fn new(re: f64, im: f64) -> Self {
-        Self { re, im }
+        Self {
+            re: if re == 0.0 { 0.0 } else { re },
+            im: if im == 0.0 { 0.0 } else { im },
+        }
     }
 
     /// True when both components are exactly zero.
@@ -56,7 +59,7 @@ impl Complex {
 
     /// Principal argument in radians, in `(-π, π]`.
     pub fn arg(self) -> Result<f64, ValueError> {
-        finite(self.im.atan2(self.re))
+        finite(canonical_zero(self.im).atan2(canonical_zero(self.re)))
     }
 
     /// Complex conjugate.
@@ -626,7 +629,7 @@ impl Number {
     /// Principal argument in radians.
     pub fn arg(self) -> Result<f64, ValueError> {
         match self {
-            Self::Real(x) => finite(x.atan2(0.0)),
+            Self::Real(x) => finite(0.0_f64.atan2(x)),
             Self::Complex(c) => c.arg(),
         }
     }
