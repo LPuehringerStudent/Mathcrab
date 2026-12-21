@@ -1406,6 +1406,7 @@ impl FreshFeatureStats {
                     self.saw_text = true;
                     assert!(text.chars().count() <= GenConfig::default().max_string_chars);
                 }
+                _ => {}
             }
             if let Some(size) = worksheet.region_size(region.id) {
                 self.saw_size = true;
@@ -1890,6 +1891,7 @@ fn tight_config_string_cap_applies_to_generated_strings_excluding_unit_symbols()
                         &mut violations,
                     );
                 }
+                _ => {}
             }
         }
     }

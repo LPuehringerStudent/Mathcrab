@@ -16,10 +16,14 @@ pub mod settings;
 
 pub use mcdx::{McdxError, read_mcdx_bytes, read_mcdx_path, read_mcdx_reader};
 pub use mcrab::{
-    FORMAT_NAME, FORMAT_VERSION, MAX_AST_DEPTH, MAX_FILE_BYTES, MAX_JSON_DEPTH, MAX_METADATA_BYTES,
-    MAX_PAGE_DIMENSION_PT, MAX_REGIONS, MAX_SUPPORTED_VERSION, McrabError, from_mcrab_bytes,
-    from_mcrab_str, read_mcrab_path, read_mcrab_reader, to_mcrab_bytes, to_mcrab_string,
-    write_mcrab_path,
+    FORMAT_NAME, FORMAT_VERSION, MAX_AST_DEPTH, MAX_CONTAINER_CHILDREN, MAX_CONTAINER_DEPTH,
+    MAX_FILE_BYTES, MAX_HEADER_FOOTER_ITEMS, MAX_HEADER_FOOTER_TEXT_BYTES, MAX_IMAGE_BYTES,
+    MAX_IMAGE_DISPLAY_PT, MAX_IMAGE_ENCODED_BYTES, MAX_INCLUDE_DEPTH, MAX_JSON_DEPTH,
+    MAX_METADATA_BYTES, MAX_PAGE_DIMENSION_PT, MAX_PAGE_NUMBER, MAX_PROTECTION_HASH_LEN,
+    MAX_REGIONS, MAX_RELATIVE_PATH_LEN, MAX_SUPPORTED_VERSION, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
+    MAX_TABLE_ROWS, MAX_TOTAL_PAGES_OFFSET, McrabError, ResolvedRegion, from_mcrab_bytes,
+    from_mcrab_str, read_mcrab_path, read_mcrab_reader, resolve_includes, resolve_includes_path,
+    to_mcrab_bytes, to_mcrab_string, write_mcrab_path,
 };
 pub use settings::{
     CalculationSettings, ComplexDisplay, DEFAULT_COMPLEX_THRESHOLD, DEFAULT_CTOL,
@@ -109,6 +113,347 @@ impl Default for Settings {
     }
 }
 
+/// Default starting page number for [`HeaderFooterSet`].
+pub const DEFAULT_STARTING_PAGE_NUMBER: u32 = 1;
+
+/// Dynamic field tokens supported in worksheet headers and footers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderFooterField {
+    /// Current page number (`PageNumber`).
+    PageNumber,
+    /// Total number of pages, adjusted by
+    /// [`HeaderFooterSet::total_pages_offset`] (`TotalPages`).
+    TotalPages,
+    /// File name of the saved worksheet (`FileName`).
+    FileName,
+    /// File path of the saved worksheet (`FilePath`).
+    FilePath,
+    /// Date the worksheet was saved (`SavedDate`).
+    SavedDate,
+}
+
+impl HeaderFooterField {
+    /// Canonical `.mcrab` token for this field.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PageNumber => "page_number",
+            Self::TotalPages => "total_pages",
+            Self::FileName => "file_name",
+            Self::FilePath => "file_path",
+            Self::SavedDate => "saved_date",
+        }
+    }
+
+    /// Parse a canonical `.mcrab` field token.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "page_number" => Some(Self::PageNumber),
+            "total_pages" => Some(Self::TotalPages),
+            "file_name" => Some(Self::FileName),
+            "file_path" => Some(Self::FilePath),
+            "saved_date" => Some(Self::SavedDate),
+            _ => None,
+        }
+    }
+}
+
+/// Content item placed in a worksheet header or footer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeaderFooterItem {
+    /// Plain text preserved verbatim.
+    Text(String),
+    /// A math statement rendered in the header or footer.
+    Math(Statement),
+    /// Embedded or path-referenced image.
+    Image(ImageContent),
+    /// Dynamic field token expanded at display/save time.
+    Field(HeaderFooterField),
+}
+
+/// Header/footer collections and pagination options.
+///
+/// Empty collections with `different_first_page == false`,
+/// `starting_page_number == 1`, and `total_pages_offset == 0` are the
+/// backwards-compatible default and are omitted from canonical `.mcrab`
+/// output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeaderFooterSet {
+    /// Regions shown in the regular page header, in reading order.
+    pub header: Vec<HeaderFooterItem>,
+    /// Regions shown in the regular page footer, in reading order.
+    pub footer: Vec<HeaderFooterItem>,
+    /// Regions shown in the first-page header when
+    /// [`different_first_page`](Self::different_first_page) is `true`.
+    pub first_page_header: Vec<HeaderFooterItem>,
+    /// Regions shown in the first-page footer when
+    /// [`different_first_page`](Self::different_first_page) is `true`.
+    pub first_page_footer: Vec<HeaderFooterItem>,
+    /// Whether the first page uses the dedicated header/footer collections.
+    pub different_first_page: bool,
+    /// Page number assigned to the first worksheet page, default `1`.
+    pub starting_page_number: u32,
+    /// Signed adjustment added to the total page count, default `0`.
+    pub total_pages_offset: i32,
+}
+
+impl Default for HeaderFooterSet {
+    fn default() -> Self {
+        Self {
+            header: Vec::new(),
+            footer: Vec::new(),
+            first_page_header: Vec::new(),
+            first_page_footer: Vec::new(),
+            different_first_page: false,
+            starting_page_number: DEFAULT_STARTING_PAGE_NUMBER,
+            total_pages_offset: 0,
+        }
+    }
+}
+
+/// Page rendering mode stored with worksheet presentation flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageViewMode {
+    /// Paginated page view (default).
+    #[default]
+    Page,
+    /// Continuous draft view.
+    Draft,
+}
+
+impl PageViewMode {
+    /// Canonical `.mcrab` token for this view mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Draft => "draft",
+        }
+    }
+
+    /// Parse a canonical `.mcrab` view-mode token.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "page" => Some(Self::Page),
+            "draft" => Some(Self::Draft),
+            _ => None,
+        }
+    }
+}
+
+/// Worksheet grid spacing selection stored with page presentation flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridSize {
+    /// Standard grid spacing (default).
+    #[default]
+    Standard,
+    /// Fine grid spacing.
+    Fine,
+}
+
+impl GridSize {
+    /// Canonical `.mcrab` token for this grid size.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Fine => "fine",
+        }
+    }
+
+    /// Parse a canonical `.mcrab` grid-size token.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "standard" => Some(Self::Standard),
+            "fine" => Some(Self::Fine),
+            _ => None,
+        }
+    }
+}
+
+/// Page presentation flags persisted under worksheet settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PagePresentation {
+    /// Page or draft view mode, default [`PageViewMode::Page`].
+    pub view_mode: PageViewMode,
+    /// Grid size, default [`GridSize::Standard`].
+    pub grid_size: GridSize,
+    /// Whether page boundary frames are drawn, default `false`.
+    pub show_page_frame: bool,
+    /// Whether the header/footer layout grid is drawn, default `false`.
+    pub show_hf_grid: bool,
+}
+
+/// Supported embedded image encodings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// PNG image payload.
+    Png,
+    /// JPEG image payload.
+    Jpeg,
+}
+
+impl ImageFormat {
+    /// Canonical `.mcrab` token for this image format.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+        }
+    }
+
+    /// Parse a canonical `.mcrab` image-format token.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "png" => Some(Self::Png),
+            "jpeg" | "jpg" => Some(Self::Jpeg),
+            _ => None,
+        }
+    }
+}
+
+/// Source of an image region or header/footer image.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageSource {
+    /// Inline base64-encoded PNG or JPEG bytes.
+    Embedded {
+        /// Format of the decoded payload; must match the decoded magic bytes.
+        format: ImageFormat,
+        /// Strict standard base64 data (no whitespace or data URL prefix).
+        base64: String,
+    },
+    /// Relative path reference to an image file next to the worksheet.
+    ///
+    /// The path must be relative, must not contain `.`/`..` traversal
+    /// components or absolute prefixes, and is resolved from the worksheet's
+    /// directory by consumers.
+    Path(String),
+}
+
+/// Image region payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageContent {
+    /// Embedded bytes or relative path reference.
+    pub source: ImageSource,
+    /// Displayed width in points; finite and positive.
+    pub display_width: f32,
+    /// Displayed height in points; finite and positive.
+    pub display_height: f32,
+    /// Whether layout preserves the source aspect ratio.
+    pub preserve_aspect_ratio: bool,
+}
+
+/// Full-width collapsible area container.
+///
+/// Child regions are evaluated in reading order (by `y`, then `x`) even while
+/// the area is collapsed. The area's own border flag is mirrored on
+/// [`Region::show_border`]; both fields carry the same persisted
+/// `show_border` value for area regions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Area {
+    /// Whether the area is visually collapsed.
+    pub collapsed: bool,
+    /// Whether the area border is shown.
+    pub show_border: bool,
+    /// Area height in points; finite, non-negative, and bounded.
+    pub height: f32,
+    /// Portable read-only/locked flag metadata.
+    pub locked: bool,
+    /// Optional portable protection hash or descriptor.
+    pub protection_hash: Option<String>,
+    /// Child regions in insertion order; evaluation uses their geometry.
+    pub children: Vec<Region>,
+}
+
+/// Column definition for a [`TableData`] input table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableColumn {
+    /// Named variable defined by this column; must be a valid identifier.
+    pub name: String,
+    /// Optional display unit symbol for the column.
+    pub unit: Option<String>,
+}
+
+/// Input table defining column vectors in reading order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableData {
+    /// Column names and optional unit headers; at least one column.
+    pub columns: Vec<TableColumn>,
+    /// Numeric rows; every row has exactly `columns.len()` finite values.
+    pub rows: Vec<Vec<f64>>,
+}
+
+impl TableData {
+    /// Return the values of one zero-based column as a vector, or `None` when
+    /// the column index is out of range.
+    pub fn column_values(&self, column: usize) -> Option<Vec<f64>> {
+        if column >= self.columns.len() {
+            return None;
+        }
+        let mut values = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            values.push(*row.get(column)?);
+        }
+        Some(values)
+    }
+}
+
+/// Role of a region inside a [`SolveBlock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolveBlockRole {
+    /// Guess value definition.
+    Guess,
+    /// Constraint equation or inequality.
+    Constraint,
+    /// Solver call region.
+    Solver,
+}
+
+impl SolveBlockRole {
+    /// Canonical `.mcrab` token for this role.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Guess => "guess",
+            Self::Constraint => "constraint",
+            Self::Solver => "solver",
+        }
+    }
+
+    /// Parse a canonical `.mcrab` solve-block role token.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "guess" => Some(Self::Guess),
+            "constraint" => Some(Self::Constraint),
+            "solver" => Some(Self::Solver),
+            _ => None,
+        }
+    }
+}
+
+/// Child entry of a [`SolveBlock`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolveBlockChild {
+    /// Role of the child within the solve block.
+    pub role: SolveBlockRole,
+    /// Nested region carrying the guess, constraint, or solver call.
+    pub region: Region,
+}
+
+/// Solve block container holding guess, constraint, and solver regions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolveBlock {
+    /// Child regions in insertion order; evaluation uses their geometry.
+    pub children: Vec<SolveBlockChild>,
+}
+
+/// Include reference to another `.mcrab` worksheet.
+///
+/// Definitions in the included worksheet are imported at this region's point
+/// in reading order. Evaluation uses [`Region::disable_calc`] to skip a
+/// disabled include.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IncludeWorksheet {
+    /// Safe relative path to the included `.mcrab` file.
+    pub path: String,
+}
+
 /// Free-form provenance/annotation map preserved by `.mcrab` save/load.
 ///
 /// Values are any valid JSON value; keys are sorted in canonical output.
@@ -121,6 +466,18 @@ pub enum RegionKind {
     Math(Statement),
     /// Free-form text preserved verbatim.
     Text(String),
+    /// Full-width collapsible area containing child regions.
+    Area(Area),
+    /// Forced page break at [`Region::pos`]` .y`.
+    PageBreak,
+    /// Embedded or path-referenced image.
+    Image(ImageContent),
+    /// Input table defining column vectors in reading order.
+    Table(TableData),
+    /// Solve block container for guesses, constraints, and solver calls.
+    SolveBlock(SolveBlock),
+    /// Include another `.mcrab` worksheet at this point in reading order.
+    Include(IncludeWorksheet),
 }
 
 /// A positioned worksheet region with a stable unique identifier.
@@ -158,6 +515,27 @@ fn is_valid_page(page: Page) -> bool {
         && page.height <= mcrab::MAX_PAGE_DIMENSION_PT
 }
 
+fn assign_nested_region_ids(kind: &mut RegionKind, next_id: &mut u64) -> Option<()> {
+    match kind {
+        RegionKind::Area(area) => {
+            for child in &mut area.children {
+                child.id = *next_id;
+                *next_id = next_id.checked_add(1)?;
+                assign_nested_region_ids(&mut child.kind, next_id)?;
+            }
+        }
+        RegionKind::SolveBlock(block) => {
+            for child in &mut block.children {
+                child.region.id = *next_id;
+                *next_id = next_id.checked_add(1)?;
+                assign_nested_region_ids(&mut child.region.kind, next_id)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
 /// A worksheet document.
 ///
 /// The model always has at least one [`Page`] when created through
@@ -179,6 +557,11 @@ pub struct Worksheet {
     pub calculation: CalculationSettings,
     /// Worksheet-wide default result-formatting schema.
     pub result_format: ResultFormat,
+    /// Header/footer content and pagination options; omitted from canonical
+    /// output when equal to [`HeaderFooterSet::default`].
+    pub header_footer: HeaderFooterSet,
+    /// Page presentation flags; omitted from canonical output when default.
+    pub page_presentation: PagePresentation,
     /// Free-form provenance/annotation map; omitted from canonical output when empty.
     pub metadata: Metadata,
     pub(crate) region_sizes: BTreeMap<u64, Size>,
@@ -195,6 +578,8 @@ impl Default for Worksheet {
             settings: Settings::default(),
             calculation: CalculationSettings::default(),
             result_format: ResultFormat::default(),
+            header_footer: HeaderFooterSet::default(),
+            page_presentation: PagePresentation::default(),
             metadata: Metadata::new(),
             region_sizes: BTreeMap::new(),
             region_pages: BTreeMap::new(),
@@ -211,6 +596,8 @@ impl PartialEq for Worksheet {
             && self.settings == other.settings
             && self.calculation == other.calculation
             && self.result_format == other.result_format
+            && self.header_footer == other.header_footer
+            && self.page_presentation == other.page_presentation
             && self.metadata == other.metadata
             && self.region_sizes == other.region_sizes
             && self.region_pages == other.region_pages
@@ -229,21 +616,38 @@ impl Worksheet {
     /// Append a region at `pos` and return its freshly assigned unique id.
     ///
     /// Ids are allocated monotonically and are never reused after removal.
-    /// Coordinates are validated during `.mcrab` serialization.
+    /// Coordinates are validated during `.mcrab` serialization. For
+    /// [`RegionKind::Area`] regions, the area's `show_border` flag initializes
+    /// the region's common `show_border` field.
     pub fn add(&mut self, pos: Position, kind: RegionKind) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        let show_border = match &kind {
+            RegionKind::Area(area) => area.show_border,
+            _ => false,
+        };
         self.regions.push(Region {
             id,
             pos,
             kind,
             disable_calc: false,
-            show_border: false,
+            show_border,
             optimize: false,
             display_unit: None,
             result_format: None,
         });
         id
+    }
+
+    /// Allocate the next fresh region id without creating a region.
+    ///
+    /// Useful when constructing nested child regions for [`Area`] or
+    /// [`SolveBlock`] containers; ids remain unique across the whole
+    /// worksheet and are never reused after removal.
+    pub fn allocate_region_id(&mut self) -> Option<u64> {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1)?;
+        Some(id)
     }
 
     pub fn regions(&self) -> &[Region] {
@@ -327,14 +731,16 @@ impl Worksheet {
     pub fn duplicate_region(&mut self, id: u64) -> Option<u64> {
         let index = self.regions.iter().position(|region| region.id == id)?;
         let new_id = self.next_id;
-        let next_id = new_id.checked_add(1)?;
+        let mut next_id = new_id.checked_add(1)?;
         let source = self.regions[index].clone();
+        let mut kind = source.kind.clone();
+        assign_nested_region_ids(&mut kind, &mut next_id)?;
         let size = self.region_sizes.get(&id).copied();
         let page = self.region_pages.get(&id).copied().unwrap_or(0);
         self.regions.push(Region {
             id: new_id,
             pos: source.pos,
-            kind: source.kind,
+            kind,
             disable_calc: source.disable_calc,
             show_border: source.show_border,
             optimize: source.optimize,
@@ -361,6 +767,56 @@ impl Worksheet {
                 .then(a.pos.x.total_cmp(&b.pos.x))
         });
         v
+    }
+
+    /// All regions in full evaluation order, including children of
+    /// [`RegionKind::Area`] and [`RegionKind::SolveBlock`] containers.
+    ///
+    /// Top-level and nested regions are ordered by page first, then `y`, then
+    /// `x` with stable ties. Container children are visited in their own
+    /// reading order immediately after their container regardless of an
+    /// area's `collapsed` state, so collapsed regions are still evaluated.
+    pub fn evaluation_order(&self) -> Vec<&Region> {
+        fn sort_regions(mut regions: Vec<&Region>) -> Vec<&Region> {
+            regions.sort_by(|a, b| {
+                a.pos
+                    .y
+                    .total_cmp(&b.pos.y)
+                    .then(a.pos.x.total_cmp(&b.pos.x))
+            });
+            regions
+        }
+
+        fn push_region<'a>(region: &'a Region, out: &mut Vec<&'a Region>) {
+            out.push(region);
+            match &region.kind {
+                RegionKind::Area(area) => {
+                    for child in sort_regions(area.children.iter().collect()) {
+                        push_region(child, out);
+                    }
+                }
+                RegionKind::SolveBlock(block) => {
+                    let mut children: Vec<&Region> =
+                        block.children.iter().map(|child| &child.region).collect();
+                    children.sort_by(|a, b| {
+                        a.pos
+                            .y
+                            .total_cmp(&b.pos.y)
+                            .then(a.pos.x.total_cmp(&b.pos.x))
+                    });
+                    for child in children {
+                        push_region(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut out = Vec::new();
+        for region in self.in_reading_order() {
+            push_region(region, &mut out);
+        }
+        out
     }
 
     /// Append a page with the given geometry and return its zero-based index.
