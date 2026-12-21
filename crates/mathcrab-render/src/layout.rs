@@ -5,13 +5,19 @@
 //! `font_size` (in em units), so changing the font size scales the entire
 //! layout uniformly. No glyph data, fonts or GUI toolkit are used.
 
-use mathcrab_core::{BinOp, Expr};
+use std::fmt;
+
+use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
 
 use crate::geometry::{Baseline, Height, Metrics, Width};
 use crate::shaper::{DeterministicShaper, TextShaper};
 use crate::tree::{
-    Fraction, LayoutBox, Matrix, Radical, Row, Subscript, Superscript, Text, TextStyle,
+    Fraction, LayoutBox, Matrix, PLACEHOLDER_GLYPH, Radical, Row, Subscript, Superscript, Text,
+    TextRole, TextStyle,
 };
+
+/// Thin space (`U+2009`) used between numeric values and unit symbols.
+const THIN_SPACE: &str = "\u{2009}";
 
 /// Maximum recursion depth honoured by [`layout`].
 ///
@@ -128,11 +134,77 @@ impl LayoutStyle {
     }
 }
 
+/// Options for Mathcad-grade 2D typesetting via [`layout_with_options`] and
+/// [`layout_statement_with_options`].
+#[derive(Clone, Copy)]
+pub struct LayoutOptions<'a> {
+    /// Optional predicate identifying unit identifiers (for example `"kg"`,
+    /// `"m"`, `"s"`).
+    ///
+    /// Identifiers matching this predicate render upright (`TextRole::Unit`)
+    /// rather than italic, and multiplying a numeric literal by a unit
+    /// expression renders with a thin space (`\u{2009}`) instead of `·`.
+    pub is_unit: Option<&'a dyn Fn(&str) -> bool>,
+    /// Enable full 2D typesetting for matrices, column vectors, subscript
+    /// indexing, typographic comparisons and logical operators, ranges, affine
+    /// quantities, `abs(x)` bars, and `nthroot(n, x)` indexed radicals.
+    ///
+    /// Defaults to `true` for [`LayoutOptions::default()`].
+    pub rich_2d: bool,
+}
+
+impl Default for LayoutOptions<'_> {
+    fn default() -> Self {
+        Self {
+            is_unit: None,
+            rich_2d: true,
+        }
+    }
+}
+
+impl fmt::Debug for LayoutOptions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LayoutOptions")
+            .field("is_unit", &self.is_unit.is_some())
+            .field("rich_2d", &self.rich_2d)
+            .finish()
+    }
+}
+
+impl<'a> LayoutOptions<'a> {
+    /// Create options with rich 2D layout enabled and no unit predicate.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create legacy options matching [`layout()`] / [`layout_with_shaper()`]
+    /// where newer AST variants fall back to [`crate::to_text`].
+    pub fn legacy() -> Self {
+        Self {
+            is_unit: None,
+            rich_2d: false,
+        }
+    }
+
+    /// Create options with rich 2D layout enabled and the given unit predicate.
+    pub fn with_unit_predicate(is_unit: &'a dyn Fn(&str) -> bool) -> Self {
+        Self {
+            is_unit: Some(is_unit),
+            rich_2d: true,
+        }
+    }
+
+    fn is_unit_ident(&self, name: &str) -> bool {
+        self.is_unit.is_some_and(|pred| pred(name))
+    }
+}
+
 /// Lay out an expression using the deterministic metric model.
 ///
 /// Uses [`DeterministicShaper`] defaults (0.6 em per character, 0.8 em ascent,
 /// 0.2 em descent) so results are independent of installed fonts. Pass a
-/// custom [`TextShaper`] to [`layout_with_shaper`] for font-backed metrics.
+/// custom [`TextShaper`] to [`layout_with_shaper`] for font-backed metrics, or
+/// use [`layout_with_options`] for full 2D typesetting with unit awareness.
 ///
 /// # Mapping
 ///
@@ -152,7 +224,8 @@ impl LayoutStyle {
 /// - newer literal/operator/array AST variants (booleans, strings, affine
 ///   quantities, comparisons, logical operators, vectors, matrices, ranges and
 ///   indexing) fall back to a single [`Text`] box produced by
-///   [`crate::to_text`]; use [`layout_matrix`] to lay out a grid directly.
+///   [`crate::to_text`]; use [`layout_with_options`] for full 2D layout of
+///   these variants, or [`layout_matrix`] to lay out a grid directly.
 pub fn layout(expr: &Expr, style: &LayoutStyle) -> LayoutBox {
     layout_with_shaper(expr, style, &DeterministicShaper::default())
 }
@@ -165,7 +238,156 @@ pub fn layout(expr: &Expr, style: &LayoutStyle) -> LayoutBox {
 /// invariants.
 pub fn layout_with_shaper(expr: &Expr, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
     let style = style.normalized();
-    layout_expr(expr, &style, shaper, 0)
+    let options = LayoutOptions::legacy();
+    layout_expr(expr, &style, shaper, &options, 0)
+}
+
+/// Lay out an expression using a caller-supplied [`TextShaper`] and
+/// [`LayoutOptions`].
+///
+/// With default options (`rich_2d: true`), this lays out:
+/// - `Expr::Matrix` as a bracketed [`Matrix`] box;
+/// - `Expr::Vector` as a bracketed column vector via [`Matrix`];
+/// - `Expr::Index` as a [`Subscript`] with comma-separated script-scaled indices;
+/// - `Expr::Compare` with typographic `=`, `≠`, `<`, `≤`, `>`, `≥`;
+/// - `Expr::Logical` and `Expr::Not` with typographic `∧`, `∨`, `¬`;
+/// - `Expr::Range` as `start .. end` or `start, next .. end`;
+/// - `Expr::AffineQuantity` as number + thin space + upright unit symbol;
+/// - `abs(x)` as `|x|` and `nthroot(n, x)` as an indexed [`Radical`];
+/// - `Expr::Bool` and `Expr::String` as upright keyword / string runs;
+/// - unit identifiers (matching `options.is_unit`) upright, with thin-space
+///   multiplication for `number * unit`.
+pub fn layout_with_options(
+    expr: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: LayoutOptions<'_>,
+) -> LayoutBox {
+    let style = style.normalized();
+    layout_expr(expr, &style, shaper, &options, 0)
+}
+
+/// Lay out a full [`Statement`] using the deterministic shaper and default
+/// [`LayoutOptions`].
+pub fn layout_statement(stmt: &Statement, style: &LayoutStyle) -> LayoutBox {
+    layout_statement_with_options(
+        stmt,
+        style,
+        &DeterministicShaper::default(),
+        LayoutOptions::default(),
+    )
+}
+
+/// Lay out a full [`Statement`] (`Define`, `DefineFunction`, or `Evaluate`) as
+/// a single baseline-aligned [`LayoutBox`].
+///
+/// Definitions render as a single [`Row`] containing the variable name (italic
+/// when `style.italic_identifiers` is enabled) or function signature, the `:=`
+/// operator, and the laid-out body expression aligned on the same baseline.
+pub fn layout_statement_with_options(
+    stmt: &Statement,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: LayoutOptions<'_>,
+) -> LayoutBox {
+    let style = style.normalized();
+    let op_gap = Width(style.em(style.operator_gap));
+    match stmt {
+        Statement::Define { name, expr } => {
+            let lhs = text_box(
+                name.clone(),
+                style.font_size,
+                TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
+                shaper,
+                None,
+            );
+            let assign = text_box(
+                ":=",
+                style.font_size,
+                TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+                shaper,
+                None,
+            );
+            let rhs = layout_expr(expr, &style, shaper, &options, 0);
+            row_box(vec![lhs, assign, rhs], op_gap)
+        }
+        Statement::DefineFunction { name, params, body } => {
+            let mut head_children = Vec::with_capacity(params.len() * 2 + 3);
+            head_children.push(text_box(
+                name.clone(),
+                style.font_size,
+                TextStyle::for_role(TextRole::Function, style.italic_identifiers),
+                shaper,
+                None,
+            ));
+            head_children.push(text_box(
+                "(",
+                style.font_size,
+                TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+                shaper,
+                None,
+            ));
+            for (index, param) in params.iter().enumerate() {
+                if index > 0 {
+                    head_children.push(text_box(
+                        ", ",
+                        style.font_size,
+                        TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+                        shaper,
+                        None,
+                    ));
+                }
+                head_children.push(text_box(
+                    param.clone(),
+                    style.font_size,
+                    TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
+                    shaper,
+                    None,
+                ));
+            }
+            head_children.push(text_box(
+                ")",
+                style.font_size,
+                TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+                shaper,
+                None,
+            ));
+            let lhs = row_box(head_children, Width::ZERO);
+            let assign = text_box(
+                ":=",
+                style.font_size,
+                TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+                shaper,
+                None,
+            );
+            let rhs = layout_expr(body, &style, shaper, &options, 0);
+            row_box(vec![lhs, assign, rhs], op_gap)
+        }
+        Statement::Evaluate(expr) => layout_expr(expr, &style, shaper, &options, 0),
+    }
+}
+
+/// Build an interactive placeholder slot box (`0.7 em` width, `0.9 em` height,
+/// `0.75 em` baseline).
+///
+/// The returned box is a [`LayoutBox::Text`] node carrying [`PLACEHOLDER_GLYPH`]
+/// so existing backends that exhaustively match [`LayoutBox`] render it without
+/// modification. When `slot_id` is `Some(id)`, [`Text::placeholder_slot_id`]
+/// recovers `Some(id)`.
+pub fn layout_placeholder(style: &LayoutStyle, slot_id: Option<usize>) -> LayoutBox {
+    let style = style.normalized();
+    let metrics = normalize_metrics(Metrics::new(
+        Width(style.em(0.7)),
+        Height(style.em(0.9)),
+        Baseline(style.em(0.75)),
+    ));
+    LayoutBox::Text(Text {
+        metrics,
+        text: PLACEHOLDER_GLYPH.to_string(),
+        font_size: style.font_size,
+        style: TextStyle::for_role(TextRole::Placeholder, style.italic_identifiers),
+        source: slot_id.map(|id| id..id),
+    })
 }
 
 /// Build a [`Fraction`] box from already laid-out numerator and denominator.
@@ -219,6 +441,7 @@ fn layout_expr(
     expr: &Expr,
     style: &LayoutStyle,
     shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
     if depth > MAX_LAYOUT_DEPTH {
@@ -229,124 +452,373 @@ fn layout_expr(
         Expr::Number(value) => text_box(
             value.to_string(),
             style.font_size,
-            TextStyle::NORMAL,
+            TextStyle::for_role(TextRole::Number, style.italic_identifiers),
             shaper,
             None,
         ),
-        Expr::Ident(name) => text_box(
-            name.clone(),
-            style.font_size,
-            TextStyle {
-                italic: style.italic_identifiers,
-                bold: false,
-            },
-            shaper,
-            None,
-        ),
-        Expr::Neg(inner) => {
-            let operand_expr = inner.as_ref();
-            let mut operand = layout_expr(operand_expr, style, shaper, depth + 1);
-            if needs_neg_parens(operand_expr) {
-                operand = wrapped_parentheses(operand, style, shaper);
-            }
-            let minus = text_box("−", style.font_size, TextStyle::NORMAL, shaper, None);
-            row_box(vec![minus, operand], Width::ZERO)
-        }
-        Expr::Call { name, args } => {
-            if name == "sqrt" && args.len() == 1 {
-                let radicand = layout_expr(&args[0], style, shaper, depth + 1);
-                return radical_box(radicand, None, style);
-            }
-
-            let mut children = Vec::with_capacity(args.len() * 2 + 3);
-            children.push(text_box(
+        Expr::Ident(name) => {
+            let role = if options.is_unit_ident(name) {
+                TextRole::Unit
+            } else {
+                TextRole::Variable
+            };
+            text_box(
                 name.clone(),
                 style.font_size,
-                TextStyle::NORMAL,
+                TextStyle::for_role(role, style.italic_identifiers),
                 shaper,
                 None,
-            ));
-            children.push(text_box(
-                "(",
-                style.font_size,
-                TextStyle::NORMAL,
-                shaper,
-                None,
-            ));
-            for (index, arg) in args.iter().enumerate() {
-                if index > 0 {
-                    children.push(text_box(
-                        ", ",
-                        style.font_size,
-                        TextStyle::NORMAL,
-                        shaper,
-                        None,
-                    ));
-                }
-                children.push(layout_expr(arg, style, shaper, depth + 1));
-            }
-            children.push(text_box(
-                ")",
-                style.font_size,
-                TextStyle::NORMAL,
-                shaper,
-                None,
-            ));
-            row_box(children, Width::ZERO)
+            )
         }
-        Expr::Binary { op, lhs, rhs } => {
-            layout_binary(*op, lhs.as_ref(), rhs.as_ref(), style, shaper, depth + 1)
-        }
-        Expr::Bool(_)
-        | Expr::String(_)
-        | Expr::AffineQuantity { .. }
-        | Expr::Not(_)
-        | Expr::Compare { .. }
-        | Expr::Logical { .. }
-        | Expr::Vector(_)
-        | Expr::Matrix { .. }
-        | Expr::Range { .. }
-        | Expr::Index { .. } => text_box(
+        Expr::Neg(inner) => layout_neg(inner.as_ref(), style, shaper, options, depth + 1),
+        Expr::Call { name, args } => layout_call(name, args, style, shaper, options, depth + 1),
+        Expr::Binary { op, lhs, rhs } => layout_binary(
+            *op,
+            lhs.as_ref(),
+            rhs.as_ref(),
+            style,
+            shaper,
+            options,
+            depth + 1,
+        ),
+        _ if !options.rich_2d => text_box(
             crate::to_text(expr),
             style.font_size,
             TextStyle::NORMAL,
             shaper,
             None,
         ),
+        _ => layout_rich_expr(expr, style, shaper, options, depth + 1),
     }
 }
 
+#[inline(never)]
+fn layout_neg(
+    operand_expr: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    let mut operand = layout_expr(operand_expr, style, shaper, options, depth);
+    if needs_neg_parens(operand_expr) {
+        operand = wrapped_parentheses(operand, style, shaper);
+    }
+    let minus = text_box("−", style.font_size, TextStyle::NORMAL, shaper, None);
+    row_box(vec![minus, operand], Width::ZERO)
+}
+
+#[inline(never)]
+fn layout_call(
+    name: &str,
+    args: &[Expr],
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    if name == "sqrt" && args.len() == 1 {
+        let radicand = layout_expr(&args[0], style, shaper, options, depth);
+        return radical_box(radicand, None, style);
+    }
+    if options.rich_2d && name == "abs" && args.len() == 1 {
+        let inner = layout_expr(&args[0], style, shaper, options, depth);
+        let open = text_box("|", style.font_size, TextStyle::NORMAL, shaper, None);
+        let close = text_box("|", style.font_size, TextStyle::NORMAL, shaper, None);
+        return row_box(vec![open, inner, close], Width::ZERO);
+    }
+    if options.rich_2d && name == "nthroot" && args.len() == 2 {
+        let script_style = style.script_style();
+        let index = layout_expr(&args[0], &script_style, shaper, options, depth);
+        let radicand = layout_expr(&args[1], style, shaper, options, depth);
+        return radical_box(radicand, Some(index), style);
+    }
+
+    let mut children = Vec::with_capacity(args.len() * 2 + 3);
+    children.push(text_box(
+        name.to_string(),
+        style.font_size,
+        TextStyle::for_role(TextRole::Function, style.italic_identifiers),
+        shaper,
+        None,
+    ));
+    children.push(text_box(
+        "(",
+        style.font_size,
+        TextStyle::NORMAL,
+        shaper,
+        None,
+    ));
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            children.push(text_box(
+                ", ",
+                style.font_size,
+                TextStyle::NORMAL,
+                shaper,
+                None,
+            ));
+        }
+        children.push(layout_expr(arg, style, shaper, options, depth));
+    }
+    children.push(text_box(
+        ")",
+        style.font_size,
+        TextStyle::NORMAL,
+        shaper,
+        None,
+    ));
+    row_box(children, Width::ZERO)
+}
+
+#[inline(never)]
+fn layout_rich_expr(
+    expr: &Expr,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
+    depth: usize,
+) -> LayoutBox {
+    match expr {
+        Expr::Bool(flag) => text_box(
+            if *flag { "true" } else { "false" },
+            style.font_size,
+            TextStyle::for_role(TextRole::Keyword, style.italic_identifiers),
+            shaper,
+            None,
+        ),
+        Expr::String(text) => text_box(
+            format!("{text:?}"),
+            style.font_size,
+            TextStyle::for_role(TextRole::StringLiteral, style.italic_identifiers),
+            shaper,
+            None,
+        ),
+        Expr::AffineQuantity { value, unit } => {
+            let num_box = text_box(
+                value.to_string(),
+                style.font_size,
+                TextStyle::for_role(TextRole::Number, style.italic_identifiers),
+                shaper,
+                None,
+            );
+            let space_box = text_box(THIN_SPACE, style.font_size, TextStyle::NORMAL, shaper, None);
+            let unit_box = text_box(
+                unit.clone(),
+                style.font_size,
+                TextStyle::for_role(TextRole::Unit, style.italic_identifiers),
+                shaper,
+                None,
+            );
+            row_box(vec![num_box, space_box, unit_box], Width::ZERO)
+        }
+        Expr::Not(inner) => {
+            let operand_expr = inner.as_ref();
+            let mut operand = layout_expr(operand_expr, style, shaper, options, depth);
+            if rich_precedence(operand_expr) < 6 {
+                operand = wrapped_parentheses(operand, style, shaper);
+            }
+            let not_op = text_box("¬", style.font_size, TextStyle::NORMAL, shaper, None);
+            row_box(vec![not_op, operand], Width::ZERO)
+        }
+        Expr::Compare { op, lhs, rhs } => {
+            let mut left = layout_expr(lhs, style, shaper, options, depth);
+            if rich_precedence(lhs) <= 2 {
+                left = wrapped_parentheses(left, style, shaper);
+            }
+            let mut right = layout_expr(rhs, style, shaper, options, depth);
+            if rich_precedence(rhs) <= 2 {
+                right = wrapped_parentheses(right, style, shaper);
+            }
+            let glyph = match op {
+                CompareOp::Eq => "=",
+                CompareOp::Ne => "≠",
+                CompareOp::Lt => "<",
+                CompareOp::Le => "≤",
+                CompareOp::Gt => ">",
+                CompareOp::Ge => "≥",
+            };
+            let operator = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
+            let gap = Width(style.em(style.operator_gap));
+            row_box(vec![left, operator, right], gap)
+        }
+        Expr::Logical { op, lhs, rhs } => {
+            let mut left = layout_expr(lhs, style, shaper, options, depth);
+            if matches!(op, LogicalOp::And) && rich_precedence(lhs) < 1 {
+                left = wrapped_parentheses(left, style, shaper);
+            }
+            let mut right = layout_expr(rhs, style, shaper, options, depth);
+            if matches!(op, LogicalOp::And) && rich_precedence(rhs) < 1 {
+                right = wrapped_parentheses(right, style, shaper);
+            }
+            let glyph = match op {
+                LogicalOp::And => "∧",
+                LogicalOp::Or => "∨",
+            };
+            let operator = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
+            let gap = Width(style.em(style.operator_gap));
+            row_box(vec![left, operator, right], gap)
+        }
+        Expr::Range { start, next, end } => {
+            let start_box = layout_expr(start, style, shaper, options, depth);
+            let dots_box = text_box("..", style.font_size, TextStyle::NORMAL, shaper, None);
+            let end_box = layout_expr(end, style, shaper, options, depth);
+            let gap = Width(style.em(style.operator_gap));
+            match next {
+                Some(next_expr) => {
+                    let comma = text_box(", ", style.font_size, TextStyle::NORMAL, shaper, None);
+                    let next_box = layout_expr(next_expr, style, shaper, options, depth);
+                    let lhs = row_box(vec![start_box, comma, next_box], Width::ZERO);
+                    row_box(vec![lhs, dots_box, end_box], gap)
+                }
+                None => row_box(vec![start_box, dots_box, end_box], gap),
+            }
+        }
+        Expr::Vector(items) => {
+            let rows: Vec<Vec<LayoutBox>> = items
+                .iter()
+                .map(|item| vec![layout_expr(item, style, shaper, options, depth)])
+                .collect();
+            bracketed_matrix(&rows, style, shaper)
+        }
+        Expr::Matrix { rows, cols, data } => {
+            let grid_rows = if *rows > 0 && *cols > 0 && rows.checked_mul(*cols) == Some(data.len())
+            {
+                (0..*rows)
+                    .map(|row| {
+                        let start = row * *cols;
+                        data[start..start + *cols]
+                            .iter()
+                            .map(|cell| layout_expr(cell, style, shaper, options, depth))
+                            .collect()
+                    })
+                    .collect()
+            } else if data.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    data.iter()
+                        .map(|cell| layout_expr(cell, style, shaper, options, depth))
+                        .collect(),
+                ]
+            };
+            bracketed_matrix(&grid_rows, style, shaper)
+        }
+        Expr::Index { target, indices } => {
+            let mut base = layout_expr(target, style, shaper, options, depth);
+            if rich_precedence(target) < 8 {
+                base = wrapped_parentheses(base, style, shaper);
+            }
+            let script_style = style.script_style();
+            let script = if indices.is_empty() {
+                text_box("", script_style.font_size, TextStyle::NORMAL, shaper, None)
+            } else if indices.len() == 1 {
+                layout_expr(&indices[0], &script_style, shaper, options, depth)
+            } else {
+                let mut children = Vec::with_capacity(indices.len() * 2 - 1);
+                for (index, item) in indices.iter().enumerate() {
+                    if index > 0 {
+                        children.push(text_box(
+                            ", ",
+                            script_style.font_size,
+                            TextStyle::NORMAL,
+                            shaper,
+                            None,
+                        ));
+                    }
+                    children.push(layout_expr(item, &script_style, shaper, options, depth));
+                }
+                row_box(children, Width::ZERO)
+            };
+            subscript_box(base, script, style)
+        }
+        Expr::Number(_)
+        | Expr::Ident(_)
+        | Expr::Neg(_)
+        | Expr::Call { .. }
+        | Expr::Binary { .. } => unreachable!("handled by layout_expr"),
+    }
+}
+
+fn bracketed_matrix(
+    rows: &[Vec<LayoutBox>],
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let open = text_box("[", style.font_size, TextStyle::NORMAL, shaper, None);
+    let close = text_box("]", style.font_size, TextStyle::NORMAL, shaper, None);
+    let grid = matrix_box(rows, style);
+    let gap = Width(style.em(0.08));
+    row_box(vec![open, grid, close], gap)
+}
+
+fn is_numeric_lhs(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) => true,
+        Expr::Neg(inner) => matches!(inner.as_ref(), Expr::Number(_)),
+        _ => false,
+    }
+}
+
+fn is_unit_expr(expr: &Expr, options: &LayoutOptions<'_>) -> bool {
+    match expr {
+        Expr::Ident(name) => options.is_unit_ident(name),
+        Expr::Binary {
+            op: BinOp::Pow,
+            lhs,
+            ..
+        } => is_unit_expr(lhs, options),
+        Expr::Binary {
+            op: BinOp::Mul | BinOp::Div,
+            lhs,
+            rhs,
+        } => is_unit_expr(lhs, options) && is_unit_expr(rhs, options),
+        _ => false,
+    }
+}
+
+#[inline(never)]
 fn layout_binary(
     op: BinOp,
     lhs: &Expr,
     rhs: &Expr,
     style: &LayoutStyle,
     shaper: &dyn TextShaper,
+    options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
     match op {
         BinOp::Div => {
-            let numerator = layout_expr(lhs, style, shaper, depth);
-            let denominator = layout_expr(rhs, style, shaper, depth);
+            let numerator = layout_expr(lhs, style, shaper, options, depth);
+            let denominator = layout_expr(rhs, style, shaper, options, depth);
             fraction_box(numerator, denominator, style)
         }
         BinOp::Pow => {
-            let mut base = layout_expr(lhs, style, shaper, depth);
-            if needs_parens(lhs, op, Side::Left) {
+            let mut base = layout_expr(lhs, style, shaper, options, depth);
+            if needs_parens(lhs, op, Side::Left, options.rich_2d) {
                 base = wrapped_parentheses(base, style, shaper);
             }
             let script_style = style.script_style();
-            let script = layout_expr(rhs, &script_style, shaper, depth);
+            let script = layout_expr(rhs, &script_style, shaper, options, depth);
             superscript_box(base, script, style)
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul => {
-            let mut left = layout_expr(lhs, style, shaper, depth);
-            if needs_parens(lhs, op, Side::Left) {
+            let mut left = layout_expr(lhs, style, shaper, options, depth);
+            if needs_parens(lhs, op, Side::Left, options.rich_2d) {
                 left = wrapped_parentheses(left, style, shaper);
             }
-            let mut right = layout_expr(rhs, style, shaper, depth);
-            if needs_parens(rhs, op, Side::Right) {
+            let mut right = layout_expr(rhs, style, shaper, options, depth);
+            if needs_parens(rhs, op, Side::Right, options.rich_2d) {
                 right = wrapped_parentheses(right, style, shaper);
+            }
+            if op == BinOp::Mul
+                && options.is_unit.is_some()
+                && is_numeric_lhs(lhs)
+                && is_unit_expr(rhs, options)
+            {
+                let thin_space =
+                    text_box(THIN_SPACE, style.font_size, TextStyle::NORMAL, shaper, None);
+                return row_box(vec![left, thin_space, right], Width::ZERO);
             }
             let glyph = match op {
                 BinOp::Add => "+",
@@ -367,7 +839,7 @@ enum Side {
     Right,
 }
 
-fn precedence(expr: &Expr) -> u8 {
+fn legacy_precedence(expr: &Expr) -> u8 {
     match expr {
         Expr::Number(_)
         | Expr::Ident(_)
@@ -395,12 +867,49 @@ fn precedence(expr: &Expr) -> u8 {
     }
 }
 
-fn needs_parens(child: &Expr, parent: BinOp, side: Side) -> bool {
+fn rich_precedence(expr: &Expr) -> u8 {
+    match expr {
+        Expr::Number(_)
+        | Expr::Ident(_)
+        | Expr::Call { .. }
+        | Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::AffineQuantity { .. }
+        | Expr::Vector(_)
+        | Expr::Matrix { .. }
+        | Expr::Index { .. } => 8,
+        Expr::Binary { op: BinOp::Pow, .. } => 7,
+        Expr::Neg(_) | Expr::Not(_) => 6,
+        Expr::Binary {
+            op: BinOp::Mul | BinOp::Div,
+            ..
+        } => 5,
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub,
+            ..
+        } => 4,
+        Expr::Range { .. } => 3,
+        Expr::Compare { .. } => 2,
+        Expr::Logical {
+            op: LogicalOp::And, ..
+        } => 1,
+        Expr::Logical {
+            op: LogicalOp::Or, ..
+        } => 0,
+    }
+}
+
+fn needs_parens(child: &Expr, parent: BinOp, side: Side, rich_2d: bool) -> bool {
+    let (prec, atom_level, mul_level, add_level) = if rich_2d {
+        (rich_precedence(child), 8, 5, 4)
+    } else {
+        (legacy_precedence(child), 5, 2, 1)
+    };
     match parent {
         // A power's base must be an atom-level box; nested powers and
         // negations need parentheses, e.g. `(-x)^2` and `(a^b)^c`. The
         // exponent is structurally grouped by the raised script box.
-        BinOp::Pow => side == Side::Left && precedence(child) < 5,
+        BinOp::Pow => side == Side::Left && prec < atom_level,
         // Fraction bars group numerator and denominator structurally; no
         // literal parentheses are inserted around fraction components.
         BinOp::Div => false,
@@ -408,17 +917,17 @@ fn needs_parens(child: &Expr, parent: BinOp, side: Side) -> bool {
             if matches!(child, Expr::Neg(_)) {
                 side == Side::Right
             } else {
-                precedence(child) < 2
+                prec < mul_level
             }
         }
         BinOp::Add | BinOp::Sub => {
             if matches!(child, Expr::Neg(_)) && side == Side::Right {
                 return true;
             }
-            if side == Side::Right && matches!(parent, BinOp::Sub) && precedence(child) == 1 {
+            if side == Side::Right && matches!(parent, BinOp::Sub) && prec == add_level {
                 return true;
             }
-            precedence(child) < 1
+            prec < add_level
         }
     }
 }
