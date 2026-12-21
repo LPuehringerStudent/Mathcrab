@@ -316,6 +316,80 @@ pub fn render_command(command: &SymbolicCommand) -> String {
                 )
             }
         }
+        SymbolicCommand::SolveWithModifier {
+            equation,
+            variable,
+            modifier,
+        } => {
+            if let Some(name) = modifier.name() {
+                format!(
+                    "solve({} == {}, {}, {name})",
+                    render_canonical(&equation.lhs),
+                    render_canonical(&equation.rhs),
+                    variable
+                )
+            } else {
+                format!(
+                    "solve({} == {}, {})",
+                    render_canonical(&equation.lhs),
+                    render_canonical(&equation.rhs),
+                    variable
+                )
+            }
+        }
+        SymbolicCommand::SolveSystem {
+            equations,
+            variables,
+            modifier,
+        } => {
+            let eqs: Vec<String> = equations
+                .iter()
+                .map(|equation| {
+                    format!(
+                        "{} == {}",
+                        render_canonical(&equation.lhs),
+                        render_canonical(&equation.rhs)
+                    )
+                })
+                .collect();
+            let vars: Vec<String> = variables.iter().map(ToString::to_string).collect();
+            match modifier.name() {
+                Some(name) => format!("solve([{}], [{}], {name})", eqs.join(", "), vars.join(", ")),
+                None => format!("solve([{}], [{}])", eqs.join(", "), vars.join(", ")),
+            }
+        }
+        SymbolicCommand::Rewrite { expr, target } => {
+            format!("rewrite({}, {})", render_canonical(expr), target.name())
+        }
+        SymbolicCommand::ContinuedFraction {
+            expr,
+            variable,
+            terms,
+        } => {
+            let mut output = format!("confrac({}", render_canonical(expr));
+            if let Some(variable) = variable {
+                output.push_str(&format!(", {variable}"));
+                if let Some(terms) = terms {
+                    output.push_str(&format!(", {terms}"));
+                }
+            } else if let Some(terms) = terms {
+                output.push_str(&format!(", {terms}"));
+            }
+            output.push(')');
+            output
+        }
+        SymbolicCommand::Transform {
+            kind,
+            expr,
+            source,
+            target,
+        } => format!(
+            "{}({}, {}, {})",
+            kind.name(),
+            render_canonical(expr),
+            source,
+            target
+        ),
     }
 }
 

@@ -2,6 +2,8 @@
 
 use crate::assume::{AssumptionPredicate, Condition};
 use crate::expr::{Equation, Symbol, SymbolicExpr};
+use crate::solve::{SolveModifier, SolveSystemResult};
+use crate::transform::{RewriteTarget, TransformKind};
 
 /// Result of a simplification request; conditions are never discarded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,7 +14,7 @@ pub struct Simplification {
     pub conditions: Vec<Condition>,
 }
 
-/// One root of a solved equation (reserved for WP-30).
+/// One root of a solved equation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Solution {
     /// Root value.
@@ -23,7 +25,7 @@ pub struct Solution {
     pub conditions: Vec<Condition>,
 }
 
-/// Result of solving one equation in one variable (reserved for WP-30).
+/// Result of solving one equation in one variable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SolveResult {
     /// Roots found, optionally with a residual factor that was not solved.
@@ -44,7 +46,7 @@ pub enum SolveResult {
     },
 }
 
-/// Direction for a limit request (reserved for WP-30).
+/// Direction for a limit request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LimitDirection {
     /// Two-sided limit.
@@ -76,7 +78,7 @@ impl LimitDirection {
     }
 }
 
-/// Result of a limit request (reserved for WP-30).
+/// Result of a limit request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LimitResult {
     /// Finite limit value.
@@ -91,14 +93,16 @@ pub enum LimitResult {
     DoesNotExist,
 }
 
-/// Truncated series around a point (reserved for WP-30).
+/// Truncated series around a point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeriesResult {
     /// Polynomial part.
     pub polynomial: SymbolicExpr,
     /// Expansion variable.
     pub variable: Symbol,
-    /// Order metadata (`O(variable^order)`).
+    /// Big-O metadata exponent (`O(variable^order)`); the returned
+    /// polynomial contains terms through degree `order - 1` around the
+    /// expansion point.
     pub order: u32,
 }
 
@@ -227,14 +231,14 @@ pub enum SymbolicCommand {
         /// Predicates to apply to the context.
         predicates: Vec<AssumptionPredicate>,
     },
-    /// `solve(lhs == rhs, variable)` (reserved for WP-30).
+    /// `solve(lhs == rhs, variable)`.
     Solve {
         /// Equation to solve.
         equation: Equation,
         /// Unknown symbol.
         variable: Symbol,
     },
-    /// `diff(expr, variable[, order])` (reserved for WP-30).
+    /// `diff(expr, variable[, order])`.
     Differentiate {
         /// Expression to differentiate.
         expr: SymbolicExpr,
@@ -243,7 +247,7 @@ pub enum SymbolicCommand {
         /// Derivative order.
         order: u32,
     },
-    /// `integrate(expr, variable[, lower, upper])` (reserved for WP-30).
+    /// `integrate(expr, variable[, lower, upper])`.
     Integrate {
         /// Expression to integrate.
         expr: SymbolicExpr,
@@ -254,7 +258,7 @@ pub enum SymbolicCommand {
         /// Optional upper bound.
         upper: Option<SymbolicExpr>,
     },
-    /// `series(expr, variable, point, order)` (reserved for WP-30).
+    /// `series(expr, variable, point, order)`.
     Series {
         /// Expression to expand.
         expr: SymbolicExpr,
@@ -265,7 +269,7 @@ pub enum SymbolicCommand {
         /// Truncation order.
         order: u32,
     },
-    /// `limit(expr, variable, point[, direction])` (reserved for WP-30).
+    /// `limit(expr, variable, point[, direction])`.
     Limit {
         /// Expression whose limit is requested.
         expr: SymbolicExpr,
@@ -275,6 +279,51 @@ pub enum SymbolicCommand {
         point: SymbolicExpr,
         /// Direction.
         direction: LimitDirection,
+    },
+    /// `solve(lhs == rhs, variable, modifier)`.
+    SolveWithModifier {
+        /// Equation to solve.
+        equation: Equation,
+        /// Unknown symbol.
+        variable: Symbol,
+        /// Solver modifier.
+        modifier: SolveModifier,
+    },
+    /// `solve([eq1, eq2, ...], [x, y, ...][, modifier])`.
+    SolveSystem {
+        /// Equations to solve simultaneously.
+        equations: Vec<Equation>,
+        /// Unknown symbols.
+        variables: Vec<Symbol>,
+        /// Solver modifier.
+        modifier: SolveModifier,
+    },
+    /// `rewrite(expr, target)`.
+    Rewrite {
+        /// Expression to rewrite.
+        expr: SymbolicExpr,
+        /// Rewrite target family.
+        target: RewriteTarget,
+    },
+    /// `confrac(expr[, variable][, terms])`.
+    ContinuedFraction {
+        /// Expression to expand as a continued fraction.
+        expr: SymbolicExpr,
+        /// Optional expansion variable.
+        variable: Option<Symbol>,
+        /// Optional maximum number of continued-fraction terms.
+        terms: Option<u32>,
+    },
+    /// `laplace(expr, source, target)` and siblings.
+    Transform {
+        /// Transform family.
+        kind: TransformKind,
+        /// Expression to transform.
+        expr: SymbolicExpr,
+        /// Source variable.
+        source: Symbol,
+        /// Target variable.
+        target: Symbol,
     },
 }
 
@@ -303,6 +352,24 @@ pub enum CommandResult {
     Explicit(ExplicitResult),
     /// Predicates applied by `assume`.
     Assumptions(Vec<AssumptionPredicate>),
+    /// Result of `solve`.
+    Solved(SolveResult),
+    /// Result of a `solve` system.
+    SolvedSystem(SolveSystemResult),
+    /// Result of `diff`.
+    Differentiated(SymbolicExpr),
+    /// Result of `integrate`.
+    Integrated(SymbolicExpr),
+    /// Result of `series`.
+    Series(SeriesResult),
+    /// Result of `limit`.
+    Limit(LimitResult),
+    /// Result of `rewrite`.
+    Rewritten(SymbolicExpr),
+    /// Result of `confrac`.
+    ContinuedFraction(SymbolicExpr),
+    /// Result of `laplace`, `invlaplace`, `fourier`, `invfourier`, `ztrans` or `invztrans`.
+    Transformed(SymbolicExpr),
 }
 
 impl CommandResult {
@@ -319,7 +386,18 @@ impl CommandResult {
             | Self::PartialFractions(expr)
             | Self::Approximated(expr) => Some(expr),
             Self::Explicit(result) => Some(&result.result),
-            Self::Coefficients(_) | Self::Assumptions(_) => None,
+            Self::Differentiated(expr)
+            | Self::Integrated(expr)
+            | Self::Rewritten(expr)
+            | Self::ContinuedFraction(expr)
+            | Self::Transformed(expr) => Some(expr),
+            Self::Series(result) => Some(&result.polynomial),
+            Self::Limit(LimitResult::Finite(expr)) => Some(expr),
+            Self::Coefficients(_)
+            | Self::Assumptions(_)
+            | Self::Solved(_)
+            | Self::SolvedSystem(_)
+            | Self::Limit(_) => None,
         }
     }
 }

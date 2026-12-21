@@ -649,7 +649,9 @@ fn command_execution_and_assume_command() {
     let solve = parse_command("solve(x == 1, x)").unwrap();
     assert!(matches!(
         context.execute(&solve, &NoCancel),
-        Err(SymbolicError::Unsupported { .. })
+        Ok(mathcrab_symbolic::CommandResult::Solved(
+            mathcrab_symbolic::SolveResult::Solutions { .. }
+        ))
     ));
 }
 
