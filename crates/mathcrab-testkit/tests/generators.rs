@@ -735,9 +735,13 @@ fn generated_worksheets_cover_document_model_features() {
         }
         let order = worksheet.in_reading_order();
         for pair in order.windows(2) {
+            let page_a = worksheet.region_page(pair[0].id).unwrap_or(0);
+            let page_b = worksheet.region_page(pair[1].id).unwrap_or(0);
             assert!(
-                pair[0].pos.y < pair[1].pos.y
-                    || (pair[0].pos.y == pair[1].pos.y && pair[0].pos.x <= pair[1].pos.x)
+                page_a < page_b
+                    || (page_a == page_b
+                        && (pair[0].pos.y < pair[1].pos.y
+                            || (pair[0].pos.y == pair[1].pos.y && pair[0].pos.x <= pair[1].pos.x)))
             );
         }
     }
