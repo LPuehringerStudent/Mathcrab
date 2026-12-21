@@ -422,25 +422,19 @@ impl Environment {
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
         let bound = bound_callable(bound)?;
-        match bound {
-            BoundCallable::Sentinel(bound_sentinel) => {
-                // A sentinel callable propagates itself even when an argument
-                // expression raises a hard evaluation error, but an explicit
-                // worksheet `Value::Error` sentinel still takes precedence
-                // over `Undefined`.
-                match self.eval_call_args(args, ctx) {
-                    Ok(EvaluatedSequence::Sentinel(arg_sentinel)) => {
-                        Ok(sentinel_many([&bound_sentinel, &arg_sentinel])
-                            .unwrap_or(bound_sentinel))
-                    }
-                    _ => Ok(bound_sentinel),
-                }
+        let args = self.eval_call_args(args, ctx)?;
+        match (bound, args) {
+            (
+                BoundCallable::Sentinel(bound_sentinel),
+                EvaluatedSequence::Sentinel(arg_sentinel),
+            ) => Ok(sentinel_many([&bound_sentinel, &arg_sentinel]).unwrap_or(arg_sentinel)),
+            (BoundCallable::Sentinel(bound_sentinel), EvaluatedSequence::Values(_)) => {
+                Ok(bound_sentinel)
             }
-            BoundCallable::Function(function) => {
-                let values = match self.eval_call_args(args, ctx)? {
-                    EvaluatedSequence::Values(values) => values,
-                    EvaluatedSequence::Sentinel(sentinel) => return Ok(sentinel),
-                };
+            (BoundCallable::Function(_), EvaluatedSequence::Sentinel(arg_sentinel)) => {
+                Ok(arg_sentinel)
+            }
+            (BoundCallable::Function(function), EvaluatedSequence::Values(values)) => {
                 self.call_function(name, function, values, ctx)
             }
         }

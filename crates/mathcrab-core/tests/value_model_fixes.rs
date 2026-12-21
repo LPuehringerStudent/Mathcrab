@@ -1,10 +1,10 @@
-//! Regression tests for value/numeric model discrepancies found by TP-02.
+//! Regression tests for value/numeric/evaluation discrepancies found by TP-02/TP-03.
 
 use std::f64::consts::PI;
 
 use mathcrab_core::{
-    CompareOp, Complex, Dimension, Environment, Expr, Number, QuantityValue, Value, ValueError,
-    ValueKind,
+    BinOp, CompareOp, Complex, Dimension, Environment, Expr, Number, QuantityValue, Value,
+    ValueError, ValueKind,
 };
 
 #[test]
@@ -66,6 +66,22 @@ fn index_and_bound_call_propagate_error_before_undefined() {
         args: vec![Expr::Ident("bad".into())],
     };
     assert_eq!(env.eval(&call), Ok(error));
+
+    for name in ["undef", "bad"] {
+        let hard_error_call = Expr::Call {
+            name: name.into(),
+            args: vec![Expr::Binary {
+                op: BinOp::Div,
+                lhs: Box::new(Expr::Number(1.0)),
+                rhs: Box::new(Expr::Number(0.0)),
+            }],
+        };
+        assert_eq!(
+            env.eval(&hard_error_call),
+            Err(ValueError::DivisionByZero),
+            "hard argument error must propagate for sentinel callable {name}"
+        );
+    }
 }
 
 #[test]
