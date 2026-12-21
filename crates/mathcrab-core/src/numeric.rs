@@ -58,7 +58,13 @@ impl Complex {
     }
 
     /// Principal argument in radians, in `(-π, π]`.
+    ///
+    /// `arg(0)` is undefined (reference: `EfiCore` `mcarg` throws
+    /// "must be nonzero").
     pub fn arg(self) -> Result<f64, ValueError> {
+        if self.is_zero() {
+            return Err(ValueError::InvalidArgument("arg(0) is undefined".into()));
+        }
         finite(canonical_zero(self.im).atan2(canonical_zero(self.re)))
     }
 
@@ -635,7 +641,13 @@ impl Number {
     }
 
     /// Principal argument in radians.
+    ///
+    /// `arg(0)` is undefined (reference: `EfiCore` `mcarg` throws
+    /// "must be nonzero").
     pub fn arg(self) -> Result<f64, ValueError> {
+        if self.is_zero() {
+            return Err(ValueError::InvalidArgument("arg(0) is undefined".into()));
+        }
         match self {
             Self::Real(x) => finite(0.0_f64.atan2(x)),
             Self::Complex(c) => c.arg(),

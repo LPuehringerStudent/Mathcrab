@@ -11,7 +11,10 @@ use mathcrab_core::{
 fn real_and_complex_arg_respect_principal_branch_and_negative_zero() {
     assert_eq!(Number::real(1.0).unwrap().arg().unwrap(), 0.0);
     assert_eq!(Number::real(-1.0).unwrap().arg().unwrap(), PI);
-    assert_eq!(Number::real(0.0).unwrap().arg().unwrap(), 0.0);
+    assert!(matches!(
+        Number::real(0.0).unwrap().arg(),
+        Err(ValueError::InvalidArgument(_))
+    ));
     assert_eq!(Complex::new(-1.0, -0.0).im.to_bits(), 0_u64);
     assert_eq!(Complex::new(-0.0, -0.0).re.to_bits(), 0_u64);
     assert_eq!(Complex::new(-1.0, -0.0).arg().unwrap(), PI);
