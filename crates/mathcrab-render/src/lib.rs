@@ -158,6 +158,78 @@ fn render_expr(expr: &Expr) -> String {
             let parts: Vec<String> = indices.iter().map(render_expr).collect();
             format!("{}[{}]", render_expr(target), parts.join(", "))
         }
+        Expr::Derivative { var, order, body } => match order {
+            Some(ord) => format!(
+                "d^{}/d{var}^{}({})",
+                render_expr(ord),
+                render_expr(ord),
+                render_expr(body)
+            ),
+            None => format!("d/d{var}({})", render_expr(body)),
+        },
+        Expr::PartialDerivative { var, order, body } => match order {
+            Some(ord) => format!(
+                "∂^{}/∂{var}^{}({})",
+                render_expr(ord),
+                render_expr(ord),
+                render_expr(body)
+            ),
+            None => format!("∂/∂{var}({})", render_expr(body)),
+        },
+        Expr::Integral {
+            var,
+            lower,
+            upper,
+            body,
+            ..
+        } => format!(
+            "∫_{}^{} {} d{var}",
+            render_expr(lower),
+            render_expr(upper),
+            render_expr(body)
+        ),
+        Expr::Summation { var, bounds, body } => match bounds {
+            mathcrab_core::IterationBounds::Bounds { lower, upper } => format!(
+                "∑_{{{var}={}..{}}} {}",
+                render_expr(lower),
+                render_expr(upper),
+                render_expr(body)
+            ),
+            mathcrab_core::IterationBounds::Range(range) => {
+                format!("∑_{{{var} ∈ {}}} {}", render_expr(range), render_expr(body))
+            }
+        },
+        Expr::Product { var, bounds, body } => match bounds {
+            mathcrab_core::IterationBounds::Bounds { lower, upper } => format!(
+                "∏_{{{var}={}..{}}} {}",
+                render_expr(lower),
+                render_expr(upper),
+                render_expr(body)
+            ),
+            mathcrab_core::IterationBounds::Range(range) => {
+                format!("∏_{{{var} ∈ {}}} {}", render_expr(range), render_expr(body))
+            }
+        },
+        Expr::Gradient { vars, body } => {
+            format!("∇_{{{}}}({})", vars.join(", "), render_expr(body))
+        }
+        Expr::Limit {
+            var,
+            target,
+            direction,
+            body,
+        } => {
+            let suffix = match direction {
+                mathcrab_core::LimitDirection::TwoSided => "",
+                mathcrab_core::LimitDirection::Left => "⁻",
+                mathcrab_core::LimitDirection::Right => "⁺",
+            };
+            format!(
+                "lim_{{{var}→{}{suffix}}} {}",
+                render_expr(target),
+                render_expr(body)
+            )
+        }
     }
 }
 
