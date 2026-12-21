@@ -7,17 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - TBD
+
+First usable release: a desktop worksheet app (`mathcrab-app`) and a command-line
+evaluator (`mathcrab`) for Linux, Windows and macOS. This is early software: check
+results before relying on them for real engineering work.
+
 ### Added
-- Cargo workspace with `units`, `core`, `parser`, `document`, `render`, `cli` and `app` crates.
-- SI dimensional analysis and a small set of built-in units.
-- Linear text parser with definitions (`:=`), evaluation (`=`) and implicit multiplication.
-- `mathcrab` CLI that evaluates plain-text worksheets.
-- Built-in functions (`sin`, `cos`, `sqrt`, `ln`, `log`, `exp`, `atan2`, `min`, `max`, …)
-  and constants (`pi`/`π`, `e`).
-- Full unit catalog, conversions, affine temperature metadata and checked dimension arithmetic.
-- Canonical value model with complex numbers, booleans/strings, affine temperatures,
-  vectors, matrices, ranges and lexically scoped user-defined functions.
-- Structured math layout engine (`mathcrab-render`) with a deterministic text shaper.
-- Read-only `.mcdx` importer and canonical `.mcrab` save/load in `mathcrab-document`.
-- CLI `run`, `check`, `import` subcommands with text/JSON output (`mathcrab-cli`).
-- RFC 0001–0003 design documents and detailed rewrite plan.
+
+#### Desktop app (`mathcrab-app`)
+- Worksheet editor built on egui/eframe, with a Mathcad-style page: a 12 pt grid inside
+  the margins, borderless regions, and results shown inline on the expression baseline
+  (`√16 = 4`). Errors appear on a red line below the region.
+- Math regions edited as linear text with live typeset display, math templates,
+  caret/selection, clipboard and IME input, and inline diagnostics. Text regions.
+- Click-and-type insertion on the grid; create, move, resize, duplicate and delete
+  regions; add and remove pages.
+- Incremental, dependency-aware recalculation with stale, pending and error states.
+- One undo/redo history for both structural and text edits.
+- Open and save native `.mcrab` worksheets, autosave with recovery, and recent files.
+- Vector PDF export (page ranges, deterministic output, bundled Liberation Sans fonts)
+  and printing through the system print queue (`lp` on Linux/macOS, the PowerShell
+  `Print` verb on Windows).
+- Page setup (Letter/A4, orientation, margins), light/dark/system theme, reduce-motion,
+  keyboard-only operation and AccessKit accessibility roles.
+- Mathcrab's own visual identity: app icon, splash screen, About dialog, a UI icon set
+  and the Inter UI font. Linux `.desktop` entry and `.mcrab` MIME type in
+  `packaging/linux/`.
+
+#### Command line (`mathcrab`)
+- Evaluate plain-text and `.mcrab` worksheets, or a single expression with `-e`.
+- `run`, `check` and `import` subcommands with text or JSON output.
+- Read-only import of `.mcdx` worksheets, and `convert` from `.mcdx` to `.mcrab`.
+
+#### Calculation engine
+- SI dimensional analysis on every operation; a full unit catalog with prefixes,
+  imperial units, display-unit conversion and affine temperatures.
+- Values: real and complex numbers, booleans, strings, vectors, matrices and range
+  variables.
+- Built-in functions (`sin`, `cos`, `sqrt`, `cbrt`, `ln`, `log`, `exp`, `atan2`, `min`,
+  `max`, …), constants (`pi`/`π`, `e`) and user-defined functions with lexical scoping.
+- Linear text parser with definitions (`:=`), evaluation (`=`) and implicit
+  multiplication.
+- Structured math layout engine (`mathcrab-render`).
+- Versioned, diff-friendly `.mcrab` worksheet format (RFC 0002).
+
+#### Project
+- Cargo workspace: `units`, `core`, `parser`, `document`, `render`, `cli`, `app` and
+  `testkit` crates.
+- RFC 0001–0004 design documents, the rewrite plan and the conformance test
+  specification pack, with conformance suites for units, values and operators,
+  evaluation/arrays/functions, and the parser.
+- `mathcrab-testkit`: deterministic generators and round-trip harnesses.
+- Release workflow that builds Linux, Windows and macOS archives (see
+  [`docs/release.md`](docs/release.md)).
+
+### Known limitations
+- Math is typed as linear text; structural (2D) math editing comes later.
+- No plots, solve blocks or symbolic evaluation yet.
+- The desktop app opens `.mcrab` only; convert `.mcdx` files with `mathcrab convert`.
+- Release binaries are unsigned and have no installers. See
+  [`docs/release.md`](docs/release.md#limitations).
+
+[Unreleased]: https://github.com/LPuehringerStudent/Mathcrab/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/LPuehringerStudent/Mathcrab/releases/tag/v0.1.0
