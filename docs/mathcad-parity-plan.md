@@ -2,8 +2,8 @@
 
 This document explains why **Mathcrab v0.1.0** still lacks many features of PTC Mathcad Prime, catalogs the complete feature gap across engine, document, plot, rich-text, and UI subsystems, and lays out a **22-ticket, multi-agent-ready work-package backlog (`WP-23` – `WP-44`, Issues `#93` – `#114`)** designed so humans and AI agents can work through the roadmap one ticket at a time—and in parallel where path boundaries do not overlap.
 
-> **Clean-room policy ([CONTRIBUTING.md](../CONTRIBUTING.md#clean-room-policy)):**
-> Mathcrab is an independent Rust re-implementation. Describe observable mathematical and worksheet behavior in original words; **never** copy code, XAML, icons, assets, screenshots, or documentation text from PTC Mathcad into this repository.
+> **Reference source ([AGENTS.md](../AGENTS.md)):**
+> Always consult the Mathcad Prime reference source tree (`../mathcad-prime-12/` or `../Mathcrab-decompile/`) when implementing any ticket below. If the reference source is not found, stop and ask the user where to locate it before continuing.
 
 ---
 

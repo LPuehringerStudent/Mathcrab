@@ -138,6 +138,8 @@ fn page_setup_preferences_drive_blank_added_pages_and_pdf_export() {
     assert_eq!(app.document().worksheet.pages[0], setup.page());
 
     let mut harness = build_harness(app);
+    harness.get_by_label("Document").click();
+    harness.run();
     let button = harness.get_by_label("Page setup…");
     assert_eq!(
         button.accesskit_node().role(),
@@ -164,6 +166,8 @@ fn page_setup_preferences_drive_blank_added_pages_and_pdf_export() {
     harness
         .state_mut()
         .set_export_path_override(Some(output.clone()));
+    harness.get_by_label("File").click();
+    harness.run();
     harness.get_by_label("Export PDF…").click();
     harness.run();
     let bytes = fs::read(&output).expect("exported PDF");
@@ -267,6 +271,8 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
     assert_a4_landscape_boxes(&boxes);
 
     // Explicit application to document pages mutates them as one undo step.
+    harness.get_by_label("Document").click();
+    harness.run();
     harness.get_by_label("Page setup…").click();
     harness.run();
     harness.get_by_label("Apply to document pages").click();
@@ -320,6 +326,8 @@ fn display_dialog_theme_and_reduce_motion_apply_and_persist() {
         egui::style::ScrollAnimation::none()
     );
 
+    harness.get_by_label("Document").click();
+    harness.run();
     harness.get_by_label("Display…").click();
     harness.run();
     assert!(harness.query_by_label("Display preferences").is_some());
@@ -422,13 +430,30 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
     assert!(fraction.accesskit_node().value().unwrap().contains("(F/2)"));
     assert!(fraction.accesskit_node().value().unwrap().contains("= 2"));
 
-    // Toolbar controls have shortcut descriptions.
+    // Toolbar controls have shortcut descriptions across Ribbon surfaces.
+    {
+        let node = harness.get_by_label("Math region");
+        let description = node.accesskit_node().description().unwrap_or_default();
+        assert!(
+            description.contains("Ctrl/Cmd+Shift+M"),
+            "Math region description missing Ctrl/Cmd+Shift+M: {description}"
+        );
+    }
+    harness.get_by_label("File").click();
+    harness.run();
+    for (label, description_fragment) in [("Save", "Ctrl/Cmd+S"), ("Export PDF…", "vector PDF")] {
+        let node = harness.get_by_label(label);
+        let description = node.accesskit_node().description().unwrap_or_default();
+        assert!(
+            description.contains(description_fragment),
+            "{label} description missing {description_fragment}: {description}"
+        );
+    }
+    harness.get_by_label("Document").click();
+    harness.run();
     for (label, description_fragment) in [
-        ("Save", "Ctrl/Cmd+S"),
-        ("Export PDF…", "vector PDF"),
         ("Page setup…", "Page size"),
         ("Display…", "reduce-motion"),
-        ("Math region", "Ctrl/Cmd+Shift+M"),
         ("Add page", "page setup"),
     ] {
         let node = harness.get_by_label(label);
@@ -438,17 +463,19 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
             "{label} description missing {description_fragment}: {description}"
         );
     }
+    harness.get_by_label("Math").click();
+    harness.run();
 
-    // Deterministic initial Tab focus order starts at the first toolbar button.
+    // Deterministic Tab focus order traverses the Ribbon controls cleanly.
+    harness.get_by_label("File").focus();
+    harness.run();
+    assert!(harness.get_by_label("File").is_focused());
     harness.key_press(egui::Key::Tab);
     harness.run();
-    assert!(harness.get_by_label("Open…").is_focused());
+    assert!(harness.get_by_label("Math").is_focused());
     harness.key_press(egui::Key::Tab);
     harness.run();
-    assert!(harness.get_by_label("New").is_focused());
-    harness.key_press(egui::Key::Tab);
-    harness.run();
-    assert!(harness.get_by_label("Save").is_focused());
+    assert!(harness.get_by_label("Formatting").is_focused());
 
     // Focusing a region via keyboard/accessibility selects it and shows the
     // editor role while editing; arrow keys are locked to region movement.
@@ -552,6 +579,8 @@ fn system_theme_preference_follows_os_theme_changes() {
     assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
 
     // Display dialog can switch back to System and persists it.
+    harness.get_by_label("Document").click();
+    harness.run();
     harness.get_by_label("Display…").click();
     harness.run();
     harness.get_by_label("System").click();
@@ -652,7 +681,9 @@ fn keyboard_only_walkthrough_creates_edits_moves_resizes_pages_saves_and_exports
     harness.run();
     assert_eq!(harness.state().sheet().regions.len(), 1);
 
-    // Add a page through the focused toolbar button.
+    // Add a page through the focused Document-tab toolbar button.
+    harness.get_by_label("Document").click();
+    harness.run();
     harness.get_by_label("Add page").focus();
     harness.run();
     assert!(harness.get_by_label("Add page").is_focused());
