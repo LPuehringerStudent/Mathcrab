@@ -980,8 +980,10 @@ impl Generator {
                 }
             }
             1 => {
-                let rows = 2 + self.rng.below(2) as usize;
-                let cols = 1 + self.rng.below(2) as usize;
+                let budget = self.config.max_items.max(2);
+                let rows = 2 + self.rng.below((budget - 1).min(2) as u64) as usize;
+                let max_cols = (budget / rows).clamp(1, 2);
+                let cols = 1 + self.rng.below(max_cols as u64) as usize;
                 let mut data = Vec::with_capacity(rows * cols);
                 for _ in 0..rows * cols {
                     data.push(self.real_literal_value(true));
@@ -1026,7 +1028,7 @@ impl Generator {
                 }
                 call("dot", vec![Expr::Vector(lhs), Expr::Vector(rhs)])
             }
-            5 => {
+            5 if self.config.max_items >= 3 => {
                 let mut lhs = Vec::with_capacity(3);
                 let mut rhs = Vec::with_capacity(3);
                 for _ in 0..3 {
@@ -1034,6 +1036,16 @@ impl Generator {
                     rhs.push(self.real_expr_inner(child_depth));
                 }
                 call("cross", vec![Expr::Vector(lhs), Expr::Vector(rhs)])
+            }
+            5 => {
+                let len = 1 + self.rng.below(self.config.max_items as u64) as usize;
+                let mut lhs = Vec::with_capacity(len);
+                let mut rhs = Vec::with_capacity(len);
+                for _ in 0..len {
+                    lhs.push(self.real_expr_inner(child_depth));
+                    rhs.push(self.real_expr_inner(child_depth));
+                }
+                call("dot", vec![Expr::Vector(lhs), Expr::Vector(rhs)])
             }
             6 => call("values", vec![self.range_expr_value()]),
             _ => {
@@ -1278,11 +1290,11 @@ impl Generator {
             16 => {
                 let serial = self.next_serial();
                 let name = format!("vec{serial}");
-                let items = vec![
-                    self.real_literal_value(true),
-                    self.real_literal_value(true),
-                    self.real_literal_value(true),
-                ];
+                let len = self.config.max_items.min(3);
+                let mut items = Vec::with_capacity(len);
+                for _ in 0..len {
+                    items.push(self.real_literal_value(true));
+                }
                 out.push(Statement::Define {
                     name: name.clone(),
                     expr: Expr::Vector(items),
@@ -1295,23 +1307,20 @@ impl Generator {
             17 => {
                 let serial = self.next_serial();
                 let name = format!("mat{serial}");
-                let data = vec![
-                    self.real_literal_value(true),
-                    self.real_literal_value(true),
-                    self.real_literal_value(true),
-                    self.real_literal_value(true),
-                ];
+                let budget = self.config.max_items.max(2);
+                let rows = 2;
+                let cols = (budget / rows).clamp(1, 2);
+                let mut data = Vec::with_capacity(rows * cols);
+                for _ in 0..rows * cols {
+                    data.push(self.real_literal_value(true));
+                }
                 out.push(Statement::Define {
                     name: name.clone(),
-                    expr: Expr::Matrix {
-                        rows: 2,
-                        cols: 2,
-                        data,
-                    },
+                    expr: Expr::Matrix { rows, cols, data },
                 });
                 out.push(Statement::Evaluate(Expr::Index {
                     target: Box::new(ident(&name)),
-                    indices: vec![Expr::Number(0.0), Expr::Number(1.0)],
+                    indices: vec![Expr::Number(0.0), Expr::Number((cols - 1) as f64)],
                 }));
             }
             18 => {
@@ -1332,13 +1341,11 @@ impl Generator {
             19 => {
                 let serial = self.next_serial();
                 let name = format!("dv{serial}");
+                let len = self.config.max_items.min(3);
+                let items = (1..=len).map(|value| Expr::Number(value as f64)).collect();
                 out.push(Statement::Define {
                     name: name.clone(),
-                    expr: Expr::Vector(vec![
-                        Expr::Number(1.0),
-                        Expr::Number(2.0),
-                        Expr::Number(3.0),
-                    ]),
+                    expr: Expr::Vector(items),
                 });
                 out.push(Statement::Evaluate(call(
                     "dot",
@@ -1734,5 +1741,111 @@ mod tests {
         assert_eq!(config.max_pages, 1);
         assert_eq!(config.max_range_len, 1);
         assert_eq!(config.max_string_chars, 1);
+    }
+
+    fn assert_expr_respects_max_items(expr: &Expr, max_items: usize, context: &str) {
+        match expr {
+            Expr::Vector(items) => {
+                assert!(
+                    items.len() <= max_items,
+                    "{context}: vector len {} > max_items {max_items}: {expr:?}",
+                    items.len()
+                );
+                for item in items {
+                    assert_expr_respects_max_items(item, max_items, context);
+                }
+            }
+            Expr::Matrix { rows, cols, data } => {
+                let budget = max_items.max(2);
+                assert!(
+                    data.len() <= budget,
+                    "{context}: matrix {rows}x{cols} len {} > budget {budget}: {expr:?}",
+                    data.len()
+                );
+                assert_eq!(data.len(), rows * cols);
+                for item in data {
+                    assert_expr_respects_max_items(item, max_items, context);
+                }
+            }
+            Expr::Neg(inner) | Expr::Not(inner) => {
+                assert_expr_respects_max_items(inner, max_items, context);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    assert_expr_respects_max_items(arg, max_items, context);
+                }
+            }
+            Expr::Binary { lhs, rhs, .. }
+            | Expr::Compare { lhs, rhs, .. }
+            | Expr::Logical { lhs, rhs, .. } => {
+                assert_expr_respects_max_items(lhs, max_items, context);
+                assert_expr_respects_max_items(rhs, max_items, context);
+            }
+            Expr::Range { start, next, end } => {
+                assert_expr_respects_max_items(start, max_items, context);
+                if let Some(next) = next {
+                    assert_expr_respects_max_items(next, max_items, context);
+                }
+                assert_expr_respects_max_items(end, max_items, context);
+            }
+            Expr::Index { target, indices } => {
+                assert_expr_respects_max_items(target, max_items, context);
+                for index in indices {
+                    assert_expr_respects_max_items(index, max_items, context);
+                }
+            }
+            Expr::Number(_)
+            | Expr::Bool(_)
+            | Expr::String(_)
+            | Expr::AffineQuantity { .. }
+            | Expr::Ident(_) => {}
+        }
+    }
+
+    #[test]
+    fn generators_enforce_max_items_in_index_builtins_and_scripts() {
+        for raw_max_items in [0_usize, 1, 2, 4] {
+            let raw = GenConfig {
+                max_items: raw_max_items,
+                ..GenConfig::default()
+            };
+            let max_items = raw.normalized().max_items;
+            for seed in 0_u64..48 {
+                let mut generator = Generator::new(seed, raw);
+                let index = generator.index_expr();
+                assert_expr_respects_max_items(
+                    &index,
+                    max_items,
+                    &format!("seed={seed} raw_max_items={raw_max_items} index_expr"),
+                );
+                let builtin = generator.array_builtin_expr();
+                assert_expr_respects_max_items(
+                    &builtin,
+                    max_items,
+                    &format!("seed={seed} raw_max_items={raw_max_items} array_builtin_expr"),
+                );
+                let script = generator.source();
+                for (line_idx, line) in script
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .enumerate()
+                {
+                    let stmt = mathcrab_parser::parse_statement(line).unwrap();
+                    let expr = match &stmt {
+                        Statement::Define { expr, .. } => expr,
+                        Statement::DefineFunction { body, .. } => body,
+                        Statement::Evaluate(expr) => expr,
+                    };
+                    assert_expr_respects_max_items(
+                        expr,
+                        max_items,
+                        &format!(
+                            "seed={seed} raw_max_items={raw_max_items} script line {}",
+                            line_idx + 1
+                        ),
+                    );
+                }
+            }
+        }
     }
 }
