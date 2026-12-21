@@ -496,6 +496,14 @@ impl Number {
         }
     }
 
+    /// Real/complex cube root; real inputs take the real cube root.
+    pub fn cbrt(self) -> Result<Self, ValueError> {
+        match self {
+            Self::Real(x) => Self::real(x.cbrt()),
+            Self::Complex(c) => Self::from_complex(complex_power(c, Complex::new(1.0 / 3.0, 0.0))?),
+        }
+    }
+
     /// Principal natural logarithm (`ln(0)` is an error).
     pub fn ln(self) -> Result<Self, ValueError> {
         match self {
