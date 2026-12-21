@@ -234,6 +234,49 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
                 }
                 stack.push(target);
             }
+            Expr::Derivative { var, order, body }
+            | Expr::PartialDerivative { var, order, body } => {
+                references.push(SymbolRef {
+                    name: var.clone(),
+                    kind: SymbolKind::Variable,
+                });
+                if let Some(ord) = order {
+                    stack.push(ord);
+                }
+                stack.push(body);
+            }
+            Expr::Integral {
+                lower, upper, body, ..
+            } => {
+                stack.push(body);
+                stack.push(upper);
+                stack.push(lower);
+            }
+            Expr::Summation { bounds, body, .. } | Expr::Product { bounds, body, .. } => {
+                stack.push(body);
+                match bounds {
+                    mathcrab_core::IterationBounds::Bounds { lower, upper } => {
+                        stack.push(upper);
+                        stack.push(lower);
+                    }
+                    mathcrab_core::IterationBounds::Range(range) => {
+                        stack.push(range);
+                    }
+                }
+            }
+            Expr::Gradient { vars, body } => {
+                for var in vars {
+                    references.push(SymbolRef {
+                        name: var.clone(),
+                        kind: SymbolKind::Variable,
+                    });
+                }
+                stack.push(body);
+            }
+            Expr::Limit { target, body, .. } => {
+                stack.push(body);
+                stack.push(target);
+            }
         }
     }
     references
@@ -241,7 +284,10 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
 
 /// True for names treated as constants or units when unbound.
 pub fn is_builtin_constant_or_unit(name: &str) -> bool {
-    matches!(name, "pi" | "π" | "e" | "i" | "j") || lookup_unit_info(name).is_some()
+    matches!(
+        name,
+        "pi" | "π" | "e" | "i" | "j" | "∞" | "infinity" | "ORIGIN" | "TOL"
+    ) || lookup_unit_info(name).is_some()
 }
 
 /// True for builtin callable names when not shadowed by a user binding.
@@ -258,6 +304,17 @@ pub fn is_builtin_function(name: &str) -> bool {
             | "sinh"
             | "cosh"
             | "tanh"
+            | "deriv"
+            | "pderiv"
+            | "derivative"
+            | "integral"
+            | "integrate"
+            | "romberg"
+            | "limit"
+            | "limitleft"
+            | "limitright"
+            | "gradient"
+            | "grad"
             | "asinh"
             | "acosh"
             | "atanh"
