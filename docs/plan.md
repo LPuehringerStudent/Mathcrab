@@ -6,11 +6,10 @@ path ownership boundary**, **dependencies**, and **acceptance criteria**. The go
 let several agents/humans work in parallel on isolated git worktrees without overlapping
 edits or merge conflicts.
 
-Read [`CONTRIBUTING.md`](../CONTRIBUTING.md), [`docs/architecture.md`](architecture.md)
-and the relevant RFCs in `docs/rfcs/` before claiming work. The decompiled Mathcad
-reference notes live in the private sibling repo (`Mathcrab-decompile/notes/` and
-`Mathcrab-decompile/native/`); use them for behaviour, never copy proprietary code or
-assets into this repository.
+Read [`AGENTS.md`](../AGENTS.md), [`CONTRIBUTING.md`](../CONTRIBUTING.md), [`docs/architecture.md`](architecture.md)
+and the relevant RFCs in `docs/rfcs/` before claiming work. Always consult the Mathcad
+reference source tree (e.g. `../mathcad-prime-12/` or `../Mathcrab-decompile/`); if it is
+not found, stop and ask the user where to locate it before proceeding.
 
 ## 1. Ground rules for parallel work
 
@@ -46,8 +45,8 @@ assets into this repository.
    The coordinator merges and updates roadmap/changelog/shared docs where needed.
 7. **No `unsafe`** (`unsafe_code = "forbid"` in workspace lints), public items documented,
    new dependencies justified in the PR body (few, well-maintained, minimal features).
-8. **Tests are part of the build.** Every behaviour change adds/updates tests; use
-   synthetic fixtures in-repo, never proprietary `.mcdx` worksheets or assets.
+8. **Tests are part of the build.** Every behaviour change adds/updates tests; keep test
+   fixtures self-contained and reproducible in-repo.
 9. **Toolchain/dependency policy:** the workspace tracks latest stable Rust (`rust-toolchain.toml` = `stable`) and prefers the **latest compatible crate versions** even when they raise MSRV. Workspace MSRV is currently **1.96** (required by the RFC 0003 GUI/text stack: egui 0.38 needs 1.95; parley/fontique 0.14 needs 1.96); bump it only when a chosen dependency requires it and record the reason in the PR. Keep `Cargo.lock` committed and review dependency additions.
 10. **Shared/coordinator files** — do not edit unless your issue explicitly lists them:
    `Cargo.toml` (workspace root), `Cargo.lock`, `README.md`, `CONTRIBUTING.md`,
@@ -123,7 +122,7 @@ source of truth for status/claims; this section is the overview and ordering.
   tests. Coordinates from region `top`/`left`. Unsupported nodes return explicit error.
 - **Owned paths:** `crates/mathcrab-document/**` (incl. crate `Cargo.toml` and tests).
 - **Acceptance:** synthetic archive tests, error cases, CI green; PR lists supported nodes
-  and limitations. No proprietary `.mcdx` committed.
+  and limitations. Keep test archives self-contained.
 
 ### WP-04 — Typesetting box-layout engine (#6) — backlog (needs WP-01)
 - **Deliverable:** structured layout tree (`Box`, `Row`, `Fraction`, scripts, radical,
