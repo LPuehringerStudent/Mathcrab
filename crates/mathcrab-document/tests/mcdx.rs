@@ -110,7 +110,7 @@ fn parses_math_positions_and_statements() {
     assert_eq!(worksheet.regions().len(), 4);
 
     let region = &worksheet.regions()[0];
-    assert_eq!(region.pos, Position { x: 36.0, y: 72.0 });
+    assert_eq!(region.pos, Position { x: 27.0, y: 54.0 });
     assert_eq!(
         region.kind,
         RegionKind::Math(Statement::Define {
@@ -128,7 +128,7 @@ fn parses_math_positions_and_statements() {
     );
 
     let region = &worksheet.regions()[1];
-    assert_eq!(region.pos, Position { x: 10.0, y: 150.0 });
+    assert_eq!(region.pos, Position { x: 7.5, y: 112.5 });
     assert_eq!(
         region.kind,
         RegionKind::Math(Statement::Define {
@@ -142,7 +142,13 @@ fn parses_math_positions_and_statements() {
     );
 
     let region = &worksheet.regions()[2];
-    assert_eq!(region.pos, Position { x: 12.25, y: 200.5 });
+    assert_eq!(
+        region.pos,
+        Position {
+            x: 9.1875,
+            y: 150.375
+        }
+    );
     assert_eq!(
         region.kind,
         RegionKind::Math(Statement::Evaluate(Expr::Binary {
@@ -157,7 +163,7 @@ fn parses_math_positions_and_statements() {
     );
 
     let region = &worksheet.regions()[3];
-    assert_eq!(region.pos, Position { x: 0.0, y: 250.0 });
+    assert_eq!(region.pos, Position { x: 0.0, y: 187.5 });
     assert_eq!(
         region.kind,
         RegionKind::Math(Statement::Evaluate(Expr::Call {
@@ -199,12 +205,12 @@ fn extracts_inline_text_and_handles_external_package_as_empty() {
 
     let worksheet = read_mcdx_bytes(&mcdx_with_xml(&xml)).unwrap();
     assert_eq!(worksheet.regions().len(), 2);
-    assert_eq!(worksheet.regions()[0].pos, Position { x: 20.0, y: 10.0 });
+    assert_eq!(worksheet.regions()[0].pos, Position { x: 15.0, y: 7.5 });
     assert_eq!(
         worksheet.regions()[0].kind,
         RegionKind::Text("Hello world\nSecond\nline".to_string())
     );
-    assert_eq!(worksheet.regions()[1].pos, Position { x: 40.0, y: 30.0 });
+    assert_eq!(worksheet.regions()[1].pos, Position { x: 30.0, y: 22.5 });
     assert_eq!(worksheet.regions()[1].kind, RegionKind::Text(String::new()));
 }
 
@@ -239,7 +245,7 @@ fn flattens_nested_regions_in_text_recursively() {
         worksheet.regions()[0].kind,
         RegionKind::Text("before".into())
     );
-    assert_eq!(worksheet.regions()[1].pos, Position { x: 66.0, y: 55.0 });
+    assert_eq!(worksheet.regions()[1].pos, Position { x: 49.5, y: 41.25 });
     assert_eq!(
         worksheet.regions()[1].kind,
         RegionKind::Math(Statement::Evaluate(Expr::Binary {
@@ -325,7 +331,7 @@ fn reads_from_path_and_generic_reader_with_leading_slash_part_name() {
 
     let from_bytes = read_mcdx_bytes(&archive).unwrap();
     assert_eq!(from_bytes.regions().len(), 1);
-    assert_eq!(from_bytes.regions()[0].pos, Position { x: 34.0, y: 12.0 });
+    assert_eq!(from_bytes.regions()[0].pos, Position { x: 25.5, y: 9.0 });
     assert_eq!(
         from_bytes.regions()[0].kind,
         RegionKind::Math(Statement::Evaluate(Expr::Number(2.5)))

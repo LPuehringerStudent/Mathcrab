@@ -17,14 +17,14 @@ use crate::recalc::{IncrementalEngine, RegionState};
 use crate::render_bridge::{Point, Rect};
 use crate::session::EditorSession;
 
-/// Minimum supported zoom factor (25%).
-pub const MIN_ZOOM: f32 = 0.25;
+/// Minimum supported zoom factor (12.5%, matching Mathcad Prime's zoom floor).
+pub const MIN_ZOOM: f32 = 0.125;
 
-/// Maximum supported zoom factor (400%).
-pub const MAX_ZOOM: f32 = 4.0;
+/// Maximum supported zoom factor (800%, matching Mathcad Prime's zoom ceiling).
+pub const MAX_ZOOM: f32 = 8.0;
 
-/// Default zoom factor.
-pub const DEFAULT_ZOOM: f32 = 1.0;
+/// Default zoom factor (130%, matching Mathcad Prime's default zoom).
+pub const DEFAULT_ZOOM: f32 = 1.3;
 
 /// Default initial pan offset in logical points.
 pub const DEFAULT_PAN: Point = Point { x: 40.0, y: 40.0 };
@@ -209,7 +209,7 @@ impl ViewState {
         self.pan
     }
 
-    /// Replace the zoom factor, clamped to 25%..=400%.
+    /// Replace the zoom factor, clamped to 12.5%..=800%.
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = clamp_zoom(zoom);
     }
@@ -474,7 +474,8 @@ mod tests {
     fn center_horizontally_centers_when_fitting_and_preserves_pan_when_wider() {
         let mut view = ViewState::default();
         view.center_horizontally(1280.0, 612.0);
-        assert!((view.pan().x - 334.0).abs() < 1e-4);
+        let expected = (1280.0 - 612.0 * DEFAULT_ZOOM) / 2.0;
+        assert!((view.pan().x - expected).abs() < 1e-4);
         assert_eq!(view.pan().y, DEFAULT_PAN.y);
 
         // When zoomed in wider than viewport, manual pan.x is preserved.

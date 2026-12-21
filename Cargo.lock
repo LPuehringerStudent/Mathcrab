@@ -1920,6 +1920,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathcrab-symbolic"
+version = "0.1.0"
+dependencies = [
+ "mathcrab-units",
+]
+
+[[package]]
 name = "mathcrab-testkit"
 version = "0.1.0"
 dependencies = [

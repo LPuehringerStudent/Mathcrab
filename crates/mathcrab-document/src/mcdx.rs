@@ -8,16 +8,23 @@
 //!
 //! # Supported content
 //!
-//! - Math regions containing the `math50` subset: `real`, `id`, `apply`
-//!   (`plus`, `minus`, `mult`, `div`, `pow`, `neg`, `sqrt`, `absval`), `define`,
-//!   and `eval` (the wrapped expression is returned as an evaluation).
+//! - Math regions containing the `math50` subset: `real`, `id`, `parens`,
+//!   `apply` (`plus`, `minus`, `mult`, `div`, `pow`, `neg`, `sqrt`, `absval`,
+//!   and function application where the callee is an `id`), `define`
+//!   (variable and simple identifier-parameter function definitions), and
+//!   `eval` (the wrapped expression is returned as an evaluation).
 //! - Text regions: plain text is extracted from an inline XAML
-//!   `FlowDocument`/`Run` tree. Text backed only by an external
-//!   `*.XamlPackage` part (referenced through `item-idref`) is imported as an
-//!   empty string; the XAML package is not decoded.
+//!   `FlowDocument`/`Run` tree. When `item-idref` resolves through
+//!   `mathcad/_rels/worksheet.xml.rels` to a `*.XamlPackage` part, text is
+//!   extracted from its `Xaml/Document.xaml` member (WPF XAML package). A
+//!   missing relationship or part falls back to inline text or `""`.
 //! - Nested `<regions>` elements, such as math regions embedded inside a text
-//!   region, are flattened recursively. Region `left`/`top` attributes become
-//!   [`Position`] coordinates in points; missing coordinates default to `0`.
+//!   region, are flattened recursively. Mathcad stores region geometry in
+//!   WPF device-independent pixels (96 per inch); `left`, `top`, `width`, and
+//!   `height` are converted to document points (72 per inch) with the same
+//!   `72/96` factor as `WpfUtils.DipsToPoints`. Missing coordinates default to
+//!   `0`; when both explicit `width` and `height` are present and positive
+//!   they become the region's optional [`crate::Size`].
 //!
 //! Unsupported math elements (for example `matrix`, `symEval`, or operators
 //! outside the subset above) produce [`McdxError::Unsupported`] with the
@@ -35,6 +42,7 @@
 //! # }
 //! ```
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek};
@@ -44,13 +52,27 @@ use mathcrab_core::{BinOp, Expr, Statement};
 use roxmltree::{Document, Node};
 use zip::ZipArchive;
 
-use crate::{Position, RegionKind, Worksheet};
+use crate::{Position, RegionKind, Size, Worksheet};
 
 /// OPC part holding the worksheet XML inside an `.mcdx` package.
 const WORKSHEET_PART: &str = "mathcad/worksheet.xml";
 
 /// Upper bound on decompressed worksheet XML accepted from an archive.
 const MAX_WORKSHEET_XML_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Upper bound on a decompressed `*.XamlPackage` part.
+const MAX_FLOW_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Upper bound on decompressed `Xaml/Document.xaml` inside a XAML package.
+const MAX_FLOW_DOCUMENT_XAML_BYTES: u64 = 64 * 1024 * 1024;
+
+/// OPC relationship part for the worksheet part (`mathcad/worksheet.xml`).
+const WORKSHEET_RELS_PART: &str = "mathcad/_rels/worksheet.xml.rels";
+
+/// Mathcad page geometry is stored in WPF device-independent pixels
+/// (96 per inch); worksheet positions use document points (72 per inch).
+/// Reference: `Ptc.Wpf.WpfUtils.DipsToPoints` (`dips / 96 * 72`).
+const POINTS_PER_DIP: f32 = 72.0 / 96.0;
 
 /// Maximum nesting depth of `<regions>` containers.
 const MAX_REGION_DEPTH: usize = 64;
@@ -136,48 +158,227 @@ pub fn read_mcdx_path(path: impl AsRef<Path>) -> Result<Worksheet, McdxError> {
 /// Read a `.mcdx` worksheet from any seekable reader.
 pub fn read_mcdx_reader<R: Read + Seek>(reader: R) -> Result<Worksheet, McdxError> {
     let mut archive = ZipArchive::new(reader).map_err(McdxError::Zip)?;
+    let part_name = find_worksheet_part(&archive)?;
+    let xml = read_worksheet_xml(&mut archive, &part_name)?;
+    let mut parts = McdxParts::new(&mut archive)?;
+    parse_worksheet_xml(&xml, &mut parts)
+}
 
-    let part_name = {
-        let mut found = None;
-        for name in archive.file_names().flatten() {
-            if normalize_part_name(&name) == WORKSHEET_PART {
-                found = Some(name.into_owned());
-                break;
-            }
+fn find_worksheet_part<R: Read + Seek>(archive: &ZipArchive<R>) -> Result<String, McdxError> {
+    let mut found = None;
+    for name in archive.file_names().flatten() {
+        if normalize_part_name(&name) == WORKSHEET_PART {
+            found = Some(name.into_owned());
+            break;
         }
-        found.ok_or_else(|| McdxError::MissingPart(WORKSHEET_PART.to_string()))?
-    };
+    }
+    found.ok_or_else(|| McdxError::MissingPart(WORKSHEET_PART.to_string()))
+}
 
-    let xml = {
-        let file = archive.by_name(&part_name).map_err(McdxError::Zip)?;
-        if file.size() > MAX_WORKSHEET_XML_BYTES {
-            return Err(McdxError::Invalid(format!(
-                "{WORKSHEET_PART} exceeds {MAX_WORKSHEET_XML_BYTES} bytes"
-            )));
-        }
-
-        let mut bytes = Vec::new();
-        file.take(MAX_WORKSHEET_XML_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(McdxError::Io)?;
-        if bytes.len() as u64 > MAX_WORKSHEET_XML_BYTES {
-            return Err(McdxError::Invalid(format!(
-                "{WORKSHEET_PART} exceeds {MAX_WORKSHEET_XML_BYTES} bytes"
-            )));
-        }
-        String::from_utf8(bytes).map_err(|error| {
-            McdxError::Invalid(format!("{WORKSHEET_PART} is not valid UTF-8: {error}"))
-        })?
-    };
-
-    parse_worksheet_xml(&xml)
+fn read_worksheet_xml<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    part_name: &str,
+) -> Result<String, McdxError> {
+    let bytes = read_bounded_entry(archive, part_name, MAX_WORKSHEET_XML_BYTES, WORKSHEET_PART)?
+        .ok_or_else(|| McdxError::MissingPart(WORKSHEET_PART.to_string()))?;
+    String::from_utf8(bytes).map_err(|error| {
+        McdxError::Invalid(format!("{WORKSHEET_PART} is not valid UTF-8: {error}"))
+    })
 }
 
 fn normalize_part_name(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
-fn parse_worksheet_xml(xml: &str) -> Result<Worksheet, McdxError> {
+fn read_bounded_entry<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    actual_name: &str,
+    limit: u64,
+    label: &str,
+) -> Result<Option<Vec<u8>>, McdxError> {
+    let file = archive.by_name(actual_name).map_err(McdxError::Zip)?;
+    if file.size() > limit {
+        return Err(McdxError::Invalid(format!("{label} exceeds {limit} bytes")));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(McdxError::Io)?;
+    if bytes.len() as u64 > limit {
+        return Err(McdxError::Invalid(format!("{label} exceeds {limit} bytes")));
+    }
+    Ok(Some(bytes))
+}
+
+/// Archive access needed while flattening regions (external XAML packages).
+struct McdxParts<'a, R: Read + Seek> {
+    archive: &'a mut ZipArchive<R>,
+    entries: HashMap<String, String>,
+    flow_relationships: HashMap<String, String>,
+}
+
+impl<'a, R: Read + Seek> McdxParts<'a, R> {
+    fn new(archive: &'a mut ZipArchive<R>) -> Result<Self, McdxError> {
+        let mut entries = HashMap::new();
+        for name in archive.file_names().flatten() {
+            entries
+                .entry(normalize_part_name(&name))
+                .or_insert_with(|| name.into_owned());
+        }
+        let rels_name = normalize_part_name(WORKSHEET_RELS_PART);
+        let flow_relationships = match entries.get(&rels_name).cloned() {
+            Some(actual) => {
+                let bytes = read_bounded_entry(
+                    archive,
+                    &actual,
+                    MAX_FLOW_DOCUMENT_BYTES,
+                    WORKSHEET_RELS_PART,
+                )?
+                .unwrap_or_default();
+                parse_flow_relationships(&bytes)?
+            }
+            None => HashMap::new(),
+        };
+        Ok(Self {
+            archive,
+            entries,
+            flow_relationships,
+        })
+    }
+
+    fn read_part(&mut self, normalized: &str, limit: u64) -> Result<Option<Vec<u8>>, McdxError> {
+        let Some(actual) = self.entries.get(normalized).cloned() else {
+            return Ok(None);
+        };
+        read_bounded_entry(self.archive, &actual, limit, normalized)
+    }
+
+    fn flow_document_text(&mut self, item_idref: &str) -> Result<Option<String>, McdxError> {
+        let Some(target) = self.flow_relationships.get(item_idref).cloned() else {
+            return Ok(None);
+        };
+        let bytes = self
+            .read_part(&target, MAX_FLOW_DOCUMENT_BYTES)?
+            .ok_or_else(|| {
+                McdxError::Invalid(format!(
+                    "flowDocument relationship '{item_idref}' targets missing part '{target}'"
+                ))
+            })?;
+        extract_xaml_package_text(&bytes, &target).map(Some)
+    }
+}
+
+fn parse_flow_relationships(bytes: &[u8]) -> Result<HashMap<String, String>, McdxError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        McdxError::Invalid(format!("{WORKSHEET_RELS_PART} is not valid UTF-8: {error}"))
+    })?;
+    let document = Document::parse(text).map_err(McdxError::Xml)?;
+    let root = document.root_element();
+    if local_name(root) != "Relationships" {
+        return Err(McdxError::Invalid(format!(
+            "expected <Relationships> in {WORKSHEET_RELS_PART}, found <{}>",
+            local_name(root)
+        )));
+    }
+    let mut relationships = HashMap::new();
+    for child in root.children().filter(Node::is_element) {
+        if local_name(child) != "Relationship" {
+            continue;
+        }
+        if attr_local(child, "TargetMode").is_some_and(|mode| mode.eq_ignore_ascii_case("external"))
+        {
+            continue;
+        }
+        let (Some(id), Some(target)) = (attr_local(child, "Id"), attr_local(child, "Target"))
+        else {
+            continue;
+        };
+        if let Some(resolved) = resolve_relationship_target(target) {
+            relationships.insert(id.to_string(), resolved);
+        }
+    }
+    Ok(relationships)
+}
+
+fn resolve_relationship_target(target: &str) -> Option<String> {
+    let normalized = target.replace('\\', "/");
+    let raw = if let Some(rest) = normalized.strip_prefix('/') {
+        rest.to_string()
+    } else {
+        format!("mathcad/{normalized}")
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
+fn extract_xaml_package_text(package: &[u8], target: &str) -> Result<String, McdxError> {
+    let mut inner = ZipArchive::new(Cursor::new(package)).map_err(|error| {
+        McdxError::Invalid(format!(
+            "XamlPackage '{target}' is not a valid zip package: {error}"
+        ))
+    })?;
+    let xaml_name = {
+        let mut found = None;
+        for name in inner.file_names().flatten() {
+            if normalize_part_name(&name).eq_ignore_ascii_case("Xaml/Document.xaml") {
+                found = Some(name.into_owned());
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            McdxError::Invalid(format!(
+                "XamlPackage '{target}' is missing Xaml/Document.xaml"
+            ))
+        })?
+    };
+    let bytes = read_bounded_entry(
+        &mut inner,
+        &xaml_name,
+        MAX_FLOW_DOCUMENT_XAML_BYTES,
+        &format!("{target}!{xaml_name}"),
+    )?
+    .unwrap_or_default();
+    let xaml = String::from_utf8(bytes).map_err(|error| {
+        McdxError::Invalid(format!(
+            "XamlPackage '{target}' Xaml/Document.xaml is not valid UTF-8: {error}"
+        ))
+    })?;
+    extract_xaml_document_text(&xaml, target)
+}
+
+fn extract_xaml_document_text(xaml: &str, target: &str) -> Result<String, McdxError> {
+    let document = Document::parse(xaml).map_err(|error| {
+        McdxError::Invalid(format!(
+            "XamlPackage '{target}' Xaml/Document.xaml is not well-formed XML: {error}"
+        ))
+    })?;
+    let root = document.root_element();
+    let mut output = String::new();
+    if local_name(root) == "Run" {
+        collect_run(root, &mut output);
+    } else {
+        collect_flow(root, &mut output);
+    }
+    Ok(output.trim().to_string())
+}
+
+fn parse_worksheet_xml<R: Read + Seek>(
+    xml: &str,
+    parts: &mut McdxParts<'_, R>,
+) -> Result<Worksheet, McdxError> {
     let document = Document::parse(xml).map_err(McdxError::Xml)?;
     let root = document.root_element();
     if local_name(root) != "worksheet" {
@@ -192,7 +393,7 @@ fn parse_worksheet_xml(xml: &str) -> Result<Worksheet, McdxError> {
     for child in root.children() {
         if child.is_element() && local_name(child) == "regions" {
             regions_found = true;
-            flatten_regions(child, &mut worksheet, 0)?;
+            flatten_regions(child, &mut worksheet, parts, 0, None)?;
         }
     }
     if !regions_found {
@@ -213,10 +414,12 @@ fn attr_local<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str>
         .map(|attribute| attribute.value())
 }
 
-fn flatten_regions(
+fn flatten_regions<R: Read + Seek>(
     regions: Node<'_, '_>,
     worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
     depth: usize,
+    parent_position: Option<Position>,
 ) -> Result<(), McdxError> {
     if depth > MAX_REGION_DEPTH {
         return Err(McdxError::Invalid("region nesting is too deep".to_string()));
@@ -231,17 +434,27 @@ fn flatten_regions(
                 local_name(child)
             )));
         }
-        flatten_region(child, worksheet, depth)?;
+        flatten_region(child, worksheet, parts, depth, parent_position)?;
     }
     Ok(())
 }
 
-fn flatten_region(
+fn add_region(worksheet: &mut Worksheet, position: Position, size: Option<Size>, kind: RegionKind) {
+    let id = worksheet.add(position, kind);
+    if let Some(size) = size {
+        worksheet.set_region_size(id, Some(size));
+    }
+}
+
+fn flatten_region<R: Read + Seek>(
     region: Node<'_, '_>,
     worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
     depth: usize,
+    parent_position: Option<Position>,
 ) -> Result<(), McdxError> {
-    let position = parse_position(region)?;
+    let position = parse_position(region, parent_position)?;
+    let size = parse_region_size(region)?;
     let mut saw_content = false;
 
     for child in region.children() {
@@ -252,21 +465,21 @@ fn flatten_region(
             "math" => {
                 saw_content = true;
                 let statement = parse_math_region(child)?;
-                worksheet.add(position, RegionKind::Math(statement));
+                add_region(worksheet, position, size, RegionKind::Math(statement));
             }
             "text" => {
                 saw_content = true;
-                let text = extract_text(child);
-                worksheet.add(position, RegionKind::Text(text));
+                let text = extract_text(child, parts)?;
+                add_region(worksheet, position, size, RegionKind::Text(text));
                 for nested in child.children() {
                     if nested.is_element() && local_name(nested) == "regions" {
-                        flatten_regions(nested, worksheet, depth + 1)?;
+                        flatten_regions(nested, worksheet, parts, depth + 1, Some(position))?;
                     }
                 }
             }
             "regions" => {
                 saw_content = true;
-                flatten_regions(child, worksheet, depth + 1)?;
+                flatten_regions(child, worksheet, parts, depth + 1, Some(position))?;
             }
             "mc14-conversion-loss-annotations" | "metadata" | "indexes" | "rendering" => {}
             other => {
@@ -285,15 +498,35 @@ fn flatten_region(
     Ok(())
 }
 
-fn parse_position(region: Node<'_, '_>) -> Result<Position, McdxError> {
-    let y = parse_coordinate(region, "top")?;
-    let x = parse_coordinate(region, "left")?;
+fn parse_position(
+    region: Node<'_, '_>,
+    parent_position: Option<Position>,
+) -> Result<Position, McdxError> {
+    let fallback = parent_position.unwrap_or(Position { x: 0.0, y: 0.0 });
+    let y = parse_coordinate(region, "top")?.unwrap_or(fallback.y);
+    let x = parse_coordinate(region, "left")?.unwrap_or(fallback.x);
     Ok(Position { x, y })
 }
 
-fn parse_coordinate(node: Node<'_, '_>, attribute: &str) -> Result<f32, McdxError> {
+fn parse_region_size(region: Node<'_, '_>) -> Result<Option<Size>, McdxError> {
+    let width = parse_coordinate(region, "width")?;
+    let height = parse_coordinate(region, "height")?;
+    let (Some(width), Some(height)) = (width, height) else {
+        return Ok(None);
+    };
+    if width <= 0.0 || height <= 0.0 {
+        return Err(McdxError::Invalid(format!(
+            "non-positive region size {width}x{height}"
+        )));
+    }
+    Ok(Some(Size { width, height }))
+}
+
+/// Parse a page geometry attribute expressed in Mathcad DIPs and return it in
+/// document points. Missing attributes return `Ok(None)`.
+fn parse_coordinate(node: Node<'_, '_>, attribute: &str) -> Result<Option<f32>, McdxError> {
     let Some(raw) = attr_local(node, attribute) else {
-        return Ok(0.0);
+        return Ok(None);
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -309,7 +542,13 @@ fn parse_coordinate(node: Node<'_, '_>, attribute: &str) -> Result<f32, McdxErro
             "non-finite {attribute} coordinate '{raw}' on region"
         )));
     }
-    Ok(value)
+    let points = value * POINTS_PER_DIP;
+    if !points.is_finite() {
+        return Err(McdxError::Invalid(format!(
+            "converted {attribute} coordinate '{raw}' on region is not finite"
+        )));
+    }
+    Ok(Some(points))
 }
 
 fn parse_math_region(region: Node<'_, '_>) -> Result<Statement, McdxError> {
@@ -376,16 +615,48 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
         )));
     }
 
-    let name = match local_name(target) {
-        "id" => parse_id(target)?,
-        other => {
-            return Err(McdxError::Unsupported {
-                element: other.to_string(),
-            });
+    match local_name(target) {
+        "id" => {
+            let name = parse_id(target)?;
+            let expr = parse_expr(value, depth + 1)?;
+            Ok(Statement::Define { name, expr })
         }
-    };
-    let expr = parse_expr(value, depth + 1)?;
-    Ok(Statement::Define { name, expr })
+        "apply" => {
+            let mut parts = target.children().filter(|child| child.is_element());
+            let callee = parts.next().ok_or_else(|| {
+                McdxError::Invalid("define target apply has no callee".to_string())
+            })?;
+            if local_name(callee) != "id" {
+                return Err(McdxError::Unsupported {
+                    element: "apply".to_string(),
+                });
+            }
+            let name = parse_id(callee)?;
+            let mut params = Vec::new();
+            for param in parts {
+                if local_name(param) != "id" {
+                    return Err(McdxError::Unsupported {
+                        element: local_name(param).to_string(),
+                    });
+                }
+                let param_name = parse_id(param)?;
+                if params
+                    .iter()
+                    .any(|existing: &String| existing == &param_name)
+                {
+                    return Err(McdxError::Invalid(format!(
+                        "duplicate function parameter '{param_name}' in define"
+                    )));
+                }
+                params.push(param_name);
+            }
+            let body = parse_expr(value, depth + 1)?;
+            Ok(Statement::DefineFunction { name, params, body })
+        }
+        other => Err(McdxError::Unsupported {
+            element: other.to_string(),
+        }),
+    }
 }
 
 fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
@@ -397,11 +668,26 @@ fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     match local_name(node) {
         "real" => parse_real(node),
         "id" => Ok(Expr::Ident(parse_id(node)?)),
+        "parens" => parse_parens(node, depth),
         "apply" => parse_apply(node, depth),
         other => Err(McdxError::Unsupported {
             element: other.to_string(),
         }),
     }
+}
+
+fn parse_parens(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let mut children = node.children().filter(|child| child.is_element());
+    let inner = children
+        .next()
+        .ok_or_else(|| McdxError::Invalid("parens has no expression".to_string()))?;
+    if let Some(extra) = children.next() {
+        return Err(McdxError::Invalid(format!(
+            "unexpected extra <{}> in parens",
+            local_name(extra)
+        )));
+    }
+    parse_expr(inner, depth + 1)
 }
 
 fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
@@ -411,6 +697,15 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         .ok_or_else(|| McdxError::Invalid("apply has no operator".to_string()))?;
     let operator = local_name(operator_node);
     let operands: Vec<Node<'_, '_>> = children.collect();
+
+    if operator == "id" {
+        let name = parse_id(operator_node)?;
+        let mut args = Vec::with_capacity(operands.len());
+        for operand in operands {
+            args.push(parse_expr(operand, depth + 1)?);
+        }
+        return Ok(Expr::Call { name, args });
+    }
 
     match operator {
         "plus" | "minus" | "mult" | "div" | "pow" => {
@@ -455,9 +750,9 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
                 },
             })
         }
-        // Function application has an expression as its first child; this
-        // importer only claims the explicit operator subset above.
-        "real" | "id" | "apply" | "define" | "eval" => Err(McdxError::Unsupported {
+        // Function application whose callee is not a plain identifier has no
+        // direct AST representation; keep it explicit rather than guessing.
+        "real" | "apply" | "define" | "eval" | "parens" => Err(McdxError::Unsupported {
             element: "apply".to_string(),
         }),
         other => Err(McdxError::Unsupported {
@@ -529,7 +824,10 @@ fn element_text(node: Node<'_, '_>) -> String {
     text
 }
 
-fn extract_text(text_region: Node<'_, '_>) -> String {
+fn extract_text<R: Read + Seek>(
+    text_region: Node<'_, '_>,
+    parts: &mut McdxParts<'_, R>,
+) -> Result<String, McdxError> {
     let mut output = String::new();
     for child in text_region.children() {
         if !child.is_element() {
@@ -541,7 +839,14 @@ fn extract_text(text_region: Node<'_, '_>) -> String {
             _ => {}
         }
     }
-    output.trim().to_string()
+    let inline = output.trim().to_string();
+    if let Some(item_idref) = attr_local(text_region, "item-idref")
+        && !item_idref.trim().is_empty()
+        && let Some(text) = parts.flow_document_text(item_idref.trim())?
+    {
+        return Ok(text);
+    }
+    Ok(inline)
 }
 
 fn collect_run(run: Node<'_, '_>, output: &mut String) {
@@ -556,11 +861,23 @@ fn collect_run(run: Node<'_, '_>, output: &mut String) {
 
 fn collect_flow(node: Node<'_, '_>, output: &mut String) {
     for child in node.children() {
-        if child.is_text()
-            && let Some(chunk) = child.text()
-            && !chunk.trim().is_empty()
-        {
-            output.push_str(chunk);
+        if child.is_text() {
+            if let Some(chunk) = child.text() {
+                if chunk.chars().all(char::is_whitespace) {
+                    // Pretty-printed XAML indentation contains line breaks and
+                    // is not content. A horizontal whitespace node between
+                    // runs (for example `<Run>Hello</Run> <Run>world</Run>`)
+                    // is preserved as a single separating space.
+                    if !chunk.contains(['\n', '\r'])
+                        && !output.is_empty()
+                        && !output.chars().last().is_some_and(char::is_whitespace)
+                    {
+                        output.push(' ');
+                    }
+                } else {
+                    output.push_str(chunk);
+                }
+            }
         } else if child.is_element() {
             match local_name(child) {
                 "Run" => collect_run(child, output),

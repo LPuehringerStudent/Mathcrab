@@ -83,9 +83,10 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
-use std::fs::File;
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -334,14 +335,69 @@ pub fn read_mcrab_path(path: impl AsRef<Path>) -> Result<Worksheet, McrabError> 
 
 /// Write a worksheet to a `.mcrab` file as canonical bytes.
 ///
-/// The file is only created/truncated after serialization and validation
-/// succeed. This performs no atomic rename; callers needing atomic replacement
-/// should write a temporary file and rename it.
+/// Serialization and validation complete before any filesystem entry is
+/// created. The bytes are written to a unique temporary file in the target
+/// directory and then renamed over the target, so a failed write or rename
+/// leaves the previous target unchanged and removes the temporary file.
 pub fn write_mcrab_path(path: impl AsRef<Path>, worksheet: &Worksheet) -> Result<(), McrabError> {
+    let path = path.as_ref();
     let bytes = to_mcrab_bytes(worksheet)?;
-    let mut file = File::create(path).map_err(McrabError::Io)?;
-    file.write_all(&bytes).map_err(McrabError::Io)?;
-    file.flush().map_err(McrabError::Io)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        McrabError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "write path has no file name",
+        ))
+    })?;
+
+    let mut last_error = None;
+    for _ in 0..32 {
+        let serial = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = file_name.to_os_string();
+        temp_name.push(format!(".{}.{}.tmp", std::process::id(), serial));
+        let temp_path = parent.join(temp_name);
+        match write_temp_file(&temp_path, &bytes) {
+            Ok(()) => match std::fs::rename(&temp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(McrabError::Io(error));
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(McrabError::Io(error));
+            }
+        }
+    }
+    Err(McrabError::Io(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique temporary file",
+        )
+    })))
+}
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_temp_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    if let Err(error) = file.flush() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
     Ok(())
 }
 

@@ -724,7 +724,7 @@ fn arg_boundaries_end_of_options_and_dash_paths() {
 
     let out = mathcrab_in_dir(temp.path(), &["import", "--", "-in.mcdx"]);
     assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
-    assert_eq!(stdout_text(&out), "region 0 (20, 10) → 9\n");
+    assert_eq!(stdout_text(&out), "region 0 (15, 7.5) → 9\n");
 
     let out = mathcrab_in_dir(
         temp.path(),
@@ -1319,7 +1319,7 @@ fn region_reading_order_multipage_same_y_and_text_skipping() {
     assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
     assert_eq!(
         stdout_text(&out),
-        "region 2 (10, 40) → 5\nregion 0 (80, 40) → 6\n"
+        "region 2 (7.5, 30) → 5\nregion 0 (60, 30) → 6\n"
     );
 }
 
@@ -1391,7 +1391,10 @@ fn region_failure_continuation_in_mcrab_and_mcdx() {
         ),
     );
 
-    for (path, expected_source) in [(&mcrab_path, "mcrab"), (&mcdx_path, "mcdx")] {
+    for (path, expected_source, scale) in [
+        (&mcrab_path, "mcrab", 1.0_f64),
+        (&mcdx_path, "mcdx", 0.75_f64),
+    ] {
         let p_str = utf8_path(path);
 
         // `run` text: outputs BOTH successes on stdout and BOTH errors on stderr.
@@ -1399,14 +1402,20 @@ fn region_failure_continuation_in_mcrab_and_mcdx() {
         assert_eq!(exit_code(&out), 1, "{expected_source} run text");
         assert_eq!(
             stdout_text(&out),
-            format!("region {r0} (0, 10) → 10\nregion {r3} (0, 40) → 15\n"),
+            format!(
+                "region {r0} (0, {}) → 10\nregion {r3} (0, {}) → 15\n",
+                10.0 * scale,
+                40.0 * scale
+            ),
             "{expected_source} run text stdout"
         );
         assert_eq!(
             stderr_text(&out),
             format!(
-                "region {r1} (0, 20): this variable is undefined: nope\n\
-                 region {r4} (0, 50): division by zero\n"
+                "region {r1} (0, {}): this variable is undefined: nope\n\
+                 region {r4} (0, {}): division by zero\n",
+                20.0 * scale,
+                50.0 * scale
             ),
             "{expected_source} run text stderr"
         );
@@ -2159,8 +2168,8 @@ fn hostile_inputs_never_panic_and_return_documented_exit_codes() {
     // Deeply nested XML in `.mcdx` -> exit 4, no panic.
     let deep_xml_expr = format!(
         "{}<ml:real>1</ml:real>{}",
-        "<ml:parens>".repeat(200),
-        "</ml:parens>".repeat(200)
+        "<ml:parens>".repeat(300),
+        "</ml:parens>".repeat(300)
     );
     let deep_mcdx = temp.write(
         "deep.mcdx",
