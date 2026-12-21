@@ -18,3 +18,7 @@ Thumbs.db
 # Proprietary files: never commit PTC Mathcad worksheets you don't have rights to share
 *.mcdx
 *.xmcd
+
+# Blender backups and local tool state
+*.blend1
+.serena/
