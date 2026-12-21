@@ -39,6 +39,11 @@ Related: [RFC 0003](rfcs/0003-gui-toolkit.md) (toolkit, fonts, theming requireme
   Help → About shows the same art with runtime version and licence text.
 - Theme: warm neutral chrome, brand-orange accent for selection, focus, caret and
   links, 6 px widget corners (`apply_display_preferences` / `Palette` in `app.rs`).
+- Worksheet: the layout follows Mathcad Prime but the art is ours. Pages are light
+  paper with a soft shadow and a fine 12 pt grid inside the margins (stronger every
+  inch; Display preferences → "Show page grid"; never exported). Regions have no
+  border until hovered or selected; values sit inline after the expression
+  (`x² = 9`). Clicking empty page space shows a dashed insertion box on the grid.
 - Fonts: Inter Regular for UI chrome; worksheet canvas still uses egui's default face;
   Liberation Sans (Regular/Italic/Bold) for PDF export.
 
@@ -117,10 +122,10 @@ markers, docking-library hint images.
 
 | Item | Mathcrab plan | Status |
 |---|---|---|
-| Colour tokens | Named semantic palette (surface, text, accent, error/warning/ok, selection, region outline) for light + dark, applied through `egui::Visuals` instead of scattered `Color32` literals | ◐ (`Palette` gained chrome/accent tokens; literals still live in `app.rs`) |
+| Colour tokens | Named semantic palette (surface, text, accent, error/warning/ok, selection, region outline) for light + dark, applied through `egui::Visuals` instead of scattered `Color32` literals | ◐ (`Palette` gained chrome/accent, page-shadow and grid tokens; literals still live in `app.rs`) |
 | Accent colour | Brand orange `#F26B1D`; UI uses a darker `#B04408` (light) / lighter `#FF8C46` (dark) for text-level contrast | ☑ |
 | Shape & spacing | Rounded corners, consistent spacing scale, subtle shadows | ◐ (6 px widget, 8 px menu, 12 px window corners; splash shadow) |
-| Worksheet page | Paper colour/shadow in light and dark; dark-mode worksheet that still prints light | ☐ |
+| Worksheet page | Paper colour/shadow in light and dark; dark-mode worksheet that still prints light | ◐ (light paper with soft shadow in both themes; layout grid tokens `grid_minor`/`grid_major`, never printed) |
 
 ## Splash concept
 
