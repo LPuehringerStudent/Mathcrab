@@ -9,10 +9,10 @@
 use mathcrab_core::{BinOp, Environment, Expr, FormatOptions, Statement, format_value};
 use mathcrab_document::mcrab::{MAX_AST_DEPTH, McrabError, from_mcrab_str, to_mcrab_string};
 use mathcrab_document::{
-    InlineNode, ListKind, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE_PT, MAX_HYPERLINK_URL_BYTES,
+    Area, InlineNode, ListKind, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE_PT, MAX_HYPERLINK_URL_BYTES,
     MAX_INDENT_LEVEL, MAX_RICH_TEXT_HYPERLINK_RUNS, NamedTextStyle, Paragraph, ParagraphStyle,
-    Position, ReadingOrderItem, RegionKind, RichTextDocument, TextAlignment, TextRun, TextRunStyle,
-    TextScript, Worksheet,
+    Position, ReadingOrderItem, Region, RegionKind, RichTextDocument, TextAlignment, TextRun,
+    TextRunStyle, TextScript, Worksheet,
 };
 use serde_json::{Value as JsonValue, json};
 
@@ -744,6 +744,149 @@ fn rejects_malformed_or_oversized_embedded_math_ast() {
     }
 }
 
+fn embedded_region_json(id: u64, page: u64, x: f64, y: f64, embedded_ids: &[u64]) -> JsonValue {
+    let inlines: Vec<JsonValue> = embedded_ids
+        .iter()
+        .map(|embedded_id| {
+            json!({
+                "kind": "embedded_math",
+                "id": embedded_id,
+                "statement": {
+                    "kind": "evaluate",
+                    "expr": {"kind": "number", "value": 1.0}
+                }
+            })
+        })
+        .collect();
+    json!({
+        "id": id,
+        "page": page,
+        "position": {"x": x, "y": y},
+        "kind": "rich_text",
+        "rich_text": {"paragraphs": [{"inlines": inlines}]}
+    })
+}
+
+#[test]
+fn rejects_duplicate_embedded_ids_across_regions_and_region_id_collisions() {
+    // Two rich text regions reusing embedded math id 7.
+    let duplicate = json!({
+        "format": "mathcrab.worksheet",
+        "version": 0,
+        "title": "",
+        "pages": [{"width": 612.0, "height": 792.0}],
+        "regions": [
+            embedded_region_json(0, 0, 0.0, 0.0, &[7]),
+            embedded_region_json(1, 0, 0.0, 20.0, &[7])
+        ],
+        "settings": {"unit_system": "si", "show_units": true, "precision": 4}
+    });
+    let error = parse_doc(&duplicate).unwrap_err();
+    expect_validation(error, "regions[1].rich_text.paragraphs[0].inlines[0].id");
+
+    // Embedded math id colliding with an earlier top-level region id.
+    let collision_with_region = json!({
+        "format": "mathcrab.worksheet",
+        "version": 0,
+        "title": "",
+        "pages": [{"width": 612.0, "height": 792.0}],
+        "regions": [
+            {
+                "id": 0,
+                "page": 0,
+                "position": {"x": 0.0, "y": 0.0},
+                "kind": "math",
+                "statement": {"kind": "evaluate", "expr": {"kind": "number", "value": 1.0}}
+            },
+            embedded_region_json(1, 0, 0.0, 20.0, &[0])
+        ],
+        "settings": {"unit_system": "si", "show_units": true, "precision": 4}
+    });
+    let error = parse_doc(&collision_with_region).unwrap_err();
+    expect_validation(error, "regions[1].rich_text.paragraphs[0].inlines[0].id");
+
+    // A later top-level region id colliding with an earlier embedded math id.
+    let collision_with_embedded = json!({
+        "format": "mathcrab.worksheet",
+        "version": 0,
+        "title": "",
+        "pages": [{"width": 612.0, "height": 792.0}],
+        "regions": [
+            embedded_region_json(0, 0, 0.0, 0.0, &[1]),
+            {
+                "id": 1,
+                "page": 0,
+                "position": {"x": 0.0, "y": 20.0},
+                "kind": "math",
+                "statement": {"kind": "evaluate", "expr": {"kind": "number", "value": 1.0}}
+            }
+        ],
+        "settings": {"unit_system": "si", "show_units": true, "precision": 4}
+    });
+    let error = parse_doc(&collision_with_embedded).unwrap_err();
+    expect_validation(error, "regions[1].id");
+
+    // Model serialization enforces the same worksheet-wide uniqueness.
+    let mut duplicate_model = Worksheet::new("duplicate across regions");
+    for embedded_id in [5, 5] {
+        let document = RichTextDocument::new(vec![Paragraph::new(
+            ParagraphStyle::default(),
+            vec![InlineNode::embedded_math(
+                embedded_id,
+                Statement::Evaluate(num(1.0)),
+            )],
+        )]);
+        duplicate_model.add(Position::default(), RegionKind::RichText(document));
+    }
+    let error = to_mcrab_string(&duplicate_model).unwrap_err();
+    expect_validation(error, "regions[1].rich_text.paragraphs[0].inlines[0].id");
+
+    let mut collision_model = Worksheet::new("region collision");
+    collision_model.add(
+        Position::default(),
+        RegionKind::Math(Statement::Evaluate(num(1.0))),
+    );
+    let colliding_document = RichTextDocument::new(vec![Paragraph::new(
+        ParagraphStyle::default(),
+        vec![InlineNode::embedded_math(0, Statement::Evaluate(num(2.0)))],
+    )]);
+    collision_model.add(
+        Position { x: 0.0, y: 20.0 },
+        RegionKind::RichText(colliding_document),
+    );
+    let error = to_mcrab_string(&collision_model).unwrap_err();
+    expect_validation(error, "regions[1].rich_text.paragraphs[0].inlines[0].id");
+}
+
+#[test]
+fn duplicate_region_reassigns_embedded_math_ids() {
+    let mut worksheet = Worksheet::new("duplicate rich text");
+    let document = RichTextDocument::new(vec![Paragraph::new(
+        ParagraphStyle::default(),
+        vec![
+            InlineNode::plain_run("value "),
+            InlineNode::embedded_math(5, Statement::Evaluate(num(5.0))),
+        ],
+    )]);
+    let original_id = worksheet.add(Position::default(), RegionKind::RichText(document));
+    let copy_id = worksheet
+        .duplicate_region(original_id)
+        .expect("duplicate region");
+    assert_eq!(copy_id, 1);
+    let canonical = assert_round_trip(&worksheet);
+    let loaded = from_mcrab_str(&canonical).unwrap();
+    let mut embedded_ids = Vec::new();
+    for region in loaded.regions() {
+        if let RegionKind::RichText(document) = &region.kind {
+            embedded_ids.extend(document.embedded_math().map(|embedded| embedded.id));
+        }
+    }
+    embedded_ids.sort_unstable();
+    assert_eq!(embedded_ids, vec![2, 5]);
+    assert_ne!(embedded_ids[0], copy_id);
+    assert_ne!(embedded_ids[0], original_id);
+}
+
 #[test]
 fn rejects_invalid_and_duplicate_embedded_math_ids() {
     let mut worksheet = Worksheet::new("ids");
@@ -1037,6 +1180,107 @@ fn evaluation_order_math_includes_rich_text_inside_containers() {
     assert_eq!(items[0].region().id, child_id);
     assert_eq!(items[0].paragraph(), Some(0));
     assert_eq!(items[0].inline(), Some(0));
+}
+
+#[test]
+fn evaluation_order_math_includes_embedded_math_in_collapsed_areas() {
+    let mut worksheet = Worksheet::new("collapsed area rich text");
+    let child_id = worksheet.allocate_region_id().unwrap();
+    let child = Region {
+        id: child_id,
+        pos: Position { x: 0.0, y: 5.0 },
+        kind: RegionKind::RichText(RichTextDocument::new(vec![Paragraph::new(
+            ParagraphStyle::default(),
+            vec![
+                InlineNode::plain_run("collapsed area inline "),
+                InlineNode::embedded_math(77, Statement::Evaluate(num(7.0))),
+            ],
+        )])),
+        disable_calc: false,
+        show_border: false,
+        optimize: false,
+        display_unit: None,
+        result_format: None,
+    };
+    let area = Area {
+        collapsed: true,
+        show_border: false,
+        height: 40.0,
+        locked: false,
+        protection_hash: None,
+        children: vec![child],
+    };
+    let area_id = worksheet.add(Position { x: 0.0, y: 0.0 }, RegionKind::Area(area));
+    let math_id = worksheet.add(
+        Position { x: 0.0, y: 100.0 },
+        RegionKind::Math(Statement::Evaluate(num(9.0))),
+    );
+
+    let items = worksheet.evaluation_order_math();
+    let ids: Vec<u64> = items.iter().map(ReadingOrderItem::id).collect();
+    assert_eq!(ids, vec![77, math_id]);
+    assert_ne!(area_id, child_id);
+    assert_eq!(items[0].region().id, child_id);
+    assert!(items[0].is_embedded_math());
+    assert_eq!(items[0].paragraph(), Some(0));
+    assert_eq!(items[0].inline(), Some(1));
+    assert!(matches!(
+        &items[1],
+        ReadingOrderItem::MathRegion { region, .. } if region.id == math_id
+    ));
+
+    // Evaluation of the ordered stream honours the inline definition even when
+    // the enclosing area is collapsed.
+    let mut defined_area = Worksheet::new("collapsed area definitions");
+    let child_id = defined_area.allocate_region_id().unwrap();
+    let child = Region {
+        id: child_id,
+        pos: Position { x: 0.0, y: 5.0 },
+        kind: RegionKind::RichText(RichTextDocument::new(vec![Paragraph::new(
+            ParagraphStyle::default(),
+            vec![InlineNode::embedded_math(
+                77,
+                Statement::Define {
+                    name: "z".into(),
+                    expr: num(4.0),
+                },
+            )],
+        )])),
+        disable_calc: false,
+        show_border: false,
+        optimize: false,
+        display_unit: None,
+        result_format: None,
+    };
+    defined_area.add(
+        Position { x: 0.0, y: 0.0 },
+        RegionKind::Area(Area {
+            collapsed: true,
+            show_border: false,
+            height: 40.0,
+            locked: false,
+            protection_hash: None,
+            children: vec![child],
+        }),
+    );
+    defined_area.add(
+        Position { x: 0.0, y: 100.0 },
+        RegionKind::Math(Statement::Evaluate(binary(
+            BinOp::Mul,
+            ident("z"),
+            num(3.0),
+        ))),
+    );
+    let mut environment = Environment::new();
+    let values: Vec<String> = defined_area
+        .evaluation_order_math()
+        .iter()
+        .map(|item| {
+            let value = environment.exec(item.statement()).unwrap();
+            format_value(&value, &FormatOptions::default())
+        })
+        .collect();
+    assert_eq!(values, vec!["4", "12"]);
 }
 
 #[test]
