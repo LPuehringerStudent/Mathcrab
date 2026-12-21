@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparisons/logical operators, identifier function application with
   `sequence` arguments, function definitions in both `function`/`boundVars`
   and `apply`-target forms, and `eval`-wrapped definitions.
+- Numeric calculus operators and callable built-ins: derivatives and partial
+  derivatives (orders 0–5 via unit-aware Ridder/Richardson), definite and improper
+  integrals (adaptive G10/K21, Romberg, and infinite-domain quadrature), two-sided/left/right
+  limits, summations/products, and gradients, plus callable `deriv`, `integral`,
+  `romberg`, `limit`, `limitleft`, `limitright`, `gradient`, and `∞` support with
+  `TOL` convergence control.
 - Focused Mathcad-source regression suites and an audit report in
   [`docs/mathcad-source-audit.md`](docs/mathcad-source-audit.md).
 
