@@ -271,9 +271,24 @@ pub fn format_tick_with_step(value: f64, step: f64) -> String {
     if abs >= 1.0e7 || abs < 1.0e-5 {
         return format_scientific(value, 4);
     }
-    let decimals = (-step.log10()).ceil().clamp(0.0, 10.0) as usize;
+    let decimals = decimal_places_for_step(step);
     let raw = format!("{value:.decimals$}");
     trim_trailing_zeros(&raw)
+}
+
+/// Minimum number of decimal places needed to represent `step` without
+/// rounding it (for example `0.25` needs two, not one).
+fn decimal_places_for_step(step: f64) -> usize {
+    let mut decimals = 0usize;
+    let mut scaled = step;
+    while decimals < 12 {
+        if (scaled - scaled.round()).abs() <= 1.0e-9 * scaled.abs().max(1.0) {
+            break;
+        }
+        scaled *= 10.0;
+        decimals += 1;
+    }
+    decimals
 }
 
 fn format_scientific(value: f64, digits: usize) -> String {
