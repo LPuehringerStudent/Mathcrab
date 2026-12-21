@@ -151,11 +151,8 @@ fn example_newton_worksheet_evaluates_and_checks() {
     let out = mathcrab(&[path_str]);
     assert_eq!(exit_code(&out), 0);
     let stdout = stdout_text(&out);
-    assert!(stdout.contains("→ 735.75 m·kg·s^-2\n"), "stdout={stdout}");
-    assert!(
-        stdout.contains("→ 2207.25 m^2·kg·s^-2\n"),
-        "stdout={stdout}"
-    );
+    assert!(stdout.contains("→ 735.8 N\n"), "stdout={stdout}");
+    assert!(stdout.contains("→ 2207 J\n"), "stdout={stdout}");
     assert_eq!(stderr_text(&out), "");
 
     let out = mathcrab(&["check", path_str]);
@@ -1608,4 +1605,40 @@ fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+#[test]
+fn worksheet_settings_control_cli_display_precision_and_unit_visibility() {
+    let temp = TempDir::new();
+    let mut ws = Worksheet::new("Settings");
+    ws.settings.precision = 3;
+    ws.settings.show_units = false;
+    ws.add(
+        Position { x: 0.0, y: 10.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Div,
+            lhs: Box::new(Expr::Number(1.0)),
+            rhs: Box::new(Expr::Number(3.0)),
+        })),
+    );
+    ws.add(
+        Position { x: 0.0, y: 20.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Number(5.0)),
+            rhs: Box::new(Expr::Ident("m".to_string())),
+        })),
+    );
+    let path = temp.write("settings.mcrab", to_mcrab_string(&ws).unwrap());
+    let out = mathcrab(&["run", utf8_path(&path)]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        "region 0 (0, 10) → 0.333\nregion 1 (0, 20) → 5\n"
+    );
+    let out = mathcrab(&["run", "--format", "json", utf8_path(&path)]);
+    assert_eq!(exit_code(&out), 0);
+    let stdout = stdout_text(&out);
+    assert!(stdout.contains("\"display\":\"0.333\""), "stdout={stdout}");
+    assert!(stdout.contains("\"display\":\"5\""), "stdout={stdout}");
 }

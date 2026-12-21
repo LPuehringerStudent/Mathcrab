@@ -702,14 +702,14 @@ fn catalogue_contains_all_required_units_with_dimensions_and_factors() {
         ("lb", 0.45359237, [0, 1, 0, 0, 0, 0, 0]),
         ("lbm", 0.45359237, [0, 1, 0, 0, 0, 0, 0]),
         ("oz", 0.45359237 / 16.0, [0, 1, 0, 0, 0, 0, 0]),
-        ("slug", 14.593_902_937_2, [0, 1, 0, 0, 0, 0, 0]),
+        ("slug", 14.593_902_937_206_4, [0, 1, 0, 0, 0, 0, 0]),
         ("ton", 907.18474, [0, 1, 0, 0, 0, 0, 0]),
         ("tonne", 1000.0, [0, 1, 0, 0, 0, 0, 0]),
         ("lbf", 4.448_221_615_260_5, [1, 1, -2, 0, 0, 0, 0]),
-        ("psi", 6_894.757_293_168, [-1, 1, -2, 0, 0, 0, 0]),
-        ("psf", 47.880_258_980_3, [-1, 1, -2, 0, 0, 0, 0]),
+        ("psi", 6_894.757_293_168_361, [-1, 1, -2, 0, 0, 0, 0]),
+        ("psf", 47.880_258_980_335_84, [-1, 1, -2, 0, 0, 0, 0]),
         ("BTU", 1_055.055_852_62, [2, 1, -2, 0, 0, 0, 0]),
-        ("hp", 745.699_871_582_3, [2, 1, -3, 0, 0, 0, 0]),
+        ("hp", 745.699_871_582_270_2, [2, 1, -3, 0, 0, 0, 0]),
         ("gal", 0.003_785_411_784, [3, 0, 0, 0, 0, 0, 0]),
         ("fl_oz", 0.003_785_411_784 / 128.0, [3, 0, 0, 0, 0, 0, 0]),
         // CGS
@@ -726,6 +726,13 @@ fn catalogue_contains_all_required_units_with_dimensions_and_factors() {
         ("°C", 1.0, [0, 0, 0, 0, 1, 0, 0]),
         ("degF", 5.0 / 9.0, [0, 0, 0, 0, 1, 0, 0]),
         ("°F", 5.0 / 9.0, [0, 0, 0, 0, 1, 0, 0]),
+        ("℃", 1.0, [0, 0, 0, 0, 1, 0, 0]),
+        ("℉", 5.0 / 9.0, [0, 0, 0, 0, 1, 0, 0]),
+        ("Δ°C", 1.0, [0, 0, 0, 0, 1, 0, 0]),
+        ("Δ℃", 1.0, [0, 0, 0, 0, 1, 0, 0]),
+        ("Δ°F", 5.0 / 9.0, [0, 0, 0, 0, 1, 0, 0]),
+        ("Δ℉", 5.0 / 9.0, [0, 0, 0, 0, 1, 0, 0]),
+        ("R", 5.0 / 9.0, [0, 0, 0, 0, 1, 0, 0]),
     ];
 
     let listed: HashSet<&str> = unit_symbols().into_iter().collect();
@@ -953,7 +960,7 @@ fn unit_symbols_are_unique_and_metadata_is_consistent() {
                 "affine unit `{sym}` must not be prefixable"
             );
             assert!(
-                matches!(*sym, "°C" | "degC" | "°F" | "degF"),
+                matches!(*sym, "°C" | "degC" | "℃" | "°F" | "degF" | "℉"),
                 "unexpected affine unit `{sym}`"
             );
         }
@@ -988,8 +995,8 @@ fn unit_symbols_are_unique_and_metadata_is_consistent() {
 
 #[test]
 fn affine_and_linear_temperature_metadata() {
-    // Celsius (°C and degC)
-    for sym in ["°C", "degC"] {
+    // Celsius (°C, degC, and the Mathcad ℃ alias)
+    for sym in ["°C", "degC", "℃"] {
         let info = lookup_unit_info(sym).unwrap();
         assert_eq!(info.symbol, sym);
         assert_eq!(info.dimension, Dimension::TEMPERATURE);
@@ -1008,10 +1015,10 @@ fn affine_and_linear_temperature_metadata() {
         assert_eq!(info.scale.scale_factor(), 1.0);
     }
 
-    // Fahrenheit (°F and degF)
+    // Fahrenheit (°F, degF, and the Mathcad ℉ alias)
     let expected_f_scale = 5.0 / 9.0;
     let expected_f_offset = 273.15 - 32.0 * 5.0 / 9.0;
-    for sym in ["°F", "degF"] {
+    for sym in ["°F", "degF", "℉"] {
         let info = lookup_unit_info(sym).unwrap();
         assert_eq!(info.symbol, sym);
         assert_eq!(info.dimension, Dimension::TEMPERATURE);
@@ -1036,7 +1043,7 @@ fn affine_and_linear_temperature_metadata() {
     assert!(k.prefixable);
     assert_eq!(k.scale, UnitScale::Linear(1.0));
 
-    for sym in ["degR", "°R"] {
+    for sym in ["degR", "°R", "R"] {
         let r = lookup_unit_info(sym).unwrap();
         assert!(!r.affine);
         assert!(!r.prefixable);
@@ -1570,4 +1577,82 @@ fn hostile_unicode_empty_and_malformed_symbols_never_panic() {
             Err(UnitError::UnknownUnit(sym.to_string()))
         );
     }
+}
+
+#[test]
+fn mathcad_delta_temperature_units_and_rankine_alias() {
+    for sym in ["Δ°C", "Δ℃"] {
+        let info = lookup_unit_info(sym).unwrap();
+        assert!(!info.affine, "{sym} must be a linear temperature interval");
+        assert_eq!(info.dimension, Dimension::TEMPERATURE);
+        assert_eq!(info.factor, 1.0);
+        assert_eq!(info.scale, UnitScale::Linear(1.0));
+        assert_rel_close(convert(10.0, sym, "K").unwrap(), 10.0, 1e-15, sym);
+    }
+    for sym in ["Δ°F", "Δ℉"] {
+        let info = lookup_unit_info(sym).unwrap();
+        assert!(!info.affine, "{sym} must be a linear temperature interval");
+        assert_eq!(info.dimension, Dimension::TEMPERATURE);
+        assert_rel_close(info.factor, 5.0 / 9.0, 1e-15, sym);
+        assert_rel_close(convert(18.0, sym, "K").unwrap(), 10.0, 1e-15, sym);
+    }
+    assert_rel_close(convert(9.0, "R", "K").unwrap(), 5.0, 1e-15, "R to K");
+    assert_eq!(lookup_unit("R"), lookup_unit("°R"));
+    // Delta symbols are intervals, not affine points.
+    assert!(!is_affine("Δ°C"));
+    assert!(!is_affine("Δ°F"));
+    assert!(is_affine("℃"));
+    assert!(is_affine("℉"));
+}
+
+fn is_affine(sym: &str) -> bool {
+    lookup_unit_info(sym).unwrap().scale.is_affine()
+}
+
+#[test]
+fn exact_mathcad_customary_factors_match_reference_definitions() {
+    // Values computed by the reference definitions in McdStaticUnitSystem.Update().
+    let g0 = 9.80665;
+    let lb = 0.45359237;
+    let lbf = g0 * lb;
+    let ft = 0.3048;
+    let inch = 0.0254;
+    assert_rel_close(
+        lookup_unit("lbf").unwrap().value,
+        lbf,
+        1e-15,
+        "lbf = g0 * lb",
+    );
+    assert_rel_close(
+        lookup_unit("psi").unwrap().value,
+        lbf / (inch * inch),
+        1e-15,
+        "psi = lbf / in^2",
+    );
+    assert_rel_close(
+        lookup_unit("psf").unwrap().value,
+        lbf / (ft * ft),
+        1e-15,
+        "psf = lbf / ft^2",
+    );
+    assert_rel_close(
+        lookup_unit("hp").unwrap().value,
+        550.0 * ft * lbf,
+        1e-15,
+        "hp = 550 ft lbf/s",
+    );
+    assert_eq!(lookup_unit("slug").unwrap().value, 14.593_902_937_206_4);
+}
+
+#[test]
+fn infallible_dimension_operators_saturate_instead_of_panicking() {
+    let max = Dimension([i8::MAX; 7]);
+    let min = Dimension([i8::MIN; 7]);
+    assert_eq!(max * Dimension::LENGTH, max);
+    assert_eq!(min / Dimension::LENGTH, min);
+    assert_eq!(Dimension::LENGTH.powi(2), Dimension([2, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(max.powi(2), max);
+    assert_eq!(min.powi(2), min);
+    // Division no longer negates rhs exponents, so i8::MIN cannot overflow.
+    assert_eq!(Dimension::DIMENSIONLESS / min, Dimension([i8::MAX; 7]),);
 }

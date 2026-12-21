@@ -99,25 +99,80 @@ fn c_neg(a: Complex) -> Complex {
     }
 }
 
+/// Split a positive finite float into `(exponent, mantissa)` with
+/// `value == mantissa * 2^exponent` and `mantissa` in `[1, 2)`.
+fn pow2_parts(value: f64) -> (i32, f64) {
+    let bits = value.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    if raw_exp == 0 {
+        // Subnormal: normalize by 2^64 first, then subtract its exponent.
+        let (exp, mantissa) = pow2_parts(value * 18_446_744_073_709_551_616.0);
+        return (exp - 64, mantissa);
+    }
+    let exponent = raw_exp - 1023;
+    let mantissa = f64::from_bits((bits & ((1u64 << 52) - 1)) | (1023u64 << 52));
+    (exponent, mantissa)
+}
+
+/// Scale by `2^exponent` in chunks so representable results survive even when
+/// the individual power of two or the final exponent exceeds the binary64 range.
+fn scale_pow2(mut value: f64, mut exponent: i32) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    while exponent > 900 {
+        value *= 2f64.powi(900);
+        if !value.is_finite() {
+            return value;
+        }
+        exponent -= 900;
+    }
+    while exponent < -900 {
+        value *= 2f64.powi(-900);
+        if value == 0.0 {
+            return value;
+        }
+        exponent += 900;
+    }
+    value * 2f64.powi(exponent)
+}
+
 fn c_mul(a: Complex, b: Complex) -> Result<Complex, ValueError> {
-    complex_from_parts(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
+    if a.is_zero() || b.is_zero() {
+        return Ok(Complex::new(0.0, 0.0));
+    }
+    // Normalize both operands before multiplying so huge/tiny components do
+    // not overflow or underflow independently. The common power-of-two scale
+    // is reapplied in safe chunks, preserving genuinely representable results.
+    let scale_a = a.re.abs().max(a.im.abs());
+    let scale_b = b.re.abs().max(b.im.abs());
+    let (exp_a, mantissa_a) = pow2_parts(scale_a);
+    let (exp_b, mantissa_b) = pow2_parts(scale_b);
+    let ar = a.re / scale_a;
+    let ai = a.im / scale_a;
+    let br = b.re / scale_b;
+    let bi = b.im / scale_b;
+    let expected_exp = exp_a + exp_b;
+    let mantissa_scale = mantissa_a * mantissa_b;
+    complex_from_parts(
+        scale_pow2((ar * br - ai * bi) * mantissa_scale, expected_exp),
+        scale_pow2((ar * bi + ai * br) * mantissa_scale, expected_exp),
+    )
 }
 
 fn c_div(a: Complex, b: Complex) -> Result<Complex, ValueError> {
     if b.is_zero() {
         return Err(ValueError::DivisionByZero);
     }
-    // Scaled Smith division avoids avoidable overflow in |b|^2.
-    let (re, im) = if b.re.abs() >= b.im.abs() {
-        let r = b.im / b.re;
-        let den = b.re + b.im * r;
-        ((a.re + a.im * r) / den, (a.im - a.re * r) / den)
-    } else {
-        let r = b.re / b.im;
-        let den = b.im + b.re * r;
-        ((a.re * r + a.im) / den, (a.im * r - a.re) / den)
-    };
-    complex_from_parts(re, im)
+    // Normalize the divisor by its largest component so both the denominator
+    // and intermediate products stay within a safe magnitude range.
+    let scale = b.re.abs().max(b.im.abs());
+    let br = b.re / scale;
+    let bi = b.im / scale;
+    let den = br * br + bi * bi;
+    let ar = a.re / scale;
+    let ai = a.im / scale;
+    complex_from_parts((ar * br + ai * bi) / den, (ai * br - ar * bi) / den)
 }
 
 fn c_sqrt(z: Complex) -> Result<Complex, ValueError> {
@@ -125,10 +180,23 @@ fn c_sqrt(z: Complex) -> Result<Complex, ValueError> {
         return Ok(Complex::new(0.0, 0.0));
     }
     let magnitude = z.magnitude()?;
-    let re = ((magnitude + z.re) / 2.0).sqrt();
-    let im = ((magnitude - z.re) / 2.0).sqrt();
-    let signed_im = if z.im < 0.0 { -im } else { im };
-    complex_from_parts(re, signed_im)
+    // C99-style branch stable square root: compute the larger component first
+    // and derive the smaller from the imaginary part, halving before adding to
+    // avoid overflow near f64::MAX and cancellation near the negative real axis.
+    if z.re >= 0.0 {
+        let t = (magnitude * 0.5 + z.re * 0.5).max(0.0).sqrt();
+        let im = if t == 0.0 { 0.0 } else { z.im / (2.0 * t) };
+        complex_from_parts(t, im)
+    } else {
+        let t = (magnitude * 0.5 - z.re * 0.5).max(0.0).sqrt();
+        let re = if t == 0.0 {
+            0.0
+        } else {
+            z.im.abs() / (2.0 * t)
+        };
+        let im = if z.im < 0.0 { -t } else { t };
+        complex_from_parts(re, im)
+    }
 }
 
 fn c_ln(z: Complex) -> Result<Complex, ValueError> {
@@ -226,20 +294,6 @@ fn c_log_base(z: Complex, base: f64) -> Result<Complex, ValueError> {
     c_div(ln_z, Complex::new(base.ln(), 0.0))
 }
 
-fn pow_positive_float(mut base: f64, mut exponent: u64) -> Result<f64, ValueError> {
-    let mut result = 1.0;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            result *= base;
-        }
-        exponent >>= 1;
-        if exponent > 0 {
-            base *= base;
-        }
-    }
-    finite(result)
-}
-
 fn pow_real_int(base: f64, exponent: f64) -> Result<f64, ValueError> {
     if exponent == 0.0 {
         return Ok(1.0);
@@ -268,7 +322,8 @@ fn pow_real_int(base: f64, exponent: f64) -> Result<f64, ValueError> {
             1.0
         }
     } else {
-        pow_positive_float(working_magnitude, magnitude as u64)?
+        // Mathcad real_int_pwr calls the platform Math.Pow for integer exponents.
+        finite(working_magnitude.powf(magnitude))?
     };
     let signed = if base < 0.0 && odd { -powered } else { powered };
     finite(signed)
@@ -468,6 +523,15 @@ impl Number {
     /// Checked exponentiation with integer fast paths and principal complex
     /// branch for general exponents.
     pub fn checked_pow(self, exponent: Self) -> Result<Self, ValueError> {
+        let result = self.checked_pow_unbounded(exponent)?;
+        // Mathcad mcpwr rejects result components above 1e307 as overflow.
+        if result.re().abs() > 1e307 || result.im().abs() > 1e307 {
+            return Err(ValueError::NonFiniteResult);
+        }
+        Ok(result)
+    }
+
+    fn checked_pow_unbounded(self, exponent: Self) -> Result<Self, ValueError> {
         match (self, exponent) {
             (Self::Real(base), Self::Real(exp)) if exp.fract() == 0.0 => {
                 Self::real(pow_real_int(base, exp)?)
@@ -481,6 +545,11 @@ impl Number {
                         return Err(ValueError::DivisionByZero);
                     }
                     return Ok(Self::Real(1.0));
+                }
+                if base < 0.0 && exp == 0.5 {
+                    // Mathcad's mcpwr special-cases exponent 0.5 on the negative
+                    // real axis to the exact imaginary root.
+                    return Self::complex(0.0, (-base).sqrt());
                 }
                 Self::from_complex(complex_power(
                     Complex::new(base, 0.0),
@@ -703,17 +772,64 @@ pub(crate) fn real_sign(value: f64) -> Result<f64, ValueError> {
 }
 
 /// Checked `atan2` for real values.
+///
+/// Mathcad treats `atan2(0, 0)` as a domain error rather than returning zero.
 pub(crate) fn checked_atan2(y: f64, x: f64) -> Result<f64, ValueError> {
+    let y = finite(y)?;
+    let x = finite(x)?;
+    if y == 0.0 && x == 0.0 {
+        return Err(ValueError::InvalidArgument(
+            "atan2(0, 0) is undefined".into(),
+        ));
+    }
     finite(y.atan2(x))
 }
 
-/// Checked `mod` operation on a real pair.
+/// Checked `mod` operation on a real pair, matching Mathcad's `mcmod`:
+/// remainder has the sign of the dividend, near-integer quotients snap to the
+/// nearest integer to absorb binary roundoff, tiny residues snap to zero, and
+/// extreme exponent ratios report significance loss.
 pub(crate) fn checked_rem(a: f64, b: f64) -> Result<f64, ValueError> {
-    if b == 0.0 {
+    if b == 0.0 || b.abs() < 1e-307 {
         return Err(ValueError::DivisionByZero);
     }
-    let q = (a / b).floor();
-    finite(a - b * q)
+    if a == 0.0 || a.abs() < 1e-307 {
+        return Ok(0.0);
+    }
+    let ratio = a / b;
+    let log_ratio = ratio.abs().log10();
+    if !log_ratio.is_finite() || log_ratio.abs() > 32.0 {
+        return Err(ValueError::InvalidArgument(
+            "modulo arguments lose significance".into(),
+        ));
+    }
+    let abs_b = b.abs();
+    let abs_a = a.abs();
+    let quotient = a / abs_b;
+    let quotient_eps = quotient.abs() * f64::EPSILON;
+    let a_eps = abs_a * f64::EPSILON;
+    let mut floor_q = quotient.floor();
+    let next = floor_q + 1.0;
+    if (next - quotient).abs() < quotient_eps {
+        floor_q = next;
+    } else {
+        let prev = floor_q - 1.0;
+        if (prev - quotient).abs() < quotient_eps {
+            floor_q = prev;
+        }
+    }
+    let remainder = a - floor_q * abs_b;
+    let snapped = if remainder.abs() < a_eps {
+        0.0
+    } else {
+        remainder
+    };
+    let signed = if a < 0.0 && snapped > 0.0 {
+        snapped - abs_b
+    } else {
+        snapped
+    };
+    finite(signed)
 }
 
 /// Checked dimensionless rounding family.

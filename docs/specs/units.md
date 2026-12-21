@@ -16,7 +16,9 @@
   - `is_dimensionless()` is true exactly for all-zero exponents.
   - `checked_mul`, `checked_div`, `checked_powi` return `None` when any
     component would overflow `i8`; they must not wrap or panic.
-  - `powi` multiplies every exponent by `n` (used where range is known safe).
+  - `powi` multiplies every exponent by `n`, saturating at `i8` bounds; the
+    infallible `Mul`/`Div` operators also saturate to avoid panics/wraps.
+    Fallible evaluation paths use `checked_*` and surface `DimensionOverflow`.
   - `Display` joins non-zero components in base order with `·`, omits `^1`,
     uses `^n` otherwise, and returns `""` for dimensionless.
     Example: `m·kg·s^-2`.
@@ -74,8 +76,9 @@ The catalogue must include at least these canonical symbols (case-sensitive):
   `slug`, `ton` (short), `tonne`, `lbf`, `psi`, `psf`, `BTU`, `hp`, `gal`,
   `fl_oz`.
 - CGS: `dyn`, `erg`, `Gal`, `Ba`, `P`, `St`.
-- Temperature: `K` (linear), `degR`/`°R` (5/9 K linear), and affine point
-  metadata for `degC`/`°C` and `degF`/`°F`.
+- Temperature: `K` (linear), `degR`/`°R`/`R` (5/9 K linear), Mathcad explicit
+  interval symbols `Δ°C`/`Δ℃` (1 K linear) and `Δ°F`/`Δ℉` (5/9 K linear), and
+  affine point metadata for `degC`/`°C`/`℃` and `degF`/`°F`/`℉`.
 
 Key dimension/value checks:
 
@@ -101,12 +104,16 @@ Key dimension/value checks:
 
 `lookup_unit_info` reports affine point metadata:
 
-- `°C` and `degC`: dimension temperature, `affine == true`,
+- `°C`, `degC`, and `℃`: dimension temperature, `affine == true`,
   `scale == Affine { scale: 1.0, offset: 273.15 }`, `factor == 1.0`.
-- `°F` and `degF`: dimension temperature, `affine == true`,
+- `°F`, `degF`, and `℉`: dimension temperature, `affine == true`,
   `scale == Affine { scale: 5/9, offset: 273.15 - 32*5/9 }`,
   `factor == 5/9`.
 - `lookup_unit_info` on a prefixed affine unit returns `None`.
+- Mathcad delta units (`Δ°C`, `Δ°F`, `Δ℃`, `Δ℉`) and the Rankine alias `R`
+  are linear (`affine == false`); exact Mathcad customary factors follow the
+  reference definitions (`slug = 14.5939029372064`, `lbf = g0 * lb`,
+  `psi = lbf/in^2`, `psf = lbf/ft^2`, `hp = 550 ft*lbf/s`).
 - **Important distinction:** `Quantity::from_unit`/`to_unit`/`convert` are
   linear/scale-only and use `factor`, not offsets. Affine point conversion
   (`20 °C`, `to_unit(32 °F, "°C")`, absolute-zero rejection) is a

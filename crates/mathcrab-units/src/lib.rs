@@ -9,14 +9,15 @@
 //! `None`, and [`CustomUnitSystem`]) via [`canonical_unit_for_dimension`].
 //!
 //! # Temperature units
-//! [`Quantity`] is purely multiplicative (no offset). `°C`/`degC` and
-//! `°F`/`degF` are therefore provided only as **scale-only** factors (useful
-//! for temperature *differences* and for parsing the symbol); the reference
-//! `Δ°C`/`Δ°F` interval units are also linear (`1 K` and `5/9 K`).
-//! Converting an absolute Celsius/Fahrenheit point uses
-//! [`UnitInfo::scale`]'s [`UnitScale`] affine mapping (and is implemented by
-//! `mathcrab-core` for literals, `to_unit`, and display). Kelvin and Rankine
-//! are absolute-scale units and work directly.
+//! [`Quantity`] is purely multiplicative (no offset), so absolute Celsius and
+//! Fahrenheit symbols carry affine [`UnitScale`] metadata while
+//! [`Quantity::from_unit`]/[`Quantity::to_unit`] remain scale-only factors for
+//! temperature intervals. Mathcad's explicit delta symbols (`Δ°C`, `Δ°F`, and
+//! their `℃`/`℉` spellings) are linear temperature units, as are Kelvin and
+//! Rankine (including the Mathcad `R` alias). Converting an absolute
+//! Celsius/Fahrenheit point uses [`UnitInfo::scale`]'s [`UnitScale`] affine
+//! mapping (and is implemented by `mathcrab-core` for literals, `to_unit`, and
+//! display).
 
 use std::fmt;
 use std::ops::{Div, Mul};
@@ -44,8 +45,12 @@ impl Dimension {
         self == Self::DIMENSIONLESS
     }
 
+    /// Multiplies every exponent by `n`, saturating at `i8` bounds.
+    ///
+    /// This infallible operator preserves the historical API for callers with
+    /// known-safe exponents; use [`Self::checked_powi`] for untrusted values.
     pub fn powi(self, n: i8) -> Self {
-        Self(self.0.map(|e| e * n))
+        Self(self.0.map(|e| e.saturating_mul(n)))
     }
 
     /// Checked component-wise addition of dimension exponents.
@@ -79,23 +84,21 @@ impl Dimension {
     }
 }
 
-// Multiplying quantities adds their dimension exponents.
+// Multiplying quantities adds their dimension exponents. The infallible
+// operators saturate at `i8` bounds instead of panicking or wrapping; fallible
+// paths use `checked_mul`/`checked_div`/`checked_powi`.
 #[allow(clippy::suspicious_arithmetic_impl)]
 impl Mul for Dimension {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
-        let mut out = self.0;
-        for (o, r) in out.iter_mut().zip(rhs.0) {
-            *o += r;
-        }
-        Self(out)
+        Self(std::array::from_fn(|i| self.0[i].saturating_add(rhs.0[i])))
     }
 }
 
 impl Div for Dimension {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
-        self * rhs.powi(-1)
+        Self(std::array::from_fn(|i| self.0[i].saturating_sub(rhs.0[i])))
     }
 }
 
@@ -820,7 +823,7 @@ const UNITS: &[UnitDef] = &[
     UnitDef {
         symbol: "psf",
         name: "pound per square foot",
-        factor: 47.880_258_980_3,
+        factor: 47.880_258_980_335_84,
         dim: dim(-1, 1, -2, 0, 0, 0, 0),
         prefixable: false,
         affine: false,
@@ -857,10 +860,10 @@ const UNITS: &[UnitDef] = &[
         prefixable: false,
         affine: false,
     },
-    // Scale-only temperature symbols (see module docs: no affine offsets yet).
+    // Absolute temperature scales carry affine metadata (Quantity helpers stay scale-only).
     UnitDef {
         symbol: "degC",
-        name: "degree Celsius (scale-only)",
+        name: "degree Celsius",
         factor: 1.0,
         dim: Dimension::TEMPERATURE,
         prefixable: false,
@@ -868,7 +871,15 @@ const UNITS: &[UnitDef] = &[
     },
     UnitDef {
         symbol: "°C",
-        name: "degree Celsius (scale-only)",
+        name: "degree Celsius",
+        factor: 1.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: true,
+    },
+    UnitDef {
+        symbol: "℃",
+        name: "degree Celsius",
         factor: 1.0,
         dim: Dimension::TEMPERATURE,
         prefixable: false,
@@ -876,7 +887,7 @@ const UNITS: &[UnitDef] = &[
     },
     UnitDef {
         symbol: "degF",
-        name: "degree Fahrenheit (scale-only)",
+        name: "degree Fahrenheit",
         factor: 5.0 / 9.0,
         dim: Dimension::TEMPERATURE,
         prefixable: false,
@@ -884,11 +895,52 @@ const UNITS: &[UnitDef] = &[
     },
     UnitDef {
         symbol: "°F",
-        name: "degree Fahrenheit (scale-only)",
+        name: "degree Fahrenheit",
         factor: 5.0 / 9.0,
         dim: Dimension::TEMPERATURE,
         prefixable: false,
         affine: true,
+    },
+    UnitDef {
+        symbol: "℉",
+        name: "degree Fahrenheit",
+        factor: 5.0 / 9.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: true,
+    },
+    // Mathcad explicit temperature-interval symbols are linear scales.
+    UnitDef {
+        symbol: "Δ°C",
+        name: "degree Celsius (temperature difference)",
+        factor: 1.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Δ℃",
+        name: "degree Celsius (temperature difference)",
+        factor: 1.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Δ°F",
+        name: "degree Fahrenheit (temperature difference)",
+        factor: 5.0 / 9.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: false,
+    },
+    UnitDef {
+        symbol: "Δ℉",
+        name: "degree Fahrenheit (temperature difference)",
+        factor: 5.0 / 9.0,
+        dim: Dimension::TEMPERATURE,
+        prefixable: false,
+        affine: false,
     },
     UnitDef {
         symbol: "degR",
@@ -906,18 +958,9 @@ const UNITS: &[UnitDef] = &[
         prefixable: false,
         affine: false,
     },
-    // Temperature intervals (reference: mcdunitsystemsi `mc_Δ_00B0C` / `mc_Δ_00B0F`).
     UnitDef {
-        symbol: "Δ°C",
-        name: "degree Celsius interval",
-        factor: 1.0,
-        dim: Dimension::TEMPERATURE,
-        prefixable: false,
-        affine: false,
-    },
-    UnitDef {
-        symbol: "Δ°F",
-        name: "degree Fahrenheit interval",
+        symbol: "R",
+        name: "degree Rankine",
         factor: 5.0 / 9.0,
         dim: Dimension::TEMPERATURE,
         prefixable: false,
@@ -1132,7 +1175,7 @@ fn affine_scale(unit: &UnitDef, symbol: &str) -> UnitScale {
     if !unit.affine {
         return UnitScale::Linear(unit.factor);
     }
-    let offset = if symbol == "degC" || symbol == "°C" {
+    let offset = if symbol == "degC" || symbol == "°C" || symbol == "℃" {
         273.15
     } else {
         273.15 - 32.0 * 5.0 / 9.0

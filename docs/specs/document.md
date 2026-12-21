@@ -59,6 +59,8 @@
     canonically;
   - reading order is not stored; region size omitted when absent; settings
     always emitted with effective values; optional metadata omitted when empty;
+  - identifiers/function params follow the shared core/parser Unicode
+    identifier grammar (`is_valid_identifier`), matching saved parser ASTs;
   - duplicate region IDs, invalid identifiers/AST shapes, non-finite/negative
     invalid positions/sizes/pages, invalid settings (`precision` 1..=15),
     oversized metadata/files/regions/depth fail validation rather than coerce.
@@ -77,21 +79,36 @@
 - OPC ZIP archive with worksheet XML at `mathcad/worksheet.xml`; locate
   namespace-tolerant local names; missing part → `MissingPart("mathcad/...")`.
 - Supported math50 subset:
-  `real` (including hex real literals), `id`, `apply` with `plus`, `minus`,
-  `mult`, `div`, `pow`, `neg`, `sqrt`, `absval`, `define`, and `eval` (wrapped
-  expression maps to evaluation). Unsupported math elements/operators (e.g.
-  `matrix`, `symEval`, others outside subset) return
-  `McdxError::Unsupported { element }` with offending local name; never guess.
+  `real` (including hex/octal/binary literals), `imag`, `complex`, `str`,
+  `parens`, `range` (plain and stepped `sequence` form), `unitedValue` with
+  `u:unitMonomial`/`u:unitReference` canonical-name and power conversion
+  (including affine temperature literals), `id`, `apply` with arithmetic
+  (`plus`, `minus`, `mult`, `div`, `pow`, `neg`, `sqrt`, `absval`),
+  comparisons/logicals (`equal`, `notEqual`, `lessThan`, `lessOrEqual`,
+  `greaterThan`, `greaterOrEqual`, `and`, `or`, `not`), identifier function
+  application (with `sequence` arguments flattened), `define` (variable,
+  `apply`-target, and `function`/`boundVars` definitions), and nested
+  `eval`/`provenance`/result metadata wrappers. Unsupported math elements/
+  operators (e.g. `matrix`, `symEval`, `factorial`, `placeholder`, `globalDefine`,
+  others outside subset) return `McdxError::Unsupported { element }` with the
+  offending local name (including non-identifier call callees); never guess.
 - Text regions: extract inline plain text from XAML
-  `FlowDocument`/`Run`/nested inline nodes; external `*.XamlPackage`-only text
-  becomes `""` (package not decoded). Nested `<regions>` flatten recursively
-  preserving text and math, including nested inline regions; coordinates from
-  `left`/`top` attributes, missing coordinates default to 0.
+  `FlowDocument`/`Run`/nested inline nodes. When `item-idref` resolves through
+  `mathcad/_rels/worksheet.xml.rels` to a `*.XamlPackage`, decode its
+  `Xaml/Document.xaml` FlowDocument; a missing relation falls back to inline
+  text, while a malformed package/relationship target fails closed. Nested
+  `<regions>` flatten recursively preserving text and math, including nested
+  inline regions; embedded regions without coordinates inherit the parent
+  region position. Worksheet `left`/`top`/`width`/`height` are WPF DIPs (96/in)
+  and are converted to document points (72/in, factor `0.75`) via the reference
+  `WpfUtils` rule; missing coordinates default to 0 and valid positive
+  width/height populate `Region` size (non-positive sizes are invalid).
 - Error variants: `Io`, `Zip`, `Xml`, `MissingPart(String)`, `Unsupported {
   element }`, `Invalid(String)`; malformed archives/XML/invalid values/
   unsupported nodes return errors without panic or partial model.
-- Limits: decompressed worksheet XML ≤ 64 MiB; region container depth ≤ 64;
-  expression depth ≤ 256; resource failures explicit.
+- Limits: decompressed worksheet XML, `*.XamlPackage`, and
+  `Xaml/Document.xaml` each ≤ 64 MiB; region container depth ≤ 64; expression
+  depth ≤ 256; resource failures explicit.
 - Importer is read-only: no `.mcdx` writer exists in scope.
 
 ## Required test coverage
@@ -109,7 +126,8 @@ hostile inputs.
 TP-07 `tests/mcdx_conformance.rs`: synthetic zip builders only; worksheet part
 with leading slash/namespaces; missing/malformed archive/XML; every supported
 operator/node and errors for each unsupported family/element; nested regions
-flattening order/coordinates/defaults; text XAML inline extraction and
-external XamlPackage empty behavior; hex real/invalid values; depth/XML size
-limits; malformed inputs never panic; imported worksheet can be written as
-canonical `.mcrab` and re-read.
+flattening order/coordinates/defaults/inherited parent position; text XAML
+inline extraction, XamlPackage decoding, malformed packages, and fallback
+behavior; hex real/invalid values; depth/XML size limits; malformed inputs
+never panic; imported worksheet can be written as canonical `.mcrab` and
+re-read.

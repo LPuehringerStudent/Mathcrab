@@ -21,10 +21,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Centered worksheet page canvas with Mathcad-style upright blue unit styling and
   defined-variable shadowing.
 - Unicode and Greek identifier support (`π`, `α`, `Ω`, `°`) in `.mcrab` serialization and
-  autosave.
+  autosave, extended to `℃`/`℉`.
+- Mathcad temperature-interval units `Δ°C`/`Δ°F` (and Unicode `Δ℃`/`Δ℉`
+  spellings), the `R` Rankine alias, and Unicode Celsius/Fahrenheit aliases
+  `℃`/`℉` in units, core identifiers, parser lexing, and `.mcdx` import.
+- `.mcdx` importer support for stepped and plain ranges, complex/imaginary
+  numbers, strings, parentheses, `provenance`/result metadata, `unitedValue`
+  unit monomials (including affine temperatures and scaled/powered units),
+  comparisons/logical operators, identifier function application with
+  `sequence` arguments, function definitions in both `function`/`boundVars`
+  and `apply`-target forms, and `eval`-wrapped definitions.
+- Focused Mathcad-source regression suites and an audit report in
+  [`docs/mathcad-source-audit.md`](docs/mathcad-source-audit.md).
+
+### Changed
+- Numeric comparisons now follow Mathcad's default `5e-13` fuzzy equality and
+  ordering band; pure imaginary values order by imaginary part, mixed complex
+  ordering remains an error, and strings use ordinal ordering.
+- Default ranges choose their step sign from endpoint order for plain
+  dimensionless values (so `5..0` counts down), use Mathcad's range count
+  formula, and interpolate exact endpoints for ascending non-integer steps;
+  ranges with units require an explicit step.
+- `mod` follows Mathcad `mcmod` (sign of dividend, roundoff/small-residue
+  snapping, significance loss); `atan2(x, y) = arg(x + yi)` and `atan2(0, 0)` is
+  a domain error; negative real powers with exponent `0.5` produce an exact
+  imaginary root; power results above `1e307` report overflow.
+- CLI display of `.mcrab`/`.mcdx` results honors worksheet precision,
+  unit-visibility, derived-SI simplification, and Unicode exponents like the
+  desktop app.
+- `.mcdx` coordinates and sizes are converted from WPF DIPs (96/in) to
+  document points (72/in).
 
 ### Fixed
 - Proportional font metrics for text regions, eliminating caret drift.
+- Complex multiply/divide/square-root no longer overflow or underflow at
+  extreme finite magnitudes; infallible `Dimension` operators no longer panic.
+- Mathcad customary units use exact reference-derived factors (`slug`, `psi`,
+  `psf`, `hp`); `psf` no longer uses a rounded literal.
+- `.mcrab` validation shares the parser/core Unicode identifier rule
+  (including `℃`/`℉`) and round-trips those names.
+- Renderer no longer displays `-0` for negative zero AST literals and
+  parenthesizes logical-`Not` power bases.
 
 ## [0.1.0] - 2026-12-21
 

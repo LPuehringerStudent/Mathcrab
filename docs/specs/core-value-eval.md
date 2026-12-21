@@ -28,8 +28,13 @@
   rows * cols`, row-major scalar Values; nested arrays rejected. `Vector` is a
   1-D `Vec<Value>`.
 - `RangeValue { start, step, end, dim, display }`: finite canonical values, same
-  dimension, non-zero step that progresses toward `end`, length capped by
-  `MAX_RANGE_LEN = 1_000_000`; complex ranges/mixed dimensions invalid.
+  dimension, non-zero step that progresses toward `end`; default ranges choose
+  a `+1` or `-1` step from endpoint order for plain dimensionless values as in
+  Mathcad `RngVal.mkRange2`, while ranges with units require an explicit next
+  value. Length is capped by `MAX_RANGE_LEN = 1_000_000`; count uses Mathcad's
+  `int(1.00000000001 * (end-start)/step) + 1` and ascending non-integer step
+  ranges interpolate exact endpoints (`RngValInterpolate`) to avoid drift;
+  complex ranges/mixed dimensions invalid.
 - `FunctionValue`: `name: Option<String>`, params, `Arc<Expr>` body,
   `Arc<HashMap<String, Value>>` captured lexical snapshot; structural equality.
 - `Value::Error(Box<ValueError>)` and `Value::Undefined` are inert document
@@ -72,7 +77,11 @@
   User functions override builtins of the same name.
 - `if(cond, then, else)` is a lazy special form: `cond` must be `Bool`; only the
   selected branch is evaluated. `&&`/`||` short-circuit; `!` is eager.
-  Comparisons produce `Bool`; ordering complex values returns `TypeMismatch`.
+  Comparisons produce `Bool`. Mathcad's default numeric comparison fuzz
+  (`5e-13`: `|x-y| < fuzz*|x+y|`) applies to equality and suppresses ordering
+  inside the band; complex equality uses the component fuzz rule, pure
+  imaginary values order by imaginary part, mixed complex ordering returns
+  `TypeMismatch`, and strings order ordinally (booleans remain unordered).
 
 ## Numeric and operation rules
 
@@ -84,11 +93,15 @@
   exponent that fits in `i8` (`NonScalarExponent` otherwise; for example
   `(1 m)^200` is rejected because 200 exceeds `i8`), and checked exponent
   multiplication yields `DimensionOverflow` (for example `(1 m^100)^2`).
-  `0^0 = 1`; `0^negative` is `DivisionByZero`.
+  `0^0 = 1`; `0^negative` is `DivisionByZero`; Mathcad's `mcpwr` overflow
+  guard rejects result components above `1e307`; `(-b)^0.5` for `b > 0` yields
+  the exact imaginary root `i*sqrt(b)`.
 - Complex arithmetic uses principal branch with `arg ∈ (-π, π]`, cut on
   negative real axis; real-axis folded results canonicalise to `Number::Real`.
-  `sqrt(-1) = i`, `ln(-1) = iπ`, `asin(2)` complex; trig/hyperbolic/log/root
-  builtins lift to complex where defined; non-finite outcomes error.
+  Complex multiply/divide/sqrt normalize scales to avoid avoidable
+  overflow/underflow at extreme finite magnitudes. `sqrt(-1) = i`,
+  `ln(-1) = iπ`, `asin(2)` complex; trig/hyperbolic/log/root builtins lift to
+  complex where defined; non-finite outcomes error.
 - Affine temperature points:
   - `20 °C` is a temperature point stored canonically as 293.15 K with
     `display: Some("°C")`; below absolute zero is
@@ -111,16 +124,23 @@
   - Zero-based indexing; out-of-bounds returns `IndexOutOfBounds { axis, index,
     len }` with axis `"index"`, `"row"`, or `"column"`; negative index reported
     with `index == usize::MAX` display text "negative index".
-  - Ranges: `a..b` uses default step in one display unit of `a` (else SI base
-    unit) and must progress toward `b`; explicit `a, next..b` step `next - a`;
-    `step == 0`/wrong direction/endpoints invalid → `InvalidRange`; exceeding
-    cap → `RangeTooLong { limit }`; `len`, `element`, indexing.
+  - Ranges: for plain dimensionless numbers, `a..b` uses a default step of
+    `+1` or `-1` following endpoint order, as in Mathcad `mkRange2`; a range
+    with units (dimensioned or display-unit) must supply an explicit second
+    value and otherwise returns `InvalidRange`, per Mathcad `range_operators`
+    help. Explicit `a, next..b` step `next - a`; `step == 0`/wrong
+    direction/endpoints invalid → `InvalidRange`; cap overflow →
+    `RangeTooLong { limit }`; ascending non-integer step ranges interpolate
+    exact endpoints without drift; `len`, `element`, indexing.
 - Builtins (all use `ValueError` categories and RFC 0001 rules):
   - real/complex: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`,
     `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `ln`, `log`/`log10`, `log2`,
     `sqrt`, `cbrt`, `abs`, `sign`, `floor`, `ceil`, `round` (half away from
-    zero), `trunc`, `atan2`, `min`/`max` (2+ args), `mod`, `polar`, `re`, `im`,
-    `arg`, `conj`/`conjugate`;
+    zero), `trunc`, `atan2` (`atan2(x, y) = arg(x + yi)`; `atan2(0,0)` is
+    `InvalidArgument`), `min`/`max` (2+ args), `mod` (Mathcad `mcmod`:
+    dividend sign, quotient roundoff snap,
+    tiny-residue snap, significance loss), `polar`, `re`, `im`, `arg`,
+    `conj`/`conjugate`;
   - `cbrt`: real inputs use the real cube root, including negative reals
     (`cbrt(-8) = -2`); complex inputs use the principal cube root; non-finite
     outcomes error.
