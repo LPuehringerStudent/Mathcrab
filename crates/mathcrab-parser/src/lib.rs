@@ -175,9 +175,19 @@ fn lex(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
                     j += 1;
                     has_digits = true;
                 }
-                if has_digits {
-                    i = j;
+                if !has_digits {
+                    return Err(ParseError {
+                        pos: start,
+                        message: "incomplete exponent in number literal".into(),
+                    });
                 }
+                i = j;
+            }
+            if chars.get(i) == Some(&'.') && chars.get(i + 1) != Some(&'.') {
+                return Err(ParseError {
+                    pos: i,
+                    message: "malformed number literal".into(),
+                });
             }
             let s: String = chars[start..i].iter().collect();
             let n: f64 = s.parse().map_err(|_| ParseError {
@@ -677,7 +687,7 @@ pub fn parse_statement(src: &str) -> Result<Statement, ParseError> {
         let mut p = Parser {
             toks,
             i: after_define,
-            end: src.len(),
+            end: src.chars().count(),
         };
         let body = p.expr()?;
         if p.i != p.toks.len() {
@@ -688,7 +698,7 @@ pub fn parse_statement(src: &str) -> Result<Statement, ParseError> {
     let mut p = Parser {
         toks,
         i: 0,
-        end: src.len(),
+        end: src.chars().count(),
     };
 
     if let (Some(Tok::Ident(name)), Some(Tok::Define)) =
