@@ -13,17 +13,28 @@
 //! # Mapping
 //!
 //! - Top-level fields, in canonical order: `format`, `version`, `title`,
-//!   `pages`, `regions`, `settings`, and optional `metadata` (omitted when
-//!   empty). Region fields: `id`, `page`, `position`, optional `size`, optional
-//!   per-region flags/formatting (`disable_calc`, `show_border`, `optimize`,
-//!   `display_unit`, `result_format`; each omitted when at its default/absent),
-//!   `kind`, then the kind payload (`statement` for math, `text` for text).
+//!   `pages`, `regions`, `settings`, optional `header_footer`, and optional
+//!   `metadata` (omitted when empty). Region fields: `id`, `page`, `position`,
+//!   optional `size`, optional per-region flags/formatting (`disable_calc`,
+//!   `show_border`, `optimize`, `display_unit`, `result_format`; each omitted
+//!   when at its default/absent), `kind`, then the kind payload (`statement`
+//!   for math, `text` for text, `collapsed`/`height`/`locked`/`children` for
+//!   areas, `source`/`display_*` for images, `columns`/`rows` for tables,
+//!   `children` for solve blocks, `path` for includes; page breaks have no
+//!   payload).
 //! - `settings` always emits the legacy v0 `unit_system`, `show_units`, and
-//!   `precision` fields. Optional `calculation` and `result_format` objects
-//!   carry [`CalculationSettings`] and [`crate::ResultFormat`];
-//!   they are omitted when equal to their Prime 12 defaults so existing v0
-//!   files keep byte-identical canonical output. When present, missing
-//!   subfields default to those same Prime 12 values.
+//!   `precision` fields. Optional `calculation`, `result_format`, and
+//!   `page_presentation` objects carry [`CalculationSettings`],
+//!   [`crate::ResultFormat`], and [`crate::PagePresentation`]; they are
+//!   omitted when equal to their defaults so existing v0 files keep
+//!   byte-identical canonical output. When present, missing subfields default
+//!   to those same values.
+//! - `header_footer` is omitted when equal to [`crate::HeaderFooterSet`]'s
+//!   default; when present it stores the four item collections, pagination
+//!   metadata, and text/math/image/dynamic-field items. Embedded images are
+//!   strict base64 PNG/JPEG capped at [`MAX_IMAGE_BYTES`]; image and include
+//!   paths must be safe relative paths. Nested area/solve-block children carry
+//!   fully validated region objects without `page` or `size` fields.
 //! - Regions are written sorted by ascending `id`; IDs are unique and stable.
 //!   `Worksheet::next_id` is not stored and is recomputed as `max(id) + 1`
 //!   (or `0` for an empty worksheet) when loading.
@@ -85,7 +96,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement, is_valid_identifier};
@@ -97,7 +108,12 @@ use crate::settings::{
     ResultFormat, ResultFormatOverride, SettingsError, TableCoordinate, TableSize, UnitFormat,
     UnitFormatOverride, ZeroOverZeroPolicy,
 };
-use crate::{Metadata, Page, Position, Region, RegionKind, Settings, Size, UnitSystem, Worksheet};
+use crate::{
+    Area, GridSize, HeaderFooterField, HeaderFooterItem, HeaderFooterSet, ImageContent,
+    ImageFormat, ImageSource, IncludeWorksheet, Metadata, Page, PagePresentation, PageViewMode,
+    Position, Region, RegionKind, Settings, Size, SolveBlock, SolveBlockChild, SolveBlockRole,
+    TableColumn, TableData, UnitSystem, Worksheet,
+};
 
 /// Literal value of the top-level `format` field.
 pub const FORMAT_NAME: &str = "mathcrab.worksheet";
@@ -125,6 +141,51 @@ pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
 
 /// Maximum page width or height in points.
 pub const MAX_PAGE_DIMENSION_PT: f32 = 1_000_000.0;
+
+/// Maximum decoded size of one embedded image in bytes (8 MiB).
+pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum accepted base64 encoded length for one embedded image.
+pub const MAX_IMAGE_ENCODED_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
+
+/// Maximum display width or height of an image region in points.
+pub const MAX_IMAGE_DISPLAY_PT: f32 = MAX_PAGE_DIMENSION_PT;
+
+/// Maximum nested container depth for areas and solve blocks.
+pub const MAX_CONTAINER_DEPTH: usize = 64;
+
+/// Maximum include nesting depth accepted during include resolution.
+pub const MAX_INCLUDE_DEPTH: usize = 64;
+
+/// Maximum relative path length for image and include references, in bytes.
+pub const MAX_RELATIVE_PATH_LEN: usize = 4096;
+
+/// Maximum number of columns in an input table.
+pub const MAX_TABLE_COLUMNS: usize = 1024;
+
+/// Maximum number of rows in an input table.
+pub const MAX_TABLE_ROWS: usize = 100_000;
+
+/// Maximum total number of numeric cells in one input table.
+pub const MAX_TABLE_CELLS: usize = 1_000_000;
+
+/// Maximum number of items in each header/footer collection.
+pub const MAX_HEADER_FOOTER_ITEMS: usize = 1024;
+
+/// Maximum UTF-8 byte length of one header/footer text item.
+pub const MAX_HEADER_FOOTER_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Maximum supported starting page number.
+pub const MAX_PAGE_NUMBER: u32 = 1_000_000;
+
+/// Maximum absolute value of `total_pages_offset`.
+pub const MAX_TOTAL_PAGES_OFFSET: i32 = 1_000_000;
+
+/// Maximum length of a portable area protection hash/descriptor.
+pub const MAX_PROTECTION_HASH_LEN: usize = 256;
+
+/// Maximum number of child regions in one area or solve block container.
+pub const MAX_CONTAINER_CHILDREN: usize = 10_000;
 
 /// Errors produced while reading, validating, or writing `.mcrab` documents.
 #[derive(Debug)]
@@ -160,6 +221,12 @@ pub enum McrabError {
         /// The unsupported feature/tag value.
         feature: String,
     },
+    /// Include worksheet resolution encountered a circular reference.
+    IncludeCycle {
+        /// Canonical include chain from the entry point back to the cycle,
+        /// rendered for diagnostics.
+        chain: Vec<String>,
+    },
 }
 
 impl fmt::Display for McrabError {
@@ -186,6 +253,13 @@ impl fmt::Display for McrabError {
             Self::UnsupportedFeature { path, feature } => {
                 write!(f, "unsupported .mcrab feature at {path}: {feature}")
             }
+            Self::IncludeCycle { chain } => {
+                write!(
+                    f,
+                    "circular .mcrab include detected: {}",
+                    chain.join(" -> ")
+                )
+            }
         }
     }
 }
@@ -200,7 +274,8 @@ impl std::error::Error for McrabError {
             | Self::UnsupportedFormat(_)
             | Self::UnsupportedVersion { .. }
             | Self::Validation { .. }
-            | Self::UnsupportedFeature { .. } => None,
+            | Self::UnsupportedFeature { .. }
+            | Self::IncludeCycle { .. } => None,
         }
     }
 }
@@ -397,6 +472,174 @@ fn write_temp_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         drop(file);
         let _ = std::fs::remove_file(path);
         return Err(error);
+    }
+    Ok(())
+}
+
+/// One region produced by resolving [`RegionKind::Include`] references.
+///
+/// Container shells (areas and solve blocks) are flattened so every returned
+/// region is a leaf in evaluation order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedRegion {
+    /// Canonical path of the included `.mcrab` file this region came from, or
+    /// `None` for regions belonging to the root worksheet.
+    pub source_path: Option<PathBuf>,
+    /// Region imported at this point in reading order.
+    pub region: Region,
+}
+
+/// Resolve include regions in `worksheet` relative to `base_dir`.
+///
+/// Returns leaf regions in evaluation order with each enabled
+/// [`RegionKind::Include`] replaced at its point in reading order by the
+/// included worksheet's regions, recursively. Include regions with
+/// [`Region::disable_calc`] set are skipped. Direct and indirect include
+/// cycles fail with [`McrabError::IncludeCycle`]; missing files map to
+/// [`McrabError::Io`]; include depth is capped at [`MAX_INCLUDE_DEPTH`].
+pub fn resolve_includes(
+    worksheet: &Worksheet,
+    base_dir: impl AsRef<Path>,
+) -> Result<Vec<ResolvedRegion>, McrabError> {
+    let mut out = Vec::new();
+    let mut chain = Vec::new();
+    resolve_worksheet_includes(worksheet, base_dir.as_ref(), &mut chain, 0, None, &mut out)?;
+    Ok(out)
+}
+
+/// Load the `.mcrab` file at `path` and resolve all of its include regions.
+///
+/// The root file's canonical path seeds cycle detection so a worksheet that
+/// directly or indirectly includes itself fails immediately with
+/// [`McrabError::IncludeCycle`].
+pub fn resolve_includes_path(path: impl AsRef<Path>) -> Result<Vec<ResolvedRegion>, McrabError> {
+    let canonical = std::fs::canonicalize(path.as_ref()).map_err(McrabError::Io)?;
+    let worksheet = read_mcrab_path(&canonical)?;
+    let base_dir = canonical
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let mut out = Vec::new();
+    let mut chain = vec![canonical];
+    resolve_worksheet_includes(&worksheet, &base_dir, &mut chain, 0, None, &mut out)?;
+    Ok(out)
+}
+
+fn resolve_worksheet_includes(
+    worksheet: &Worksheet,
+    base_dir: &Path,
+    chain: &mut Vec<PathBuf>,
+    depth: usize,
+    source_path: Option<&Path>,
+    out: &mut Vec<ResolvedRegion>,
+) -> Result<(), McrabError> {
+    for region in worksheet.evaluation_order() {
+        match &region.kind {
+            RegionKind::Area(_) | RegionKind::SolveBlock(_) => continue,
+            RegionKind::Include(include) => {
+                if region.disable_calc {
+                    continue;
+                }
+                validate_relative_path(&include.path, "include.path", Some("mcrab"))?;
+                let target = base_dir.join(&include.path);
+                let canonical = std::fs::canonicalize(&target).map_err(McrabError::Io)?;
+                if chain.iter().any(|entry| entry == &canonical) {
+                    let mut cycle: Vec<String> = chain
+                        .iter()
+                        .map(|entry| entry.display().to_string())
+                        .collect();
+                    cycle.push(canonical.display().to_string());
+                    return Err(McrabError::IncludeCycle { chain: cycle });
+                }
+                if depth + 1 > MAX_INCLUDE_DEPTH {
+                    return Err(validation(
+                        "include.path",
+                        format!("include nesting exceeds maximum depth {MAX_INCLUDE_DEPTH}"),
+                    ));
+                }
+                let included = read_mcrab_path(&canonical)?;
+                let included_dir = canonical
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                chain.push(canonical.clone());
+                let result = resolve_worksheet_includes(
+                    &included,
+                    included_dir,
+                    chain,
+                    depth + 1,
+                    Some(&canonical),
+                    out,
+                );
+                chain.pop();
+                result?;
+            }
+            _ => {
+                if out.len() >= MAX_REGIONS {
+                    return Err(validation(
+                        "includes",
+                        format!("resolved region count exceeds maximum {MAX_REGIONS}"),
+                    ));
+                }
+                out.push(ResolvedRegion {
+                    source_path: source_path.map(Path::to_path_buf),
+                    region: region.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative_path(
+    path: &str,
+    path_label: &str,
+    required_extension: Option<&str>,
+) -> Result<(), McrabError> {
+    if path.is_empty() {
+        return Err(validation(path_label, "expected a non-empty relative path"));
+    }
+    if path.len() > MAX_RELATIVE_PATH_LEN {
+        return Err(validation(
+            path_label,
+            format!("path length exceeds maximum {MAX_RELATIVE_PATH_LEN} bytes"),
+        ));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(validation(
+            path_label,
+            "path must not contain control characters",
+        ));
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(validation(path_label, "path must be relative"));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(validation(
+            path_label,
+            "path must not contain a drive prefix",
+        ));
+    }
+    for component in path.split(['/', '\\']) {
+        if component == "." {
+            continue;
+        }
+        if component.is_empty() || component == ".." {
+            return Err(validation(
+                path_label,
+                "path contains an empty or traversal component",
+            ));
+        }
+    }
+    if let Some(extension) = required_extension {
+        let suffix = format!(".{}", extension.to_ascii_lowercase());
+        if !path.to_ascii_lowercase().ends_with(&suffix) {
+            return Err(validation(
+                path_label,
+                format!("path must end with {suffix:?}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -638,6 +881,338 @@ fn parse_positive_f32(number: f64, path: &str, max: Option<f32>) -> Result<f32, 
     Ok(value)
 }
 
+fn decode_strict_base64(data: &str, path: &str) -> Result<Vec<u8>, McrabError> {
+    if data.is_empty() {
+        return Err(validation(path, "expected non-empty base64 image data"));
+    }
+    if data.len() > MAX_IMAGE_ENCODED_BYTES {
+        return Err(validation(
+            path,
+            format!(
+                "embedded image base64 length {} exceeds maximum {MAX_IMAGE_ENCODED_BYTES} bytes",
+                data.len()
+            ),
+        ));
+    }
+    let bytes = data.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(validation(
+            path,
+            "base64 data length must be a multiple of four",
+        ));
+    }
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let chunk_count = chunks.len();
+    let mut out = Vec::with_capacity(chunk_count.saturating_mul(3));
+    for (chunk_index, chunk) in chunks.iter().enumerate() {
+        let is_last = chunk_index + 1 == chunk_count;
+        let mut values = [0u8; 4];
+        let mut padding = 0usize;
+        for (position, &byte) in chunk.iter().enumerate() {
+            if byte == b'=' {
+                if !is_last || position < 2 {
+                    return Err(validation(path, "invalid base64 padding"));
+                }
+                if padding == 0 && position == 2 && chunk[3] != b'=' {
+                    return Err(validation(path, "invalid base64 padding"));
+                }
+                if padding > 0 && position != 3 {
+                    return Err(validation(path, "invalid base64 padding"));
+                }
+                padding += 1;
+                continue;
+            }
+            if padding > 0 {
+                return Err(validation(
+                    path,
+                    "base64 padding may only appear at the end",
+                ));
+            }
+            values[position] = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => {
+                    return Err(validation(
+                        path,
+                        format!("invalid base64 character {:?}", char::from(byte)),
+                    ));
+                }
+            };
+        }
+        if padding == 2 && (values[1] & 0x0f) != 0 {
+            return Err(validation(path, "non-canonical base64 padding bits"));
+        }
+        if padding == 1 && (values[2] & 0x03) != 0 {
+            return Err(validation(path, "non-canonical base64 padding bits"));
+        }
+        let triple = (u32::from(values[0]) << 18)
+            | (u32::from(values[1]) << 12)
+            | (u32::from(values[2]) << 6)
+            | u32::from(values[3]);
+        out.push((triple >> 16) as u8);
+        if padding < 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if padding == 0 {
+            out.push(triple as u8);
+        }
+        if out.len() > MAX_IMAGE_BYTES {
+            return Err(validation(
+                path,
+                format!("decoded embedded image exceeds maximum {MAX_IMAGE_BYTES} bytes"),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn validate_embedded_image(format: ImageFormat, data: &str, path: &str) -> Result<(), McrabError> {
+    let decoded = decode_strict_base64(data, path)?;
+    let matches_format = match format {
+        ImageFormat::Png => decoded.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        ImageFormat::Jpeg => decoded.starts_with(&[0xFF, 0xD8, 0xFF]),
+    };
+    if !matches_format {
+        return Err(validation(
+            path,
+            format!(
+                "embedded image bytes do not match declared {} signature",
+                format.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_image_content(image: &ImageContent, path: &str) -> Result<(), McrabError> {
+    validate_positive_f32(
+        image.display_width,
+        &child_path(path, "display_width"),
+        Some(MAX_IMAGE_DISPLAY_PT),
+    )?;
+    validate_positive_f32(
+        image.display_height,
+        &child_path(path, "display_height"),
+        Some(MAX_IMAGE_DISPLAY_PT),
+    )?;
+    let source_path = child_path(path, "source");
+    match &image.source {
+        ImageSource::Embedded { format, base64 } => {
+            validate_embedded_image(*format, base64, &child_path(&source_path, "data"))?;
+        }
+        ImageSource::Path(reference) => {
+            validate_relative_path(reference, &child_path(&source_path, "path"), None)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_table_data(table: &TableData, path: &str) -> Result<(), McrabError> {
+    if table.columns.is_empty() {
+        return Err(validation(
+            child_path(path, "columns"),
+            "input table requires at least one column",
+        ));
+    }
+    if table.columns.len() > MAX_TABLE_COLUMNS {
+        return Err(validation(
+            child_path(path, "columns"),
+            format!(
+                "column count {} exceeds maximum {MAX_TABLE_COLUMNS}",
+                table.columns.len()
+            ),
+        ));
+    }
+    let columns_path = child_path(path, "columns");
+    for (index, column) in table.columns.iter().enumerate() {
+        let column_path = index_path(&columns_path, index);
+        validate_identifier(&column.name, &child_path(&column_path, "name"))?;
+        if table.columns[..index]
+            .iter()
+            .any(|existing| existing.name == column.name)
+        {
+            return Err(validation(
+                child_path(&column_path, "name"),
+                format!("duplicate table column name {:?}", column.name),
+            ));
+        }
+        if let Some(unit) = &column.unit {
+            if unit.trim().is_empty() {
+                return Err(validation(
+                    child_path(&column_path, "unit"),
+                    "expected a non-empty unit symbol",
+                ));
+            }
+            if unit.chars().any(char::is_control) || unit.len() > 256 {
+                return Err(validation(
+                    child_path(&column_path, "unit"),
+                    "invalid unit symbol",
+                ));
+            }
+        }
+    }
+    let rows_path = child_path(path, "rows");
+    if table.rows.len() > MAX_TABLE_ROWS {
+        return Err(validation(
+            &rows_path,
+            format!(
+                "row count {} exceeds maximum {MAX_TABLE_ROWS}",
+                table.rows.len()
+            ),
+        ));
+    }
+    let width = table.columns.len();
+    let mut cells = 0usize;
+    for (row_index, row) in table.rows.iter().enumerate() {
+        let row_path = index_path(&rows_path, row_index);
+        if row.len() != width {
+            return Err(validation(
+                &row_path,
+                format!("table row has {} value(s), expected {width}", row.len()),
+            ));
+        }
+        cells = cells
+            .checked_add(row.len())
+            .ok_or_else(|| validation(&rows_path, "table cell count overflow"))?;
+        if cells > MAX_TABLE_CELLS {
+            return Err(validation(
+                &rows_path,
+                format!("table cell count exceeds maximum {MAX_TABLE_CELLS}"),
+            ));
+        }
+        for (column_index, value) in row.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(validation(
+                    index_path(&row_path, column_index),
+                    "expected a finite number",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_area_data(area: &Area, path: &str) -> Result<(), McrabError> {
+    if !area.height.is_finite() || area.height < 0.0 || area.height > MAX_PAGE_DIMENSION_PT {
+        return Err(validation(
+            child_path(path, "height"),
+            "expected a finite non-negative height within page limits",
+        ));
+    }
+    if area.children.len() > MAX_CONTAINER_CHILDREN {
+        return Err(validation(
+            child_path(path, "children"),
+            format!(
+                "area child count {} exceeds maximum {MAX_CONTAINER_CHILDREN}",
+                area.children.len()
+            ),
+        ));
+    }
+    if let Some(hash) = &area.protection_hash
+        && (hash.is_empty()
+            || hash.len() > MAX_PROTECTION_HASH_LEN
+            || hash.chars().any(char::is_control))
+    {
+        return Err(validation(
+            child_path(path, "protection_hash"),
+            format!(
+                "protection hash must be non-empty, at most {MAX_PROTECTION_HASH_LEN} bytes, and contain no control characters"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_solve_block_data(block: &SolveBlock, path: &str) -> Result<(), McrabError> {
+    if block.children.len() > MAX_CONTAINER_CHILDREN {
+        return Err(validation(
+            child_path(path, "children"),
+            format!(
+                "solve block child count {} exceeds maximum {MAX_CONTAINER_CHILDREN}",
+                block.children.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_include_data(path_value: &str, path: &str) -> Result<(), McrabError> {
+    validate_relative_path(path_value, path, Some("mcrab"))
+}
+
+fn validate_header_footer_item(
+    item: &HeaderFooterItem,
+    path: &str,
+    json_depth: usize,
+) -> Result<(), McrabError> {
+    check_json_depth(json_depth, path)?;
+    match item {
+        HeaderFooterItem::Text(text) => {
+            if text.len() > MAX_HEADER_FOOTER_TEXT_BYTES {
+                return Err(validation(
+                    child_path(path, "text"),
+                    format!(
+                        "header/footer text is {} bytes, exceeding maximum {MAX_HEADER_FOOTER_TEXT_BYTES} bytes",
+                        text.len()
+                    ),
+                ));
+            }
+        }
+        HeaderFooterItem::Math(_) => {}
+        HeaderFooterItem::Image(image) => {
+            validate_image_content(image, path)?;
+        }
+        HeaderFooterItem::Field(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_header_footer(set: &HeaderFooterSet) -> Result<(), McrabError> {
+    if set.starting_page_number > MAX_PAGE_NUMBER {
+        return Err(validation(
+            "header_footer.starting_page_number",
+            format!(
+                "starting page number {} exceeds maximum {MAX_PAGE_NUMBER}",
+                set.starting_page_number
+            ),
+        ));
+    }
+    if set.total_pages_offset.abs() > MAX_TOTAL_PAGES_OFFSET {
+        return Err(validation(
+            "header_footer.total_pages_offset",
+            format!(
+                "total pages offset {} exceeds maximum {MAX_TOTAL_PAGES_OFFSET}",
+                set.total_pages_offset
+            ),
+        ));
+    }
+    let collections: [(&str, &[HeaderFooterItem]); 4] = [
+        ("header", &set.header),
+        ("footer", &set.footer),
+        ("first_page_header", &set.first_page_header),
+        ("first_page_footer", &set.first_page_footer),
+    ];
+    for (name, items) in collections {
+        if items.len() > MAX_HEADER_FOOTER_ITEMS {
+            return Err(validation(
+                child_path("header_footer", name),
+                format!(
+                    "item count {} exceeds maximum {MAX_HEADER_FOOTER_ITEMS}",
+                    items.len()
+                ),
+            ));
+        }
+        for (index, item) in items.iter().enumerate() {
+            let item_path = index_path(&child_path("header_footer", name), index);
+            validate_header_footer_item(item, &item_path, 4)?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError> {
     let found_format = match object.get("format") {
         None => "missing".to_string(),
@@ -675,7 +1250,14 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
     check_unknown_fields(
         object,
         &[
-            "format", "version", "title", "pages", "regions", "settings", "metadata",
+            "format",
+            "version",
+            "title",
+            "pages",
+            "regions",
+            "settings",
+            "header_footer",
+            "metadata",
         ],
         "",
     )?;
@@ -683,8 +1265,13 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
     let title = require_string(object, "title", "")?.to_string();
     let pages = parse_pages(require_field(object, "pages", "")?)?;
     let regions = parse_regions(require_field(object, "regions", "")?, pages.len())?;
-    let (settings, calculation, result_format) =
+    let (settings, calculation, result_format, page_presentation) =
         parse_worksheet_settings(require_field(object, "settings", "")?)?;
+    let header_footer = match object.get("header_footer") {
+        Some(value) => parse_header_footer(value)?,
+        None => HeaderFooterSet::default(),
+    };
+    validate_header_footer(&header_footer)?;
     let metadata = match object.get("metadata") {
         Some(value) => parse_metadata(value)?,
         None => Metadata::new(),
@@ -703,6 +1290,17 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
         if max_next > next_id {
             next_id = max_next;
         }
+        let nested_max = max_nested_region_id(&parsed.region.kind);
+        if let Some(nested_id) = nested_max.and_then(|id| id.checked_add(1)) {
+            if nested_id > next_id {
+                next_id = nested_id;
+            }
+        } else if nested_max == Some(u64::MAX) {
+            return Err(validation(
+                index_path("regions", index),
+                "nested region id u64::MAX leaves no representable next id",
+            ));
+        }
         if let Some(size) = parsed.size {
             region_sizes.insert(parsed.id, size);
         }
@@ -717,12 +1315,59 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
         settings,
         calculation,
         result_format,
+        header_footer,
+        page_presentation,
         metadata,
         region_sizes,
         region_pages,
         regions: regions.into_iter().map(|parsed| parsed.region).collect(),
         next_id,
     })
+}
+
+fn max_nested_region_id(kind: &RegionKind) -> Option<u64> {
+    fn walk(region: &Region, max_id: &mut Option<u64>) {
+        match &region.kind {
+            RegionKind::Area(area) => {
+                for child in &area.children {
+                    if max_id.is_none_or(|current| child.id > current) {
+                        *max_id = Some(child.id);
+                    }
+                    walk(child, max_id);
+                }
+            }
+            RegionKind::SolveBlock(block) => {
+                for child in &block.children {
+                    if max_id.is_none_or(|current| child.region.id > current) {
+                        *max_id = Some(child.region.id);
+                    }
+                    walk(&child.region, max_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut max_id = None;
+    match kind {
+        RegionKind::Area(area) => {
+            for child in &area.children {
+                if max_id.is_none_or(|current| child.id > current) {
+                    max_id = Some(child.id);
+                }
+                walk(child, &mut max_id);
+            }
+        }
+        RegionKind::SolveBlock(block) => {
+            for child in &block.children {
+                if max_id.is_none_or(|current| child.region.id > current) {
+                    max_id = Some(child.region.id);
+                }
+                walk(&child.region, &mut max_id);
+            }
+        }
+        _ => {}
+    }
+    max_id
 }
 
 struct ParsedRegion {
@@ -763,7 +1408,15 @@ fn parse_pages(value: &Value) -> Result<Vec<Page>, McrabError> {
 
 fn parse_worksheet_settings(
     value: &Value,
-) -> Result<(Settings, CalculationSettings, ResultFormat), McrabError> {
+) -> Result<
+    (
+        Settings,
+        CalculationSettings,
+        ResultFormat,
+        PagePresentation,
+    ),
+    McrabError,
+> {
     let object = expect_object(value, "settings")?;
     check_unknown_fields(
         object,
@@ -773,6 +1426,7 @@ fn parse_worksheet_settings(
             "precision",
             "calculation",
             "result_format",
+            "page_presentation",
         ],
         "settings",
     )?;
@@ -803,6 +1457,10 @@ fn parse_worksheet_settings(
         Some(value) => parse_result_format(value, "settings.result_format")?,
         None => ResultFormat::default(),
     };
+    let page_presentation = match object.get("page_presentation") {
+        Some(value) => parse_page_presentation(value, "settings.page_presentation")?,
+        None => PagePresentation::default(),
+    };
     Ok((
         Settings {
             unit_system,
@@ -811,7 +1469,269 @@ fn parse_worksheet_settings(
         },
         calculation,
         result_format,
+        page_presentation,
     ))
+}
+
+fn parse_page_presentation(value: &Value, path: &str) -> Result<PagePresentation, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &["view_mode", "grid_size", "show_page_frame", "show_hf_grid"],
+        path,
+    )?;
+    let defaults = PagePresentation::default();
+    let view_mode = match object.get("view_mode") {
+        None => defaults.view_mode,
+        Some(Value::String(token)) => PageViewMode::parse(token).ok_or_else(|| {
+            validation(
+                child_path(path, "view_mode"),
+                format!("unknown page view mode {token:?}"),
+            )
+        })?,
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "view_mode"),
+                "expected a string",
+            ));
+        }
+    };
+    let grid_size = match object.get("grid_size") {
+        None => defaults.grid_size,
+        Some(Value::String(token)) => GridSize::parse(token).ok_or_else(|| {
+            validation(
+                child_path(path, "grid_size"),
+                format!("unknown grid size {token:?}"),
+            )
+        })?,
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "grid_size"),
+                "expected a string",
+            ));
+        }
+    };
+    Ok(PagePresentation {
+        view_mode,
+        grid_size,
+        show_page_frame: optional_bool(object, "show_page_frame", path)?
+            .unwrap_or(defaults.show_page_frame),
+        show_hf_grid: optional_bool(object, "show_hf_grid", path)?.unwrap_or(defaults.show_hf_grid),
+    })
+}
+
+fn parse_header_footer(value: &Value) -> Result<HeaderFooterSet, McrabError> {
+    let path = "header_footer";
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "header",
+            "footer",
+            "first_page_header",
+            "first_page_footer",
+            "different_first_page",
+            "starting_page_number",
+            "total_pages_offset",
+        ],
+        path,
+    )?;
+    let defaults = HeaderFooterSet::default();
+    let parse_items = |key: &str| -> Result<Vec<HeaderFooterItem>, McrabError> {
+        let item_path = child_path(path, key);
+        match object.get(key) {
+            None => Ok(Vec::new()),
+            Some(value) => {
+                let array = value.as_array().ok_or_else(|| {
+                    validation(&item_path, "expected an array of header/footer items")
+                })?;
+                if array.len() > MAX_HEADER_FOOTER_ITEMS {
+                    return Err(validation(
+                        &item_path,
+                        format!(
+                            "item count {} exceeds maximum {MAX_HEADER_FOOTER_ITEMS}",
+                            array.len()
+                        ),
+                    ));
+                }
+                let mut items = Vec::with_capacity(array.len());
+                for (index, value) in array.iter().enumerate() {
+                    items.push(parse_header_footer_item(
+                        value,
+                        &index_path(&item_path, index),
+                    )?);
+                }
+                Ok(items)
+            }
+        }
+    };
+    let header = parse_items("header")?;
+    let footer = parse_items("footer")?;
+    let first_page_header = parse_items("first_page_header")?;
+    let first_page_footer = parse_items("first_page_footer")?;
+    let different_first_page = optional_bool(object, "different_first_page", path)?
+        .unwrap_or(defaults.different_first_page);
+    let starting_page_number = match optional_u64(object, "starting_page_number", path)? {
+        None => defaults.starting_page_number,
+        Some(value) => u32::try_from(value).map_err(|_| {
+            validation(
+                child_path(path, "starting_page_number"),
+                "starting page number is outside the u32 range",
+            )
+        })?,
+    };
+    if starting_page_number > MAX_PAGE_NUMBER {
+        return Err(validation(
+            child_path(path, "starting_page_number"),
+            format!("starting page number exceeds maximum {MAX_PAGE_NUMBER}"),
+        ));
+    }
+    let total_pages_offset = match optional_i32(object, "total_pages_offset", path)? {
+        None => defaults.total_pages_offset,
+        Some(value) => value,
+    };
+    if total_pages_offset.abs() > MAX_TOTAL_PAGES_OFFSET {
+        return Err(validation(
+            child_path(path, "total_pages_offset"),
+            format!("total pages offset exceeds maximum {MAX_TOTAL_PAGES_OFFSET}"),
+        ));
+    }
+    Ok(HeaderFooterSet {
+        header,
+        footer,
+        first_page_header,
+        first_page_footer,
+        different_first_page,
+        starting_page_number,
+        total_pages_offset,
+    })
+}
+
+fn parse_header_footer_item(value: &Value, path: &str) -> Result<HeaderFooterItem, McrabError> {
+    let object = expect_object(value, path)?;
+    let kind_path = child_path(path, "kind");
+    let kind = require_field(object, "kind", path)?
+        .as_str()
+        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+    match kind {
+        "text" => {
+            check_unknown_fields(object, &["kind", "text"], path)?;
+            let text = require_string(object, "text", path)?;
+            if text.len() > MAX_HEADER_FOOTER_TEXT_BYTES {
+                return Err(validation(
+                    child_path(path, "text"),
+                    format!(
+                        "header/footer text is {} bytes, exceeding maximum {MAX_HEADER_FOOTER_TEXT_BYTES} bytes",
+                        text.len()
+                    ),
+                ));
+            }
+            Ok(HeaderFooterItem::Text(text.to_string()))
+        }
+        "math" => {
+            check_unknown_fields(object, &["kind", "statement"], path)?;
+            let statement = parse_statement(
+                require_field(object, "statement", path)?,
+                &child_path(path, "statement"),
+            )?;
+            Ok(HeaderFooterItem::Math(statement))
+        }
+        "image" => {
+            check_unknown_fields(
+                object,
+                &[
+                    "kind",
+                    "source",
+                    "display_width",
+                    "display_height",
+                    "preserve_aspect_ratio",
+                ],
+                path,
+            )?;
+            let image = parse_image_content_fields(object, path)?;
+            Ok(HeaderFooterItem::Image(image))
+        }
+        "field" => {
+            check_unknown_fields(object, &["kind", "field"], path)?;
+            let field_path = child_path(path, "field");
+            let token = require_string(object, "field", path)?;
+            let field = HeaderFooterField::parse(token).ok_or_else(|| {
+                validation(field_path, format!("unknown header/footer field {token:?}"))
+            })?;
+            Ok(HeaderFooterItem::Field(field))
+        }
+        other => Err(unsupported_feature(
+            kind_path,
+            format!("unknown or reserved header/footer item kind {other:?}"),
+        )),
+    }
+}
+
+fn parse_image_source(value: &Value, path: &str) -> Result<ImageSource, McrabError> {
+    let object = expect_object(value, path)?;
+    let kind_path = child_path(path, "kind");
+    let kind = require_field(object, "kind", path)?
+        .as_str()
+        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+    match kind {
+        "embedded" => {
+            check_unknown_fields(object, &["kind", "format", "data"], path)?;
+            let format_path = child_path(path, "format");
+            let format_token = require_string(object, "format", path)?;
+            let format = ImageFormat::parse(format_token).ok_or_else(|| {
+                validation(
+                    format_path,
+                    format!("unknown image format {format_token:?}"),
+                )
+            })?;
+            let data_path = child_path(path, "data");
+            let data = require_string(object, "data", path)?;
+            validate_embedded_image(format, data, &data_path)?;
+            Ok(ImageSource::Embedded {
+                format,
+                base64: data.to_string(),
+            })
+        }
+        "path" => {
+            check_unknown_fields(object, &["kind", "path"], path)?;
+            let reference_path = child_path(path, "path");
+            let reference = require_string(object, "path", path)?;
+            validate_relative_path(reference, &reference_path, None)?;
+            Ok(ImageSource::Path(reference.to_string()))
+        }
+        other => Err(unsupported_feature(
+            kind_path,
+            format!("unknown or reserved image source kind {other:?}"),
+        )),
+    }
+}
+
+fn parse_image_content_fields(
+    object: &Map<String, Value>,
+    path: &str,
+) -> Result<ImageContent, McrabError> {
+    let source = parse_image_source(
+        require_field(object, "source", path)?,
+        &child_path(path, "source"),
+    )?;
+    let width_path = child_path(path, "display_width");
+    let width = parse_positive_f32(
+        require_f64(object, "display_width", path)?,
+        &width_path,
+        Some(MAX_IMAGE_DISPLAY_PT),
+    )?;
+    let height_path = child_path(path, "display_height");
+    let height = parse_positive_f32(
+        require_f64(object, "display_height", path)?,
+        &height_path,
+        Some(MAX_IMAGE_DISPLAY_PT),
+    )?;
+    Ok(ImageContent {
+        source,
+        display_width: width,
+        display_height: height,
+        preserve_aspect_ratio: require_bool(object, "preserve_aspect_ratio", path)?,
+    })
 }
 
 fn optional_bool(
@@ -1269,6 +2189,46 @@ fn parse_metadata(value: &Value) -> Result<Metadata, McrabError> {
     Ok(object.clone())
 }
 
+fn check_region_fields(
+    object: &Map<String, Value>,
+    nested: bool,
+    extra: &[&str],
+    path: &str,
+) -> Result<(), McrabError> {
+    const COMMON_TOP: &[&str] = &[
+        "id",
+        "page",
+        "position",
+        "size",
+        "kind",
+        "disable_calc",
+        "show_border",
+        "optimize",
+        "display_unit",
+        "result_format",
+    ];
+    const COMMON_NESTED: &[&str] = &[
+        "id",
+        "position",
+        "kind",
+        "disable_calc",
+        "show_border",
+        "optimize",
+        "display_unit",
+        "result_format",
+    ];
+    let common = if nested { COMMON_NESTED } else { COMMON_TOP };
+    for key in object.keys() {
+        if !common.contains(&key.as_str()) && !extra.contains(&key.as_str()) {
+            return Err(validation(
+                child_path(path, key),
+                format!("unknown field {key:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, McrabError> {
     let array = value
         .as_array()
@@ -1280,121 +2240,368 @@ fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, 
         ));
     }
     let mut seen_ids = HashSet::with_capacity(array.len());
+    let mut total = 0usize;
     let mut regions = Vec::with_capacity(array.len());
     for (index, value) in array.iter().enumerate() {
         let path = index_path("regions", index);
-        let object = expect_object(value, &path)?;
-        let id = require_u64(object, "id", &path)?;
-        if !seen_ids.insert(id) {
-            return Err(validation(
-                child_path(&path, "id"),
-                format!("duplicate region id {id}"),
-            ));
-        }
-        let page_u64 = require_u64(object, "page", &path)?;
+        let (region, size, page) =
+            parse_region_object(value, &path, Some(page_count), &mut seen_ids, &mut total, 1)?;
+        regions.push(ParsedRegion {
+            id: region.id,
+            page: page.unwrap_or(0),
+            size,
+            region,
+        });
+    }
+    Ok(regions)
+}
+
+fn parse_region_object(
+    value: &Value,
+    path: &str,
+    page_count: Option<usize>,
+    seen_ids: &mut HashSet<u64>,
+    total: &mut usize,
+    depth: usize,
+) -> Result<(Region, Option<Size>, Option<usize>), McrabError> {
+    if depth > MAX_CONTAINER_DEPTH {
+        return Err(validation(
+            path,
+            format!("container nesting exceeds maximum depth {MAX_CONTAINER_DEPTH}"),
+        ));
+    }
+    let nested = page_count.is_none();
+    let object = expect_object(value, path)?;
+    let id_path = child_path(path, "id");
+    let id = require_u64(object, "id", path)?;
+    if id == u64::MAX {
+        return Err(validation(
+            id_path,
+            "region id u64::MAX leaves no representable next id",
+        ));
+    }
+    if !seen_ids.insert(id) {
+        return Err(validation(id_path, format!("duplicate region id {id}")));
+    }
+    *total = total
+        .checked_add(1)
+        .ok_or_else(|| validation("regions", "region count overflow"))?;
+    if *total > MAX_REGIONS {
+        return Err(validation(
+            "regions",
+            format!("region count exceeds maximum {MAX_REGIONS}"),
+        ));
+    }
+    let mut page_out = None;
+    let mut size = None;
+    if let Some(page_count) = page_count {
+        let page_path = child_path(path, "page");
+        let page_u64 = require_u64(object, "page", path)?;
         let page = usize::try_from(page_u64).map_err(|_| {
             validation(
-                child_path(&path, "page"),
+                &page_path,
                 format!("page index {page_u64} does not fit in usize"),
             )
         })?;
         if page >= page_count {
             return Err(validation(
-                child_path(&path, "page"),
+                &page_path,
                 format!("page index {page} out of range for {page_count} page(s)"),
             ));
         }
-        let position = parse_position(
-            require_field(object, "position", &path)?,
-            &child_path(&path, "position"),
-        )?;
-        let size_path = child_path(&path, "size");
-        let size = match object.get("size") {
+        let size_path = child_path(path, "size");
+        size = match object.get("size") {
             Some(value) => Some(parse_size(value, &size_path)?),
             None => None,
         };
-        let disable_calc = optional_bool(object, "disable_calc", &path)?.unwrap_or(false);
-        let show_border = optional_bool(object, "show_border", &path)?.unwrap_or(false);
-        let optimize = optional_bool(object, "optimize", &path)?.unwrap_or(false);
-        let display_unit = parse_optional_display_unit(object, &path)?;
-        let result_format = match object.get("result_format") {
-            Some(value) => Some(parse_result_format_override(
-                value,
-                &child_path(&path, "result_format"),
-            )?),
-            None => None,
-        };
-        let kind_path = child_path(&path, "kind");
-        let kind = require_field(object, "kind", &path)?
-            .as_str()
-            .ok_or_else(|| validation(&kind_path, "expected a string"))?;
-        let (allowed, region_kind) = match kind {
-            "math" => {
-                let statement = parse_statement(
-                    require_field(object, "statement", &path)?,
-                    &child_path(&path, "statement"),
-                )?;
-                (
-                    &[
-                        "id",
-                        "page",
-                        "position",
-                        "size",
-                        "kind",
-                        "statement",
-                        "disable_calc",
-                        "show_border",
-                        "optimize",
-                        "display_unit",
-                        "result_format",
-                    ][..],
-                    RegionKind::Math(statement),
-                )
-            }
-            "text" => {
-                let text = require_string(object, "text", &path)?.to_string();
-                (
-                    &[
-                        "id",
-                        "page",
-                        "position",
-                        "size",
-                        "kind",
-                        "text",
-                        "disable_calc",
-                        "show_border",
-                        "optimize",
-                        "display_unit",
-                        "result_format",
-                    ][..],
-                    RegionKind::Text(text),
-                )
-            }
-            other => {
-                return Err(unsupported_feature(
-                    kind_path,
-                    format!("unknown or reserved region kind {other:?}"),
+        page_out = Some(page);
+    }
+    let region = parse_region_body(object, path, id, nested, seen_ids, total, depth)?;
+    Ok((region, size, page_out))
+}
+
+fn parse_region_body(
+    object: &Map<String, Value>,
+    path: &str,
+    id: u64,
+    nested: bool,
+    seen_ids: &mut HashSet<u64>,
+    total: &mut usize,
+    depth: usize,
+) -> Result<Region, McrabError> {
+    let position = parse_position(
+        require_field(object, "position", path)?,
+        &child_path(path, "position"),
+    )?;
+    let disable_calc = optional_bool(object, "disable_calc", path)?.unwrap_or(false);
+    let show_border = optional_bool(object, "show_border", path)?.unwrap_or(false);
+    let optimize = optional_bool(object, "optimize", path)?.unwrap_or(false);
+    let display_unit = parse_optional_display_unit(object, path)?;
+    let result_format = match object.get("result_format") {
+        Some(value) => Some(parse_result_format_override(
+            value,
+            &child_path(path, "result_format"),
+        )?),
+        None => None,
+    };
+    let kind_path = child_path(path, "kind");
+    let kind = require_field(object, "kind", path)?
+        .as_str()
+        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+    let (extra, region_kind) = match kind {
+        "math" => {
+            let statement = parse_statement(
+                require_field(object, "statement", path)?,
+                &child_path(path, "statement"),
+            )?;
+            (&["statement"][..], RegionKind::Math(statement))
+        }
+        "text" => {
+            let text = require_string(object, "text", path)?.to_string();
+            (&["text"][..], RegionKind::Text(text))
+        }
+        "area" => {
+            let collapsed = optional_bool(object, "collapsed", path)?.unwrap_or(false);
+            let locked = optional_bool(object, "locked", path)?.unwrap_or(false);
+            let protection_hash = match object.get("protection_hash") {
+                None => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => {
+                    return Err(validation(
+                        child_path(path, "protection_hash"),
+                        "expected a string",
+                    ));
+                }
+            };
+            let height_path = child_path(path, "height");
+            let height_f64 = require_f64(object, "height", path)?;
+            if height_f64 < 0.0 || height_f64 > f64::from(MAX_PAGE_DIMENSION_PT) {
+                return Err(validation(
+                    &height_path,
+                    "expected a finite non-negative height within page limits",
                 ));
             }
-        };
-        check_unknown_fields(object, allowed, &path)?;
-        regions.push(ParsedRegion {
-            id,
-            page,
-            size,
-            region: Region {
-                id,
-                pos: position,
-                kind: region_kind,
-                disable_calc,
+            let height = number_to_f32(height_f64, &height_path)?;
+            let children_path = child_path(path, "children");
+            let children_value = require_field(object, "children", path)?;
+            let children_array = children_value
+                .as_array()
+                .ok_or_else(|| validation(&children_path, "expected an array of regions"))?;
+            if children_array.len() > MAX_CONTAINER_CHILDREN {
+                return Err(validation(
+                    &children_path,
+                    format!(
+                        "area child count {} exceeds maximum {MAX_CONTAINER_CHILDREN}",
+                        children_array.len()
+                    ),
+                ));
+            }
+            let mut children = Vec::with_capacity(children_array.len());
+            for (index, child_value) in children_array.iter().enumerate() {
+                let child_path_value = index_path(&children_path, index);
+                let (child, _, _) = parse_region_object(
+                    child_value,
+                    &child_path_value,
+                    None,
+                    seen_ids,
+                    total,
+                    depth + 1,
+                )?;
+                children.push(child);
+            }
+            let area = Area {
+                collapsed,
                 show_border,
-                optimize,
-                display_unit,
-                result_format,
-            },
-        });
-    }
-    Ok(regions)
+                height,
+                locked,
+                protection_hash,
+                children,
+            };
+            validate_area_data(&area, path)?;
+            (
+                &[
+                    "collapsed",
+                    "height",
+                    "locked",
+                    "protection_hash",
+                    "children",
+                ][..],
+                RegionKind::Area(area),
+            )
+        }
+        "page_break" => (&[][..], RegionKind::PageBreak),
+        "image" => {
+            let image = parse_image_content_fields(object, path)?;
+            validate_image_content(&image, path)?;
+            (
+                &[
+                    "source",
+                    "display_width",
+                    "display_height",
+                    "preserve_aspect_ratio",
+                ][..],
+                RegionKind::Image(image),
+            )
+        }
+        "table" => {
+            let columns_path = child_path(path, "columns");
+            let columns_value = require_field(object, "columns", path)?;
+            let columns_array = columns_value
+                .as_array()
+                .ok_or_else(|| validation(&columns_path, "expected an array of table columns"))?;
+            if columns_array.len() > MAX_TABLE_COLUMNS {
+                return Err(validation(
+                    &columns_path,
+                    format!(
+                        "column count {} exceeds maximum {MAX_TABLE_COLUMNS}",
+                        columns_array.len()
+                    ),
+                ));
+            }
+            let mut columns = Vec::with_capacity(columns_array.len());
+            for (index, column_value) in columns_array.iter().enumerate() {
+                let column_path = index_path(&columns_path, index);
+                let column_object = expect_object(column_value, &column_path)?;
+                check_unknown_fields(column_object, &["name", "unit"], &column_path)?;
+                let name = require_string(column_object, "name", &column_path)?;
+                validate_identifier(name, &child_path(&column_path, "name"))?;
+                let unit = match column_object.get("unit") {
+                    None => None,
+                    Some(Value::String(unit)) => Some(unit.clone()),
+                    Some(_) => {
+                        return Err(validation(
+                            child_path(&column_path, "unit"),
+                            "expected a string",
+                        ));
+                    }
+                };
+                columns.push(TableColumn {
+                    name: name.to_string(),
+                    unit,
+                });
+            }
+            let rows_path = child_path(path, "rows");
+            let rows_value = require_field(object, "rows", path)?;
+            let rows_array = rows_value
+                .as_array()
+                .ok_or_else(|| validation(&rows_path, "expected an array of table rows"))?;
+            if rows_array.len() > MAX_TABLE_ROWS {
+                return Err(validation(
+                    &rows_path,
+                    format!(
+                        "row count {} exceeds maximum {MAX_TABLE_ROWS}",
+                        rows_array.len()
+                    ),
+                ));
+            }
+            let mut rows = Vec::with_capacity(rows_array.len());
+            for (row_index, row_value) in rows_array.iter().enumerate() {
+                let row_path = index_path(&rows_path, row_index);
+                let row_array = row_value
+                    .as_array()
+                    .ok_or_else(|| validation(&row_path, "expected an array of numbers"))?;
+                if row_array.len() != columns.len() {
+                    return Err(validation(
+                        &row_path,
+                        format!(
+                            "table row has {} value(s), expected {}",
+                            row_array.len(),
+                            columns.len()
+                        ),
+                    ));
+                }
+                let mut row = Vec::with_capacity(row_array.len());
+                for (column_index, value) in row_array.iter().enumerate() {
+                    let number = value.as_f64().ok_or_else(|| {
+                        validation(
+                            index_path(&row_path, column_index),
+                            "expected a JSON number",
+                        )
+                    })?;
+                    if !number.is_finite() {
+                        return Err(validation(
+                            index_path(&row_path, column_index),
+                            "expected a finite number",
+                        ));
+                    }
+                    row.push(number);
+                }
+                rows.push(row);
+            }
+            let table = TableData { columns, rows };
+            validate_table_data(&table, path)?;
+            (&["columns", "rows"][..], RegionKind::Table(table))
+        }
+        "solve_block" => {
+            let children_path = child_path(path, "children");
+            let children_value = require_field(object, "children", path)?;
+            let children_array = children_value.as_array().ok_or_else(|| {
+                validation(&children_path, "expected an array of solve block children")
+            })?;
+            if children_array.len() > MAX_CONTAINER_CHILDREN {
+                return Err(validation(
+                    &children_path,
+                    format!(
+                        "solve block child count {} exceeds maximum {MAX_CONTAINER_CHILDREN}",
+                        children_array.len()
+                    ),
+                ));
+            }
+            let mut children = Vec::with_capacity(children_array.len());
+            for (index, child_value) in children_array.iter().enumerate() {
+                let child_path_value = index_path(&children_path, index);
+                let child_object = expect_object(child_value, &child_path_value)?;
+                check_unknown_fields(child_object, &["role", "region"], &child_path_value)?;
+                let role_path = child_path(&child_path_value, "role");
+                let role_token = require_string(child_object, "role", &child_path_value)?;
+                let role = SolveBlockRole::parse(role_token).ok_or_else(|| {
+                    validation(
+                        role_path,
+                        format!("unknown solve block role {role_token:?}"),
+                    )
+                })?;
+                let region_path = child_path(&child_path_value, "region");
+                let (region, _, _) = parse_region_object(
+                    require_field(child_object, "region", &child_path_value)?,
+                    &region_path,
+                    None,
+                    seen_ids,
+                    total,
+                    depth + 1,
+                )?;
+                children.push(SolveBlockChild { role, region });
+            }
+            let block = SolveBlock { children };
+            validate_solve_block_data(&block, path)?;
+            (&["children"][..], RegionKind::SolveBlock(block))
+        }
+        "include" => {
+            let include_path = child_path(path, "path");
+            let reference = require_string(object, "path", path)?.to_string();
+            validate_include_data(&reference, &include_path)?;
+            (
+                &["path"][..],
+                RegionKind::Include(IncludeWorksheet { path: reference }),
+            )
+        }
+        other => {
+            return Err(unsupported_feature(
+                kind_path,
+                format!("unknown or reserved region kind {other:?}"),
+            ));
+        }
+    };
+    check_region_fields(object, nested, extra, path)?;
+    Ok(Region {
+        id,
+        pos: position,
+        kind: region_kind,
+        disable_calc,
+        show_border,
+        optimize,
+        display_unit,
+        result_format,
+    })
 }
 
 fn parse_position(value: &Value, path: &str) -> Result<Position, McrabError> {
@@ -1848,27 +3055,11 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
             ),
         ));
     }
+    validate_header_footer(&worksheet.header_footer)?;
     let mut seen = BTreeSet::new();
+    let mut total = 0usize;
     for (index, region) in worksheet.regions.iter().enumerate() {
         let path = index_path("regions", index);
-        if !seen.insert(region.id) {
-            return Err(validation(
-                child_path(&path, "id"),
-                format!("duplicate region id {}", region.id),
-            ));
-        }
-        if !region.pos.x.is_finite() {
-            return Err(validation(
-                child_path(&child_path(&path, "position"), "x"),
-                "expected a finite number",
-            ));
-        }
-        if !region.pos.y.is_finite() {
-            return Err(validation(
-                child_path(&child_path(&path, "position"), "y"),
-                "expected a finite number",
-            ));
-        }
         let page = worksheet.region_pages.get(&region.id).copied().unwrap_or(0);
         if page >= worksheet.pages.len() {
             return Err(validation(
@@ -1891,23 +3082,101 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
                 None,
             )?;
         }
-        if let Some(display_unit) = &region.display_unit
-            && display_unit.trim().is_empty()
-        {
-            return Err(validation(
-                child_path(&path, "display_unit"),
-                "expected a non-empty unit symbol",
-            ));
-        }
-        if let Some(result_format) = &region.result_format {
-            validate_parsed_settings(
-                result_format,
-                &child_path(&path, "result_format"),
-                ResultFormatOverride::validate,
-            )?;
-        }
+        validate_region_model(region, &path, &mut seen, &mut total, 1)?;
     }
     validate_metadata(&worksheet.metadata)?;
+    Ok(())
+}
+
+fn validate_region_model(
+    region: &Region,
+    path: &str,
+    seen: &mut BTreeSet<u64>,
+    total: &mut usize,
+    depth: usize,
+) -> Result<(), McrabError> {
+    if depth > MAX_CONTAINER_DEPTH {
+        return Err(validation(
+            path,
+            format!("container nesting exceeds maximum depth {MAX_CONTAINER_DEPTH}"),
+        ));
+    }
+    if !seen.insert(region.id) {
+        return Err(validation(
+            child_path(path, "id"),
+            format!("duplicate region id {}", region.id),
+        ));
+    }
+    *total = total
+        .checked_add(1)
+        .ok_or_else(|| validation("regions", "region count overflow"))?;
+    if *total > MAX_REGIONS {
+        return Err(validation(
+            "regions",
+            format!("region count exceeds maximum {MAX_REGIONS}"),
+        ));
+    }
+    if !region.pos.x.is_finite() {
+        return Err(validation(
+            child_path(&child_path(path, "position"), "x"),
+            "expected a finite number",
+        ));
+    }
+    if !region.pos.y.is_finite() {
+        return Err(validation(
+            child_path(&child_path(path, "position"), "y"),
+            "expected a finite number",
+        ));
+    }
+    if let Some(display_unit) = &region.display_unit
+        && display_unit.trim().is_empty()
+    {
+        return Err(validation(
+            child_path(path, "display_unit"),
+            "expected a non-empty unit symbol",
+        ));
+    }
+    if let Some(result_format) = &region.result_format {
+        validate_parsed_settings(
+            result_format,
+            &child_path(path, "result_format"),
+            ResultFormatOverride::validate,
+        )?;
+    }
+    match &region.kind {
+        RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::PageBreak => {}
+        RegionKind::Image(image) => validate_image_content(image, path)?,
+        RegionKind::Table(table) => validate_table_data(table, path)?,
+        RegionKind::Area(area) => {
+            validate_area_data(area, path)?;
+            let children_path = child_path(path, "children");
+            for (index, child) in area.children.iter().enumerate() {
+                validate_region_model(
+                    child,
+                    &index_path(&children_path, index),
+                    seen,
+                    total,
+                    depth + 1,
+                )?;
+            }
+        }
+        RegionKind::SolveBlock(block) => {
+            validate_solve_block_data(block, path)?;
+            let children_path = child_path(path, "children");
+            for (index, child) in block.children.iter().enumerate() {
+                validate_region_model(
+                    &child.region,
+                    &child_path(&index_path(&children_path, index), "region"),
+                    seen,
+                    total,
+                    depth + 1,
+                )?;
+            }
+        }
+        RegionKind::Include(include) => {
+            validate_include_data(&include.path, &child_path(path, "path"))?;
+        }
+    }
     Ok(())
 }
 
@@ -2068,7 +3337,14 @@ impl CanonicalWriter {
                 }
                 let page = worksheet.region_pages.get(&region.id).copied().unwrap_or(0);
                 let size = worksheet.region_sizes.get(&region.id).copied();
-                self.write_region(region, page, size, 2, 3, &index_path("regions", index))?;
+                self.write_region(
+                    region,
+                    Some(page),
+                    size,
+                    2,
+                    3,
+                    &index_path("regions", index),
+                )?;
             }
             self.out.push('\n');
             self.push_indent(1);
@@ -2109,9 +3385,27 @@ impl CanonicalWriter {
             self.out.push_str("\"result_format\": ");
             self.write_result_format(&worksheet.result_format, 2, 3, "settings.result_format")?;
         }
+        if worksheet.page_presentation != PagePresentation::default() {
+            self.out.push_str(",\n");
+            self.push_indent(2);
+            self.out.push_str("\"page_presentation\": ");
+            self.write_page_presentation(
+                worksheet.page_presentation,
+                2,
+                3,
+                "settings.page_presentation",
+            )?;
+        }
         self.out.push('\n');
         self.push_indent(1);
         self.out.push('}');
+
+        if worksheet.header_footer != HeaderFooterSet::default() {
+            self.out.push_str(",\n");
+            self.push_indent(1);
+            self.out.push_str("\"header_footer\": ");
+            self.write_header_footer(&worksheet.header_footer, 1, 2, "header_footer")?;
+        }
 
         if !worksheet.metadata.is_empty() {
             self.out.push_str(",\n");
@@ -2124,31 +3418,193 @@ impl CanonicalWriter {
         Ok(())
     }
 
+    fn write_page_presentation(
+        &mut self,
+        presentation: PagePresentation,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"view_mode\": ");
+        self.push_json_string(
+            presentation.view_mode.as_str(),
+            &child_path(path, "view_mode"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"grid_size\": ");
+        self.push_json_string(
+            presentation.grid_size.as_str(),
+            &child_path(path, "grid_size"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"show_page_frame\": ");
+        self.push_bool(presentation.show_page_frame);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"show_hf_grid\": ");
+        self.push_bool(presentation.show_hf_grid);
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_header_footer(
+        &mut self,
+        set: &HeaderFooterSet,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        let collections: [(&str, &Vec<HeaderFooterItem>); 4] = [
+            ("header", &set.header),
+            ("footer", &set.footer),
+            ("first_page_header", &set.first_page_header),
+            ("first_page_footer", &set.first_page_footer),
+        ];
+        for (name, items) in collections {
+            let items_path = child_path(path, name);
+            self.push_indent(field_indent);
+            self.push_json_string(name, &items_path)?;
+            self.out.push_str(": ");
+            if items.is_empty() {
+                self.out.push_str("[]");
+            } else {
+                self.out.push_str("[\n");
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        self.out.push_str(",\n");
+                    }
+                    let item_path = index_path(&items_path, index);
+                    self.write_header_footer_item(
+                        item,
+                        field_indent + 1,
+                        json_depth + 2,
+                        &item_path,
+                    )?;
+                }
+                self.out.push('\n');
+                self.push_indent(field_indent);
+                self.out.push(']');
+            }
+            self.out.push_str(",\n");
+        }
+        self.push_indent(field_indent);
+        self.out.push_str("\"different_first_page\": ");
+        self.push_bool(set.different_first_page);
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"starting_page_number\": ");
+        self.out.push_str(&set.starting_page_number.to_string());
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"total_pages_offset\": ");
+        self.out.push_str(&set.total_pages_offset.to_string());
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_header_footer_item(
+        &mut self,
+        item: &HeaderFooterItem,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        match item {
+            HeaderFooterItem::Text(text) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"text\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"text\": ");
+                self.push_json_string(text, &child_path(path, "text"))?;
+                self.out.push('\n');
+            }
+            HeaderFooterItem::Math(statement) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"math\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"statement\": ");
+                self.write_statement(
+                    statement,
+                    field_indent,
+                    json_depth + 1,
+                    &child_path(path, "statement"),
+                )?;
+                self.out.push('\n');
+            }
+            HeaderFooterItem::Image(image) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"image\",\n");
+                self.write_image_content_fields(image, field_indent, json_depth + 1, path)?;
+                self.out.push('\n');
+            }
+            HeaderFooterItem::Field(field) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"field\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"field\": ");
+                self.push_json_string(field.as_str(), &child_path(path, "field"))?;
+                self.out.push('\n');
+            }
+        }
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
     fn write_region(
         &mut self,
         region: &Region,
-        page: usize,
+        page: Option<usize>,
+        size: Option<Size>,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.push_indent(indent);
+        self.write_region_object(region, page, size, indent, json_depth, path)
+    }
+
+    fn write_region_object(
+        &mut self,
+        region: &Region,
+        page: Option<usize>,
         size: Option<Size>,
         indent: usize,
         json_depth: usize,
         path: &str,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
-        self.push_indent(indent);
         self.out.push_str("{\n");
         let field_indent = indent + 1;
         self.push_indent(field_indent);
         self.out.push_str("\"id\": ");
         self.out.push_str(&region.id.to_string());
         self.out.push_str(",\n");
-
-        self.push_indent(field_indent);
-        self.out.push_str("\"page\": ");
-        let page_u64 = u64::try_from(page)
-            .map_err(|_| validation(child_path(path, "page"), "page index does not fit in u64"))?;
-        self.out.push_str(&page_u64.to_string());
-        self.out.push_str(",\n");
-
+        if let Some(page) = page {
+            self.push_indent(field_indent);
+            self.out.push_str("\"page\": ");
+            let page_u64 = u64::try_from(page).map_err(|_| {
+                validation(child_path(path, "page"), "page index does not fit in u64")
+            })?;
+            self.out.push_str(&page_u64.to_string());
+            self.out.push_str(",\n");
+        }
         self.push_indent(field_indent);
         self.out.push_str("\"position\": {\n");
         self.push_indent(field_indent + 1);
@@ -2190,7 +3646,11 @@ impl CanonicalWriter {
             self.push_indent(field_indent);
             self.out.push_str("\"disable_calc\": true");
         }
-        if region.show_border {
+        let effective_show_border = match &region.kind {
+            RegionKind::Area(area) => region.show_border || area.show_border,
+            _ => region.show_border,
+        };
+        if effective_show_border {
             self.out.push_str(",\n");
             self.push_indent(field_indent);
             self.out.push_str("\"show_border\": true");
@@ -2218,7 +3678,6 @@ impl CanonicalWriter {
             )?;
         }
         self.out.push_str(",\n");
-
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": ");
         match &region.kind {
@@ -2241,9 +3700,239 @@ impl CanonicalWriter {
                 self.push_json_string(text, &child_path(path, "text"))?;
                 self.out.push('\n');
             }
+            RegionKind::Area(area) => {
+                self.out.push_str("\"area\",\n");
+                let mut first = true;
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"collapsed\": ");
+                self.push_bool(area.collapsed);
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"height\": ");
+                self.push_f32(area.height, &child_path(path, "height"))?;
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"locked\": ");
+                self.push_bool(area.locked);
+                if let Some(hash) = &area.protection_hash {
+                    self.separate_field(&mut first, field_indent);
+                    self.out.push_str("\"protection_hash\": ");
+                    self.push_json_string(hash, &child_path(path, "protection_hash"))?;
+                }
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"children\": ");
+                let children_path = child_path(path, "children");
+                if area.children.is_empty() {
+                    self.out.push_str("[]");
+                } else {
+                    self.out.push_str("[\n");
+                    for (index, child) in area.children.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        self.write_region(
+                            child,
+                            None,
+                            None,
+                            field_indent + 1,
+                            json_depth + 2,
+                            &index_path(&children_path, index),
+                        )?;
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push(']');
+                }
+                self.out.push('\n');
+            }
+            RegionKind::PageBreak => {
+                self.out.push_str("\"page_break\"\n");
+            }
+            RegionKind::Image(image) => {
+                self.out.push_str("\"image\",\n");
+                self.write_image_content_fields(image, field_indent, json_depth + 1, path)?;
+                self.out.push('\n');
+            }
+            RegionKind::Table(table) => {
+                self.out.push_str("\"table\",\n");
+                let mut first = true;
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"columns\": ");
+                let columns_path = child_path(path, "columns");
+                if table.columns.is_empty() {
+                    self.out.push_str("[]");
+                } else {
+                    self.out.push_str("[\n");
+                    for (index, column) in table.columns.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        let column_path = index_path(&columns_path, index);
+                        self.push_indent(field_indent + 1);
+                        self.out.push_str("{\n");
+                        self.push_indent(field_indent + 2);
+                        self.out.push_str("\"name\": ");
+                        self.push_json_string(&column.name, &child_path(&column_path, "name"))?;
+                        if let Some(unit) = &column.unit {
+                            self.out.push_str(",\n");
+                            self.push_indent(field_indent + 2);
+                            self.out.push_str("\"unit\": ");
+                            self.push_json_string(unit, &child_path(&column_path, "unit"))?;
+                        }
+                        self.out.push('\n');
+                        self.push_indent(field_indent + 1);
+                        self.out.push('}');
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push(']');
+                }
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"rows\": ");
+                let rows_path = child_path(path, "rows");
+                if table.rows.is_empty() {
+                    self.out.push_str("[]");
+                } else {
+                    self.out.push_str("[\n");
+                    for (row_index, row) in table.rows.iter().enumerate() {
+                        if row_index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        let row_path = index_path(&rows_path, row_index);
+                        self.push_indent(field_indent + 1);
+                        self.out.push('[');
+                        for (column_index, value) in row.iter().enumerate() {
+                            if column_index > 0 {
+                                self.out.push_str(", ");
+                            }
+                            self.push_f64(*value, &index_path(&row_path, column_index))?;
+                        }
+                        self.out.push(']');
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push(']');
+                }
+                self.out.push('\n');
+            }
+            RegionKind::SolveBlock(block) => {
+                self.out.push_str("\"solve_block\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"children\": ");
+                let children_path = child_path(path, "children");
+                if block.children.is_empty() {
+                    self.out.push_str("[]\n");
+                } else {
+                    self.out.push_str("[\n");
+                    for (index, child) in block.children.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        let child_path_value = index_path(&children_path, index);
+                        let entry_indent = field_indent + 1;
+                        let entry_field_indent = entry_indent + 1;
+                        self.push_indent(entry_indent);
+                        self.out.push_str("{\n");
+                        self.push_indent(entry_field_indent);
+                        self.out.push_str("\"role\": ");
+                        self.push_json_string(
+                            child.role.as_str(),
+                            &child_path(&child_path_value, "role"),
+                        )?;
+                        self.out.push_str(",\n");
+                        self.push_indent(entry_field_indent);
+                        self.out.push_str("\"region\": ");
+                        let region_path = child_path(&child_path_value, "region");
+                        self.write_region_object(
+                            &child.region,
+                            None,
+                            None,
+                            entry_field_indent,
+                            json_depth + 3,
+                            &region_path,
+                        )?;
+                        self.out.push('\n');
+                        self.push_indent(entry_indent);
+                        self.out.push('}');
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push_str("]\n");
+                }
+            }
+            RegionKind::Include(include) => {
+                self.out.push_str("\"include\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"path\": ");
+                self.push_json_string(&include.path, &child_path(path, "path"))?;
+                self.out.push('\n');
+            }
         }
         self.push_indent(indent);
         self.out.push('}');
+        Ok(())
+    }
+
+    fn write_image_source(
+        &mut self,
+        source: &ImageSource,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        match source {
+            ImageSource::Embedded { format, base64 } => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"embedded\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"format\": ");
+                self.push_json_string(format.as_str(), &child_path(path, "format"))?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"data\": ");
+                self.push_json_string(base64, &child_path(path, "data"))?;
+                self.out.push('\n');
+            }
+            ImageSource::Path(reference) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"path\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"path\": ");
+                self.push_json_string(reference, &child_path(path, "path"))?;
+                self.out.push('\n');
+            }
+        }
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_image_content_fields(
+        &mut self,
+        image: &ImageContent,
+        field_indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        let mut first = true;
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"source\": ");
+        self.write_image_source(
+            &image.source,
+            field_indent,
+            json_depth,
+            &child_path(path, "source"),
+        )?;
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"display_width\": ");
+        self.push_f32(image.display_width, &child_path(path, "display_width"))?;
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"display_height\": ");
+        self.push_f32(image.display_height, &child_path(path, "display_height"))?;
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"preserve_aspect_ratio\": ");
+        self.push_bool(image.preserve_aspect_ratio);
         Ok(())
     }
 

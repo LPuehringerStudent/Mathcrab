@@ -1451,6 +1451,7 @@ impl MathcrabApp {
                         Some(StructEditor::from_statement(stmt))
                     }
                     mathcrab_document::RegionKind::Text(_) => None,
+                    _ => None,
                 })
                 .unwrap_or_else(StructEditor::new_empty),
         };
@@ -4918,6 +4919,7 @@ impl MathcrabApp {
                 .and_then(|r| match &r.kind {
                     mathcrab_document::RegionKind::Math(stmt) => Some(stmt),
                     mathcrab_document::RegionKind::Text(_) => None,
+                    _ => None,
                 }),
         }?;
         let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
