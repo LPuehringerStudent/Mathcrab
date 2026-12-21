@@ -707,6 +707,22 @@ impl EditorSession {
         self.edit_active(EditKind::Paste, "paste", |buffer| buffer.paste(text))
     }
 
+    /// Replace the active region's entire source text (used by the 2D
+    /// structural math editor to keep the session and evaluator in sync).
+    pub fn set_active_source(&mut self, source: &str) -> bool {
+        if self.active_source() == Some(source) {
+            return false;
+        }
+        self.edit_active(EditKind::InsertText, "edit math", |buffer| {
+            buffer.select_all();
+            if source.is_empty() {
+                buffer.delete_selection()
+            } else {
+                buffer.insert_text(source)
+            }
+        })
+    }
+
     /// Record IME composition preedit text without mutating the source.
     ///
     /// Calling this with a changed preedit breaks coalescing so the eventual

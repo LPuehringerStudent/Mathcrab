@@ -606,6 +606,8 @@ fn format_options(worksheet: &Worksheet) -> FormatOptions {
     FormatOptions {
         significant_digits: worksheet.settings.precision.clamp(1, 15),
         show_units: worksheet.settings.show_units,
+        simplify_units: true,
+        unicode_exponents: true,
         ..FormatOptions::default()
     }
 }
