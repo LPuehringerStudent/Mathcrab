@@ -138,7 +138,7 @@ fn part_resolution_handles_leading_slashes_backslashes_stored_and_extra_parts() 
         let ws = read_mcdx_bytes(&archive)
             .unwrap_or_else(|err| panic!("part '{part_name}' ({method:?}) failed: {err}"));
         assert_eq!(ws.regions().len(), 1, "part '{part_name}'");
-        assert_eq!(ws.regions()[0].pos, Position { x: 25.0, y: 15.0 });
+        assert_eq!(ws.regions()[0].pos, Position { x: 18.75, y: 11.25 });
         assert_eq!(
             ws.regions()[0].kind,
             RegionKind::Math(Statement::Evaluate(Expr::Number(42.0)))
@@ -215,8 +215,8 @@ fn namespace_tolerance_supports_unqualified_custom_prefixes_and_multiple_regions
 </worksheet>"#;
     let ws = read_mcdx_bytes(&mcdx_with_xml(no_ns)).expect("unqualified XML should parse");
     assert_eq!(ws.regions().len(), 2);
-    assert_eq!(ws.regions()[0].pos, Position { x: 20.0, y: 10.0 });
-    assert_eq!(ws.regions()[1].pos, Position { x: 40.0, y: 30.0 });
+    assert_eq!(ws.regions()[0].pos, Position { x: 15.0, y: 7.5 });
+    assert_eq!(ws.regions()[1].pos, Position { x: 30.0, y: 22.5 });
     assert_eq!(ws.regions()[1].kind, RegionKind::Text("plain".to_string()));
 
     // 2. Arbitrary custom prefixes including prefixed attributes and re-declared default namespace.
@@ -245,7 +245,13 @@ fn namespace_tolerance_supports_unqualified_custom_prefixes_and_multiple_regions
 </ws:worksheet>"#;
     let ws = read_mcdx_bytes(&mcdx_with_xml(custom_ns)).expect("custom-prefix XML should parse");
     assert_eq!(ws.regions().len(), 2);
-    assert_eq!(ws.regions()[0].pos, Position { x: 28.25, y: 14.5 });
+    assert_eq!(
+        ws.regions()[0].pos,
+        Position {
+            x: 21.1875,
+            y: 10.875
+        }
+    );
     assert_eq!(
         ws.regions()[0].kind,
         RegionKind::Math(Statement::Evaluate(Expr::Binary {
@@ -675,13 +681,88 @@ fn supported_math50_nodes_preserve_operand_order_id_text_and_eval_metadata_order
 }
 
 #[test]
+fn parens_function_calls_and_function_definitions_map_to_ast() {
+    let xml = worksheet_xml(
+        r#"
+        <region region-id="0" top="0" left="0">
+          <math>
+            <ml:define>
+              <ml:id>x</ml:id>
+              <ml:real>2</ml:real>
+            </ml:define>
+          </math>
+        </region>
+        <region region-id="1" top="0" left="100">
+          <math>
+            <ml:define>
+              <ml:apply><ml:id>f</ml:id><ml:id>x</ml:id></ml:apply>
+              <ml:apply>
+                <ml:plus/>
+                <ml:parens>
+                  <ml:apply><ml:mult/><ml:id>x</ml:id><ml:real>3</ml:real></ml:apply>
+                </ml:parens>
+                <ml:apply><ml:id>sin</ml:id><ml:real>0</ml:real></ml:apply>
+              </ml:apply>
+            </ml:define>
+          </math>
+        </region>
+        <region region-id="2" top="0" left="200">
+          <math>
+            <ml:apply>
+              <ml:id>f</ml:id>
+              <ml:real>4</ml:real>
+            </ml:apply>
+          </math>
+        </region>
+        "#,
+    );
+    let ws = read_mcdx_bytes(&mcdx_with_xml(&xml)).expect("supported nodes should parse");
+    assert_eq!(
+        ws.regions()[1].kind,
+        RegionKind::Math(Statement::DefineFunction {
+            name: "f".to_string(),
+            params: vec!["x".to_string()],
+            body: Expr::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Binary {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Ident("x".to_string())),
+                    rhs: Box::new(Expr::Number(3.0)),
+                }),
+                rhs: Box::new(Expr::Call {
+                    name: "sin".to_string(),
+                    args: vec![Expr::Number(0.0)],
+                }),
+            },
+        })
+    );
+    assert_eq!(
+        ws.regions()[2].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Call {
+            name: "f".to_string(),
+            args: vec![Expr::Number(4.0)],
+        }))
+    );
+    let mut env = Environment::new();
+    let mut last = 0.0;
+    for region in ws.in_reading_order() {
+        if let RegionKind::Math(statement) = &region.kind {
+            let value = env.exec(statement).expect("statement evaluates");
+            if let Ok(quantity) = value.as_quantity() {
+                last = quantity.value;
+            }
+        }
+    }
+    assert_close(last, 12.0, "f(4)");
+}
+
+#[test]
 fn unsupported_elements_operators_function_calls_and_region_families_return_explicit_error() {
     // Unsupported expression elements
     let expr_elements = [
         "str",
         "imag",
         "placeholder",
-        "parens",
         "program",
         "sequence",
         "range",
@@ -742,9 +823,8 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         }
     }
 
-    // Function application in <apply> where first child is an expression node -> Unsupported("apply").
+    // Function application in <apply> where first child is not a plain id -> Unsupported("apply").
     let call_forms = [
-        "<ml:apply><ml:id>sin</ml:id><ml:real>1</ml:real></ml:apply>",
         "<ml:apply><ml:real>2</ml:real><ml:real>3</ml:real></ml:apply>",
         "<ml:apply><ml:apply><ml:id>f</ml:id><ml:real>1</ml:real></ml:apply><ml:real>2</ml:real></ml:apply>",
         "<ml:apply><ml:define><ml:id>x</ml:id><ml:real>1</ml:real></ml:define><ml:real>2</ml:real></ml:apply>",
@@ -758,12 +838,9 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         }
     }
 
-    // Unsupported <define> target (e.g., function definition `f(x) := x`, real target, matrix target).
+    // Unsupported <define> target (real target, matrix target, and apply with a
+    // non-id parameter entry).
     let define_targets = [
-        (
-            "<ml:apply><ml:id>f</ml:id><ml:id>x</ml:id></ml:apply>",
-            "apply",
-        ),
         ("<ml:real>1</ml:real>", "real"),
         ("<ml:matrix><ml:real>1</ml:real></ml:matrix>", "matrix"),
     ];
@@ -845,11 +922,11 @@ fn nested_regions_flatten_in_preorder_with_fresh_ids_and_reading_order() {
     let ids: Vec<u64> = regions.iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![0, 1, 2, 3, 4]);
 
-    assert_eq!(regions[0].pos, Position { x: 50.0, y: 100.0 });
+    assert_eq!(regions[0].pos, Position { x: 37.5, y: 75.0 });
     assert_eq!(regions[0].kind, RegionKind::Text("outer-text".to_string()));
 
     // Nested region coordinates come directly from the nested <region>, not summed with parent.
-    assert_eq!(regions[1].pos, Position { x: 40.0, y: 30.0 });
+    assert_eq!(regions[1].pos, Position { x: 30.0, y: 22.5 });
     assert_eq!(
         regions[1].kind,
         RegionKind::Math(Statement::Define {
@@ -858,16 +935,16 @@ fn nested_regions_flatten_in_preorder_with_fresh_ids_and_reading_order() {
         })
     );
 
-    assert_eq!(regions[2].pos, Position { x: 25.0, y: 15.0 });
+    assert_eq!(regions[2].pos, Position { x: 18.75, y: 11.25 });
     assert_eq!(regions[2].kind, RegionKind::Text("deep-leaf".to_string()));
 
     // A region with both <text> and <math> children emits both at that region's position.
-    assert_eq!(regions[3].pos, Position { x: 5.0, y: 100.0 });
+    assert_eq!(regions[3].pos, Position { x: 3.75, y: 75.0 });
     assert_eq!(
         regions[3].kind,
         RegionKind::Text("sibling-text".to_string())
     );
-    assert_eq!(regions[4].pos, Position { x: 5.0, y: 100.0 });
+    assert_eq!(regions[4].pos, Position { x: 3.75, y: 75.0 });
     assert_eq!(
         regions[4].kind,
         RegionKind::Math(Statement::Evaluate(Expr::Binary {
@@ -881,6 +958,34 @@ fn nested_regions_flatten_in_preorder_with_fresh_ids_and_reading_order() {
     let reading_ids: Vec<u64> = ws.in_reading_order().iter().map(|r| r.id).collect();
     assert_eq!(reading_ids, vec![2, 1, 3, 4, 0]);
     assert_eq!(eval_worksheet_values(&ws), vec![5.0, 7.0]);
+}
+
+#[test]
+fn embedded_text_regions_without_coordinates_inherit_text_region_position() {
+    let xml = worksheet_xml(
+        r#"
+        <region region-id="0" top="80" left="120">
+          <text>
+            <FlowDocument>
+              <Paragraph><Run>value: </Run></Paragraph>
+            </FlowDocument>
+            <regions>
+              <region region-id="1">
+                <math><ml:real>7</ml:real></math>
+              </region>
+            </regions>
+          </text>
+        </region>
+        "#,
+    );
+    let ws = read_mcdx_bytes(&mcdx_with_xml(&xml)).expect("embedded region should flatten");
+    assert_eq!(ws.regions().len(), 2);
+    assert_eq!(ws.regions()[0].pos, Position { x: 90.0, y: 60.0 });
+    assert_eq!(ws.regions()[1].pos, Position { x: 90.0, y: 60.0 });
+    assert_eq!(
+        ws.regions()[1].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Number(7.0)))
+    );
 }
 
 #[test]
@@ -900,10 +1005,16 @@ fn region_coordinates_defaults_valid_formats_and_invalid_values() {
         positions,
         vec![
             Position { x: 0.0, y: 0.0 },
-            Position { x: 44.5, y: 0.0 },
-            Position { x: 0.0, y: 88.25 },
-            Position { x: -3.25, y: -12.5 },
-            Position { x: 0.25, y: 150.0 },
+            Position { x: 33.375, y: 0.0 },
+            Position { x: 0.0, y: 66.1875 },
+            Position {
+                x: -2.4375,
+                y: -9.375
+            },
+            Position {
+                x: 0.1875,
+                y: 112.5
+            },
         ]
     );
 
@@ -1033,15 +1144,147 @@ fn external_xaml_package_part_is_not_decoded_and_nested_regions_survive() {
 
     let ws = read_mcdx_bytes(&archive).expect("external XamlPackage should import cleanly");
     assert_eq!(ws.regions().len(), 3);
-    assert_eq!(ws.regions()[0].pos, Position { x: 20.0, y: 10.0 });
+    assert_eq!(ws.regions()[0].pos, Position { x: 15.0, y: 7.5 });
     assert_eq!(ws.regions()[0].kind, RegionKind::Text(String::new()));
-    assert_eq!(ws.regions()[1].pos, Position { x: 40.0, y: 30.0 });
+    assert_eq!(ws.regions()[1].pos, Position { x: 30.0, y: 22.5 });
     assert_eq!(ws.regions()[1].kind, RegionKind::Text(String::new()));
-    assert_eq!(ws.regions()[2].pos, Position { x: 45.0, y: 35.0 });
+    assert_eq!(ws.regions()[2].pos, Position { x: 33.75, y: 26.25 });
     assert_eq!(
         ws.regions()[2].kind,
         RegionKind::Math(Statement::Evaluate(Expr::Number(7.0)))
     );
+}
+
+#[test]
+fn external_xaml_package_text_decodes_and_horizontal_inline_space_is_preserved() {
+    let xaml_package = |xaml: &str| -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer
+                .start_file("Xaml/Document.xaml", options)
+                .expect("start xaml document");
+            writer.write_all(xaml.as_bytes()).expect("write xaml");
+            writer.finish().expect("finish xaml package");
+        }
+        cursor.into_inner()
+    };
+
+    let xml = worksheet_xml(
+        r#"
+        <region region-id="0" top="40" left="80">
+          <text item-idref="rIdFlow1"><FlowDocument/></text>
+        </region>
+        <region region-id="1" top="80" left="120">
+          <text>
+            <FlowDocument>
+              <Paragraph><Run>alpha</Run> <Run>beta</Run></Paragraph>
+            </FlowDocument>
+          </text>
+        </region>
+        "#,
+    );
+    let package = xaml_package(
+        r#"<Section xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xml:space="preserve"><Paragraph><Run style="Normal">Hello</Run> <Run>world</Run></Paragraph><Paragraph><Run>Second</Run></Paragraph></Section>"#,
+    );
+    let rels = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"utf-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/flowDocument\" Target=\"/mathcad/xaml/FlowDocument0.XamlPackage\" Id=\"rIdFlow1\" /></Relationships>";
+    let archive = build_zip(
+        &[
+            ("[Content_Types].xml", b"<Types/>"),
+            (WORKSHEET_PART, xml.as_bytes()),
+            ("mathcad/_rels/worksheet.xml.rels", rels.as_slice()),
+            ("mathcad/xaml/FlowDocument0.XamlPackage", &package),
+        ],
+        CompressionMethod::Deflated,
+    );
+    let ws = read_mcdx_bytes(&archive).expect("external xaml package should decode");
+    assert_eq!(ws.regions().len(), 2);
+    assert_eq!(ws.regions()[0].pos, Position { x: 60.0, y: 30.0 });
+    assert_eq!(
+        ws.regions()[0].kind,
+        RegionKind::Text("Hello world\nSecond".to_string())
+    );
+    assert_eq!(ws.regions()[1].pos, Position { x: 90.0, y: 60.0 });
+    assert_eq!(
+        ws.regions()[1].kind,
+        RegionKind::Text("alpha beta".to_string())
+    );
+
+    // A relationship that points at a malformed package fails closed.
+    let corrupt_archive = build_zip(
+        &[
+            ("[Content_Types].xml", b"<Types/>"),
+            (WORKSHEET_PART, xml.as_bytes()),
+            ("mathcad/_rels/worksheet.xml.rels", rels.as_slice()),
+            (
+                "mathcad/xaml/FlowDocument0.XamlPackage",
+                b"\x00\xFFnot-a-zip",
+            ),
+        ],
+        CompressionMethod::Deflated,
+    );
+    assert!(matches!(
+        read_mcdx_bytes(&corrupt_archive).unwrap_err(),
+        McdxError::Invalid(_)
+    ));
+
+    // Dangling relationship target also fails closed.
+    let missing_target = build_zip(
+        &[
+            ("[Content_Types].xml", b"<Types/>"),
+            (WORKSHEET_PART, xml.as_bytes()),
+            ("mathcad/_rels/worksheet.xml.rels", rels.as_slice()),
+        ],
+        CompressionMethod::Deflated,
+    );
+    assert!(matches!(
+        read_mcdx_bytes(&missing_target).unwrap_err(),
+        McdxError::Invalid(_)
+    ));
+}
+
+#[test]
+fn region_dimensions_convert_dips_to_points_and_feed_optional_size() {
+    let xml = worksheet_xml(
+        r#"
+        <region region-id="0" top="100" left="200" width="320" height="160">
+          <math><ml:real>1</ml:real></math>
+        </region>
+        <region region-id="1" top="20" left="40" width="80">
+          <math><ml:real>2</ml:real></math>
+        </region>
+        "#,
+    );
+    let ws = read_mcdx_bytes(&mcdx_with_xml(&xml)).expect("dimensions should map");
+    assert_eq!(ws.regions()[0].pos, Position { x: 150.0, y: 75.0 });
+    assert_eq!(
+        ws.region_size(ws.regions()[0].id),
+        Some(mathcrab_document::Size {
+            width: 240.0,
+            height: 120.0,
+        })
+    );
+    assert_eq!(ws.regions()[1].pos, Position { x: 30.0, y: 15.0 });
+    assert_eq!(ws.region_size(ws.regions()[1].id), None);
+
+    for bad_size in [
+        (r#"width="0" height="10""#, "non-positive"),
+        (r#"width="10" height="-5""#, "non-positive"),
+        (r#"width="NaN" height="10""#, "non-finite"),
+        (r#"width="10" height="abc""#, "invalid"),
+    ] {
+        let xml = worksheet_xml(&format!(
+            "<region top=\"0\" left=\"0\" {}><math><ml:real>1</ml:real></math></region>",
+            bad_size.0
+        ));
+        let error = read_mcdx_bytes(&mcdx_with_xml(&xml)).unwrap_err();
+        assert!(
+            matches!(error, McdxError::Invalid(ref message) if message.contains(bad_size.1)),
+            "size {bad_size:?}: unexpected error {error:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

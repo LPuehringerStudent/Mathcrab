@@ -7,9 +7,9 @@ use mathcrab_plot::{
     LegendPosition, LegendSpec, LineStyle, MarkerOrientation, MarkerSpec, Plot, PlotDrawOp,
     PlotError, PlotKind, PlotLayoutOptions, PlotLimits, SamplingConfig, SymbolKind, TextAnchor,
     TraceDomain, TraceSpec, TraceStyle, auto_range, clip_polyline, clip_segment, evaluate_plot,
-    evaluate_plot_default, evaluate_plot_with_env, format_tick, layout_plot, log10_ticks,
-    measure_text, nice_linear_step, nice_linear_ticks, render_plot, render_plot_default,
-    resolve_axis_expressions,
+    evaluate_plot_default, evaluate_plot_with_env, format_tick, format_tick_with_step, layout_plot,
+    log10_ticks, measure_text, nice_linear_step, nice_linear_ticks, render_plot,
+    render_plot_default, resolve_axis_expressions,
 };
 use mathcrab_plot::{Point, Rect};
 
@@ -1005,6 +1005,27 @@ fn tick_generators_and_text_metrics_are_deterministic() {
     assert!(metrics.height > metrics.ascent);
     assert_eq!(metrics, measure_text("12.5", 10.0));
     assert_eq!(measure_text("", 10.0).width, 0.0);
+}
+
+#[test]
+fn explicit_tick_step_labels_preserve_full_step_precision() {
+    assert_eq!(format_tick_with_step(0.25, 0.25), "0.25");
+    assert_eq!(format_tick_with_step(0.15, 0.15), "0.15");
+    assert_eq!(format_tick_with_step(1.25, 0.125), "1.25");
+    assert_eq!(format_tick_with_step(0.5, 0.1), "0.5");
+    assert_eq!(format_tick_with_step(25.0, 25.0), "25");
+
+    let mut plot = Plot::xy()
+        .with_x_axis(AxisSpec::new().with_range(0.0, 1.0).with_tick_step(0.25))
+        .with_y_axis(AxisSpec::new().with_range(0.0, 1.0));
+    plot.add_trace(TraceSpec::function("x"));
+    let evaluated = evaluate_plot_default(&plot).unwrap();
+    let labels: Vec<&str> = evaluated.x_axes[0]
+        .ticks
+        .iter()
+        .map(|tick| tick.label.as_str())
+        .collect();
+    assert_eq!(labels, vec!["0", "0.25", "0.5", "0.75", "1"]);
 }
 
 #[test]

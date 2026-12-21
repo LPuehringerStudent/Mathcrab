@@ -1939,6 +1939,30 @@ fn filesystem_path_helpers_map_failures_to_io_and_leave_no_partial_files() {
     assert!(!cleanup_path.exists());
 }
 
+#[test]
+fn atomic_write_replaces_existing_file_and_cleans_temp_on_failure() {
+    let dir = TempDir::new("atomic");
+    let mut first = Worksheet::new("first");
+    first.add(Position { x: 1.0, y: 2.0 }, RegionKind::Text("one".into()));
+    let mut second = Worksheet::new("second");
+    second.add(Position { x: 3.0, y: 4.0 }, RegionKind::Text("two".into()));
+
+    let target = dir.path().join("doc.mcrab");
+    write_mcrab_path(&target, &first).unwrap();
+    assert_eq!(dir.entries(), vec!["doc.mcrab"]);
+    write_mcrab_path(&target, &second).unwrap();
+    assert_eq!(read_mcrab_path(&target).unwrap(), second);
+    assert_eq!(dir.entries(), vec!["doc.mcrab"]);
+
+    let blocked = dir.path().join("blocked.mcrab");
+    fs::create_dir(&blocked).unwrap();
+    let before = dir.entries();
+    let error = write_mcrab_path(&blocked, &first).unwrap_err();
+    assert!(matches!(error, McrabError::Io(_)), "{error:?}");
+    assert!(blocked.is_dir());
+    assert_eq!(dir.entries(), before);
+}
+
 fn next_state(state: &mut u64) -> u64 {
     *state = state
         .wrapping_mul(6_364_136_223_846_793_005)
