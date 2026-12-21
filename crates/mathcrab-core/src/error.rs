@@ -70,6 +70,14 @@ pub enum ValueError {
     TemperatureBelowAbsoluteZero,
     /// Underlying unit lookup or conversion error.
     Unit(UnitError),
+    /// A numerical method failed to meet its tolerance within its
+    /// deterministic budget.
+    ConvergenceFailure(String),
+    /// A summation or product exceeded its deterministic iteration cap.
+    IterationLimitExceeded {
+        /// Maximum number of iterations allowed.
+        limit: usize,
+    },
 }
 
 /// Backwards-compatible alias for [`ValueError`].
@@ -124,6 +132,12 @@ impl fmt::Display for ValueError {
             }
             Self::TemperatureBelowAbsoluteZero => f.write_str("temperature is below absolute zero"),
             Self::Unit(err) => write!(f, "unit error: {err}"),
+            Self::ConvergenceFailure(msg) => {
+                write!(f, "numerical method did not converge: {msg}")
+            }
+            Self::IterationLimitExceeded { limit } => {
+                write!(f, "iteration limit of {limit} exceeded")
+            }
         }
     }
 }

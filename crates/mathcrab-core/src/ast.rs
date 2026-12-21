@@ -83,6 +83,158 @@ pub enum Expr {
         /// Index expressions in source order (one for vectors/ranges, two for matrices).
         indices: Vec<Expr>,
     },
+    /// Total derivative `d/dx` or `dⁿ/dxⁿ` evaluated at the current value of
+    /// `var`.
+    ///
+    /// Numerical derivatives use adaptive Richardson-extrapolated central
+    /// finite differences for orders `1..=5` and propagate dimensions as
+    /// `dim(body) / dim(var)^order`.
+    Derivative {
+        /// Differentiation variable; its current environment value is the
+        /// evaluation point and supplies its physical dimension.
+        var: String,
+        /// Derivative order, accepted in `1..=5`.
+        order: u8,
+        /// Expression being differentiated.
+        body: Box<Expr>,
+    },
+    /// Partial derivative `∂/∂x` or `∂ⁿ/∂xⁿ` holding every other bound
+    /// variable constant at its current environment value.
+    PartialDerivative {
+        /// Differentiation variable; its current environment value is the
+        /// evaluation point and supplies its physical dimension.
+        var: String,
+        /// Derivative order, accepted in `1..=5`.
+        order: u8,
+        /// Expression being differentiated.
+        body: Box<Expr>,
+    },
+    /// Definite integral `∫_lower^upper body d(var)`.
+    Integral {
+        /// Integration variable. It is bound locally while evaluating
+        /// `body`; a current environment binding supplies its dimension when
+        /// present.
+        var: String,
+        /// Lower integration bound; may be finite or `-∞`/`+∞`.
+        lower: Box<CalculusBound>,
+        /// Upper integration bound; may be finite or `-∞`/`+∞`.
+        upper: Box<CalculusBound>,
+        /// Integrand expression.
+        body: Box<Expr>,
+        /// Quadrature algorithm used for the numerical evaluation.
+        algorithm: IntegrationAlgorithm,
+    },
+    /// Summation `∑` over integer bounds or a range-valued domain.
+    Summation {
+        /// Index variable bound locally for each term.
+        var: String,
+        /// Iteration domain: inclusive integer bounds or a range expression.
+        domain: IterationDomain,
+        /// Term expression evaluated for every domain value.
+        body: Box<Expr>,
+    },
+    /// Product `∏` over integer bounds or a range-valued domain.
+    Product {
+        /// Index variable bound locally for each factor.
+        var: String,
+        /// Iteration domain: inclusive integer bounds or a range expression.
+        domain: IterationDomain,
+        /// Factor expression evaluated for every domain value.
+        body: Box<Expr>,
+    },
+    /// Numeric gradient vector `∇body` over the listed variables, each partial
+    /// derivative evaluated at the variable's current environment value.
+    Gradient {
+        /// Variables differentiated in vector component order; must be
+        /// non-empty, unique, valid identifiers with current scalar values.
+        vars: Vec<String>,
+        /// Scalar expression whose gradient is evaluated.
+        body: Box<Expr>,
+    },
+    /// Numeric limit `lim_{var → target} body`.
+    Limit {
+        /// Variable approaching `target`.
+        var: String,
+        /// Target value, finite expression or signed infinity.
+        target: Box<CalculusBound>,
+        /// Side or two-sided sampling mode.
+        direction: LimitDirection,
+        /// Expression evaluated near the target.
+        body: Box<Expr>,
+    },
+}
+
+/// Finite or infinite endpoint for a definite integral or limit target.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CalculusBound {
+    /// Endpoint expression evaluated in the current environment.
+    Finite(Expr),
+    /// Negative infinity (`-∞`).
+    NegInfinity,
+    /// Positive infinity (`+∞`).
+    PosInfinity,
+}
+
+impl CalculusBound {
+    /// Build a finite endpoint from an expression.
+    pub fn finite(expr: Expr) -> Self {
+        Self::Finite(expr)
+    }
+}
+
+/// Quadrature algorithm for [`Expr::Integral`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IntegrationAlgorithm {
+    /// Adaptive 7-point Gauss / 15-point Kronrod quadrature with deterministic
+    /// subdivision caps and infinite-endpoint transformations.
+    #[default]
+    AdaptiveGaussKronrod,
+    /// Romberg extrapolation of the composite midpoint rule with a bounded
+    /// refinement depth and infinite-endpoint transformations.
+    Romberg,
+}
+
+/// Side used by [`Expr::Limit`] sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LimitDirection {
+    /// Sample the variable approaching the target from below (`x → a⁻`).
+    Left,
+    /// Sample the variable approaching the target from above (`x → a⁺`).
+    Right,
+    /// Sample both sides and require them to agree.
+    #[default]
+    TwoSided,
+}
+
+/// Iteration domain for [`Expr::Summation`] and [`Expr::Product`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum IterationDomain {
+    /// Inclusive integer bounds `lower..=upper`; both expressions must
+    /// evaluate to dimensionless real integers.
+    Integer {
+        /// Inclusive lower bound expression.
+        lower: Box<Expr>,
+        /// Inclusive upper bound expression.
+        upper: Box<Expr>,
+    },
+    /// Iterate the elements of a range or vector expression, binding the
+    /// iteration variable to each element in order.
+    Range(Box<Expr>),
+}
+
+impl IterationDomain {
+    /// Build inclusive integer bounds from lower and upper expressions.
+    pub fn bounds(lower: Expr, upper: Expr) -> Self {
+        Self::Integer {
+            lower: Box::new(lower),
+            upper: Box::new(upper),
+        }
+    }
+
+    /// Build a range or vector iteration domain from an expression.
+    pub fn range(expr: Expr) -> Self {
+        Self::Range(Box::new(expr))
+    }
 }
 
 /// Canonical evaluator call names for Mathcad operators without dedicated
@@ -200,6 +352,88 @@ impl Expr {
     /// Build a set-membership expression `element ∈ set`.
     pub fn element_of(element: Expr, set: Expr) -> Expr {
         Self::operator_call(operator_names::ELEMENT_OF, vec![element, set])
+    }
+
+    /// Build a derivative expression `d/dx` or `dⁿ/dxⁿ` evaluated at the
+    /// current value of `var`.
+    pub fn derivative(var: impl Into<String>, order: u8, body: Expr) -> Expr {
+        Self::Derivative {
+            var: var.into(),
+            order,
+            body: Box::new(body),
+        }
+    }
+
+    /// Build a partial derivative expression `∂/∂x` evaluated at the current
+    /// value of `var` with other bound variables held constant.
+    pub fn partial_derivative(var: impl Into<String>, order: u8, body: Expr) -> Expr {
+        Self::PartialDerivative {
+            var: var.into(),
+            order,
+            body: Box::new(body),
+        }
+    }
+
+    /// Build a definite integral expression.
+    pub fn integral(
+        var: impl Into<String>,
+        lower: CalculusBound,
+        upper: CalculusBound,
+        body: Expr,
+        algorithm: IntegrationAlgorithm,
+    ) -> Expr {
+        Self::Integral {
+            var: var.into(),
+            lower: Box::new(lower),
+            upper: Box::new(upper),
+            body: Box::new(body),
+            algorithm,
+        }
+    }
+
+    /// Build a summation expression over an iteration domain.
+    pub fn summation(var: impl Into<String>, domain: IterationDomain, body: Expr) -> Expr {
+        Self::Summation {
+            var: var.into(),
+            domain,
+            body: Box::new(body),
+        }
+    }
+
+    /// Build a product expression over an iteration domain.
+    pub fn product(var: impl Into<String>, domain: IterationDomain, body: Expr) -> Expr {
+        Self::Product {
+            var: var.into(),
+            domain,
+            body: Box::new(body),
+        }
+    }
+
+    /// Build a gradient expression over an ordered list of variables.
+    pub fn gradient<I, S>(vars: I, body: Expr) -> Expr
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::Gradient {
+            vars: vars.into_iter().map(Into::into).collect(),
+            body: Box::new(body),
+        }
+    }
+
+    /// Build a limit expression.
+    pub fn limit(
+        var: impl Into<String>,
+        target: CalculusBound,
+        direction: LimitDirection,
+        body: Expr,
+    ) -> Expr {
+        Self::Limit {
+            var: var.into(),
+            target: Box::new(target),
+            direction,
+            body: Box::new(body),
+        }
     }
 }
 

@@ -479,6 +479,13 @@ impl MathEditNode {
                 target: Box::new(Self::from_expr(target)),
                 indices: indices.iter().map(Self::from_expr).collect(),
             },
+            Expr::Derivative { .. }
+            | Expr::PartialDerivative { .. }
+            | Expr::Integral { .. }
+            | Expr::Summation { .. }
+            | Expr::Product { .. }
+            | Expr::Gradient { .. }
+            | Expr::Limit { .. } => Self::Placeholder,
         }
     }
 

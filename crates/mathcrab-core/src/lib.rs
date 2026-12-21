@@ -1,6 +1,7 @@
 //! Mathcrab core: expression AST, runtime values, and the evaluation engine.
 
 pub mod ast;
+pub mod calculus;
 pub mod error;
 pub mod eval;
 pub mod linalg;
@@ -9,7 +10,12 @@ mod ops;
 pub mod value;
 
 pub use ast::{
-    BinOp, CompareOp, Expr, LogicalOp, Statement, is_reserved_name, is_valid_identifier,
+    BinOp, CalculusBound, CompareOp, Expr, IntegrationAlgorithm, IterationDomain, LimitDirection,
+    LogicalOp, Statement, is_reserved_name, is_valid_identifier,
+};
+pub use calculus::{
+    DEFAULT_TOLERANCE, MAX_DERIVATIVE_ORDER, MAX_INTEGRATION_DEPTH, MAX_INTEGRATION_INTERVALS,
+    MAX_ITERATIONS, MAX_LIMIT_LEVELS, MAX_ROMBERG_LEVELS,
 };
 pub use error::{EvalError, ValueError};
 pub use eval::Environment;

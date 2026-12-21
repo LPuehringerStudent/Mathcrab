@@ -234,6 +234,13 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
                 }
                 stack.push(target);
             }
+            Expr::Derivative { body, .. } | Expr::PartialDerivative { body, .. } => {
+                stack.push(body);
+            }
+            Expr::Integral { body, .. } => stack.push(body),
+            Expr::Summation { body, .. } | Expr::Product { body, .. } => stack.push(body),
+            Expr::Gradient { body, .. } => stack.push(body),
+            Expr::Limit { body, .. } => stack.push(body),
         }
     }
     references

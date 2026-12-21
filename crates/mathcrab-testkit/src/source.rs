@@ -163,6 +163,86 @@ pub fn expr_to_source(expr: &Expr) -> String {
             expr_to_source(target),
             join_parenthesized(indices, ", ")
         ),
+        Expr::Derivative { var, order, body } => format!(
+            "derivative({}, {order}, {})",
+            quote_string_literal(var),
+            expr_to_source(body)
+        ),
+        Expr::PartialDerivative { var, order, body } => format!(
+            "partial_derivative({}, {order}, {})",
+            quote_string_literal(var),
+            expr_to_source(body)
+        ),
+        Expr::Integral {
+            var,
+            lower,
+            upper,
+            body,
+            algorithm,
+        } => {
+            let algorithm = match algorithm {
+                mathcrab_core::IntegrationAlgorithm::AdaptiveGaussKronrod => "gauss_kronrod",
+                mathcrab_core::IntegrationAlgorithm::Romberg => "romberg",
+            };
+            format!(
+                "integral({}, {}, {}, {}, {algorithm})",
+                quote_string_literal(var),
+                bound_to_source(lower),
+                bound_to_source(upper),
+                expr_to_source(body)
+            )
+        }
+        Expr::Summation { var, domain, body } => format!(
+            "summation({}, {}, {})",
+            quote_string_literal(var),
+            domain_to_source(domain),
+            expr_to_source(body)
+        ),
+        Expr::Product { var, domain, body } => format!(
+            "product({}, {}, {})",
+            quote_string_literal(var),
+            domain_to_source(domain),
+            expr_to_source(body)
+        ),
+        Expr::Gradient { vars, body } => {
+            let vars: Vec<String> = vars.iter().map(|name| quote_string_literal(name)).collect();
+            format!("gradient([{}], {})", vars.join(", "), expr_to_source(body))
+        }
+        Expr::Limit {
+            var,
+            target,
+            direction,
+            body,
+        } => {
+            let direction = match direction {
+                mathcrab_core::LimitDirection::Left => "left",
+                mathcrab_core::LimitDirection::Right => "right",
+                mathcrab_core::LimitDirection::TwoSided => "two_sided",
+            };
+            format!(
+                "limit({}, {}, {direction}, {})",
+                quote_string_literal(var),
+                bound_to_source(target),
+                expr_to_source(body)
+            )
+        }
+    }
+}
+
+fn bound_to_source(bound: &mathcrab_core::CalculusBound) -> String {
+    match bound {
+        mathcrab_core::CalculusBound::Finite(expr) => expr_to_source(expr),
+        mathcrab_core::CalculusBound::NegInfinity => "-inf".to_string(),
+        mathcrab_core::CalculusBound::PosInfinity => "+inf".to_string(),
+    }
+}
+
+fn domain_to_source(domain: &mathcrab_core::IterationDomain) -> String {
+    match domain {
+        mathcrab_core::IterationDomain::Integer { lower, upper } => {
+            format!("({})..=({})", expr_to_source(lower), expr_to_source(upper))
+        }
+        mathcrab_core::IterationDomain::Range(expr) => expr_to_source(expr),
     }
 }
 

@@ -1545,6 +1545,13 @@ fn format_expr(expr: &Expr) -> String {
                 .join(", ");
             format!("({})[{indices}]", format_expr(target))
         }
+        Expr::Derivative { .. }
+        | Expr::PartialDerivative { .. }
+        | Expr::Integral { .. }
+        | Expr::Summation { .. }
+        | Expr::Product { .. }
+        | Expr::Gradient { .. }
+        | Expr::Limit { .. } => format!("{expr:?}"),
     }
 }
 
