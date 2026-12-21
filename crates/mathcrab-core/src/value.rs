@@ -82,7 +82,7 @@ pub struct QuantityValue {
 impl QuantityValue {
     /// Validate and construct a dimensioned value.
     pub fn new(value: Number, dim: Dimension, display: Option<String>) -> Result<Self, ValueError> {
-        validate_number(value)?;
+        let value = validate_number(value)?;
         if dim.is_dimensionless() {
             return Err(ValueError::InvalidArgument(
                 "a quantity must have a physical dimension".into(),
