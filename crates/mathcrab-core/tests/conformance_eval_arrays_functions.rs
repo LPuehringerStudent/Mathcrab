@@ -649,14 +649,22 @@ fn calling_non_functions_constants_units_and_sentinels() {
         );
     }
 
-    // Bound sentinel callable propagates sentinel without evaluating erroring args.
+    // Eager call-by-value: hard argument evaluation errors propagate even when
+    // the bound callable is a worksheet sentinel.
     assert_eq!(
-        env.eval(&call("err_fn", vec![div_by_zero_expr()])).unwrap(),
+        env.eval(&call("err_fn", vec![div_by_zero_expr()])),
+        Err(ValueError::DivisionByZero)
+    );
+    assert_eq!(
+        env.eval(&call("undef_fn", vec![div_by_zero_expr()])),
+        Err(ValueError::DivisionByZero)
+    );
+    assert_eq!(
+        env.eval(&call("err_fn", vec![num(1.0)])).unwrap(),
         Value::Error(Box::new(ValueError::NonFiniteResult))
     );
     assert_eq!(
-        env.eval(&call("undef_fn", vec![div_by_zero_expr()]))
-            .unwrap(),
+        env.eval(&call("undef_fn", vec![num(1.0)])).unwrap(),
         Value::Undefined
     );
 
@@ -1676,10 +1684,8 @@ fn builtins_sqrt_real_complex_units_and_errors() {
     );
 }
 
-/// Discrepancy reproducer: `docs/specs/core-value-eval.md` lists `cbrt` among
-/// the builtins, while `crates/mathcrab-core/src/eval.rs` (`dispatch_builtin`)
-/// does not implement `"cbrt"` and returns `Err(ValueError::UnknownFunction("cbrt"))`.
-/// Note: accepted RFC 0001 does not require `cbrt`.
+/// Regression coverage for `cbrt`, which `docs/specs/core-value-eval.md` lists
+/// among the required builtins.
 #[test]
 fn builtin_cbrt_spec_discrepancy_reproducer() {
     let result = eval_top(call("cbrt", vec![num(8.0)]));
@@ -2170,12 +2176,9 @@ fn builtins_polar_re_im_conj_conjugate_and_complex_arg() {
     );
 }
 
-/// Discrepancy reproducer (RFC 0001 §3 & `core-value-eval.md`):
-/// Principal branch requires `arg(z) ∈ (-π, π]` with cut on negative real axis,
-/// so `arg(1) == 0`, `arg(-1) == π`, `arg(5 m) == 0`, and `arg(-5 m) == π`.
-/// Currently `Number::arg` in `crates/mathcrab-core/src/numeric.rs:629` calls
-/// `x.atan2(0.0)` instead of `0.0_f64.atan2(x)`, returning `+π/2` for positive
-/// reals and `-π/2` for negative reals.
+/// Regression coverage for RFC 0001 §3 & `core-value-eval.md`: principal branch
+/// requires `arg(z) ∈ (-π, π]` with cut on negative real axis, so
+/// `arg(1) == 0`, `arg(-1) == π`, `arg(5 m) == 0`, and `arg(-5 m) == π`.
 #[test]
 fn builtin_arg_real_axis_principal_branch_bug_reproducer() {
     assert_real_close(
