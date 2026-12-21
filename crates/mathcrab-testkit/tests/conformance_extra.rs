@@ -154,7 +154,8 @@ fn walk_expr(expr: &Expr, depth: usize, visit: &mut impl FnMut(&Expr, usize)) {
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => {}
+        | Expr::Limit { .. }
+        | Expr::Program(_) => {}
     }
 }
 
@@ -202,7 +203,8 @@ fn expr_uses_ident(expr: &Expr, name: &str) -> bool {
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => false,
+        | Expr::Limit { .. }
+        | Expr::Program(_) => false,
     }
 }
 
@@ -234,7 +236,8 @@ fn contains_affine(expr: &Expr) -> bool {
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => false,
+        | Expr::Limit { .. }
+        | Expr::Program(_) => false,
     }
 }
 
@@ -415,7 +418,8 @@ fn collect_string_violations_inner(
         | Expr::Summation { .. }
         | Expr::Product { .. }
         | Expr::Gradient { .. }
-        | Expr::Limit { .. } => {}
+        | Expr::Limit { .. }
+        | Expr::Program(_) => {}
     }
 }
 
@@ -1310,7 +1314,8 @@ impl FreshFeatureStats {
             | Expr::Summation { .. }
             | Expr::Product { .. }
             | Expr::Gradient { .. }
-            | Expr::Limit { .. } => {}
+            | Expr::Limit { .. }
+            | Expr::Program(_) => {}
         };
         walk_expr(expr, 1, &mut visit);
     }

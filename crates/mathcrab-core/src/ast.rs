@@ -1,5 +1,7 @@
 //! Abstract syntax tree for math regions.
 
+use crate::program::ProgramStep;
+
 /// Expression node in the Mathcrab AST.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -153,6 +155,9 @@ pub enum Expr {
         /// Expression whose limit is estimated.
         body: Box<Expr>,
     },
+    /// Mathcad program block (`|`): sequential steps executed in a local
+    /// lexical scope, returning the last evaluated value or explicit `return`.
+    Program(Vec<ProgramStep>),
 }
 
 /// Numerical quadrature algorithm selector (mirrors Mathcad Prime 12 `integral@algorithm`).
