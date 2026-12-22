@@ -984,6 +984,41 @@ fn unit_system_none_is_available_in_math_and_calculation_menus() {
 }
 
 #[test]
+fn chrome_keeps_primary_actions_reachable_in_narrow_windows() {
+    let dir = temp_dir("ribbon-narrow");
+    let ws = Worksheet::new("Narrow");
+    let mut canvas_tops = Vec::new();
+    for width in [720.0_f32, 1000.0, 1280.0] {
+        let mut harness = build_harness_sized(
+            app_with_worksheet(&dir, &format!("narrow-{width}.mcrab"), &ws),
+            width,
+            950.0,
+        );
+        for &tab in RibbonTab::ALL {
+            harness.state_mut().set_ribbon_tab(tab);
+            harness.run();
+            canvas_tops.push(harness.get_by_label("Worksheet canvas").rect().min.y);
+        }
+        let calculate = harness.get_by_label("F5 Calculate").rect();
+        let shortcuts = harness.get_by_label("? Shortcuts (F1)").rect();
+        assert!(calculate.max.x <= shortcuts.min.x && shortcuts.max.x <= width);
+        // The Document tab drops labels rather than overflowing from 1000 px on.
+        let last_group = harness.get_by_label("Align Bottom").rect();
+        assert!(
+            width < 1000.0 || last_group.max.x <= width,
+            "Arrange group clips at {width}px: {last_group:?}"
+        );
+    }
+    assert!(
+        canvas_tops
+            .iter()
+            .all(|top| (top - canvas_tops[0]).abs() < 0.5),
+        "chrome height varies with tab or width: {canvas_tops:?}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn ribbon_keeps_fixed_grouped_height_and_fits_all_tabs_at_1280_and_1440() {
     let dir = temp_dir("ribbon-height");
     let mut ws = Worksheet::new("Ribbon");
