@@ -1017,20 +1017,27 @@ fn rich_text_typing_undo_and_redo_round_trip() {
 }
 
 #[test]
-fn ribbon_tabs_keep_wp40_and_wp39_order_and_fit_1280px() {
+fn ribbon_tabs_follow_prime12_order_and_fit_1280px() {
     let dir = temp_dir("ribbon-tabs-order");
     let app = app_with_paths(&dir);
     let harness = build_harness(app);
-    let mut previous_right = 0.0_f32;
-    for label in [
+
+    // Mathcad Prime 12 Ribbon order (see RibbonResources/main window BAML):
+    // Math | Input/Output | Functions | Matrices/Tables | Plots |
+    // Math Formatting | Text Formatting | Calculation | Document.
+    let order = [
         "Math",
+        "Input/Output",
+        "Functions",
         "Matrices/Tables",
+        "Plots",
         "Math Formatting",
         "Text Formatting",
-        "Plots",
-        "Document",
         "Calculation",
-    ] {
+        "Document",
+    ];
+    let mut previous_right = 0.0_f32;
+    for label in order {
         let rect = harness.get_by_label(label).rect();
         assert!(
             rect.min.x >= previous_right - 2.0,
@@ -1040,10 +1047,32 @@ fn ribbon_tabs_keep_wp40_and_wp39_order_and_fit_1280px() {
         assert!(rect.max.x <= 1280.0, "tab {label} clips: {}", rect.max.x);
         previous_right = rect.max.x;
     }
-    let shortcuts_left = harness.get_by_label_contains("Shortcuts").rect().min.x;
+
+    // Undo/Redo sit to the left of the tabs and remain fully inside 1280px.
+    let undo = harness.get_by_label("Undo").rect();
+    let redo = harness.get_by_label("Redo").rect();
+    let first_tab = harness.get_by_label("Math").rect();
+    assert!(undo.min.x >= 0.0 && undo.max.x <= first_tab.min.x);
+    assert!(redo.min.x >= undo.max.x - 1.0 && redo.max.x <= first_tab.min.x);
+
+    // Right-aligned F5 Calculate and F1 Shortcuts must not overlap the tabs.
+    let f5 = harness.get_by_label("F5 Calculate").rect();
+    let shortcuts = harness.get_by_label_contains("Shortcuts").rect();
     assert!(
-        previous_right <= shortcuts_left,
-        "ribbon tabs overlap right-aligned shortcuts: tabs end {previous_right}, shortcuts start {shortcuts_left}"
+        previous_right <= f5.min.x,
+        "ribbon tabs overlap F5 Calculate: tabs end {previous_right}, F5 starts {}",
+        f5.min.x
+    );
+    assert!(
+        f5.max.x <= shortcuts.min.x,
+        "F5 Calculate overlaps Shortcuts: F5 ends {}, Shortcuts start {}",
+        f5.max.x,
+        shortcuts.min.x
+    );
+    assert!(
+        shortcuts.max.x <= 1280.0,
+        "Shortcuts clips outside 1280px: {}",
+        shortcuts.max.x
     );
     let _ = fs::remove_dir_all(&dir);
 }
