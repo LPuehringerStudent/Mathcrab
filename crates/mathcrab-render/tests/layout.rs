@@ -441,11 +441,11 @@ fn fraction_geometry() {
         }
         other => panic!("expected Fraction, got {other:?}"),
     }
-    assert_metrics(&fraction, 9.6, 28.32, 14.16);
+    assert_metrics(&fraction, 9.6, 28.32, 17.16);
 
     let wider_numerator = layout(&bin(BinOp::Div, ident("abc"), num(2.0)), &style);
     // 3 chars * 7.2 = 21.6 content width, plus 2 * 1.2 padding.
-    assert_metrics(&wider_numerator, 24.0, 28.32, 14.16);
+    assert_metrics(&wider_numerator, 24.0, 28.32, 17.16);
 
     let frac_in_sum = layout(
         &bin(
@@ -686,12 +686,13 @@ fn matrix_geometry_and_edge_cases() {
         other => panic!("expected Matrix, got {other:?}"),
     }
     // Width: 21.6 + 14.4 + 9.6 = 45.6. Height: 12 + 12 + 4.8 = 28.8.
-    assert_metrics(&matrix, 45.6, 28.8, 14.4);
+    // Baseline: 14.4 + (9.6 - 6), centring the grid on the math axis.
+    assert_metrics(&matrix, 45.6, 28.8, 18.0);
     assert_invariants(&matrix);
 
     let jagged = vec![vec![cell(1.0), cell(22.0)], vec![cell(333.0)]];
     let jagged_matrix = layout_matrix(&jagged, &style);
-    assert_metrics(&jagged_matrix, 45.6, 28.8, 14.4);
+    assert_metrics(&jagged_matrix, 45.6, 28.8, 18.0);
     match &jagged_matrix {
         LayoutBox::Matrix(node) => {
             assert_eq!(node.rows.len(), 2);
@@ -728,11 +729,11 @@ fn matrix_geometry_and_edge_cases() {
     match &tall {
         LayoutBox::Matrix(node) => {
             assert_close(node.row_heights[0].0, 28.32, 1e-4);
-            assert_close(node.row_baselines[0].0, 14.16, 1e-4);
+            assert_close(node.row_baselines[0].0, 17.16, 1e-4);
         }
         other => panic!("expected Matrix, got {other:?}"),
     }
-    assert_metrics(&tall, 9.6 + 9.6 + 7.2, 28.32, 14.16);
+    assert_metrics(&tall, 9.6 + 9.6 + 7.2, 28.32, 17.16);
     assert_invariants(&tall);
 }
 
@@ -767,8 +768,9 @@ fn custom_style_ratios_drive_spacing() {
         ..LayoutStyle::default()
     };
     let fraction = layout(&bin(BinOp::Div, num(1.0), num(2.0)), &style);
-    // Num/den: 6 points wide, 10 tall, 8 baseline. Gap 2, rule 1, padding 0.
-    assert_metrics(&fraction, 6.0, 25.0, 12.5);
+    // Num/den: 6 points wide, 10 tall, 8 baseline. Gap 2, rule 1, padding 0;
+    // baseline a quarter em below the bar centre.
+    assert_metrics(&fraction, 6.0, 25.0, 15.0);
 
     let sum = layout(&bin(BinOp::Add, ident("a"), ident("b")), &style);
     // Three 6-point runs plus two 5-point gaps; 10-point font height.
@@ -855,7 +857,7 @@ fn custom_shaper_metrics_are_used_and_sanitized() {
     let broken = layout_with_shaper(&bin(BinOp::Div, num(1.0), num(2.0)), &style, &BrokenShaper);
     // Text metrics collapse to zero, but fraction padding, clearances and the
     // rule still contribute geometry.
-    assert_metrics(&broken, 2.4, 4.32, 2.16);
+    assert_metrics(&broken, 2.4, 4.32, 4.32);
     assert_invariants(&broken);
 }
 
@@ -866,7 +868,15 @@ fn matrix_with_mixed_metrics_has_consistent_baseline() {
     let fraction = layout(&bin(BinOp::Div, num(1.0), num(2.0)), &style);
     let matrix = layout_matrix(&[vec![number, fraction.clone()], vec![fraction]], &style);
     let metrics = matrix.metrics();
-    assert_close(metrics.baseline.0, metrics.height.0 / 2.0, 1e-6);
+    let LayoutBox::Matrix(node) = &matrix else {
+        panic!("expected Matrix, got {matrix:?}");
+    };
+    let drop = (0..2)
+        .map(|row| node.row_baselines[row].0 - node.row_heights[row].0 / 2.0)
+        .sum::<f32>()
+        / 2.0;
+    assert!(drop > 0.0);
+    assert_close(metrics.baseline.0, metrics.height.0 / 2.0 + drop, 1e-4);
     assert_invariants(&matrix);
 }
 

@@ -262,6 +262,25 @@ impl DocumentLayout {
         self.solve_blocks.get(&id)
     }
 
+    /// Page and page-local position where the first equation of a solve block
+    /// band is placed.
+    pub fn solve_block_band_origin(
+        &self,
+        block_id: u64,
+        role: SolveBlockRole,
+    ) -> Option<(usize, Position)> {
+        let visual = self.solve_blocks.get(&block_id)?;
+        let placement = self.placements.get(&block_id).filter(|p| !p.hidden)?;
+        let band = visual.bands.iter().find(|band| band.role == role)?;
+        Some((
+            placement.page,
+            Position {
+                x: placement.pos.x + band.content_rect.x,
+                y: placement.pos.y + band.content_rect.y,
+            },
+        ))
+    }
+
     /// Solve block id and band role whose band contains a page-local point.
     pub fn solve_block_band_at(
         &self,

@@ -80,10 +80,10 @@ use crate::domain::{
     EvalOutcome, MATH_FONT_SIZE, REGION_PADDING, RegionDisplay, RegionDisplayKind, TEXT_FONT_SIZE,
     TEXT_LINE_HEIGHT, math_lines_for,
 };
-use crate::formatting::{formatted_result_layout, layout_equals_result};
+use crate::formatting::{embedded_result_layout, formatted_result_layout, layout_equals_result};
 use crate::render_bridge::{DrawOp, Point, Rect, layout_to_draw_ops, math_layout_to_draw_ops};
 use crate::rich_text_editor::{
-    EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_PAD_Y, EMBEDDED_MATH_RESULT_GAP, RichTextLayoutOptions,
+    EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, RichTextLayoutOptions,
     RichTextSegmentKind, layout_rich_text, parse_html_color,
 };
 use crate::session::EditorSession;
@@ -597,6 +597,28 @@ impl crate::rich_text_editor::RichTextMeasurer for PdfRichTextMeasurer<'_> {
             &self.fonts.regular_metrics
         };
         metrics.measure_width(text, font.size_pt)
+    }
+
+    /// Reserve exactly the box that `draw_rich_text_region` typesets, so the
+    /// words after an equation follow it without a gap.
+    fn measure_embedded_math(
+        &self,
+        statement: &mathcrab_core::Statement,
+        result_text: Option<&str>,
+        base_font_size: f32,
+    ) -> EmbeddedMathMetrics {
+        let style = LayoutStyle::new(base_font_size);
+        let unit_pred = |name: &str| mathcrab_core::lookup_unit_info(name).is_some();
+        let math = layout_statement_with_options(
+            statement,
+            &style,
+            &MathFontShaper,
+            LayoutOptions::with_unit_predicate(&unit_pred),
+        );
+        let result = result_text
+            .filter(|text| !text.is_empty())
+            .map(|text| embedded_result_layout(text, &style, &MathFontShaper));
+        EmbeddedMathMetrics::around(&math, result.as_ref(), base_font_size)
     }
 }
 
@@ -1144,7 +1166,7 @@ fn draw_rich_text_region(
     let mut embedded_results = std::collections::BTreeMap::new();
     for (id, outcome) in viewport.outcomes {
         if let Some(outcome) = outcome {
-            embedded_results.insert(*id, outcome.sheet_text());
+            embedded_results.insert(*id, outcome.embedded_text());
         }
     }
     let layout = layout_rich_text(
@@ -1292,7 +1314,6 @@ fn draw_rich_text_region(
                 RichTextSegmentKind::EmbeddedMath {
                     statement,
                     result_text,
-                    metrics,
                     ..
                 } => {
                     let math_style = LayoutStyle::new(TEXT_FONT_SIZE);
@@ -1303,8 +1324,7 @@ fn draw_rich_text_region(
                         &MathFontShaper,
                         LayoutOptions::with_unit_predicate(&unit_pred),
                     );
-                    let math_top = content_origin.y + segment.baseline - metrics.baseline
-                        + EMBEDDED_MATH_PAD_Y;
+                    let math_top = content_origin.y + segment.baseline - layout_box.baseline().0;
                     let math_origin = Point {
                         x: content_origin.x + segment.x + EMBEDDED_MATH_PAD_X,
                         y: math_top,
@@ -1316,7 +1336,7 @@ fn draw_rich_text_region(
                     if let Some(result) = result_text {
                         let math_width = layout_box.width().0.max(0.0);
                         let result_x = math_origin.x + math_width + EMBEDDED_MATH_RESULT_GAP;
-                        if result.contains("error") {
+                        if result == crate::domain::EMBEDDED_ERROR_TEXT {
                             draw_text_run(
                                 surface,
                                 fonts,
@@ -1335,11 +1355,8 @@ fn draw_rich_text_region(
                                 budget,
                             )?;
                         } else {
-                            let clean = result.strip_prefix("= ").unwrap_or(result);
-                            let result_layout =
-                                formatted_result_layout(clean, &math_style, &MathFontShaper);
                             let combined =
-                                layout_equals_result(result_layout, &math_style, &MathFontShaper);
+                                embedded_result_layout(result, &math_style, &MathFontShaper);
                             let baseline = content_origin.y + segment.baseline;
                             let origin = Point {
                                 x: result_x,
@@ -1350,7 +1367,6 @@ fn draw_rich_text_region(
                             }
                         }
                     }
-                    let _ = metrics;
                 }
             }
         }
@@ -2653,10 +2669,9 @@ fn draw_page_header_footer(
                           band: Rect,
                           header: bool|
      -> Result<(), ExportError> {
-        let mut cursor_x =
-            band.x + margins.left + crate::page_presentation::HEADER_FOOTER_PADDING_PT;
         let origin =
             crate::page_presentation::header_footer_text_origin(&band, header, margins.left);
+        let mut cursor_x = origin.x;
         let baseline = origin.y + crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT * 0.8;
         for item in items {
             match item {
@@ -2671,10 +2686,9 @@ fn draw_page_header_footer(
                         crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
                         false,
                     )?;
-                    cursor_x += crate::render_bridge::text_width_estimate(
-                        text,
-                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
-                    ) + 4.0;
+                    cursor_x += fonts
+                        .regular_metrics
+                        .measure_width(text, crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT);
                 }
                 crate::page_presentation::ResolvedHeaderFooterItem::Field { value, .. } => {
                     draw_text_line(
@@ -2687,10 +2701,9 @@ fn draw_page_header_footer(
                         crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
                         false,
                     )?;
-                    cursor_x += crate::render_bridge::text_width_estimate(
-                        value,
-                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
-                    ) + 4.0;
+                    cursor_x += fonts
+                        .regular_metrics
+                        .measure_width(value, crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT);
                 }
                 crate::page_presentation::ResolvedHeaderFooterItem::Math { source, .. } => {
                     draw_text_line(
@@ -2703,10 +2716,10 @@ fn draw_page_header_footer(
                         crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
                         false,
                     )?;
-                    cursor_x += crate::render_bridge::text_width_estimate(
+                    cursor_x += fonts.regular_metrics.measure_width(
                         source,
                         crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
-                    ) + 4.0;
+                    );
                 }
                 crate::page_presentation::ResolvedHeaderFooterItem::Image(image) => {
                     let (img_w, img_h) =

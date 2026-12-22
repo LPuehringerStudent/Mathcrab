@@ -161,7 +161,7 @@ fn calculus_program_and_symbolic_regions_evaluate_with_typeset_results() {
         "{expand}"
     );
     let factor = outcome_text(&regions, factor_id);
-    assert!(factor.contains("1 + x") && factor.contains("x"), "{factor}");
+    assert!(factor == "(x - 1)*(x + 1)", "{factor}");
     let solve = outcome_text(&regions, solve_id);
     assert!(solve.contains('1') && solve.contains("-1"), "{solve}");
     let series = outcome_text(&regions, series_id);
@@ -743,7 +743,7 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(hex_outcome, EvalOutcome::Value("0xFF".into()));
+    assert_eq!(hex_outcome, EvalOutcome::Value("0ffh".into()));
 
     // Fraction + mixed numbers.
     harness.get_by_label_contains("Math region 1:").click();
@@ -971,7 +971,7 @@ fn math_tab_exposes_calculus_programming_symbolics_constants_labels_and_unit_sys
         "∑  Summation (Ctrl+Shift+4)",
         "∏  Product (Ctrl+Shift+3)",
         "lim  Limit",
-        "∇  Gradient",
+        "∇  Gradient (Ctrl+Shift+G)",
         "→  Symbolic Evaluation (Ctrl+.)",
     ] {
         assert!(
@@ -984,7 +984,7 @@ fn math_tab_exposes_calculus_programming_symbolics_constants_labels_and_unit_sys
 
     harness.get_by_label("Programming").click();
     harness.run();
-    assert!(harness.query_by_label("Program block ]").is_some());
+    assert!(harness.query_by_label("Program block").is_some());
     assert!(harness.query_by_label("if").is_some());
     assert!(harness.query_by_label("for").is_some());
     assert!(harness.query_by_label("while").is_some());

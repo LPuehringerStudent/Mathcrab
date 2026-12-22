@@ -902,6 +902,15 @@ fn emit_program(
     }
 }
 
+/// Gap between the tip of a stretched arrow and the end of its column, in em.
+const ARROW_TIP_INSET_EM: f32 = 0.08;
+/// Height of a stretched arrow's shaft above the baseline, in em.
+const ARROW_AXIS_EM: f32 = 0.21;
+/// Stroke thickness of a stretched arrow, in em.
+const ARROW_STROKE_EM: f32 = 0.055;
+/// Length and half-height of a stretched arrow's head, in em.
+const ARROW_HEAD_EM: (f32, f32) = (0.24, 0.13);
+
 fn emit_symbolic(
     symbolic: &mathcrab_render::SymbolicBox,
     origin: Point,
@@ -967,16 +976,48 @@ fn emit_symbolic(
     } else {
         column_top
     };
-    let arrow_x = column_x + (column_width - non_negative(arrow_m.width.0)).max(0.0) / 2.0;
-    emit_layout(
-        &symbolic.arrow,
-        Point {
-            x: arrow_x,
-            y: arrow_y,
-        },
-        depth + 1,
-        out,
-    );
+    if has_keywords && let LayoutBox::Text(glyph) = symbolic.arrow.as_ref() {
+        // Like Prime, the arrow stretches under the whole keyword stack; draw
+        // it as strokes so shaft and head join cleanly at every scale.
+        let em = non_negative(glyph.font_size);
+        let y = arrow_y + non_negative(arrow_m.baseline.0) - em * ARROW_AXIS_EM;
+        let tip = column_x + column_width - em * ARROW_TIP_INSET_EM;
+        let stroke = em * ARROW_STROKE_EM;
+        let (head_length, head_half) = (em * ARROW_HEAD_EM.0, em * ARROW_HEAD_EM.1);
+        out.push(DrawOp::Rule {
+            rect: Rect::new(
+                column_x,
+                y - stroke / 2.0,
+                (tip - stroke / 2.0 - column_x).max(0.0),
+                stroke,
+            ),
+        });
+        out.push(DrawOp::Polyline {
+            points: vec![
+                Point {
+                    x: tip - head_length,
+                    y: y - head_half,
+                },
+                Point { x: tip, y },
+                Point {
+                    x: tip - head_length,
+                    y: y + head_half,
+                },
+            ],
+            closed: false,
+            width: stroke,
+        });
+    } else {
+        emit_layout(
+            &symbolic.arrow,
+            Point {
+                x: column_x + (column_width - non_negative(arrow_m.width.0)).max(0.0) / 2.0,
+                y: arrow_y,
+            },
+            depth + 1,
+            out,
+        );
+    }
     if let Some(result) = &symbolic.result {
         let m = result.metrics();
         emit_layout(

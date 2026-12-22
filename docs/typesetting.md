@@ -179,13 +179,15 @@ With numerator metrics `(nw, nh, nb)` and denominator `(dw, dh, db)`:
 - `gap = em(fraction_gap)`, `rule = em(fraction_rule_thickness)`,
   `padding = em(fraction_padding)`;
 - `width = max(nw, dw) + 2 * padding`;
-- `baseline = nh + gap + rule / 2` (the center of the bar);
+- `baseline = nh + gap + rule / 2 + em(0.25)`, clamped to the height: the bar
+  sits on the math axis, level with `=` and `+`;
 - `height = nh + gap + rule + gap + dh`.
 
 ### `Superscript`
 
 With base `(bw, bh, bb)`, script `(sw, sh, sb)` and
-`shift = em(script_shift)`:
+`shift = max(em(script_shift), bb - em(0.5))`, which keeps the script at the top
+corner of a tall base:
 
 - `width = bw + sw`;
 - `ascent = max(bb, shift + sb)`;
@@ -198,7 +200,8 @@ already-sized child boxes and only computes placement.
 
 ### `Subscript`
 
-With the same base/script metrics and `shift = em(subscript_shift)`:
+With the same base/script metrics and
+`shift = max(em(subscript_shift), bh - bb - em(0.1))`:
 
 - `width = bw + sw`;
 - `ascent = max(bb, sb - shift, 0)`;
@@ -238,7 +241,8 @@ and missing cells count as zero-sized:
   `row_baselines[i] = ascent`;
 - `width = sum(column_widths) + column_gap * (columns - 1)`;
 - `height = sum(row_heights) + row_gap * (rows - 1)`;
-- `baseline = height / 2`.
+- `baseline = height / 2 + mean(row_baselines[i] - row_heights[i] / 2)`, which
+  centres the grid on the math axis; a single row keeps its own baseline.
 
 An empty matrix, or a matrix whose rows are all empty, produces zero metrics,
 no column widths and no row heights.

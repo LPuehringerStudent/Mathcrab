@@ -234,6 +234,9 @@ pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> 
     }
 }
 
+/// Marker drawn after an equation in running text that failed to evaluate.
+pub const EMBEDDED_ERROR_TEXT: &str = "= ?";
+
 /// Result of evaluating one math region.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalOutcome {
@@ -314,6 +317,19 @@ impl EvalOutcome {
                 was_error: true,
             } => text.clone(),
             Self::Pending => "= …".to_string(),
+        }
+    }
+
+    /// Text drawn after an equation embedded in a paragraph. An error becomes
+    /// the compact [`EMBEDDED_ERROR_TEXT`] marker so that its message does not
+    /// push the surrounding sentence apart.
+    pub fn embedded_text(&self) -> String {
+        match self {
+            Self::Error(_)
+            | Self::Stale {
+                was_error: true, ..
+            } => EMBEDDED_ERROR_TEXT.to_string(),
+            _ => self.sheet_text(),
         }
     }
 
@@ -1947,7 +1963,7 @@ fn build_region_display(
                     .0
                 };
                 if let Some(outcome) = &outcome {
-                    embedded_results.insert(embedded.id, outcome.sheet_text());
+                    embedded_results.insert(embedded.id, outcome.embedded_text());
                 }
                 outcomes.insert(embedded.id, outcome);
             }
@@ -2531,6 +2547,7 @@ mod tests {
         assert_eq!(EvalOutcome::Pending.sheet_text(), "= …");
         let error = EvalOutcome::Error("undefined".into());
         assert_eq!(error.placement(), ResultPlacement::Below);
+        assert_eq!(error.embedded_text(), EMBEDDED_ERROR_TEXT);
         assert_eq!(error.into_stale().placement(), ResultPlacement::Below);
     }
 
