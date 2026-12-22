@@ -6,6 +6,10 @@ use std::f64::consts::{E, PI};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mathcrab_io::{
+    CellValue as IoCellValue, CsvReadOptions, CsvWriteOptions, ExcelSheet, IoPolicy,
+    Matrix as IoMatrix,
+};
 use mathcrab_units::{Dimension, Quantity, UnitError, UnitScale, lookup_unit_info};
 
 use crate::ast::{
@@ -172,6 +176,7 @@ pub struct Environment {
     ctol: f64,
     max_program_steps: usize,
     rng_state: AtomicU64,
+    io_policy: Option<IoPolicy>,
 }
 
 impl Clone for Environment {
@@ -183,6 +188,7 @@ impl Clone for Environment {
             ctol: self.ctol,
             max_program_steps: self.max_program_steps,
             rng_state: AtomicU64::new(self.rng_state.load(Ordering::Relaxed)),
+            io_policy: self.io_policy.clone(),
         }
     }
 }
@@ -196,6 +202,7 @@ impl Default for Environment {
             ctol: solvers::DEFAULT_CTOL,
             max_program_steps: MAX_PROGRAM_STEPS,
             rng_state: AtomicU64::new(1),
+            io_policy: None,
         }
     }
 }
@@ -308,6 +315,26 @@ impl Environment {
     /// Builder-style program-block step budget configuration.
     pub fn with_max_program_steps(mut self, max_program_steps: usize) -> Self {
         self.max_program_steps = max_program_steps;
+        self
+    }
+
+    /// Configured file-access policy used by `READCSV`, `WRITECSV`, `READPRN`,
+    /// `WRITEPRN`, `READTEXT`, `READEXCEL`, `WRITEEXCEL`, and `READ_IMAGE`.
+    ///
+    /// When `None`, file-access builtins fail with a clean invalid-argument
+    /// diagnostic so evaluation never gains implicit filesystem access.
+    pub fn io_policy(&self) -> Option<&IoPolicy> {
+        self.io_policy.as_ref()
+    }
+
+    /// Install or clear the sandboxed file-access policy.
+    pub fn set_io_policy(&mut self, policy: Option<IoPolicy>) {
+        self.io_policy = policy;
+    }
+
+    /// Builder-style file-access policy configuration.
+    pub fn with_io_policy(mut self, policy: IoPolicy) -> Self {
+        self.io_policy = Some(policy);
         self
     }
 
@@ -1435,6 +1462,10 @@ impl Environment {
             "limitleft" => self.eval_limit_builtin(name, args, LimitDirection::Left, ctx),
             "limitright" => self.eval_limit_builtin(name, args, LimitDirection::Right, ctx),
             "gradient" | "grad" => self.eval_gradient_builtin(name, args, ctx),
+            "readcsv" | "writecsv" | "readprn" | "writeprn" | "appendprn" | "readtext"
+            | "writetext" | "readexcel" | "writeexcel" | "read_image" | "readimage" => {
+                self.eval_io_builtin(original, name, args)
+            }
             "createmesh" | "create_mesh" | "createmesh3" | "mc_createmesh" => {
                 self.eval_create_mesh_builtin(args, ctx)
             }
@@ -1484,6 +1515,174 @@ impl Environment {
             "genfit" | "genfit2" => crate::stdlib::fitting::genfit_builtin(args, &call),
             "linfit" => crate::stdlib::fitting::linfit_builtin(args, &call),
             _ => Err(ValueError::UnknownFunction(name.to_string())),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_io_builtin(
+        &self,
+        original: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, ValueError> {
+        if let Some(sentinel) = sentinel_many(args.iter()) {
+            return Ok(sentinel);
+        }
+        let policy = self.io_policy.as_ref().ok_or_else(|| {
+            ValueError::InvalidArgument(format!(
+                "{original} requires worksheet-relative file access; save the worksheet or configure an I/O policy"
+            ))
+        })?;
+        let io_error = |error: mathcrab_io::IoError| {
+            ValueError::InvalidArgument(format!("{original} failed: {error}"))
+        };
+        match name {
+            "readcsv" => {
+                if args.is_empty() || args.len() > 3 {
+                    return Err(wrong_arity(original, "1 to 3", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                let mut options = CsvReadOptions::default();
+                let mut index = 1;
+                if let Some(arg) = args.get(index) {
+                    match arg {
+                        Value::String(delimiter) => {
+                            let delimiter = delimiter.chars().next().ok_or_else(|| {
+                                ValueError::InvalidArgument(format!(
+                                    "{original}: delimiter must be one character"
+                                ))
+                            })?;
+                            options = options.with_delimiter(delimiter);
+                            index += 1;
+                        }
+                        Value::Bool(flag) => {
+                            options = options.with_skip_header(*flag);
+                            index += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(arg) = args.get(index) {
+                    options = options.with_skip_header(io_bool_arg(original, arg)?);
+                }
+                let matrix = mathcrab_io::read_csv(policy, path, &options).map_err(io_error)?;
+                io_matrix_to_value(&matrix)
+            }
+            "writecsv" => {
+                if args.len() != 2 {
+                    return Err(wrong_arity(original, "2", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                let matrix = value_to_io_matrix(&args[1], original)?;
+                mathcrab_io::write_csv(policy, path, &matrix, &CsvWriteOptions::default())
+                    .map_err(io_error)?;
+                Ok(args[1].clone())
+            }
+            "readprn" => {
+                if args.len() != 1 {
+                    return Err(wrong_arity(original, "1", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                let matrix = mathcrab_io::read_prn(policy, path).map_err(io_error)?;
+                io_matrix_to_value(&matrix)
+            }
+            "writeprn" => {
+                if args.len() != 2 {
+                    return Err(wrong_arity(original, "2", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                let matrix = value_to_io_matrix(&args[1], original)?;
+                mathcrab_io::write_prn(
+                    policy,
+                    path,
+                    &matrix,
+                    &mathcrab_io::PrnWriteOptions::default(),
+                )
+                .map_err(io_error)?;
+                Ok(args[1].clone())
+            }
+            "appendprn" => {
+                if args.len() != 2 {
+                    return Err(wrong_arity(original, "2", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                let matrix = value_to_io_matrix(&args[1], original)?;
+                mathcrab_io::append_prn(
+                    policy,
+                    path,
+                    &matrix,
+                    &mathcrab_io::PrnWriteOptions::default(),
+                )
+                .map_err(io_error)?;
+                Ok(args[1].clone())
+            }
+            "readtext" => {
+                if args.len() != 1 {
+                    return Err(wrong_arity(original, "1", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                mathcrab_io::read_text(policy, path)
+                    .map(Value::String)
+                    .map_err(io_error)
+            }
+            "writetext" => {
+                if args.len() != 2 {
+                    return Err(wrong_arity(original, "2", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                let Value::String(text) = &args[1] else {
+                    return Err(ValueError::TypeMismatch {
+                        expected: "a string",
+                        found: args[1].kind(),
+                    });
+                };
+                mathcrab_io::write_text(policy, path, text).map_err(io_error)?;
+                Ok(args[1].clone())
+            }
+            "readexcel" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(wrong_arity(original, "1 or 2", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                let selection = match args.get(1) {
+                    Some(value) => io_string_arg(original, value)?.to_string(),
+                    None => {
+                        let sheets =
+                            mathcrab_io::list_excel_sheets(policy, path).map_err(io_error)?;
+                        sheets.into_iter().next().ok_or_else(|| {
+                            ValueError::InvalidArgument(format!(
+                                "{original}: workbook contains no worksheets"
+                            ))
+                        })?
+                    }
+                };
+                let matrix = mathcrab_io::read_excel(policy, path, &selection).map_err(io_error)?;
+                io_matrix_to_value(&matrix)
+            }
+            "writeexcel" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(wrong_arity(original, "2 or 3", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                let matrix = value_to_io_matrix(&args[1], original)?;
+                let sheet_name = match args.get(2) {
+                    Some(value) => io_string_arg(original, value)?.to_string(),
+                    None => "Sheet1".to_string(),
+                };
+                let sheets = [ExcelSheet::new(sheet_name, matrix)];
+                mathcrab_io::write_excel(policy, path, &sheets).map_err(io_error)?;
+                Ok(args[1].clone())
+            }
+            "read_image" | "readimage" => {
+                if args.len() != 1 {
+                    return Err(wrong_arity(original, "1", args.len()));
+                }
+                let path = io_string_arg(original, &args[0])?;
+                let image = mathcrab_io::read_image(policy, path).map_err(io_error)?;
+                let matrix = image.to_matrix().map_err(io_error)?;
+                io_matrix_to_value(&matrix)
+            }
+            _ => Err(ValueError::UnknownFunction(original.to_string())),
         }
     }
 
@@ -5142,6 +5341,118 @@ fn fold_range(range: &RangeValue, product: bool) -> Result<Value, ValueError> {
     Ok(acc)
 }
 
+fn io_string_arg<'a>(name: &str, value: &'a Value) -> Result<&'a str, ValueError> {
+    match value {
+        Value::String(text) => Ok(text.as_str()),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a file path string",
+            found: other.kind(),
+        }),
+    }
+    .map_err(|error| match error {
+        ValueError::TypeMismatch { found, .. } => {
+            ValueError::InvalidArgument(format!("{name} expects a string argument, found {found}"))
+        }
+        other => other,
+    })
+}
+
+fn io_bool_arg(name: &str, value: &Value) -> Result<bool, ValueError> {
+    match value {
+        Value::Bool(flag) => Ok(*flag),
+        Value::Number(Number::Real(x)) if *x == 0.0 => Ok(false),
+        Value::Number(Number::Real(x)) if *x == 1.0 => Ok(true),
+        _ => Err(ValueError::InvalidArgument(format!(
+            "{name} expects a boolean (true/false or 1/0) option"
+        ))),
+    }
+}
+
+fn value_to_io_cell(value: &Value, name: &str) -> Result<IoCellValue, ValueError> {
+    match value {
+        Value::Number(Number::Real(x)) => {
+            if x.is_finite() {
+                Ok(IoCellValue::Number(if *x == 0.0 { 0.0 } else { *x }))
+            } else {
+                Err(ValueError::NonFiniteResult)
+            }
+        }
+        Value::Number(Number::Complex(_)) => Err(ValueError::InvalidArgument(format!(
+            "{name} cannot write complex matrix elements to numeric files"
+        ))),
+        Value::Quantity(quantity) => match quantity.value {
+            Number::Real(x) if x.is_finite() => {
+                Ok(IoCellValue::Number(if x == 0.0 { 0.0 } else { x }))
+            }
+            Number::Real(_) => Err(ValueError::NonFiniteResult),
+            Number::Complex(_) => Err(ValueError::InvalidArgument(format!(
+                "{name} cannot write complex quantities to data files"
+            ))),
+        },
+        Value::Bool(flag) => Ok(IoCellValue::Bool(*flag)),
+        Value::String(text) => Ok(IoCellValue::Text(text.clone())),
+        Value::Undefined => Ok(IoCellValue::Empty),
+        Value::Error(error) => Err((**error).clone()),
+        other => Err(ValueError::InvalidArgument(format!(
+            "{name} cannot write {} values",
+            other.kind()
+        ))),
+    }
+}
+
+fn value_to_io_matrix(value: &Value, name: &str) -> Result<IoMatrix, ValueError> {
+    let rows: Vec<Vec<IoCellValue>> = match value {
+        Value::Matrix(matrix) => {
+            if matrix.rows == 0 || matrix.cols == 0 {
+                Vec::new()
+            } else if matrix.data.len() != matrix.rows.saturating_mul(matrix.cols) {
+                return Err(ValueError::InvalidArgument(format!(
+                    "{name}: matrix data length does not match its shape"
+                )));
+            } else {
+                let mut rows = Vec::with_capacity(matrix.rows);
+                for row in 0..matrix.rows {
+                    let mut cells = Vec::with_capacity(matrix.cols);
+                    for col in 0..matrix.cols {
+                        let index = row * matrix.cols + col;
+                        cells.push(value_to_io_cell(&matrix.data[index], name)?);
+                    }
+                    rows.push(cells);
+                }
+                rows
+            }
+        }
+        Value::Vector(items) => items
+            .iter()
+            .map(|item| Ok(vec![value_to_io_cell(item, name)?]))
+            .collect::<Result<Vec<_>, ValueError>>()?,
+        Value::Error(error) => return Err((**error).clone()),
+        Value::Undefined => Vec::new(),
+        scalar => vec![vec![value_to_io_cell(scalar, name)?]],
+    };
+    IoMatrix::from_rows(rows)
+        .map_err(|error| ValueError::InvalidArgument(format!("{name} failed: {error}")))
+}
+
+fn io_matrix_to_value(matrix: &IoMatrix) -> Result<Value, ValueError> {
+    if matrix.rows() == 0 || matrix.cols() == 0 {
+        return Value::vector(Vec::new());
+    }
+    let mut data = Vec::with_capacity(matrix.rows().saturating_mul(matrix.cols()));
+    for row in 0..matrix.rows() {
+        for col in 0..matrix.cols() {
+            let cell = match matrix.get(row, col) {
+                Some(IoCellValue::Empty) | None => Value::Number(Number::Real(0.0)),
+                Some(IoCellValue::Number(x)) => Number::real(*x).map(Value::Number)?,
+                Some(IoCellValue::Text(text)) => Value::String(text.clone()),
+                Some(IoCellValue::Bool(flag)) => Value::Bool(*flag),
+            };
+            data.push(cell);
+        }
+    }
+    Value::matrix(matrix.rows(), matrix.cols(), data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5208,6 +5519,189 @@ mod tests {
             })
             .unwrap();
         assert_eq!(conj, Value::Number(Number::complex(3.0, -4.0).unwrap()));
+    }
+
+    fn temp_io_dir(label: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mathcrab-core-eval-io-{}-{label}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn matrix_expr(rows: usize, cols: usize, data: &[f64]) -> Expr {
+        Expr::Matrix {
+            rows,
+            cols,
+            data: data.iter().copied().map(Expr::Number).collect(),
+        }
+    }
+
+    #[test]
+    fn io_builtins_round_trip_csv_and_sandbox_paths() {
+        let dir = temp_io_dir("csv");
+        let env = Environment::new().with_io_policy(IoPolicy::new(&dir));
+
+        // WRITECSV returns the written matrix; READCSV reads it back exactly.
+        let write = Expr::Call {
+            name: "WRITECSV".into(),
+            args: vec![
+                Expr::String("out.csv".into()),
+                matrix_expr(2, 2, &[1.5, 2.0, 3.0, 4.5]),
+            ],
+        };
+        let written = env.eval(&write).unwrap();
+        let Value::Matrix(matrix) = &written else {
+            panic!("expected matrix result from WRITECSV");
+        };
+        assert_eq!((matrix.rows, matrix.cols), (2, 2));
+        assert_eq!(matrix.data[0], Value::Number(Number::Real(1.5)));
+
+        let read = Expr::Call {
+            name: "READCSV".into(),
+            args: vec![Expr::String("out.csv".into())],
+        };
+        let loaded = env.eval(&read).unwrap();
+        let Value::Matrix(matrix) = &loaded else {
+            panic!("expected matrix result from READCSV");
+        };
+        assert_eq!((matrix.rows, matrix.cols), (2, 2));
+        let values: Vec<f64> = matrix
+            .data
+            .iter()
+            .map(|value| match value {
+                Value::Number(Number::Real(x)) => *x,
+                other => panic!("unexpected matrix cell {other:?}"),
+            })
+            .collect();
+        assert_eq!(values, vec![1.5, 2.0, 3.0, 4.5]);
+
+        // Delimiter + skip_header options.
+        std::fs::write(dir.join("semi.csv"), b"a;b\n5;6\n7;8\n").unwrap();
+        let semi = Expr::Call {
+            name: "READCSV".into(),
+            args: vec![
+                Expr::String("semi.csv".into()),
+                Expr::String(";".into()),
+                Expr::Bool(true),
+            ],
+        };
+        let loaded = env.eval(&semi).unwrap();
+        let Value::Matrix(matrix) = &loaded else {
+            panic!("expected matrix");
+        };
+        assert_eq!((matrix.rows, matrix.cols), (2, 2));
+        assert_eq!(matrix.data[3], Value::Number(Number::Real(8.0)));
+
+        // Text round-trip and Excel round-trip via the sandboxed policy.
+        let write_text = Expr::Call {
+            name: "WRITETEXT".into(),
+            args: vec![
+                Expr::String("note.txt".into()),
+                Expr::String("hello Ω".into()),
+            ],
+        };
+        assert_eq!(
+            env.eval(&write_text).unwrap(),
+            Value::String("hello Ω".into())
+        );
+        let read_text = Expr::Call {
+            name: "READTEXT".into(),
+            args: vec![Expr::String("note.txt".into())],
+        };
+        assert_eq!(
+            env.eval(&read_text).unwrap(),
+            Value::String("hello Ω".into())
+        );
+
+        let write_xlsx = Expr::Call {
+            name: "WRITEEXCEL".into(),
+            args: vec![
+                Expr::String("book.xlsx".into()),
+                matrix_expr(1, 2, &[10.0, 20.0]),
+                Expr::String("Data".into()),
+            ],
+        };
+        env.eval(&write_xlsx).unwrap();
+        let read_xlsx = Expr::Call {
+            name: "READEXCEL".into(),
+            args: vec![
+                Expr::String("book.xlsx".into()),
+                Expr::String("Data".into()),
+            ],
+        };
+        let loaded = env.eval(&read_xlsx).unwrap();
+        let Value::Matrix(matrix) = &loaded else {
+            panic!("expected matrix from READEXCEL");
+        };
+        assert_eq!((matrix.rows, matrix.cols), (1, 2));
+        assert_eq!(matrix.data[1], Value::Number(Number::Real(20.0)));
+
+        // Traversal and absolute paths are rejected by the sandbox.
+        for bad_path in ["../escape.csv", "/etc/passwd"] {
+            let bad = Expr::Call {
+                name: "READCSV".into(),
+                args: vec![Expr::String(bad_path.into())],
+            };
+            assert!(
+                matches!(env.eval(&bad), Err(ValueError::InvalidArgument(_))),
+                "expected sandbox rejection for {bad_path}"
+            );
+        }
+
+        // PRN write/append/read round-trip.
+        let prn_write = Expr::Call {
+            name: "WRITEPRN".into(),
+            args: vec![
+                Expr::String("out.prn".into()),
+                matrix_expr(1, 2, &[1.0, 2.0]),
+            ],
+        };
+        assert!(env.eval(&prn_write).is_ok());
+        let prn_append = Expr::Call {
+            name: "APPENDPRN".into(),
+            args: vec![
+                Expr::String("out.prn".into()),
+                matrix_expr(1, 2, &[3.0, 4.0]),
+            ],
+        };
+        assert!(env.eval(&prn_append).is_ok());
+        let prn_read = Expr::Call {
+            name: "READPRN".into(),
+            args: vec![Expr::String("out.prn".into())],
+        };
+        let Value::Matrix(prn) = env.eval(&prn_read).unwrap() else {
+            panic!("expected matrix from READPRN");
+        };
+        assert_eq!((prn.rows, prn.cols), (2, 2));
+        assert_eq!(prn.data[3], Value::Number(Number::Real(4.0)));
+
+        // Small grayscale BMP reads as a 0..=255 matrix via READ_IMAGE.
+        let image_policy = IoPolicy::new(&dir);
+        let gray = mathcrab_io::GrayImage::new(2, 2, vec![10, 20, 30, 40]).unwrap();
+        mathcrab_io::write_bmp(&image_policy, "dot.bmp", &gray).unwrap();
+        let read_image = Expr::Call {
+            name: "READ_IMAGE".into(),
+            args: vec![Expr::String("dot.bmp".into())],
+        };
+        let Value::Matrix(image_matrix) = env.eval(&read_image).unwrap() else {
+            panic!("expected matrix from READ_IMAGE");
+        };
+        assert_eq!((image_matrix.rows, image_matrix.cols), (2, 2));
+        assert_eq!(image_matrix.data[0], Value::Number(Number::Real(10.0)));
+
+        // Without an IoPolicy, file access fails cleanly.
+        let unconfigured = Environment::new();
+        assert!(matches!(
+            unconfigured.eval(&read),
+            Err(ValueError::InvalidArgument(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

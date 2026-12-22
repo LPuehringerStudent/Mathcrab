@@ -737,6 +737,8 @@ struct TextRunSpec<'a> {
     font_size: f32,
     italic: bool,
     bold: bool,
+    muted: bool,
+    rotation_deg: f32,
 }
 
 fn draw_text_run(
@@ -754,16 +756,39 @@ fn draw_text_run(
     if font_size <= 0.0 {
         return Ok(());
     }
-    surface.set_fill(Some(black_fill()));
+    surface.set_fill(Some(if run.muted {
+        // 60% black over white matches Prime's 0.6-opacity matrix headings.
+        gray_fill(102)
+    } else {
+        black_fill()
+    }));
     surface.set_stroke(None);
-    surface.draw_text(
-        PdfPoint::from_xy(finite_or_zero(run.x), finite_or_zero(run.baseline)),
-        fonts.select(run.italic, run.bold),
-        font_size,
-        run.text,
-        false,
-        TextDirection::Auto,
-    );
+    if run.rotation_deg.abs() > 1.0e-6 {
+        let width = measure_plot_text(run.text, f64::from(font_size)).width as f32;
+        let cx = finite_or_zero(run.x);
+        let cy = finite_or_zero(run.baseline);
+        surface.push_transform(&PdfTransform::from_translate(cx, cy));
+        surface.push_transform(&PdfTransform::from_rotate(run.rotation_deg));
+        surface.draw_text(
+            PdfPoint::from_xy(-width / 2.0, font_size * 0.3),
+            fonts.select(run.italic, run.bold),
+            font_size,
+            run.text,
+            false,
+            TextDirection::Auto,
+        );
+        surface.pop();
+        surface.pop();
+    } else {
+        surface.draw_text(
+            PdfPoint::from_xy(finite_or_zero(run.x), finite_or_zero(run.baseline)),
+            fonts.select(run.italic, run.bold),
+            font_size,
+            run.text,
+            false,
+            TextDirection::Auto,
+        );
+    }
     Ok(())
 }
 
@@ -781,6 +806,8 @@ fn draw_draw_op(
             font_size,
             italic,
             bold,
+            muted,
+            rotation_deg,
             ..
         } => draw_text_run(
             surface,
@@ -792,6 +819,8 @@ fn draw_draw_op(
                 font_size: *font_size,
                 italic: *italic,
                 bold: *bold,
+                muted: *muted,
+                rotation_deg: *rotation_deg,
             },
             budget,
         ),
@@ -1533,6 +1562,8 @@ fn draw_region(
                             font_size: lines.result_font_size,
                             italic: false,
                             bold: false,
+                            muted: false,
+                            rotation_deg: 0.0,
                         },
                         budget,
                     )?;
@@ -1558,6 +1589,8 @@ fn draw_region(
                         font_size: TEXT_FONT_SIZE,
                         italic: false,
                         bold: false,
+                        muted: false,
+                        rotation_deg: 0.0,
                     },
                     budget,
                 )?;
@@ -1595,6 +1628,8 @@ fn draw_region(
                         font_size: 9.0,
                         italic: false,
                         bold: false,
+                        muted: false,
+                        rotation_deg: 0.0,
                     },
                     budget,
                 )?;
@@ -1909,6 +1944,8 @@ fn draw_text_line(
             font_size,
             italic: false,
             bold,
+            muted: false,
+            rotation_deg: 0.0,
         },
         budget,
     )
@@ -2226,7 +2263,7 @@ fn draw_document_region(
             }
         }
         DocumentRegionKind::PageBreak => {}
-        DocumentRegionKind::Include { path } => {
+        DocumentRegionKind::Include { path, status } => {
             fill_rect_with(surface, Rect::new(x, y, width, height), 248);
             stroke_rect_with(surface, Rect::new(x, y, width, height), 0.5);
             draw_text_line(
@@ -2235,7 +2272,30 @@ fn draw_document_region(
                 budget,
                 x + 4.0,
                 y + height * 0.7,
-                &format!("Included worksheet: {path}"),
+                &format!("Included worksheet: {path} — {}", status.summary()),
+                8.0,
+                false,
+            )?;
+        }
+        DocumentRegionKind::Control { control, error } => {
+            fill_rect_with(surface, Rect::new(x, y, width, height), 250);
+            stroke_rect_with(surface, Rect::new(x, y, width, height), 0.5);
+            let text = match error {
+                Some(error) => format!("{}: {error}", control.label),
+                None => format!(
+                    "{} ({}): {}",
+                    control.label,
+                    control.variable,
+                    control.value_readout()
+                ),
+            };
+            draw_text_line(
+                surface,
+                fonts,
+                budget,
+                x + 4.0,
+                y + (height * 0.5 + 3.0).min(height - 2.0),
+                &text,
                 8.5,
                 false,
             )?;
@@ -2461,7 +2521,18 @@ pub fn export_pdf_with_presentation(
                     }
                 }
             }
-            DocumentRegionKind::Include { path } => add_text(path.len())?,
+            DocumentRegionKind::Include { path, status } => {
+                add_text(path.len())?;
+                add_text(status.summary().len())?;
+            }
+            DocumentRegionKind::Control { control, error } => {
+                add_text(control.label.len())?;
+                add_text(control.variable.len())?;
+                add_text(control.value_readout().len())?;
+                if let Some(error) = error {
+                    add_text(error.len())?;
+                }
+            }
             DocumentRegionKind::Area { .. }
             | DocumentRegionKind::Image { .. }
             | DocumentRegionKind::PageBreak => {}

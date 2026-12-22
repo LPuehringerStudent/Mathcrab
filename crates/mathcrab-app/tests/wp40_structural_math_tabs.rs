@@ -347,6 +347,104 @@ fn live_symbolic_and_calculus_keyboard_entry_in_desktop_app() {
 }
 
 #[test]
+fn keyboard_global_define_equation_break_and_symbolic_autocomplete() {
+    let dir = temp_dir("shortcuts");
+    let mut ws = Worksheet::new("WP-40 shortcuts");
+    let region_id = ws.add(
+        mathcrab_document::Position { x: 72.0, y: 72.0 },
+        mathcrab_document::RegionKind::Math(Statement::Evaluate(Expr::Number(0.0))),
+    );
+    let app = app_with_worksheet(&dir, "shortcuts", &ws);
+    let mut harness = build_harness(app);
+    harness.get_by_label_contains("Math region 0:").click();
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(region_id));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.event(egui::Event::Text("1+2".into()));
+    harness.run();
+
+    // Ctrl+Shift+Enter toggles the equation break on the active operator.
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Enter,
+    );
+    harness.run();
+    let struct_editor = harness.state().struct_editor().expect("struct editor");
+    assert!(matches!(
+        struct_editor.stmt(),
+        MathEditStmt::Bare(MathEditNode::Binary {
+            line_break: true,
+            ..
+        })
+    ));
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Enter,
+    );
+    harness.run();
+    let struct_editor = harness.state().struct_editor().expect("struct editor");
+    assert!(matches!(
+        struct_editor.stmt(),
+        MathEditStmt::Bare(MathEditNode::Binary {
+            line_break: false,
+            ..
+        })
+    ));
+
+    // Ctrl+Shift+~ converts the expression into a global definition.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    harness.event(egui::Event::Text("g".into()));
+    harness.run();
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Backtick,
+    );
+    harness.run();
+    harness.event(egui::Event::Text("5".into()));
+    harness.run();
+    let source = harness
+        .state()
+        .editor()
+        .active_source()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(source, "g ≡ 5");
+
+    // Ctrl+. opens live keyword suggestions; clicking `expand` replaces a
+    // typed partial prefix without appending a second keyword.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    harness.event(egui::Event::Text("(x+1)^3".into()));
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Period);
+    harness.run();
+    harness.event(egui::Event::Text("ex".into()));
+    harness.run();
+    assert!(
+        harness.query_by_label("expand").is_some(),
+        "symbolic autocomplete should offer `expand` for prefix `ex`"
+    );
+    harness.get_by_label("expand").click();
+    harness.run();
+    let source = harness
+        .state()
+        .editor()
+        .active_source()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(source, "(x + 1)^3 → expand");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     let dir = temp_dir("matrices");
     let mut ws = Worksheet::new("Matrices tab");
@@ -693,7 +791,7 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
         .unwrap();
     let engineering_text = engineering_outcome.text().to_string();
     assert!(
-        engineering_text.contains("12.3") && engineering_text.contains("10^3"),
+        engineering_text.contains("12.345") && engineering_text.contains("10³"),
         "engineering format: {engineering_text}"
     );
 

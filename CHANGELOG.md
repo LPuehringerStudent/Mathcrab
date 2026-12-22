@@ -77,6 +77,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   combinatorics, probability distributions with `rnd`/`Seed`, interpolation,
   regression and smoothing, Fourier transforms, windows, and signal analysis,
   with Functions-browser metadata and Mathcad Prime 12 descriptor layouts.
+- Functions Browser and Input/Output Ribbon workflows: the nine-tab Prime 12
+  Ribbon order (`Math`, `Input/Output`, `Functions`, `Matrices/Tables`, `Plots`,
+  `Math Formatting`, `Text Formatting`, `Calculation`, `Document`), categorized
+  function dropdowns and a searchable `All Functions` side panel backed by the
+  core `FunctionDoc` registry with one-click `name(▯, …)` template insertion,
+  sandboxed worksheet-relative `mathcrab-io` access (`READCSV`, `WRITECSV`,
+  `READPRN`, `WRITEPRN`, `APPENDPRN`, `READTEXT`, `WRITETEXT`, `READEXCEL`,
+  `WRITEEXCEL`, `READ_IMAGE`), Include Worksheet regions with status/warnings,
+  cycle detection and reload, and persistent interactive `Slider`, `CheckBox`,
+  `ComboBox`, `TextBox` and `RadioButton` input controls with live
+  recalculation, undo/redo and vector PDF control-card export.
 
 ### Changed
 - Numeric comparisons now follow Mathcad's default `5e-13` fuzzy equality and
@@ -97,6 +108,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- WP-40 math formatting and 2D result polish: Math Formatting results now use
+  Mathcad Prime's shortest-decimal half-away-from-zero rounding and Unicode
+  superscript scientific/engineering exponents (`12.35 × 10³`, `1.235 × 10⁴`);
+  matrix row/column indices render muted, smaller, and outside the brackets
+  (vertical column headings, Mathcad Prime `VisualMatrixNode` styling);
+  `Ctrl+Shift+~` global define, `Ctrl+Shift+Enter` equation break, and live
+  symbolic keyword autocomplete with partial-prefix replacement.
 - Standard-library part 2 parity details: spline, `regress`, B-spline and `loess`
   descriptor formats and `interp` decoding; `medsmooth` end contraction, odd-window
   validation, and rectangular clipping; `fftshift` even-length shift; `stderr`

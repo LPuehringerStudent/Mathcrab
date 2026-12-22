@@ -475,12 +475,23 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
     harness.key_press(egui::Key::Tab);
     harness.run();
     assert!(harness.get_by_label("Math").is_focused());
-    harness.key_press(egui::Key::Tab);
-    harness.run();
-    assert!(harness.get_by_label("Matrices/Tables").is_focused());
-    harness.key_press(egui::Key::Tab);
-    harness.run();
-    assert!(harness.get_by_label("Math Formatting").is_focused());
+    for label in [
+        "Input/Output",
+        "Functions",
+        "Matrices/Tables",
+        "Plots",
+        "Math Formatting",
+        "Text Formatting",
+        "Calculation",
+        "Document",
+    ] {
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+        assert!(
+            harness.get_by_label(label).is_focused(),
+            "expected focus on Ribbon tab {label} in Mathcad Prime 12 order"
+        );
+    }
 
     // Focusing a region via keyboard/accessibility selects it and shows the
     // editor role while editing; arrow keys are locked to region movement.

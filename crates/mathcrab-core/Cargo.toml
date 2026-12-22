@@ -12,6 +12,7 @@ authors.workspace = true
 
 [dependencies]
 mathcrab-units.workspace = true
+mathcrab-io = { path = "../mathcrab-io" }
 
 [lints]
 workspace = true

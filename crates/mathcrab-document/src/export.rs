@@ -749,6 +749,21 @@ fn render_region_html_at(
                 escape_html(&include.path)
             );
         }
+        RegionKind::Control(control) => {
+            let label = if control.label.trim().is_empty() {
+                control.variable.as_str()
+            } else {
+                control.label.as_str()
+            };
+            let _ = writeln!(
+                out,
+                "<div class=\"{}\"{}><span class=\"control-label\">{}</span> <span class=\"control-value\">{}</span></div>",
+                class("control-region"),
+                style_attr,
+                escape_html(label),
+                escape_html(&control.value_readout())
+            );
+        }
     }
 }
 
@@ -2059,6 +2074,18 @@ fn render_region_rtf(
                 rtf_escape(&format!("[Included worksheet: {}]", include.path))
             );
         }
+        RegionKind::Control(control) => {
+            let label = if control.label.trim().is_empty() {
+                control.variable.as_str()
+            } else {
+                control.label.as_str()
+            };
+            let _ = writeln!(
+                out,
+                "\\pard\\plain\\f0\\fs20 {}\\par",
+                rtf_escape(&format!("{}: {}", label, control.value_readout()))
+            );
+        }
     }
 }
 
@@ -2615,6 +2642,9 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .container-label { font-size: 10pt; font-weight: 600; color: #445; margin-bottom: 2pt; }
 .solve-role { font-size: 9pt; color: #556; margin-right: 6pt; }
 .include-region { font-size: 10pt; color: #445; border-left: 2pt solid #9aa7b8; padding-left: 4pt; }
+.control-region { font-size: 10pt; border: 0.5pt solid #9aa7b8; background: #f8fafc; padding: 2pt 4pt; }
+.control-label { font-weight: 600; }
+.control-value { color: #1a5fb4; }
 .page-break { position: absolute; left: 0; right: 0; top: 0; border-top: 1px dashed #b55; }
 math { font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", serif; }
 a { color: #1a5fb4; }
