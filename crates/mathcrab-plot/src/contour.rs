@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use mathcrab_core::{Dimension, Environment, Expr, Number, Value, lookup_unit_info};
 
 use crate::error::PlotError;
-use crate::eval::{EvaluatedPlot, parse_expression};
+use crate::eval::{EvaluatedPlot, apply_named_function, parse_expression};
 use crate::geometry::{Point, Rect, TextMetrics, clip_polyline, measure_text};
 use crate::layout::{
     LayoutInfo, PlotDrawOp, PlotLayoutOptions, PlotScene, Stroke, TextAnchor, compute_layout,
@@ -929,7 +929,7 @@ pub fn evaluate_contour_plot(
         ));
     };
 
-    let expr = parse_expression(source)?;
+    let expr = apply_named_function(parse_expression(source)?, env);
     let mut budget = ContourBudget {
         used: 0,
         max: limits.max_eval_calls,

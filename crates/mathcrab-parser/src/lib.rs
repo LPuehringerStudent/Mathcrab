@@ -678,6 +678,15 @@ impl Parser {
                     row.push(element);
                 }
             } else if self.eat_op(';') {
+                // A trailing `;` marks a one-row matrix: `[a, b;]`.
+                if rows.len() == 1 && rows[0].len() > 1 && self.eat_op(']') {
+                    let data = rows.remove(0);
+                    return Ok(Expr::Matrix {
+                        rows: 1,
+                        cols: data.len(),
+                        data,
+                    });
+                }
                 rows.push(Vec::new());
                 let element = self.expr()?;
                 if let Some(row) = rows.last_mut() {

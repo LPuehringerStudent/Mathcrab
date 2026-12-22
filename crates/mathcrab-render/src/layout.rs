@@ -33,6 +33,13 @@ const PLACEHOLDER_TOKEN: &str = "__mathcrab_placeholder__";
 /// rather than risking a stack overflow on hostile input.
 pub const MAX_LAYOUT_DEPTH: usize = 256;
 
+/// Height of the math axis (the middle of `=` and `+`) above the baseline.
+const MATH_AXIS_HEIGHT_EM: f32 = 0.25;
+/// Distance from the top of a tall base down to its superscript's baseline.
+const SCRIPT_TOP_DROP_EM: f32 = 0.5;
+/// Distance from the bottom of a tall base up to its subscript's baseline.
+const SCRIPT_BOTTOM_RISE_EM: f32 = 0.1;
+
 /// Layout configuration, in document points and em-relative ratios.
 ///
 /// `font_size` is the base font size in points. Every other length field is a
@@ -302,13 +309,8 @@ pub fn layout_statement_with_options(
     let op_gap = Width(style.em(style.operator_gap));
     match stmt {
         Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
-            let lhs = text_box(
-                name.clone(),
-                style.font_size,
-                TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
-                shaper,
-                None,
-            );
+            // A defined name is never a unit, even when it shadows one.
+            let lhs = layout_identifier(name, &style, shaper, &LayoutOptions::default());
             let assign_glyph = if matches!(stmt, Statement::GlobalDefine { .. }) {
                 "≡"
             } else {
@@ -326,13 +328,7 @@ pub fn layout_statement_with_options(
         }
         Statement::DefineFunction { name, params, body } => {
             let mut head_children = Vec::with_capacity(params.len() * 2 + 3);
-            head_children.push(text_box(
-                name.clone(),
-                style.font_size,
-                TextStyle::for_role(TextRole::Function, style.italic_identifiers),
-                shaper,
-                None,
-            ));
+            head_children.push(layout_function_name(name, &style, shaper));
             head_children.push(text_box(
                 "(",
                 style.font_size,
@@ -424,8 +420,8 @@ pub fn layout_placeholder(style: &LayoutStyle, slot_id: Option<usize>) -> Layout
 /// Build a [`Fraction`] box from already laid-out numerator and denominator.
 ///
 /// The numerator and denominator are not re-laid-out; pass boxes from
-/// [`layout`] or another public helper. The baseline lies at the center of the
-/// fraction bar.
+/// [`layout`] or another public helper. The baseline lies a quarter em below the
+/// fraction bar, so the bar sits on the math axis like `=` and `+`.
 pub fn layout_fraction(
     numerator: LayoutBox,
     denominator: LayoutBox,
@@ -436,7 +432,8 @@ pub fn layout_fraction(
 
 /// Build a [`Superscript`] box from already laid-out base and script boxes.
 ///
-/// The script baseline is raised by `script_shift * style.font_size`; the
+/// The script baseline is raised by `script_shift * style.font_size`, or far
+/// enough to stay at the top corner of a taller base; the
 /// script box's own font size is the caller's responsibility (the AST engine
 /// scales it by `script_scale`).
 pub fn layout_superscript(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> LayoutBox {
@@ -445,7 +442,8 @@ pub fn layout_superscript(base: LayoutBox, script: LayoutBox, style: &LayoutStyl
 
 /// Build a [`Subscript`] box from already laid-out base and script boxes.
 ///
-/// The script baseline is lowered by `subscript_shift * style.font_size`.
+/// The script baseline is lowered by `subscript_shift * style.font_size`, or
+/// far enough to stay at the bottom corner of a taller base.
 pub fn layout_subscript(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> LayoutBox {
     subscript_box(base, script, &style.normalized())
 }
@@ -463,7 +461,8 @@ pub fn layout_radical(
 ///
 /// Rows may be jagged; missing cells count as zero-sized. An empty matrix or a
 /// matrix with only empty rows produces zero metrics, no column widths and no
-/// row heights. The matrix baseline is half of its total height.
+/// row heights. The matrix is centred on the math axis, so a
+/// single row shares the baseline of the text beside it.
 pub fn layout_matrix(rows: &[Vec<LayoutBox>], style: &LayoutStyle) -> LayoutBox {
     matrix_box(rows, &style.normalized())
 }
@@ -558,6 +557,27 @@ fn layout_identifier(
         shaper,
         None,
     )
+}
+
+/// Lay out a function name: built-ins upright, user functions in italics like
+/// any other variable (Prime's `Function` and `Variable` labels).
+#[inline(never)]
+fn layout_function_name(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+    if is_builtin_function(name) {
+        return text_box(
+            name.to_string(),
+            style.font_size,
+            TextStyle::for_role(TextRole::Function, style.italic_identifiers),
+            shaper,
+            None,
+        );
+    }
+    layout_identifier(name, style, shaper, &LayoutOptions::default())
+}
+
+/// True when `name` is spelled exactly like a function of the built-in library.
+pub fn is_builtin_function(name: &str) -> bool {
+    mathcrab_core::function_doc(name).is_some_and(|doc| doc.name == name)
 }
 
 #[inline(never)]
@@ -662,13 +682,7 @@ fn layout_generic_call(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
-    let name_box = text_box(
-        name.to_string(),
-        style.font_size,
-        TextStyle::for_role(TextRole::Function, style.italic_identifiers),
-        shaper,
-        None,
-    );
+    let name_box = layout_function_name(name, style, shaper);
     let mut arg_children = Vec::with_capacity(args.len() * 2);
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
@@ -1072,57 +1086,42 @@ fn layout_symbolic_box(
         shaper,
         None,
     );
-    let script_style = style.script_style();
+    // Prime writes `keyword, argument` at full size above the arrow.
+    let keyword_text = |text: &str| {
+        text_box(
+            text.to_string(),
+            style.font_size,
+            TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
+            shaper,
+            None,
+        )
+    };
     let mut keyword_boxes = Vec::new();
     if !hide_keywords {
         for keyword in keywords {
-            if keyword.arguments.is_empty() {
-                keyword_boxes.push(text_box(
-                    keyword.name.clone(),
-                    script_style.font_size,
-                    TextStyle::for_role(TextRole::Keyword, style.italic_identifiers),
-                    shaper,
-                    None,
-                ));
-            } else {
-                let mut children = Vec::with_capacity(keyword.arguments.len() * 2 + 3);
+            let mut children = vec![keyword_text(&keyword.name)];
+            for arg in &keyword.arguments {
                 children.push(text_box(
-                    keyword.name.clone(),
-                    script_style.font_size,
-                    TextStyle::for_role(TextRole::Keyword, style.italic_identifiers),
-                    shaper,
-                    None,
-                ));
-                children.push(text_box(
-                    "(",
-                    script_style.font_size,
+                    ", ",
+                    style.font_size,
                     TextStyle::NORMAL,
                     shaper,
                     None,
                 ));
-                for (index, arg) in keyword.arguments.iter().enumerate() {
-                    if index > 0 {
-                        children.push(text_box(
-                            ", ",
-                            script_style.font_size,
-                            TextStyle::NORMAL,
-                            shaper,
-                            None,
-                        ));
-                    }
-                    children.push(layout_expr(arg, &script_style, shaper, &options, depth + 1));
-                }
-                children.push(text_box(
-                    ")",
-                    script_style.font_size,
-                    TextStyle::NORMAL,
-                    shaper,
-                    None,
-                ));
-                keyword_boxes.push(row_box(children, Width::ZERO));
+                children.push(layout_expr(arg, style, shaper, &options, depth + 1));
             }
+            keyword_boxes.push(if children.len() == 1 {
+                children.remove(0)
+            } else {
+                row_box(children, Width::ZERO)
+            });
         }
     }
+    let arrow = if keyword_boxes.is_empty() {
+        arrow
+    } else {
+        compact_symbolic_arrow(arrow, style.font_size)
+    };
     let lhs_box = if hide_lhs {
         None
     } else {
@@ -1193,6 +1192,23 @@ fn layout_symbolic_box(
     })
 }
 
+/// Trim the empty space above and below a `→` run so keywords sit directly on
+/// the symbolic arrow.
+pub fn compact_symbolic_arrow(arrow: LayoutBox, font_size: f32) -> LayoutBox {
+    match arrow {
+        LayoutBox::Text(mut text) => {
+            let font_size = non_negative(font_size);
+            text.metrics = Metrics::new(
+                text.metrics.width,
+                Height(font_size * 0.55),
+                Baseline(font_size * 0.36),
+            );
+            LayoutBox::Text(text)
+        }
+        other => other,
+    }
+}
+
 #[inline(never)]
 fn ident_box(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
     text_box(
@@ -1206,7 +1222,7 @@ fn ident_box(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> Layout
 
 #[inline(never)]
 fn keyword_box(keyword: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
-    text_box(keyword, style.font_size, TextStyle::BOLD, shaper, None)
+    text_box(keyword, style.font_size, TextStyle::NORMAL, shaper, None)
 }
 
 #[inline(never)]
@@ -1221,8 +1237,11 @@ fn delimiter_box(
     let base_metrics = base.metrics();
     let final_height = base_metrics.height.0.max(height.0);
     let final_baseline = if final_height > 0.0 {
-        if height.0 > base_metrics.height.0 {
-            baseline.0.clamp(0.0, final_height)
+        // Centre the delimiter on its content; a one-row matrix sits on the
+        // math axis, so its bracket must not hang from the text baseline.
+        if height.0 > 0.0 {
+            let slack = (final_height - height.0) * 0.5;
+            (baseline.0 + slack).clamp(0.0, final_height)
         } else {
             base_metrics.baseline.0.clamp(0.0, final_height)
         }
@@ -2288,7 +2307,13 @@ fn layout_binary_add_sub_mul(
         BinOp::Mul => "·",
         BinOp::Div | BinOp::Pow => unreachable!("handled above"),
     };
-    let operator = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
+    // Prime draws a heavy multiplication dot; the bold face provides it.
+    let weight = if op == BinOp::Mul {
+        TextStyle::BOLD
+    } else {
+        TextStyle::NORMAL
+    };
+    let operator = text_box(glyph, style.font_size, weight, shaper, None);
     let gap = Width(style.em(style.operator_gap));
     let children = vec![*left, operator, *right];
     row_box(children, gap)
@@ -2535,7 +2560,9 @@ fn fraction_box(numerator: LayoutBox, denominator: LayoutBox, style: &LayoutStyl
 
     let content_width = numerator_metrics.width.0.max(denominator_metrics.width.0);
     let width = content_width + 2.0 * padding.0;
-    let baseline = numerator_metrics.height.0 + gap.0 + rule_thickness.0 / 2.0;
+    // The bar sits on the math axis, level with `=` and `+` beside it.
+    let baseline =
+        numerator_metrics.height.0 + gap.0 + rule_thickness.0 / 2.0 + style.em(MATH_AXIS_HEIGHT_EM);
     let height = numerator_metrics.height.0
         + gap.0
         + rule_thickness.0
@@ -2560,7 +2587,12 @@ fn fraction_box(numerator: LayoutBox, denominator: LayoutBox, style: &LayoutStyl
 fn superscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> LayoutBox {
     let base_metrics = base.metrics();
     let script_metrics = script.metrics();
-    let shift = Height(style.em(style.script_shift));
+    // Keep the script at the top corner of a tall base such as `(a/b)²`.
+    let shift = Height(
+        style
+            .em(style.script_shift)
+            .max(base_metrics.baseline.0 - style.em(SCRIPT_TOP_DROP_EM)),
+    );
     // A small horizontal gap keeps the superscript minus in `M⁻¹` and other
     // italic overhangs from colliding with the base glyph.
     let gap = Width(style.em(0.06));
@@ -2592,7 +2624,11 @@ fn superscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> L
 fn subscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> LayoutBox {
     let base_metrics = base.metrics();
     let script_metrics = script.metrics();
-    let shift = Height(style.em(style.subscript_shift));
+    // Keep the script at the bottom corner of a tall base.
+    let shift =
+        Height(style.em(style.subscript_shift).max(
+            base_metrics.height.0 - base_metrics.baseline.0 - style.em(SCRIPT_BOTTOM_RISE_EM),
+        ));
     let gap = Width(style.em(0.04));
 
     let ascent = base_metrics
@@ -2701,7 +2737,16 @@ fn matrix_box(rows: &[Vec<LayoutBox>], style: &LayoutStyle) -> LayoutBox {
         column_widths.iter().sum::<f32>() + column_gap.0 * columns.saturating_sub(1) as f32;
     let total_height = row_heights.iter().map(|height| height.0).sum::<f32>()
         + row_gap.0 * rows.len().saturating_sub(1) as f32;
-    let baseline = total_height / 2.0;
+    // Lower the text baseline below the grid centre by as much as a typical
+    // row's own baseline sits below that row's centre, so the middle of the
+    // matrix lines up with the text beside it.
+    let axis_drop = row_heights
+        .iter()
+        .zip(&row_baselines)
+        .map(|(height, baseline)| baseline.0 - height.0 / 2.0)
+        .sum::<f32>()
+        / rows.len() as f32;
+    let baseline = total_height / 2.0 + axis_drop.max(0.0);
 
     LayoutBox::Matrix(Matrix {
         metrics: normalize_metrics(Metrics::new(

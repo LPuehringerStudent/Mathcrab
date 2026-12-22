@@ -413,6 +413,19 @@ impl ViewState {
         *self = Self::default();
     }
 
+    /// Keep the worksheet reachable while scrolling: the first page never
+    /// drops below `top` (its resting position is [`DEFAULT_PAN`]), and the end
+    /// of the last page (at `document_bottom` worksheet points) stops halfway
+    /// up the viewport.
+    pub fn clamp_vertically(&mut self, viewport_height: f32, document_bottom: f32, top: f32) {
+        if !viewport_height.is_finite() || !document_bottom.is_finite() || viewport_height <= 0.0 {
+            return;
+        }
+        let top = finite_or(top, DEFAULT_PAN.y).max(DEFAULT_PAN.y);
+        let bottom = (viewport_height * 0.5 - document_bottom * self.zoom).min(top);
+        self.pan.y = self.pan.y.clamp(bottom, top);
+    }
+
     /// Horizontally center a page of `page_width` points inside a canvas
     /// viewport of `viewport_width` points whenever the scaled page fits in
     /// the viewport. Preserves manual horizontal pan when zoomed in wider than
@@ -697,6 +710,20 @@ mod tests {
             }),
             Some(id)
         );
+    }
+
+    #[test]
+    fn scrolling_stops_at_both_ends_of_the_document() {
+        let mut view = ViewState::new(1.0, DEFAULT_PAN);
+        view.pan_by(0.0, 500.0);
+        view.clamp_vertically(800.0, 2000.0, DEFAULT_PAN.y);
+        assert_eq!(view.pan().y, DEFAULT_PAN.y, "no void above the first page");
+        view.pan_by(0.0, -90_000.0);
+        view.clamp_vertically(800.0, 2000.0, DEFAULT_PAN.y);
+        assert_eq!(view.pan().y, -1600.0, "the last page stays in view");
+        // A document shorter than the viewport rests at the top.
+        view.clamp_vertically(800.0, 300.0, DEFAULT_PAN.y);
+        assert_eq!(view.pan().y, DEFAULT_PAN.y);
     }
 
     #[test]

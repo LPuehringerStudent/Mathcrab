@@ -207,8 +207,13 @@ fn text_role_and_style_helpers_classify_semantics() {
         TextRole::Unit
     );
     assert_eq!(
-        TextStyle::infer_role_with("kg", TextStyle::NORMAL, Some(&unit_pred)),
+        TextStyle::infer_role_with("kg", TextStyle::BOLD_ITALIC, Some(&unit_pred)),
         TextRole::Unit
+    );
+    // Light runs spelled like a unit (`min(…)`, the `T` of `Aᵀ`) are not units.
+    assert_eq!(
+        TextStyle::infer_role_with("kg", TextStyle::NORMAL, Some(&unit_pred)),
+        TextRole::Function
     );
     assert_eq!(
         TextStyle::infer_role_with("sin", TextStyle::NORMAL, Some(&unit_pred)),
@@ -647,7 +652,7 @@ fn layout_statement_with_options_aligns_define_function_and_evaluate() {
         fn_runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
         vec!["f", "(", "x", ", ", "y", ")", ":=", "x", "2", "+", "y"]
     );
-    assert_eq!(fn_runs[0].style, TextStyle::NORMAL); // upright function name
+    assert_eq!(fn_runs[0].style, TextStyle::ITALIC); // user functions look like variables
     assert_eq!(fn_runs[2].style, TextStyle::ITALIC); // italic param x
     assert_eq!(fn_runs[4].style, TextStyle::ITALIC); // italic param y
 

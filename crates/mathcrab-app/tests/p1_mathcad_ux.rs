@@ -868,7 +868,7 @@ fn symbolic_evaluation_seeds_upstream_scalars_and_user_functions() {
     );
     assert_eq!(
         math_outcome(&harness, call),
-        Some(EvalOutcome::Value("4 + r^2".into())),
+        Some(EvalOutcome::Value("r^2 + 4".into())),
         "upstream f(t) := t^2 + 1 should expand f(r) before evaluation"
     );
     let _ = fs::remove_dir_all(dir);

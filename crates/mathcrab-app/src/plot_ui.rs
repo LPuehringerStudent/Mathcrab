@@ -1234,6 +1234,8 @@ pub fn evaluate_plot_region(
         .traces
         .retain(|trace| filtered_trace(region, trace));
 
+    region.bind_defined_abscissa(env, &mut eval_plot);
+
     if let Err(error) = resolve_axis_overrides(env, region, &mut eval_plot) {
         return plot_error_render(region, width, height, scene_rect, error);
     }
@@ -2321,6 +2323,40 @@ mod tests {
             )),
             "hidden legend must not emit legend text"
         );
+    }
+
+    #[test]
+    fn quickplot_uses_the_points_of_a_defined_range_or_vector() {
+        let mut region = xy_region_with(&["y(x)"]);
+        let (min, max) = mathcrab_document::DEFAULT_XY_AXIS_RANGE;
+        region.plot.x_axes[0] = AxisSpec::new().with_range(min, max).with_label("x");
+        region.x_expression = Some("x".into());
+        let points = |region: &PlotRegion, sources: &[&str]| -> Vec<(f64, f64)> {
+            let data = evaluate_plot_region(region, &env_with(sources), 360.0, 260.0);
+            assert_eq!(data.error, None);
+            data.evaluated.unwrap().traces[0]
+                .segments
+                .iter()
+                .flatten()
+                .map(|point| (point.x, point.y))
+                .collect()
+        };
+
+        let ranged = points(&region, &["x := -5, -4 .. 5", "y(x) := x^2"]);
+        assert_eq!(ranged.len(), 11);
+        assert_eq!(ranged[0], (-5.0, 25.0));
+        assert_eq!(ranged[10], (5.0, 25.0));
+
+        // An undefined name still gets the default QuickPlot interval.
+        let quick = points(&region, &["y(x) := x^2"]);
+        assert_eq!(quick[0].0, min);
+        assert_eq!(quick[quick.len() - 1].0, max);
+
+        // Vector against vector.
+        region.x_expression = Some("X".into());
+        region.plot.traces[0].y_expr = Some("Y".into());
+        let data = points(&region, &["X := [1, 2, 4]", "Y := [3, 5, 9]"]);
+        assert_eq!(data, vec![(1.0, 3.0), (2.0, 5.0), (4.0, 9.0)]);
     }
 
     #[test]

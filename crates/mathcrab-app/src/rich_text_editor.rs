@@ -19,7 +19,7 @@ use mathcrab_document::{
     InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, NamedTextStyle, Paragraph,
     ParagraphStyle, RichTextDocument, TextAlignment, TextRun, TextRunStyle, TextScript,
 };
-use mathcrab_render::{LayoutStyle, layout_statement};
+use mathcrab_render::{LayoutBox, LayoutStyle, layout_statement};
 
 use crate::editor::{
     grapheme_boundaries, next_grapheme_boundary, prev_grapheme_boundary, snap_grapheme_boundary,
@@ -499,6 +499,26 @@ pub struct EmbeddedMathMetrics {
     pub height: f32,
     /// Distance from the top of the box to its baseline.
     pub baseline: f32,
+}
+
+impl EmbeddedMathMetrics {
+    /// Reserve the padded box around typeset `math` and its optional
+    /// `= value` suffix, sharing one baseline.
+    pub fn around(math: &LayoutBox, result: Option<&LayoutBox>, base_font_size: f32) -> Self {
+        let mut ascent = math.baseline().0.max(base_font_size * 0.8);
+        let mut descent = (math.height().0 - math.baseline().0).max(0.0);
+        let mut width = EMBEDDED_MATH_PAD_X * 2.0 + math.width().0.max(0.0);
+        if let Some(result) = result {
+            width += EMBEDDED_MATH_RESULT_GAP + result.width().0.max(0.0);
+            ascent = ascent.max(result.baseline().0);
+            descent = descent.max(result.height().0 - result.baseline().0);
+        }
+        Self {
+            width,
+            height: (ascent + descent + EMBEDDED_MATH_PAD_Y * 2.0).max(base_font_size * 1.2),
+            baseline: ascent + EMBEDDED_MATH_PAD_Y,
+        }
+    }
 }
 
 /// Font-metric measurement interface for rich text layout.
@@ -2898,7 +2918,7 @@ impl RichTextEditor {
         let Some(edit) = self.embedded_edit.as_mut() else {
             return false;
         };
-        edit.editor.apply(MathEditAction::ShrinkSelection);
+        while edit.editor.apply(MathEditAction::ShrinkSelection) == MathEditOutcome::Changed {}
         edit.select_all = true;
         true
     }
@@ -2909,7 +2929,7 @@ impl RichTextEditor {
         if edit.select_all {
             return Some(edit.editor.to_canonical_source());
         }
-        if edit.editor.cursor().selection_depth == 0 {
+        if !edit.editor.cursor().has_selection() {
             return None;
         }
         let path = edit.editor.selected_path();
@@ -3558,6 +3578,23 @@ pub fn layout_rich_text(
         };
         let available = (wrap_width - text_left).max(1.0);
 
+        // Runs without their own size inherit the paragraph's named style, as
+        // the HTML and RTF exports do.
+        let named = paragraph.style.style_name;
+        let preset = named_style_preset(named);
+        let base_font_size = if named == NamedTextStyle::Normal {
+            base_font_size
+        } else {
+            preset.font_size
+        };
+        let resolve = |style: &TextRunStyle| {
+            let mut style = style.clone();
+            if style.font_size.is_none() {
+                style.bold |= preset.bold;
+            }
+            style
+        };
+
         // Build inline pieces.
         let mut pieces: Vec<Piece> = Vec::new();
         let mut running = 0usize;
@@ -3570,7 +3607,7 @@ pub fn layout_rich_text(
                             run: None,
                             flat_start: running,
                             text: text.clone(),
-                            style: style.clone(),
+                            style: resolve(style),
                             url: None,
                         }));
                     }
@@ -3584,7 +3621,7 @@ pub fn layout_rich_text(
                                 run: Some(run_index),
                                 flat_start: running,
                                 text: run.text.clone(),
-                                style: run.style.clone(),
+                                style: resolve(&run.style),
                                 url: Some(url.clone()),
                             }));
                         }
