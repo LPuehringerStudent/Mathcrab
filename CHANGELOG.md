@@ -12,11 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in math regions, with Mathcad-style keyboard shortcuts (`:` define, `=` evaluate, `/`
   stacked fraction, `^` superscript power, `\` square root, `Ctrl+\` nth root, `Ctrl+G`
   Latin-to-Greek toggle, `Ctrl+M` matrix, `Space` structural selection expansion).
-- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Plots`, `Document`, `Calculation`)
-  with Operators, Greek Symbols, and Engineering Units palettes plus live number
-  formatting controls (General, Decimal, Scientific, Engineering with multiples-of-3
-  exponents, precision, derived SI unit simplification, and Unicode superscript
-  exponents).
+- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Text Formatting`, `Plots`,
+  `Document`, `Calculation`) with Operators, Greek Symbols, and Engineering Units
+  palettes plus live number formatting controls (General, Decimal, Scientific,
+  Engineering with multiples-of-3 exponents, precision, derived SI unit
+  simplification, and Unicode superscript exponents).
+- Rich-text authoring workflow: the two-row `Text Formatting` Ribbon tab (font
+  family/size, Bold/Italic/Underline/Strikethrough/Subscript/Superscript, font and
+  highlight color pickers, Left/Center/Right/Justify alignment, Bullet/Numbered
+  lists, indent +/-, Normal/Title/Heading 1-3 presets and Clear Formatting),
+  multi-style run editing with proportional glyph metrics, `Ctrl+B`/`Ctrl+I`/`Ctrl+U`
+  shortcuts, hyperlinks (`Ctrl+K`) with a validation dialog, inline live evaluated
+  embedded math (`Ctrl+Shift+M`) editable on the paragraph baseline, Find & Replace
+  (`Ctrl+F`/`Ctrl+H`) across text regions, rich-text runs, embedded math and math
+  identifiers/strings with match highlighting and undoable Replace All, and vector
+  PDF export of styled rich text, lists, links and inline embedded math.
 - Document and Calculation Ribbon workflows: multi-document tabs
   (`Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`), headers and footers in the canvas and PDF export,
   Page and Draft views with page-boundary scratch gutter, collapsible areas, region

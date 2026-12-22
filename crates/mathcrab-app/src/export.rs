@@ -871,6 +871,7 @@ fn draw_rich_text_region(
                     bold: true,
                     italic: false,
                     color: marker_color,
+                    opacity: 1.0,
                 },
                 budget,
             )?;
@@ -888,6 +889,8 @@ fn draw_rich_text_region(
                         continue;
                     }
                     let x = content_origin.x + segment.x;
+                    let segment_baseline = content_origin.y + segment.baseline;
+                    let visual_width = segment.visual_width();
                     // Background highlight rectangle.
                     if let Some(highlight) = style.highlight.as_deref()
                         && let Some([r, g, b, a]) = parse_html_color(highlight)
@@ -898,8 +901,8 @@ fn draw_rich_text_region(
                             surface,
                             Rect::new(
                                 x,
-                                baseline - segment.font_size * 0.95,
-                                segment.width,
+                                segment_baseline - segment.font_size * 0.95,
+                                visual_width,
                                 segment.font_size * 1.25,
                             ),
                             rgb::Color::new(r, g, b),
@@ -923,17 +926,17 @@ fn draw_rich_text_region(
                             fonts,
                             StyledTextSpec {
                                 x: x + chunk_dx,
-                                baseline: segment.baseline + content_origin.y,
+                                baseline: segment_baseline,
                                 text: chunk,
                                 font_size: segment.font_size,
                                 bold: style.bold,
                                 italic: style.italic,
                                 color,
+                                opacity,
                             },
                             budget,
                         )?;
                     }
-                    let _ = opacity;
                     let decoration_color = if url.is_some() && style.color.is_none() {
                         link_color
                     } else {
@@ -945,11 +948,11 @@ fn draw_rich_text_region(
                             surface,
                             Point {
                                 x,
-                                y: baseline + segment.font_size * 0.13,
+                                y: segment_baseline + segment.font_size * 0.13,
                             },
                             Point {
-                                x: x + segment.width,
-                                y: baseline + segment.font_size * 0.13,
+                                x: x + visual_width,
+                                y: segment_baseline + segment.font_size * 0.13,
                             },
                             (segment.font_size * 0.06).max(0.6),
                             decoration_color,
@@ -961,11 +964,11 @@ fn draw_rich_text_region(
                             surface,
                             Point {
                                 x,
-                                y: baseline - segment.font_size * 0.28,
+                                y: segment_baseline - segment.font_size * 0.28,
                             },
                             Point {
-                                x: x + segment.width,
-                                y: baseline - segment.font_size * 0.28,
+                                x: x + visual_width,
+                                y: segment_baseline - segment.font_size * 0.28,
                             },
                             (segment.font_size * 0.06).max(0.6),
                             decoration_color,
@@ -976,8 +979,8 @@ fn draw_rich_text_region(
                     {
                         links.push(ExportLink {
                             x,
-                            y: baseline - segment.font_size * 0.9,
-                            width: segment.width,
+                            y: segment_baseline - segment.font_size * 0.9,
+                            width: visual_width,
                             height: segment.font_size * 1.2,
                             url: url.clone(),
                             alt: text.clone(),
@@ -1021,6 +1024,7 @@ fn draw_rich_text_region(
                                 bold: false,
                                 italic: false,
                                 color,
+                                opacity: 1.0,
                             },
                             budget,
                         )?;
@@ -1041,6 +1045,7 @@ struct StyledTextSpec<'a> {
     bold: bool,
     italic: bool,
     color: rgb::Color,
+    opacity: f32,
 }
 
 fn draw_styled_pdf_text(
@@ -1060,7 +1065,7 @@ fn draw_styled_pdf_text(
     }
     surface.set_fill(Some(Fill {
         paint: spec.color.into(),
-        opacity: NormalizedF32::ONE,
+        opacity: NormalizedF32::new(spec.opacity.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
         rule: FillRule::NonZero,
     }));
     surface.set_stroke(None);

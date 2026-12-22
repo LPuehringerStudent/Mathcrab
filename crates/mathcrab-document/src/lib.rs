@@ -904,6 +904,20 @@ impl Worksheet {
         Some(id)
     }
 
+    /// Ensure future [`Self::add`]/[`Self::allocate_region_id`] ids are
+    /// greater than `id`.
+    ///
+    /// Inline embedded math inside rich text regions shares the worksheet id
+    /// space; callers assigning such ids outside the worksheet allocator use
+    /// this so later region allocations cannot collide with them.
+    pub fn reserve_id_through(&mut self, id: u64) {
+        if let Some(next) = id.checked_add(1)
+            && self.next_id < next
+        {
+            self.next_id = next;
+        }
+    }
+
     pub fn regions(&self) -> &[Region] {
         &self.regions
     }
