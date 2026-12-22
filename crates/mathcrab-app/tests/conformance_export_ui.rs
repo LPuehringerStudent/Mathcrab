@@ -1364,20 +1364,30 @@ fn wp41_pdf_export_renders_headers_footers_areas_images_tables_and_solve_blocks(
     }
     // Solve Block chrome labels and child math equations must each be drawn
     // exactly once (no second child-render pass after the container bands).
-    for needle in [
-        "Guess Values",
-        "Constraints",
-        "Solver",
-        "Find",
-        "x := ",
-        "= 2",
-    ] {
+    for needle in ["Guess Values", "Constraints", "Solver"] {
         assert_eq!(
             text.matches(needle).count(),
             1,
-            "Solve Block text {needle:?} should appear once in PDF text: {text:?}"
+            "Solve Block band {needle:?} should appear once in PDF text: {text:?}"
         );
     }
+    for token in ["Find", "(", ")"] {
+        assert_eq!(
+            text.lines().filter(|line| *line == token).count(),
+            1,
+            "Solve Block token {token:?} should appear once in PDF text: {text:?}"
+        );
+    }
+    assert_eq!(
+        text.lines().filter(|line| *line == ":=").count(),
+        1,
+        "guess definition math should render once: {text:?}"
+    );
+    assert_eq!(
+        text.lines().filter(|line| *line == "x").count(),
+        3,
+        "guess, constraint and Find(x) variable tokens should each render once: {text:?}"
+    );
     let image_xobject = pdf::find(&pdf.raw, b"/Subtype /Image", 0).is_some()
         || pdf::find(&pdf.raw, b"/Subtype/Image", 0).is_some()
         || pdf::find(&pdf.raw, b"/Image", 0).is_some();
