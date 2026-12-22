@@ -157,7 +157,9 @@ use crate::struct_editor::{
     InfixKind, MathEditAction, MathEditNode, MathEditOutcome, MathEditStmt, PathStep, PostfixKind,
     ProgramStatementKind, SlotMap, StructEditor,
 };
-use crate::symbolic_bridge::{SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS};
+use crate::symbolic_bridge::{
+    SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS, is_known_symbolic_name, symbolic_keyword_suggestions,
+};
 use crate::text_layout::{TextGeometry, TextMeasurer};
 use crate::view_model::{DEFAULT_PAN, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
@@ -4559,8 +4561,9 @@ impl MathcrabApp {
                                     ("∑v Vector Sum", RibbonAction::InsertPostfix(PostfixKind::VectorSum)),
                                     ("M⟨r⟩ Row", RibbonAction::InsertInfix(InfixKind::MatrixRow)),
                                     ("M⟨c⟩ Column (Ctrl+Shift+6)", RibbonAction::InsertInfix(InfixKind::MatrixColumn)),
-                                    ("≡ Global Define (Ctrl+Shift+G)", RibbonAction::InsertGlobalDefine),
+                                    ("≡ Global Define (Ctrl+Shift+~)", RibbonAction::InsertGlobalDefine),
                                     ("= Bold Equality (Ctrl+=)", RibbonAction::InsertBoldEqual),
+                                    ("↵ Equation Break (Ctrl+Shift+Enter)", RibbonAction::ToggleEquationBreak),
                                 ] {
                                     if ui.button(label).clicked() {
                                         ribbon_actions.push(action);
@@ -6354,6 +6357,11 @@ impl MathcrabApp {
                     self.apply_math_action(MathEditAction::InsertBoldEqual);
                 }
             }
+            RibbonAction::ToggleEquationBreak => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::ToggleEquationBreak);
+                }
+            }
             RibbonAction::InsertSymbolicEval => {
                 if self.ensure_math_editing() {
                     self.apply_math_action(MathEditAction::InsertSymbolicEval);
@@ -7100,8 +7108,11 @@ impl MathcrabApp {
                                 PostfixKind::Transpose,
                             ));
                         }
-                        egui::Key::G => {
+                        egui::Key::G | egui::Key::Backtick => {
                             self.apply_math_action(MathEditAction::InsertGlobalDefine);
+                        }
+                        egui::Key::Enter => {
+                            self.apply_math_action(MathEditAction::ToggleEquationBreak);
                         }
                         egui::Key::Num6 => {
                             self.apply_math_action(MathEditAction::InsertInfix(
@@ -7873,7 +7884,7 @@ impl MathcrabApp {
                 "Math advanced: Ctrl+G Latin↔Greek · Ctrl+M 2×2 matrix · Shift+Space add col / shrink sel · Shift+Enter add row",
                 "Calculus: Ctrl+Shift+I integral · Ctrl+Shift+D derivative · Ctrl+Shift+P partial derivative · Ctrl+Shift+S sum · Ctrl+Shift+3 product",
                 "Programming: ] program block · Enter adds step · { local assign ← · if/for/while/try via Programming menu",
-                "Symbolics & operators: Ctrl+. symbolic → · Ctrl+Shift+T transpose · Ctrl+8 cross · Ctrl+Shift+G global define · Ctrl+= bold equal",
+                "Symbolics & operators: Ctrl+. symbolic → · Ctrl+Shift+T transpose · Ctrl+8 cross · Ctrl+Shift+~ global define · Ctrl+= bold equal · Ctrl+Shift+Enter equation break",
                 "Plots: Ctrl+2 XY · Ctrl+7 polar · Ctrl+5 contour · Ctrl+3 3D · drag 3D to orbit · scroll over 3D to zoom",
                 "Math nav: Space expand selection · Tab/Shift+Tab next/prev slot · Arrows 2D navigate · Enter commit & advance below",
                 "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Ctrl+D duplicate",
@@ -9429,6 +9440,54 @@ impl MathcrabApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
         }
+        // Live symbolic keyword autocomplete while the `→` keyword slot is
+        // active. Suggestions come from the Mathcad keyword/modifier catalog
+        // and match the typed prefix case-insensitively.
+        if let Some((region_id, se)) = self.struct_editor.as_ref()
+            && self.editor.active_region() == Some(*region_id)
+            && let Some(prefix) = se.symbolic_keyword_prefix()
+        {
+            let prefix = prefix.to_string();
+            let show = prefix.trim().is_empty() || !is_known_symbolic_name(prefix.trim());
+            if show {
+                let suggestions = symbolic_keyword_suggestions(&prefix);
+                if !suggestions.is_empty()
+                    && let Some(region) = self.sheet.regions.iter().find(|r| r.id == *region_id)
+                {
+                    let doc_rect = self.math_region_live_doc_rect(region, &paint_shaper);
+                    let screen = doc_rect_to_screen(&self.model.view, doc_rect, canvas_min);
+                    let anchor = Pos2::new(screen.min.x, screen.max.y + 4.0);
+                    let mut chosen: Option<&'static str> = None;
+                    egui::Area::new(egui::Id::unique("mathcrab-symbolic-keyword-suggestions"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(anchor)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_max_width(520.0);
+                                ui.label(
+                                    egui::RichText::new("Symbolic keywords & modifiers")
+                                        .strong()
+                                        .small(),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    for item in &suggestions {
+                                        if ui
+                                            .button(item.name)
+                                            .on_hover_text(item.description)
+                                            .clicked()
+                                        {
+                                            chosen = Some(item.name);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    if let Some(name) = chosen {
+                        self.apply_math_action(MathEditAction::AddSymbolicKeyword(name));
+                    }
+                }
+            }
+        }
         if pending_focus_id.is_some() {
             self.pending_region_focus = None;
         }
@@ -9921,6 +9980,8 @@ impl MathcrabApp {
                                         font_size: MATH_FONT_SIZE,
                                         italic: false,
                                         bold: false,
+                                        muted: false,
+                                        rotation_deg: 0.0,
                                         source: None,
                                     };
                                     paint_draw_ops(
@@ -9950,6 +10011,8 @@ impl MathcrabApp {
                                     font_size: RESULT_FONT_SIZE,
                                     italic: false,
                                     bold: false,
+                                    muted: false,
+                                    rotation_deg: 0.0,
                                     source: None,
                                 };
                                 paint_draw_ops(
@@ -11583,6 +11646,8 @@ fn paint_draw_ops(
                 font_size,
                 italic,
                 bold,
+                muted,
+                rotation_deg,
                 ..
             } => {
                 if text.is_empty() {
@@ -11650,18 +11715,42 @@ fn paint_draw_ops(
                 let galley = painter.layout_job(job);
                 let baseline_offset = galley.size().y * 0.8;
                 let pos = Pos2::new(screen_origin.x, baseline_y - baseline_offset);
-                if *bold {
-                    // egui's default proportional family has no separate bold
-                    // face; a sub-pixel horizontal overprint gives keyword
-                    // runs and boolean `=` visibly heavier strokes while
-                    // retaining exact metrics.
-                    painter.galley(
-                        Pos2::new(pos.x + (size * 0.045).max(0.45), pos.y),
-                        galley.clone(),
-                        run_color,
+                if rotation_deg.abs() > 1.0e-6 {
+                    // Rotated runs (matrix column indices) carry their box
+                    // center in `origin`; rotate the galley about its center.
+                    let top_left = Pos2::new(
+                        screen_origin.x - galley.size().x / 2.0,
+                        screen_origin.y - galley.size().y / 2.0,
                     );
+                    let mut shape = egui::epaint::TextShape::new(top_left, galley, run_color)
+                        .with_angle_and_anchor(
+                            rotation_deg.to_radians(),
+                            egui::Align2::CENTER_CENTER,
+                        )
+                        .with_override_text_color(run_color);
+                    if *muted {
+                        shape = shape.with_opacity_factor(0.6);
+                    }
+                    painter.add(shape);
+                } else if *muted {
+                    let shape = egui::epaint::TextShape::new(pos, galley, run_color)
+                        .with_opacity_factor(0.6)
+                        .with_override_text_color(run_color);
+                    painter.add(shape);
+                } else {
+                    if *bold {
+                        // egui's default proportional family has no separate bold
+                        // face; a sub-pixel horizontal overprint gives keyword
+                        // runs and boolean `=` visibly heavier strokes while
+                        // retaining exact metrics.
+                        painter.galley(
+                            Pos2::new(pos.x + (size * 0.045).max(0.45), pos.y),
+                            galley.clone(),
+                            run_color,
+                        );
+                    }
+                    painter.galley(pos, galley, run_color);
                 }
-                painter.galley(pos, galley, run_color);
             }
             DrawOp::Rule { rect } => {
                 let screen = doc_rect_to_screen(view, *rect, canvas_min);

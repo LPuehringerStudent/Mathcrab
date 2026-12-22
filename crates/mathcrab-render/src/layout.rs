@@ -411,6 +411,8 @@ pub fn layout_placeholder(style: &LayoutStyle, slot_id: Option<usize>) -> Layout
         text: PLACEHOLDER_GLYPH.to_string(),
         font_size: style.font_size,
         style: TextStyle::for_role(TextRole::Placeholder, style.italic_identifiers),
+        muted: false,
+        rotation_deg: 0.0,
         source: slot_id.map(|id| id..id),
     })
 }
@@ -1234,6 +1236,8 @@ fn delimiter_box(
         text: glyph.to_string(),
         font_size: style.font_size,
         style: TextStyle::NORMAL,
+        muted: false,
+        rotation_deg: 0.0,
         source: None,
     })
 }
@@ -2470,6 +2474,8 @@ fn text_box(
         text,
         font_size,
         style,
+        muted: false,
+        rotation_deg: 0.0,
         source,
     })
 }

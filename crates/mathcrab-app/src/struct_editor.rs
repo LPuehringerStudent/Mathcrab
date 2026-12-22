@@ -19,9 +19,9 @@ use mathcrab_core::{
 };
 use mathcrab_render::{
     Accent, AccentKind, Baseline, BigOperatorBox, DerivativeBox, Height, IntegralBox, LayoutBox,
-    LayoutOptions, LayoutStyle, LimitBox, Metrics, ProgramBox, ProgramLine, Row, SymbolicBox, Text,
-    TextShaper, TextStyle, Width, layout_fraction, layout_matrix, layout_radical, layout_subscript,
-    layout_superscript,
+    LayoutOptions, LayoutStyle, LimitBox, Matrix, Metrics, ProgramBox, ProgramLine, Row,
+    SymbolicBox, Text, TextShaper, TextStyle, Width, layout_fraction, layout_matrix,
+    layout_radical, layout_subscript, layout_superscript,
 };
 
 pub use mathcrab_render::PLACEHOLDER_GLYPH;
@@ -344,6 +344,9 @@ pub enum MathEditNode {
         lhs: Box<MathEditNode>,
         /// Right-hand operand.
         rhs: Box<MathEditNode>,
+        /// True when the equation break operator (`Ctrl+Shift+Enter`) wraps
+        /// this operator onto a second line (`LB_ADDITION` et al.).
+        line_break: bool,
     },
     /// A stacked 2D fraction (`num / den`).
     Fraction {
@@ -633,7 +636,7 @@ impl MathEditNode {
                     UnaryOp::Not => Expr::Not(inner),
                 })
             }
-            Self::Binary { op, lhs, rhs } => Some(Expr::Binary {
+            Self::Binary { op, lhs, rhs, .. } => Some(Expr::Binary {
                 op: op.to_core(),
                 lhs: Box::new(lhs.to_expr()?),
                 rhs: Box::new(rhs.to_expr()?),
@@ -877,16 +880,19 @@ impl MathEditNode {
                     op: BinaryOp::Add,
                     lhs: Box::new(Self::from_expr(lhs)),
                     rhs: Box::new(Self::from_expr(rhs)),
+                    line_break: false,
                 },
                 BinOp::Sub => Self::Binary {
                     op: BinaryOp::Sub,
                     lhs: Box::new(Self::from_expr(lhs)),
                     rhs: Box::new(Self::from_expr(rhs)),
+                    line_break: false,
                 },
                 BinOp::Mul => Self::Binary {
                     op: BinaryOp::Mul,
                     lhs: Box::new(Self::from_expr(lhs)),
                     rhs: Box::new(Self::from_expr(rhs)),
+                    line_break: false,
                 },
             },
             Expr::Compare { op, lhs, rhs } => Self::Compare {
@@ -1015,7 +1021,7 @@ impl MathEditNode {
                     format!("{prefix}{inner}")
                 }
             }
-            Self::Binary { op, lhs, rhs } => {
+            Self::Binary { op, lhs, rhs, .. } => {
                 let left = format_binary_child(lhs, *op, false);
                 let right = format_binary_child(rhs, *op, true);
                 format!("{left}{}{right}", op.source_op())
@@ -2104,6 +2110,9 @@ pub enum MathEditAction {
     InsertGlobalDefine,
     /// Insert a bold equality comparison (`=`).
     InsertBoldEqual,
+    /// Toggle an equation line break (`Ctrl+Shift+Enter`) on the nearest
+    /// enclosing inline binary operator.
+    ToggleEquationBreak,
     /// Insert a vertical-bar program block.
     InsertProgram,
     /// Insert a programming construct inside the current program block.
@@ -2753,6 +2762,7 @@ impl StructEditor {
             MathEditAction::InsertInfix(kind) => self.insert_infix(kind),
             MathEditAction::InsertGlobalDefine => self.insert_global_define(),
             MathEditAction::InsertBoldEqual => self.insert_compare(CompareOp::Eq),
+            MathEditAction::ToggleEquationBreak => self.toggle_equation_break(),
             MathEditAction::InsertProgram => self.insert_program(),
             MathEditAction::InsertProgramStatement(kind) => self.insert_program_statement(kind),
             MathEditAction::ProgramAddStep => self.program_add_step(),
@@ -3297,7 +3307,7 @@ impl StructEditor {
 
     fn insert_global_define(&mut self) -> MathEditOutcome {
         match &self.stmt {
-            MathEditStmt::Bare(node) => {
+            MathEditStmt::Bare(node) | MathEditStmt::Evaluate { expr: node, .. } => {
                 let lhs = node.clone();
                 self.push_undo();
                 self.stmt = MathEditStmt::GlobalDefine {
@@ -3315,6 +3325,26 @@ impl StructEditor {
                 MathEditOutcome::Changed
             }
             _ => MathEditOutcome::NoOp,
+        }
+    }
+
+    fn toggle_equation_break(&mut self) -> MathEditOutcome {
+        let mut target = self.cursor.selected_path();
+        loop {
+            if matches!(self.node_at(&target), Some(MathEditNode::Binary { .. })) {
+                break;
+            }
+            let Some(parent) = target.parent() else {
+                return MathEditOutcome::NoOp;
+            };
+            target = parent;
+        }
+        self.push_undo();
+        if let Some(MathEditNode::Binary { line_break, .. }) = self.node_at_mut(&target) {
+            *line_break = !*line_break;
+            MathEditOutcome::Changed
+        } else {
+            MathEditOutcome::NoOp
         }
     }
 
@@ -3364,11 +3394,20 @@ impl StructEditor {
         if let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt {
             if let Some(PathStep::StmtSymbolicKeyword(index)) = cursor.0.first()
                 && let Some(keyword) = keywords.get_mut(*index)
-                && matches!(keyword.name, MathEditNode::Placeholder)
             {
-                keyword.name = MathEditNode::Token(name.to_string());
-                target_path = Some(NodePath::single(PathStep::StmtSymbolicKeyword(*index)));
-            } else {
+                let replaces_active = match &keyword.name {
+                    MathEditNode::Placeholder => true,
+                    MathEditNode::Token(prefix) => {
+                        !prefix.is_empty() && name.starts_with(prefix.as_str())
+                    }
+                    _ => false,
+                };
+                if replaces_active {
+                    keyword.name = MathEditNode::Token(name.to_string());
+                    target_path = Some(NodePath::single(PathStep::StmtSymbolicKeyword(*index)));
+                }
+            }
+            if target_path.is_none() {
                 keywords.retain(|keyword| !matches!(keyword.name, MathEditNode::Placeholder));
                 let index = keywords.len();
                 keywords.push(SymbolicKeywordEdit {
@@ -3383,6 +3422,24 @@ impl StructEditor {
             self.cursor = EditCursor::new(path, caret);
         }
         MathEditOutcome::Changed
+    }
+
+    /// Prefix currently being typed in the active symbolic keyword slot, if
+    /// the cursor sits on the keyword stack (empty for a placeholder slot).
+    pub fn symbolic_keyword_prefix(&self) -> Option<&str> {
+        if self.cursor.selection_depth > 0 {
+            return None;
+        }
+        let (MathEditStmt::SymbolicEval { keywords, .. }, PathStep::StmtSymbolicKeyword(index)) =
+            (&self.stmt, self.cursor.path.0.first()?)
+        else {
+            return None;
+        };
+        match &keywords.get(*index)?.name {
+            MathEditNode::Token(text) => Some(text.as_str()),
+            MathEditNode::Placeholder => Some(""),
+            _ => None,
+        }
     }
 
     fn remove_symbolic_keyword(&mut self) -> MathEditOutcome {
@@ -4400,6 +4457,7 @@ impl StructEditor {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(MathEditNode::Placeholder),
+                line_break: false,
             };
         }
         self.cursor = EditCursor::new(target_path.with(PathStep::BinaryRhs), 0);
@@ -5411,6 +5469,8 @@ fn make_text_annotated(
             text,
             font_size,
             style,
+            muted: false,
+            rotation_deg: 0.0,
             source: None,
         }),
         path,
@@ -6392,7 +6452,12 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
                 Some(path.clone()),
             )
         }
-        MathEditNode::Binary { op, lhs, rhs } => {
+        MathEditNode::Binary {
+            op,
+            lhs,
+            rhs,
+            line_break,
+        } => {
             let mut left = layout_node(lhs, &path.with(PathStep::BinaryLhs), ctx);
             if lhs.precedence() < op.precedence() {
                 left = wrap_delimiters(left, "(", ")", ctx, None);
@@ -6411,12 +6476,62 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
                 None,
                 false,
             );
-            make_row_annotated(
-                vec![left, op_box, right],
-                style.font_size * style.operator_gap,
-                style.font_size,
-                Some(path.clone()),
-            )
+            if *line_break {
+                // Equation break: first operand on top, operator + second
+                // operand on the wrapped line (Prime `LB_ADDITION` et al.).
+                let line_gap = non_neg(style.font_size * 0.15);
+                let line2 = make_row_annotated(
+                    vec![op_box, right],
+                    non_neg(style.font_size * style.operator_gap),
+                    style.font_size,
+                    None,
+                );
+                let left_metrics = left.layout.metrics();
+                let line2_metrics = line2.layout.metrics();
+                let width = left_metrics.width.0.max(line2_metrics.width.0);
+                let height = left_metrics.height.0 + line_gap + line2_metrics.height.0;
+                let baseline = left_metrics.height.0 + line_gap + line2_metrics.baseline.0;
+                let matrix = Matrix {
+                    metrics: Metrics::new(
+                        Width(width),
+                        Height(height),
+                        Baseline(baseline.clamp(0.0, height)),
+                    ),
+                    rows: vec![vec![left.layout.clone()], vec![line2.layout.clone()]],
+                    column_widths: vec![Width(width)],
+                    row_heights: vec![
+                        Height(left_metrics.height.0),
+                        Height(line2_metrics.height.0),
+                    ],
+                    row_baselines: vec![left_metrics.baseline, line2_metrics.baseline],
+                    column_gap: Width::ZERO,
+                    row_gap: Height(line_gap),
+                };
+                let children = vec![
+                    (Point { x: 0.0, y: 0.0 }, left),
+                    (
+                        Point {
+                            x: 0.0,
+                            y: left_metrics.height.0 + line_gap,
+                        },
+                        line2,
+                    ),
+                ];
+                AnnotatedBox {
+                    layout: LayoutBox::Matrix(matrix),
+                    path: Some(path.clone()),
+                    font_size: style.font_size,
+                    is_leaf: false,
+                    children,
+                }
+            } else {
+                make_row_annotated(
+                    vec![left, op_box, right],
+                    style.font_size * style.operator_gap,
+                    style.font_size,
+                    Some(path.clone()),
+                )
+            }
         }
         MathEditNode::Fraction { num, den } => {
             let num_box = layout_node(num, &path.with(PathStep::FractionNum), ctx);
@@ -8668,5 +8783,73 @@ mod tests {
             layout,
             LayoutBox::Text(ref text) if text.style.italic && !text.style.bold
         ));
+    }
+
+    #[test]
+    fn equation_break_wraps_binary_operator_and_keeps_evaluation() {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "1+2");
+        assert_eq!(
+            ed.apply(MathEditAction::ToggleEquationBreak),
+            MathEditOutcome::Changed
+        );
+        assert!(matches!(
+            ed.stmt(),
+            MathEditStmt::Bare(MathEditNode::Binary {
+                line_break: true,
+                ..
+            })
+        ));
+        assert_eq!(ed.to_canonical_source(), "1 + 2");
+        let (layout, slots) = sample_layout(&ed);
+        let LayoutBox::Matrix(matrix) = layout else {
+            panic!("expected two-line equation-break matrix, got {layout:?}");
+        };
+        assert_eq!(matrix.rows.len(), 2);
+        let row_texts = |row: &[LayoutBox]| -> Vec<String> {
+            row.iter()
+                .filter_map(|cell| match cell {
+                    LayoutBox::Text(text) => Some(text.text.clone()),
+                    LayoutBox::Row(row) => Some(
+                        row.children
+                            .iter()
+                            .filter_map(|child| match child {
+                                LayoutBox::Text(text) => Some(text.text.clone()),
+                                _ => None,
+                            })
+                            .collect::<String>(),
+                    ),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(row_texts(&matrix.rows[0]), vec!["1"]);
+        assert_eq!(row_texts(&matrix.rows[1]), vec!["+2"]);
+        assert!(
+            slots
+                .rect_for(&NodePath(vec![PathStep::StmtBare, PathStep::BinaryRhs]))
+                .is_some()
+        );
+        let mut env = mathcrab_core::Environment::new();
+        let value = env.exec(&ed.to_statement().unwrap()).unwrap();
+        let mathcrab_core::Value::Number(number) = value else {
+            panic!("expected numeric equation-break value");
+        };
+        assert_eq!(number.re(), 3.0);
+        ed.apply(MathEditAction::ToggleEquationBreak);
+        let (layout, _) = sample_layout(&ed);
+        assert!(matches!(layout, LayoutBox::Row(_)));
+    }
+
+    #[test]
+    fn symbolic_keyword_prefix_and_partial_accept() {
+        let mut ed = StructEditor::from_source("(x+1)^3").unwrap();
+        ed.apply(MathEditAction::InsertSymbolicEval);
+        assert_eq!(ed.symbolic_keyword_prefix(), Some(""));
+        type_chars(&mut ed, "ex");
+        assert_eq!(ed.symbolic_keyword_prefix(), Some("ex"));
+        ed.apply(MathEditAction::AddSymbolicKeyword("expand"));
+        assert_eq!(ed.to_canonical_source(), "(x + 1)^3 → expand");
+        assert_eq!(ed.symbolic_keyword_prefix(), Some("expand"));
     }
 }
