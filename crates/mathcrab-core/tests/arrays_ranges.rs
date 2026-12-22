@@ -611,10 +611,21 @@ fn array_and_range_builtins() {
             ..
         })
     ));
+    // A vector is one column: its transpose is a row, and back again.
+    let row = eval(&env, call("transpose", vec![v.clone()])).unwrap();
+    assert!(matches!(&row, Value::Matrix(m) if m.rows == 1 && m.cols > 1));
+    assert_eq!(
+        eval(
+            &env,
+            call("transpose", vec![call("transpose", vec![v.clone()])])
+        )
+        .unwrap(),
+        eval(&env, v.clone()).unwrap()
+    );
     assert!(matches!(
-        eval(&env, call("transpose", vec![v.clone()])),
+        eval(&env, call("transpose", vec![Expr::Number(1.0)])),
         Err(ValueError::TypeMismatch {
-            expected: "a matrix",
+            expected: "a vector or matrix",
             ..
         })
     ));

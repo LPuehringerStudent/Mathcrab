@@ -1022,6 +1022,7 @@ fn render_plot_svg(
         })
         .unwrap_or(default_size);
     let mut plot = region.plot.clone();
+    region.bind_defined_abscissa(env, &mut plot);
     let x_override = AxisOverrideExpressions {
         min: region.axis_expressions.x_min.as_deref(),
         max: region.axis_expressions.x_max.as_deref(),
@@ -2414,6 +2415,9 @@ fn expr_linear(expr: &Expr) -> String {
                         out.push_str(&expr_linear(cell));
                     }
                 }
+            }
+            if *rows == 1 && *cols > 1 {
+                out.push(';');
             }
             out.push(']');
             out

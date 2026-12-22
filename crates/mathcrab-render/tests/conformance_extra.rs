@@ -610,7 +610,9 @@ fn every_expr_variant_maps_to_documented_box_type_and_satisfies_invariants() {
                 match &r.children[1] {
                     LayoutBox::Text(t) => {
                         assert_eq!(t.text, glyph);
-                        assert_eq!(t.style, TextStyle::NORMAL);
+                        // The multiplication dot is heavy, as in Prime.
+                        assert_eq!(t.style.bold, op == BinOp::Mul);
+                        assert!(!t.style.italic);
                     }
                     other => panic!("expected operator Text({glyph:?}), got {other:?}"),
                 }
@@ -737,7 +739,8 @@ fn sqrt_special_case_requires_exact_lowercase_name_and_single_arg() {
         LayoutBox::Radical(_)
     ));
 
-    // Wrong case or wrong arity stays an ordinary upright Call Row.
+    // Wrong case or wrong arity stays an ordinary Call Row; only the exact
+    // built-in name is upright.
     for non_radical in [
         call("SQRT", vec![ident("x")]),
         call("Sqrt", vec![ident("x")]),
@@ -752,10 +755,8 @@ fn sqrt_special_case_requires_exact_lowercase_name_and_single_arg() {
                 assert_eq!(row.gap, Width::ZERO);
                 assert!(matches!(
                     &row.children[0],
-                    LayoutBox::Text(Text {
-                        style: TextStyle::NORMAL,
-                        ..
-                    })
+                    LayoutBox::Text(Text { text, style, .. })
+                        if style.italic == (text != "sqrt") && !style.bold
                 ));
             }
             other => panic!("expected call Row for {non_radical:?}, got {other:?}"),
@@ -1647,8 +1648,9 @@ fn row_geometry_handles_asymmetric_ascent_descent_nested_rows_and_empty_row_chil
 
     let empty_frac = layout_fraction(empty_row.clone(), empty_row.clone(), &style);
     assert_invariants(&empty_frac);
-    // width = 0 + 2 * 1.2 = 2.4; height = 0 + 1.8 + 0.72 + 1.8 + 0 = 4.32; baseline = 2.16.
-    assert_metrics(&empty_frac, 2.4, 4.32, 2.16);
+    // width = 0 + 2 * 1.2 = 2.4; height = 0 + 1.8 + 0.72 + 1.8 + 0 = 4.32; the
+    // baseline (2.16 + 3.0) is clamped to the box height.
+    assert_metrics(&empty_frac, 2.4, 4.32, 4.32);
 }
 
 #[test]
@@ -1658,12 +1660,13 @@ fn fraction_geometry_wide_denominator_nested_and_zero_spacing() {
     // Wider denominator drives fraction width.
     let wide_den = layout(&bin(BinOp::Div, num(1.0), ident("abcd")), &style);
     assert_invariants(&wide_den);
-    // 4 * 7.2 + 2 * 1.2 = 31.2
-    assert_metrics(&wide_den, 31.2, 28.32, 14.16);
+    // 4 * 7.2 + 2 * 1.2 = 31.2; the bar centre is at 14.16 and the baseline a
+    // quarter em (3.0) below it.
+    assert_metrics(&wide_den, 31.2, 28.32, 17.16);
 
     // Nested fraction: (1/2) / (3/4).
-    // Each sub-fraction has w=9.6, h=28.32, b=14.16.
-    // Outer: w = 9.6 + 2.4 = 12.0; h = 28.32 + 1.8 + 0.72 + 1.8 + 28.32 = 60.96; b = 30.48.
+    // Each sub-fraction has w=9.6, h=28.32.
+    // Outer: w = 9.6 + 2.4 = 12.0; h = 28.32 + 1.8 + 0.72 + 1.8 + 28.32 = 60.96; b = 30.48 + 3.0.
     let nested = layout(
         &bin(
             BinOp::Div,
@@ -1673,7 +1676,7 @@ fn fraction_geometry_wide_denominator_nested_and_zero_spacing() {
         &style,
     );
     assert_invariants(&nested);
-    assert_metrics(&nested, 12.0, 60.96, 30.48);
+    assert_metrics(&nested, 12.0, 60.96, 33.48);
 
     // Zero spacing ratios collapse fraction to stacked boxes only.
     let tight = LayoutStyle {
@@ -1685,7 +1688,7 @@ fn fraction_geometry_wide_denominator_nested_and_zero_spacing() {
     };
     let tight_frac = layout(&bin(BinOp::Div, num(1.0), num(2.0)), &tight);
     assert_invariants(&tight_frac);
-    assert_metrics(&tight_frac, 6.0, 20.0, 10.0);
+    assert_metrics(&tight_frac, 6.0, 20.0, 12.5);
 }
 
 #[test]
@@ -1703,8 +1706,8 @@ fn superscript_and_subscript_tall_and_short_script_geometry_boundaries() {
 
     // 2. Superscript with short script and zero-descent base: (sh - sb) - shift < 0 clamps to 0.
     // Base: w=6, h=10, b=10 (descent 0). Script: w=4, h=3, b=2 (descent 1).
-    // shift = 4.0 -> ascent = max(10, 4 + 2) = 10;
-    // descent = max(0, 1 - 4, 0) = 0; height = 10; baseline = 10; width = 10.
+    // shift = max(4, 10 - 5) = 5 -> ascent = max(10, 5 + 2) = 10;
+    // descent = max(0, 1 - 5, 0) = 0; height = 10; baseline = 10; width = 10.
     let short_sup = layout_superscript(make_box(6.0, 10.0, 10.0), make_box(4.0, 3.0, 2.0), &style);
     assert_invariants(&short_sup);
     assert_metrics(&short_sup, 10.6, 10.0, 10.0);
@@ -1719,12 +1722,21 @@ fn superscript_and_subscript_tall_and_short_script_geometry_boundaries() {
 
     // 4. Subscript with zero-ascent base and short script where sb - shift < 0 clamps to 0.
     // Base: w=6, h=4, b=0 (descent 4). Script: w=4, h=3, b=1 (descent 2).
-    // shift = 2.0 -> ascent = max(0, 1 - 2, 0) = 0;
-    // descent = max(4, 2 + 2, 0) = 4; height = 4; baseline = 0; width = 10.
+    // shift = max(2, 4 - 1) = 3 keeps the script at the bottom corner;
+    // ascent = max(0, 1 - 3, 0) = 0; descent = max(4, 3 + 2, 0) = 5.
     let zero_ascent_sub =
         layout_subscript(make_box(6.0, 4.0, 0.0), make_box(4.0, 3.0, 1.0), &style);
     assert_invariants(&zero_ascent_sub);
-    assert_metrics(&zero_ascent_sub, 10.4, 4.0, 0.0);
+    assert_metrics(&zero_ascent_sub, 10.4, 5.0, 0.0);
+
+    // A tall base such as `(a/b)²` carries its script at the top corner.
+    let tall_base = layout_superscript(make_box(6.0, 30.0, 18.0), make_box(4.0, 7.0, 5.6), &style);
+    assert_invariants(&tall_base);
+    match &tall_base {
+        LayoutBox::Superscript(s) => assert_close(s.shift.0, 13.0, 1e-5),
+        other => panic!("expected Superscript, got {other:?}"),
+    }
+    assert_metrics(&tall_base, 10.6, 30.6, 18.6);
 
     // 5. AST power with a fraction exponent verifies tall script layout through `layout()`.
     let frac_exp = layout(
@@ -1805,10 +1817,10 @@ fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_bas
     let style = LayoutStyle::new(10.0);
     // At fs = 10: column_gap = 8.0, row_gap = 4.0.
 
-    // 1x1 matrix: no column or row gaps added.
+    // 1x1 matrix: no column or row gaps added; keeps the cell baseline.
     let one = layout_matrix(&[vec![make_box(5.0, 10.0, 7.0)]], &style);
     assert_invariants(&one);
-    assert_metrics(&one, 5.0, 10.0, 5.0);
+    assert_metrics(&one, 5.0, 10.0, 7.0);
 
     // 1x3 row matrix: two column gaps, zero row gaps.
     let row_vec = layout_matrix(
@@ -1820,7 +1832,7 @@ fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_bas
         &style,
     );
     assert_invariants(&row_vec);
-    assert_metrics(&row_vec, 4.0 + 6.0 + 5.0 + 16.0, 10.0, 5.0);
+    assert_metrics(&row_vec, 4.0 + 6.0 + 5.0 + 16.0, 10.0, 8.0);
 
     // 3x1 column matrix: zero column gaps, two row gaps.
     let col_vec = layout_matrix(
@@ -1832,7 +1844,8 @@ fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_bas
         &style,
     );
     assert_invariants(&col_vec);
-    assert_metrics(&col_vec, 9.0, 10.0 + 6.0 + 8.0 + 8.0, 16.0);
+    // Row baselines sit 3, 1 and 2 below their row centres: 16 + mean 2.
+    assert_metrics(&col_vec, 9.0, 10.0 + 6.0 + 8.0 + 8.0, 18.0);
 
     // Jagged matrix where later row is wider AND middle row is empty.
     // Row 0: [w=4, h=10, b=8]
@@ -1840,7 +1853,8 @@ fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_bas
     // Row 2: [w=2, h=12, b=12 (desc 0)], [w=7, h=9, b=2 (desc 7)], [w=3, h=6, b=3 (desc 3)]
     //   Row 2 ascent = max(12, 2, 3) = 12, descent = max(0, 7, 3) = 7 => row_height = 19, baseline = 12.
     // Column widths: [4, 7, 3]; total_width = 14 + 2 * 8 = 30.
-    // Row heights: [10, 0, 19]; total_height = 29 + 2 * 4 = 37; baseline = 18.5.
+    // Row heights: [10, 0, 19]; total_height = 29 + 2 * 4 = 37;
+    // baseline = 18.5 + mean(3, 0, 2.5).
     let jagged = layout_matrix(
         &[
             vec![make_box(4.0, 10.0, 8.0)],
@@ -1865,7 +1879,7 @@ fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_bas
         }
         other => panic!("expected Matrix, got {other:?}"),
     }
-    assert_metrics(&jagged, 30.0, 37.0, 18.5);
+    assert_metrics(&jagged, 30.0, 37.0, 18.5 + 5.5 / 3.0);
 
     // Empty matrix keeps normalized gap metadata while reporting zero metrics and empty vectors.
     let empty = layout_matrix(&[], &style);
@@ -2251,11 +2265,12 @@ fn custom_style_ratios_drive_subscript_radical_and_matrix_spacing() {
     }
     assert_metrics(&rad, 21.0, 16.0, 14.0);
 
-    // Matrix with zero column and row gaps: 2x2 of 1-char cells (6x10) -> w=12, h=20, b=10.
+    // Matrix with zero column and row gaps: 2x2 of 1-char cells (6x10) -> w=12, h=20,
+    // b = 10 + (8 - 5) so the grid is centred on the math axis.
     let c = layout(&num(1.0), &style);
     let mat = layout_matrix(&[vec![c.clone(), c.clone()], vec![c.clone(), c]], &style);
     assert_invariants(&mat);
-    assert_metrics(&mat, 12.0, 20.0, 10.0);
+    assert_metrics(&mat, 12.0, 20.0, 13.0);
 }
 
 // ---------------------------------------------------------------------------
