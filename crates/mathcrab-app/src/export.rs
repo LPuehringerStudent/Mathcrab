@@ -27,9 +27,12 @@
 //! target path is only written atomically after the complete PDF is built in
 //! memory, so failures never leave a truncated or corrupt file.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::rc::Rc;
 
 use krilla::Data as PdfData;
 use krilla::Document as PdfDocument;
@@ -87,6 +90,9 @@ use crate::rich_text_editor::{
     RichTextSegmentKind, layout_rich_text, parse_html_color,
 };
 use crate::session::EditorSession;
+use crate::system_fonts::{
+    FaceMetrics, ResolvedFont, SYNTHETIC_BOLD_EM, SYNTHETIC_ITALIC_SHEAR, system_fonts,
+};
 use crate::text_layout::TextGeometry;
 
 /// Regular Liberation Sans face bundled for deterministic PDF text output.
@@ -136,18 +142,17 @@ pub const FONT_LICENSE_TEXT: &str = include_str!("../assets/fonts/LICENSE.txt");
 pub struct MathFontShaper;
 
 struct BundledMathMetrics {
-    regular: TrueTypeMetrics,
-    italic: TrueTypeMetrics,
-    bold: TrueTypeMetrics,
-    bold_italic: TrueTypeMetrics,
+    regular: FaceMetrics<'static>,
+    italic: FaceMetrics<'static>,
+    bold: FaceMetrics<'static>,
+    bold_italic: FaceMetrics<'static>,
 }
 
-fn bundled_math_fallback_metrics() -> &'static TrueTypeMetrics {
+fn bundled_math_fallback_metrics() -> &'static FaceMetrics<'static> {
     use std::sync::OnceLock;
-    static FALLBACK: OnceLock<TrueTypeMetrics> = OnceLock::new();
+    static FALLBACK: OnceLock<FaceMetrics<'static>> = OnceLock::new();
     FALLBACK.get_or_init(|| {
-        TrueTypeMetrics::parse(MATH_FALLBACK_BYTES)
-            .expect("bundled Noto Sans Math fallback metrics")
+        FaceMetrics::parse(MATH_FALLBACK_BYTES).expect("bundled Noto Sans Math fallback metrics")
     })
 }
 
@@ -155,13 +160,13 @@ fn bundled_math_metrics() -> &'static BundledMathMetrics {
     use std::sync::OnceLock;
     static METRICS: OnceLock<BundledMathMetrics> = OnceLock::new();
     METRICS.get_or_init(|| BundledMathMetrics {
-        regular: TrueTypeMetrics::parse(MATH_FONT_REGULAR_BYTES)
+        regular: FaceMetrics::parse(MATH_FONT_REGULAR_BYTES)
             .expect("bundled Liberation Serif regular metrics"),
-        italic: TrueTypeMetrics::parse(MATH_FONT_ITALIC_BYTES)
+        italic: FaceMetrics::parse(MATH_FONT_ITALIC_BYTES)
             .expect("bundled Liberation Serif italic metrics"),
-        bold: TrueTypeMetrics::parse(MATH_FONT_BOLD_BYTES)
+        bold: FaceMetrics::parse(MATH_FONT_BOLD_BYTES)
             .expect("bundled Liberation Serif bold metrics"),
-        bold_italic: TrueTypeMetrics::parse(MATH_FONT_BOLD_ITALIC_BYTES)
+        bold_italic: FaceMetrics::parse(MATH_FONT_BOLD_ITALIC_BYTES)
             .expect("bundled Liberation Serif bold-italic metrics"),
     })
 }
@@ -181,11 +186,7 @@ impl TextShaper for MathFontShaper {
         let fallback = bundled_math_fallback_metrics();
         let mut width = 0.0_f32;
         for ch in text.chars() {
-            let primary_face = if face.glyph_id(ch as u32) == 0 {
-                fallback
-            } else {
-                face
-            };
+            let primary_face = if face.has_glyph(ch) { face } else { fallback };
             width += primary_face.measure_width(&ch.to_string(), font_size);
         }
         let width = width.max(0.0);
@@ -356,247 +357,18 @@ impl From<io::Error> for ExportError {
     }
 }
 
-/// Minimal TrueType advance-width parser for the bundled Liberation Sans
-/// faces.
-///
-/// The PDF writer exposes glyph outlines and shaping but not public advance
-/// widths, so export layout reads `head`, `hhea`, `hmtx` and `cmap` directly
-/// from the same static TrueType bytes. This keeps PDF rich-text wrapping and
-/// run placement aligned with the actual embedded glyph metrics without adding
-/// a dependency.
-#[derive(Debug, Clone)]
-struct TrueTypeMetrics {
-    data: &'static [u8],
-    units_per_em: f32,
-    hmtx_offset: usize,
-    number_of_hmetrics: u16,
-    cmap: CmapMetrics,
-}
-
-#[derive(Debug, Clone)]
-enum CmapMetrics {
-    /// Format 4 segment mapping (BMP Unicode).
-    Format4 {
-        seg_count: usize,
-        end_codes: usize,
-        start_codes: usize,
-        id_deltas: usize,
-        id_range_offsets: usize,
-    },
-    /// Format 12 grouped mapping (full Unicode).
-    Format12 { groups: Vec<(u32, u32, u32)> },
-    /// Unsupported/empty mapping: every character maps to glyph 0.
-    None,
-}
-
-fn ttf_u16(data: &[u8], offset: usize) -> Option<u16> {
-    let bytes = data.get(offset..offset + 2)?;
-    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
-}
-
-fn ttf_u32(data: &[u8], offset: usize) -> Option<u32> {
-    let bytes = data.get(offset..offset + 4)?;
-    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-impl TrueTypeMetrics {
-    fn parse(data: &'static [u8]) -> Option<Self> {
-        let num_tables = ttf_u16(data, 4)? as usize;
-        let mut head = None;
-        let mut hhea = None;
-        let mut hmtx = None;
-        let mut cmap = None;
-        for index in 0..num_tables {
-            let record = 12 + index * 16;
-            let tag = data.get(record..record + 4)?;
-            let offset = ttf_u32(data, record + 8)? as usize;
-            match tag {
-                b"head" => head = Some(offset),
-                b"hhea" => hhea = Some(offset),
-                b"hmtx" => hmtx = Some(offset),
-                b"cmap" => cmap = Some(offset),
-                _ => {}
-            }
-        }
-        let head = head?;
-        let hhea = hhea?;
-        let hmtx_offset = hmtx?;
-        let cmap_offset = cmap?;
-        let units_per_em = f32::from(ttf_u16(data, head + 18)?);
-        let number_of_hmetrics = ttf_u16(data, hhea + 34)?;
-        let cmap_metrics = Self::parse_cmap(data, cmap_offset)?;
-        Some(Self {
-            data,
-            units_per_em: if units_per_em > 0.0 {
-                units_per_em
-            } else {
-                1000.0
-            },
-            hmtx_offset,
-            number_of_hmetrics,
-            cmap: cmap_metrics,
-        })
-    }
-
-    fn parse_cmap(data: &[u8], cmap_offset: usize) -> Option<CmapMetrics> {
-        let num_tables = ttf_u16(data, cmap_offset + 2)? as usize;
-        let mut format4 = None;
-        let mut format12 = None;
-        for index in 0..num_tables {
-            let record = cmap_offset + 4 + index * 8;
-            let platform = ttf_u16(data, record)?;
-            let encoding = ttf_u16(data, record + 2)?;
-            let relative = ttf_u32(data, record + 4)? as usize;
-            let subtable = cmap_offset + relative;
-            let format = ttf_u16(data, subtable)?;
-            let unicode = platform == 0 || (platform == 3 && matches!(encoding, 1 | 10));
-            if !unicode {
-                continue;
-            }
-            if format == 12 {
-                format12 = Some(subtable);
-            } else if format == 4 {
-                format4 = Some(subtable);
-            }
-        }
-        if let Some(subtable) = format12
-            && let Some(metrics) = Self::parse_cmap12(data, subtable)
-        {
-            return Some(metrics);
-        }
-        if let Some(subtable) = format4
-            && let Some(metrics) = Self::parse_cmap4(data, subtable)
-        {
-            return Some(metrics);
-        }
-        Some(CmapMetrics::None)
-    }
-
-    fn parse_cmap4(data: &[u8], subtable: usize) -> Option<CmapMetrics> {
-        let seg_count_x2 = ttf_u16(data, subtable + 6)? as usize;
-        let seg_count = seg_count_x2 / 2;
-        let end_codes = subtable + 14;
-        let start_codes = end_codes + seg_count * 2 + 2;
-        let id_deltas = start_codes + seg_count * 2;
-        let id_range_offsets = id_deltas + seg_count * 2;
-        // Validate table bounds.
-        ttf_u16(data, id_range_offsets + seg_count * 2 - 2)?;
-        Some(CmapMetrics::Format4 {
-            seg_count,
-            end_codes,
-            start_codes,
-            id_deltas,
-            id_range_offsets,
-        })
-    }
-
-    fn parse_cmap12(data: &[u8], subtable: usize) -> Option<CmapMetrics> {
-        let num_groups = ttf_u32(data, subtable + 12)? as usize;
-        if num_groups > 65_536 {
-            return None;
-        }
-        let mut groups = Vec::with_capacity(num_groups);
-        for index in 0..num_groups {
-            let base = subtable + 16 + index * 12;
-            let start = ttf_u32(data, base)?;
-            let end = ttf_u32(data, base + 4)?;
-            let start_glyph = ttf_u32(data, base + 8)?;
-            groups.push((start, end, start_glyph));
-        }
-        Some(CmapMetrics::Format12 { groups })
-    }
-
-    fn glyph_id(&self, code: u32) -> u32 {
-        match &self.cmap {
-            CmapMetrics::Format12 { groups } => {
-                for &(start, end, start_glyph) in groups {
-                    if code >= start && code <= end {
-                        return start_glyph + (code - start);
-                    }
-                }
-                0
-            }
-            CmapMetrics::Format4 {
-                seg_count,
-                end_codes,
-                start_codes,
-                id_deltas,
-                id_range_offsets,
-            } => {
-                if code > 0xFFFF {
-                    return 0;
-                }
-                let code = code as u16;
-                for index in 0..*seg_count {
-                    let end = ttf_u16(self.data, end_codes + index * 2).unwrap_or(0);
-                    if code <= end {
-                        let start = ttf_u16(self.data, start_codes + index * 2).unwrap_or(0);
-                        if code < start {
-                            return 0;
-                        }
-                        let delta = ttf_u16(self.data, id_deltas + index * 2).unwrap_or(0);
-                        let range_offset =
-                            ttf_u16(self.data, id_range_offsets + index * 2).unwrap_or(0);
-                        if range_offset == 0 {
-                            return u32::from(code.wrapping_add(delta));
-                        }
-                        let address = id_range_offsets
-                            + index * 2
-                            + usize::from(range_offset)
-                            + 2 * usize::from(code - start);
-                        let glyph = ttf_u16(self.data, address).unwrap_or(0);
-                        if glyph == 0 {
-                            return 0;
-                        }
-                        return u32::from(glyph.wrapping_add(delta));
-                    }
-                }
-                0
-            }
-            CmapMetrics::None => 0,
-        }
-    }
-
-    fn advance_units(&self, glyph: u32) -> f32 {
-        let count = usize::from(self.number_of_hmetrics);
-        if count == 0 {
-            return 0.0;
-        }
-        let index = if glyph as usize >= count {
-            count - 1
-        } else {
-            glyph as usize
-        };
-        f32::from(ttf_u16(self.data, self.hmtx_offset + index * 4).unwrap_or(0))
-    }
-
-    fn measure_width(&self, text: &str, font_size: f32) -> f32 {
-        if !font_size.is_finite() || font_size <= 0.0 {
-            return 0.0;
-        }
-        let mut units = 0.0_f32;
-        for ch in text.chars() {
-            let glyph = self.glyph_id(ch as u32);
-            units += self.advance_units(glyph);
-        }
-        units * font_size / self.units_per_em
-    }
-}
-
 struct PdfRichTextMeasurer<'a> {
     fonts: &'a PdfFonts,
 }
 
 impl crate::rich_text_editor::RichTextMeasurer for PdfRichTextMeasurer<'_> {
     fn measure_text(&self, text: &str, font: &crate::rich_text_editor::RunFont<'_>) -> f32 {
-        let metrics = if font.bold {
-            &self.fonts.bold_metrics
-        } else if font.italic {
-            &self.fonts.italic_metrics
-        } else {
-            &self.fonts.regular_metrics
-        };
-        metrics.measure_width(text, font.size_pt)
+        let face = self.fonts.text_face(font.family, font.bold, font.italic);
+        self.fonts
+            .text_chunks(&face, text)
+            .into_iter()
+            .map(|(_, metrics, chunk)| metrics.measure_width(chunk, font.size_pt))
+            .sum()
     }
 
     /// Reserve exactly the box that `draw_rich_text_region` typesets, so the
@@ -631,19 +403,61 @@ struct PdfFonts {
     regular: Font,
     italic: Font,
     bold: Font,
-    regular_metrics: TrueTypeMetrics,
-    italic_metrics: TrueTypeMetrics,
-    bold_metrics: TrueTypeMetrics,
+    regular_metrics: FaceMetrics<'static>,
     math_regular: Font,
     math_italic: Font,
     math_bold: Font,
     math_bold_italic: Font,
-    math_regular_metrics: TrueTypeMetrics,
-    math_italic_metrics: TrueTypeMetrics,
-    math_bold_metrics: TrueTypeMetrics,
-    math_bold_italic_metrics: TrueTypeMetrics,
+    math_regular_metrics: FaceMetrics<'static>,
+    math_italic_metrics: FaceMetrics<'static>,
+    math_bold_metrics: FaceMetrics<'static>,
+    math_bold_italic_metrics: FaceMetrics<'static>,
     math_fallback: Font,
-    math_fallback_metrics: TrueTypeMetrics,
+    math_fallback_metrics: FaceMetrics<'static>,
+    /// Faces chosen by text runs, loaded when a run first uses them.
+    text_faces: RefCell<HashMap<TextFaceKey, Rc<PdfTextFace>>>,
+}
+
+/// Requested family, bold and italic.
+type TextFaceKey = (Option<String>, bool, bool);
+
+/// The face that draws the text runs of one requested family and style.
+struct PdfTextFace {
+    font: Font,
+    resolved: ResolvedFont,
+}
+
+impl PdfTextFace {
+    fn load(family: Option<&str>, bold: bool, italic: bool) -> Option<Self> {
+        let resolved = system_fonts().resolve(family, bold, italic);
+        let axes: Vec<_> = resolved
+            .weight_axis
+            .map(|weight| (krilla::text::Tag::new(b"wght"), weight))
+            .into_iter()
+            .collect();
+        let font = Font::new_variable(resolved.data.clone().into(), resolved.index, &axes)?;
+        (resolved.metrics().is_some() && can_embed(&font)).then_some(Self { font, resolved })
+    }
+}
+
+/// Whether `krilla` can write `font`. It reports a damaged or unsupported font
+/// only when the finished document is serialized, which would lose the whole
+/// export, so try each font alone first.
+fn can_embed(font: &Font) -> bool {
+    let mut document = PdfDocument::new();
+    let mut page = document.start_page();
+    let mut surface = page.surface();
+    surface.draw_text(
+        PdfPoint::from_xy(0.0, 0.0),
+        font.clone(),
+        12.0,
+        "Aa1",
+        false,
+        TextDirection::Auto,
+    );
+    surface.finish();
+    page.finish();
+    document.finish().is_ok()
 }
 
 impl PdfFonts {
@@ -654,12 +468,8 @@ impl PdfFonts {
             .ok_or(ExportError::FontUnavailable { face: "italic" })?;
         let bold = Font::new(FONT_BOLD_BYTES.into(), 0)
             .ok_or(ExportError::FontUnavailable { face: "bold" })?;
-        let regular_metrics = TrueTypeMetrics::parse(FONT_REGULAR_BYTES)
+        let regular_metrics = FaceMetrics::parse(FONT_REGULAR_BYTES)
             .ok_or(ExportError::FontUnavailable { face: "regular" })?;
-        let italic_metrics = TrueTypeMetrics::parse(FONT_ITALIC_BYTES)
-            .ok_or(ExportError::FontUnavailable { face: "italic" })?;
-        let bold_metrics = TrueTypeMetrics::parse(FONT_BOLD_BYTES)
-            .ok_or(ExportError::FontUnavailable { face: "bold" })?;
         let math_regular =
             Font::new(MATH_FONT_REGULAR_BYTES.into(), 0).ok_or(ExportError::FontUnavailable {
                 face: "math regular",
@@ -675,18 +485,17 @@ impl PdfFonts {
                 face: "math bold italic",
             },
         )?;
-        let math_regular_metrics = TrueTypeMetrics::parse(MATH_FONT_REGULAR_BYTES).ok_or(
-            ExportError::FontUnavailable {
+        let math_regular_metrics =
+            FaceMetrics::parse(MATH_FONT_REGULAR_BYTES).ok_or(ExportError::FontUnavailable {
                 face: "math regular",
-            },
-        )?;
+            })?;
         let math_italic_metrics =
-            TrueTypeMetrics::parse(MATH_FONT_ITALIC_BYTES).ok_or(ExportError::FontUnavailable {
+            FaceMetrics::parse(MATH_FONT_ITALIC_BYTES).ok_or(ExportError::FontUnavailable {
                 face: "math italic",
             })?;
-        let math_bold_metrics = TrueTypeMetrics::parse(MATH_FONT_BOLD_BYTES)
+        let math_bold_metrics = FaceMetrics::parse(MATH_FONT_BOLD_BYTES)
             .ok_or(ExportError::FontUnavailable { face: "math bold" })?;
-        let math_bold_italic_metrics = TrueTypeMetrics::parse(MATH_FONT_BOLD_ITALIC_BYTES).ok_or(
+        let math_bold_italic_metrics = FaceMetrics::parse(MATH_FONT_BOLD_ITALIC_BYTES).ok_or(
             ExportError::FontUnavailable {
                 face: "math bold italic",
             },
@@ -696,7 +505,7 @@ impl PdfFonts {
                 face: "math fallback",
             })?;
         let math_fallback_metrics =
-            TrueTypeMetrics::parse(MATH_FALLBACK_BYTES).ok_or(ExportError::FontUnavailable {
+            FaceMetrics::parse(MATH_FALLBACK_BYTES).ok_or(ExportError::FontUnavailable {
                 face: "math fallback",
             })?;
         Ok(Self {
@@ -704,8 +513,6 @@ impl PdfFonts {
             italic,
             bold,
             regular_metrics,
-            italic_metrics,
-            bold_metrics,
             math_regular,
             math_italic,
             math_bold,
@@ -716,10 +523,62 @@ impl PdfFonts {
             math_bold_italic_metrics,
             math_fallback,
             math_fallback_metrics,
+            text_faces: RefCell::default(),
         })
     }
 
-    fn math_primary_metrics(&self, italic: bool, bold: bool) -> &TrueTypeMetrics {
+    /// Face for a text run, falling back to the bundled sans face when the
+    /// chosen font cannot be embedded.
+    fn text_face(&self, family: Option<&str>, bold: bool, italic: bool) -> Rc<PdfTextFace> {
+        let key = (family.map(str::to_owned), bold, italic);
+        self.text_faces
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                Rc::new(
+                    PdfTextFace::load(family, bold, italic)
+                        .or_else(|| PdfTextFace::load(None, bold, italic))
+                        .expect("bundled text faces are embeddable"),
+                )
+            })
+            .clone()
+    }
+
+    /// Split `text` into runs drawn by `face` or, for characters it lacks, by
+    /// a bundled font, as the canvas does.
+    fn text_chunks<'a>(
+        &'a self,
+        face: &'a PdfTextFace,
+        text: &'a str,
+    ) -> Vec<(&'a Font, FaceMetrics<'a>, &'a str)> {
+        let primary = face
+            .resolved
+            .metrics()
+            .unwrap_or(self.regular_metrics.clone());
+        let chain = [
+            (&face.font, primary),
+            (&self.regular, self.regular_metrics.clone()),
+            (&self.math_fallback, self.math_fallback_metrics.clone()),
+        ];
+        let mut chunks: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        for (start, ch) in text.char_indices() {
+            let end = start + ch.len_utf8();
+            let choice = chain
+                .iter()
+                .position(|(_, metrics)| metrics.has_glyph(ch))
+                .unwrap_or(0);
+            match chunks.last_mut() {
+                Some((last, range)) if *last == choice => range.end = end,
+                _ => chunks.push((choice, start..end)),
+            }
+        }
+        chunks
+            .into_iter()
+            .map(|(choice, range)| (chain[choice].0, chain[choice].1.clone(), &text[range]))
+            .collect()
+    }
+
+    fn math_primary_metrics(&self, italic: bool, bold: bool) -> &FaceMetrics<'static> {
         match (bold, italic) {
             (true, true) => &self.math_bold_italic_metrics,
             (true, false) => &self.math_bold_metrics,
@@ -1013,8 +872,7 @@ fn draw_text_run(
             chunk.clear();
         };
         for ch in run.text.chars() {
-            let missing = primary_metrics.glyph_id(ch as u32) == 0
-                && fallback_metrics.glyph_id(ch as u32) != 0;
+            let missing = !primary_metrics.has_glyph(ch) && fallback_metrics.has_glyph(ch);
             if !chunk.is_empty() && missing != chunk_fallback {
                 flush(&mut chunk, chunk_fallback, &mut x);
             }
@@ -1191,6 +1049,7 @@ fn draw_rich_text_region(
                     x: content_origin.x + marker.x,
                     baseline,
                     text: &marker.text,
+                    family: None,
                     font_size: TEXT_FONT_SIZE,
                     bold: true,
                     italic: false,
@@ -1252,6 +1111,7 @@ fn draw_rich_text_region(
                                 x: x + chunk_dx,
                                 baseline: segment_baseline,
                                 text: chunk,
+                                family: style.font_family.as_deref(),
                                 font_size: segment.font_size,
                                 bold: style.bold,
                                 italic: style.italic,
@@ -1378,6 +1238,7 @@ struct StyledTextSpec<'a> {
     x: f32,
     baseline: f32,
     text: &'a str,
+    family: Option<&'a str>,
     font_size: f32,
     bold: bool,
     italic: bool,
@@ -1405,15 +1266,43 @@ fn draw_styled_pdf_text(
         opacity: NormalizedF32::new(spec.opacity.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
         rule: FillRule::NonZero,
     }));
+    let face = fonts.text_face(spec.family, spec.bold, spec.italic);
+    surface.set_stroke(face.resolved.synthetic_bold.then(|| Stroke {
+        paint: spec.color.into(),
+        width: font_size * SYNTHETIC_BOLD_EM,
+        ..Stroke::default()
+    }));
+    surface.push_transform(&PdfTransform::from_translate(
+        finite_or_zero(spec.x),
+        finite_or_zero(spec.baseline),
+    ));
+    if face.resolved.synthetic_italic {
+        surface.push_transform(&PdfTransform::from_row(
+            1.0,
+            0.0,
+            -SYNTHETIC_ITALIC_SHEAR,
+            1.0,
+            0.0,
+            0.0,
+        ));
+    }
+    let mut x = 0.0;
+    for (font, metrics, chunk) in fonts.text_chunks(&face, spec.text) {
+        surface.draw_text(
+            PdfPoint::from_xy(x, 0.0),
+            font.clone(),
+            font_size,
+            chunk,
+            false,
+            TextDirection::Auto,
+        );
+        x += metrics.measure_width(chunk, font_size);
+    }
+    if face.resolved.synthetic_italic {
+        surface.pop();
+    }
+    surface.pop();
     surface.set_stroke(None);
-    surface.draw_text(
-        PdfPoint::from_xy(finite_or_zero(spec.x), finite_or_zero(spec.baseline)),
-        fonts.select(spec.italic, spec.bold),
-        font_size,
-        spec.text,
-        false,
-        TextDirection::Auto,
-    );
     Ok(())
 }
 
@@ -3244,6 +3133,24 @@ mod tests {
         assert!(!fonts.select(false, false).units_per_em().is_nan());
         assert!(FONT_LICENSE_TEXT.contains("SIL OPEN FONT LICENSE"));
         assert!(FONT_LICENSE_TEXT.contains("Liberation"));
+    }
+
+    #[test]
+    fn pdf_text_uses_the_chosen_family_and_bundled_fallback_glyphs() {
+        let fonts = PdfFonts::load().expect("bundled fonts must load");
+        let serif = fonts.text_face(Some("Liberation Serif"), false, false);
+        assert_eq!(serif.resolved.family, "Liberation Serif");
+        let missing = fonts.text_face(Some("No Such Font 123"), true, true);
+        assert_eq!(missing.resolved.family, "Liberation Sans");
+
+        // Liberation Serif has no `∇`; the bundled math font draws it.
+        let chunks: Vec<&str> = fonts
+            .text_chunks(&serif, "a∇b")
+            .into_iter()
+            .map(|(_, _, chunk)| chunk)
+            .collect();
+        assert_eq!(chunks.concat(), "a∇b");
+        assert!(chunks.contains(&"∇"), "{chunks:?}");
     }
 
     #[test]
