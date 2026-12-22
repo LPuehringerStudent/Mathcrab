@@ -625,10 +625,7 @@ fn layout_abs_call(
     depth: usize,
 ) -> LayoutBox {
     let inner = layout_expr_boxed(inner_expr, style, shaper, options, depth);
-    let open = text_box("|", style.font_size, TextStyle::NORMAL, shaper, None);
-    let close = text_box("|", style.font_size, TextStyle::NORMAL, shaper, None);
-    let children = vec![open, *inner, close];
-    row_box(children, Width::ZERO)
+    delimited_box(*inner, "|", "|", style, shaper)
 }
 
 #[inline(never)]
@@ -655,24 +652,17 @@ fn layout_generic_call(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
-    let mut children = Vec::with_capacity(args.len() * 2 + 3);
-    children.push(text_box(
+    let name_box = text_box(
         name.to_string(),
         style.font_size,
         TextStyle::for_role(TextRole::Function, style.italic_identifiers),
         shaper,
         None,
-    ));
-    children.push(text_box(
-        "(",
-        style.font_size,
-        TextStyle::NORMAL,
-        shaper,
-        None,
-    ));
+    );
+    let mut arg_children = Vec::with_capacity(args.len() * 2);
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
-            children.push(text_box(
+            arg_children.push(text_box(
                 ", ",
                 style.font_size,
                 TextStyle::NORMAL,
@@ -680,16 +670,11 @@ fn layout_generic_call(
                 None,
             ));
         }
-        children.push(*layout_expr_boxed(arg, style, shaper, options, depth));
+        arg_children.push(*layout_expr_boxed(arg, style, shaper, options, depth));
     }
-    children.push(text_box(
-        ")",
-        style.font_size,
-        TextStyle::NORMAL,
-        shaper,
-        None,
-    ));
-    row_box(children, Width::ZERO)
+    let args_box = row_box(arg_children, Width::ZERO);
+    let delimited = delimited_box(args_box, "(", ")", style, shaper);
+    row_box(vec![name_box, delimited], Width::ZERO)
 }
 
 #[inline(never)]
@@ -1433,11 +1418,7 @@ fn layout_bars(
     depth: usize,
 ) -> std::boxed::Box<LayoutBox> {
     let inner = layout_expr_boxed(expr, style, shaper, options, depth);
-    let metrics = inner.metrics();
-    let open = delimiter_box("|", metrics.height, metrics.baseline, style, shaper);
-    let close = delimiter_box("|", metrics.height, metrics.baseline, style, shaper);
-    let children = vec![open, *inner, close];
-    std::boxed::Box::new(row_box(children, Width::ZERO))
+    std::boxed::Box::new(delimited_box(*inner, "|", "|", style, shaper))
 }
 
 #[inline(never)]
@@ -2460,9 +2441,23 @@ fn wrapped_parentheses(
     style: &LayoutStyle,
     shaper: &dyn TextShaper,
 ) -> LayoutBox {
-    let open = text_box("(", style.font_size, TextStyle::NORMAL, shaper, None);
-    let close = text_box(")", style.font_size, TextStyle::NORMAL, shaper, None);
-    row_box(vec![open, child, close], Width::ZERO)
+    delimited_box(child, "(", ")", style, shaper)
+}
+
+/// Wrap an already laid-out box in vector-stretchable delimiters that grow to
+/// the full height of the enclosed content while preserving its baseline.
+#[inline(never)]
+fn delimited_box(
+    inner: LayoutBox,
+    open_glyph: &str,
+    close_glyph: &str,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let metrics = inner.metrics();
+    let open = delimiter_box(open_glyph, metrics.height, metrics.baseline, style, shaper);
+    let close = delimiter_box(close_glyph, metrics.height, metrics.baseline, style, shaper);
+    row_box(vec![open, inner, close], Width::ZERO)
 }
 
 #[inline(never)]
@@ -2556,6 +2551,9 @@ fn superscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> L
     let base_metrics = base.metrics();
     let script_metrics = script.metrics();
     let shift = Height(style.em(style.script_shift));
+    // A small horizontal gap keeps the superscript minus in `M⁻¹` and other
+    // italic overhangs from colliding with the base glyph.
+    let gap = Width(style.em(0.06));
 
     let ascent = base_metrics
         .baseline
@@ -2565,7 +2563,7 @@ fn superscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> L
     let descent = (base_metrics.height.0 - base_metrics.baseline.0)
         .max(script_descent_below)
         .max(0.0);
-    let width = base_metrics.width.0 + script_metrics.width.0;
+    let width = base_metrics.width.0 + gap.0 + script_metrics.width.0;
 
     LayoutBox::Superscript(Superscript {
         metrics: normalize_metrics(Metrics::new(
@@ -2576,6 +2574,7 @@ fn superscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> L
         base: std::boxed::Box::new(base),
         script: std::boxed::Box::new(script),
         shift,
+        gap,
     })
 }
 
@@ -2584,6 +2583,7 @@ fn subscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> Lay
     let base_metrics = base.metrics();
     let script_metrics = script.metrics();
     let shift = Height(style.em(style.subscript_shift));
+    let gap = Width(style.em(0.04));
 
     let ascent = base_metrics
         .baseline
@@ -2593,7 +2593,7 @@ fn subscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> Lay
     let descent = (base_metrics.height.0 - base_metrics.baseline.0)
         .max(shift.0 + (script_metrics.height.0 - script_metrics.baseline.0))
         .max(0.0);
-    let width = base_metrics.width.0 + script_metrics.width.0;
+    let width = base_metrics.width.0 + gap.0 + script_metrics.width.0;
 
     LayoutBox::Subscript(Subscript {
         metrics: normalize_metrics(Metrics::new(
@@ -2604,6 +2604,7 @@ fn subscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> Lay
         base: std::boxed::Box::new(base),
         script: std::boxed::Box::new(script),
         shift,
+        gap,
     })
 }
 

@@ -323,6 +323,10 @@ fn live_symbolic_and_calculus_keyboard_entry_in_desktop_app() {
     harness.run();
     harness.event(egui::Event::Text("x".into()));
     harness.run();
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    harness.event(egui::Event::Text("=".into()));
+    harness.run();
     let RegionDisplayKind::Math { outcome, .. } = &harness
         .state()
         .sheet()
