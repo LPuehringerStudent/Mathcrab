@@ -644,6 +644,10 @@ pub enum RibbonAction {
     ExportPdfAll,
     /// Export only the current page to PDF.
     ExportPdfCurrent,
+    /// Export the worksheet to a self-contained HTML document.
+    ExportHtml,
+    /// Export the worksheet to an RTF document.
+    ExportRtf,
     /// Render and send the worksheet PDF to the system print dialog.
     PrintPdf,
     /// Undo the most recent document edit.

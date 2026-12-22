@@ -11,12 +11,21 @@ use std::collections::BTreeMap;
 use mathcrab_core::{BinOp, Expr, Statement, lookup_unit_info};
 use mathcrab_plot::{AxisSpec, Plot, PlotKind};
 
+pub mod export;
 pub mod mcdx;
 pub mod mcrab;
 pub mod richtext;
 pub mod settings;
 
-pub use mcdx::{McdxError, read_mcdx_bytes, read_mcdx_path, read_mcdx_reader};
+pub use export::{
+    ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,
+    worksheet_to_rtf_with_context,
+};
+pub use mcdx::{
+    ImportReport, McdxError, McdxWarning, McdxWarningKind, import_mcdx_bytes, import_mcdx_path,
+    read_mcdx_bytes, read_mcdx_bytes_with_report, read_mcdx_path, read_mcdx_path_with_report,
+    read_mcdx_reader, read_mcdx_reader_with_report,
+};
 pub use mcrab::{
     FORMAT_NAME, FORMAT_VERSION, MAX_AST_DEPTH, MAX_CONTAINER_CHILDREN, MAX_CONTAINER_DEPTH,
     MAX_FILE_BYTES, MAX_HEADER_FOOTER_ITEMS, MAX_HEADER_FOOTER_TEXT_BYTES, MAX_IMAGE_BYTES,
@@ -289,6 +298,43 @@ pub struct PagePresentation {
     pub show_page_frame: bool,
     /// Whether the header/footer layout grid is drawn, default `false`.
     pub show_hf_grid: bool,
+}
+
+/// Page margins stored with a worksheet, in points.
+///
+/// Mathcad Prime keeps the margin type with the document
+/// (`presentation10` `pageModel/@margin-type`), so worksheets carry their own
+/// margins instead of relying on per-user preferences.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageMargins {
+    /// Left margin in points.
+    pub left: f32,
+    /// Top margin in points.
+    pub top: f32,
+    /// Right margin in points.
+    pub right: f32,
+    /// Bottom margin in points.
+    pub bottom: f32,
+}
+
+impl PageMargins {
+    /// The same margin on all four sides.
+    pub const fn uniform(margin: f32) -> Self {
+        Self {
+            left: margin,
+            top: margin,
+            right: margin,
+            bottom: margin,
+        }
+    }
+
+    /// Whether every margin is finite, non-negative, and within the maximum
+    /// page dimension accepted by `.mcrab`.
+    pub fn is_valid(&self) -> bool {
+        [self.left, self.top, self.right, self.bottom]
+            .iter()
+            .all(|value| value.is_finite() && (0.0..=MAX_PAGE_DIMENSION_PT).contains(value))
+    }
 }
 
 /// Supported embedded image encodings.
@@ -1233,6 +1279,9 @@ pub struct Worksheet {
     pub header_footer: HeaderFooterSet,
     /// Page presentation flags; omitted from canonical output when default.
     pub page_presentation: PagePresentation,
+    /// Margins stored with the document; `None` (omitted from canonical
+    /// output) means the consumer's page setup applies.
+    pub page_margins: Option<PageMargins>,
     /// Free-form provenance/annotation map; omitted from canonical output when empty.
     pub metadata: Metadata,
     pub(crate) region_sizes: BTreeMap<u64, Size>,
@@ -1251,6 +1300,7 @@ impl Default for Worksheet {
             result_format: ResultFormat::default(),
             header_footer: HeaderFooterSet::default(),
             page_presentation: PagePresentation::default(),
+            page_margins: None,
             metadata: Metadata::new(),
             region_sizes: BTreeMap::new(),
             region_pages: BTreeMap::new(),
@@ -1269,6 +1319,7 @@ impl PartialEq for Worksheet {
             && self.result_format == other.result_format
             && self.header_footer == other.header_footer
             && self.page_presentation == other.page_presentation
+            && self.page_margins == other.page_margins
             && self.metadata == other.metadata
             && self.region_sizes == other.region_sizes
             && self.region_pages == other.region_pages
