@@ -508,11 +508,10 @@ pub fn format_real_with_format(value: f64, format: &ResultFormat) -> String {
             format!("{}%", format_fixed_decimal(scaled, format))
         }
         NumberStyle::Fraction => {
-            let rounded = round_to_precision(value, format);
             if format.use_mixed_numbers {
-                format_mixed_number(rounded)
+                format_mixed_number(value)
             } else {
-                let (num, den) = approximate_rational(rounded, 1_000_000);
+                let (num, den) = approximate_rational(value, 1_000_000);
                 if den == 1 {
                     num.to_string()
                 } else {
@@ -520,20 +519,6 @@ pub fn format_real_with_format(value: f64, format: &ResultFormat) -> String {
                 }
             }
         }
-    }
-}
-
-fn round_to_precision(value: f64, format: &ResultFormat) -> f64 {
-    if !value.is_finite() {
-        return value;
-    }
-    let sig = usize::from(format.precision.clamp(0, 15).max(1));
-    if value == 0.0 {
-        0.0
-    } else {
-        let exponent = value.abs().log10().floor() as i32;
-        let factor = 10_f64.powi(i32::try_from(sig).unwrap_or(15) - exponent - 1);
-        (value * factor).round() / factor
     }
 }
 
@@ -1974,5 +1959,109 @@ mod tests {
         let shaper = DeterministicShaper::default();
         let layout = symbolic_result_layout("x^3 + 3*x^2 + 3*x + 1", &style, &shaper);
         assert!(layout.width().0 > 0.0);
+    }
+
+    #[test]
+    fn default_general_format_matches_prime_thresholds_and_decimal_places() {
+        let fmt = ResultFormat::default();
+        assert_eq!(fmt.precision, 3);
+        assert_eq!(fmt.exponential_threshold, 3);
+        assert_eq!(format_real_with_format(735.75, &fmt), "735.75");
+        assert_eq!(format_real_with_format(-735.75, &fmt), "-735.75");
+        assert_eq!(format_real_with_format(2207.0, &fmt), "2.207 × 10³");
+        assert_eq!(format_real_with_format(-2207.0, &fmt), "-2.207 × 10³");
+        assert_eq!(format_real_with_format(999.9, &fmt), "999.9");
+        assert_eq!(format_real_with_format(1000.0, &fmt), "1 × 10³");
+        assert_eq!(format_real_with_format(0.01, &fmt), "0.01");
+        assert_eq!(format_real_with_format(0.009, &fmt), "9 × 10⁻³");
+        assert_eq!(format_real_with_format(1.23456, &fmt), "1.235");
+
+        // Decimal style never switches to scientific at the threshold.
+        let decimal = ResultFormat {
+            number_style: NumberStyle::Decimal,
+            ..fmt
+        };
+        assert_eq!(format_real_with_format(2207.0, &decimal), "2207");
+        assert_eq!(format_real_with_format(735.75, &decimal), "735.75");
+
+        // Scientific and engineering precision counts decimal places of the
+        // mantissa, matching Prime's `0.###` mantissa format string.
+        let scientific = ResultFormat {
+            number_style: NumberStyle::Scientific,
+            ..fmt
+        };
+        assert_eq!(format_real_with_format(2207.0, &scientific), "2.207 × 10³");
+        assert_eq!(format_real_with_format(735.75, &scientific), "7.358 × 10²");
+        let engineering = ResultFormat {
+            number_style: NumberStyle::Engineering,
+            ..fmt
+        };
+        assert_eq!(format_real_with_format(735.75, &engineering), "735.75");
+        assert_eq!(format_real_with_format(2207.0, &engineering), "2.207 × 10³");
+        assert_eq!(
+            format_real_with_format(0.00456, &engineering),
+            "4.56 × 10⁻³"
+        );
+
+        // Prime treats exponential threshold 0 as 1: scientific for
+        // |v| < 1 or |v| >= base.
+        let threshold_zero = ResultFormat {
+            exponential_threshold: 0,
+            ..fmt
+        };
+        assert_eq!(format_real_with_format(0.5, &threshold_zero), "5 × 10⁻¹");
+        assert_eq!(format_real_with_format(5.0, &threshold_zero), "5");
+        assert_eq!(format_real_with_format(10.0, &threshold_zero), "1 × 10");
+    }
+
+    #[test]
+    fn matrix_fraction_formatting_uses_exact_values() {
+        let values = vec![
+            Value::Number(Number::real(-2.0 / 3.0).unwrap()),
+            Value::Number(Number::real(-4.0 / 3.0).unwrap()),
+            Value::Number(Number::real(1.0 / 6.0).unwrap()),
+            Value::Number(Number::real(5.0 / 4.0).unwrap()),
+        ];
+        let matrix = Value::Matrix(Matrix::new(2, 2, values).unwrap());
+        let mut fmt = ResultFormat {
+            number_style: NumberStyle::Fraction,
+            // Precision must not round the exact f64 before rational conversion.
+            precision: 2,
+            ..ResultFormat::default()
+        };
+        let grid = FormattedMatrix::from_value(&matrix, &fmt).unwrap();
+        assert_eq!(grid.flat_text(), "[-2/3, -4/3; 1/6, 5/4]");
+        assert_eq!(format_real_with_format(-2.0 / 3.0, &fmt), "-2/3");
+        assert_eq!(format_real_with_format(-4.0 / 3.0, &fmt), "-4/3");
+        assert_eq!(format_real_with_format(1.0 / 6.0, &fmt), "1/6");
+
+        fmt.use_mixed_numbers = true;
+        let grid = FormattedMatrix::from_value(&matrix, &fmt).unwrap();
+        assert_eq!(grid.flat_text(), "[-2/3, -1 1/3; 1/6, 1 1/4]");
+        assert_eq!(format_real_with_format(-2.0 / 3.0, &fmt), "-2/3");
+        assert_eq!(format_real_with_format(-4.0 / 3.0, &fmt), "-1 1/3");
+        assert_eq!(format_real_with_format(5.0 / 4.0, &fmt), "1 1/4");
+    }
+
+    #[test]
+    fn matrix_general_cells_use_active_result_format_precision() {
+        let values = vec![
+            Value::Number(Number::real(1.0 / 3.0).unwrap()),
+            Value::Number(Number::real(2207.0).unwrap()),
+            Value::Number(Number::real(735.75).unwrap()),
+            Value::Number(Number::real(2.0).unwrap()),
+        ];
+        let matrix = Value::Matrix(Matrix::new(2, 2, values).unwrap());
+        let fmt = ResultFormat::default();
+        let grid = FormattedMatrix::from_value(&matrix, &fmt).unwrap();
+        assert_eq!(grid.flat_text(), "[0.333, 2.207 × 10³; 735.75, 2]");
+
+        let override_fmt = ResultFormat {
+            precision: 1,
+            number_style: NumberStyle::Decimal,
+            ..fmt
+        };
+        let grid = FormattedMatrix::from_value(&matrix, &override_fmt).unwrap();
+        assert_eq!(grid.flat_text(), "[0.3, 2207; 735.8, 2]");
     }
 }

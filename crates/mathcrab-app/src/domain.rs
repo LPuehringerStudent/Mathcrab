@@ -20,9 +20,7 @@ use mathcrab_render::{
     layout_with_options, to_text,
 };
 
-use crate::calculation::{
-    UnitSystemSetting, environment_for_settings, format_result_for_unit_system,
-};
+use crate::calculation::{UnitSystemSetting, environment_for_settings};
 use crate::controls::{control_definition, io_policy_for_base_dir};
 use crate::dependency::RegionId;
 use crate::document_regions::{
@@ -31,8 +29,7 @@ use crate::document_regions::{
 };
 use crate::formatting::{
     FormattedMatrix, combine_with_result, effective_result_format,
-    format_value_in_unit_with_result_format, format_value_with_result_format,
-    region_has_custom_format, result_format_from_legacy_options, symbolic_result_expr,
+    format_value_in_unit_with_result_format, format_value_with_result_format, symbolic_result_expr,
 };
 use crate::include_sheets::{self, IncludeStatus};
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
@@ -836,72 +833,63 @@ pub fn default_format_options(worksheet: &Worksheet) -> FormatOptions {
     }
 }
 
+/// Resolve the ResultFormat used to display `region_id`, honoring the
+/// worksheet-level unit visibility and simplification toggles.
+fn effective_region_result_format(
+    worksheet: &Worksheet,
+    region_id: u64,
+    opts: &FormatOptions,
+) -> ResultFormat {
+    let mut format = effective_result_format(worksheet, Some(region_id));
+    format.unit.format_units &= opts.show_units && worksheet.settings.show_units;
+    format.unit.simplify_units &= opts.simplify_units;
+    format
+}
+
 fn format_region_value(
     value: &Value,
-    opts: &FormatOptions,
     display_unit: Option<&str>,
     unit_system: UnitSystemSetting,
     format: &ResultFormat,
-    use_result_format: bool,
 ) -> Result<(String, Option<FormattedMatrix>), String> {
-    if matches!(value, Value::Vector(_) | Value::Matrix(_)) {
-        let effective = if use_result_format {
-            *format
-        } else {
-            result_format_from_legacy_options(opts)
-        };
-        if let Some(grid) = FormattedMatrix::from_value_with_unit(value, &effective, display_unit) {
-            let text = grid.flat_text();
-            return Ok((text, Some(grid)));
-        }
+    if matches!(value, Value::Vector(_) | Value::Matrix(_))
+        && let Some(grid) = FormattedMatrix::from_value_with_unit(value, format, display_unit)
+    {
+        let text = grid.flat_text();
+        return Ok((text, Some(grid)));
     }
-    if use_result_format {
-        let rendered = if let Some(unit) = display_unit.map(str::trim).filter(|u| !u.is_empty()) {
-            format_value_in_unit_with_result_format(value, unit, format)
-        } else if unit_system.converts_display_units() {
-            if let Value::Quantity(quantity) = value
-                && let Some(unit) = unit_system.canonical_unit(quantity.dim)
-            {
-                match format_value_in_unit_with_result_format(value, unit, format) {
-                    Ok(text) => Ok(text),
-                    Err(_) => Ok(format_value_with_result_format(value, format)),
-                }
-            } else {
-                Ok(format_value_with_result_format(value, format))
+    let rendered = if let Some(unit) = display_unit.map(str::trim).filter(|u| !u.is_empty()) {
+        format_value_in_unit_with_result_format(value, unit, format)
+    } else if unit_system.converts_display_units() {
+        if let Value::Quantity(quantity) = value
+            && let Some(unit) = unit_system.canonical_unit(quantity.dim)
+        {
+            match format_value_in_unit_with_result_format(value, unit, format) {
+                Ok(text) => Ok(text),
+                Err(_) => Ok(format_value_with_result_format(value, format)),
             }
         } else {
             Ok(format_value_with_result_format(value, format))
-        };
-        rendered.map(|text| (text, None))
+        }
     } else {
-        format_result_for_unit_system(value, opts, display_unit, unit_system)
-            .map(|text| (text, None))
-    }
+        Ok(format_value_with_result_format(value, format))
+    };
+    rendered.map(|text| (text, None))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn base_outcome_with_format(
     shows_result: bool,
     result: &Result<Value, EvalError>,
-    opts: &FormatOptions,
     display_unit: Option<&str>,
     unit_system: UnitSystemSetting,
     format: &ResultFormat,
-    use_result_format: bool,
 ) -> (Option<EvalOutcome>, Option<FormattedMatrix>) {
     match result {
         Ok(value) => match value {
             Value::Error(error) => (Some(EvalOutcome::Error(format!("error: {error}"))), None),
             Value::Undefined => (Some(EvalOutcome::Value("undefined".to_string())), None),
             _ if shows_result => {
-                match format_region_value(
-                    value,
-                    opts,
-                    display_unit,
-                    unit_system,
-                    format,
-                    use_result_format,
-                ) {
+                match format_region_value(value, display_unit, unit_system, format) {
                     Ok((text, grid)) => (Some(EvalOutcome::Value(text)), grid),
                     Err(error) => (Some(EvalOutcome::Error(format!("error: {error}"))), None),
                 }
@@ -912,15 +900,12 @@ fn base_outcome_with_format(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn outcome_from_evaluation_with_format(
     shows_result: bool,
     evaluation: Option<&RegionEvaluation>,
-    opts: &FormatOptions,
     display_unit: Option<&str>,
     unit_system: UnitSystemSetting,
     format: &ResultFormat,
-    use_result_format: bool,
 ) -> (Option<EvalOutcome>, Option<FormattedMatrix>) {
     let Some(evaluation) = evaluation else {
         return (None, None);
@@ -932,11 +917,9 @@ fn outcome_from_evaluation_with_format(
                 let (outcome, grid) = base_outcome_with_format(
                     shows_result,
                     result,
-                    opts,
                     display_unit,
                     unit_system,
                     format,
-                    use_result_format,
                 );
                 (outcome.map(EvalOutcome::into_stale), grid)
             }
@@ -946,27 +929,14 @@ fn outcome_from_evaluation_with_format(
             let Some(result) = &evaluation.result else {
                 return (None, None);
             };
-            let (outcome, grid) = base_outcome_with_format(
-                shows_result,
-                result,
-                opts,
-                display_unit,
-                unit_system,
-                format,
-                use_result_format,
-            );
+            let (outcome, grid) =
+                base_outcome_with_format(shows_result, result, display_unit, unit_system, format);
             (outcome.map(EvalOutcome::into_stale), grid)
         }
         RegionState::Ok | RegionState::Error => match &evaluation.result {
-            Some(result) => base_outcome_with_format(
-                shows_result,
-                result,
-                opts,
-                display_unit,
-                unit_system,
-                format,
-                use_result_format,
-            ),
+            Some(result) => {
+                base_outcome_with_format(shows_result, result, display_unit, unit_system, format)
+            }
             None => (None, None),
         },
     }
@@ -1371,14 +1341,7 @@ fn build_region_display(
                     )
                 };
             let display_unit = display_units.get(&region.id).map(String::as_str);
-            let custom_format = region_has_custom_format(worksheet, region.id);
-            let effective_format = effective_result_format(worksheet, Some(region.id));
-            let legacy_format = result_format_from_legacy_options(opts);
-            let active_format = if custom_format {
-                &effective_format
-            } else {
-                &legacy_format
-            };
+            let active_format = effective_region_result_format(worksheet, region.id, opts);
             let mut outcome = None;
             let mut result_matrix = None;
             let mut result_embedded = false;
@@ -1404,11 +1367,9 @@ fn build_region_display(
                         let (computed, grid) = outcome_from_evaluation_with_format(
                             true,
                             evaluation,
-                            opts,
                             display_unit,
                             unit_system,
-                            active_format,
-                            custom_format,
+                            &active_format,
                         );
                         outcome = computed;
                         result_matrix = grid;
@@ -1418,11 +1379,9 @@ fn build_region_display(
                         let (computed, _) = outcome_from_evaluation_with_format(
                             false,
                             evaluation,
-                            opts,
                             display_unit,
                             unit_system,
-                            active_format,
-                            custom_format,
+                            &active_format,
                         );
                         outcome = computed;
                     }
@@ -1560,14 +1519,7 @@ fn build_region_display(
             });
             let mut outcomes = BTreeMap::new();
             let mut embedded_results = BTreeMap::new();
-            let custom_format = region_has_custom_format(worksheet, region.id);
-            let effective_format = effective_result_format(worksheet, Some(region.id));
-            let legacy_format = result_format_from_legacy_options(opts);
-            let active_format = if custom_format {
-                &effective_format
-            } else {
-                &legacy_format
-            };
+            let active_format = effective_region_result_format(worksheet, region.id, opts);
             for embedded in live_document.embedded_math() {
                 let shows_result = matches!(embedded.statement, Statement::Evaluate(_));
                 let outcome = if is_disabled {
@@ -1576,11 +1528,9 @@ fn build_region_display(
                     outcome_from_evaluation_with_format(
                         shows_result,
                         evaluations.get(&embedded.id),
-                        opts,
                         None,
                         unit_system,
-                        active_format,
-                        custom_format,
+                        &active_format,
                     )
                     .0
                 };
@@ -2363,7 +2313,7 @@ mod tests {
         else {
             panic!("expected math outcome");
         };
-        assert_eq!(outcome, &EvalOutcome::Value("2500 cm".into()));
+        assert_eq!(outcome, &EvalOutcome::Value("2.5 × 10³ cm".into()));
 
         // Incompatible unit yields a clean error outcome instead of panicking.
         units.insert(id, "s".to_string());

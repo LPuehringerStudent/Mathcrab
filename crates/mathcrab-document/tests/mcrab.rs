@@ -2084,3 +2084,728 @@ fn unicode_identifiers_round_trip_like_parser_and_core() {
     let reparsed = from_mcrab_str(&to_mcrab_string(&loaded).unwrap()).unwrap();
     assert_eq!(reparsed, worksheet);
 }
+
+#[test]
+fn round_trips_calculus_global_definitions_symbolics_and_extended_operators() {
+    use mathcrab_core::{IntegralAlgorithm, IterationBounds, LimitDirection, SymbolicKeyword};
+
+    let square = Expr::Binary {
+        op: BinOp::Pow,
+        lhs: Box::new(Expr::Ident("x".into())),
+        rhs: Box::new(Expr::Number(2.0)),
+    };
+    let statements = vec![
+        Statement::GlobalDefine {
+            name: "g".into(),
+            expr: Expr::Binary {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Number(9.81)),
+                rhs: Box::new(Expr::Ident("m".into())),
+            },
+        },
+        Statement::Define {
+            name: "area".into(),
+            expr: Expr::Integral {
+                var: "x".into(),
+                lower: Box::new(Expr::Number(0.0)),
+                upper: Box::new(Expr::Number(1.0)),
+                body: Box::new(square.clone()),
+                algorithm: IntegralAlgorithm::Adaptive,
+            },
+        },
+        Statement::Evaluate(Expr::Derivative {
+            var: "x".into(),
+            order: None,
+            body: Box::new(square.clone()),
+        }),
+        Statement::Evaluate(Expr::PartialDerivative {
+            var: "x".into(),
+            order: Some(Box::new(Expr::Number(2.0))),
+            body: Box::new(Expr::Ident("f".into())),
+        }),
+        Statement::Evaluate(Expr::Integral {
+            var: "t".into(),
+            lower: Box::new(Expr::Number(0.0)),
+            upper: Box::new(Expr::Ident("∞".into())),
+            body: Box::new(Expr::Ident("t".into())),
+            algorithm: IntegralAlgorithm::Infinite,
+        }),
+        Statement::Evaluate(Expr::Integral {
+            var: "t".into(),
+            lower: Box::new(Expr::Number(0.0)),
+            upper: Box::new(Expr::Number(1.0)),
+            body: Box::new(Expr::Ident("t".into())),
+            algorithm: IntegralAlgorithm::Romberg,
+        }),
+        Statement::Evaluate(Expr::Integral {
+            var: "t".into(),
+            lower: Box::new(Expr::Number(0.0)),
+            upper: Box::new(Expr::Number(1.0)),
+            body: Box::new(Expr::Ident("t".into())),
+            algorithm: IntegralAlgorithm::Auto,
+        }),
+        Statement::Evaluate(Expr::Summation {
+            var: "i".into(),
+            bounds: IterationBounds::Bounds {
+                lower: Box::new(Expr::Number(1.0)),
+                upper: Box::new(Expr::Number(5.0)),
+            },
+            body: Box::new(Expr::Ident("i".into())),
+        }),
+        Statement::Evaluate(Expr::Summation {
+            var: "v".into(),
+            bounds: IterationBounds::Range(Box::new(Expr::Ident("r".into()))),
+            body: Box::new(Expr::Ident("v".into())),
+        }),
+        Statement::Evaluate(Expr::Product {
+            var: "k".into(),
+            bounds: IterationBounds::Bounds {
+                lower: Box::new(Expr::Number(1.0)),
+                upper: Box::new(Expr::Number(4.0)),
+            },
+            body: Box::new(Expr::Ident("k".into())),
+        }),
+        Statement::Evaluate(Expr::Product {
+            var: "w".into(),
+            bounds: IterationBounds::Range(Box::new(Expr::Ident("r".into()))),
+            body: Box::new(Expr::Ident("w".into())),
+        }),
+        Statement::Evaluate(Expr::Gradient {
+            vars: vec!["x".into(), "y".into()],
+            body: Box::new(Expr::Ident("f".into())),
+        }),
+        Statement::Evaluate(Expr::Limit {
+            var: "x".into(),
+            target: Box::new(Expr::Number(0.0)),
+            direction: LimitDirection::TwoSided,
+            body: Box::new(square.clone()),
+        }),
+        Statement::Evaluate(Expr::Limit {
+            var: "x".into(),
+            target: Box::new(Expr::Number(0.0)),
+            direction: LimitDirection::Left,
+            body: Box::new(square.clone()),
+        }),
+        Statement::Evaluate(Expr::Limit {
+            var: "x".into(),
+            target: Box::new(Expr::Number(0.0)),
+            direction: LimitDirection::Right,
+            body: Box::new(square.clone()),
+        }),
+        Statement::SymbolicEval {
+            expr: square.clone(),
+            keywords: vec![
+                SymbolicKeyword {
+                    name: "expand".into(),
+                    arguments: vec![],
+                },
+                SymbolicKeyword {
+                    name: "substitute".into(),
+                    arguments: vec![Expr::Compare {
+                        op: CompareOp::Eq,
+                        lhs: Box::new(Expr::Ident("x".into())),
+                        rhs: Box::new(Expr::Number(2.0)),
+                    }],
+                },
+            ],
+            hide_lhs: true,
+            hide_keywords: true,
+        },
+        Statement::SymbolicEval {
+            expr: Expr::Ident("a".into()),
+            keywords: vec![SymbolicKeyword {
+                name: "simplify".into(),
+                arguments: vec![],
+            }],
+            hide_lhs: false,
+            hide_keywords: false,
+        },
+        Statement::Evaluate(Expr::factorial(Expr::Ident("n".into()))),
+        Statement::Evaluate(Expr::percent(Expr::Number(0.25))),
+        Statement::Evaluate(Expr::conjugate(Expr::Ident("z".into()))),
+        Statement::Evaluate(Expr::matrix_transpose(Expr::Ident("M".into()))),
+        Statement::Evaluate(Expr::determinant(Expr::Ident("M".into()))),
+        Statement::Evaluate(Expr::vector_sum(Expr::Ident("v".into()))),
+        Statement::Evaluate(Expr::vectorize(Expr::Ident("v".into()))),
+        Statement::Evaluate(Expr::polar(Expr::Number(2.0), Expr::Number(3.0))),
+        Statement::Evaluate(Expr::cross(
+            Expr::Ident("u".into()),
+            Expr::Ident("v".into()),
+        )),
+        Statement::Evaluate(Expr::matrix_inverse(Expr::Ident("M".into()))),
+        Statement::Evaluate(Expr::matrix_row(Expr::Ident("M".into()), Expr::Number(0.0))),
+        Statement::Evaluate(Expr::matrix_column(
+            Expr::Ident("M".into()),
+            Expr::Number(1.0),
+        )),
+        Statement::Evaluate(Expr::xor(Expr::Bool(true), Expr::Bool(false))),
+        Statement::Evaluate(Expr::element_of(Expr::Number(1.0), Expr::Ident("S".into()))),
+    ];
+    let mut worksheet = Worksheet::new("calculus, symbolics and programs");
+    for statement in statements {
+        worksheet.add(Position::default(), RegionKind::Math(statement));
+    }
+    let canonical = assert_canonical_round_trip(&worksheet);
+    for kind in [
+        "global_define",
+        "symbolic_eval",
+        "derivative",
+        "partial_derivative",
+        "integral",
+        "summation",
+        "product",
+        "gradient",
+        "limit",
+        "call",
+    ] {
+        assert!(
+            canonical.contains(&format!("\"kind\": \"{kind}\"")),
+            "canonical output should contain {kind}: {canonical}"
+        );
+    }
+    for token in [
+        "\"algorithm\": \"adaptive\"",
+        "\"direction\": \"two_sided\"",
+    ] {
+        assert!(
+            canonical.contains(token),
+            "canonical output missing {token}"
+        );
+    }
+    // Default symbolic flags are omitted from canonical output.
+    let simple_symbolic = to_mcrab_string(&{
+        let mut only = Worksheet::new("flags");
+        only.add(
+            Position::default(),
+            RegionKind::Math(Statement::SymbolicEval {
+                expr: Expr::Ident("x".into()),
+                keywords: vec![SymbolicKeyword {
+                    name: "expand".into(),
+                    arguments: vec![],
+                }],
+                hide_lhs: false,
+                hide_keywords: false,
+            }),
+        );
+        only
+    })
+    .unwrap();
+    assert!(!simple_symbolic.contains("hide_lhs"));
+    assert!(!simple_symbolic.contains("hide_keywords"));
+}
+
+#[test]
+fn round_trips_program_blocks_and_all_program_steps() {
+    use mathcrab_core::{ConditionalBranch, ConditionalBranchKind, ProgramStep};
+
+    let condition = Expr::Compare {
+        op: CompareOp::Gt,
+        lhs: Box::new(Expr::Ident("n".into())),
+        rhs: Box::new(Expr::Number(0.0)),
+    };
+    let program = Expr::Program(vec![
+        ProgramStep::LocalAssign {
+            target: Expr::Ident("s".into()),
+            expr: Expr::Number(0.0),
+        },
+        ProgramStep::LocalAssign {
+            target: Expr::Index {
+                target: Box::new(Expr::Ident("v".into())),
+                indices: vec![Expr::Number(0.0)],
+            },
+            expr: Expr::Ident("s".into()),
+        },
+        ProgramStep::If {
+            condition: condition.clone(),
+            then_body: vec![ProgramStep::LocalAssign {
+                target: Expr::Ident("s".into()),
+                expr: Expr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::Ident("s".into())),
+                    rhs: Box::new(Expr::Number(1.0)),
+                },
+            }],
+            branches: vec![
+                ConditionalBranch {
+                    kind: ConditionalBranchKind::ElseIf,
+                    condition: Expr::Compare {
+                        op: CompareOp::Eq,
+                        lhs: Box::new(Expr::Ident("n".into())),
+                        rhs: Box::new(Expr::Number(0.0)),
+                    },
+                    body: vec![ProgramStep::Break],
+                },
+                ConditionalBranch {
+                    kind: ConditionalBranchKind::AlsoIf,
+                    condition: Expr::Bool(true),
+                    body: vec![ProgramStep::Continue],
+                },
+            ],
+            else_body: Some(vec![ProgramStep::Return(Expr::Ident("s".into()))]),
+        },
+        ProgramStep::For {
+            var: "i".into(),
+            iterable: Expr::Range {
+                start: Box::new(Expr::Number(0.0)),
+                next: None,
+                end: Box::new(Expr::Number(5.0)),
+            },
+            body: vec![
+                ProgramStep::Expr(Expr::Ident("i".into())),
+                ProgramStep::Continue,
+            ],
+        },
+        ProgramStep::While {
+            condition: condition.clone(),
+            body: vec![
+                ProgramStep::LocalAssign {
+                    target: Expr::Ident("n".into()),
+                    expr: Expr::Binary {
+                        op: BinOp::Sub,
+                        lhs: Box::new(Expr::Ident("n".into())),
+                        rhs: Box::new(Expr::Number(1.0)),
+                    },
+                },
+                ProgramStep::Break,
+            ],
+        },
+        ProgramStep::Try {
+            body: vec![ProgramStep::Return(Expr::Ident("s".into()))],
+            on_error: vec![ProgramStep::Expr(Expr::String("failed".into()))],
+        },
+        ProgramStep::Break,
+        ProgramStep::Continue,
+        ProgramStep::Return(Expr::Ident("s".into())),
+        ProgramStep::Expr(Expr::Call {
+            name: "sin".into(),
+            args: vec![Expr::Number(1.0)],
+        }),
+    ]);
+    let mut worksheet = Worksheet::new("programs");
+    worksheet.add(
+        Position::default(),
+        RegionKind::Math(Statement::DefineFunction {
+            name: "f".into(),
+            params: vec!["n".into()],
+            body: program,
+        }),
+    );
+    worksheet.add(
+        Position { x: 1.0, y: 2.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Program(vec![]))),
+    );
+    let canonical = assert_canonical_round_trip(&worksheet);
+    for kind in [
+        "program",
+        "local_assign",
+        "if",
+        "else_if",
+        "also_if",
+        "for",
+        "while",
+        "try",
+        "break",
+        "continue",
+        "return",
+        "expr",
+    ] {
+        assert!(
+            canonical.contains(&format!("\"kind\": \"{kind}\"")),
+            "canonical output should contain {kind}: {canonical}"
+        );
+    }
+    assert!(canonical.contains("\"else_body\""));
+    assert!(canonical.contains("\"steps\": []"));
+}
+
+fn math_doc_with_statement(statement: Value) -> Value {
+    let mut doc = minimal_doc();
+    doc["regions"] = json!([{
+        "id": 0,
+        "page": 0,
+        "position": {"x": 0.0, "y": 0.0},
+        "kind": "math",
+        "statement": statement
+    }]);
+    doc
+}
+
+fn math_doc_with_expr(expr: Value) -> Value {
+    math_doc_with_statement(json!({"kind": "evaluate", "expr": expr}))
+}
+
+#[test]
+fn rejects_malformed_calculus_symbolic_and_program_ast_nodes() {
+    // Global definition field validation.
+    let mut doc = math_doc_with_statement(json!({
+        "kind": "global_define",
+        "name": "bad-name",
+        "expr": {"kind": "number", "value": 1.0}
+    }));
+    expect_validation_path(parse_value(&doc).unwrap_err(), "regions[0].statement.name");
+    doc = math_doc_with_statement(json!({
+        "kind": "global_define",
+        "name": "g",
+        "expr": {"kind": "number", "value": 1.0},
+        "extra": true
+    }));
+    expect_validation_path(parse_value(&doc).unwrap_err(), "regions[0].statement.extra");
+
+    // Symbolic evaluation and keyword stack validation.
+    let doc = math_doc_with_statement(json!({
+        "kind": "symbolic_eval",
+        "expr": {"kind": "ident", "name": "x"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.keywords",
+    );
+    let doc = math_doc_with_statement(json!({
+        "kind": "symbolic_eval",
+        "expr": {"kind": "ident", "name": "x"},
+        "keywords": "expand"
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.keywords",
+    );
+    let doc = math_doc_with_statement(json!({
+        "kind": "symbolic_eval",
+        "expr": {"kind": "ident", "name": "x"},
+        "keywords": [{"name": "bad name", "arguments": []}]
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.keywords[0].name",
+    );
+    let doc = math_doc_with_statement(json!({
+        "kind": "symbolic_eval",
+        "expr": {"kind": "ident", "name": "x"},
+        "keywords": [{"name": "expand"}]
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.keywords[0].arguments",
+    );
+    let doc = math_doc_with_statement(json!({
+        "kind": "symbolic_eval",
+        "expr": {"kind": "ident", "name": "x"},
+        "keywords": [],
+        "hide_lhs": "yes"
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.hide_lhs",
+    );
+
+    // Derivative and partial derivative validation.
+    let doc = math_doc_with_expr(json!({
+        "kind": "derivative",
+        "var": "",
+        "body": {"kind": "ident", "name": "x"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.var",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "derivative",
+        "var": "x",
+        "order": {"kind": "number", "value": 1.0}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.body",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "partial_derivative",
+        "var": "x",
+        "order": 2,
+        "body": {"kind": "ident", "name": "x"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.order",
+    );
+
+    // Integral algorithm validation.
+    let doc = math_doc_with_expr(json!({
+        "kind": "integral",
+        "var": "x",
+        "lower": {"kind": "number", "value": 0.0},
+        "upper": {"kind": "number", "value": 1.0},
+        "body": {"kind": "ident", "name": "x"},
+        "algorithm": "simpson"
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.algorithm",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "integral",
+        "var": "x",
+        "lower": {"kind": "number", "value": 0.0},
+        "upper": {"kind": "number", "value": 1.0},
+        "body": {"kind": "ident", "name": "x"},
+        "algorithm": 3
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.algorithm",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "integral",
+        "var": "x",
+        "upper": {"kind": "number", "value": 1.0},
+        "body": {"kind": "ident", "name": "x"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.lower",
+    );
+
+    // Summation / product iteration bounds validation.
+    let doc = math_doc_with_expr(json!({
+        "kind": "summation",
+        "var": "i",
+        "bounds": {"kind": "weird", "lower": 1.0},
+        "body": {"kind": "ident", "name": "i"}
+    }));
+    expect_unsupported_feature(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.bounds.kind",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "summation",
+        "var": "i",
+        "bounds": {"kind": "bounds", "lower": {"kind": "number", "value": 1.0}},
+        "body": {"kind": "ident", "name": "i"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.bounds.upper",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "product",
+        "var": "i",
+        "bounds": {"kind": "range", "expr": {"kind": "ident", "name": "r"}}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.body",
+    );
+
+    // Gradient validation.
+    let doc = math_doc_with_expr(json!({
+        "kind": "gradient",
+        "vars": [],
+        "body": {"kind": "ident", "name": "f"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.vars",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "gradient",
+        "vars": ["x", "bad-y"],
+        "body": {"kind": "ident", "name": "f"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.vars[1]",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "gradient",
+        "vars": "x",
+        "body": {"kind": "ident", "name": "f"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.vars",
+    );
+
+    // Limit direction and required fields.
+    let doc = math_doc_with_expr(json!({
+        "kind": "limit",
+        "var": "x",
+        "target": {"kind": "number", "value": 0.0},
+        "direction": "both",
+        "body": {"kind": "ident", "name": "x"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.direction",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "limit",
+        "var": "x",
+        "target": {"kind": "number", "value": 0.0},
+        "direction": false,
+        "body": {"kind": "ident", "name": "x"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.direction",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "limit",
+        "var": "x",
+        "body": {"kind": "ident", "name": "x"}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.target",
+    );
+
+    // Program step shapes, tags and assignment-target validation.
+    let doc = math_doc_with_expr(json!({
+        "kind": "program",
+        "steps": {}
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.steps",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "program",
+        "steps": [{"kind": "loop"}]
+    }));
+    expect_unsupported_feature(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.steps[0].kind",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "program",
+        "steps": [{
+            "kind": "local_assign",
+            "target": {"kind": "number", "value": 1.0},
+            "expr": {"kind": "number", "value": 2.0}
+        }]
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.steps[0].target",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "program",
+        "steps": [{
+            "kind": "if",
+            "condition": {"kind": "bool", "value": true},
+            "then_body": [],
+            "branches": [{
+                "kind": "otherwise",
+                "condition": {"kind": "bool", "value": true},
+                "body": []
+            }]
+        }]
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.steps[0].branches[0].kind",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "program",
+        "steps": [{
+            "kind": "if",
+            "then_body": [],
+            "branches": []
+        }]
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.steps[0].condition",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "program",
+        "steps": [{
+            "kind": "for",
+            "var": "1bad",
+            "iterable": {"kind": "ident", "name": "r"},
+            "body": []
+        }]
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.steps[0].var",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "program",
+        "steps": [{
+            "kind": "try",
+            "body": []
+        }]
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.steps[0].on_error",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "program",
+        "steps": [{"kind": "break", "extra": true}]
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.steps[0].extra",
+    );
+    let doc = math_doc_with_expr(json!({
+        "kind": "program",
+        "steps": [{"kind": "return"}]
+    }));
+    expect_validation_path(
+        parse_value(&doc).unwrap_err(),
+        "regions[0].statement.expr.steps[0].expr",
+    );
+
+    // Canonical writer fails closed on malformed manually constructed ASTs.
+    let mut worksheet = Worksheet::new("bad program");
+    worksheet.add(
+        Position::default(),
+        RegionKind::Math(Statement::Evaluate(Expr::Program(vec![
+            mathcrab_core::ProgramStep::LocalAssign {
+                target: Expr::Number(1.0),
+                expr: Expr::Number(2.0),
+            },
+        ]))),
+    );
+    match to_mcrab_string(&worksheet).unwrap_err() {
+        McrabError::Validation { path, .. } => {
+            assert_eq!(path, "regions[0].statement.expr.steps[0].target");
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+
+    let mut worksheet = Worksheet::new("bad gradient");
+    worksheet.add(
+        Position::default(),
+        RegionKind::Math(Statement::Evaluate(Expr::Gradient {
+            vars: vec![],
+            body: Box::new(Expr::Ident("f".into())),
+        })),
+    );
+    match to_mcrab_string(&worksheet).unwrap_err() {
+        McrabError::Validation { path, .. } => {
+            assert_eq!(path, "regions[0].statement.expr.vars");
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+
+    let mut worksheet = Worksheet::new("bad keyword");
+    worksheet.add(
+        Position::default(),
+        RegionKind::Math(Statement::SymbolicEval {
+            expr: Expr::Ident("x".into()),
+            keywords: vec![mathcrab_core::SymbolicKeyword {
+                name: "bad keyword".into(),
+                arguments: vec![],
+            }],
+            hide_lhs: false,
+            hide_keywords: false,
+        }),
+    );
+    match to_mcrab_string(&worksheet).unwrap_err() {
+        McrabError::Validation { path, .. } => {
+            assert_eq!(path, "regions[0].statement.keywords[0].name");
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+}
