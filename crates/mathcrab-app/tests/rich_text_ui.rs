@@ -591,6 +591,25 @@ fn hyperlink_dialog_find_replace_panel_and_replace_all_undo() {
         "alpha"
     );
 
+    // Ctrl+K with the caret at the link edge edits the existing link in place
+    // instead of inserting a duplicate hyperlink.
+    harness.key_press_modifiers(command_mods, egui::Key::K);
+    harness.run();
+    harness.get_by_label("Update").click();
+    harness.run();
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    assert_eq!(document.paragraphs[0].plain_text(), "alpha docs and ");
+    let InlineNode::Hyperlink { url, runs } = &document.paragraphs[0].inlines[0] else {
+        panic!("hyperlink expected: {:?}", document.paragraphs[0].inlines);
+    };
+    assert_eq!(url, "https://mathcrab.example/start");
+    assert_eq!(
+        runs.iter().map(|run| run.text.as_str()).collect::<String>(),
+        "alpha"
+    );
+
     // PDF export includes clickable link annotations.
     let pdf_path = dir.join("links.pdf");
     assert!(
