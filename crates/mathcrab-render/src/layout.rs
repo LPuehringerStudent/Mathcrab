@@ -541,6 +541,16 @@ fn layout_identifier(
     } else {
         TextRole::Variable
     };
+    if let Some((base, suffix)) = name.split_once('_')
+        && !base.is_empty()
+        && !suffix.is_empty()
+    {
+        let text_style = TextStyle::for_role(role, style.italic_identifiers);
+        let base_box = text_box(base.to_string(), style.font_size, text_style, shaper, None);
+        let script_size = style.font_size * style.script_scale;
+        let script_box = text_box(suffix.to_string(), script_size, text_style, shaper, None);
+        return layout_subscript(base_box, script_box, style);
+    }
     text_box(
         name.to_string(),
         style.font_size,

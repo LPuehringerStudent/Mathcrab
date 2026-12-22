@@ -1394,6 +1394,19 @@ fn empty_solve_block_band_placeholders_do_not_error_or_persist_as_demo_math() {
     let point = solve_band_blank_point(&harness, block_id, SolveBlockRole::Guess);
     click_canvas_at(&mut harness, point);
     assert!(harness.state().editing_region().is_some());
+    {
+        let RegionKind::SolveBlock(block) = &harness
+            .state()
+            .document()
+            .worksheet
+            .region(block_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("solve block expected");
+        };
+        assert_eq!(block.children.len(), 1);
+    }
     harness.key_press(egui::Key::Escape);
     harness.run();
     assert_eq!(harness.state().editing_region(), None);
@@ -1408,7 +1421,11 @@ fn empty_solve_block_band_placeholders_do_not_error_or_persist_as_demo_math() {
         else {
             panic!("solve block expected");
         };
-        assert_eq!(block.children.len(), 1);
+        assert_eq!(
+            block.children.len(),
+            0,
+            "Esc prunes the empty newly created placeholder child"
+        );
     }
     assert!(matches!(
         &harness

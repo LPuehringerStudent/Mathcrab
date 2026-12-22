@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- P1/P2 Mathcad Prime 12 UX overhaul: blank-canvas math shortcuts now create
+  and focus a math region (`Ctrl+M` 1×1 matrix, `Ctrl+\` nth root,
+  `Ctrl+Shift+I` integral, `Ctrl+Shift+4` summation, `Ctrl+.` symbolic arrow),
+  plus Prime-remapped shortcuts (`Ctrl+T` text box, `Ctrl+Shift+T` text block,
+  `Ctrl+4` polar plot, `Ctrl+6` input table, `Ctrl+7` solve block,
+  `Ctrl+Shift+A` collapsible area, `Ctrl+Shift+P` π in math / Page Setup
+  outside, `Ctrl+Alt+E` export all pages, `Ctrl+Shift+N` new tab, `F2` All
+  Functions, `F9` recalculate, `Ctrl+Minus` subscript, `Ctrl+Shift+Z` ∞ in
+  math edit with `Ctrl+Y` redo).
+- `Ctrl+A` region selection plus region clipboard copy/cut/paste
+  (`Ctrl+C`/`Ctrl+X`/`Ctrl+V`) with fresh nested ids, page clamping and a
+  single undoable structural transaction.
+- `None` unit-system option in the Math `Units` and Calculation `Unit System`
+  menus, persisted with the worksheet.
+- Symbolic evaluation now seeds upstream worksheet scalar definitions and
+  expands user-defined function calls; choosing a symbolic keyword from the
+  palette makes the next typed token its argument (for example `parfrac(x)`).
 - Direct `.mcdx` open in the desktop app (`File → Open`, CLI argument and
   drag-and-drop) as an unsaved worksheet with a non-blocking conversion-warning
   banner, full `math50`/`worksheet50` import coverage (calculus, programming,
@@ -90,6 +107,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recalculation, undo/redo and vector PDF control-card export.
 
 ### Changed
+- Ribbon now uses a fixed-height grouped strip with section footers across all
+  nine tabs and compact typography so every control stays visible at 1280px
+  and 1440px without moving the worksheet when switching tabs.
+- Canvas pointer gestures follow Prime: plain primary drag on page space starts
+  a rubber-band marquee selection, while middle-button drag or Space + primary
+  drag pans; selection clears after Enter commits and advances, and newly
+  created empty math regions are pruned on Esc or click-away.
+- Failing evaluations show a compact single-line error clipped to the region
+  with a red region outline, keep the trailing `=` visible after commit, include
+  the full error on hover and in the accessible description, and clear stale
+  status notices when error navigation jumps to a failing region.
 - Numeric comparisons now follow Mathcad's default `5e-13` fuzzy equality and
   ordering band; pure imaginary values order by imaginary part, mixed complex
   ordering remains an error, and strings use ordinal ordering.
@@ -108,6 +136,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- Solve Block PDF export draws the container bands once and renders nested
+  guess/constraint/solver math regions exactly once from the worksheet display
+  list, removing duplicated child equations.
+- Symbolic evaluation results now respect upstream worksheet definitions and
+  function expansion, and identifier `_` suffixes render as true subscripts in
+  the structural editor and layout engine.
 - P0 container, placeholder and program-navigation blockers:
   - Incomplete structured math expressions now keep their full 2D tree and
     placeholder slots across commit/Esc/click-away/re-open and undo/redo
