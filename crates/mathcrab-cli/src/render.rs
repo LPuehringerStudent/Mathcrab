@@ -12,17 +12,13 @@ pub(crate) fn render_successes_text(report: &EvalReport) -> String {
     for success in &report.successes {
         match &success.location {
             Location::Line { input, .. } => {
-                let _ = writeln!(
-                    out,
-                    "{input:<40} → {}",
-                    report.format_result(&success.value)
-                );
+                let _ = writeln!(out, "{input:<40} → {}", report.format_success(success));
             }
             Location::Region { id, x, y } => {
                 let _ = writeln!(
                     out,
                     "region {id} ({x}, {y}) → {}",
-                    report.format_result(&success.value)
+                    report.format_success(success)
                 );
             }
         }
@@ -192,7 +188,10 @@ fn push_success_json(out: &mut String, success: &Success, options: &mathcrab_cor
     out.push_str(",\"dimension\":");
     push_json_string(out, &dimension);
     out.push_str(",\"display\":");
-    let display = mathcrab_core::format_value(&success.value, options);
+    let display = success
+        .display
+        .clone()
+        .unwrap_or_else(|| mathcrab_core::format_value(&success.value, options));
     push_json_string(out, &display);
     out.push('}');
 }
