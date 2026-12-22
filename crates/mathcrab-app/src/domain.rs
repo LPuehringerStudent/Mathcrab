@@ -554,6 +554,8 @@ impl RegionDisplay {
                 let kind_name = match plot.plot.kind {
                     PlotKind::Xy => "XY plot",
                     PlotKind::Polar => "Polar plot",
+                    PlotKind::Contour => "Contour plot",
+                    PlotKind::Plot3D => "3D plot",
                 };
                 if let Some(error) = &render.error {
                     format!("{kind_name} region {}: error: {error}", self.id)
@@ -569,6 +571,10 @@ impl RegionDisplay {
                                 .filter(|expression| !expression.trim().is_empty()),
                             PlotKind::Polar => trace
                                 .r_expr
+                                .as_deref()
+                                .filter(|expression| !expression.trim().is_empty()),
+                            PlotKind::Contour | PlotKind::Plot3D => trace
+                                .data_expr
                                 .as_deref()
                                 .filter(|expression| !expression.trim().is_empty()),
                         })
@@ -598,6 +604,10 @@ impl RegionDisplay {
                         .is_some_and(|expression| !expression.trim().is_empty()),
                     PlotKind::Polar => trace
                         .r_expr
+                        .as_deref()
+                        .is_some_and(|expression| !expression.trim().is_empty()),
+                    PlotKind::Contour | PlotKind::Plot3D => trace
+                        .data_expr
                         .as_deref()
                         .is_some_and(|expression| !expression.trim().is_empty()),
                 }) {
