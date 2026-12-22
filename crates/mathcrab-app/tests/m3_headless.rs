@@ -188,7 +188,7 @@ fn parse_invalid_upstream_marks_dependent_stale_and_errors_attach_to_regions() {
     // Evaluation error attaches to the edited region only and renders text.
     harness.key_press(egui::Key::Escape);
     harness.run();
-    edit_region(&mut harness, "Math region 1:", "F / 0");
+    edit_region(&mut harness, "Math region 1:", "F / 0 =");
     assert_eq!(region_state(&harness, 0), RegionState::Ok);
     assert_eq!(region_state(&harness, 1), RegionState::Error);
     assert_eq!(region_state(&harness, 2), RegionState::Ok);

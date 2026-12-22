@@ -493,7 +493,7 @@ fn collapsible_area_contains_typed_and_dragged_regions_and_collapses_cleanly() {
     let downstream_id = app
         .create_region(RegionTool::Math, 0, Position { x: 72.0, y: 360.0 })
         .unwrap();
-    app.editor_mut().insert_text("a*10");
+    app.editor_mut().insert_text("a*10 =");
     app.refresh_sheet();
     let mut harness = build_harness(app);
     harness.run();

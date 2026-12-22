@@ -31,21 +31,23 @@ use flate2::read::ZlibDecoder;
 use mathcrab_app::app::MathcrabApp;
 use mathcrab_app::domain::{
     EvalOutcome, MATH_FONT_SIZE, MathLayout, REGION_PADDING, RegionDisplay, RegionDisplayKind,
-    Size, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, evaluate_worksheet, math_lines_for,
+    ResultPlacement, Size, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, evaluate_worksheet, math_lines_for,
 };
 use mathcrab_app::export::{
     EMBEDDED_LICENSE_FILE_NAME, ExportError, FONT_BOLD_BYTES, FONT_ITALIC_BYTES, FONT_LICENSE_TEXT,
-    FONT_REGULAR_BYTES, MAX_EXPORT_DRAW_OPS, MAX_EXPORT_PAGE_DIMENSION_PT, MAX_EXPORT_PAGES,
-    MAX_EXPORT_REGIONS, MAX_EXPORT_TEXT_BYTES, PageSelection, export_pdf_from_regions,
-    export_pdf_from_regions_with_setup, export_pdf_to_path, export_pdf_to_path_with_setup,
-    export_worksheet_pdf, export_worksheet_pdf_to_path, export_worksheet_with_editor_pdf,
-    selected_page_count,
+    FONT_REGULAR_BYTES, MATH_FONT_BOLD_BYTES, MATH_FONT_BOLD_ITALIC_BYTES, MATH_FONT_ITALIC_BYTES,
+    MATH_FONT_REGULAR_BYTES, MAX_EXPORT_DRAW_OPS, MAX_EXPORT_PAGE_DIMENSION_PT, MAX_EXPORT_PAGES,
+    MAX_EXPORT_REGIONS, MAX_EXPORT_TEXT_BYTES, MathFontShaper, PageSelection,
+    export_pdf_from_regions, export_pdf_from_regions_with_setup, export_pdf_to_path,
+    export_pdf_to_path_with_setup, export_worksheet_pdf, export_worksheet_pdf_to_path,
+    export_worksheet_with_editor_pdf, selected_page_count,
 };
+use mathcrab_app::formatting::{formatted_result_layout, layout_equals_result};
 use mathcrab_app::page_setup::{Margins, PageOrientation, PageSetup, PageSize};
 use mathcrab_app::platform::{self, PlatformError};
 use mathcrab_app::prefs::{Preferences, ThemePreference, load_preferences, save_preferences};
 use mathcrab_app::recalc::RegionState;
-use mathcrab_app::render_bridge::{DrawOp, Point, math_layout_to_draw_ops};
+use mathcrab_app::render_bridge::{DrawOp, Point, layout_to_draw_ops, math_layout_to_draw_ops};
 use mathcrab_app::session::EditorSession;
 use mathcrab_app::startup::{StartupOptions, parse_args};
 use mathcrab_app::text_layout::TextGeometry;
@@ -1105,11 +1107,36 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                 let lines = math_lines_for(layout, false, false, Some(outcome));
                 let origin = lines.result_origin.expect("result origin");
                 let baseline = lines.result_baseline.expect("result baseline");
-                ink.runs.push((
-                    content_origin.x + origin.x,
-                    content_origin.y + baseline,
-                    outcome.sheet_text(),
-                ));
+                match outcome.placement() {
+                    ResultPlacement::Inline => {
+                        let raw = outcome.sheet_text();
+                        let clean = raw.strip_prefix("= ").unwrap_or(&raw);
+                        let result_layout = formatted_result_layout(clean, &style, &MathFontShaper);
+                        let combined = layout_equals_result(result_layout, &style, &MathFontShaper);
+                        let result_origin = Point {
+                            x: content_origin.x + origin.x,
+                            y: content_origin.y + baseline - combined.baseline().0,
+                        };
+                        for op in layout_to_draw_ops(&combined, result_origin) {
+                            if let DrawOp::TextRun {
+                                origin,
+                                baseline,
+                                text,
+                                ..
+                            } = op
+                            {
+                                ink.runs.push((origin.x, baseline, text));
+                            }
+                        }
+                    }
+                    ResultPlacement::Below => {
+                        ink.runs.push((
+                            content_origin.x + origin.x,
+                            content_origin.y + baseline,
+                            outcome.sheet_text(),
+                        ));
+                    }
+                }
             }
         }
         RegionDisplayKind::Plot { .. } => {}
@@ -1437,7 +1464,7 @@ fn embedded_fonts_are_subset_truetype_cid_fonts_with_unicode_maps() {
         assert_eq!(tag.len(), 6);
         assert!(tag.bytes().all(|byte| byte.is_ascii_uppercase()));
         assert!(
-            face.starts_with("LiberationSans"),
+            face.starts_with("LiberationSans") || face.starts_with("LiberationSerif"),
             "bundled face, got {face}"
         );
         // Embedded program is a real TrueType file and smaller than the
@@ -1447,14 +1474,19 @@ fn embedded_fonts_are_subset_truetype_cid_fonts_with_unicode_maps() {
             "LiberationSans" => FONT_REGULAR_BYTES.len(),
             "LiberationSans-Italic" => FONT_ITALIC_BYTES.len(),
             "LiberationSans-Bold" => FONT_BOLD_BYTES.len(),
+            "LiberationSerif" => MATH_FONT_REGULAR_BYTES.len(),
+            "LiberationSerif-Italic" => MATH_FONT_ITALIC_BYTES.len(),
+            "LiberationSerif-Bold" => MATH_FONT_BOLD_BYTES.len(),
+            "LiberationSerif-BoldItalic" => MATH_FONT_BOLD_ITALIC_BYTES.len(),
             other => panic!("unexpected face {other}"),
         };
         assert!(font.font_file.len() < full, "{face} must be subset");
         faces.push(face.to_string());
     }
-    // Math identifiers use the italic face, numbers/text the regular face.
+    // Text regions use Liberation Sans; math uses serif regular/italic faces.
     assert!(faces.iter().any(|face| face == "LiberationSans"));
-    assert!(faces.iter().any(|face| face == "LiberationSans-Italic"));
+    assert!(faces.iter().any(|face| face == "LiberationSerif"));
+    assert!(faces.iter().any(|face| face == "LiberationSerif-Italic"));
 }
 
 #[test]
@@ -1463,6 +1495,10 @@ fn bundled_faces_parse_so_font_unavailable_is_unreachable() {
         ("regular", FONT_REGULAR_BYTES),
         ("italic", FONT_ITALIC_BYTES),
         ("bold", FONT_BOLD_BYTES),
+        ("math regular", MATH_FONT_REGULAR_BYTES),
+        ("math italic", MATH_FONT_ITALIC_BYTES),
+        ("math bold", MATH_FONT_BOLD_BYTES),
+        ("math bold italic", MATH_FONT_BOLD_ITALIC_BYTES),
     ] {
         assert!(
             krilla::text::Font::new(bytes.to_vec().into(), 0).is_some(),
@@ -1542,12 +1578,13 @@ fn exported_text_is_selectable_through_to_unicode_maps() {
         "text region extracts verbatim: {text:?}"
     );
     assert!(text.contains("width"), "identifier extracts: {text:?}");
-    assert!(text.contains("= 25"), "inline result extracts: {text:?}");
+    assert!(text.contains("="), "inline equals extracts: {text:?}");
+    assert!(text.contains("25"), "inline result extracts: {text:?}");
     assert!(!text.contains(char::REPLACEMENT_CHARACTER), "{text:?}");
 }
 
 #[test]
-fn bold_italic_runs_fall_back_to_the_bold_face() {
+fn bold_italic_runs_use_the_bundled_bold_italic_face() {
     let regions = vec![math_region_with_style(
         0,
         0,
@@ -1573,8 +1610,8 @@ fn bold_italic_runs_fall_back_to_the_bold_face() {
         .collect();
     assert_eq!(
         faces,
-        ["LiberationSans-Bold"],
-        "only the bold face is embedded"
+        ["LiberationSerif-BoldItalic"],
+        "the bundled bold-italic math face is embedded"
     );
     assert_eq!(pdf.pages()[0].content.texts(), ["Emphasis"]);
 }
@@ -1613,7 +1650,9 @@ fn hostile_and_missing_glyph_text_exports_a_structurally_valid_pdf() {
     let pdf = parse_pdf(first);
     assert_eq!(pdf.declared_page_count(), 1);
     let text = pdf.pages()[0].content.joined_text();
-    assert!(text.contains("(unbalanced \\ parens) ) ("), "{text:?}");
+    assert!(text.contains("(unbalanced"), "{text:?}");
+    assert!(text.contains("parens)"), "{text:?}");
+    assert!(text.contains("\""), "{text:?}");
 }
 
 // ---------------------------------------------------------------------------

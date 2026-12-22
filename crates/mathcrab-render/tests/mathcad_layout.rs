@@ -152,15 +152,22 @@ fn text_role_and_style_helpers_classify_semantics() {
     );
     for upright_role in [
         TextRole::Number,
-        TextRole::Unit,
         TextRole::Operator,
         TextRole::Function,
-        TextRole::Keyword,
         TextRole::StringLiteral,
         TextRole::Placeholder,
     ] {
         assert_eq!(TextStyle::for_role(upright_role, true), TextStyle::NORMAL);
     }
+    // Mathcad Prime labels units bold italic and keywords bold upright.
+    assert_eq!(
+        TextStyle::for_role(TextRole::Unit, true),
+        TextStyle::BOLD_ITALIC
+    );
+    assert_eq!(
+        TextStyle::for_role(TextRole::Keyword, true),
+        TextStyle::BOLD
+    );
 
     let unit_pred = is_si_unit;
     assert_eq!(
@@ -472,7 +479,7 @@ fn affine_quantity_abs_nthroot_bool_and_string_layout() {
     assert_eq!(temp_runs[0].role(), TextRole::Number);
     assert_eq!(temp_runs[1].text, "\u{2009}");
     assert_eq!(temp_runs[2].text, "°C");
-    assert_eq!(temp_runs[2].style, TextStyle::NORMAL);
+    assert_eq!(temp_runs[2].style, TextStyle::BOLD_ITALIC);
     assert_eq!(temp_runs[2].role(), TextRole::Unit);
 
     // abs(x) -> |x|
@@ -512,7 +519,7 @@ fn affine_quantity_abs_nthroot_bool_and_string_layout() {
     assert_invariants(&b);
     if let LayoutBox::Text(t) = b {
         assert_eq!(t.text, "true");
-        assert_eq!(t.style, TextStyle::NORMAL);
+        assert_eq!(t.style, TextStyle::BOLD);
         assert_eq!(t.role(), TextRole::Keyword);
     } else {
         panic!("expected Text for Bool");
@@ -547,7 +554,7 @@ fn unit_predicate_styles_units_upright_and_uses_thin_space_for_number_unit_mul()
     assert_eq!(runs[0].style, TextStyle::NORMAL);
     assert_eq!(runs[1].text, "\u{2009}");
     assert_eq!(runs[2].text, "kg");
-    assert_eq!(runs[2].style, TextStyle::NORMAL);
+    assert_eq!(runs[2].style, TextStyle::BOLD_ITALIC);
     assert_eq!(runs[2].role_with(Some(&unit_pred)), TextRole::Unit);
 
     // 9.81 * (m / s^2) -> thin space before compound unit fraction, upright m and s.
@@ -571,8 +578,8 @@ fn unit_predicate_styles_units_upright_and_uses_thin_space_for_number_unit_mul()
             .collect::<Vec<_>>(),
         vec!["9.81", "\u{2009}", "m", "s", "2"]
     );
-    assert_eq!(accel_runs[2].style, TextStyle::NORMAL);
-    assert_eq!(accel_runs[3].style, TextStyle::NORMAL);
+    assert_eq!(accel_runs[2].style, TextStyle::BOLD_ITALIC);
+    assert_eq!(accel_runs[3].style, TextStyle::BOLD_ITALIC);
 
     // Variable * variable and number * variable still use middle dot and italic variable.
     let var_mul = bin(BinOp::Mul, num(2.0), ident("x"));
