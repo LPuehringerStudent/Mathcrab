@@ -515,7 +515,8 @@ shadows the function from that point on.
 
 **Arrays and indexing**
 
-- Vector literal syntax (WP-10): `[a, b, c]`; Matrix literal `[a, b; c, d]`
+- Vector literal syntax (WP-10): `[a, b, c]` (a column, as in Mathcad); a
+  one-row matrix is `[a, b, c;]`; Matrix literal `[a, b; c, d]`
   with `;` separating rows and each row having equal column count. Elements are
   evaluated eagerly; matrices/vectors may contain numbers, quantities, bools or
   strings, but not nested arrays, ranges, functions, errors or undefined (type

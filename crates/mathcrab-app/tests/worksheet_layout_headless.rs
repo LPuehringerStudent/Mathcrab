@@ -115,16 +115,17 @@ fn a_leading_quote_starts_a_text_region() {
     harness.run();
     harness.event(egui::Event::Text("Notes".into()));
     harness.run();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     let regions = harness.state().document().worksheet.regions().to_vec();
     assert_eq!(regions.len(), 1);
-    match &regions[0].kind {
-        RegionKind::Text(_) => {}
-        other => panic!("expected a text region, got {other:?}"),
-    }
-    assert_eq!(harness.state().editor().active_source(), Some("Notes"));
+    // Prime text regions are rich text, so inline math can be added later.
+    assert!(matches!(regions[0].kind, RegionKind::RichText(_)));
     match &harness.state().sheet().regions[0].kind {
-        RegionDisplayKind::Text { text, .. } => assert_eq!(text, "Notes"),
-        other => panic!("expected a text region, got {other:?}"),
+        RegionDisplayKind::RichText { document, .. } => {
+            assert_eq!(document.plain_text(), "Notes");
+        }
+        other => panic!("expected a rich text region, got {other:?}"),
     }
 }
 
