@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mathcrab_core::{Expr, Statement, lookup_unit_info};
+use mathcrab_core::{Expr, Statement, function_doc, lookup_unit_info};
 
 /// Stable identifier for a worksheet region.
 pub type RegionId = u64;
@@ -313,12 +313,29 @@ fn merge_statement_symbols(region: RegionId, statements: &[Statement]) -> Statem
 pub fn is_builtin_constant_or_unit(name: &str) -> bool {
     matches!(
         name,
-        "pi" | "π" | "e" | "i" | "j" | "∞" | "infinity" | "ORIGIN" | "TOL" | "CTOL"
+        "pi" | "π"
+            | "e"
+            | "i"
+            | "j"
+            | "γ"
+            | "Catalan"
+            | "∞"
+            | "infinity"
+            | "ORIGIN"
+            | "TOL"
+            | "CTOL"
+            | "ℤ"
+            | "ℝ"
+            | "ℚ"
+            | "ℂ"
     ) || lookup_unit_info(name).is_some()
 }
 
 /// True for builtin callable names when not shadowed by a user binding.
 pub fn is_builtin_function(name: &str) -> bool {
+    if function_doc(name).is_some() {
+        return true;
+    }
     let lowered = name.to_ascii_lowercase();
     matches!(
         lowered.as_str(),
@@ -406,9 +423,12 @@ fn is_resolved_builtin(reference: &SymbolRef) -> bool {
 impl DependencyIndex {
     /// Build the static dependency index from regions in reading order.
     ///
-    /// Each item is `(region_id, statement)`. Use `None` for text or empty
-    /// math regions; those still appear in [`Self::order`] so callers can keep
-    /// deterministic plans and reading-order positions.
+    /// Each item is `(region_id, statement)`. Inline embedded math from rich
+    /// text regions participates using its stable embedded id at its exact
+    /// paragraph/inline position (see
+    /// [`crate::recalc::RegionSpec::embedded_math`]). Use `None` for text or
+    /// empty math regions; those still appear in [`Self::order`] so callers
+    /// can keep deterministic plans and reading-order positions.
     pub fn build(regions: &[(RegionId, Option<Statement>)]) -> Self {
         let multi: Vec<(RegionId, Vec<Statement>)> = regions
             .iter()

@@ -128,7 +128,7 @@ pub fn default_bounds_map(worksheet: &Worksheet) -> BTreeMap<u64, DisplaySize> {
                 width: 120.0,
                 height: 24.0,
             },
-            RegionKind::Text(_) => DisplaySize {
+            RegionKind::Text(_) | RegionKind::RichText(_) => DisplaySize {
                 width: 160.0,
                 height: 24.0,
             },
