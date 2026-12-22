@@ -100,6 +100,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- `.mcrab` v0 now round-trips every math AST node, so worksheets containing
+  global definitions (`≡`), symbolic evaluation with keyword/modifier stacks
+  (`→`), calculus operators (`d/dx`, `∫`, `∑`, `∏`, `∇`, limits), and program
+  blocks save and reload cleanly while keeping existing canonical files
+  byte-identical. All new nodes are strictly field- and type-validated.
+- Default result formatting uses Mathcad Prime 12's `ResultFormat` defaults
+  (`General`, 3 decimal places, exponential threshold 3) for scalars and
+  matrix/vector cells: `735.75 N` stays fixed while `2207 J` displays as
+  `2.207 × 10³ J`. Matrix cells honor the active worksheet or per-region
+  `ResultFormat` precision instead of a legacy significant-digit setting.
+- Matrix and vector Fraction cells convert the exact stored value with
+  continued-fraction rational approximation instead of rounding to decimals
+  first, so `-2/3`, `-4/3`, and `1/6` display as `-2/3`, `-4/3`, and `1/6`
+  (and as mixed numbers when Mixed is enabled).
 - WP-40 math formatting and 2D result polish: Math Formatting results now use
   Mathcad Prime's shortest-decimal half-away-from-zero rounding and Unicode
   superscript scientific/engineering exponents (`12.35 × 10³`, `1.235 × 10⁴`);
