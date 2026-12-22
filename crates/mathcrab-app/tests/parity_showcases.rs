@@ -15,7 +15,7 @@ use mathcrab_app::domain::{
 use mathcrab_app::export::{PageSelection, export_worksheet_pdf_to_path};
 use mathcrab_app::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use mathcrab_app::recalc::{RegionEvaluation, full_recompute_with_settings};
-use mathcrab_core::{Statement, Value, format_value};
+use mathcrab_core::{Expr, Statement, Value, format_value};
 use mathcrab_document::{
     ExportContext, RegionKind, Worksheet, from_mcrab_str, to_mcrab_string,
     worksheet_to_html_with_context, worksheet_to_rtf_with_context,
@@ -486,6 +486,20 @@ fn ode_damped_oscillator_showcase_has_solvers_controls_plots_and_area() {
         .expect("collapsible derivation area");
     assert!(area.children.len() >= 6);
     assert!(!area.collapsed);
+    for name in ["omega_n", "k", "c_damp", "omega_d", "y0", "D"] {
+        assert!(
+            area.children.iter().any(|child| matches!(
+                &child.kind,
+                RegionKind::Math(Statement::Define { name: defined, .. })
+                    if defined == name
+            ) || matches!(
+                &child.kind,
+                RegionKind::Math(Statement::DefineFunction { name: defined, .. })
+                    if defined == name
+            )),
+            "collapsible derivation area should define {name}"
+        );
+    }
 
     let displays = evaluate_worksheet(&worksheet);
     let mut plot_kinds = Vec::new();
@@ -536,6 +550,29 @@ fn symbolic_algebra_showcase_uses_supported_keywords_and_matrix_eigenanalysis() 
             "unsupported keyword {forbidden} should not be used on main"
         );
     }
+    let explicit_args = worksheet
+        .regions()
+        .iter()
+        .find_map(|region| match &region.kind {
+            RegionKind::Math(Statement::SymbolicEval { keywords, .. }) => keywords
+                .iter()
+                .find(|keyword| keyword.name == "explicit")
+                .map(|keyword| keyword.arguments.clone()),
+            _ => None,
+        })
+        .expect("explicit keyword");
+    assert!(
+        matches!(explicit_args.as_slice(), [Expr::Ident(name)] if name == "a"),
+        "explicit should name the worksheet variable a, got {explicit_args:?}"
+    );
+    let layout = worksheet_displays(&worksheet, Margins::uniform(DEFAULT_MARGIN_PT)).layout;
+    let parfrac = layout.placement(7).expect("parfrac placement");
+    let float = layout.placement(8).expect("float placement");
+    let clearance = float.pos.y - (parfrac.pos.y + parfrac.bounds.height);
+    assert!(
+        clearance >= 16.0,
+        "pi -> float, 6 should breathe below parfrac, clearance={clearance}"
+    );
 
     let evaluations =
         full_recompute_with_settings(&region_specs(&worksheet, None), worksheet.calculation);
@@ -657,4 +694,40 @@ fn statistics_fit_showcase_has_table_distributions_fits_plots() {
         )),
         "baseline vector area expected"
     );
+
+    // Both 10-row vectors sit side-by-side with comfortable margins inside the
+    // collapsible area instead of stacking and overflowing its bottom border.
+    let layout = worksheet_displays(&worksheet, Margins::uniform(DEFAULT_MARGIN_PT)).layout;
+    let area = layout.areas.values().next().expect("baseline vector area");
+    let x_place = layout.placement(4).expect("x_mm placement");
+    let y_place = layout.placement(5).expect("y_kN placement");
+    assert_eq!(x_place.parent, Some(area.id));
+    assert_eq!(y_place.parent, Some(area.id));
+    assert!(
+        (x_place.pos.y - y_place.pos.y).abs() < 0.01,
+        "vectors should share a baseline row: {} vs {}",
+        x_place.pos.y,
+        y_place.pos.y
+    );
+    assert!(
+        y_place.pos.x >= x_place.pos.x + x_place.bounds.width + 8.0,
+        "y_kN should sit to the right of x_mm: x_mm right={}, y_kN left={}",
+        x_place.pos.x + x_place.bounds.width,
+        y_place.pos.x
+    );
+    let area_right = area.pos.x + area.width;
+    let area_bottom = area.pos.y + area.height;
+    for (label, placement) in [("x_mm", x_place), ("y_kN", y_place)] {
+        assert!(
+            placement.pos.x >= area.pos.x
+                && placement.pos.x + placement.bounds.width <= area_right - 8.0,
+            "{label} should fit horizontally inside the area"
+        );
+        assert!(
+            placement.pos.y + placement.bounds.height <= area_bottom - 8.0,
+            "{label} should leave bottom margin inside the area: bottom={}, area bottom={}",
+            placement.pos.y + placement.bounds.height,
+            area_bottom
+        );
+    }
 }
