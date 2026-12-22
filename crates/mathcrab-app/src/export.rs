@@ -1609,7 +1609,6 @@ fn draw_page_header_footer(
     page_width: f32,
     page_height: f32,
     margins: Margins,
-    content_offset: Point,
 ) -> Result<(), ExportError> {
     let margins = margins.sanitized_for(page_width, page_height);
     let field_context = crate::page_presentation::HeaderFooterContext::new(
@@ -1628,10 +1627,14 @@ fn draw_page_header_footer(
         crate::page_presentation::footer_items_for_page(header_footer, page_index),
         &field_context,
     );
-    let header_band = Rect::new(content_offset.x, content_offset.y, page_width, margins.top);
+    // Header/footer bands are page-local (independent of the printable-content
+    // margin offset used for regions): the header sits in the top margin and
+    // the footer in the bottom margin. `header_footer_text_origin` adds the
+    // left content margin itself.
+    let header_band = Rect::new(0.0, 0.0, page_width, margins.top);
     let footer_band = Rect::new(
-        content_offset.x,
-        content_offset.y + page_height - margins.bottom,
+        0.0,
+        page_height - margins.bottom,
         page_width,
         margins.bottom,
     );
@@ -1905,7 +1908,6 @@ pub fn export_pdf_with_presentation(
             width,
             height,
             margins,
-            content_offset,
         )?;
         let mut items: Vec<(u8, f32, f32, u64, PageItem<'_>)> = Vec::new();
         for region in regions.iter().filter(|region| region.page == page_index) {

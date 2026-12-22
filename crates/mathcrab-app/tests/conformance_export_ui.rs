@@ -1296,6 +1296,27 @@ fn wp41_pdf_export_renders_headers_footers_areas_images_tables_and_solve_blocks(
         image_xobject,
         "embedded image XObject must be present in the exported PDF"
     );
+    // Header and footer runs must sit inside the top/bottom page margins,
+    // never in the content area or past the page edge.
+    let runs = &pdf.pages()[0].content.runs;
+    let header = runs
+        .iter()
+        .find(|run| run.text.contains("BeamHeader"))
+        .expect("header text run");
+    let footer = runs
+        .iter()
+        .find(|run| run.text.contains("BeamFooter"))
+        .expect("footer text run");
+    assert!(
+        header.y > 0.0 && header.y < 72.0,
+        "header must be in the top margin: {:?}",
+        header
+    );
+    assert!(
+        footer.y > 792.0 - 72.0 && footer.y < 792.0,
+        "footer must be in the bottom margin: {:?}",
+        footer
+    );
 }
 
 #[test]

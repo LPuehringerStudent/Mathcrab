@@ -12,10 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in math regions, with Mathcad-style keyboard shortcuts (`:` define, `=` evaluate, `/`
   stacked fraction, `^` superscript power, `\` square root, `Ctrl+\` nth root, `Ctrl+G`
   Latin-to-Greek toggle, `Ctrl+M` matrix, `Space` structural selection expansion).
-- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Document`, `Calculation`) with
-  Operators, Greek Symbols, and Engineering Units palettes plus live number formatting
-  controls (General, Decimal, Scientific, Engineering with multiples-of-3 exponents,
-  precision, derived SI unit simplification, and Unicode superscript exponents).
+- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Plots`, `Document`, `Calculation`)
+  with Operators, Greek Symbols, and Engineering Units palettes plus live number
+  formatting controls (General, Decimal, Scientific, Engineering with multiples-of-3
+  exponents, precision, derived SI unit simplification, and Unicode superscript
+  exponents).
 - Document and Calculation Ribbon workflows: multi-document tabs
   (`Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`), headers and footers in the canvas and PDF export,
   Page and Draft views with page-boundary scratch gutter, collapsible areas, region
@@ -74,6 +75,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (including `℃`/`℉`) and round-trips those names.
 - Renderer no longer displays `-0` for negative zero AST literals and
   parenthesizes logical-`Not` power bases.
+- Document/Calculation UX details: Draft View renders pages continuously without
+  inter-page gaps, PDF headers/footers stay inside page margins, toggling Auto
+  Calculation preserves current results, disabled area children remain visible
+  (dimmed), area children can be edited/saved, image resize preserves aspect ratio
+  on vertical drags, and header/footer paths handle both POSIX and Windows paths.
 
 ## [0.1.0] - 2026-12-21
 

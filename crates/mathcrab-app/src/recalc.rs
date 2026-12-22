@@ -377,7 +377,12 @@ impl IncrementalEngine {
         if self.calculation == settings {
             return false;
         }
+        let evaluation_changed =
+            !crate::calculation::same_evaluation_settings(&self.calculation, &settings);
         self.calculation = settings;
+        if !evaluation_changed {
+            return true;
+        }
         let ids: Vec<RegionId> = self.order.clone();
         for id in ids {
             let has_content = self

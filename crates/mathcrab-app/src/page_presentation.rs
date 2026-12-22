@@ -138,7 +138,11 @@ impl HeaderFooterContext {
             HeaderFooterField::PageNumber => {
                 (i64::from(self.starting_page_number) + self.page_index as i64).to_string()
             }
+            // Mathcad Prime's `PageNumberConverter` adds the starting-page
+            // offset (`starting_page_number - 1`) and the total-pages offset
+            // to the worksheet page count.
             HeaderFooterField::TotalPages => (self.total_pages as i64
+                + i64::from(self.starting_page_number.saturating_sub(1))
                 + i64::from(self.total_pages_offset))
             .max(0)
             .to_string(),
@@ -362,13 +366,20 @@ pub fn saved_date_for_path(path: Option<&Path>) -> String {
 }
 
 /// Display file name for a worksheet path, falling back to `Untitled`.
+///
+/// Both POSIX (`/`) and Windows (`\`) separators are recognised on every
+/// platform so the same worksheet metadata renders consistently in headers,
+/// footers and exported PDFs.
 pub fn file_name_display(path: Option<&Path>, fallback: &str) -> String {
-    if let Some(path) = path
-        && let Some(name) = path.file_name()
-    {
-        let name = name.to_string_lossy();
-        if !name.is_empty() {
-            return name.into_owned();
+    if let Some(path) = path {
+        let text = path.to_string_lossy();
+        let trimmed = text.trim_end_matches(['/', '\\']);
+        let name = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+        let is_drive_only = name.len() == 2
+            && name.as_bytes()[0].is_ascii_alphabetic()
+            && name.as_bytes()[1] == b':';
+        if !name.is_empty() && !is_drive_only {
+            return name.to_string();
         }
     }
     let trimmed = fallback.trim();
@@ -379,19 +390,38 @@ pub fn file_name_display(path: Option<&Path>, fallback: &str) -> String {
     }
 }
 
-/// Display file path: full path when absolute, else `.../relative`.
+/// True when `text` looks like a rooted POSIX or Windows path.
+///
+/// `Path::is_absolute` is platform-dependent (a Windows drive path is not
+/// absolute on Unix and `/tmp/...` is not absolute on Windows), so the header
+/// and footer converters use this explicit cross-platform check instead.
+fn is_rooted_path_text(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes
+        .first()
+        .is_some_and(|byte| *byte == b'/' || *byte == b'\\')
+    {
+        return true;
+    }
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Display file path: full path when rooted (POSIX or Windows), else
+/// `.../relative`.
 pub fn file_path_display(path: Option<&Path>) -> String {
-    match path {
-        Some(path) if path.is_absolute() => path.display().to_string(),
-        Some(path) => {
-            let relative = path.display().to_string();
-            if relative.is_empty() {
-                ".../Untitled".to_string()
-            } else {
-                format!(".../{relative}")
-            }
-        }
-        None => ".../Untitled".to_string(),
+    let Some(path) = path else {
+        return ".../Untitled".to_string();
+    };
+    let text = path.to_string_lossy();
+    if text.is_empty() {
+        ".../Untitled".to_string()
+    } else if is_rooted_path_text(&text) {
+        text.into_owned()
+    } else {
+        format!(".../{text}")
     }
 }
 
@@ -613,7 +643,8 @@ mod tests {
             "2026-12-21",
         );
         assert_eq!(ctx.field_value(HeaderFooterField::PageNumber), "4");
-        assert_eq!(ctx.field_value(HeaderFooterField::TotalPages), "3");
+        // Page count 4 + (starting page 3 - 1) + offset -1 = 5.
+        assert_eq!(ctx.field_value(HeaderFooterField::TotalPages), "5");
         assert_eq!(ctx.field_value(HeaderFooterField::FileName), "beam.mcrab");
         assert_eq!(
             ctx.field_value(HeaderFooterField::FilePath),
@@ -738,5 +769,56 @@ mod tests {
         assert_eq!(file_path_display(Some(rel)), ".../docs/beam.mcrab");
         assert_eq!(file_name_display(None, ""), "Untitled");
         assert_eq!(file_path_display(None), ".../Untitled");
+    }
+
+    #[test]
+    fn saved_path_helpers_handle_posix_and_windows_paths_cross_platform() {
+        // POSIX absolute path; must stay unchanged even when tests run on Windows.
+        assert_eq!(
+            file_path_display(Some(Path::new("/tmp/beam.mcrab"))),
+            "/tmp/beam.mcrab"
+        );
+        assert_eq!(
+            file_name_display(Some(Path::new("/tmp/beam.mcrab")), "fallback"),
+            "beam.mcrab"
+        );
+
+        // Windows drive-letter and UNC paths; must be treated as rooted on Unix too.
+        let windows = r"C:\Users\engineer\beam.mcrab";
+        assert_eq!(file_path_display(Some(Path::new(windows))), windows);
+        assert_eq!(
+            file_name_display(Some(Path::new(windows)), "fallback"),
+            "beam.mcrab"
+        );
+        let forward_drive = "D:/work/beam.mcrab";
+        assert_eq!(
+            file_path_display(Some(Path::new(forward_drive))),
+            forward_drive
+        );
+        assert_eq!(
+            file_name_display(Some(Path::new(forward_drive)), "fallback"),
+            "beam.mcrab"
+        );
+        let unc = r"\\server\share\beam.mcrab";
+        assert_eq!(file_path_display(Some(Path::new(unc))), unc);
+        assert_eq!(
+            file_name_display(Some(Path::new(unc)), "fallback"),
+            "beam.mcrab"
+        );
+
+        // Relative Windows-style path is shortened with the shared prefix.
+        assert_eq!(
+            file_path_display(Some(Path::new(r"docs\beam.mcrab"))),
+            r".../docs\beam.mcrab"
+        );
+        assert_eq!(
+            file_name_display(Some(Path::new(r"docs\beam.mcrab")), "fallback"),
+            "beam.mcrab"
+        );
+        // Drive roots have no file name and fall back cleanly.
+        assert_eq!(
+            file_name_display(Some(Path::new(r"C:\")), "fallback"),
+            "fallback"
+        );
     }
 }

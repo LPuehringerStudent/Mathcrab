@@ -515,6 +515,7 @@ fn images_support_png_jpeg_aspect_resize_and_table_editor() {
     };
     let initial_width = content.display_width;
     let initial_height = content.display_height;
+    assert!((initial_width - initial_height).abs() < 1e-3);
     assert!(app.resize_image_region(png_id, 50.0, 0.0));
     let png_region = app.sheet().document_region(png_id).unwrap();
     let document_regions::DocumentRegionKind::Image { content } = &png_region.kind else {
@@ -524,6 +525,23 @@ fn images_support_png_jpeg_aspect_resize_and_table_editor() {
     let ratio_before = initial_width / initial_height;
     let ratio_after = content.display_width / content.display_height;
     assert!((ratio_before - ratio_after).abs() < 1e-3);
+
+    // Vertical-only drags also scale while preserving the aspect ratio.
+    let width_before_vertical = content.display_width;
+    let height_before_vertical = content.display_height;
+    assert!(app.resize_image_region(png_id, 0.0, 30.0));
+    let png_region = app.sheet().document_region(png_id).unwrap();
+    let document_regions::DocumentRegionKind::Image { content } = &png_region.kind else {
+        panic!("image expected");
+    };
+    assert!(content.display_height > height_before_vertical + 20.0);
+    assert!(content.display_width > width_before_vertical);
+    assert!(
+        (content.display_width / content.display_height - ratio_before).abs() < 1e-3,
+        "vertical drag must preserve aspect ratio: {}x{}",
+        content.display_width,
+        content.display_height
+    );
 
     let jpeg_id = app.insert_image_from_path(&jpeg_path).unwrap();
     let jpeg_region = app.sheet().document_region(jpeg_id).unwrap();
@@ -726,8 +744,13 @@ fn origin_disable_region_auto_calculation_and_unit_systems_drive_live_eval() {
         Some(EvalOutcome::Value("8".to_string()))
     );
 
-    // Auto Calculation off defers evaluation until Calculate Now.
+    // Auto Calculation off defers evaluation until Calculate Now without
+    // invalidating already-current results.
     assert!(app.set_auto_calculation(false));
+    assert_eq!(
+        outcome_for(&app, use_id),
+        Some(EvalOutcome::Value("8".to_string()))
+    );
     assert!(app.select_region(use_id));
     assert!(app.edit_selected());
     assert!(app.editor_mut().select_all());
@@ -1046,5 +1069,83 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     harness.get_by_label("1").click();
     harness.run();
     assert_eq!(harness.state().document().worksheet.calculation.origin, 1);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn area_children_can_be_edited_disabled_and_saved() {
+    let dir = temp_dir("area-child-edit");
+    let mut ws = Worksheet::new("Area child");
+    let area = document_regions::insert_collapsible_area(&mut ws, 0, Position { x: 72.0, y: 72.0 })
+        .unwrap();
+    let child = document_regions::append_area_child(
+        &mut ws,
+        area,
+        Position { x: 16.0, y: 28.0 },
+        RegionKind::Math(Statement::Define {
+            name: "inside".into(),
+            expr: Expr::Number(1.0),
+        }),
+    )
+    .unwrap();
+    let downstream = ws.add(
+        Position { x: 72.0, y: 260.0 },
+        RegionKind::Math(eval(Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Ident("inside".into())),
+            rhs: Box::new(Expr::Number(3.0)),
+        })),
+    );
+    let path = write_worksheet(&dir, "area-child.mcrab", &ws);
+    let mut app = app_with_path(&path);
+    assert_eq!(
+        outcome_for(&app, downstream),
+        Some(EvalOutcome::Value("3".to_string()))
+    );
+
+    // Double-click/Enter editing works for math regions nested inside areas.
+    assert!(app.select_region(child));
+    assert!(app.edit_selected());
+    assert_eq!(app.editing_region(), Some(child));
+    app.editor_mut().select_all();
+    app.editor_mut().insert_text("inside := 5");
+    app.refresh_sheet();
+    assert_eq!(
+        outcome_for(&app, downstream),
+        Some(EvalOutcome::Value("15".to_string()))
+    );
+
+    // Saving materializes nested area child edits.
+    assert!(app.save_to_path(&path));
+    let reopened = app_with_path(&path);
+    let saved = document_regions::find_region(&reopened.document().worksheet, child).unwrap();
+    assert_eq!(
+        saved.kind,
+        RegionKind::Math(Statement::Define {
+            name: "inside".into(),
+            expr: Expr::Number(5.0),
+        })
+    );
+
+    // Disabling the selected child dims/skips only that child while keeping it
+    // visible inside its expanded area.
+    let mut app = reopened;
+    assert!(app.select_region(child));
+    assert!(app.toggle_disable_selected_region());
+    assert!(
+        app.sheet().regions.iter().any(|region| region.id == child),
+        "disabled area child must remain visible/dimmed"
+    );
+    assert!(app.sheet().disabled.contains(&child));
+    let area_region = document_regions::find_region(&app.document().worksheet, area).unwrap();
+    assert!(!area_region.disable_calc);
+    let child_region = document_regions::find_region(&app.document().worksheet, child).unwrap();
+    assert!(child_region.disable_calc);
+    assert_eq!(outcome_for(&app, child), None);
+    assert!(
+        outcome_for(&app, downstream)
+            .as_ref()
+            .is_some_and(EvalOutcome::is_error)
+    );
     let _ = fs::remove_dir_all(dir);
 }

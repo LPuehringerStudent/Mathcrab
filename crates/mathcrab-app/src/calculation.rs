@@ -252,6 +252,25 @@ pub fn environment_for_settings(settings: &CalculationSettings) -> Environment {
     env
 }
 
+/// True when two calculation settings produce the same evaluation results.
+///
+/// `auto_recalculate` only controls *when* evaluation runs, so toggling Auto
+/// Calculation keeps previously computed results current instead of marking
+/// every region stale.
+pub fn same_evaluation_settings(left: &CalculationSettings, right: &CalculationSettings) -> bool {
+    let left = left.clamped();
+    let right = right.clamped();
+    left.origin == right.origin
+        && left.tol == right.tol
+        && left.ctol == right.ctol
+        && left.random_seed == right.random_seed
+        && left.strict_singularity_check == right.strict_singularity_check
+        && left.exact_boolean == right.exact_boolean
+        && left.units_in_symbolics == right.units_in_symbolics
+        && left.constants_in_symbolics == right.constants_in_symbolics
+        && left.zero_over_zero == right.zero_over_zero
+}
+
 /// Parse a tolerance value for UI entry, returning `None` for non-finite or
 /// non-numeric text.
 pub fn parse_tolerance(text: &str) -> Option<f64> {

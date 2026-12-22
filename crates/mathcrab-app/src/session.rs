@@ -371,11 +371,7 @@ impl EditorSession {
     /// Returns `false` when the region does not exist or is a text region.
     /// Opening breaks typing coalescing and clears any active preedit.
     pub fn open_region(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
-        let Some(region) = worksheet
-            .regions()
-            .iter()
-            .find(|region| region.id == region_id)
-        else {
+        let Some(region) = crate::document_regions::find_region(worksheet, region_id) else {
             return false;
         };
         let RegionKind::Math(statement) = &region.kind else {
@@ -398,11 +394,7 @@ impl EditorSession {
     /// Returns `false` when the region does not exist or is a math region.
     /// Opening breaks typing coalescing and clears any active preedit.
     pub fn open_text_region(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
-        let Some(region) = worksheet
-            .regions()
-            .iter()
-            .find(|region| region.id == region_id)
-        else {
+        let Some(region) = crate::document_regions::find_region(worksheet, region_id) else {
             return false;
         };
         let RegionKind::Text(text) = &region.kind else {
@@ -974,29 +966,41 @@ impl EditorSession {
 /// - Text regions are written verbatim as UTF-8 plain text; text styles and
 ///   inline math are not part of the v0 schema.
 pub fn materialize_worksheet_for_save(worksheet: &Worksheet, editor: &EditorSession) -> Worksheet {
-    let mut materialized = worksheet.clone();
-    for region in worksheet.regions() {
-        match &region.kind {
-            RegionKind::Math(_) => {
-                let replacement = match editor.region_parse_state(region.id) {
-                    Some(ParseState::Valid(statement)) => Some(statement.clone()),
+    fn replace_region(region: &mut mathcrab_document::Region, editor: &EditorSession) {
+        let region_id = region.id;
+        match &mut region.kind {
+            RegionKind::Math(statement) => {
+                let replacement = match editor.region_parse_state(region_id) {
+                    Some(ParseState::Valid(parsed)) => Some(parsed.clone()),
                     Some(ParseState::Invalid(_)) => {
-                        editor.region_last_valid_statement(region.id).cloned()
+                        editor.region_last_valid_statement(region_id).cloned()
                     }
                     Some(ParseState::Empty) | None => None,
                 };
-                if let Some(statement) = replacement {
-                    materialized.replace_region_kind(region.id, RegionKind::Math(statement));
+                if let Some(parsed) = replacement {
+                    *statement = parsed;
                 }
             }
-            RegionKind::Text(_) => {
-                if editor.region_is_text(region.id)
-                    && let Some(text) = editor.region_text_source(region.id)
+            RegionKind::Text(text) => {
+                if editor.region_is_text(region_id)
+                    && let Some(source) = editor.region_text_source(region_id)
                 {
-                    materialized.replace_region_kind(region.id, RegionKind::Text(text.to_string()));
+                    *text = source.to_string();
+                }
+            }
+            RegionKind::Area(area) => {
+                for child in &mut area.children {
+                    replace_region(child, editor);
                 }
             }
             _ => {}
+        }
+    }
+    let mut materialized = worksheet.clone();
+    let top_level_ids: Vec<u64> = worksheet.regions().iter().map(|region| region.id).collect();
+    for id in top_level_ids {
+        if let Some(region) = materialized.region_mut(id) {
+            replace_region(region, editor);
         }
     }
     materialized
