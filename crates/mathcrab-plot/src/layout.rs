@@ -4,7 +4,9 @@ use mathcrab_core::{Environment, lookup_unit_info};
 
 use crate::error::PlotError;
 use crate::eval::{EvaluatedPlot, EvaluatedTrace, ResolvedAxis, evaluate_plot_with_env};
-use crate::geometry::{Point, Rect, TextMetrics, clip_polyline, clip_segment, measure_text};
+use crate::geometry::{
+    Point, Rect, TextMetrics, clip_polyline, clip_segment, measure_text, rects_overlap,
+};
 use crate::model::{
     AxisScale, AxisStyle, Color, LegendPosition, LineStyle, MarkerOrientation, Plot, PlotKind,
     PlotLimits, SymbolKind, TraceStyle,
@@ -138,6 +140,9 @@ pub struct PlotLayoutOptions {
     pub height: f64,
     /// Outer margin in document points.
     pub outer_margin: f64,
+    /// Additional left margin in document points reserved for external
+    /// annotations such as axis expression labels.
+    pub extra_left_margin: f64,
     /// Tick and axis label font size in document points.
     pub font_size: f64,
     /// Title font size in document points.
@@ -158,6 +163,7 @@ impl Default for PlotLayoutOptions {
             width: 480.0,
             height: 320.0,
             outer_margin: 12.0,
+            extra_left_margin: 0.0,
             font_size: 10.0,
             title_font_size: 14.0,
             tick_length: 4.0,
@@ -234,6 +240,9 @@ pub fn layout_plot(
     }
     draw_markers(plot, &layout, options, &mut ops);
     draw_traces(plot, &layout, options, &mut ops);
+    if plot.kind == PlotKind::Polar {
+        draw_axes_polar_labels(plot, &layout, options, &mut ops);
+    }
     draw_legend(plot, &layout, options, &mut ops);
     draw_title(plot, &layout, options, &mut ops);
     Ok(PlotScene {
@@ -257,6 +266,7 @@ fn validate_layout_options(options: &PlotLayoutOptions) -> Result<(), PlotError>
         ("width", options.width, true),
         ("height", options.height, true),
         ("outer_margin", options.outer_margin, false),
+        ("extra_left_margin", options.extra_left_margin, false),
         ("font_size", options.font_size, true),
         ("title_font_size", options.title_font_size, true),
         ("tick_length", options.tick_length, false),
@@ -321,6 +331,7 @@ pub(crate) fn compute_layout(
     {
         left += options.label_gap;
     }
+    left += options.extra_left_margin;
 
     bottom += x_tick_height;
     let x_label_height = primary_x
@@ -797,6 +808,27 @@ fn draw_axes_polar(
                 to: outer,
                 stroke: axis_stroke,
             });
+        }
+    }
+}
+
+/// Draw polar tick labels and axis titles after traces so curve data never
+/// paints over the labels.
+fn draw_axes_polar_labels(
+    plot: &EvaluatedPlot,
+    layout: &LayoutInfo,
+    options: &PlotLayoutOptions,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    let area = layout.plot_area;
+    let center = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
+    let half = area.width.min(area.height) * 0.5;
+    let mut placed_labels: Vec<Rect> = Vec::new();
+    if let Some(angular) = plot.x_axes.first() {
+        for tick in &angular.ticks {
+            let Some(theta) = angular_tick_radians(angular, tick.value) else {
+                continue;
+            };
             let metrics = measure_text(&tick.label, options.font_size);
             let label_radius =
                 (half - options.tick_length - options.label_gap - metrics.height).max(0.0);
@@ -804,14 +836,13 @@ fn draw_axes_polar(
                 center.x + theta.cos() * label_radius,
                 center.y - theta.sin() * label_radius + metrics.ascent * 0.5,
             );
-            ops.push(PlotDrawOp::Text {
+            push_polar_label(
+                &mut placed_labels,
                 position,
-                text: tick.label.clone(),
-                color: Color::BLACK,
-                font_size: options.font_size,
-                anchor: TextAnchor::Middle,
-                rotation_deg: 0.0,
-            });
+                &tick.label,
+                options.font_size,
+                ops,
+            );
         }
     }
     if let Some(radial) = plot.y_axes.first() {
@@ -822,31 +853,39 @@ fn draw_axes_polar(
             }
             let radius = tick.value / extent * half;
             let metrics = measure_text(&tick.label, options.font_size);
-            let position = Point::new(
+            let mut position = Point::new(
                 center.x + radius,
                 center.y - options.label_gap - metrics.descent,
             );
-            ops.push(PlotDrawOp::Text {
+            // Nudge an outermost radial label upward when it sits too close
+            // to an angular label (for example the 2.5 tick beside 0°).
+            let rect =
+                text_label_rect(position, &tick.label, options.font_size, TextAnchor::Middle);
+            if placed_labels
+                .iter()
+                .any(|placed| rects_overlap(inflate_rect(rect, 4.0), *placed))
+            {
+                position.y -= 4.0;
+            }
+            push_polar_label(
+                &mut placed_labels,
                 position,
-                text: tick.label.clone(),
-                color: Color::BLACK,
-                font_size: options.font_size,
-                anchor: TextAnchor::Middle,
-                rotation_deg: 0.0,
-            });
+                &tick.label,
+                options.font_size,
+                ops,
+            );
         }
         if let Some(label) = radial.spec.label.as_ref().filter(|label| !label.is_empty()) {
-            ops.push(PlotDrawOp::Text {
-                position: Point::new(
+            push_polar_label(
+                &mut placed_labels,
+                Point::new(
                     area.x + area.width * 0.5,
                     area.bottom() + options.label_gap + options.font_size,
                 ),
-                text: label.clone(),
-                color: Color::BLACK,
-                font_size: options.font_size,
-                anchor: TextAnchor::Middle,
-                rotation_deg: 0.0,
-            });
+                label,
+                options.font_size,
+                ops,
+            );
         }
     }
     if let Some(label) = plot
@@ -855,18 +894,85 @@ fn draw_axes_polar(
         .and_then(|axis| axis.spec.label.as_ref())
         .filter(|label| !label.is_empty())
     {
-        ops.push(PlotDrawOp::Text {
-            position: Point::new(
+        push_polar_label(
+            &mut placed_labels,
+            Point::new(
                 area.x + area.width * 0.5,
                 area.top() - options.label_gap - options.tick_length,
             ),
-            text: label.clone(),
-            color: Color::BLACK,
-            font_size: options.font_size,
-            anchor: TextAnchor::Middle,
-            rotation_deg: 0.0,
-        });
+            label,
+            options.font_size,
+            ops,
+        );
     }
+}
+
+fn push_polar_label(
+    placed_labels: &mut Vec<Rect>,
+    position: Point,
+    text: &str,
+    font_size: f64,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    let rect = text_label_rect(position, text, font_size, TextAnchor::Middle);
+    let inflated = inflate_rect(rect, 1.5);
+    if placed_labels
+        .iter()
+        .any(|placed| rects_overlap(inflated, *placed))
+    {
+        return;
+    }
+    placed_labels.push(inflated);
+    ops.push(PlotDrawOp::Text {
+        position,
+        text: text.to_string(),
+        color: Color::BLACK,
+        font_size,
+        anchor: TextAnchor::Middle,
+        rotation_deg: 0.0,
+    });
+}
+
+/// Axis-aligned bounding rectangle of a single-line text label anchored at
+/// `position` on its baseline, matching the backends' text placement.
+pub(crate) fn text_label_rect(
+    position: Point,
+    text: &str,
+    font_size: f64,
+    anchor: TextAnchor,
+) -> Rect {
+    let metrics = measure_text(text, font_size);
+    let left = match anchor {
+        TextAnchor::Start => position.x,
+        TextAnchor::Middle => position.x - metrics.width * 0.5,
+        TextAnchor::End => position.x - metrics.width,
+    };
+    Rect::new(
+        left,
+        position.y - metrics.ascent,
+        metrics.width,
+        metrics.height,
+    )
+}
+
+/// Expand a rectangle on every side by `padding`.
+pub(crate) fn inflate_rect(rect: Rect, padding: f64) -> Rect {
+    Rect::new(
+        rect.x - padding,
+        rect.y - padding,
+        rect.width + 2.0 * padding,
+        rect.height + 2.0 * padding,
+    )
+}
+
+/// True when `rect` lies inside `area` up to a small floating-point epsilon.
+pub(crate) fn rect_inside(rect: Rect, area: Rect) -> bool {
+    rect.is_valid()
+        && area.is_valid()
+        && rect.left() >= area.left() - 1.0e-6
+        && rect.top() >= area.top() - 1.0e-6
+        && rect.right() <= area.right() + 1.0e-6
+        && rect.bottom() <= area.bottom() + 1.0e-6
 }
 
 fn max_tick_height(axis: &ResolvedAxis, font_size: f64) -> f64 {
