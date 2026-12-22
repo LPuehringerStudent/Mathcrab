@@ -689,36 +689,74 @@ pub fn environment_for_region(
     evaluations: &std::collections::BTreeMap<u64, crate::recalc::RegionEvaluation>,
     editor: Option<&crate::session::EditorSession>,
 ) -> Environment {
+    environment_for_region_with_base(worksheet, region_id, evaluations, editor, None)
+}
+
+/// Build a lookup environment up to `region_id`, also evaluating interactive
+/// control bindings and worksheet-relative includes from `base_dir`.
+pub fn environment_for_region_with_base(
+    worksheet: &mathcrab_document::Worksheet,
+    region_id: u64,
+    evaluations: &std::collections::BTreeMap<u64, crate::recalc::RegionEvaluation>,
+    editor: Option<&crate::session::EditorSession>,
+    base_dir: Option<&std::path::Path>,
+) -> Environment {
     let mut env = Environment::new();
-    for region in worksheet.in_reading_order() {
-        if let RegionKind::Math(statement) = &region.kind {
-            let effective = if let Some(editor) = editor {
-                match editor.region_parse_state(region.id) {
-                    Some(crate::session::ParseState::Valid(parsed)) => Some(parsed.clone()),
-                    Some(crate::session::ParseState::Invalid(_)) => {
-                        editor.region_last_valid_statement(region.id).cloned()
+    for region in worksheet.evaluation_order() {
+        match &region.kind {
+            RegionKind::Math(statement) => {
+                let effective = if let Some(editor) = editor {
+                    match editor.region_parse_state(region.id) {
+                        Some(crate::session::ParseState::Valid(parsed)) => Some(parsed.clone()),
+                        Some(crate::session::ParseState::Invalid(_)) => {
+                            editor.region_last_valid_statement(region.id).cloned()
+                        }
+                        Some(crate::session::ParseState::Empty) => None,
+                        None => Some(statement.clone()),
                     }
-                    Some(crate::session::ParseState::Empty) => None,
-                    None => Some(statement.clone()),
-                }
-            } else {
-                Some(statement.clone())
-            };
-            if let Some(effective) = effective
-                && let Some(Ok(value)) = evaluations
-                    .get(&region.id)
-                    .and_then(|eval| eval.result.as_ref())
-            {
-                match &effective {
-                    mathcrab_core::Statement::Define { name, .. }
-                    | mathcrab_core::Statement::GlobalDefine { name, .. }
-                    | mathcrab_core::Statement::DefineFunction { name, .. } => {
-                        env.define(name.clone(), value.clone());
+                } else {
+                    Some(statement.clone())
+                };
+                if let Some(effective) = effective
+                    && let Some(Ok(value)) = evaluations
+                        .get(&region.id)
+                        .and_then(|eval| eval.result.as_ref())
+                {
+                    match &effective {
+                        mathcrab_core::Statement::Define { name, .. }
+                        | mathcrab_core::Statement::GlobalDefine { name, .. }
+                        | mathcrab_core::Statement::DefineFunction { name, .. } => {
+                            env.define(name.clone(), value.clone());
+                        }
+                        mathcrab_core::Statement::Evaluate(_)
+                        | mathcrab_core::Statement::SymbolicEval { .. } => {}
                     }
-                    mathcrab_core::Statement::Evaluate(_)
-                    | mathcrab_core::Statement::SymbolicEval { .. } => {}
                 }
             }
+            RegionKind::Control(control) => {
+                if let Ok((_, statement)) = crate::controls::control_definition(control) {
+                    if let Some(Ok(value)) = evaluations
+                        .get(&region.id)
+                        .and_then(|eval| eval.result.as_ref())
+                        && let mathcrab_core::Statement::Define { name, .. } = &statement
+                    {
+                        env.define(name.clone(), value.clone());
+                    } else {
+                        let _ = env.exec(&statement);
+                    }
+                }
+            }
+            RegionKind::Include(include) => {
+                let resolution = crate::include_sheets::resolve_include(
+                    base_dir,
+                    &include.path,
+                    region.disable_calc,
+                );
+                for (_, statement) in resolution.definitions {
+                    let _ = env.exec(&statement);
+                }
+            }
+            _ => {}
         }
         if region.id == region_id {
             break;

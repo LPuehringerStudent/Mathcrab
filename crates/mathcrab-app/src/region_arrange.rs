@@ -117,9 +117,19 @@ pub fn default_bounds_map(worksheet: &Worksheet) -> BTreeMap<u64, DisplaySize> {
             },
             RegionKind::SolveBlock(block) => solve_block_size(block, &BTreeMap::new()),
             RegionKind::Include(_) => DisplaySize {
-                width: 300.0,
-                height: 24.0,
+                width: 380.0,
+                height: 38.0,
             },
+            RegionKind::Control(control) => {
+                let (width, height) = crate::controls::control_size(control);
+                worksheet
+                    .region_size(region.id)
+                    .map(|size| DisplaySize {
+                        width: size.width.max(40.0),
+                        height: size.height.max(20.0),
+                    })
+                    .unwrap_or(DisplaySize { width, height })
+            }
             RegionKind::Area(_) => DisplaySize {
                 width: 468.0,
                 height: 72.0,
