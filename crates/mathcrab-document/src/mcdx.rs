@@ -36,7 +36,7 @@
 //! - Package settings: `mathcad/settings/calculation.xml` (`ORIGIN`, `TOL`,
 //!   `CTOL`, calculation flags, unit system) and
 //!   `mathcad/settings/presentation.xml` (page size, orientation, grid,
-//!   margins metadata, result format, header/footer pagination flags).
+//!   page margins, result format, header/footer pagination flags).
 //! - Unsupported proprietary controls (`excelComponent`, `chartComponent`,
 //!   `oleObject`, scriptable input controls, legacy `oldAnimation`,
 //!   `ProtectedItem`) produce structured per-region [`McdxWarning`] entries in
@@ -45,9 +45,14 @@
 //! Mathcad stores region geometry in WPF device-independent pixels (96 per
 //! inch); `left`, `top`, `width`, and `height` are converted to document
 //! points (72 per inch) with the same `72/96` factor as
-//! `Ptc.Wpf.WpfUtils.DipsToPoints`. Missing coordinates default to `0`; when
-//! both explicit `width` and `height` are present and positive they become the
-//! region's optional [`crate::Size`].
+//! `Ptc.Wpf.WpfUtils.DipsToPoints`. `left`/`top` are relative to the page body
+//! inside the margins and `top` continues across page bodies (Prime's
+//! `WorksheetPageManager` derives the page from `top / PageBodyHeight`), so
+//! imported top-level regions are paginated and shifted into page-local
+//! coordinates using the worksheet margins. Missing coordinates default to
+//! `0`; when explicit `width`/`height` are absent for text, plot, and picture
+//! regions their rendered `actualWidth`/`actualHeight` values fill the
+//! optional [`crate::Size`].
 //!
 //! # Example
 //!
@@ -91,8 +96,9 @@ use crate::settings::{
 };
 use crate::{
     Area, GridSize, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource,
-    IncludeWorksheet, Page, PlotAxisExpressions, PlotRegion, Position, Region, RegionKind, Size,
-    SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData, UnitSystem, Worksheet,
+    IncludeWorksheet, Page, PageMargins, PlotAxisExpressions, PlotRegion, Position, Region,
+    RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
+    UnitSystem, Worksheet,
 };
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -129,6 +135,10 @@ const MAX_PICTURE_BYTES: u64 = 8 * 1024 * 1024;
 /// (96 per inch); worksheet positions use document points (72 per inch).
 /// Reference: `Ptc.Wpf.WpfUtils.DipsToPoints` (`dips / 96 * 72`).
 const POINTS_PER_DIP: f32 = 72.0 / 96.0;
+/// Points per centimetre, used by Prime's metric grid and margins.
+const POINTS_PER_CM: f32 = 72.0 / 2.54;
+/// Prime's standard margin on US paper (1 in).
+const US_STANDARD_MARGIN_PT: f32 = 72.0;
 
 /// Maximum nesting depth of `<regions>` containers.
 const MAX_REGION_DEPTH: usize = 64;
@@ -211,6 +221,12 @@ pub enum McdxWarningKind {
     UnsupportedResource,
     /// A calculation or presentation setting could not be represented exactly.
     UnsupportedSetting,
+    /// A math expression uses an element outside the supported `math50` set.
+    UnsupportedMath,
+    /// A region is structurally invalid and was skipped.
+    InvalidRegion,
+    /// Content was imported with a documented approximation.
+    Approximated,
 }
 
 impl McdxWarningKind {
@@ -221,6 +237,9 @@ impl McdxWarningKind {
             Self::UnsupportedControl => "unsupported_control",
             Self::UnsupportedResource => "unsupported_resource",
             Self::UnsupportedSetting => "unsupported_setting",
+            Self::UnsupportedMath => "unsupported_math",
+            Self::InvalidRegion => "invalid_region",
+            Self::Approximated => "approximated",
         }
     }
 }
@@ -293,18 +312,25 @@ impl ImportReport {
 }
 
 /// Read a `.mcdx` worksheet from an in-memory byte slice.
+///
+/// Unsupported math remains an explicit error; use
+/// [`read_mcdx_bytes_with_report`] to collect conversion warnings for
+/// proprietary controls, skipped resources, and approximated content.
 pub fn read_mcdx_bytes(bytes: &[u8]) -> Result<Worksheet, McdxError> {
-    read_mcdx_bytes_with_report(bytes).map(ImportReport::into_worksheet)
+    read_mcdx_reader(Cursor::new(bytes))
 }
 
-/// Read a `.mcdx` worksheet from a file path.
+/// Read a `.mcdx` worksheet from a file path (strict, see
+/// [`read_mcdx_bytes`]).
 pub fn read_mcdx_path(path: impl AsRef<Path>) -> Result<Worksheet, McdxError> {
-    read_mcdx_path_with_report(path).map(ImportReport::into_worksheet)
+    let file = File::open(path).map_err(McdxError::Io)?;
+    read_mcdx_reader(file)
 }
 
-/// Read a `.mcdx` worksheet from any seekable reader.
+/// Read a `.mcdx` worksheet from any seekable reader (strict, see
+/// [`read_mcdx_bytes`]).
 pub fn read_mcdx_reader<R: Read + Seek>(reader: R) -> Result<Worksheet, McdxError> {
-    read_mcdx_reader_with_report(reader).map(ImportReport::into_worksheet)
+    read_mcdx_impl(reader, false).map(ImportReport::into_worksheet)
 }
 
 /// Read a `.mcdx` worksheet and its conversion warnings from bytes.
@@ -319,7 +345,16 @@ pub fn read_mcdx_path_with_report(path: impl AsRef<Path>) -> Result<ImportReport
 }
 
 /// Read a `.mcdx` worksheet and its conversion warnings from a seekable reader.
+///
+/// Proprietary controls, unsupported resources, approximated content, and
+/// imported regions that `.mcrab` cannot represent produce structured
+/// [`McdxWarning`] entries. Package-level problems and unsupported math
+/// elements remain errors.
 pub fn read_mcdx_reader_with_report<R: Read + Seek>(reader: R) -> Result<ImportReport, McdxError> {
+    read_mcdx_impl(reader, true)
+}
+
+fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportReport, McdxError> {
     let mut archive = ZipArchive::new(reader).map_err(McdxError::Zip)?;
     let part_name = find_worksheet_part(&archive)?;
     let xml = read_worksheet_xml(&mut archive, &part_name)?;
@@ -351,11 +386,202 @@ pub fn read_mcdx_reader_with_report<R: Read + Seek>(reader: R) -> Result<ImportR
     import_calculation_settings(&mut worksheet, &mut parts, &mut warnings)?;
     import_presentation_settings(&mut worksheet, &mut parts, &mut warnings)?;
     import_header_footer_parts(&mut worksheet, &mut parts, &mut warnings)?;
+    paginate_imported_regions(&mut worksheet, &mut warnings);
+    if lenient {
+        drop_unsavable_content(&mut worksheet, &mut warnings);
+    }
 
     Ok(ImportReport {
         worksheet,
         warnings,
     })
+}
+
+/// Upper bound on pages created while splitting continuous coordinates.
+const MAX_IMPORTED_PAGES: usize = 10_000;
+
+/// Convert body-relative continuous coordinates to page-local positions.
+///
+/// `worksheet50` stores `left`/`top` relative to the page *body* (inside the
+/// margins), and `top` keeps counting across pages: Prime's
+/// `WorksheetPageManager` derives the page as `top / PageBodyHeight`.
+/// [`Position`] is relative to the top-left page corner, so top-level regions
+/// are assigned to a page and shifted by the margins. Area and solve block
+/// children stay relative to their container.
+fn paginate_imported_regions(worksheet: &mut Worksheet, warnings: &mut Vec<McdxWarning>) {
+    // Prime rounds the page break to the last grid line; tolerate the DIP
+    // round-off of serialized coordinates.
+    const EPSILON_PT: f32 = 0.05;
+    let page = worksheet.pages.first().copied().unwrap_or_default();
+    let margins = worksheet
+        .page_margins
+        .unwrap_or(PageMargins::uniform(US_STANDARD_MARGIN_PT));
+    worksheet.page_margins = Some(margins);
+    let body = page.height - margins.top - margins.bottom;
+    let mut clamped = false;
+    for region in &mut worksheet.regions {
+        let mut index = 0usize;
+        if body > 0.0 && region.pos.y > 0.0 {
+            let raw = ((region.pos.y + EPSILON_PT) / body).floor();
+            index = if raw >= MAX_IMPORTED_PAGES as f32 {
+                clamped = true;
+                MAX_IMPORTED_PAGES - 1
+            } else {
+                raw as usize
+            };
+        }
+        if index > 0 {
+            region.pos.y = (region.pos.y - index as f32 * body).max(0.0);
+            worksheet.region_pages.insert(region.id, index);
+            while worksheet.pages.len() <= index {
+                worksheet.pages.push(page);
+            }
+        }
+        region.pos.x += margins.left;
+        region.pos.y += margins.top;
+    }
+    if clamped {
+        push_warning(
+            warnings,
+            None,
+            McdxWarningKind::Approximated,
+            "region",
+            format!("regions beyond page {MAX_IMPORTED_PAGES} were moved to the last page"),
+        );
+    }
+}
+
+/// Whether `page` is one of Prime's US paper sizes (Letter, Legal, Ledger).
+fn is_us_paper(page: Page) -> bool {
+    let (short, long) = if page.width <= page.height {
+        (page.width, page.height)
+    } else {
+        (page.height, page.width)
+    };
+    [(612.0, 792.0), (612.0, 1008.0), (792.0, 1224.0)]
+        .iter()
+        .any(|(width, height): &(f32, f32)| {
+            (short - width).abs() < 1.0 && (long - height).abs() < 1.0
+        })
+}
+
+/// Resolve `pageModel/@margin-type` and `@page-margin` to point margins.
+///
+/// `Standard` is 1 in (US paper) or 2.5 cm (metric paper), `Narrow` is half
+/// and `Wide` twice the standard margin, `Legacy` is 1.2 in, and `Custom`
+/// reads the WPF `Thickness` in `page-margin` (DIPs).
+fn resolve_page_margins(page: Page, kind: &str, custom: Option<&str>) -> Option<PageMargins> {
+    let standard = if is_us_paper(page) {
+        US_STANDARD_MARGIN_PT
+    } else {
+        2.5 * POINTS_PER_CM
+    };
+    let margins = match kind.trim().to_ascii_lowercase().as_str() {
+        "" | "standard" | "default" => PageMargins::uniform(standard),
+        "narrow" => PageMargins::uniform(standard / 2.0),
+        "wide" => PageMargins::uniform(standard * 2.0),
+        "legacy" => PageMargins::uniform(1.2 * 72.0),
+        "custom" => parse_thickness(custom?)?,
+        _ => return None,
+    };
+    let fits = margins.is_valid()
+        && margins.left + margins.right < page.width
+        && margins.top + margins.bottom < page.height;
+    fits.then_some(margins)
+}
+
+/// Parse a WPF `Thickness` (`all`, `horizontal,vertical`, or `l,t,r,b`) in
+/// DIPs.
+fn parse_thickness(raw: &str) -> Option<PageMargins> {
+    let values: Vec<f32> = raw
+        .split([',', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<f32>().map(|value| value * POINTS_PER_DIP))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match values[..] {
+        [all] => Some(PageMargins::uniform(all)),
+        [x, y] => Some(PageMargins {
+            left: x,
+            top: y,
+            right: x,
+            bottom: y,
+        }),
+        [left, top, right, bottom] => Some(PageMargins {
+            left,
+            top,
+            right,
+            bottom,
+        }),
+        _ => None,
+    }
+}
+
+/// Drop regions and header/footer items the `.mcrab` writer would reject, so
+/// `Save As` never fails for an imported worksheet.
+fn drop_unsavable_content(worksheet: &mut Worksheet, warnings: &mut Vec<McdxWarning>) {
+    let Err(error) = crate::to_mcrab_string(worksheet) else {
+        return;
+    };
+    let before = warnings.len();
+    let regions = std::mem::take(&mut worksheet.regions);
+    for region in regions {
+        let mut probe = Worksheet::new("");
+        probe.regions.push(region);
+        let outcome = crate::to_mcrab_string(&probe);
+        let region = probe.regions.pop().expect("probe region");
+        match outcome {
+            Ok(_) => worksheet.regions.push(region),
+            Err(error) => {
+                worksheet.region_sizes.remove(&region.id);
+                worksheet.region_pages.remove(&region.id);
+                push_warning(
+                    warnings,
+                    None,
+                    McdxWarningKind::InvalidRegion,
+                    "region",
+                    format!(
+                        "region {} cannot be represented and was skipped: {error}",
+                        region.id
+                    ),
+                );
+            }
+        }
+    }
+    let set = &mut worksheet.header_footer;
+    for items in [
+        &mut set.header,
+        &mut set.footer,
+        &mut set.first_page_header,
+        &mut set.first_page_footer,
+    ] {
+        items.retain(|item| {
+            let mut probe = Worksheet::new("");
+            probe.header_footer.header = vec![item.clone()];
+            match crate::to_mcrab_string(&probe) {
+                Ok(_) => true,
+                Err(error) => {
+                    push_warning(
+                        warnings,
+                        None,
+                        McdxWarningKind::InvalidRegion,
+                        "header",
+                        format!("header/footer item was skipped: {error}"),
+                    );
+                    false
+                }
+            }
+        });
+    }
+    if warnings.len() == before {
+        push_warning(
+            warnings,
+            None,
+            McdxWarningKind::Approximated,
+            "worksheet",
+            format!("the imported worksheet may not be savable: {error}"),
+        );
+    }
 }
 
 /// Alias for [`read_mcdx_path_with_report`] emphasizing report-based import.
@@ -508,7 +734,7 @@ impl<'a, R: Read + Seek> McdxParts<'a, R> {
         &mut self,
         part: &str,
         item_idref: &str,
-    ) -> Result<Option<RichTextDocument>, McdxError> {
+    ) -> Result<Option<ParsedText>, McdxError> {
         let Some(target) = self.resolve_related_target(part, item_idref)? else {
             return Ok(None);
         };
@@ -707,6 +933,15 @@ impl Default for XamlContext {
 struct XamlCollector {
     paragraphs: Vec<Paragraph>,
     current: Option<Paragraph>,
+    /// Paragraph/character positions of one-space `Run` placeholders that
+    /// Prime serializes in place of inline embedded math objects.
+    placeholders: Vec<(usize, usize)>,
+}
+
+/// Parsed rich text plus the positions of inline embedded-math placeholders.
+struct ParsedText {
+    document: RichTextDocument,
+    placeholders: Vec<(usize, usize)>,
 }
 
 impl XamlCollector {
@@ -745,9 +980,24 @@ impl XamlCollector {
         }
     }
 
-    fn finish(mut self) -> RichTextDocument {
+    fn finish(mut self) -> ParsedText {
         self.flush();
-        RichTextDocument::new(self.paragraphs)
+        ParsedText {
+            document: RichTextDocument::new(self.paragraphs),
+            placeholders: self.placeholders,
+        }
+    }
+
+    fn current_paragraph_chars(&self) -> usize {
+        self.current
+            .as_ref()
+            .map_or(0, |paragraph| paragraph.plain_text().chars().count())
+    }
+
+    fn mark_placeholder(&mut self) -> (usize, usize) {
+        let position = (self.paragraphs.len(), self.current_paragraph_chars());
+        self.placeholders.push(position);
+        position
     }
 
     fn push_run(&mut self, text: &str, style: &TextRunStyle, ctx: &XamlContext) {
@@ -798,10 +1048,7 @@ fn push_run_into_paragraph(paragraph: &mut Paragraph, text: &str, style: &TextRu
     });
 }
 
-fn parse_xaml_rich_document(
-    root: Node<'_, '_>,
-    label: &str,
-) -> Result<RichTextDocument, McdxError> {
+fn parse_xaml_rich_document(root: Node<'_, '_>, label: &str) -> Result<ParsedText, McdxError> {
     let mut collector = XamlCollector::default();
     let mut ctx = XamlContext::default();
     if local_name(root) == "FlowDocument"
@@ -902,6 +1149,7 @@ fn parse_xaml_block(
         "FlowDocument" | "Section" => {
             collector.flush();
             let mut block_ctx = ctx.clone();
+            apply_xaml_style_attrs(node, &mut block_ctx.style);
             if let Some(raw) = attr_ci(node, "TextAlignment")
                 && let Some(alignment) = parse_text_alignment(raw)
                 && alignment != TextAlignment::Left
@@ -1107,7 +1355,15 @@ fn parse_xaml_inline_element(
         }
         "Run" => {
             child_ctx.style = style;
-            parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+            if is_placeholder_space_run(node) {
+                // Preserve the placeholder space verbatim: it is replaced by
+                // the embedded math object located by `text-caret-position`.
+                collector.mark_placeholder();
+                collector.push_run(" ", &child_ctx.style, &child_ctx);
+                Ok(())
+            } else {
+                parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+            }
         }
         "Span" | "SpanWithStyle" => {
             child_ctx.style = style;
@@ -1161,6 +1417,23 @@ fn is_safe_hyperlink_url(url: &str) -> bool {
         return false;
     }
     true
+}
+
+/// True for a standalone `<Run> </Run>` placeholder that Prime writes in
+/// place of an inline embedded math object.
+fn is_placeholder_space_run(node: Node<'_, '_>) -> bool {
+    if node.children().any(|child| child.is_element()) {
+        return false;
+    }
+    let mut text = String::new();
+    for child in node.children() {
+        if child.is_text()
+            && let Some(chunk) = child.text()
+        {
+            text.push_str(chunk);
+        }
+    }
+    text == " "
 }
 
 fn collect_xaml_hyperlink_runs(
@@ -1299,9 +1572,13 @@ fn apply_xaml_style_attrs(node: Node<'_, '_>, style: &mut TextRunStyle) {
         && let Ok(value) = raw.trim().parse::<f32>()
         && value.is_finite()
         && value > 0.0
-        && value <= MAX_FONT_SIZE_PT
     {
-        style.font_size = Some(value);
+        // WPF XAML `FontSize` is expressed in device-independent pixels
+        // (1/96 in); Mathcrab run styles store points (1/72 in).
+        let points = value * POINTS_PER_DIP;
+        if points.is_finite() && points > 0.0 && points <= MAX_FONT_SIZE_PT {
+            style.font_size = Some(points);
+        }
     }
     if let Some(raw) = attr_ci(node, "FontWeight") {
         let lower = raw.trim().to_ascii_lowercase();
@@ -1389,7 +1666,7 @@ fn normalize_color(raw: &str) -> Option<String> {
     named.map(str::to_string)
 }
 
-fn extract_xaml_package_rich(package: &[u8], target: &str) -> Result<RichTextDocument, McdxError> {
+fn extract_xaml_package_rich(package: &[u8], target: &str) -> Result<ParsedText, McdxError> {
     let mut inner = ZipArchive::new(Cursor::new(package)).map_err(|error| {
         McdxError::Invalid(format!(
             "XamlPackage '{target}' is not a valid zip package: {error}"
@@ -1506,6 +1783,10 @@ fn insert_embedded_math_in_paragraph(
     let mut remaining = offset_chars;
     let mut insert_at = None;
     for (index, inline) in paragraph.inlines.iter_mut().enumerate() {
+        if remaining == 0 {
+            insert_at = Some(index);
+            break;
+        }
         match inline {
             InlineNode::Run { text, style } => {
                 let len = text.chars().count();
@@ -1516,10 +1797,7 @@ fn insert_embedded_math_in_paragraph(
                         .map(|(idx, _)| idx)
                         .unwrap_or(text.len());
                     let after = text.split_off(byte_index);
-                    let before = std::mem::take(text);
                     let style_after = style.clone();
-                    // Write `before` back; caller splits inline list.
-                    *text = before;
                     paragraph.inlines.insert(
                         index + 1,
                         InlineNode::Run {
@@ -1544,18 +1822,95 @@ fn insert_embedded_math_in_paragraph(
                 }
                 remaining = remaining.saturating_sub(len);
             }
-            InlineNode::EmbeddedMath { .. } => {
-                if remaining == 0 {
-                    insert_at = Some(index);
-                    break;
-                }
-            }
+            InlineNode::EmbeddedMath { .. } => {}
         }
     }
     let index = insert_at.unwrap_or(paragraph.inlines.len());
     paragraph
         .inlines
         .insert(index, InlineNode::EmbeddedMath { id, statement });
+}
+
+/// Remove the one-space placeholder at `offset_chars` and insert `statement`
+/// at the same position.
+fn insert_embedded_math_replacing_placeholder(
+    document: &mut RichTextDocument,
+    paragraph_index: usize,
+    offset_chars: usize,
+    id: u64,
+    statement: Statement,
+) {
+    let Some(paragraph) = document.paragraphs.get_mut(paragraph_index) else {
+        return;
+    };
+    remove_placeholder_space_at(paragraph, offset_chars);
+    insert_embedded_math_in_paragraph(paragraph, offset_chars, id, statement);
+}
+
+/// Remove a single placeholder space character at `offset_chars`.
+fn remove_placeholder_space_at(paragraph: &mut Paragraph, offset_chars: usize) -> bool {
+    let mut remaining = offset_chars;
+    for inline_index in 0..paragraph.inlines.len() {
+        let mut remove_inline = false;
+        let mut remove_hyperlink = false;
+        let matched = match &mut paragraph.inlines[inline_index] {
+            InlineNode::Run { text, .. } => {
+                let len = text.chars().count();
+                if remaining < len {
+                    let Some((byte_index, ch)) = text.char_indices().nth(remaining) else {
+                        return false;
+                    };
+                    if ch != ' ' {
+                        return false;
+                    }
+                    text.remove(byte_index);
+                    remove_inline = text.is_empty();
+                    true
+                } else {
+                    remaining -= len;
+                    false
+                }
+            }
+            InlineNode::Hyperlink { runs, .. } => {
+                let len: usize = runs.iter().map(|run| run.text.chars().count()).sum();
+                if remaining < len {
+                    let mut rem = remaining;
+                    let mut removed = false;
+                    for run in runs.iter_mut() {
+                        let run_len = run.text.chars().count();
+                        if rem < run_len {
+                            let Some((byte_index, ch)) = run.text.char_indices().nth(rem) else {
+                                return false;
+                            };
+                            if ch != ' ' {
+                                return false;
+                            }
+                            run.text.remove(byte_index);
+                            removed = true;
+                            break;
+                        }
+                        rem -= run_len;
+                    }
+                    if removed {
+                        runs.retain(|run| !run.text.is_empty());
+                        remove_hyperlink = runs.is_empty();
+                    }
+                    removed
+                } else {
+                    remaining -= len;
+                    false
+                }
+            }
+            InlineNode::EmbeddedMath { .. } => false,
+        };
+        if matched {
+            if remove_inline || remove_hyperlink {
+                paragraph.inlines.remove(inline_index);
+            }
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1648,7 +2003,7 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
     let value = children[1];
     match local_name(target) {
         "id" => {
-            let name = parse_id(target)?;
+            let name = definition_name(&parse_id(target)?);
             let expr = parse_expr(value, depth + 1)?;
             Ok(Statement::Define { name, expr })
         }
@@ -1662,7 +2017,7 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
                     element: local_name(callee).to_string(),
                 });
             }
-            let name = parse_id(callee)?;
+            let name = definition_name(&parse_id(callee)?);
             let mut params = Vec::new();
             for param in parts {
                 if local_name(param) != "id" {
@@ -1670,7 +2025,7 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
                         element: local_name(param).to_string(),
                     });
                 }
-                let param_name = parse_id(param)?;
+                let param_name = definition_name(&parse_id(param)?);
                 if params
                     .iter()
                     .any(|existing: &String| existing == &param_name)
@@ -1705,7 +2060,7 @@ fn parse_global_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, Mc
             element: local_name(target).to_string(),
         });
     }
-    let name = parse_id(target)?;
+    let name = definition_name(&parse_id(target)?);
     let expr = parse_expr(children[1], depth + 1)?;
     Ok(Statement::GlobalDefine { name, expr })
 }
@@ -1739,7 +2094,7 @@ fn parse_function_define(
             local_name(bound_vars)
         )));
     }
-    let name = parse_id(name_node)?;
+    let name = definition_name(&parse_id(name_node)?);
     let mut params = Vec::new();
     for param_node in bound_vars.children().filter(Node::is_element) {
         let param_node = unwrap_parens(param_node)?;
@@ -1749,7 +2104,7 @@ fn parse_function_define(
                 local_name(param_node)
             )));
         }
-        let param_name = parse_id(param_node)?;
+        let param_name = definition_name(&parse_id(param_node)?);
         if params.iter().any(|existing| existing == &param_name) {
             return Err(McdxError::Invalid(format!(
                 "duplicate function parameter '{param_name}' in define"
@@ -1913,7 +2268,7 @@ fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "unitedValue" => parse_united_value(node, depth),
         "eval" => parse_eval(node, depth),
         "provenance" => parse_provenance(node, depth),
-        "id" => Ok(Expr::Ident(parse_id(node)?)),
+        "id" => Ok(ident_expr(&parse_id(node)?)),
         "apply" => parse_apply(node, depth),
         "matrix" => parse_matrix(node, depth),
         "mixed" => parse_mixed(node, depth),
@@ -2335,10 +2690,22 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
             parse_binary_apply(operator, &operands, depth)
         }
         "neg" | "sqrt" | "absval" | "not" | "factorial" | "percent" | "conjugate" | "transpose"
-        | "determinant" | "vectorize" | "vectorSum" => {
+        | "determinant" | "vectorize" | "vectorSum" | "degree_op" => {
             parse_unary_apply(operator, &operands, depth)
         }
         "scale" => parse_scale_apply(&operands, depth),
+        "nthRoot" => parse_nth_root_apply(&operands, depth),
+        "log" => {
+            let args = operands
+                .iter()
+                .filter(|operand| local_name(**operand) != "placeholder")
+                .map(|operand| parse_expr(*operand, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Expr::Call {
+                name: "log".to_string(),
+                args,
+            })
+        }
         "indexer" => parse_indexer_apply(&operands, depth),
         "matrow" | "matcol" | "crossProduct" | "polar" | "elementOf" | "xor" => {
             parse_named_binary_apply(operator, &operands, depth)
@@ -2451,11 +2818,52 @@ fn parse_unary_apply(
         "determinant" => Expr::determinant(argument),
         "vectorize" => Expr::vectorize(argument),
         "vectorSum" => Expr::vector_sum(argument),
+        "degree_op" => Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(argument),
+            rhs: Box::new(Expr::Ident("deg".to_string())),
+        },
         _ => {
             return Err(McdxError::Unsupported {
                 element: operator.into(),
             });
         }
+    })
+}
+
+/// `<nthRoot/>` takes the degree first (a placeholder for a plain square root)
+/// and the radicand second. Like the structured editor, the degree form maps
+/// to a fractional power.
+#[inline(never)]
+fn parse_nth_root_apply(operands: &[Node<'_, '_>], depth: usize) -> Result<Expr, McdxError> {
+    let (degree, radicand) = match operands {
+        [radicand] => (None, *radicand),
+        [degree, radicand] => (
+            (local_name(*degree) != "placeholder").then_some(*degree),
+            *radicand,
+        ),
+        _ => {
+            return Err(McdxError::Invalid(format!(
+                "nthRoot expects 2 operands, got {}",
+                operands.len()
+            )));
+        }
+    };
+    let radicand = parse_expr(radicand, depth + 1)?;
+    let Some(degree) = degree else {
+        return Ok(Expr::Call {
+            name: "sqrt".to_string(),
+            args: vec![radicand],
+        });
+    };
+    Ok(Expr::Binary {
+        op: BinOp::Pow,
+        lhs: Box::new(radicand),
+        rhs: Box::new(Expr::Binary {
+            op: BinOp::Div,
+            lhs: Box::new(Expr::Number(1.0)),
+            rhs: Box::new(parse_expr(degree, depth + 1)?),
+        }),
     })
 }
 
@@ -2622,7 +3030,7 @@ fn parse_lambda(node: Node<'_, '_>, depth: usize) -> Result<(String, Expr), Mcdx
             local_name(var_node)
         )));
     }
-    let var = parse_id(var_node)?;
+    let var = definition_name(&parse_id(var_node)?);
     let body = parse_expr(children[1], depth + 1)?;
     Ok((var, body))
 }
@@ -3459,6 +3867,95 @@ fn parse_id(node: Node<'_, '_>) -> Result<String, McdxError> {
     Ok(name.to_string())
 }
 
+/// Characters Prime accepts inside a compound unit name such as `km/h`.
+const UNIT_PRODUCT_CHARS: [char; 4] = ['·', '⋅', '*', '×'];
+
+/// Map a Prime identifier to a valid Mathcrab name.
+///
+/// Prime names may contain characters Mathcrab reserves for operators, e.g.
+/// the unit definitions `km/h` and `ft·lbf`.
+fn definition_name(raw: &str) -> String {
+    if mathcrab_core::is_valid_identifier(raw) {
+        return raw.to_string();
+    }
+    let mut name = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '/' => name.push_str("_per_"),
+            _ if ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉') => name.push(ch),
+            '\'' | '′' => name.push_str("_prime"),
+            _ => name.push('_'),
+        }
+    }
+    if !mathcrab_core::is_valid_identifier(&name) {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// Expression for an identifier reference.
+///
+/// Compound unit names expand to their product/quotient (`km/h` → `km / h`);
+/// other names outside Mathcrab's identifier set are renamed consistently with
+/// [`definition_name`].
+fn ident_expr(raw: &str) -> Expr {
+    if mathcrab_core::is_valid_identifier(raw) || !raw.chars().any(char::is_alphabetic) {
+        return Expr::Ident(raw.to_string());
+    }
+    let is_factor = |factor: &str| {
+        mathcrab_core::is_valid_identifier(factor) && lookup_unit_info(factor).is_some()
+    };
+    let is_compound = raw.contains('/') || raw.contains(UNIT_PRODUCT_CHARS);
+    if is_compound
+        && raw
+            .split('/')
+            .flat_map(|part| part.split(UNIT_PRODUCT_CHARS))
+            .all(is_factor)
+    {
+        let product = |part: &str| {
+            part.split(UNIT_PRODUCT_CHARS)
+                .map(|factor| Expr::Ident(factor.to_string()))
+                .reduce(|lhs, rhs| Expr::Binary {
+                    op: BinOp::Mul,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                })
+        };
+        if let Some(expr) = raw
+            .split('/')
+            .filter_map(product)
+            .reduce(|lhs, rhs| Expr::Binary {
+                op: BinOp::Div,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        {
+            return expr;
+        }
+    }
+    Expr::Ident(definition_name(raw))
+}
+
+/// Original definition target name when [`definition_name`] had to change it.
+fn renamed_definition(math: Node<'_, '_>) -> Option<(String, String)> {
+    let define = math.children().find(|child| {
+        matches!(
+            local_name(*child),
+            "define" | "globalDefine" | "localDefine"
+        )
+    })?;
+    let mut target = define.children().find(Node::is_element)?;
+    while matches!(local_name(target), "function" | "apply") {
+        target = target.children().find(Node::is_element)?;
+    }
+    if local_name(target) != "id" {
+        return None;
+    }
+    let raw = parse_id(target).ok()?;
+    let name = definition_name(&raw);
+    (raw != name).then_some((raw, name))
+}
+
 fn element_text(node: Node<'_, '_>) -> String {
     let mut text = String::new();
     for descendant in node.descendants() {
@@ -3752,6 +4249,21 @@ fn import_presentation_settings<R: Read + Seek>(
                         "pageModel",
                         "page dimensions in presentation.xml are invalid; kept default page size",
                     );
+                }
+
+                let page = worksheet.pages.first().copied().unwrap_or_default();
+                let margin_type = attr_local(child, "margin-type").unwrap_or("Standard");
+                worksheet.page_margins =
+                    resolve_page_margins(page, margin_type, attr_local(child, "page-margin"));
+                if worksheet.page_margins.is_none() {
+                    push_warning(
+                        warnings,
+                        None,
+                        McdxWarningKind::UnsupportedSetting,
+                        "pageModel",
+                        format!("page margins '{margin_type}' are invalid; using standard margins"),
+                    );
+                    worksheet.page_margins = resolve_page_margins(page, "Standard", None);
                 }
 
                 let mut presentation = worksheet.page_presentation;
@@ -4142,6 +4654,98 @@ fn import_header_footer_parts<R: Read + Seek>(
     Ok(())
 }
 
+/// Convert a worksheet50 `<fieldText>` to Mathcrab header/footer items.
+///
+/// Prime stores the rendered field cache in `<text>` and the field format in
+/// the field element's `template` attribute (for example
+/// `Page_@PageNo_of_@PagesTotal`). A cached text ending in whitespace is a
+/// prefix written by older/synthetic fixtures; a complete rendered value is
+/// ignored and the field template is decomposed instead.
+fn parse_field_text<R: Read + Seek>(
+    content: Node<'_, '_>,
+    part: &str,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    region_id: Option<&str>,
+) -> Result<Vec<HeaderFooterItem>, McdxError> {
+    let mut cached = String::new();
+    let mut field_name: Option<String> = None;
+    let mut template: Option<String> = None;
+    for child in content.children().filter(Node::is_element) {
+        match local_name(child) {
+            "text" => {
+                let doc =
+                    parse_text_document_from_node(child, part, parts, warnings, region_id, 0)?;
+                cached = doc.document.plain_text();
+            }
+            name @ ("pageNumber" | "dateSaved" | "fileName" | "filePath") => {
+                field_name = Some(name.to_string());
+                template = attr_local(child, "template")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+            }
+            _ => {}
+        }
+    }
+    let Some(field_name) = field_name else {
+        return Ok(if cached.is_empty() {
+            Vec::new()
+        } else {
+            vec![HeaderFooterItem::Text(cached)]
+        });
+    };
+    let field = match field_name.as_str() {
+        "pageNumber" => HeaderFooterField::PageNumber,
+        "dateSaved" => HeaderFooterField::SavedDate,
+        "fileName" => HeaderFooterField::FileName,
+        _ => HeaderFooterField::FilePath,
+    };
+    let prefix_cached =
+        !cached.is_empty() && cached.chars().last().is_some_and(char::is_whitespace);
+    if prefix_cached {
+        let mut out = vec![HeaderFooterItem::Text(cached)];
+        out.push(HeaderFooterItem::Field(field));
+        return Ok(out);
+    }
+    if field == HeaderFooterField::PageNumber
+        && let Some(template) = template
+    {
+        let mut out = Vec::new();
+        let normalized = template.replace('_', " ");
+        let mut rest = normalized.as_str();
+        while !rest.is_empty() {
+            let next = [
+                ("@PagesTotal", Some(HeaderFooterField::TotalPages)),
+                ("@PageNo", Some(HeaderFooterField::PageNumber)),
+                ("#", Some(HeaderFooterField::PageNumber)),
+            ]
+            .into_iter()
+            .filter_map(|(token, field)| rest.find(token).map(|index| (index, token, field)))
+            .min_by_key(|(index, _, _)| *index);
+            match next {
+                Some((0, token, field)) => {
+                    out.push(HeaderFooterItem::Field(field.expect("page number token")));
+                    rest = &rest[token.len()..];
+                }
+                Some((index, _, _)) => {
+                    out.push(HeaderFooterItem::Text(rest[..index].to_string()));
+                    rest = &rest[index..];
+                }
+                None => {
+                    out.push(HeaderFooterItem::Text(rest.to_string()));
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(HeaderFooterItem::Field(field));
+        }
+        return Ok(out);
+    }
+    Ok(vec![HeaderFooterItem::Field(field)])
+}
+
 fn parse_header_footer_root<R: Read + Seek>(
     root: Node<'_, '_>,
     part: &str,
@@ -4164,34 +4768,14 @@ fn parse_header_footer_root<R: Read + Seek>(
         for content in region.children().filter(Node::is_element) {
             match local_name(content) {
                 "fieldText" => {
-                    let mut field = None;
-                    for child in content.children().filter(Node::is_element) {
-                        match local_name(child) {
-                            "text" => {
-                                let doc = parse_text_document_from_node(
-                                    child, part, parts, warnings, region_id, 0,
-                                )?;
-                                let text = doc.plain_text();
-                                if !text.is_empty() {
-                                    items.push(HeaderFooterItem::Text(text));
-                                }
-                            }
-                            "pageNumber" => field = Some(HeaderFooterField::PageNumber),
-                            "dateSaved" => field = Some(HeaderFooterField::SavedDate),
-                            "fileName" => field = Some(HeaderFooterField::FileName),
-                            "filePath" => field = Some(HeaderFooterField::FilePath),
-                            _ => {}
-                        }
-                    }
-                    if let Some(field) = field {
-                        items.push(HeaderFooterItem::Field(field));
-                    }
+                    let field_items = parse_field_text(content, part, parts, warnings, region_id)?;
+                    items.extend(field_items);
                 }
                 "text" => {
                     let doc = parse_text_document_from_node(
                         content, part, parts, warnings, region_id, 0,
                     )?;
-                    let text = doc.plain_text();
+                    let text = doc.document.plain_text();
                     if !text.is_empty() {
                         items.push(HeaderFooterItem::Text(text));
                     }
@@ -4352,6 +4936,14 @@ fn parse_region_node<R: Read + Seek>(
     let region_id = attr_local(region, "region-id");
     let mut saw_content = false;
     let mut items = Vec::new();
+    let mut size = size;
+    if size.is_none()
+        && region
+            .children()
+            .any(|child| matches!(local_name(child), "text" | "plot" | "picture"))
+    {
+        size = parse_rendered_region_size(region);
+    }
     for child in region.children() {
         if !child.is_element() {
             continue;
@@ -4483,6 +5075,15 @@ fn handle_region_math(
             flags.result_format = meta.result_format;
             if let Some(disable) = meta.disable_calc {
                 flags.disable_calc = disable;
+            }
+            if let Some((raw, name)) = renamed_definition(child) {
+                push_warning(
+                    warnings,
+                    region_id,
+                    McdxWarningKind::Approximated,
+                    "id",
+                    format!("name '{raw}' is not a valid identifier; imported as '{name}'"),
+                );
             }
             Ok(vec![build_parsed_region(
                 worksheet,
@@ -4811,6 +5412,25 @@ fn parse_region_size(region: Node<'_, '_>) -> Result<Option<Size>, McdxError> {
     Ok(Some(Size { width, height }))
 }
 
+/// Size of a text, plot, or picture region that lacks an explicit
+/// `width`/`height` pair.
+///
+/// Prime writes `width` only for user-resized text and always records the
+/// rendered `actualWidth`/`actualHeight`, so those fill the missing extent.
+fn parse_rendered_region_size(region: Node<'_, '_>) -> Option<Size> {
+    let extent = |explicit: &str, rendered: &str| {
+        [explicit, rendered].into_iter().find_map(|name| {
+            let value = attr_local(region, name)?.trim().parse::<f32>().ok()?;
+            let points = value * POINTS_PER_DIP;
+            (points.is_finite() && points > 0.0).then_some(points)
+        })
+    };
+    let width = extent("width", "actualWidth")?;
+    // Text grows with its content, so one line is a safe minimum height.
+    let height = extent("height", "actualHeight").unwrap_or(16.0);
+    Some(Size { width, height })
+}
+
 /// Parse a page geometry attribute expressed in Mathcad DIPs and return it in
 /// document points. Missing attributes return `Ok(None)`.
 fn parse_coordinate(node: Node<'_, '_>, attribute: &str) -> Result<Option<f32>, McdxError> {
@@ -4852,7 +5472,10 @@ fn parse_text_content<R: Read + Seek>(
     region_id: Option<&str>,
     flags: &RegionFlags,
 ) -> Result<Vec<ParsedRegion>, McdxError> {
-    let mut document = parse_text_document_from_node(
+    let ParsedText {
+        mut document,
+        placeholders,
+    } = parse_text_document_from_node(
         text_node,
         WORKSHEET_PART,
         parts,
@@ -4883,6 +5506,13 @@ fn parse_text_content<R: Read + Seek>(
     let mut items = Vec::new();
     let mut extra_regions = Vec::new();
     if !plain || embed_inline {
+        struct InlineMath {
+            offset: Option<usize>,
+            id: u64,
+            statement: Statement,
+            consumed: bool,
+        }
+        let mut embedded: Vec<InlineMath> = Vec::new();
         for nested in &nested_regions {
             if embed_inline && let Some(math_node) = direct_math_child(*nested) {
                 let offset = attr_local(*nested, "text-caret-position")
@@ -4892,7 +5522,12 @@ fn parse_text_content<R: Read + Seek>(
                         let id = worksheet.allocate_region_id().ok_or_else(|| {
                             McdxError::Invalid("too many regions in worksheet".to_string())
                         })?;
-                        insert_embedded_math(&mut document, offset, id, statement);
+                        embedded.push(InlineMath {
+                            offset,
+                            id,
+                            statement,
+                            consumed: false,
+                        });
                     }
                     Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
                         push_warning(
@@ -4915,6 +5550,47 @@ fn parse_text_content<R: Read + Seek>(
                     Some(position),
                 )?;
                 extra_regions.append(&mut nested_items);
+            }
+        }
+        let careted_count = embedded.iter().filter(|item| item.offset.is_some()).count();
+        if careted_count > 0
+            && careted_count == embedded.len()
+            && placeholders.len() == careted_count
+        {
+            // Prime stores WPF `TextPointer` symbol offsets in
+            // `text-caret-position` and leaves one-space `<Run>` placeholders
+            // in the FlowDocument; pair carets in document order with those
+            // placeholder runs and replace each space with the math object.
+            let mut carets: Vec<(usize, usize)> = embedded
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| item.offset.map(|offset| (offset, index)))
+                .collect();
+            carets.sort_by_key(|(offset, _)| *offset);
+            let mut inserts: Vec<(usize, usize, u64, Statement)> = Vec::new();
+            let mut ordered_placeholders = placeholders.clone();
+            ordered_placeholders.sort_by_key(|&(paragraph, offset)| (paragraph, offset));
+            for ((_, index), (paragraph, char_offset)) in
+                carets.into_iter().zip(ordered_placeholders)
+            {
+                let item = &mut embedded[index];
+                item.consumed = true;
+                inserts.push((paragraph, char_offset, item.id, item.statement.clone()));
+            }
+            inserts.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
+            for (paragraph, char_offset, id, statement) in inserts {
+                insert_embedded_math_replacing_placeholder(
+                    &mut document,
+                    paragraph,
+                    char_offset,
+                    id,
+                    statement,
+                );
+            }
+        }
+        for item in embedded {
+            if !item.consumed {
+                insert_embedded_math(&mut document, item.offset, item.id, item.statement);
             }
         }
         items.push(build_parsed_region(
@@ -4962,7 +5638,7 @@ fn parse_text_document_from_node<R: Read + Seek>(
     _warnings: &mut Vec<McdxWarning>,
     _region_id: Option<&str>,
     _depth: usize,
-) -> Result<RichTextDocument, McdxError> {
+) -> Result<ParsedText, McdxError> {
     if let Some(item_idref) = attr_local(text_node, "item-idref")
         && !item_idref.trim().is_empty()
         && let Some(document) = parts.flow_document_rich(part, item_idref.trim())?
@@ -6314,7 +6990,7 @@ fn parse_plot_title<R: Read + Seek>(
                 region_id,
                 depth,
             )?;
-            let text = document.plain_text();
+            let text = document.document.plain_text();
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 return Ok(Some(trimmed.to_string()));
@@ -6358,7 +7034,7 @@ fn plot_title_text(title_node: Node<'_, '_>) -> Result<Option<String>, McdxError
     }
     collector.flush();
     let document = collector.finish();
-    let text = document.plain_text();
+    let text = document.document.plain_text();
     if text.trim().is_empty() {
         Ok(None)
     } else {

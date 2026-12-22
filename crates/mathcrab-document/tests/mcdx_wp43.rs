@@ -735,7 +735,7 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert_eq!(ws.metadata["source_mcdx"]["custom_unit_base_system"], "us");
 
     // Settings from presentation.xml.
-    assert_eq!(ws.pages.len(), 1);
+    assert_eq!(ws.pages.len(), 3);
     assert!((ws.pages[0].width - 841.89).abs() < 0.1);
     assert!((ws.pages[0].height - 595.276).abs() < 0.1);
     assert_eq!(ws.page_presentation.grid_size, GridSize::Fine);
@@ -1037,7 +1037,7 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
             InlineNode::Run { text, style } => {
                 if text.starts_with("Bold") {
                     assert!(style.bold);
-                    assert_eq!(style.font_size, Some(14.0));
+                    assert_eq!(style.font_size, Some(10.5));
                     assert_eq!(style.color.as_deref(), Some("#FFCC0000"));
                 }
                 if text == "sub" {
@@ -1152,12 +1152,12 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
         }))
     );
 
-    // Page break.
+    // Page break (page 3 of the A4 landscape body, shifted by the 13.5 pt
+    // custom margins).
     assert_eq!(regions[40].kind, RegionKind::PageBreak);
-    assert_eq!(
-        regions[40].pos,
-        mathcrab_document::Position { x: 0.0, y: 1170.0 }
-    );
+    assert_eq!(ws.region_page(regions[40].id), Some(2));
+    assert!((regions[40].pos.x - 13.5).abs() < 0.01);
+    assert!((regions[40].pos.y - 46.948).abs() < 0.01);
 
     // Picture with embedded PNG, converted display dimensions.
     let RegionKind::Image(image) = &regions[41].kind else {
@@ -1476,7 +1476,7 @@ fn rich_text_inline_math_and_style_variants_import() {
                 saw_bold = true;
                 assert!(style.bold);
                 assert_eq!(style.font_family.as_deref(), Some("Consolas"));
-                assert_eq!(style.font_size, Some(11.0));
+                assert_eq!(style.font_size, Some(8.25));
                 assert_eq!(style.color.as_deref(), Some("#0f0"));
                 assert_eq!(style.highlight.as_deref(), Some("#FFFF00"));
             }
@@ -1632,4 +1632,310 @@ fn symbolic_eval_and_program_ast_serialize_round_trip() {
     let reloaded = from_mcrab_str(&canonical).expect("reload calculus/program AST");
     assert_eq!(reloaded, ws);
     assert_eq!(to_mcrab_string(&reloaded).unwrap(), canonical);
+}
+
+#[test]
+fn real_style_field_text_templates_ignore_rendered_cache() {
+    let worksheet = worksheet_xml("");
+    let header = r#"<?xml version="1.0" encoding="UTF-8"?>
+<header xmlns="http://schemas.mathsoft.com/worksheet50" xmlns:ml="http://schemas.mathsoft.com/math50">
+  <regions>
+    <region region-id="1" top="0" left="0">
+      <fieldText>
+        <text><FlowDocument xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"><Paragraph><Run>Page 1 of 1</Run></Paragraph></FlowDocument></text>
+        <pageNumber template="Page_@PageNo_of_@PagesTotal"/>
+      </fieldText>
+    </region>
+    <region region-id="2" top="0" left="200">
+      <fieldText>
+        <text><FlowDocument xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"><Paragraph><Run>Company Standard Definitions.mctx</Run></Paragraph></FlowDocument></text>
+        <fileName/>
+      </fieldText>
+    </region>
+  </regions>
+</header>"#;
+    let footer = r#"<?xml version="1.0" encoding="UTF-8"?>
+<footer xmlns="http://schemas.mathsoft.com/worksheet50" xmlns:ml="http://schemas.mathsoft.com/math50">
+  <regions>
+    <region region-id="3" top="0" left="0">
+      <fieldText>
+        <text><FlowDocument xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"><Paragraph><Run>05/07/2019</Run></Paragraph></FlowDocument></text>
+        <dateSaved template="mm_dd_yyyy"/>
+      </fieldText>
+    </region>
+    <region region-id="4" top="0" left="200">
+      <fieldText>
+        <text><FlowDocument xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"><Paragraph><Run>1</Run></Paragraph></FlowDocument></text>
+        <pageNumber template="(@PageNo)"/>
+      </fieldText>
+    </region>
+  </regions>
+</footer>"#;
+    let archive = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        ("mathcad/worksheet.xml", worksheet.into_bytes()),
+        ("mathcad/header.xml", header.as_bytes().to_vec()),
+        ("mathcad/footer.xml", footer.as_bytes().to_vec()),
+    ]);
+    let report = read_mcdx_bytes_with_report(&archive).expect("import header/footer");
+    assert_eq!(
+        report.worksheet.header_footer.header,
+        vec![
+            HeaderFooterItem::Text("Page ".into()),
+            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
+            HeaderFooterItem::Text(" of ".into()),
+            HeaderFooterItem::Field(HeaderFooterField::TotalPages),
+            HeaderFooterItem::Field(HeaderFooterField::FileName),
+        ]
+    );
+    assert_eq!(
+        report.worksheet.header_footer.footer,
+        vec![
+            HeaderFooterItem::Field(HeaderFooterField::SavedDate),
+            HeaderFooterItem::Text("(".into()),
+            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
+            HeaderFooterItem::Text(")".into()),
+        ]
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn real_style_placeholder_runs_map_wpf_symbol_carets() {
+    let xml = worksheet_xml(
+        r#"
+        <region region-id="1" top="10" left="10" width="320" height="90">
+          <text>
+            <Section xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+              <List MarkerStyle="Decimal">
+                <ListItem>
+                  <Paragraph><Run>Value is </Run><Run> </Run></Paragraph>
+                </ListItem>
+                <ListItem>
+                  <Paragraph><Run>Next is </Run><Run> </Run></Paragraph>
+                </ListItem>
+              </List>
+            </Section>
+            <regions>
+              <region region-id="501" text-caret-position="14">
+                <math><ml:real>1</ml:real></math>
+              </region>
+              <region region-id="502" text-caret-position="31">
+                <math><ml:real>2</ml:real></math>
+              </region>
+            </regions>
+          </text>
+        </region>
+        "#,
+    );
+    let archive = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        ("mathcad/worksheet.xml", xml.into_bytes()),
+    ]);
+    let ws = read_mcdx_bytes(&archive).unwrap();
+    let RegionKind::RichText(document) = &ws.regions()[0].kind else {
+        panic!("expected rich text, got {:?}", ws.regions()[0].kind);
+    };
+    assert_eq!(document.paragraphs.len(), 2);
+    for (paragraph, (text, value)) in document
+        .paragraphs
+        .iter()
+        .zip([("Value is ", 1.0), ("Next is ", 2.0)])
+    {
+        assert_eq!(paragraph.plain_text(), text);
+        assert!(
+            matches!(
+                paragraph.inlines.last(),
+                Some(InlineNode::EmbeddedMath {
+                    statement: Statement::Evaluate(Expr::Number(number)),
+                    ..
+                }) if *number == value
+            ),
+            "inlines: {:?}",
+            paragraph.inlines
+        );
+    }
+    let canonical = to_mcrab_string(&ws).expect("serialize rich text");
+    assert_eq!(from_mcrab_str(&canonical).unwrap(), ws);
+}
+
+#[test]
+fn xaml_package_placeholder_runs_and_font_inheritance_import() {
+    let package = xaml_package(
+        r##"<Section xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" FontFamily="Segoe UI" FontSize="14.6666666666667" Foreground="#FF112233"><Paragraph><Run>Root </Run><Run FontSize="16">Big </Run><Run> </Run></Paragraph></Section>"##,
+    );
+    // Section/LI/Paragraph/Run open tags + prefix text ("Root " 5 + "Big " 4)
+    // => 4 structural open tags + 9 chars = 13; the placeholder space follows
+    // the two text runs, so its caret offset is the sum of 4 open tags,
+    // 2 Run closes/opens? Compute using the same WPF symbol model:
+    // Section(1)+Paragraph(1)+Run1(1)+Root (5)+Run1 close(1)+Run2 open(1)+Big (4)+Run2 close(1)+Run3 open(1)=16.
+    let xml = r#"
+        <region region-id="1" top="10" left="10" width="320" height="80">
+          <text item-idref="rIdFlow1">
+            <FlowDocument xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"/>
+            <regions>
+              <region region-id="501" text-caret-position="16">
+                <math><ml:eval><ml:real>7</ml:real></ml:eval></math>
+              </region>
+            </regions>
+          </text>
+        </region>
+        "#;
+    let worksheet = worksheet_xml(xml);
+    let rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="{RELS_NS}"><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/flowDocument" Target="/mathcad/xaml/FlowDocument0.XamlPackage" Id="rIdFlow1" /></Relationships>"#
+    );
+    let archive = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        ("mathcad/worksheet.xml", worksheet.into_bytes()),
+        ("mathcad/_rels/worksheet.xml.rels", rels.into_bytes()),
+        ("mathcad/xaml/FlowDocument0.XamlPackage", package),
+    ]);
+    let ws = read_mcdx_bytes(&archive).expect("import xaml package with placeholder");
+    let RegionKind::RichText(document) = &ws.regions()[0].kind else {
+        panic!("expected rich text, got {:?}", ws.regions()[0].kind);
+    };
+    let paragraph = &document.paragraphs[0];
+    assert_eq!(paragraph.plain_text(), "Root Big ");
+    assert!(
+        matches!(
+            paragraph.inlines.last(),
+            Some(InlineNode::EmbeddedMath {
+                statement: Statement::Evaluate(Expr::Number(7.0)),
+                ..
+            })
+        ),
+        "inlines: {:?}",
+        paragraph.inlines
+    );
+    let root_style = paragraph
+        .inlines
+        .iter()
+        .find_map(|inline| match inline {
+            InlineNode::Run { text, style } if text == "Root " => Some(style.clone()),
+            _ => None,
+        })
+        .expect("root run");
+    assert_eq!(root_style.font_family.as_deref(), Some("Segoe UI"));
+    assert_eq!(root_style.font_size, Some(11.0));
+    assert_eq!(root_style.color.as_deref(), Some("#FF112233"));
+    let big_style = paragraph
+        .inlines
+        .iter()
+        .find_map(|inline| match inline {
+            InlineNode::Run { text, style } if text == "Big " => Some(style.clone()),
+            _ => None,
+        })
+        .expect("big run");
+    assert_eq!(big_style.font_size, Some(12.0));
+    assert_eq!(big_style.font_family.as_deref(), Some("Segoe UI"));
+}
+
+#[test]
+fn margin_types_paginate_continuous_top_and_shift_body_coordinates() {
+    let worksheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet50" xmlns:ml="http://schemas.mathsoft.com/math50">
+  <regions>
+    <region region-id="0" top="15" left="16"><math><ml:real>1</ml:real></math></region>
+    <region region-id="1" top="864" left="96"><math><ml:real>2</ml:real></math></region>
+  </regions>
+</worksheet>"#;
+    let presentation = r#"<?xml version="1.0" encoding="utf-8"?>
+<presentation xmlns:ws="http://schemas.mathsoft.com/worksheet50" xmlns="http://schemas.ptc.com/mathcad/settings/presentation10">
+  <pageModel paper-code="Letter" grid-size="Standard" orientation="Portrait" margin-type="Standard"/>
+</presentation>"#;
+    let archive = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        ("mathcad/worksheet.xml", worksheet.as_bytes().to_vec()),
+        (
+            "mathcad/settings/presentation.xml",
+            presentation.as_bytes().to_vec(),
+        ),
+    ]);
+    let ws = read_mcdx_bytes(&archive).expect("import margins and pages");
+    assert_eq!(ws.pages.len(), 2);
+    assert_eq!(
+        ws.page_margins,
+        Some(mathcrab_document::PageMargins::uniform(72.0))
+    );
+    // 15*0.75 + 72 = 83.25; 16*0.75 + 72 = 84.
+    assert_eq!(
+        ws.regions()[0].pos,
+        mathcrab_document::Position { x: 84.0, y: 83.25 }
+    );
+    assert_eq!(ws.region_page(ws.regions()[0].id), Some(0));
+    // 864 DIP == 648 pt == Letter body height; second region starts page 2.
+    assert_eq!(
+        ws.regions()[1].pos,
+        mathcrab_document::Position { x: 144.0, y: 72.0 }
+    );
+    assert_eq!(ws.region_page(ws.regions()[1].id), Some(1));
+
+    // "Default" is accepted as Standard for compatibility with older exports.
+    let default_presentation = presentation.replace("Standard", "Default");
+    let archive = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        ("mathcad/worksheet.xml", worksheet.as_bytes().to_vec()),
+        (
+            "mathcad/settings/presentation.xml",
+            default_presentation.into_bytes(),
+        ),
+    ]);
+    let ws = read_mcdx_bytes(&archive).expect("import default margin type");
+    assert_eq!(
+        ws.page_margins,
+        Some(mathcrab_document::PageMargins::uniform(72.0))
+    );
+}
+
+#[test]
+fn compound_unit_names_import_and_serialize_without_warnings_or_errors() {
+    let xml = worksheet_xml(
+        r#"
+        <region region-id="0" top="0" left="0">
+          <math>
+            <ml:globalDefine>
+              <ml:id labels="UNIT">km/h</ml:id>
+              <ml:apply><ml:div/><ml:id>km</ml:id><ml:id>hr</ml:id></ml:apply>
+            </ml:globalDefine>
+          </math>
+        </region>
+        <region region-id="1" top="10" left="0">
+          <math>
+            <ml:define>
+              <ml:id>T</ml:id>
+              <ml:apply><ml:scale/><ml:real>243</ml:real><ml:id labels="UNIT">ft·lbf</ml:id></ml:apply>
+            </ml:define>
+          </math>
+        </region>
+        <region region-id="2" top="20" left="0">
+          <math><ml:eval><ml:id>T</ml:id></ml:eval></math>
+        </region>
+        "#,
+    );
+    let archive = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        ("mathcad/worksheet.xml", xml.into_bytes()),
+    ]);
+    let report = read_mcdx_bytes_with_report(&archive).expect("import compound unit names");
+    match &report.worksheet.regions()[0].kind {
+        RegionKind::Math(Statement::GlobalDefine { name, expr }) => {
+            assert_eq!(name, "km_per_h");
+            assert!(matches!(expr, Expr::Binary { op: BinOp::Div, .. }));
+        }
+        other => panic!("expected global define, got {other:?}"),
+    }
+    let canonical = to_mcrab_string(&report.worksheet).expect("serialize compound unit names");
+    let reloaded = from_mcrab_str(&canonical).expect("reload compound unit names");
+    assert_eq!(reloaded, report.worksheet);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == McdxWarningKind::Approximated)
+    );
 }
