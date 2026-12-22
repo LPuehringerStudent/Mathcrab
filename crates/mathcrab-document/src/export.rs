@@ -1078,6 +1078,7 @@ fn render_plot_svg(
         width: f64::from(width),
         height: f64::from(height),
         outer_margin: 4.0,
+        extra_left_margin: 0.0,
         font_size: 9.0,
         title_font_size: 11.0,
         tick_length: 3.0,

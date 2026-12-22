@@ -133,6 +133,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     enclosing loop), and program rendering now uses Prime 12's double/nested
     vertical bars (including PDF export), `for i ∈ 1..n`, and variable-styled
     local program variables such as `s`.
+- Mathcad-style plot regions: unselected plots now show borderless typeset trace
+  and X-axis expressions with no empty `min`/`tick`/`max` form boxes, custom
+  Y/r limit expressions outside the chart border, and a full
+  width chart canvas; selected plots expose compact inline axis-limit edit fields
+  near the axis ends; `Tab`/`Shift+Tab` cycle through plot fields instead of
+  leaving for app chrome; `Ctrl+G` converts Latin letters to Greek in plot fields
+  (and polar traces accept both `theta` and `θ`); the Legend toggle renders a
+  visible swatch legend for named and unnamed traces in screen and vector PDF
+  output; plot hover dots/readouts snap to the nearest trace sample; Add Trace
+  focuses the new expression; polar angular ticks use 30° steps with non-overlapping
+  labels; and 3D surfaces/meshes/scatter geometry clip to the plot canvas with
+  collision-free axis labels when zoomed.
+- `.mcrab` v0 now round-trips every math AST node, so worksheets containing
+  global definitions (`≡`), symbolic evaluation with keyword/modifier stacks
+  (`→`), calculus operators (`d/dx`, `∫`, `∑`, `∏`, `∇`, limits), and program
+  blocks save and reload cleanly while keeping existing canonical files
+  byte-identical. All new nodes are strictly field- and type-validated.
+- Default result formatting uses Mathcad Prime 12's `ResultFormat` defaults
+  (`General`, 3 decimal places, exponential threshold 3) for scalars and
+  matrix/vector cells: `735.75 N` stays fixed while `2207 J` displays as
+  `2.207 × 10³ J`. Matrix cells honor the active worksheet or per-region
+  `ResultFormat` precision instead of a legacy significant-digit setting.
+- Matrix and vector Fraction cells convert the exact stored value with
+  continued-fraction rational approximation instead of rounding to decimals
+  first, so `-2/3`, `-4/3`, and `1/6` display as `-2/3`, `-4/3`, and `1/6`
+  (and as mixed numbers when Mixed is enabled).
 - WP-40 math formatting and 2D result polish: Math Formatting results now use
   Mathcad Prime's shortest-decimal half-away-from-zero rounding and Unicode
   superscript scientific/engineering exponents (`12.35 × 10³`, `1.235 × 10⁴`);
