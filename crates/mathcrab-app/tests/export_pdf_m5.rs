@@ -321,6 +321,8 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 parse_error: None,
                 editing: false,
                 eval_state: RegionState::Ok,
+                result_matrix: None,
+                result_embedded: false,
             },
         },
         RegionDisplay {
@@ -350,6 +352,8 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 parse_error: None,
                 editing: false,
                 eval_state: RegionState::Empty,
+                result_matrix: None,
+                result_embedded: false,
             },
         },
     ];

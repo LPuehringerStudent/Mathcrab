@@ -11,6 +11,9 @@ use mathcrab_plot::{
     TraceStyle as PlotTraceStyle,
 };
 
+use crate::formatting::{IdentifierLabel, ResultFormatEdit};
+use crate::struct_editor::{InfixKind, PostfixKind, ProgramStatementKind};
+
 /// Minimum display precision (significant digits or fixed decimal places).
 pub const MIN_PRECISION: usize = 1;
 
@@ -23,10 +26,15 @@ pub const DEFAULT_PRECISION: usize = 4;
 /// Top-level tabs displayed in the worksheet Ribbon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RibbonTab {
-    /// Math authoring: regions, operators, Greek symbols, and units.
+    /// Math authoring: regions, operators, calculus, programming, symbolic
+    /// keywords, constants, labels, and units.
     #[default]
     Math,
-    /// Result formatting: number style, precision, and unit display toggles.
+    /// Matrices/Tables: visual `M × N` insert grid, row/column editing, and
+    /// matrix/vector operators.
+    MatricesTables,
+    /// Math Formatting: per-region result formatting, matrix display options,
+    /// and identifier label styling.
     Formatting,
     /// Document and page layout: pages, page setup, grid, zoom, and theme.
     Document,
@@ -37,13 +45,20 @@ pub enum RibbonTab {
 
 impl RibbonTab {
     /// All ribbon tabs in display order.
-    pub const ALL: &'static [Self] = &[Self::Math, Self::Formatting, Self::Document, Self::Plots];
+    pub const ALL: &'static [Self] = &[
+        Self::Math,
+        Self::MatricesTables,
+        Self::Formatting,
+        Self::Document,
+        Self::Plots,
+    ];
 
     /// Human-readable tab title.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Math => "Math",
-            Self::Formatting => "Formatting",
+            Self::MatricesTables => "Matrices/Tables",
+            Self::Formatting => "Math Formatting",
             Self::Document => "Document",
             Self::Plots => "Plots",
         }
@@ -53,9 +68,182 @@ impl RibbonTab {
     pub const fn index(self) -> usize {
         match self {
             Self::Math => 0,
-            Self::Formatting => 1,
-            Self::Document => 2,
-            Self::Plots => 3,
+            Self::MatricesTables => 1,
+            Self::Formatting => 2,
+            Self::Document => 3,
+            Self::Plots => 4,
+        }
+    }
+}
+
+/// Matrix/vector operator shortcuts offered by the Matrices/Tables tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatrixOperatorKind {
+    /// Matrix transpose `Mᵀ`.
+    Transpose,
+    /// Matrix determinant `|M|`.
+    Determinant,
+    /// Matrix inverse `M⁻¹`.
+    Inverse,
+    /// Vector cross product `u × v`.
+    Cross,
+    /// Element-wise vectorization `→v`.
+    Vectorize,
+    /// Matrix row selector `M^<r>`.
+    MatrixRow,
+    /// Matrix column selector `M^<c>`.
+    MatrixColumn,
+    /// Vector sum `∑v`.
+    VectorSum,
+}
+
+/// Metadata for a matrix/vector operator button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MatrixOperatorItem {
+    /// Operator variant.
+    pub kind: MatrixOperatorKind,
+    /// Button glyph.
+    pub glyph: &'static str,
+    /// Human-readable label.
+    pub label: &'static str,
+    /// Mathcad shortcut hint.
+    pub shortcut: &'static str,
+}
+
+/// Matrix/vector operator gallery shown in the Matrices/Tables tab.
+pub const MATRIX_OPERATORS: &[MatrixOperatorItem] = &[
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Transpose,
+        glyph: "Mᵀ",
+        label: "Transpose",
+        shortcut: "Ctrl+Shift+T",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Determinant,
+        glyph: "|M|",
+        label: "Determinant",
+        shortcut: "|M|",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Inverse,
+        glyph: "M⁻¹",
+        label: "Inverse",
+        shortcut: "M⁻¹",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Cross,
+        glyph: "u × v",
+        label: "Cross Product",
+        shortcut: "Ctrl+8",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Vectorize,
+        glyph: "→v",
+        label: "Vectorize",
+        shortcut: "Ctrl+Shift+6",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::MatrixRow,
+        glyph: "M⟨r⟩",
+        label: "Row",
+        shortcut: "M^<r>",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::MatrixColumn,
+        glyph: "M⟨c⟩",
+        label: "Column",
+        shortcut: "M^<c>",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::VectorSum,
+        glyph: "∑v",
+        label: "Vector Sum",
+        shortcut: "∑v",
+    },
+];
+
+/// Built-in math constant offered in the Constants ▾ menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConstantPaletteItem {
+    /// Symbol inserted at the caret.
+    pub symbol: &'static str,
+    /// Human-readable name.
+    pub label: &'static str,
+}
+
+/// Mathcad constants catalog shown in the Math tab.
+pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
+    ConstantPaletteItem {
+        symbol: "π",
+        label: "Pi",
+    },
+    ConstantPaletteItem {
+        symbol: "e",
+        label: "Euler's number",
+    },
+    ConstantPaletteItem {
+        symbol: "g",
+        label: "Gravitational acceleration",
+    },
+    ConstantPaletteItem {
+        symbol: "c",
+        label: "Speed of light",
+    },
+    ConstantPaletteItem {
+        symbol: "∞",
+        label: "Infinity",
+    },
+    ConstantPaletteItem {
+        symbol: "i",
+        label: "Imaginary unit",
+    },
+    ConstantPaletteItem {
+        symbol: "G",
+        label: "Gravitational constant",
+    },
+    ConstantPaletteItem {
+        symbol: "h",
+        label: "Planck constant",
+    },
+    ConstantPaletteItem {
+        symbol: "k",
+        label: "Boltzmann constant",
+    },
+    ConstantPaletteItem {
+        symbol: "N",
+        label: "Avogadro constant",
+    },
+    ConstantPaletteItem {
+        symbol: "R",
+        label: "Gas constant",
+    },
+];
+
+/// Worksheet unit-system selector choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UnitSystemKind {
+    /// International System of Units (default).
+    #[default]
+    Si,
+    /// US Customary units.
+    UsCs,
+    /// Centimetre-gram-second system.
+    Cgs,
+    /// User-defined custom unit system.
+    Custom,
+}
+
+impl UnitSystemKind {
+    /// All unit systems in display order.
+    pub const ALL: &'static [Self] = &[Self::Si, Self::UsCs, Self::Cgs, Self::Custom];
+
+    /// Human-readable label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Si => "SI",
+            Self::UsCs => "USCS",
+            Self::Cgs => "CGS",
+            Self::Custom => "Custom",
         }
     }
 }
@@ -382,6 +570,72 @@ pub enum RibbonAction {
     PlotToggleLegend,
     /// Toggle inline axis-expression placeholders.
     PlotToggleAxisExpressions,
+    /// Insert a definite integral template.
+    InsertIntegral,
+    /// Insert a derivative or partial derivative template.
+    InsertDerivative {
+        /// True for a partial derivative.
+        partial: bool,
+    },
+    /// Insert a summation template.
+    InsertSummation,
+    /// Insert a product template.
+    InsertProduct,
+    /// Insert a limit template.
+    InsertLimit,
+    /// Insert a gradient template.
+    InsertGradient,
+    /// Wrap the active expression with a postfix/accent operator.
+    InsertPostfix(PostfixKind),
+    /// Insert an infix operator with the active expression on the left.
+    InsertInfix(InfixKind),
+    /// Convert the current statement into a global definition (`≡`).
+    InsertGlobalDefine,
+    /// Insert a bold equality comparison (`=`).
+    InsertBoldEqual,
+    /// Insert a symbolic evaluation arrow (`→`).
+    InsertSymbolicEval,
+    /// Insert a vertical-bar program block.
+    InsertProgram,
+    /// Insert a programming construct inside the program block.
+    InsertProgramStatement(ProgramStatementKind),
+    /// Add a keyword or modifier to the symbolic evaluation stack.
+    AddSymbolicKeyword(&'static str),
+    /// Remove the active keyword from the symbolic evaluation stack.
+    RemoveSymbolicKeyword,
+    /// Toggle `Hide LHS` on the symbolic evaluation.
+    ToggleHideSymbolicLhs,
+    /// Toggle `Hide Keywords` on the symbolic evaluation.
+    ToggleHideSymbolicKeywords,
+    /// Apply an identifier label style to the active token.
+    SetLabel(IdentifierLabel),
+    /// Apply a per-region (or worksheet default) result-format edit.
+    ResultFormatEdit(ResultFormatEdit),
+    /// Insert a matrix row above the active cell.
+    MatrixInsertRowAbove,
+    /// Insert a matrix row below the active cell.
+    MatrixInsertRowBelow,
+    /// Insert a matrix column left of the active cell.
+    MatrixInsertColLeft,
+    /// Insert a matrix column right of the active cell.
+    MatrixInsertColRight,
+    /// Delete the active matrix row.
+    MatrixDeleteRow,
+    /// Delete the active matrix column.
+    MatrixDeleteCol,
+    /// Insert a matrix of the selected visual-picker dimensions.
+    MatrixSetSize {
+        /// Row count.
+        rows: usize,
+        /// Column count.
+        cols: usize,
+    },
+    /// Insert a matrix/vector operator shortcut.
+    InsertMatrixOperator(MatrixOperatorKind),
+    /// Insert a built-in math constant symbol.
+    InsertConstant(&'static str),
+    /// Select the worksheet unit system.
+    SetUnitSystem(UnitSystemKind),
 }
 
 /// Pure UI state owned by the Ribbon controller.
@@ -1022,7 +1276,7 @@ mod tests {
 
     #[test]
     fn ribbon_tabs_all_and_indices_are_consistent() {
-        assert_eq!(RibbonTab::ALL.len(), 4);
+        assert_eq!(RibbonTab::ALL.len(), 5);
         for (expected_idx, &tab) in RibbonTab::ALL.iter().enumerate() {
             assert_eq!(tab.index(), expected_idx);
             assert!(!tab.label().is_empty());
