@@ -394,6 +394,46 @@ fn is_resolved_builtin(reference: &SymbolRef) -> bool {
     }
 }
 
+/// Extract dependency symbols from plot trace and axis expression sources.
+///
+/// Plot expressions are parsed with `mathcrab-parser`; parse-invalid
+/// expressions contribute no dependency edges so they still render an inline
+/// error without breaking the worksheet graph. Plot-local sampling variables
+/// (`x`, `t`, `theta`, `θ`) are treated as bound parameters so they do not
+/// resolve to unrelated worksheet definitions.
+pub fn extract_plot_symbols(region: RegionId, expressions: &[String]) -> StatementSymbols {
+    let _ = region;
+    let mut references = Vec::new();
+    let mut free: BTreeSet<SymbolRef> = BTreeSet::new();
+    let mut truncated = false;
+    for source in expressions {
+        if source.trim().is_empty() || truncated {
+            continue;
+        }
+        let Ok(statement) = mathcrab_parser::parse_statement(source) else {
+            continue;
+        };
+        let expr = match &statement {
+            Statement::Evaluate(expr) => expr,
+            Statement::Define { expr, .. } | Statement::DefineFunction { body: expr, .. } => expr,
+        };
+        let collected = collect_references(expr, &mut truncated);
+        for reference in collected {
+            if matches!(reference.name.as_str(), "x" | "t" | "theta" | "θ") {
+                continue;
+            }
+            free.insert(reference.clone());
+            references.push(reference);
+        }
+    }
+    StatementSymbols {
+        references,
+        free_references: free.into_iter().collect(),
+        truncated,
+        ..StatementSymbols::default()
+    }
+}
+
 impl DependencyIndex {
     /// Build the static dependency index from regions in reading order.
     ///
@@ -404,20 +444,37 @@ impl DependencyIndex {
     /// empty math regions; those still appear in [`Self::order`] so callers
     /// can keep deterministic plans and reading-order positions.
     pub fn build(regions: &[(RegionId, Option<Statement>)]) -> Self {
+        let inputs: Vec<(RegionId, Option<Statement>, Vec<String>)> = regions
+            .iter()
+            .map(|(id, statement)| (*id, statement.clone(), Vec::new()))
+            .collect();
+        Self::build_with_plots(&inputs)
+    }
+
+    /// Build the static dependency index including plot region expressions.
+    ///
+    /// Each item is `(region_id, statement, plot_expressions)`. Math regions
+    /// supply a statement; plot regions supply trace/axis expression sources
+    /// used only for dependency edges, so editing an upstream definition marks
+    /// dependent plots dirty alongside math regions.
+    pub fn build_with_plots(regions: &[(RegionId, Option<Statement>, Vec<String>)]) -> Self {
         let mut index = Self::default();
         let mut current: BTreeMap<String, RegionId> = BTreeMap::new();
 
-        for (region_id, statement) in regions {
+        for (region_id, statement, plot_expressions) in regions {
             if index.order.contains(region_id) {
                 continue;
             }
             index.order.push(*region_id);
             index.dependencies.entry(*region_id).or_default();
             index.dependents.entry(*region_id).or_default();
-            let Some(statement) = statement else {
+            let symbols = if let Some(statement) = statement {
+                extract_statement_symbols(*region_id, statement)
+            } else if !plot_expressions.is_empty() {
+                extract_plot_symbols(*region_id, plot_expressions)
+            } else {
                 continue;
             };
-            let symbols = extract_statement_symbols(*region_id, statement);
             let mut resolved_for_region: BTreeMap<String, RegionId> = BTreeMap::new();
             let mut unresolved_for_region: BTreeSet<SymbolRef> = BTreeSet::new();
 
