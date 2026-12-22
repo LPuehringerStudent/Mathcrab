@@ -816,17 +816,80 @@ fn emit_program(
     let bar_width = non_negative(program.bar_width.0);
     let bar_gap = non_negative(program.bar_gap.0);
     let height = non_negative(program.metrics.height.0);
-    let bar_x = ox + bar_width * 0.5;
     let top = oy + padding;
     let bottom = (oy + height - padding).max(top);
-    out.push(DrawOp::Line {
-        from: Point { x: bar_x, y: top },
-        to: Point {
-            x: bar_x,
-            y: bottom,
-        },
-        width: bar_width.max(1.0),
-    });
+    // Mathcad Prime 12 draws program blocks with a double outer vertical bar
+    // (`||`) plus a nested double bar around every indented control body.
+    let first_bar_x = ox + bar_width * 0.5;
+    let second_bar_x = first_bar_x + (bar_width * 1.7).max(1.7);
+    let stroke = bar_width.max(1.0);
+    for bar_x in [first_bar_x, second_bar_x] {
+        if out.len() >= MAX_DRAW_OPS {
+            break;
+        }
+        out.push(DrawOp::Line {
+            from: Point { x: bar_x, y: top },
+            to: Point {
+                x: bar_x,
+                y: bottom,
+            },
+            width: stroke,
+        });
+    }
+    let mut lines: Vec<(f32, f32, usize)> = Vec::with_capacity(program.lines.len());
+    let mut y = top;
+    for line in &program.lines {
+        let line_height = non_negative(line.content.metrics().height.0).max(1.0);
+        lines.push((y, y + line_height, line.indent));
+        y += line_height + line_gap;
+    }
+    let max_indent = lines
+        .iter()
+        .map(|(_, _, indent)| *indent)
+        .max()
+        .unwrap_or(0);
+    let base_x = ox + bar_width + bar_gap;
+    for level in 1..=max_indent {
+        let mut run_start: Option<f32> = None;
+        let mut run_end = 0.0_f32;
+        let flush = |start: &mut Option<f32>, end: f32, out: &mut Vec<DrawOp>| {
+            let Some(run_top) = start.take() else {
+                return;
+            };
+            let x = base_x + (level as f32 - 1.0) * indent_width + indent_width * 0.42;
+            let nested_stroke = (bar_width * 0.72).max(0.8);
+            let separation = (bar_width * 1.15).max(1.25);
+            for offset in [0.0_f32, separation] {
+                if out.len() >= MAX_DRAW_OPS {
+                    break;
+                }
+                out.push(DrawOp::Line {
+                    from: Point {
+                        x: x + offset,
+                        y: run_top,
+                    },
+                    to: Point {
+                        x: x + offset,
+                        y: end,
+                    },
+                    width: nested_stroke,
+                });
+            }
+        };
+        for &(line_top, line_bottom, indent) in &lines {
+            if indent >= level {
+                if run_start.is_none() {
+                    run_start = Some(line_top);
+                }
+                run_end = line_bottom;
+            } else if run_start.is_some() {
+                flush(&mut run_start, run_end, out);
+            }
+        }
+        if run_start.is_some() {
+            flush(&mut run_start, run_end, out);
+        }
+    }
     let mut y = top;
     for line in &program.lines {
         if out.len() >= MAX_DRAW_OPS {
