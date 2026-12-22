@@ -179,20 +179,22 @@ impl TextStyle {
 
     /// Select the font style flags for a semantic [`TextRole`].
     ///
-    /// Variables follow `italic_identifiers`; numbers, units, operators,
-    /// functions, keywords, string literals, and placeholders are always
-    /// upright.
+    /// Mathcad Prime styles variables as italic, physical units as bold
+    /// italic (drawn in dark navy by the painter), keywords as bold upright,
+    /// and numbers, operators, functions, strings and placeholders as upright
+    /// regular. See `FontConstants.GetDefaultIdLabelFormat` in the Mathcad
+    /// Prime 12 reference sources.
     pub const fn for_role(role: TextRole, italic_identifiers: bool) -> Self {
         match role {
             TextRole::Variable => Self {
                 italic: italic_identifiers,
                 bold: false,
             },
+            TextRole::Unit => Self::BOLD_ITALIC,
+            TextRole::Keyword => Self::BOLD,
             TextRole::Number
-            | TextRole::Unit
             | TextRole::Operator
             | TextRole::Function
-            | TextRole::Keyword
             | TextRole::StringLiteral
             | TextRole::Placeholder => Self::NORMAL,
         }
@@ -214,9 +216,6 @@ impl TextStyle {
         if text == PLACEHOLDER_GLYPH {
             return TextRole::Placeholder;
         }
-        if style.italic {
-            return TextRole::Variable;
-        }
         if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
             return TextRole::StringLiteral;
         }
@@ -226,8 +225,14 @@ impl TextStyle {
         if is_number_token(text) {
             return TextRole::Number;
         }
+        // Units are bold italic in Mathcad Prime; check the unit predicate
+        // before the generic italic-variable fallback so navy unit styling
+        // survives the bold-italic face.
         if is_unit.is_some_and(|pred| pred(text)) || text.starts_with('°') {
             return TextRole::Unit;
+        }
+        if style.italic {
+            return TextRole::Variable;
         }
         if text.chars().all(|ch| !ch.is_alphanumeric() && ch != '_') {
             return TextRole::Operator;
@@ -347,6 +352,8 @@ pub struct Superscript {
     pub script: std::boxed::Box<LayoutBox>,
     /// Upward baseline offset of the script in points.
     pub shift: Height,
+    /// Horizontal gap between the base and the raised script, in points.
+    pub gap: Width,
 }
 
 /// A base box with a lowered script.
@@ -365,6 +372,8 @@ pub struct Subscript {
     pub script: std::boxed::Box<LayoutBox>,
     /// Downward baseline offset of the script in points.
     pub shift: Height,
+    /// Horizontal gap between the base and the lowered script, in points.
+    pub gap: Width,
 }
 
 /// A radical sign with a radicand and an optional degree index.

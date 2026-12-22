@@ -1896,12 +1896,14 @@ fn render_bridge_malformed_non_finite_boxes_never_panic_and_emit_finite_ops() {
             base: Box::new(leaf.clone()),
             script: Box::new(leaf.clone()),
             shift: Height(f32::NAN),
+            gap: Width(f32::NAN),
         }),
         LayoutBox::Subscript(Subscript {
             metrics: nan_metrics,
             base: Box::new(leaf.clone()),
             script: Box::new(leaf.clone()),
             shift: Height(-10.0),
+            gap: Width(-2.0),
         }),
         LayoutBox::Radical(Radical {
             metrics: nan_metrics,

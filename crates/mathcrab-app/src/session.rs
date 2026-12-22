@@ -17,6 +17,8 @@ use mathcrab_document::{RegionKind, RichTextDocument, Worksheet};
 use mathcrab_parser::parse_statement;
 use mathcrab_render::to_text;
 
+use crate::formatting::source_has_explicit_eval;
+
 use crate::editor::{EditBuffer, Selection, Template};
 use crate::history::{EditHistory, EditKind, EditTransaction};
 use crate::rich_text_editor::RichTextEditor;
@@ -152,6 +154,21 @@ struct RegionEdit {
     parsed: ParseState,
     last_valid_statement: Option<Statement>,
     last_valid_source: String,
+    /// True when a parsed `Statement::Evaluate` came from an explicit `=`
+    /// suffix (or a persisted `.mcrab` evaluation), false for a bare
+    /// expression typed without `=`.
+    explicit_eval: bool,
+    /// Initial source loaded from a persisted worksheet statement.
+    initial_source: String,
+    /// True when the initial persisted statement was an explicit
+    /// `Statement::Evaluate` (which has no `=` marker in linear source).
+    initial_eval: bool,
+    /// True while the buffer still holds the synthetic linear source
+    /// generated from the worksheet AST (`to_text`), rather than live user
+    /// source (which may carry explicit grouping parentheses).
+    synthetic_source: bool,
+    /// Initial synthetic-source state for history round-trips.
+    initial_synthetic: bool,
     kind: RegionEditKind,
     rich: Option<RichTextEditor>,
 }
@@ -164,11 +181,17 @@ impl RegionEdit {
             ParseState::Valid(parsed_statement) => (Some(parsed_statement.clone()), source.clone()),
             ParseState::Empty | ParseState::Invalid(_) => (Some(statement.clone()), source.clone()),
         };
+        let explicit_eval = matches!(statement, Statement::Evaluate(_));
         Self {
-            buffer: EditBuffer::from_source(source),
+            buffer: EditBuffer::from_source(source.clone()),
             parsed,
             last_valid_statement,
             last_valid_source,
+            explicit_eval,
+            initial_source: source,
+            initial_eval: explicit_eval,
+            synthetic_source: true,
+            initial_synthetic: true,
             kind: RegionEditKind::Math,
             rich: None,
         }
@@ -180,6 +203,11 @@ impl RegionEdit {
             parsed: ParseState::Empty,
             last_valid_statement: None,
             last_valid_source: String::new(),
+            explicit_eval: false,
+            initial_source: String::new(),
+            initial_eval: false,
+            synthetic_source: false,
+            initial_synthetic: false,
             kind: RegionEditKind::Text,
             rich: None,
         }
@@ -191,6 +219,11 @@ impl RegionEdit {
             parsed: ParseState::Empty,
             last_valid_statement: None,
             last_valid_source: String::new(),
+            explicit_eval: false,
+            initial_source: String::new(),
+            initial_eval: false,
+            synthetic_source: false,
+            initial_synthetic: false,
             kind: RegionEditKind::RichText,
             rich: Some(RichTextEditor::new(document.clone())),
         }
@@ -202,9 +235,26 @@ impl RegionEdit {
             parsed: ParseState::Empty,
             last_valid_statement: None,
             last_valid_source: String::new(),
+            explicit_eval: false,
+            initial_source: String::new(),
+            initial_eval: false,
+            synthetic_source: false,
+            initial_synthetic: false,
             kind: RegionEditKind::Math,
             rich: None,
         }
+    }
+
+    fn update_explicit_eval(&mut self, source: &str, parsed: &ParseState) {
+        self.synthetic_source = self.initial_synthetic && source == self.initial_source;
+        if !matches!(parsed, ParseState::Valid(_)) {
+            return;
+        }
+        self.explicit_eval = if matches!(parsed, ParseState::Valid(Statement::Evaluate(_))) {
+            source_has_explicit_eval(source) || (self.initial_eval && source == self.initial_source)
+        } else {
+            false
+        };
     }
 
     fn is_math(&self) -> bool {
@@ -436,6 +486,24 @@ impl EditorSession {
             .get(&region_id)
             .filter(|region| region.is_math())
             .map(|region| &region.parsed)
+    }
+
+    /// Whether a math region's buffer still holds the synthetic linear source
+    /// generated from the persisted AST (rather than live user edits).
+    pub fn region_source_is_synthetic(&self, region_id: u64) -> Option<bool> {
+        self.regions
+            .get(&region_id)
+            .filter(|region| region.is_math())
+            .map(|region| region.synthetic_source)
+    }
+
+    /// Whether a math region's live source explicitly ends with `=`
+    /// (or came from a persisted `.mcrab` evaluation statement).
+    pub fn region_has_explicit_eval(&self, region_id: u64) -> Option<bool> {
+        self.regions
+            .get(&region_id)
+            .filter(|region| region.is_math())
+            .map(|region| region.explicit_eval)
     }
 
     /// Last valid AST retained for stale display while source is invalid.
@@ -688,6 +756,7 @@ impl EditorSession {
             .buffer
             .restore(source, Selection::caret(source.len()));
         if region.is_math() {
+            region.update_explicit_eval(source, &parsed);
             if let ParseState::Valid(statement) = &parsed {
                 region.last_valid_statement = Some(statement.clone());
                 region.last_valid_source = source.to_string();
@@ -920,6 +989,7 @@ impl EditorSession {
             .buffer
             .restore(source, Selection::caret(source.len()));
         if !is_text {
+            region.update_explicit_eval(source, &parsed);
             if let ParseState::Valid(statement) = &parsed {
                 region.last_valid_statement = Some(statement.clone());
                 region.last_valid_source = source.to_string();
@@ -1052,6 +1122,7 @@ impl EditorSession {
         if let Some(parsed) = parsed
             && let Some(region) = self.regions.get_mut(&region_id)
         {
+            region.update_explicit_eval(&after_source, &parsed);
             if let ParseState::Valid(statement) = &parsed {
                 region.last_valid_statement = Some(statement.clone());
                 region.last_valid_source = after_source.clone();
@@ -1108,6 +1179,7 @@ impl EditorSession {
         let region = self.regions.get_mut(&region_id)?;
         region.buffer.restore(source, selection);
         if !is_text {
+            region.update_explicit_eval(source, &parsed);
             if let ParseState::Valid(statement) = &parsed {
                 region.last_valid_statement = Some(statement.clone());
                 region.last_valid_source = source.to_string();
