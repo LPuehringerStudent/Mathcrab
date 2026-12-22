@@ -120,9 +120,11 @@ fn parse_invalid_upstream_marks_dependent_stale_and_errors_attach_to_regions() {
     );
     let mut harness = build_harness(app);
 
-    // Break the upstream definition: last valid AST is retained; the
-    // definition and its F-dependent region both receive stale markers.
-    edit_region(&mut harness, "Math region 0:", "F :=");
+    // Break the upstream definition with a genuinely invalid token: the last
+    // valid AST is retained; the definition and its F-dependent region both
+    // receive stale markers. (An unfinished placeholder such as `F := ▯` is a
+    // valid incomplete structural expression and is covered separately.)
+    edit_region(&mut harness, "Math region 0:", "F := @");
     assert_eq!(region_state(&harness, 0), RegionState::Stale);
     assert_eq!(region_state(&harness, 1), RegionState::Stale);
     assert_eq!(region_state(&harness, 2), RegionState::Ok);

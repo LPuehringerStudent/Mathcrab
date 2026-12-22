@@ -23,6 +23,10 @@ use crate::tree::{
 /// Thin space (`U+2009`) used between numeric values and unit symbols.
 const THIN_SPACE: &str = "\u{2009}";
 
+/// Canonical identifier marker used to round-trip empty structural
+/// placeholder slots through the linear parser and `.mcrab` ASTs.
+const PLACEHOLDER_TOKEN: &str = "__mathcrab_placeholder__";
+
 /// Maximum recursion depth honoured by [`layout`].
 ///
 /// Expressions nested deeper than this are replaced by an ellipsis text box
@@ -529,6 +533,9 @@ fn layout_identifier(
     shaper: &dyn TextShaper,
     options: &LayoutOptions<'_>,
 ) -> LayoutBox {
+    if name == PLACEHOLDER_TOKEN {
+        return layout_placeholder(style, None);
+    }
     let role = if options.is_unit_ident(name) {
         TextRole::Unit
     } else {
@@ -2058,7 +2065,7 @@ fn layout_program_for(
 ) {
     let gap = Width(style.em(style.operator_gap));
     let var_box = ident_box(var, style, shaper);
-    let in_box = text_box("in", style.font_size, TextStyle::NORMAL, shaper, None);
+    let in_box = text_box("∈", style.font_size, TextStyle::NORMAL, shaper, None);
     let iterable_box = layout_expr(iterable, style, shaper, options, depth + 1);
     let head = row_box(
         vec![

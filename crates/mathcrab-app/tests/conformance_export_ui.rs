@@ -1276,9 +1276,44 @@ fn wp41_pdf_export_renders_headers_footers_areas_images_tables_and_solve_blocks(
             rows: vec![vec![1.0, 2.0], vec![3.0, 4.0]],
         },
     ));
-    assert!(
-        document_regions::insert_solve_block(&mut ws, 0, Position { x: 72.0, y: 340.0 }).is_some()
-    );
+    let solve =
+        document_regions::insert_solve_block(&mut ws, 0, Position { x: 72.0, y: 340.0 }).unwrap();
+    use mathcrab_document::SolveBlockRole;
+    document_regions::append_solve_block_child(
+        &mut ws,
+        solve,
+        SolveBlockRole::Guess,
+        RegionKind::Math(Statement::Define {
+            name: "x".into(),
+            expr: Expr::Number(2.0),
+        }),
+    )
+    .unwrap();
+    document_regions::append_solve_block_child(
+        &mut ws,
+        solve,
+        SolveBlockRole::Constraint,
+        RegionKind::Math(Statement::Evaluate(Expr::Compare {
+            op: mathcrab_core::CompareOp::Eq,
+            lhs: Box::new(Expr::Binary {
+                op: mathcrab_core::BinOp::Pow,
+                lhs: Box::new(Expr::Ident("x".into())),
+                rhs: Box::new(Expr::Number(2.0)),
+            }),
+            rhs: Box::new(Expr::Number(4.0)),
+        })),
+    )
+    .unwrap();
+    document_regions::append_solve_block_child(
+        &mut ws,
+        solve,
+        SolveBlockRole::Solver,
+        RegionKind::Math(Statement::Evaluate(Expr::Call {
+            name: "Find".into(),
+            args: vec![Expr::Ident("x".into())],
+        })),
+    )
+    .unwrap();
 
     let pdf = parse_pdf(export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap());
     assert_eq!(pdf.pages().len(), 1);
