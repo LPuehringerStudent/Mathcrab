@@ -1234,4 +1234,16 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "vectorize(expr)",
         "Evaluate an expression element-wise.",
     ),
+    FunctionDoc::new(
+        "CreateMesh",
+        Vector,
+        "CreateMesh(f, [u0, u1, v0, v1, n, m])",
+        "Build a 3D surface mesh from f(u, v) or three coordinate functions.",
+    ),
+    FunctionDoc::new(
+        "CreateSpace",
+        Vector,
+        "CreateSpace(f, [t0, t1, n])",
+        "Build a 3D parametric curve from f(t) or three coordinate functions.",
+    ),
 ];
