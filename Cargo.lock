@@ -1893,6 +1893,7 @@ dependencies = [
  "krilla",
  "mathcrab-core",
  "mathcrab-document",
+ "mathcrab-io",
  "mathcrab-parser",
  "mathcrab-plot",
  "mathcrab-render",
@@ -1916,6 +1917,7 @@ dependencies = [
 name = "mathcrab-core"
 version = "0.1.0"
 dependencies = [
+ "mathcrab-io",
  "mathcrab-units",
 ]
 
