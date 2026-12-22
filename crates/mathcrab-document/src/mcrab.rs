@@ -155,7 +155,7 @@ use crate::settings::{
 use crate::{
     Area, ComboRow, ControlKind, ControlRegion, GridSize, HeaderFooterField, HeaderFooterItem,
     HeaderFooterSet, ImageContent, ImageFormat, ImageSource, IncludeWorksheet,
-    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, Metadata, Page,
+    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins,
     PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position, RadioOption, Region,
     RegionKind, Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole,
     TableColumn, TableData, UnitSystem, Worksheet,
@@ -371,9 +371,10 @@ fn index_path(parent: &str, index: usize) -> String {
 }
 
 fn validate_identifier(name: &str, path: &str) -> Result<(), McrabError> {
-    // `∞` and `∂` are lexed as identifier tokens for calculus bounds/operators
-    // even though they are symbol characters outside `is_valid_identifier`.
-    if is_valid_identifier(name) || matches!(name, "∞" | "∂") {
+    // `∞`, `infinity`, and `∂` are lexed as identifier tokens for calculus
+    // bounds/operators even though they are symbol characters outside
+    // `is_valid_identifier`.
+    if is_valid_identifier(name) || matches!(name, "∞" | "infinity" | "∂") {
         Ok(())
     } else {
         Err(validation(
@@ -1638,7 +1639,7 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
     let title = require_string(object, "title", "")?.to_string();
     let pages = parse_pages(require_field(object, "pages", "")?)?;
     let regions = parse_regions(require_field(object, "regions", "")?, pages.len())?;
-    let (settings, calculation, result_format, page_presentation) =
+    let (settings, calculation, result_format, page_presentation, page_margins) =
         parse_worksheet_settings(require_field(object, "settings", "")?)?;
     let header_footer = match object.get("header_footer") {
         Some(value) => parse_header_footer(value)?,
@@ -1690,6 +1691,7 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
         result_format,
         header_footer,
         page_presentation,
+        page_margins,
         metadata,
         region_sizes,
         region_pages,
@@ -1798,6 +1800,7 @@ fn parse_worksheet_settings(
         CalculationSettings,
         ResultFormat,
         PagePresentation,
+        Option<PageMargins>,
     ),
     McrabError,
 > {
@@ -1811,6 +1814,7 @@ fn parse_worksheet_settings(
             "calculation",
             "result_format",
             "page_presentation",
+            "page_margins",
         ],
         "settings",
     )?;
@@ -1845,6 +1849,10 @@ fn parse_worksheet_settings(
         Some(value) => parse_page_presentation(value, "settings.page_presentation")?,
         None => PagePresentation::default(),
     };
+    let page_margins = object
+        .get("page_margins")
+        .map(|value| parse_page_margins(value, "settings.page_margins"))
+        .transpose()?;
     Ok((
         Settings {
             unit_system,
@@ -1854,7 +1862,41 @@ fn parse_worksheet_settings(
         calculation,
         result_format,
         page_presentation,
+        page_margins,
     ))
+}
+
+fn parse_page_margins(value: &Value, path: &str) -> Result<PageMargins, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["left", "top", "right", "bottom"], path)?;
+    let margins = PageMargins {
+        left: number_to_f32(
+            require_f64(object, "left", path)?,
+            &child_path(path, "left"),
+        )?,
+        top: number_to_f32(require_f64(object, "top", path)?, &child_path(path, "top"))?,
+        right: number_to_f32(
+            require_f64(object, "right", path)?,
+            &child_path(path, "right"),
+        )?,
+        bottom: number_to_f32(
+            require_f64(object, "bottom", path)?,
+            &child_path(path, "bottom"),
+        )?,
+    };
+    validate_page_margins(&margins, path)?;
+    Ok(margins)
+}
+
+fn validate_page_margins(margins: &PageMargins, path: &str) -> Result<(), McrabError> {
+    if margins.is_valid() {
+        Ok(())
+    } else {
+        Err(validation(
+            path,
+            format!("margins must be finite and between 0 and {MAX_PAGE_DIMENSION_PT} points"),
+        ))
+    }
 }
 
 fn parse_page_presentation(value: &Value, path: &str) -> Result<PagePresentation, McrabError> {
@@ -6148,6 +6190,33 @@ impl CanonicalWriter {
                 3,
                 "settings.page_presentation",
             )?;
+        }
+        if let Some(margins) = &worksheet.page_margins {
+            validate_page_margins(margins, "settings.page_margins")?;
+            self.out.push_str(",\n");
+            self.push_indent(2);
+            self.out.push_str("\"page_margins\": {");
+            for (index, (key, value)) in [
+                ("left", margins.left),
+                ("top", margins.top),
+                ("right", margins.right),
+                ("bottom", margins.bottom),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if index > 0 {
+                    self.out.push(',');
+                }
+                self.out.push('\n');
+                self.push_indent(3);
+                self.push_json_string(key, "settings.page_margins")?;
+                self.out.push_str(": ");
+                self.push_f32(value, "settings.page_margins")?;
+            }
+            self.out.push('\n');
+            self.push_indent(2);
+            self.out.push('}');
         }
         self.out.push('\n');
         self.push_indent(1);
