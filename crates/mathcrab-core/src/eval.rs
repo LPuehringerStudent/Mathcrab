@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{E, PI};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mathcrab_units::{Dimension, Quantity, UnitError, UnitScale, lookup_unit_info};
 
@@ -162,14 +163,27 @@ impl<'a> EvalContext<'a> {
 
 /// Variables defined so far. Worksheets are evaluated top-to-bottom,
 /// left-to-right, so a region only sees definitions above it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Environment {
     vars: HashMap<String, Value>,
     origin: i64,
     tol: f64,
     ctol: f64,
     max_program_steps: usize,
-    rng_state: Cell<u64>,
+    rng_state: AtomicU64,
+}
+
+impl Clone for Environment {
+    fn clone(&self) -> Self {
+        Self {
+            vars: self.vars.clone(),
+            origin: self.origin,
+            tol: self.tol,
+            ctol: self.ctol,
+            max_program_steps: self.max_program_steps,
+            rng_state: AtomicU64::new(self.rng_state.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl Default for Environment {
@@ -180,7 +194,7 @@ impl Default for Environment {
             tol: DEFAULT_TOL,
             ctol: solvers::DEFAULT_CTOL,
             max_program_steps: MAX_PROGRAM_STEPS,
-            rng_state: Cell::new(1),
+            rng_state: AtomicU64::new(1),
         }
     }
 }
@@ -297,7 +311,10 @@ impl Environment {
     }
 
     /// Shared deterministic PRNG state used by `rnd`, `Seed`, and samplers.
-    pub(crate) fn rng_state(&self) -> &Cell<u64> {
+    ///
+    /// Atomic storage keeps [`Environment`] `Send + Sync` so solver closures
+    /// capturing a cloned environment can run on parallel worker threads.
+    pub(crate) fn rng_state(&self) -> &AtomicU64 {
         &self.rng_state
     }
 
