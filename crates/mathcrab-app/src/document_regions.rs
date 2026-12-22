@@ -557,7 +557,7 @@ fn layout_area_children(
     base: Position,
     children: &[Region],
     measured: &BTreeMap<u64, DisplaySize>,
-    disabled: &BTreeSet<u64>,
+    _disabled: &BTreeSet<u64>,
     parent_hidden: bool,
     depth: usize,
     placements: &mut Vec<RegionPlacement>,
@@ -585,7 +585,9 @@ fn layout_area_children(
             x: base.x + local_pos.x,
             y: base.y + local_pos.y,
         };
-        let hidden = parent_hidden || disabled.contains(&child.id);
+        // Disabled regions stay visible (dimmed) like their top-level peers;
+        // only ancestors of a collapsed area hide their children.
+        let hidden = parent_hidden;
         match &child.kind {
             RegionKind::Area(area) => {
                 let width = (page_width - base.x - margins.right).max(120.0);
@@ -596,7 +598,7 @@ fn layout_area_children(
                     visual_pos,
                     &area.children,
                     measured,
-                    disabled,
+                    _disabled,
                     hidden || area.collapsed,
                     depth + 1,
                     &mut nested_placements,
@@ -1256,17 +1258,36 @@ pub fn resize_image_by(worksheet: &mut Worksheet, id: u64, dw: f32, dh: f32) -> 
         .region_size(id)
         .map_or(content.display_height, |size| size.height)
         .max(MIN_IMAGE_SIZE_PT);
-    let aspect = if content.display_height > 0.0 {
+    let aspect = if content.display_width > 0.0 && content.display_height > 0.0 {
         content.display_width / content.display_height
     } else {
         1.0
     };
-    let new_width = (base_width + dw).max(MIN_IMAGE_SIZE_PT);
-    let new_height = if content.preserve_aspect_ratio && aspect.is_finite() && aspect > 0.0 {
-        (new_width / aspect).max(MIN_IMAGE_SIZE_PT)
-    } else {
-        (base_height + dh).max(MIN_IMAGE_SIZE_PT)
-    };
+    let (new_width, new_height) =
+        if content.preserve_aspect_ratio && aspect.is_finite() && aspect > 0.0 {
+            // A corner handle supplies both deltas; a vertical-only or
+            // horizontal-only drag still scales along the dominant axis while
+            // preserving the source aspect ratio.
+            let width_from_width = (base_width + dw).max(MIN_IMAGE_SIZE_PT);
+            let height_from_height = (base_height + dh).max(MIN_IMAGE_SIZE_PT);
+            let width = if dh == 0.0 || (dw != 0.0 && dw.abs() >= (dh * aspect).abs()) {
+                width_from_width
+            } else {
+                (height_from_height * aspect).max(MIN_IMAGE_SIZE_PT)
+            };
+            let mut height = width / aspect;
+            let mut width = width;
+            if height < MIN_IMAGE_SIZE_PT {
+                height = MIN_IMAGE_SIZE_PT;
+                width = (height * aspect).max(MIN_IMAGE_SIZE_PT);
+            }
+            (width, height)
+        } else {
+            (
+                (base_width + dw).max(MIN_IMAGE_SIZE_PT),
+                (base_height + dh).max(MIN_IMAGE_SIZE_PT),
+            )
+        };
     let size = Size {
         width: new_width,
         height: new_height,
@@ -1564,24 +1585,116 @@ pub fn find_region(worksheet: &Worksheet, id: u64) -> Option<&Region> {
     search(worksheet.regions(), id)
 }
 
+/// Mutable lookup for a top-level or nested (area/solve-block) region.
+pub fn find_region_mut(worksheet: &mut Worksheet, id: u64) -> Option<&mut Region> {
+    fn search_inside(region: &mut Region, id: u64) -> Option<&mut Region> {
+        if region.id == id {
+            return Some(region);
+        }
+        match &mut region.kind {
+            RegionKind::Area(area) => {
+                for child in &mut area.children {
+                    if let Some(found) = search_inside(child, id) {
+                        return Some(found);
+                    }
+                }
+            }
+            RegionKind::SolveBlock(block) => {
+                for child in &mut block.children {
+                    if let Some(found) = search_inside(&mut child.region, id) {
+                        return Some(found);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+    let top = top_level_region_id(worksheet, id)?;
+    if top == id {
+        worksheet.region_mut(id)
+    } else {
+        let top_region = worksheet.region_mut(top)?;
+        search_inside(top_region, id)
+    }
+}
+
+/// Toggle `disable_calc` on exactly the selected top-level or nested region.
+pub fn toggle_region_disable_calc(worksheet: &mut Worksheet, id: u64) -> Option<bool> {
+    let region = find_region_mut(worksheet, id)?;
+    region.disable_calc = !region.disable_calc;
+    Some(region.disable_calc)
+}
+
+/// Toggle `show_border` on exactly the selected top-level or nested region,
+/// keeping an area's two persisted border flags in sync.
+pub fn toggle_region_show_border(worksheet: &mut Worksheet, id: u64) -> Option<bool> {
+    let region = find_region_mut(worksheet, id)?;
+    let next = !region.show_border;
+    region.show_border = next;
+    if let RegionKind::Area(area) = &mut region.kind {
+        area.show_border = next;
+    }
+    Some(next)
+}
+
+/// Remove a top-level or nested (area/solve-block) region by id.
+pub fn remove_region_anywhere(worksheet: &mut Worksheet, id: u64) -> Option<Region> {
+    fn remove_inside(region: &mut Region, id: u64) -> Option<Region> {
+        match &mut region.kind {
+            RegionKind::Area(area) => {
+                if let Some(index) = area.children.iter().position(|child| child.id == id) {
+                    return Some(area.children.remove(index));
+                }
+                for child in &mut area.children {
+                    if let Some(removed) = remove_inside(child, id) {
+                        return Some(removed);
+                    }
+                }
+            }
+            RegionKind::SolveBlock(block) => {
+                if let Some(index) = block
+                    .children
+                    .iter()
+                    .position(|child| child.region.id == id)
+                {
+                    return Some(block.children.remove(index).region);
+                }
+                for child in &mut block.children {
+                    if let Some(removed) = remove_inside(&mut child.region, id) {
+                        return Some(removed);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+    if worksheet.region(id).is_some() {
+        return worksheet.remove_region(id);
+    }
+    let top = top_level_region_id(worksheet, id)?;
+    let top_region = worksheet.region_mut(top)?;
+    remove_inside(top_region, id)
+}
+
 /// Return the top-level region id containing `id` (or `id` itself).
 pub fn top_level_region_id(worksheet: &Worksheet, id: u64) -> Option<u64> {
-    fn contains(regions: &[Region], id: u64) -> bool {
-        regions.iter().any(|region| {
-            region.id == id
-                || match &region.kind {
-                    RegionKind::Area(area) => contains(&area.children, id),
-                    RegionKind::SolveBlock(block) => {
-                        block.children.iter().any(|child| child.region.id == id)
-                    }
-                    _ => false,
-                }
-        })
+    fn contains(region: &Region, id: u64) -> bool {
+        region.id == id
+            || match &region.kind {
+                RegionKind::Area(area) => area.children.iter().any(|child| contains(child, id)),
+                RegionKind::SolveBlock(block) => block
+                    .children
+                    .iter()
+                    .any(|child| contains(&child.region, id)),
+                _ => false,
+            }
     }
     worksheet
         .regions()
         .iter()
-        .find(|region| region.id == id || contains(std::slice::from_ref(region), id))
+        .find(|region| contains(region, id))
         .map(|region| region.id)
 }
 
@@ -1713,18 +1826,26 @@ pub fn image_content_from_bytes(bytes: &[u8], max_width: f32) -> Result<ImageCon
     } else {
         DEFAULT_IMAGE_SIZE_PT
     };
-    let scale = if natural_width > max_width {
+    let mut scale = if natural_width > max_width {
         max_width / natural_width
     } else {
         1.0
     };
-    let width = (natural_width * scale).max(MIN_IMAGE_SIZE_PT);
-    let height = (natural_height * scale).max(MIN_IMAGE_SIZE_PT)
-        * if natural_width * scale >= MIN_IMAGE_SIZE_PT {
-            1.0
-        } else {
-            MIN_IMAGE_SIZE_PT / (natural_height * scale).max(0.01)
-        };
+    let mut width = natural_width * scale;
+    let mut height = natural_height * scale;
+    // Enlarge uniformly when the source is smaller than the minimum display
+    // size so tiny PNG/JPEG icons keep their aspect ratio instead of stretching.
+    if width < MIN_IMAGE_SIZE_PT || height < MIN_IMAGE_SIZE_PT {
+        let up = (MIN_IMAGE_SIZE_PT / width.max(0.01)).max(MIN_IMAGE_SIZE_PT / height.max(0.01));
+        scale *= up;
+        width = natural_width * scale;
+        height = natural_height * scale;
+        if width > max_width {
+            let cap = max_width / width.max(0.01);
+            width *= cap;
+            height *= cap;
+        }
+    }
     Ok(ImageContent {
         source: ImageSource::Embedded {
             format,

@@ -11,7 +11,7 @@ use mathcrab_document::Worksheet;
 
 use crate::document_regions::{DocumentLayout, DocumentRegionDisplay};
 use crate::domain::{
-    PageLayout, RegionDisplay, default_format_options, page_layouts, worksheet_displays,
+    PageLayout, RegionDisplay, default_format_options, page_layouts_for_mode, worksheet_displays,
     worksheet_displays_with_editor, worksheet_displays_with_engine_config,
 };
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
@@ -65,7 +65,7 @@ pub struct EvalStateSummary {
 impl WorksheetView {
     fn from_displays(worksheet: &Worksheet, displays: crate::domain::WorksheetDisplays) -> Self {
         Self {
-            pages: page_layouts(&worksheet.pages),
+            pages: page_layouts_for_mode(&worksheet.pages, worksheet.page_presentation.view_mode),
             regions: displays.regions,
             document_regions: displays.document_regions,
             disabled: displays.disabled,
@@ -516,6 +516,42 @@ mod tests {
     }
 
     #[test]
+    fn multi_selection_tracks_ctrl_click_toggles_and_primary() {
+        let mut model = ViewportModel::new();
+        model.set_selection(Some(1));
+        model.toggle_selection(2);
+        assert_eq!(model.selection_ids(), vec![1, 2]);
+        assert_eq!(model.selected_region, Some(2));
+        model.toggle_selection(1);
+        assert_eq!(model.selection_ids(), vec![2]);
+        assert_eq!(model.selected_region, Some(2));
+        model.toggle_selection(2);
+        assert!(model.selection_ids().is_empty());
+        assert_eq!(model.selected_region, None);
+        model.set_selection_many([5, 3, 5, 7]);
+        assert_eq!(model.selection_ids(), vec![3, 5, 7]);
+        assert_eq!(model.selected_region, Some(7));
+        model.clear_selection();
+        assert_eq!(model.selected_region, None);
+        assert!(model.selected_regions.is_empty());
+    }
+
+    #[test]
+    fn marquee_rect_intersection_selects_overlapping_regions_on_page() {
+        let candidates = vec![
+            (1, 0, Rect::new(10.0, 10.0, 40.0, 20.0)),
+            (2, 0, Rect::new(80.0, 80.0, 40.0, 20.0)),
+            (3, 1, Rect::new(10.0, 10.0, 40.0, 20.0)),
+        ];
+        let selected = crate::document_regions::regions_in_marquee(
+            candidates,
+            0,
+            Rect::new(5.0, 5.0, 90.0, 50.0),
+        );
+        assert_eq!(selected, vec![1]);
+    }
+
+    #[test]
     fn zoom_clamps_and_preserves_anchor() {
         let mut view = ViewState::new(1.0, Point { x: 10.0, y: 20.0 });
         let anchor = Point { x: 150.0, y: 120.0 };
@@ -574,6 +610,30 @@ mod tests {
         let miss = model.view.doc_to_screen(Point { x: 1.0, y: 1.0 });
         assert_eq!(model.select_at_canvas_point(&sheet, miss), None);
         assert_eq!(model.selected_region, None);
+    }
+
+    #[test]
+    fn draft_view_removes_inter_page_gaps_and_still_stacks_pages() {
+        use mathcrab_document::{Page, PageViewMode};
+
+        let mut ws = Worksheet::new("Draft");
+        ws.pages = vec![Page::default(), Page::default()];
+        let page = WorksheetView::from_worksheet(&ws);
+        assert!(page.pages[1].origin.y >= page.pages[0].height);
+
+        ws.page_presentation.view_mode = PageViewMode::Draft;
+        let draft = WorksheetView::from_worksheet(&ws);
+        assert_eq!(draft.pages[0].origin.y, 0.0);
+        assert_eq!(draft.pages[1].origin.y, draft.pages[0].height);
+        assert!(
+            crate::page_presentation::page_visual_geometry(
+                &draft.pages[0],
+                crate::page_setup::PageSetup::default().margins.sanitized(),
+                PageViewMode::Draft,
+            )
+            .gutter_rect
+            .is_some()
+        );
     }
 
     #[test]

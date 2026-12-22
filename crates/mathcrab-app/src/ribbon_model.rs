@@ -50,9 +50,9 @@ impl RibbonTab {
     pub const ALL: &'static [Self] = &[
         Self::Math,
         Self::Formatting,
+        Self::Plots,
         Self::Document,
         Self::Calculation,
-        Self::Plots,
     ];
 
     /// Human-readable tab title.
@@ -71,9 +71,9 @@ impl RibbonTab {
         match self {
             Self::Math => 0,
             Self::Formatting => 1,
-            Self::Document => 2,
-            Self::Calculation => 3,
-            Self::Plots => 4,
+            Self::Plots => 2,
+            Self::Document => 3,
+            Self::Calculation => 4,
         }
     }
 }
@@ -1097,6 +1097,16 @@ mod tests {
     #[test]
     fn ribbon_tabs_all_and_indices_are_consistent() {
         assert_eq!(RibbonTab::ALL.len(), 5);
+        assert_eq!(
+            RibbonTab::ALL,
+            &[
+                RibbonTab::Math,
+                RibbonTab::Formatting,
+                RibbonTab::Plots,
+                RibbonTab::Document,
+                RibbonTab::Calculation
+            ]
+        );
         assert_eq!(RibbonTab::Calculation.label(), "Calculation");
         assert_eq!(RibbonTab::Plots.label(), "Plots");
         for (expected_idx, &tab) in RibbonTab::ALL.iter().enumerate() {

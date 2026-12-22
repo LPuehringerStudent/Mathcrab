@@ -154,9 +154,8 @@ use crate::text_layout::{TextGeometry, TextMeasurer};
 use crate::view_model::{DEFAULT_PAN, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
     MIN_CONTENT_HEIGHT, MIN_CONTENT_WIDTH, MOVE_STEP_PT, RESIZE_STEP_PT, RegionTool,
-    add_page_with_geometry, clamp_position_to_page, create_region_at, delete_region,
-    duplicate_region, move_region_by_paged, move_region_to_doc_point, page_at_doc_point,
-    remove_page,
+    add_page_with_geometry, clamp_position_to_page, create_region_at, duplicate_region,
+    move_region_by_paged, move_region_to_doc_point, page_at_doc_point, remove_page,
 };
 use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 
@@ -1943,7 +1942,7 @@ impl MathcrabApp {
     /// when styling math expressions.
     fn defined_names_up_to(&self, target_region_id: u64) -> HashSet<String> {
         let mut defined = HashSet::new();
-        for region in self.document.worksheet.in_reading_order() {
+        for region in self.document.worksheet.evaluation_order() {
             if let mathcrab_document::RegionKind::Math(ws_stmt) = &region.kind {
                 // If actively editing this region in StructEditor, inspect its live LHS.
                 if let Some((active_id, se)) = &self.struct_editor
@@ -2016,8 +2015,10 @@ impl MathcrabApp {
         self.flush_editor_journal();
         let revision = self.editor.revision();
         let active = self.editor.active_region();
-        let settings_changed =
-            *self.evaluator.calculation_settings() != self.document.worksheet.calculation.clamped();
+        let settings_changed = !crate::calculation::same_evaluation_settings(
+            self.evaluator.calculation_settings(),
+            &self.document.worksheet.calculation,
+        );
         if revision == self.last_sheet_revision
             && active == self.last_sheet_active
             && self.structure_revision == self.last_structure_revision
@@ -2686,33 +2687,36 @@ impl MathcrabApp {
         }
     }
 
+    fn locked_area_blocks(&self, region_id: u64) -> bool {
+        let direct_locked = document_regions::find_region(&self.document.worksheet, region_id)
+            .is_some_and(|region| matches!(&region.kind, RegionKind::Area(area) if area.locked));
+        direct_locked
+            || document_regions::ancestor_areas(&self.document.worksheet, region_id)
+                .into_iter()
+                .any(|area_id| {
+                    self.document.worksheet.region(area_id).is_some_and(
+                        |region| matches!(&region.kind, RegionKind::Area(area) if area.locked),
+                    )
+                })
+    }
+
     /// Toggle `show_border` on the selected region.
     pub fn toggle_show_border_selected(&mut self) -> bool {
-        let Some(id) = self
-            .model
-            .selected_region
-            .and_then(|id| document_regions::top_level_region_id(&self.document.worksheet, id))
-        else {
+        let Some(id) = self.model.selected_region else {
             return false;
         };
-        let Some(region) = self.document.worksheet.region(id) else {
+        if document_regions::find_region(&self.document.worksheet, id).is_none() {
             return false;
-        };
-        if let RegionKind::Area(area) = &region.kind
-            && area.locked
-        {
+        }
+        if self.locked_area_blocks(id) {
             self.status_notice = Some("Area is locked".to_string());
             return false;
         }
-        let next = !region.show_border;
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        if let Some(region) = self.document.worksheet.region_mut(id) {
-            region.show_border = next;
-            if let RegionKind::Area(area) = &mut region.kind {
-                area.show_border = next;
-            }
+        if document_regions::toggle_region_show_border(&mut self.document.worksheet, id).is_none() {
+            return false;
         }
         self.finish_structural("toggle region border", before)
     }
@@ -2827,28 +2831,22 @@ impl MathcrabApp {
 
     /// Toggle `disable_calc` for the selected region.
     pub fn toggle_disable_selected_region(&mut self) -> bool {
-        let Some(id) = self
-            .model
-            .selected_region
-            .and_then(|id| document_regions::top_level_region_id(&self.document.worksheet, id))
-        else {
+        let Some(id) = self.model.selected_region else {
             return false;
         };
-        let Some(region) = self.document.worksheet.region(id) else {
+        if document_regions::find_region(&self.document.worksheet, id).is_none() {
             return false;
-        };
-        if let RegionKind::Area(area) = &region.kind
-            && area.locked
-        {
+        }
+        if self.locked_area_blocks(id) {
             self.status_notice = Some("Area is locked".to_string());
             return false;
         }
-        let next = !region.disable_calc;
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        if let Some(region) = self.document.worksheet.region_mut(id) {
-            region.disable_calc = next;
+        if document_regions::toggle_region_disable_calc(&mut self.document.worksheet, id).is_none()
+        {
+            return false;
         }
         self.finish_structural("toggle disable region", before)
     }
@@ -2857,8 +2855,7 @@ impl MathcrabApp {
     pub fn selected_region_disabled(&self) -> bool {
         self.model
             .selected_region
-            .and_then(|id| document_regions::top_level_region_id(&self.document.worksheet, id))
-            .and_then(|id| self.document.worksheet.region(id))
+            .and_then(|id| document_regions::find_region(&self.document.worksheet, id))
             .is_some_and(|region| region.disable_calc)
     }
 
@@ -3753,7 +3750,7 @@ impl MathcrabApp {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        if delete_region(&mut self.document.worksheet, id).is_none() {
+        if document_regions::remove_region_anywhere(&mut self.document.worksheet, id).is_none() {
             return false;
         }
         self.editor.remove_region_source(id);
@@ -3856,7 +3853,10 @@ impl MathcrabApp {
     }
 
     fn scroll_to_current_page(&mut self) {
-        let layouts = crate::domain::page_layouts(&self.document.worksheet.pages);
+        let layouts = crate::domain::page_layouts_for_mode(
+            &self.document.worksheet.pages,
+            self.document.worksheet.page_presentation.view_mode,
+        );
         let Some(layout) = layouts.get(self.current_page) else {
             return;
         };
@@ -4021,7 +4021,7 @@ impl MathcrabApp {
         let unit_system = UnitSystemSetting::from_worksheet(&self.document.worksheet);
         let selected_disabled = self.selected_region_disabled();
         let selected_show_border = selected
-            .and_then(|id| self.document.worksheet.region(id))
+            .and_then(|id| document_regions::find_region(&self.document.worksheet, id))
             .is_some_and(|region| region.show_border);
         let selected_area_id = self.selected_area_id();
         let selected_area_collapsed = selected_area_id
@@ -7246,8 +7246,11 @@ impl MathcrabApp {
                 self.finish_plot_field_edit();
             }
             let mut started = false;
+            let marquee_modifier = ui.input(|input| {
+                input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command
+            });
 
-            let selected_handle = if press_on_plot_field {
+            let selected_handle = if press_on_plot_field || marquee_modifier {
                 None
             } else {
                 self.model.selected_region.and_then(|selected_id| {
@@ -7284,7 +7287,7 @@ impl MathcrabApp {
                 started = true;
             }
 
-            let hit_info = if press_on_plot_field {
+            let hit_info = if press_on_plot_field || marquee_modifier {
                 None
             } else {
                 self.sheet.hit_test(press_doc).and_then(|hit| {
@@ -7315,9 +7318,6 @@ impl MathcrabApp {
                 }
                 started = true;
             }
-            let marquee_modifier = ui.input(|input| {
-                input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command
-            });
             if !started
                 && self.placement.is_none()
                 && marquee_modifier
@@ -7926,6 +7926,8 @@ impl MathcrabApp {
             let screen = doc_rect_to_screen(&self.model.view, doc_rect, canvas_min);
             let selected = self.is_region_selected(region.id);
             let disabled = self.sheet.disabled.contains(&region.id);
+            let show_border = document_regions::find_region(&self.document.worksheet, region.id)
+                .is_some_and(|region| region.show_border);
             if screen.intersects(canvas_rect) {
                 let clip = screen.intersect(canvas_rect);
                 if clip.is_positive() {
@@ -7941,6 +7943,8 @@ impl MathcrabApp {
                         disabled,
                     );
                 }
+                let persistent_border =
+                    show_border && !matches!(region.kind, DocumentRegionKind::Area { .. });
                 if selected {
                     painter.rect_stroke(
                         screen,
@@ -7948,7 +7952,7 @@ impl MathcrabApp {
                         Stroke::new(1.5, palette.selection_border),
                         StrokeKind::Inside,
                     );
-                } else if hovered_region == Some(region.id) {
+                } else if hovered_region == Some(region.id) || persistent_border {
                     painter.rect_stroke(
                         screen,
                         2.0,
@@ -8037,6 +8041,8 @@ impl MathcrabApp {
             let screen = doc_rect_to_screen(&self.model.view, doc_rect, canvas_min);
             let selected = self.is_region_selected(region.id);
             let disabled = self.sheet.disabled.contains(&region.id);
+            let show_border = document_regions::find_region(&self.document.worksheet, region.id)
+                .is_some_and(|region| region.show_border);
             let editing_region = self.editor.active_region() == Some(region.id);
             let is_math = matches!(region.kind, RegionDisplayKind::Math { .. });
             let accessibility_id = ui.make_persistent_id(("mathcrab-region", region.id));
@@ -8054,7 +8060,7 @@ impl MathcrabApp {
                     Some((palette.active_math_border, 1.5))
                 } else if selected || editing_region {
                     Some((palette.selection_border, 1.0))
-                } else if hovered_region == Some(region.id) {
+                } else if hovered_region == Some(region.id) || show_border {
                     Some((palette.region_border, 1.0))
                 } else {
                     None
@@ -9341,7 +9347,9 @@ fn paint_document_region(
                 Stroke::new(1.4, palette.solve_border),
                 StrokeKind::Inside,
             );
-            let mut cursor_y = region.pos.y + document_regions::SOLVE_BLOCK_PADDING_PT;
+            // Internal section layout is in document coordinates so solve
+            // blocks on pages after the first paint at the correct offset.
+            let mut cursor_y = doc_rect.y + document_regions::SOLVE_BLOCK_PADDING_PT;
             let title_font = FontId::proportional((8.5 * zoom).max(6.5));
             let line_font = FontId::proportional((10.0 * zoom).max(7.0));
             let mut draw_section = |label: &str, lines: &[String], extra: Option<String>| {
@@ -9349,7 +9357,7 @@ fn paint_document_region(
                     return;
                 }
                 let band = DocRect::new(
-                    region.pos.x + 2.0,
+                    doc_rect.x + 2.0,
                     cursor_y - 12.0,
                     region.bounds.width - 4.0,
                     document_regions::SOLVE_BLOCK_SECTION_HEADER_PT,
@@ -9359,7 +9367,7 @@ fn paint_document_region(
                 let label_pos = doc_point_to_screen(
                     view,
                     Point {
-                        x: region.pos.x + document_regions::SOLVE_BLOCK_PADDING_PT,
+                        x: doc_rect.x + document_regions::SOLVE_BLOCK_PADDING_PT,
                         y: cursor_y - 2.5,
                     },
                     canvas_min,
@@ -9376,7 +9384,7 @@ fn paint_document_region(
                     let pos = doc_point_to_screen(
                         view,
                         Point {
-                            x: region.pos.x + document_regions::SOLVE_BLOCK_PADDING_PT + 6.0,
+                            x: doc_rect.x + document_regions::SOLVE_BLOCK_PADDING_PT + 6.0,
                             y: cursor_y - 4.0,
                         },
                         canvas_min,
@@ -9388,7 +9396,7 @@ fn paint_document_region(
                     let pos = doc_point_to_screen(
                         view,
                         Point {
-                            x: region.pos.x + document_regions::SOLVE_BLOCK_PADDING_PT + 6.0,
+                            x: doc_rect.x + document_regions::SOLVE_BLOCK_PADDING_PT + 6.0,
                             y: cursor_y - 4.0,
                         },
                         canvas_min,

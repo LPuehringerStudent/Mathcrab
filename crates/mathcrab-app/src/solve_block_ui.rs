@@ -254,6 +254,9 @@ pub fn evaluate_solve_block(
     let mut solver_expr: Option<Expr> = None;
 
     for child in &block.children {
+        if child.region.disable_calc {
+            continue;
+        }
         match child.role {
             SolveBlockRole::Guess => {
                 let RegionKind::Math(statement) = &child.region.kind else {
