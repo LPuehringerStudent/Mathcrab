@@ -175,12 +175,13 @@ impl MathGeometry {
                 baseline: run_baseline,
                 text,
                 font_size: run_font_size,
+                muted,
                 ..
             } = op
             else {
                 continue;
             };
-            if text.is_empty() {
+            if text.is_empty() || *muted {
                 continue;
             }
             if let Some((char_sources, next_cursor, range)) = map_run(source, cursor, text) {

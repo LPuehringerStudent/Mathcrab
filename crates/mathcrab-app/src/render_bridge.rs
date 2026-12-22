@@ -80,9 +80,11 @@ impl Rect {
 pub enum DrawOp {
     /// A single-line text run.
     TextRun {
-        /// Top-left corner of the run box in document points.
+        /// Top-left corner of the run box in document points. For rotated
+        /// runs (`rotation_deg != 0`) this is the run's box center instead.
         origin: Point,
-        /// Document-space y coordinate of the text baseline.
+        /// Document-space y coordinate of the text baseline (center y for
+        /// rotated runs).
         baseline: f32,
         /// Text content.
         text: String,
@@ -92,6 +94,10 @@ pub enum DrawOp {
         italic: bool,
         /// Whether the run uses a bold face.
         bold: bool,
+        /// Draw with 60% opacity (Mathcad Prime matrix index headings).
+        muted: bool,
+        /// Clockwise rotation in degrees around the box center.
+        rotation_deg: f32,
         /// Optional source byte range for span-mapped editing.
         source: Option<Range<usize>>,
     },
@@ -203,6 +209,8 @@ pub fn math_layout_to_draw_ops(
             font_size,
             italic: false,
             bold: false,
+            muted: false,
+            rotation_deg: 0.0,
             source: None,
         });
     }
@@ -236,13 +244,24 @@ fn emit_layout(node: &LayoutBox, origin: Point, depth: usize, out: &mut Vec<Draw
                 return;
             }
             let baseline = oy + non_negative(metrics.baseline.0);
+            let (run_origin, run_baseline) = if text.rotation_deg.abs() > 1.0e-6 {
+                let center = Point {
+                    x: ox + non_negative(metrics.width.0) / 2.0,
+                    y: oy + non_negative(metrics.height.0) / 2.0,
+                };
+                (center, center.y)
+            } else {
+                (origin, baseline)
+            };
             out.push(DrawOp::TextRun {
-                origin,
-                baseline,
+                origin: run_origin,
+                baseline: run_baseline,
                 text: text.text.clone(),
                 font_size,
                 italic: text.style.italic,
                 bold: text.style.bold,
+                muted: text.muted,
+                rotation_deg: text.rotation_deg,
                 source: text.source.clone(),
             });
         }

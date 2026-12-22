@@ -100,6 +100,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- WP-40 math formatting and 2D result polish: Math Formatting results now use
+  Mathcad Prime's shortest-decimal half-away-from-zero rounding and Unicode
+  superscript scientific/engineering exponents (`12.35 × 10³`, `1.235 × 10⁴`);
+  matrix row/column indices render muted, smaller, and outside the brackets
+  (vertical column headings, Mathcad Prime `VisualMatrixNode` styling);
+  `Ctrl+Shift+~` global define, `Ctrl+Shift+Enter` equation break, and live
+  symbolic keyword autocomplete with partial-prefix replacement.
 - Standard-library part 2 parity details: spline, `regress`, B-spline and `loess`
   descriptor formats and `interp` decoding; `medsmooth` end contraction, odd-window
   validation, and rectangular clipping; `fftshift` even-length shift; `stderr`
