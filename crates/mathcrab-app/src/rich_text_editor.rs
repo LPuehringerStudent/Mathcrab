@@ -3510,9 +3510,11 @@ pub fn layout_rich_text(
                         continue;
                     }
                     let mut chunk_start = 0usize;
+                    let mut last_space_end: Option<usize> = None;
                     for window in graphemes.windows(2) {
                         let g_start = window[0];
                         let g_end = window[1];
+                        let grapheme = &text_piece.text[g_start..g_end];
                         let candidate_width = measure_text_chunk(
                             measurer,
                             &text_piece.text[chunk_start..g_end],
@@ -3521,12 +3523,16 @@ pub fn layout_rich_text(
                         );
                         let has_content = current_has_content || g_start > chunk_start;
                         if has_content && current_x + candidate_width > available {
-                            if g_start > chunk_start {
+                            let break_at = last_space_end
+                                .take()
+                                .filter(|end| *end > chunk_start)
+                                .unwrap_or(g_start);
+                            if break_at > chunk_start {
                                 let segment = build_text_segment(
                                     measurer,
                                     text_piece,
                                     chunk_start,
-                                    g_start,
+                                    break_at,
                                     current_x,
                                     base_font_size,
                                 );
@@ -3550,7 +3556,11 @@ pub fn layout_rich_text(
                                 &mut current_has_content,
                                 &mut raw_lines,
                             );
-                            chunk_start = g_start;
+                            chunk_start = break_at;
+                            last_space_end = None;
+                        }
+                        if grapheme.chars().all(char::is_whitespace) && g_end > chunk_start {
+                            last_space_end = Some(g_end);
                         }
                     }
                     if text_piece.text.len() > chunk_start {
@@ -4477,6 +4487,22 @@ mod tests {
             .x;
         assert!((rects[0].x - start_x).abs() < 1e-3);
         assert!((rects[0].width - (end_x - start_x)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn layout_wraps_at_word_boundaries() {
+        let document = RichTextDocument::new(vec![Paragraph::plain("alpha beta gamma")]);
+        let options = RichTextLayoutOptions::default();
+        let layout = layout_rich_text(
+            &document,
+            65.0,
+            10.0,
+            &DeterministicRichTextMeasurer,
+            &options,
+        );
+        assert_eq!(layout.line_count(), 2, "{:#?}", layout.lines);
+        assert_eq!(layout.lines[0].flat_end, "alpha beta ".len());
+        assert_eq!(layout.lines[1].flat_start, "alpha beta ".len());
     }
 
     #[test]

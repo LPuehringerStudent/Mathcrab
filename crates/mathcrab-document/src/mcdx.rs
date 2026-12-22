@@ -8,31 +8,51 @@
 //!
 //! # Supported content
 //!
-//! - Math regions containing the common `math50` subset: `real` (including
-//!   hex/octal/binary literals), `imag`, `complex`, `str`, `parens`,
-//!   `unitedValue` with `u:unitMonomial`/`u:unitReference`, `range` (plain
-//!   and stepped), `apply` (`plus`, `minus`, `mult`, `div`, `pow`, `neg`,
-//!   `sqrt`, `absval`, `not`, comparisons, `and`/`or`, and identifier
-//!   function application), `define` (variable and function definitions in
-//!   both `function`/`boundVars` and `apply` target forms), and `eval`,
-//!   `provenance`, and result metadata wrappers.
-//! - Text regions: plain text is extracted from an inline XAML
-//!   `FlowDocument`/`Run` tree. When `item-idref` resolves through
-//!   `mathcad/_rels/worksheet.xml.rels` to a `*.XamlPackage` part, text is
-//!   extracted from its `Xaml/Document.xaml` member (WPF XAML package). A
-//!   missing relationship or part falls back to inline text or `""`.
-//! - Nested `<regions>` elements, such as math regions embedded inside a text
-//!   region, are flattened recursively; embedded regions without coordinates
-//!   inherit their parent region position. Mathcad stores region geometry in
-//!   WPF device-independent pixels (96 per inch); `left`, `top`, `width`, and
-//!   `height` are converted to document points (72 per inch) with the same
-//!   `72/96` factor as `WpfUtils.DipsToPoints`. Missing coordinates default to
-//!   `0`; when both explicit `width` and `height` are present and positive
-//!   they become the region's optional [`crate::Size`].
+//! - Math regions containing the `math50` expression set: literals (`real`
+//!   including hex/octal/binary bases, `imag`, `complex`, `str`, `matrix`,
+//!   `mixed`), `parens`, unified values (`unitedValue` with
+//!   `u:unitMonomial`/`u:unitReference`), ranges, definitions (`define`,
+//!   `globalDefine`, `localDefine`), function definitions, applications and
+//!   operators, calculus (`integral` with algorithm selection, `derivative`,
+//!   `partDerivative` with degree, `summation`, `product`, `limit` with
+//!   direction, `gradient`), programming constructs (`program`, `if`/`elseif`/
+//!   `alsoif`/`else`, `for`, `while`, `tryCatch`, `return`, `break`,
+//!   `continue`), extended operators (`factorial`, `percent`, `conjugate`,
+//!   `transpose`, `determinant`, `crossProduct`, `matrow`, `matcol`,
+//!   `vectorize`, `vectorSum`, `polar`, `xor`, `elementOf`), symbolic
+//!   evaluation (`symEval` plus `command` keyword stacks), and solver calls
+//!   (`Find`, `Minimize`, `Maximize`, `Minerr`, `Odesolve`, `polyroots`).
+//! - Text regions: inline XAML `FlowDocument`/`Section`/`Paragraph`/`Run`
+//!   trees or external `*.XamlPackage` parts (via `item-idref`) are mapped to
+//!   styled [`crate::RichTextDocument`]s with paragraphs, runs, hyperlinks,
+//!   lists, and inline embedded `<math>` regions (`text-caret-position`).
+//!   Plain documents without formatting or embedded math continue to map to
+//!   [`crate::RegionKind::Text`] for v0 backwards compatibility.
+//! - Worksheet regions: math, text, XY/polar/contour/3D `<plot>` definitions,
+//!   collapsible `<Area>`, `<pageBreak>`, `<picture>` images (PNG/JPEG),
+//!   `<spec-table>` input tables, `<solveblock>` containers, `<reference>`
+//!   includes, and `<header>`/`<footer>` regions with dynamic `<fieldText>`
+//!   fields.
+//! - Package settings: `mathcad/settings/calculation.xml` (`ORIGIN`, `TOL`,
+//!   `CTOL`, calculation flags, unit system) and
+//!   `mathcad/settings/presentation.xml` (page size, orientation, grid,
+//!   page margins, result format, header/footer pagination flags).
+//! - Unsupported proprietary controls (`excelComponent`, `chartComponent`,
+//!   `oleObject`, scriptable input controls, legacy `oldAnimation`,
+//!   `ProtectedItem`) produce structured per-region [`McdxWarning`] entries in
+//!   an [`ImportReport`] instead of aborting the whole file.
 //!
-//! Unsupported math elements (for example `matrix`, `symEval`, or operators
-//! outside the subset above) produce [`McdxError::Unsupported`] with the
-//! offending element's local name rather than a guessed translation.
+//! Mathcad stores region geometry in WPF device-independent pixels (96 per
+//! inch); `left`, `top`, `width`, and `height` are converted to document
+//! points (72 per inch) with the same `72/96` factor as
+//! `Ptc.Wpf.WpfUtils.DipsToPoints`. `left`/`top` are relative to the page body
+//! inside the margins and `top` continues across page bodies (Prime's
+//! `WorksheetPageManager` derives the page from `top / PageBodyHeight`), so
+//! imported top-level regions are paginated and shifted into page-local
+//! coordinates using the worksheet margins. Missing coordinates default to
+//! `0`; when explicit `width`/`height` are absent for text, plot, and picture
+//! regions their rendered `actualWidth`/`actualHeight` values fill the
+//! optional [`crate::Size`].
 //!
 //! # Example
 //!
@@ -52,31 +72,73 @@ use std::fs::File;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
-use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement, lookup_unit_info};
+use mathcrab_core::{
+    BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
+    IterationBounds, LimitDirection, LogicalOp, ProgramStep, Statement, SymbolicKeyword,
+    lookup_unit_info,
+};
+use mathcrab_plot::{
+    AxisScale, AxisSpec, BackgroundSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
+    LineStyle as PlotLineStyle, MarkerOrientation, MarkerSpec, PlotKind, SymbolKind, TraceSpec,
+    TraceStyle,
+};
 use roxmltree::{Document, Node};
 use zip::ZipArchive;
 
-use crate::{Position, RegionKind, Size, Worksheet};
+use crate::richtext::{
+    InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, MAX_RICH_TEXT_INLINES_PER_PARAGRAPH,
+    MAX_RICH_TEXT_PARAGRAPHS, NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument,
+    TextAlignment, TextRun, TextRunStyle, TextScript,
+};
+use crate::settings::{
+    ComplexDisplay, MatrixFormatOverride, NumberStyle, Radix, ResultFormat, ResultFormatOverride,
+    TableCoordinate, TableSize, UnitFormatOverride, ZeroOverZeroPolicy,
+};
+use crate::{
+    Area, GridSize, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource,
+    IncludeWorksheet, Page, PageMargins, PlotAxisExpressions, PlotRegion, Position, Region,
+    RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
+    UnitSystem, Worksheet,
+};
+
+use serde_json::{Map as JsonMap, Value as JsonValue};
 
 /// OPC part holding the worksheet XML inside an `.mcdx` package.
 const WORKSHEET_PART: &str = "mathcad/worksheet.xml";
+/// OPC part holding calculation settings.
+const CALCULATION_PART: &str = "mathcad/settings/calculation.xml";
+/// OPC part holding presentation settings.
+const PRESENTATION_PART: &str = "mathcad/settings/presentation.xml";
+/// OPC part holding the regular/only header regions.
+const HEADER_PART: &str = "mathcad/header.xml";
+/// OPC part holding the regular/only footer regions.
+const FOOTER_PART: &str = "mathcad/footer.xml";
+/// OPC part holding multi-section headers.
+const HEADERS_PART: &str = "mathcad/headers.xml";
+/// OPC part holding multi-section footers.
+const FOOTERS_PART: &str = "mathcad/footers.xml";
 
 /// Upper bound on decompressed worksheet XML accepted from an archive.
 const MAX_WORKSHEET_XML_BYTES: u64 = 64 * 1024 * 1024;
-
 /// Upper bound on a decompressed `*.XamlPackage` part.
 const MAX_FLOW_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
-
 /// Upper bound on decompressed `Xaml/Document.xaml` inside a XAML package.
 const MAX_FLOW_DOCUMENT_XAML_BYTES: u64 = 64 * 1024 * 1024;
-
-/// OPC relationship part for the worksheet part (`mathcad/worksheet.xml`).
-const WORKSHEET_RELS_PART: &str = "mathcad/_rels/worksheet.xml.rels";
+/// Upper bound on settings/header/footer XML parts.
+const MAX_SETTINGS_XML_BYTES: u64 = 8 * 1024 * 1024;
+/// Upper bound on relationship parts and media payloads.
+const MAX_RELATIONSHIPS_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound on a decompressed picture part accepted into the worksheet model.
+const MAX_PICTURE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Mathcad page geometry is stored in WPF device-independent pixels
 /// (96 per inch); worksheet positions use document points (72 per inch).
 /// Reference: `Ptc.Wpf.WpfUtils.DipsToPoints` (`dips / 96 * 72`).
 const POINTS_PER_DIP: f32 = 72.0 / 96.0;
+/// Points per centimetre, used by Prime's metric grid and margins.
+const POINTS_PER_CM: f32 = 72.0 / 2.54;
+/// Prime's standard margin on US paper (1 in).
+const US_STANDARD_MARGIN_PT: f32 = 72.0;
 
 /// Maximum nesting depth of `<regions>` containers.
 const MAX_REGION_DEPTH: usize = 64;
@@ -148,24 +210,388 @@ impl From<roxmltree::Error> for McdxError {
     }
 }
 
+/// Classification of a non-fatal `.mcdx` conversion warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McdxWarningKind {
+    /// A proprietary or unsupported region kind was skipped.
+    UnsupportedRegion,
+    /// A proprietary OLE/Excel/chart/scriptable control was skipped.
+    UnsupportedControl,
+    /// A picture, include, table, or other region resource could not be mapped.
+    UnsupportedResource,
+    /// A calculation or presentation setting could not be represented exactly.
+    UnsupportedSetting,
+    /// A math expression uses an element outside the supported `math50` set.
+    UnsupportedMath,
+    /// A region is structurally invalid and was skipped.
+    InvalidRegion,
+    /// Content was imported with a documented approximation.
+    Approximated,
+}
+
+impl McdxWarningKind {
+    /// Stable machine-readable token for this warning kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedRegion => "unsupported_region",
+            Self::UnsupportedControl => "unsupported_control",
+            Self::UnsupportedResource => "unsupported_resource",
+            Self::UnsupportedSetting => "unsupported_setting",
+            Self::UnsupportedMath => "unsupported_math",
+            Self::InvalidRegion => "invalid_region",
+            Self::Approximated => "approximated",
+        }
+    }
+}
+
+/// Structured per-region conversion warning emitted during `.mcdx` import.
+///
+/// Warnings never abort a file import; the affected region or item is skipped
+/// while all supported regions are still imported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McdxWarning {
+    /// Mathcad `region-id` attribute, when the source region carried one.
+    pub region_id: Option<String>,
+    /// Broad classification of the warning.
+    pub kind: McdxWarningKind,
+    /// Local XML element name that triggered the warning.
+    pub element: String,
+    /// Human-readable description of the skipped or approximated content.
+    pub message: String,
+}
+
+impl fmt::Display for McdxWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(region_id) = &self.region_id {
+            write!(
+                f,
+                "region {region_id} ({}, <{}>): {}",
+                self.kind.as_str(),
+                self.element,
+                self.message
+            )
+        } else {
+            write!(
+                f,
+                "{} (<{}>): {}",
+                self.kind.as_str(),
+                self.element,
+                self.message
+            )
+        }
+    }
+}
+
+/// Result of importing an `.mcdx` worksheet: the mapped worksheet plus every
+/// non-fatal conversion warning collected while mapping regions and settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportReport {
+    /// Imported worksheet model.
+    pub worksheet: Worksheet,
+    /// Non-fatal per-region / per-setting conversion warnings.
+    pub warnings: Vec<McdxWarning>,
+}
+
+impl ImportReport {
+    /// Consume the report and return only the worksheet.
+    pub fn into_worksheet(self) -> Worksheet {
+        self.worksheet
+    }
+
+    /// Return a summary label suitable for a status banner.
+    pub fn warning_summary(&self) -> String {
+        let count = self.warnings.len();
+        if count == 0 {
+            "no conversion warnings".to_string()
+        } else if count == 1 {
+            format!("1 conversion warning: {}", self.warnings[0])
+        } else {
+            format!("{count} conversion warnings: {}; …", self.warnings[0])
+        }
+    }
+}
+
 /// Read a `.mcdx` worksheet from an in-memory byte slice.
+///
+/// Unsupported math remains an explicit error; use
+/// [`read_mcdx_bytes_with_report`] to collect conversion warnings for
+/// proprietary controls, skipped resources, and approximated content.
 pub fn read_mcdx_bytes(bytes: &[u8]) -> Result<Worksheet, McdxError> {
     read_mcdx_reader(Cursor::new(bytes))
 }
 
-/// Read a `.mcdx` worksheet from a file path.
+/// Read a `.mcdx` worksheet from a file path (strict, see
+/// [`read_mcdx_bytes`]).
 pub fn read_mcdx_path(path: impl AsRef<Path>) -> Result<Worksheet, McdxError> {
     let file = File::open(path).map_err(McdxError::Io)?;
     read_mcdx_reader(file)
 }
 
-/// Read a `.mcdx` worksheet from any seekable reader.
+/// Read a `.mcdx` worksheet from any seekable reader (strict, see
+/// [`read_mcdx_bytes`]).
 pub fn read_mcdx_reader<R: Read + Seek>(reader: R) -> Result<Worksheet, McdxError> {
+    read_mcdx_impl(reader, false).map(ImportReport::into_worksheet)
+}
+
+/// Read a `.mcdx` worksheet and its conversion warnings from bytes.
+pub fn read_mcdx_bytes_with_report(bytes: &[u8]) -> Result<ImportReport, McdxError> {
+    read_mcdx_reader_with_report(Cursor::new(bytes))
+}
+
+/// Read a `.mcdx` worksheet and its conversion warnings from a file path.
+pub fn read_mcdx_path_with_report(path: impl AsRef<Path>) -> Result<ImportReport, McdxError> {
+    let file = File::open(path).map_err(McdxError::Io)?;
+    read_mcdx_reader_with_report(file)
+}
+
+/// Read a `.mcdx` worksheet and its conversion warnings from a seekable reader.
+///
+/// Proprietary controls, unsupported resources, approximated content, and
+/// imported regions that `.mcrab` cannot represent produce structured
+/// [`McdxWarning`] entries. Package-level problems and unsupported math
+/// elements remain errors.
+pub fn read_mcdx_reader_with_report<R: Read + Seek>(reader: R) -> Result<ImportReport, McdxError> {
+    read_mcdx_impl(reader, true)
+}
+
+fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportReport, McdxError> {
     let mut archive = ZipArchive::new(reader).map_err(McdxError::Zip)?;
     let part_name = find_worksheet_part(&archive)?;
     let xml = read_worksheet_xml(&mut archive, &part_name)?;
     let mut parts = McdxParts::new(&mut archive)?;
-    parse_worksheet_xml(&xml, &mut parts)
+    let document = Document::parse(&xml).map_err(McdxError::Xml)?;
+    let root = document.root_element();
+    if local_name(root) != "worksheet" {
+        return Err(McdxError::Invalid(format!(
+            "expected <worksheet> root element, found <{}>",
+            local_name(root)
+        )));
+    }
+    let mut worksheet = Worksheet::new("");
+    let mut warnings = Vec::new();
+    let mut regions_found = false;
+    for child in root.children() {
+        if child.is_element() && local_name(child) == "regions" {
+            regions_found = true;
+            flatten_regions(child, &mut worksheet, &mut parts, &mut warnings, 0, None)?;
+        }
+    }
+    if !regions_found {
+        return Err(McdxError::Invalid(
+            "worksheet has no <regions> element".to_string(),
+        ));
+    }
+    drop(document);
+
+    import_calculation_settings(&mut worksheet, &mut parts, &mut warnings)?;
+    import_presentation_settings(&mut worksheet, &mut parts, &mut warnings)?;
+    import_header_footer_parts(&mut worksheet, &mut parts, &mut warnings)?;
+    paginate_imported_regions(&mut worksheet, &mut warnings);
+    if lenient {
+        drop_unsavable_content(&mut worksheet, &mut warnings);
+    }
+
+    Ok(ImportReport {
+        worksheet,
+        warnings,
+    })
+}
+
+/// Upper bound on pages created while splitting continuous coordinates.
+const MAX_IMPORTED_PAGES: usize = 10_000;
+
+/// Convert body-relative continuous coordinates to page-local positions.
+///
+/// `worksheet50` stores `left`/`top` relative to the page *body* (inside the
+/// margins), and `top` keeps counting across pages: Prime's
+/// `WorksheetPageManager` derives the page as `top / PageBodyHeight`.
+/// [`Position`] is relative to the top-left page corner, so top-level regions
+/// are assigned to a page and shifted by the margins. Area and solve block
+/// children stay relative to their container.
+fn paginate_imported_regions(worksheet: &mut Worksheet, warnings: &mut Vec<McdxWarning>) {
+    // Prime rounds the page break to the last grid line; tolerate the DIP
+    // round-off of serialized coordinates.
+    const EPSILON_PT: f32 = 0.05;
+    let page = worksheet.pages.first().copied().unwrap_or_default();
+    let margins = worksheet
+        .page_margins
+        .unwrap_or(PageMargins::uniform(US_STANDARD_MARGIN_PT));
+    worksheet.page_margins = Some(margins);
+    let body = page.height - margins.top - margins.bottom;
+    let mut clamped = false;
+    for region in &mut worksheet.regions {
+        let mut index = 0usize;
+        if body > 0.0 && region.pos.y > 0.0 {
+            let raw = ((region.pos.y + EPSILON_PT) / body).floor();
+            index = if raw >= MAX_IMPORTED_PAGES as f32 {
+                clamped = true;
+                MAX_IMPORTED_PAGES - 1
+            } else {
+                raw as usize
+            };
+        }
+        if index > 0 {
+            region.pos.y = (region.pos.y - index as f32 * body).max(0.0);
+            worksheet.region_pages.insert(region.id, index);
+            while worksheet.pages.len() <= index {
+                worksheet.pages.push(page);
+            }
+        }
+        region.pos.x += margins.left;
+        region.pos.y += margins.top;
+    }
+    if clamped {
+        push_warning(
+            warnings,
+            None,
+            McdxWarningKind::Approximated,
+            "region",
+            format!("regions beyond page {MAX_IMPORTED_PAGES} were moved to the last page"),
+        );
+    }
+}
+
+/// Whether `page` is one of Prime's US paper sizes (Letter, Legal, Ledger).
+fn is_us_paper(page: Page) -> bool {
+    let (short, long) = if page.width <= page.height {
+        (page.width, page.height)
+    } else {
+        (page.height, page.width)
+    };
+    [(612.0, 792.0), (612.0, 1008.0), (792.0, 1224.0)]
+        .iter()
+        .any(|(width, height): &(f32, f32)| {
+            (short - width).abs() < 1.0 && (long - height).abs() < 1.0
+        })
+}
+
+/// Resolve `pageModel/@margin-type` and `@page-margin` to point margins.
+///
+/// `Standard` is 1 in (US paper) or 2.5 cm (metric paper), `Narrow` is half
+/// and `Wide` twice the standard margin, `Legacy` is 1.2 in, and `Custom`
+/// reads the WPF `Thickness` in `page-margin` (DIPs).
+fn resolve_page_margins(page: Page, kind: &str, custom: Option<&str>) -> Option<PageMargins> {
+    let standard = if is_us_paper(page) {
+        US_STANDARD_MARGIN_PT
+    } else {
+        2.5 * POINTS_PER_CM
+    };
+    let margins = match kind.trim().to_ascii_lowercase().as_str() {
+        "" | "standard" | "default" => PageMargins::uniform(standard),
+        "narrow" => PageMargins::uniform(standard / 2.0),
+        "wide" => PageMargins::uniform(standard * 2.0),
+        "legacy" => PageMargins::uniform(1.2 * 72.0),
+        "custom" => parse_thickness(custom?)?,
+        _ => return None,
+    };
+    let fits = margins.is_valid()
+        && margins.left + margins.right < page.width
+        && margins.top + margins.bottom < page.height;
+    fits.then_some(margins)
+}
+
+/// Parse a WPF `Thickness` (`all`, `horizontal,vertical`, or `l,t,r,b`) in
+/// DIPs.
+fn parse_thickness(raw: &str) -> Option<PageMargins> {
+    let values: Vec<f32> = raw
+        .split([',', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<f32>().map(|value| value * POINTS_PER_DIP))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match values[..] {
+        [all] => Some(PageMargins::uniform(all)),
+        [x, y] => Some(PageMargins {
+            left: x,
+            top: y,
+            right: x,
+            bottom: y,
+        }),
+        [left, top, right, bottom] => Some(PageMargins {
+            left,
+            top,
+            right,
+            bottom,
+        }),
+        _ => None,
+    }
+}
+
+/// Drop regions and header/footer items the `.mcrab` writer would reject, so
+/// `Save As` never fails for an imported worksheet.
+fn drop_unsavable_content(worksheet: &mut Worksheet, warnings: &mut Vec<McdxWarning>) {
+    let Err(error) = crate::to_mcrab_string(worksheet) else {
+        return;
+    };
+    let before = warnings.len();
+    let regions = std::mem::take(&mut worksheet.regions);
+    for region in regions {
+        let mut probe = Worksheet::new("");
+        probe.regions.push(region);
+        let outcome = crate::to_mcrab_string(&probe);
+        let region = probe.regions.pop().expect("probe region");
+        match outcome {
+            Ok(_) => worksheet.regions.push(region),
+            Err(error) => {
+                worksheet.region_sizes.remove(&region.id);
+                worksheet.region_pages.remove(&region.id);
+                push_warning(
+                    warnings,
+                    None,
+                    McdxWarningKind::InvalidRegion,
+                    "region",
+                    format!(
+                        "region {} cannot be represented and was skipped: {error}",
+                        region.id
+                    ),
+                );
+            }
+        }
+    }
+    let set = &mut worksheet.header_footer;
+    for items in [
+        &mut set.header,
+        &mut set.footer,
+        &mut set.first_page_header,
+        &mut set.first_page_footer,
+    ] {
+        items.retain(|item| {
+            let mut probe = Worksheet::new("");
+            probe.header_footer.header = vec![item.clone()];
+            match crate::to_mcrab_string(&probe) {
+                Ok(_) => true,
+                Err(error) => {
+                    push_warning(
+                        warnings,
+                        None,
+                        McdxWarningKind::InvalidRegion,
+                        "header",
+                        format!("header/footer item was skipped: {error}"),
+                    );
+                    false
+                }
+            }
+        });
+    }
+    if warnings.len() == before {
+        push_warning(
+            warnings,
+            None,
+            McdxWarningKind::Approximated,
+            "worksheet",
+            format!("the imported worksheet may not be savable: {error}"),
+        );
+    }
+}
+
+/// Alias for [`read_mcdx_path_with_report`] emphasizing report-based import.
+pub fn import_mcdx_path(path: impl AsRef<Path>) -> Result<ImportReport, McdxError> {
+    read_mcdx_path_with_report(path)
+}
+
+/// Alias for [`read_mcdx_bytes_with_report`] emphasizing report-based import.
+pub fn import_mcdx_bytes(bytes: &[u8]) -> Result<ImportReport, McdxError> {
+    read_mcdx_bytes_with_report(bytes)
 }
 
 fn find_worksheet_part<R: Read + Seek>(archive: &ZipArchive<R>) -> Result<String, McdxError> {
@@ -185,13 +611,25 @@ fn read_worksheet_xml<R: Read + Seek>(
 ) -> Result<String, McdxError> {
     let bytes = read_bounded_entry(archive, part_name, MAX_WORKSHEET_XML_BYTES, WORKSHEET_PART)?
         .ok_or_else(|| McdxError::MissingPart(WORKSHEET_PART.to_string()))?;
-    String::from_utf8(bytes).map_err(|error| {
-        McdxError::Invalid(format!("{WORKSHEET_PART} is not valid UTF-8: {error}"))
-    })
+    decode_utf8_xml(bytes, WORKSHEET_PART)
+}
+
+fn decode_utf8_xml(bytes: Vec<u8>, label: &str) -> Result<String, McdxError> {
+    let text = String::from_utf8(bytes)
+        .map_err(|error| McdxError::Invalid(format!("{label} is not valid UTF-8: {error}")))?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
 fn normalize_part_name(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+fn relationship_part_name(part: &str) -> String {
+    let normalized = normalize_part_name(part);
+    match normalized.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{normalized}.rels"),
+    }
 }
 
 fn read_bounded_entry<R: Read + Seek>(
@@ -214,11 +652,12 @@ fn read_bounded_entry<R: Read + Seek>(
     Ok(Some(bytes))
 }
 
-/// Archive access needed while flattening regions (external XAML packages).
+/// Archive access needed while flattening regions (relationships, XAML
+/// packages, media parts).
 struct McdxParts<'a, R: Read + Seek> {
     archive: &'a mut ZipArchive<R>,
     entries: HashMap<String, String>,
-    flow_relationships: HashMap<String, String>,
+    relationships: HashMap<String, HashMap<String, String>>,
 }
 
 impl<'a, R: Read + Seek> McdxParts<'a, R> {
@@ -229,36 +668,74 @@ impl<'a, R: Read + Seek> McdxParts<'a, R> {
                 .entry(normalize_part_name(&name))
                 .or_insert_with(|| name.into_owned());
         }
-        let rels_name = normalize_part_name(WORKSHEET_RELS_PART);
-        let flow_relationships = match entries.get(&rels_name).cloned() {
-            Some(actual) => {
-                let bytes = read_bounded_entry(
-                    archive,
-                    &actual,
-                    MAX_FLOW_DOCUMENT_BYTES,
-                    WORKSHEET_RELS_PART,
-                )?
-                .unwrap_or_default();
-                parse_flow_relationships(&bytes)?
-            }
-            None => HashMap::new(),
-        };
-        Ok(Self {
+        let mut parts = Self {
             archive,
             entries,
-            flow_relationships,
-        })
+            relationships: HashMap::new(),
+        };
+        // Preload worksheet relationships so malformed relationship XML fails
+        // deterministically during import setup.
+        parts.relationships_for(WORKSHEET_PART)?;
+        Ok(parts)
     }
 
     fn read_part(&mut self, normalized: &str, limit: u64) -> Result<Option<Vec<u8>>, McdxError> {
-        let Some(actual) = self.entries.get(normalized).cloned() else {
+        let normalized = normalize_part_name(normalized);
+        let Some(actual) = self.entries.get(&normalized).cloned() else {
             return Ok(None);
         };
-        read_bounded_entry(self.archive, &actual, limit, normalized)
+        read_bounded_entry(self.archive, &actual, limit, &normalized)
     }
 
-    fn flow_document_text(&mut self, item_idref: &str) -> Result<Option<String>, McdxError> {
-        let Some(target) = self.flow_relationships.get(item_idref).cloned() else {
+    fn read_text_part(&mut self, part: &str, limit: u64) -> Result<Option<String>, McdxError> {
+        let Some(bytes) = self.read_part(part, limit)? else {
+            return Ok(None);
+        };
+        decode_utf8_xml(bytes, part).map(Some)
+    }
+
+    fn relationships_for(&mut self, part: &str) -> Result<HashMap<String, String>, McdxError> {
+        let key = normalize_part_name(part);
+        if let Some(cached) = self.relationships.get(&key) {
+            return Ok(cached.clone());
+        }
+        let rels_name = relationship_part_name(&key);
+        let map = match self.read_part(&rels_name, MAX_RELATIONSHIPS_BYTES)? {
+            Some(bytes) => parse_relationships(&bytes, &rels_name)?,
+            None => HashMap::new(),
+        };
+        self.relationships.insert(key, map.clone());
+        Ok(map)
+    }
+
+    fn resolve_related_target(
+        &mut self,
+        part: &str,
+        id: &str,
+    ) -> Result<Option<String>, McdxError> {
+        let rels = self.relationships_for(part)?;
+        Ok(rels.get(id).cloned())
+    }
+
+    fn related_part_bytes(
+        &mut self,
+        part: &str,
+        id: &str,
+        limit: u64,
+        _label: &str,
+    ) -> Result<Option<Vec<u8>>, McdxError> {
+        let Some(target) = self.resolve_related_target(part, id)? else {
+            return Ok(None);
+        };
+        self.read_part(&target, limit)
+    }
+
+    fn flow_document_rich(
+        &mut self,
+        part: &str,
+        item_idref: &str,
+    ) -> Result<Option<ParsedText>, McdxError> {
+        let Some(target) = self.resolve_related_target(part, item_idref)? else {
             return Ok(None);
         };
         let bytes = self
@@ -268,19 +745,25 @@ impl<'a, R: Read + Seek> McdxParts<'a, R> {
                     "flowDocument relationship '{item_idref}' targets missing part '{target}'"
                 ))
             })?;
-        extract_xaml_package_text(&bytes, &target).map(Some)
+        extract_xaml_package_rich(&bytes, &target).map(Some)
+    }
+
+    fn picture_related_bytes(
+        &mut self,
+        part: &str,
+        item_idref: &str,
+    ) -> Result<Option<Vec<u8>>, McdxError> {
+        self.related_part_bytes(part, item_idref, MAX_PICTURE_BYTES, "picture part")
     }
 }
 
-fn parse_flow_relationships(bytes: &[u8]) -> Result<HashMap<String, String>, McdxError> {
-    let text = std::str::from_utf8(bytes).map_err(|error| {
-        McdxError::Invalid(format!("{WORKSHEET_RELS_PART} is not valid UTF-8: {error}"))
-    })?;
-    let document = Document::parse(text).map_err(McdxError::Xml)?;
+fn parse_relationships(bytes: &[u8], label: &str) -> Result<HashMap<String, String>, McdxError> {
+    let text = decode_utf8_xml(bytes.to_vec(), label)?;
+    let document = Document::parse(&text).map_err(McdxError::Xml)?;
     let root = document.root_element();
     if local_name(root) != "Relationships" {
         return Err(McdxError::Invalid(format!(
-            "expected <Relationships> in {WORKSHEET_RELS_PART}, found <{}>",
+            "expected <Relationships> in {label}, found <{}>",
             local_name(root)
         )));
     }
@@ -304,6 +787,8 @@ fn parse_flow_relationships(bytes: &[u8]) -> Result<HashMap<String, String>, Mcd
     Ok(relationships)
 }
 
+/// Resolve a relationship target relative to the `mathcad/` package folder
+/// used by worksheet/header/footer/main parts.
 fn resolve_relationship_target(target: &str) -> Option<String> {
     let normalized = target.replace('\\', "/");
     let raw = if let Some(rest) = normalized.strip_prefix('/') {
@@ -328,7 +813,860 @@ fn resolve_relationship_target(target: &str) -> Option<String> {
     }
 }
 
-fn extract_xaml_package_text(package: &[u8], target: &str) -> Result<String, McdxError> {
+fn local_name<'a, 'input>(node: Node<'a, 'input>) -> &'a str {
+    node.tag_name().name()
+}
+
+fn attr_local<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| attribute.name() == name)
+        .map(|attribute| attribute.value())
+}
+
+fn attr_ci<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| attribute.name().eq_ignore_ascii_case(name))
+        .map(|attribute| attribute.value())
+}
+
+fn parse_bool_attr(node: Node<'_, '_>, name: &str) -> Option<bool> {
+    let raw = attr_local(node, name)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_bool_ci(node: Node<'_, '_>, name: &str) -> Option<bool> {
+    let raw = attr_ci(node, name)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn push_warning(
+    warnings: &mut Vec<McdxWarning>,
+    region_id: Option<&str>,
+    kind: McdxWarningKind,
+    element: &str,
+    message: impl Into<String>,
+) {
+    warnings.push(McdxWarning {
+        region_id: region_id.map(str::to_string),
+        kind,
+        element: element.to_string(),
+        message: message.into(),
+    });
+}
+
+fn record_source_metadata(worksheet: &mut Worksheet, key: &str, value: JsonValue) {
+    let entry = worksheet
+        .metadata
+        .entry("source_mcdx".to_string())
+        .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+    if let JsonValue::Object(map) = entry {
+        map.insert(key.to_string(), value);
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk[1]);
+        let b2 = u32::from(chunk[2]);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(triple & 0x3f) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let triple = u32::from(rem[0]) << 16;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let triple = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Rich text / FlowDocument XAML parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct XamlContext {
+    style: TextRunStyle,
+    alignment: TextAlignment,
+    list_kind: ListKind,
+    indent_level: u8,
+}
+
+impl Default for XamlContext {
+    fn default() -> Self {
+        Self {
+            style: TextRunStyle::default(),
+            alignment: TextAlignment::Left,
+            list_kind: ListKind::None,
+            indent_level: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct XamlCollector {
+    paragraphs: Vec<Paragraph>,
+    current: Option<Paragraph>,
+    /// Paragraph/character positions of one-space `Run` placeholders that
+    /// Prime serializes in place of inline embedded math objects.
+    placeholders: Vec<(usize, usize)>,
+}
+
+/// Parsed rich text plus the positions of inline embedded-math placeholders.
+struct ParsedText {
+    document: RichTextDocument,
+    placeholders: Vec<(usize, usize)>,
+}
+
+impl XamlCollector {
+    fn ensure_current(&mut self, ctx: &XamlContext) -> Option<&mut Paragraph> {
+        if self.current.is_none() {
+            if self.paragraphs.len() >= MAX_RICH_TEXT_PARAGRAPHS {
+                return None;
+            }
+            let style = ParagraphStyle {
+                alignment: ctx.alignment,
+                list_kind: ctx.list_kind,
+                indent_level: ctx.indent_level.min(MAX_INDENT_LEVEL),
+                style_name: NamedTextStyle::Normal,
+            };
+            self.current = Some(Paragraph::new(style, Vec::new()));
+        }
+        self.current.as_mut()
+    }
+
+    fn start_paragraph(&mut self, style: ParagraphStyle) {
+        self.flush();
+        if self.paragraphs.len() < MAX_RICH_TEXT_PARAGRAPHS {
+            self.current = Some(Paragraph::new(style, Vec::new()));
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(paragraph) = self.current.take()
+            && !paragraph.inlines.is_empty()
+        {
+            let mut paragraph = paragraph;
+            trim_trailing_space_in_paragraph(&mut paragraph);
+            if !paragraph.inlines.is_empty() {
+                self.paragraphs.push(paragraph);
+            }
+        }
+    }
+
+    fn finish(mut self) -> ParsedText {
+        self.flush();
+        ParsedText {
+            document: RichTextDocument::new(self.paragraphs),
+            placeholders: self.placeholders,
+        }
+    }
+
+    fn current_paragraph_chars(&self) -> usize {
+        self.current
+            .as_ref()
+            .map_or(0, |paragraph| paragraph.plain_text().chars().count())
+    }
+
+    fn mark_placeholder(&mut self) -> (usize, usize) {
+        let position = (self.paragraphs.len(), self.current_paragraph_chars());
+        self.placeholders.push(position);
+        position
+    }
+
+    fn push_run(&mut self, text: &str, style: &TextRunStyle, ctx: &XamlContext) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(paragraph) = self.ensure_current(ctx) else {
+            return;
+        };
+        push_run_into_paragraph(paragraph, text, style);
+    }
+
+    fn push_hyperlink(&mut self, url: String, runs: Vec<TextRun>, ctx: &XamlContext) {
+        if runs.is_empty() {
+            return;
+        }
+        let Some(paragraph) = self.ensure_current(ctx) else {
+            return;
+        };
+        if paragraph.inlines.len() >= MAX_RICH_TEXT_INLINES_PER_PARAGRAPH {
+            return;
+        }
+        paragraph.inlines.push(InlineNode::Hyperlink { url, runs });
+    }
+}
+
+fn trim_trailing_space_in_paragraph(_paragraph: &mut Paragraph) {}
+
+fn push_run_into_paragraph(paragraph: &mut Paragraph, text: &str, style: &TextRunStyle) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(InlineNode::Run {
+        text: existing,
+        style: existing_style,
+    }) = paragraph.inlines.last_mut()
+        && *existing_style == *style
+    {
+        existing.push_str(text);
+        return;
+    }
+    if paragraph.inlines.len() >= MAX_RICH_TEXT_INLINES_PER_PARAGRAPH {
+        return;
+    }
+    paragraph.inlines.push(InlineNode::Run {
+        text: text.to_string(),
+        style: style.clone(),
+    });
+}
+
+fn parse_xaml_rich_document(root: Node<'_, '_>, label: &str) -> Result<ParsedText, McdxError> {
+    let mut collector = XamlCollector::default();
+    let mut ctx = XamlContext::default();
+    if local_name(root) == "FlowDocument"
+        && let Some(alignment) = attr_ci(root, "TextAlignment").and_then(parse_text_alignment)
+        && alignment != TextAlignment::Left
+    {
+        ctx.alignment = alignment;
+    }
+    if local_name(root) == "Run" {
+        parse_xaml_inline_element(root, &mut collector, &ctx, 0, label)?;
+        collector.flush();
+    } else {
+        parse_xaml_block(root, &mut collector, &ctx, 0, label)?;
+        collector.flush();
+    }
+    Ok(collector.finish())
+}
+
+fn parse_text_alignment(raw: &str) -> Option<TextAlignment> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(TextAlignment::Left),
+        "center" => Some(TextAlignment::Center),
+        "right" => Some(TextAlignment::Right),
+        "justify" => Some(TextAlignment::Justify),
+        _ => None,
+    }
+}
+
+fn parse_named_text_style(raw: &str) -> Option<NamedTextStyle> {
+    let normalized: String = raw
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
+        .flat_map(char::to_lowercase)
+        .collect();
+    match normalized.as_str() {
+        "title" => Some(NamedTextStyle::Title),
+        "heading1" => Some(NamedTextStyle::Heading1),
+        "heading2" => Some(NamedTextStyle::Heading2),
+        "heading3" => Some(NamedTextStyle::Heading3),
+        "normal" | "body" | "subtitle" => Some(NamedTextStyle::Normal),
+        _ => None,
+    }
+}
+
+fn parse_xaml_block(
+    node: Node<'_, '_>,
+    collector: &mut XamlCollector,
+    ctx: &XamlContext,
+    depth: usize,
+    label: &str,
+) -> Result<(), McdxError> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(McdxError::Invalid(format!(
+            "{label} XAML nesting is too deep"
+        )));
+    }
+    match local_name(node) {
+        "Paragraph" => {
+            let mut paragraph_ctx = ctx.clone();
+            if let Some(raw) =
+                attr_ci(node, "TextAlignment").or_else(|| attr_ci(node, "text-align"))
+                && let Some(alignment) = parse_text_alignment(raw)
+            {
+                paragraph_ctx.alignment = alignment;
+            }
+            if let Some(raw) = attr_ci(node, "style").or_else(|| attr_ci(node, "Style")) {
+                let style_name = if raw.trim().eq_ignore_ascii_case("normal") {
+                    NamedTextStyle::Normal
+                } else {
+                    parse_named_text_style(raw).unwrap_or(NamedTextStyle::Normal)
+                };
+                let mut style = ParagraphStyle {
+                    alignment: paragraph_ctx.alignment,
+                    list_kind: paragraph_ctx.list_kind,
+                    indent_level: paragraph_ctx.indent_level.min(MAX_INDENT_LEVEL),
+                    style_name,
+                };
+                if let Some(alignment) =
+                    attr_ci(node, "TextAlignment").and_then(parse_text_alignment)
+                {
+                    style.alignment = alignment;
+                }
+                collector.start_paragraph(style);
+            } else {
+                let style = ParagraphStyle {
+                    alignment: paragraph_ctx.alignment,
+                    list_kind: paragraph_ctx.list_kind,
+                    indent_level: paragraph_ctx.indent_level.min(MAX_INDENT_LEVEL),
+                    style_name: NamedTextStyle::Normal,
+                };
+                collector.start_paragraph(style);
+            }
+            let mut style_ctx = paragraph_ctx;
+            apply_xaml_style_attrs(node, &mut style_ctx.style);
+            parse_xaml_inline_children(node, collector, &style_ctx, depth + 1, label)?;
+            collector.flush();
+        }
+        "FlowDocument" | "Section" => {
+            collector.flush();
+            let mut block_ctx = ctx.clone();
+            apply_xaml_style_attrs(node, &mut block_ctx.style);
+            if let Some(raw) = attr_ci(node, "TextAlignment")
+                && let Some(alignment) = parse_text_alignment(raw)
+                && alignment != TextAlignment::Left
+            {
+                block_ctx.alignment = alignment;
+            }
+            for child in node.children() {
+                if child.is_text() {
+                    if let Some(chunk) = child.text() {
+                        push_xaml_text(chunk, collector, &block_ctx.style, &block_ctx);
+                    }
+                } else if child.is_element() {
+                    let name = local_name(child);
+                    if is_xaml_block_element(name) {
+                        parse_xaml_block(child, collector, &block_ctx, depth + 1, label)?;
+                    } else {
+                        parse_xaml_inline_element(child, collector, &block_ctx, depth + 1, label)?;
+                    }
+                }
+            }
+            collector.flush();
+        }
+        "List" => {
+            collector.flush();
+            let marker = attr_ci(node, "MarkerStyle")
+                .or_else(|| attr_ci(node, "marker-style"))
+                .unwrap_or("");
+            let list_kind = if marker.to_ascii_lowercase().contains("decimal")
+                || marker.to_ascii_lowercase().contains("number")
+                || marker.eq_ignore_ascii_case("Ordered")
+            {
+                ListKind::Numbered
+            } else {
+                ListKind::Bullet
+            };
+            let mut list_ctx = ctx.clone();
+            list_ctx.list_kind = list_kind;
+            list_ctx.indent_level = list_ctx
+                .indent_level
+                .saturating_add(1)
+                .min(MAX_INDENT_LEVEL);
+            for child in node.children() {
+                if child.is_element() {
+                    if local_name(child) == "ListItem" || is_xaml_block_element(local_name(child)) {
+                        parse_xaml_block(child, collector, &list_ctx, depth + 1, label)?;
+                    } else {
+                        let mut inline_ctx = list_ctx.clone();
+                        apply_xaml_style_attrs(child, &mut inline_ctx.style);
+                        parse_xaml_inline_element(child, collector, &inline_ctx, depth + 1, label)?;
+                    }
+                }
+            }
+            collector.flush();
+        }
+        "ListItem" => {
+            collector.flush();
+            let has_block_child = node
+                .children()
+                .filter(Node::is_element)
+                .any(|child| is_xaml_block_element(local_name(child)));
+            if has_block_child {
+                for child in node.children() {
+                    if child.is_element() && is_xaml_block_element(local_name(child)) {
+                        parse_xaml_block(child, collector, ctx, depth + 1, label)?;
+                    } else if child.is_element() {
+                        parse_xaml_inline_element(child, collector, ctx, depth + 1, label)?;
+                    } else if child.is_text()
+                        && let Some(chunk) = child.text()
+                    {
+                        push_xaml_text(chunk, collector, &ctx.style, ctx);
+                    }
+                }
+                collector.flush();
+            } else {
+                let style = ParagraphStyle {
+                    alignment: ctx.alignment,
+                    list_kind: if ctx.list_kind == ListKind::None {
+                        ListKind::Bullet
+                    } else {
+                        ctx.list_kind
+                    },
+                    indent_level: ctx.indent_level.min(MAX_INDENT_LEVEL),
+                    style_name: NamedTextStyle::Normal,
+                };
+                collector.start_paragraph(style);
+                parse_xaml_inline_children(node, collector, ctx, depth + 1, label)?;
+                collector.flush();
+            }
+        }
+        "Table" | "TableRowGroup" | "TableRow" => {
+            collector.flush();
+            for child in node.children() {
+                if child.is_element() {
+                    if local_name(child) == "TableCell" || is_xaml_block_element(local_name(child))
+                    {
+                        parse_xaml_block(child, collector, ctx, depth + 1, label)?;
+                    } else {
+                        parse_xaml_inline_element(child, collector, ctx, depth + 1, label)?;
+                    }
+                }
+            }
+            collector.flush();
+        }
+        "TableCell" | "BlockUIContainer" | "Figure" | "Floater" => {
+            collector.flush();
+            for child in node.children() {
+                if child.is_text() {
+                    if let Some(chunk) = child.text() {
+                        push_xaml_text(chunk, collector, &ctx.style, ctx);
+                    }
+                } else if child.is_element() {
+                    if is_xaml_block_element(local_name(child)) {
+                        parse_xaml_block(child, collector, ctx, depth + 1, label)?;
+                    } else {
+                        parse_xaml_inline_element(child, collector, ctx, depth + 1, label)?;
+                    }
+                }
+            }
+            collector.flush();
+        }
+        _ => {
+            parse_xaml_inline_element(node, collector, ctx, depth + 1, label)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_xaml_block_element(name: &str) -> bool {
+    matches!(
+        name,
+        "FlowDocument"
+            | "Section"
+            | "Paragraph"
+            | "List"
+            | "ListItem"
+            | "Table"
+            | "TableRowGroup"
+            | "TableRow"
+            | "TableCell"
+            | "BlockUIContainer"
+            | "Figure"
+            | "Floater"
+    )
+}
+
+fn parse_xaml_inline_children(
+    node: Node<'_, '_>,
+    collector: &mut XamlCollector,
+    ctx: &XamlContext,
+    depth: usize,
+    label: &str,
+) -> Result<(), McdxError> {
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(chunk) = child.text() {
+                push_xaml_text(chunk, collector, &ctx.style, ctx);
+            }
+        } else if child.is_element() {
+            parse_xaml_inline_element(child, collector, ctx, depth + 1, label)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_xaml_inline_element(
+    node: Node<'_, '_>,
+    collector: &mut XamlCollector,
+    ctx: &XamlContext,
+    depth: usize,
+    label: &str,
+) -> Result<(), McdxError> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(McdxError::Invalid(format!(
+            "{label} XAML nesting is too deep"
+        )));
+    }
+    let name = local_name(node);
+    if is_xaml_block_element(name) {
+        return parse_xaml_block(node, collector, ctx, depth, label);
+    }
+    let mut style = ctx.style.clone();
+    apply_xaml_style_attrs(node, &mut style);
+    let mut child_ctx = ctx.clone();
+    match name {
+        "Bold" => {
+            style.bold = true;
+            child_ctx.style = style;
+            parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+        }
+        "Italic" => {
+            style.italic = true;
+            child_ctx.style = style;
+            parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+        }
+        "Underline" => {
+            style.underline = true;
+            child_ctx.style = style;
+            parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+        }
+        "LineBreak" => {
+            push_xaml_linebreak(collector, &style, &child_ctx);
+            Ok(())
+        }
+        "Run" => {
+            child_ctx.style = style;
+            if is_placeholder_space_run(node) {
+                // Preserve the placeholder space verbatim: it is replaced by
+                // the embedded math object located by `text-caret-position`.
+                collector.mark_placeholder();
+                collector.push_run(" ", &child_ctx.style, &child_ctx);
+                Ok(())
+            } else {
+                parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+            }
+        }
+        "Span" | "SpanWithStyle" => {
+            child_ctx.style = style;
+            parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+        }
+        "SubscriptRun" | "Subscript" | "pw:Subscript" => {
+            style.script = TextScript::Subscript;
+            child_ctx.style = style;
+            parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+        }
+        "SuperscriptRun" | "Superscript" => {
+            style.script = TextScript::Superscript;
+            child_ctx.style = style;
+            parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+        }
+        "Hyperlink" => {
+            let url = attr_ci(node, "NavigateUri")
+                .or_else(|| attr_ci(node, "navigate-uri"))
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace));
+            let mut runs = Vec::new();
+            collect_xaml_hyperlink_runs(node, &style, depth + 1, label, &mut runs)?;
+            if let Some(url) = url.filter(|url| is_safe_hyperlink_url(url)) {
+                collector.push_hyperlink(url.to_string(), runs, &child_ctx);
+            } else {
+                for run in runs {
+                    collector.push_run(&run.text, &run.style, &child_ctx);
+                }
+            }
+            Ok(())
+        }
+        "InlineUIContainer" | "Image" => Ok(()),
+        _ => {
+            child_ctx.style = style;
+            parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
+        }
+    }
+}
+
+fn is_safe_hyperlink_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > 8192 {
+        return false;
+    }
+    if url.chars().any(char::is_control) || url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if url.starts_with('#') {
+        return url.len() > 1;
+    }
+    if url.starts_with(':') {
+        return false;
+    }
+    true
+}
+
+/// True for a standalone `<Run> </Run>` placeholder that Prime writes in
+/// place of an inline embedded math object.
+fn is_placeholder_space_run(node: Node<'_, '_>) -> bool {
+    if node.children().any(|child| child.is_element()) {
+        return false;
+    }
+    let mut text = String::new();
+    for child in node.children() {
+        if child.is_text()
+            && let Some(chunk) = child.text()
+        {
+            text.push_str(chunk);
+        }
+    }
+    text == " "
+}
+
+fn collect_xaml_hyperlink_runs(
+    node: Node<'_, '_>,
+    base_style: &TextRunStyle,
+    depth: usize,
+    label: &str,
+    out: &mut Vec<TextRun>,
+) -> Result<(), McdxError> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(McdxError::Invalid(format!(
+            "{label} XAML nesting is too deep"
+        )));
+    }
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(chunk) = child.text() {
+                if chunk.contains(['\n', '\r']) {
+                    continue;
+                }
+                if chunk.chars().all(char::is_whitespace) {
+                    if chunk == " " && !out.is_empty() {
+                        push_hyperlink_run(out, " ", base_style);
+                    }
+                } else {
+                    push_hyperlink_run(out, chunk, base_style);
+                }
+            }
+        } else if child.is_element() {
+            let name = local_name(child);
+            let mut style = base_style.clone();
+            apply_xaml_style_attrs(child, &mut style);
+            let mut child_style = style.clone();
+            if name == "Bold" {
+                child_style.bold = true;
+            } else if name == "Italic" {
+                child_style.italic = true;
+            } else if name == "Underline" {
+                child_style.underline = true;
+            } else if name == "LineBreak" {
+                push_hyperlink_run(out, "\n", &style);
+                continue;
+            }
+            collect_xaml_hyperlink_runs(child, &child_style, depth + 1, label, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn push_hyperlink_run(out: &mut Vec<TextRun>, text: &str, style: &TextRunStyle) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.style == *style
+    {
+        last.text.push_str(text);
+    } else if out.len() < 1000 {
+        out.push(TextRun::new(text, style.clone()));
+    }
+}
+
+fn push_xaml_linebreak(collector: &mut XamlCollector, style: &TextRunStyle, ctx: &XamlContext) {
+    let ends_with_newline = match collector
+        .current
+        .as_ref()
+        .and_then(|paragraph| paragraph.inlines.last())
+    {
+        Some(InlineNode::Run { text, .. }) => text.ends_with('\n'),
+        _ => false,
+    };
+    if !ends_with_newline {
+        collector.push_run("\n", style, ctx);
+    }
+}
+
+fn push_xaml_text(
+    chunk: &str,
+    collector: &mut XamlCollector,
+    style: &TextRunStyle,
+    ctx: &XamlContext,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    if chunk.contains(['\n', '\r']) {
+        // Pretty-printed XAML indentation is not document content.
+        let trimmed =
+            chunk.trim_matches(|ch: char| ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ');
+        if trimmed.is_empty() {
+            return;
+        }
+        collector.push_run(trimmed, style, ctx);
+        return;
+    }
+    if chunk.chars().all(char::is_whitespace) {
+        let Some(paragraph) = collector.current.as_ref() else {
+            return;
+        };
+        if paragraph.inlines.is_empty() {
+            return;
+        }
+        let already_space = match paragraph.inlines.last() {
+            Some(InlineNode::Run { text, .. }) => {
+                text.chars().last().is_some_and(char::is_whitespace)
+            }
+            Some(InlineNode::Hyperlink { runs, .. }) => runs
+                .last()
+                .is_some_and(|run| run.text.chars().last().is_some_and(char::is_whitespace)),
+            Some(InlineNode::EmbeddedMath { .. }) | None => false,
+        };
+        if !already_space {
+            collector.push_run(" ", style, ctx);
+        }
+        return;
+    }
+    collector.push_run(chunk, style, ctx);
+}
+
+fn apply_xaml_style_attrs(node: Node<'_, '_>, style: &mut TextRunStyle) {
+    if let Some(raw) = attr_ci(node, "FontFamily") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("inherit") {
+            let family = trimmed.rsplit('#').next().unwrap_or(trimmed).trim();
+            let family: String = family
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(MAX_FONT_FAMILY_BYTES_CAP)
+                .collect();
+            if !family.is_empty() {
+                style.font_family = Some(family);
+            }
+        }
+    }
+    if let Some(raw) = attr_ci(node, "FontSize")
+        && let Ok(value) = raw.trim().parse::<f32>()
+        && value.is_finite()
+        && value > 0.0
+    {
+        // WPF XAML `FontSize` is expressed in device-independent pixels
+        // (1/96 in); Mathcrab run styles store points (1/72 in).
+        let points = value * POINTS_PER_DIP;
+        if points.is_finite() && points > 0.0 && points <= MAX_FONT_SIZE_PT {
+            style.font_size = Some(points);
+        }
+    }
+    if let Some(raw) = attr_ci(node, "FontWeight") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "normal" || lower == "regular" || lower == "light" || lower == "thin" {
+            style.bold = false;
+        } else if lower.contains("bold") || lower.contains("heavy") || lower.contains("black") {
+            style.bold = true;
+        }
+    }
+    if let Some(raw) = attr_ci(node, "FontStyle") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "italic" || lower == "oblique" {
+            style.italic = true;
+        } else if lower == "normal" {
+            style.italic = false;
+        }
+    }
+    if let Some(raw) = attr_ci(node, "TextDecorations") {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("underline") {
+            style.underline = true;
+        }
+        if lower.contains("strikethrough") || lower.contains("strike") {
+            style.strikethrough = true;
+        }
+        if lower.trim() == "none" {
+            style.underline = false;
+            style.strikethrough = false;
+        }
+    }
+    if let Some(raw) = attr_ci(node, "Foreground")
+        && let Some(color) = normalize_color(raw)
+    {
+        style.color = Some(color);
+    }
+    if let Some(raw) = attr_ci(node, "Background")
+        && let Some(color) = normalize_color(raw)
+    {
+        style.highlight = Some(color);
+    }
+    if let Some(raw) = attr_ci(node, "Typography.Variants").or_else(|| attr_ci(node, "variant")) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "subscript" => style.script = TextScript::Subscript,
+            "superscript" => style.script = TextScript::Superscript,
+            "normal" => style.script = TextScript::Normal,
+            _ => {}
+        }
+    }
+    if let Some(raw) = attr_ci(node, "Typography") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "subscript" => style.script = TextScript::Subscript,
+            "superscript" => style.script = TextScript::Superscript,
+            _ => {}
+        }
+    }
+}
+
+const MAX_FONT_FAMILY_BYTES_CAP: usize = 64;
+
+fn normalize_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if !matches!(hex.len(), 3 | 6 | 8) || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return None;
+        }
+        if hex.len() == 8 && hex[..2].eq_ignore_ascii_case("00") {
+            return None;
+        }
+        return Some(trimmed.to_string());
+    }
+    let named = match trimmed.to_ascii_lowercase().as_str() {
+        "black" => Some("#000000"),
+        "white" => Some("#ffffff"),
+        "red" => Some("#ff0000"),
+        "green" => Some("#008000"),
+        "blue" => Some("#0000ff"),
+        "yellow" => Some("#ffff00"),
+        "gray" | "grey" => Some("#808080"),
+        "transparent" => None,
+        _ => None,
+    };
+    named.map(str::to_string)
+}
+
+fn extract_xaml_package_rich(package: &[u8], target: &str) -> Result<ParsedText, McdxError> {
     let mut inner = ZipArchive::new(Cursor::new(package)).map_err(|error| {
         McdxError::Invalid(format!(
             "XamlPackage '{target}' is not a valid zip package: {error}"
@@ -355,214 +1693,248 @@ fn extract_xaml_package_text(package: &[u8], target: &str) -> Result<String, Mcd
         &format!("{target}!{xaml_name}"),
     )?
     .unwrap_or_default();
-    let xaml = String::from_utf8(bytes).map_err(|error| {
-        McdxError::Invalid(format!(
-            "XamlPackage '{target}' Xaml/Document.xaml is not valid UTF-8: {error}"
-        ))
-    })?;
-    extract_xaml_document_text(&xaml, target)
-}
-
-fn extract_xaml_document_text(xaml: &str, target: &str) -> Result<String, McdxError> {
-    let document = Document::parse(xaml).map_err(|error| {
+    let xaml = decode_utf8_xml(bytes, &format!("{target}!{xaml_name}"))?;
+    let document = Document::parse(&xaml).map_err(|error| {
         McdxError::Invalid(format!(
             "XamlPackage '{target}' Xaml/Document.xaml is not well-formed XML: {error}"
         ))
     })?;
-    let root = document.root_element();
-    let mut output = String::new();
-    if local_name(root) == "Run" {
-        collect_run(root, &mut output);
-    } else {
-        collect_flow(root, &mut output);
-    }
-    Ok(output.trim().to_string())
+    parse_xaml_rich_document(document.root_element(), &format!("{target}!{xaml_name}"))
 }
 
-fn parse_worksheet_xml<R: Read + Seek>(
-    xml: &str,
-    parts: &mut McdxParts<'_, R>,
-) -> Result<Worksheet, McdxError> {
-    let document = Document::parse(xml).map_err(McdxError::Xml)?;
-    let root = document.root_element();
-    if local_name(root) != "worksheet" {
-        return Err(McdxError::Invalid(format!(
-            "expected <worksheet> root element, found <{}>",
-            local_name(root)
-        )));
+/// Determine whether a parsed rich text document has no styling, hyperlinks,
+/// or embedded math and can therefore be represented losslessly as plain
+/// [`RegionKind::Text`] for backwards-compatible v0 output.
+fn rich_document_is_plain(document: &RichTextDocument) -> bool {
+    if !document.has_no_embedded_math() {
+        return false;
     }
+    document.paragraphs.iter().all(|paragraph| {
+        paragraph.style.is_default()
+            && paragraph.inlines.iter().all(|inline| match inline {
+                InlineNode::Run { style, .. } => style.is_default(),
+                InlineNode::Hyperlink { .. } | InlineNode::EmbeddedMath { .. } => false,
+            })
+    })
+}
 
-    let mut regions_found = false;
-    let mut worksheet = Worksheet::new("");
-    for child in root.children() {
-        if child.is_element() && local_name(child) == "regions" {
-            regions_found = true;
-            flatten_regions(child, &mut worksheet, parts, 0, None)?;
+fn insert_embedded_math(
+    document: &mut RichTextDocument,
+    offset_chars: Option<usize>,
+    id: u64,
+    statement: Statement,
+) {
+    if document.paragraphs.is_empty() {
+        document.paragraphs.push(Paragraph {
+            style: ParagraphStyle::default(),
+            inlines: vec![InlineNode::EmbeddedMath { id, statement }],
+        });
+        return;
+    }
+    let Some(offset) = offset_chars else {
+        if let Some(paragraph) = document.paragraphs.last_mut()
+            && paragraph.inlines.len() < MAX_RICH_TEXT_INLINES_PER_PARAGRAPH
+        {
+            paragraph
+                .inlines
+                .push(InlineNode::EmbeddedMath { id, statement });
         }
-    }
-    if !regions_found {
-        return Err(McdxError::Invalid(
-            "worksheet has no <regions> element".to_string(),
-        ));
-    }
-    Ok(worksheet)
-}
-
-fn local_name<'a, 'input>(node: Node<'a, 'input>) -> &'a str {
-    node.tag_name().name()
-}
-
-fn attr_local<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str> {
-    node.attributes()
-        .find(|attribute| attribute.name() == name)
-        .map(|attribute| attribute.value())
-}
-
-fn flatten_regions<R: Read + Seek>(
-    regions: Node<'_, '_>,
-    worksheet: &mut Worksheet,
-    parts: &mut McdxParts<'_, R>,
-    depth: usize,
-    parent_position: Option<Position>,
-) -> Result<(), McdxError> {
-    if depth > MAX_REGION_DEPTH {
-        return Err(McdxError::Invalid("region nesting is too deep".to_string()));
-    }
-    for child in regions.children() {
-        if !child.is_element() {
+        return;
+    };
+    let mut remaining = offset;
+    let paragraph_count = document.paragraphs.len();
+    let mut target_index = None;
+    for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
+        let paragraph_len = paragraph.plain_text().chars().count();
+        if remaining > paragraph_len && paragraph_index + 1 < paragraph_count {
+            remaining = remaining.saturating_sub(paragraph_len + 1);
             continue;
         }
-        if local_name(child) != "region" {
-            return Err(McdxError::Invalid(format!(
-                "unexpected <{}> inside <regions>",
-                local_name(child)
-            )));
-        }
-        flatten_region(child, worksheet, parts, depth, parent_position)?;
+        target_index = Some(paragraph_index);
+        break;
     }
-    Ok(())
+    if let Some(paragraph_index) = target_index {
+        insert_embedded_math_in_paragraph(
+            &mut document.paragraphs[paragraph_index],
+            remaining,
+            id,
+            statement,
+        );
+        return;
+    }
+    if let Some(paragraph) = document.paragraphs.last_mut()
+        && paragraph.inlines.len() < MAX_RICH_TEXT_INLINES_PER_PARAGRAPH
+    {
+        paragraph
+            .inlines
+            .push(InlineNode::EmbeddedMath { id, statement });
+    }
 }
 
-fn add_region(worksheet: &mut Worksheet, position: Position, size: Option<Size>, kind: RegionKind) {
-    let id = worksheet.add(position, kind);
-    if let Some(size) = size {
-        worksheet.set_region_size(id, Some(size));
+fn insert_embedded_math_in_paragraph(
+    paragraph: &mut Paragraph,
+    offset_chars: usize,
+    id: u64,
+    statement: Statement,
+) {
+    if paragraph.inlines.len() >= MAX_RICH_TEXT_INLINES_PER_PARAGRAPH {
+        return;
     }
-}
-
-fn flatten_region<R: Read + Seek>(
-    region: Node<'_, '_>,
-    worksheet: &mut Worksheet,
-    parts: &mut McdxParts<'_, R>,
-    depth: usize,
-    parent_position: Option<Position>,
-) -> Result<(), McdxError> {
-    let position = parse_position(region, parent_position)?;
-    let size = parse_region_size(region)?;
-    let mut saw_content = false;
-
-    for child in region.children() {
-        if !child.is_element() {
-            continue;
+    let mut remaining = offset_chars;
+    let mut insert_at = None;
+    for (index, inline) in paragraph.inlines.iter_mut().enumerate() {
+        if remaining == 0 {
+            insert_at = Some(index);
+            break;
         }
-        match local_name(child) {
-            "math" => {
-                saw_content = true;
-                let statement = parse_math_region(child)?;
-                add_region(worksheet, position, size, RegionKind::Math(statement));
+        match inline {
+            InlineNode::Run { text, style } => {
+                let len = text.chars().count();
+                if remaining < len {
+                    let byte_index = text
+                        .char_indices()
+                        .nth(remaining)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(text.len());
+                    let after = text.split_off(byte_index);
+                    let style_after = style.clone();
+                    paragraph.inlines.insert(
+                        index + 1,
+                        InlineNode::Run {
+                            text: after,
+                            style: style_after.clone(),
+                        },
+                    );
+                    insert_at = Some(index + 1);
+                    break;
+                }
+                if remaining == len {
+                    insert_at = Some(index + 1);
+                    break;
+                }
+                remaining = remaining.saturating_sub(len);
             }
-            "text" => {
-                saw_content = true;
-                let text = extract_text(child, parts)?;
-                add_region(worksheet, position, size, RegionKind::Text(text));
-                for nested in child.children() {
-                    if nested.is_element() && local_name(nested) == "regions" {
-                        flatten_regions(nested, worksheet, parts, depth + 1, Some(position))?;
+            InlineNode::Hyperlink { runs, .. } => {
+                let len: usize = runs.iter().map(|run| run.text.chars().count()).sum();
+                if remaining <= len {
+                    insert_at = Some(index + 1);
+                    break;
+                }
+                remaining = remaining.saturating_sub(len);
+            }
+            InlineNode::EmbeddedMath { .. } => {}
+        }
+    }
+    let index = insert_at.unwrap_or(paragraph.inlines.len());
+    paragraph
+        .inlines
+        .insert(index, InlineNode::EmbeddedMath { id, statement });
+}
+
+/// Remove the one-space placeholder at `offset_chars` and insert `statement`
+/// at the same position.
+fn insert_embedded_math_replacing_placeholder(
+    document: &mut RichTextDocument,
+    paragraph_index: usize,
+    offset_chars: usize,
+    id: u64,
+    statement: Statement,
+) {
+    let Some(paragraph) = document.paragraphs.get_mut(paragraph_index) else {
+        return;
+    };
+    remove_placeholder_space_at(paragraph, offset_chars);
+    insert_embedded_math_in_paragraph(paragraph, offset_chars, id, statement);
+}
+
+/// Remove a single placeholder space character at `offset_chars`.
+fn remove_placeholder_space_at(paragraph: &mut Paragraph, offset_chars: usize) -> bool {
+    let mut remaining = offset_chars;
+    for inline_index in 0..paragraph.inlines.len() {
+        let mut remove_inline = false;
+        let mut remove_hyperlink = false;
+        let matched = match &mut paragraph.inlines[inline_index] {
+            InlineNode::Run { text, .. } => {
+                let len = text.chars().count();
+                if remaining < len {
+                    let Some((byte_index, ch)) = text.char_indices().nth(remaining) else {
+                        return false;
+                    };
+                    if ch != ' ' {
+                        return false;
                     }
+                    text.remove(byte_index);
+                    remove_inline = text.is_empty();
+                    true
+                } else {
+                    remaining -= len;
+                    false
                 }
             }
-            "regions" => {
-                saw_content = true;
-                flatten_regions(child, worksheet, parts, depth + 1, Some(position))?;
+            InlineNode::Hyperlink { runs, .. } => {
+                let len: usize = runs.iter().map(|run| run.text.chars().count()).sum();
+                if remaining < len {
+                    let mut rem = remaining;
+                    let mut removed = false;
+                    for run in runs.iter_mut() {
+                        let run_len = run.text.chars().count();
+                        if rem < run_len {
+                            let Some((byte_index, ch)) = run.text.char_indices().nth(rem) else {
+                                return false;
+                            };
+                            if ch != ' ' {
+                                return false;
+                            }
+                            run.text.remove(byte_index);
+                            removed = true;
+                            break;
+                        }
+                        rem -= run_len;
+                    }
+                    if removed {
+                        runs.retain(|run| !run.text.is_empty());
+                        remove_hyperlink = runs.is_empty();
+                    }
+                    removed
+                } else {
+                    remaining -= len;
+                    false
+                }
             }
-            "mc14-conversion-loss-annotations" | "metadata" | "indexes" | "rendering" => {}
-            other => {
-                return Err(McdxError::Unsupported {
-                    element: other.to_string(),
-                });
+            InlineNode::EmbeddedMath { .. } => false,
+        };
+        if matched {
+            if remove_inline || remove_hyperlink {
+                paragraph.inlines.remove(inline_index);
             }
+            return true;
         }
     }
-
-    if !saw_content {
-        return Err(McdxError::Invalid(
-            "region has no supported content".to_string(),
-        ));
-    }
-    Ok(())
+    false
 }
 
-fn parse_position(
-    region: Node<'_, '_>,
-    parent_position: Option<Position>,
-) -> Result<Position, McdxError> {
-    let fallback = parent_position.unwrap_or(Position { x: 0.0, y: 0.0 });
-    let y = parse_coordinate(region, "top")?.unwrap_or(fallback.y);
-    let x = parse_coordinate(region, "left")?.unwrap_or(fallback.x);
-    Ok(Position { x, y })
+// ---------------------------------------------------------------------------
+// math50 expression and statement parsing
+// ---------------------------------------------------------------------------
+
+struct MathRegionMeta {
+    optimize: bool,
+    disable_calc: Option<bool>,
+    result_format: Option<ResultFormatOverride>,
 }
 
-fn parse_region_size(region: Node<'_, '_>) -> Result<Option<Size>, McdxError> {
-    let width = parse_coordinate(region, "width")?;
-    let height = parse_coordinate(region, "height")?;
-    let (Some(width), Some(height)) = (width, height) else {
-        return Ok(None);
-    };
-    if width <= 0.0 || height <= 0.0 {
-        return Err(McdxError::Invalid(format!(
-            "non-positive region size {width}x{height}"
-        )));
-    }
-    Ok(Some(Size { width, height }))
-}
-
-/// Parse a page geometry attribute expressed in Mathcad DIPs and return it in
-/// document points. Missing attributes return `Ok(None)`.
-fn parse_coordinate(node: Node<'_, '_>, attribute: &str) -> Result<Option<f32>, McdxError> {
-    let Some(raw) = attr_local(node, attribute) else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(McdxError::Invalid(format!(
-            "empty {attribute} coordinate on region"
-        )));
-    }
-    let value: f32 = trimmed.parse().map_err(|_| {
-        McdxError::Invalid(format!("invalid {attribute} coordinate '{raw}' on region"))
-    })?;
-    if !value.is_finite() {
-        return Err(McdxError::Invalid(format!(
-            "non-finite {attribute} coordinate '{raw}' on region"
-        )));
-    }
-    let points = value * POINTS_PER_DIP;
-    if !points.is_finite() {
-        return Err(McdxError::Invalid(format!(
-            "converted {attribute} coordinate '{raw}' on region is not finite"
-        )));
-    }
-    Ok(Some(points))
-}
-
-fn parse_math_region(region: Node<'_, '_>) -> Result<Statement, McdxError> {
+fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), McdxError> {
     let mut expression_node = None;
-    for child in region.children() {
+    let mut result_format = None;
+    for child in node.children() {
         if !child.is_element() {
             continue;
         }
         match local_name(child) {
-            "resultFormat" | "formattingOverride" => {}
+            "resultFormat" => {
+                result_format = Some(parse_result_format_override_node(child));
+            }
+            "formattingOverride" => {}
             name => {
                 if expression_node.replace(child).is_some() {
                     return Err(McdxError::Invalid(format!(
@@ -575,11 +1947,19 @@ fn parse_math_region(region: Node<'_, '_>) -> Result<Statement, McdxError> {
 
     let expression_node = expression_node
         .ok_or_else(|| McdxError::Invalid("math region has no expression".to_string()))?;
-    match local_name(expression_node) {
-        "define" => parse_define(expression_node, 0),
-        "eval" => Ok(Statement::Evaluate(parse_eval(expression_node, 0)?)),
-        _ => Ok(Statement::Evaluate(parse_expr(expression_node, 0)?)),
-    }
+    let statement = match local_name(expression_node) {
+        "define" | "localDefine" => parse_define(expression_node, 0)?,
+        "globalDefine" => parse_global_define(expression_node, 0)?,
+        "symEval" => parse_sym_eval_statement(expression_node)?,
+        "eval" => Statement::Evaluate(parse_eval(expression_node, 0)?),
+        _ => Statement::Evaluate(parse_expr(expression_node, 0)?),
+    };
+    let meta = MathRegionMeta {
+        optimize: parse_bool_attr(node, "optimize").unwrap_or(false),
+        disable_calc: parse_bool_attr(node, "disable-calc"),
+        result_format,
+    };
+    Ok((statement, meta))
 }
 
 fn parse_eval(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
@@ -605,28 +1985,30 @@ fn parse_eval(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
 }
 
 fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError> {
-    let mut children = node.children().filter(|child| child.is_element());
-    let target = children
-        .next()
-        .ok_or_else(|| McdxError::Invalid("define has no target".to_string()))?;
-    let value = children
-        .next()
-        .ok_or_else(|| McdxError::Invalid("define has no expression".to_string()))?;
-    if let Some(extra) = children.next() {
+    let children: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
+    if children.len() < 2 {
+        return Err(McdxError::Invalid(if children.is_empty() {
+            "define has no target".to_string()
+        } else {
+            "define has no expression".to_string()
+        }));
+    }
+    if children.len() > 2 {
         return Err(McdxError::Invalid(format!(
             "unexpected extra <{}> in define",
-            local_name(extra)
+            local_name(children[2])
         )));
     }
-
+    let target = children[0];
+    let value = children[1];
     match local_name(target) {
         "id" => {
-            let name = parse_id(target)?;
+            let name = definition_name(&parse_id(target)?);
             let expr = parse_expr(value, depth + 1)?;
             Ok(Statement::Define { name, expr })
         }
         "apply" => {
-            let mut parts = target.children().filter(|child| child.is_element());
+            let mut parts = target.children().filter(Node::is_element);
             let callee = parts.next().ok_or_else(|| {
                 McdxError::Invalid("define target apply has no callee".to_string())
             })?;
@@ -635,7 +2017,7 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
                     element: local_name(callee).to_string(),
                 });
             }
-            let name = parse_id(callee)?;
+            let name = definition_name(&parse_id(callee)?);
             let mut params = Vec::new();
             for param in parts {
                 if local_name(param) != "id" {
@@ -643,7 +2025,7 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
                         element: local_name(param).to_string(),
                     });
                 }
-                let param_name = parse_id(param)?;
+                let param_name = definition_name(&parse_id(param)?);
                 if params
                     .iter()
                     .any(|existing: &String| existing == &param_name)
@@ -664,12 +2046,31 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
     }
 }
 
+fn parse_global_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError> {
+    let children: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
+    if children.len() != 2 {
+        return Err(McdxError::Invalid(format!(
+            "globalDefine expects 2 children, got {}",
+            children.len()
+        )));
+    }
+    let target = children[0];
+    if local_name(target) != "id" {
+        return Err(McdxError::Unsupported {
+            element: local_name(target).to_string(),
+        });
+    }
+    let name = definition_name(&parse_id(target)?);
+    let expr = parse_expr(children[1], depth + 1)?;
+    Ok(Statement::GlobalDefine { name, expr })
+}
+
 fn parse_function_define(
     function: Node<'_, '_>,
     value: Node<'_, '_>,
     depth: usize,
 ) -> Result<Statement, McdxError> {
-    let mut children = function.children().filter(|child| child.is_element());
+    let mut children = function.children().filter(Node::is_element);
     let name_node = children
         .next()
         .ok_or_else(|| McdxError::Invalid("function definition has no name".to_string()))?;
@@ -693,9 +2094,9 @@ fn parse_function_define(
             local_name(bound_vars)
         )));
     }
-    let name = parse_id(name_node)?;
+    let name = definition_name(&parse_id(name_node)?);
     let mut params = Vec::new();
-    for param_node in bound_vars.children().filter(|child| child.is_element()) {
+    for param_node in bound_vars.children().filter(Node::is_element) {
         let param_node = unwrap_parens(param_node)?;
         if local_name(param_node) != "id" {
             return Err(McdxError::Invalid(format!(
@@ -703,7 +2104,7 @@ fn parse_function_define(
                 local_name(param_node)
             )));
         }
-        let param_name = parse_id(param_node)?;
+        let param_name = definition_name(&parse_id(param_node)?);
         if params.iter().any(|existing| existing == &param_name) {
             return Err(McdxError::Invalid(format!(
                 "duplicate function parameter '{param_name}' in define"
@@ -715,6 +2116,117 @@ fn parse_function_define(
     Ok(Statement::DefineFunction { name, params, body })
 }
 
+fn parse_sym_eval_statement(node: Node<'_, '_>) -> Result<Statement, McdxError> {
+    let mut expression_node = None;
+    let mut keywords = Vec::new();
+    for child in node.children().filter(Node::is_element) {
+        match local_name(child) {
+            "command" => {
+                if let Some(keyword) = parse_command_keyword(child)? {
+                    keywords.push(keyword);
+                }
+            }
+            "symResult" => {}
+            _ => {
+                if expression_node.replace(child).is_some() {
+                    return Err(McdxError::Invalid(
+                        "symEval has more than one expression".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    let expression_node = expression_node
+        .ok_or_else(|| McdxError::Invalid("symEval has no expression".to_string()))?;
+    let expr = parse_expr(expression_node, 1)?;
+    let hide_lhs = parse_bool_attr(node, "hide-lhs").unwrap_or(false);
+    let hide_keywords = parse_bool_attr(node, "hide-keywords").unwrap_or(false);
+    Ok(Statement::SymbolicEval {
+        expr,
+        keywords,
+        hide_lhs,
+        hide_keywords,
+    })
+}
+
+fn parse_command_keyword(node: Node<'_, '_>) -> Result<Option<SymbolicKeyword>, McdxError> {
+    let children: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
+    if children.is_empty()
+        || children
+            .iter()
+            .all(|child| local_name(*child) == "placeholder")
+    {
+        return Ok(None);
+    }
+    let first = children[0];
+    let mut name = None;
+    let mut arguments = Vec::new();
+    match local_name(first) {
+        "id" => {
+            let text = parse_id(first)?;
+            if text == "%" || text.is_empty() {
+                return Ok(None);
+            }
+            name = Some(text);
+        }
+        "str" => {
+            let text = element_text(first).trim().to_string();
+            if !text.is_empty() {
+                name = Some(text);
+            }
+        }
+        "apply" => {
+            let expr = parse_expr(first, 2)?;
+            match expr {
+                Expr::Call {
+                    name: call_name,
+                    args,
+                } => {
+                    name = Some(call_name);
+                    arguments.extend(args);
+                }
+                Expr::Ident(text) => name = Some(text),
+                _ => {
+                    return Err(McdxError::Invalid(
+                        "unsupported symbolic command expression".to_string(),
+                    ));
+                }
+            }
+        }
+        _ => {
+            let expr = parse_expr(first, 2)?;
+            match expr {
+                Expr::Ident(text) => name = Some(text),
+                _ => {
+                    return Err(McdxError::Invalid(
+                        "symbolic command must be an identifier".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    for child in &children[1..] {
+        if local_name(*child) == "placeholder" {
+            continue;
+        }
+        if local_name(*child) == "sequence" {
+            for item in child.children().filter(Node::is_element) {
+                arguments.push(parse_expr(item, 2)?);
+            }
+        } else {
+            arguments.push(parse_expr(*child, 2)?);
+        }
+    }
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let name = name.trim().replace(' ', "_");
+    if name.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SymbolicKeyword { name, arguments }))
+}
+
 fn unwrap_parens<'a, 'input>(mut node: Node<'a, 'input>) -> Result<Node<'a, 'input>, McdxError> {
     let mut levels = 0usize;
     while local_name(node) == "parens" {
@@ -724,7 +2236,7 @@ fn unwrap_parens<'a, 'input>(mut node: Node<'a, 'input>) -> Result<Node<'a, 'inp
                 "math expression nesting is too deep".to_string(),
             ));
         }
-        let mut children = node.children().filter(|child| child.is_element());
+        let mut children = node.children().filter(Node::is_element);
         let Some(inner) = children.next() else {
             return Err(McdxError::Invalid(
                 "parens has no inner expression".to_string(),
@@ -756,16 +2268,1142 @@ fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "unitedValue" => parse_united_value(node, depth),
         "eval" => parse_eval(node, depth),
         "provenance" => parse_provenance(node, depth),
-        "id" => Ok(Expr::Ident(parse_id(node)?)),
+        "id" => Ok(ident_expr(&parse_id(node)?)),
         "apply" => parse_apply(node, depth),
+        "matrix" => parse_matrix(node, depth),
+        "mixed" => parse_mixed(node, depth),
+        "program" => parse_program_expr(node, depth),
+        "if" => Ok(Expr::Program(vec![parse_if_step(node, depth)?])),
+        "for" | "while" | "tryCatch" | "return" | "break" | "continue" | "localDefine" => {
+            Ok(Expr::Program(vec![parse_program_step(node, depth)?]))
+        }
+        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
+            parse_solver_call(node, &collect_element_children(node), depth)
+        }
         other => Err(McdxError::Unsupported {
             element: other.to_string(),
         }),
     }
 }
 
+fn collect_element_children<'a, 'input>(node: Node<'a, 'input>) -> Vec<Node<'a, 'input>> {
+    node.children().filter(Node::is_element).collect()
+}
+
+fn parse_matrix(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let mut cells = Vec::new();
+    for child in node.children().filter(Node::is_element) {
+        if local_name(child) == "display" {
+            continue;
+        }
+        cells.push(parse_expr(child, depth + 1)?);
+    }
+    let rows = attr_local(node, "rows").and_then(|raw| raw.trim().parse::<usize>().ok());
+    let cols = attr_local(node, "cols").and_then(|raw| raw.trim().parse::<usize>().ok());
+    let (rows, cols) = match (rows, cols) {
+        (Some(rows), Some(cols)) => (rows, cols),
+        (None, None) if cells.len() == 1 => (1, 1),
+        _ => {
+            return Err(McdxError::Invalid(
+                "matrix requires positive rows and cols attributes".to_string(),
+            ));
+        }
+    };
+    if rows == 0 || cols == 0 {
+        return Err(McdxError::Invalid(
+            "matrix dimensions must be non-zero".to_string(),
+        ));
+    }
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| McdxError::Invalid("matrix dimensions overflow".to_string()))?;
+    if cells.len() != expected {
+        return Err(McdxError::Invalid(format!(
+            "matrix has {} element(s), expected {rows}x{cols}={expected}",
+            cells.len()
+        )));
+    }
+    // math50 serializes matrix elements column-major; the AST stores them
+    // row-major.
+    let mut data = Vec::with_capacity(expected);
+    for row in 0..rows {
+        for col in 0..cols {
+            data.push(cells[col * rows + row].clone());
+        }
+    }
+    Ok(Expr::Matrix { rows, cols, data })
+}
+
+fn parse_mixed(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let mut whole = None;
+    let mut numerator = None;
+    let mut denominator = None;
+    for child in node.children().filter(Node::is_element) {
+        let inner = child.children().find(Node::is_element).ok_or_else(|| {
+            McdxError::Invalid(format!("<{}> has no expression", local_name(child)))
+        })?;
+        match local_name(child) {
+            "whole" => whole = Some(parse_expr(inner, depth + 1)?),
+            "numerator" => numerator = Some(parse_expr(inner, depth + 1)?),
+            "denominator" => denominator = Some(parse_expr(inner, depth + 1)?),
+            other => {
+                return Err(McdxError::Invalid(format!(
+                    "unexpected <{other}> in mixed number"
+                )));
+            }
+        }
+    }
+    let (Some(whole), Some(numerator), Some(denominator)) = (whole, numerator, denominator) else {
+        return Err(McdxError::Invalid(
+            "mixed number requires whole, numerator, and denominator".to_string(),
+        ));
+    };
+    let fraction = Expr::Binary {
+        op: BinOp::Div,
+        lhs: Box::new(numerator),
+        rhs: Box::new(denominator),
+    };
+    Ok(Expr::Binary {
+        op: BinOp::Add,
+        lhs: Box::new(whole),
+        rhs: Box::new(fraction),
+    })
+}
+
+fn parse_program_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let steps = parse_program_steps_children(node, depth)?;
+    if steps.is_empty() {
+        return Err(McdxError::Invalid("program has no steps".to_string()));
+    }
+    Ok(Expr::Program(steps))
+}
+
+fn parse_program_steps_children(
+    program_node: Node<'_, '_>,
+    depth: usize,
+) -> Result<Vec<ProgramStep>, McdxError> {
+    let mut steps = Vec::new();
+    for child in program_node.children().filter(Node::is_element) {
+        steps.push(parse_program_step(child, depth + 1)?);
+    }
+    Ok(steps)
+}
+
+fn parse_program_container(
+    node: Node<'_, '_>,
+    depth: usize,
+) -> Result<Vec<ProgramStep>, McdxError> {
+    if local_name(node) == "program" {
+        return parse_program_steps_children(node, depth);
+    }
+    if let Some(program_child) = node
+        .children()
+        .filter(Node::is_element)
+        .find(|child| local_name(*child) == "program")
+    {
+        return parse_program_steps_children(program_child, depth);
+    }
+    if let Some(first) = node.children().find(Node::is_element) {
+        return Ok(vec![parse_program_step(first, depth + 1)?]);
+    }
+    Ok(Vec::new())
+}
+
+fn parse_program_step(node: Node<'_, '_>, depth: usize) -> Result<ProgramStep, McdxError> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(McdxError::Invalid(
+            "math expression nesting is too deep".to_string(),
+        ));
+    }
+    match local_name(node) {
+        "localDefine" => {
+            let children = collect_element_children(node);
+            if children.len() != 2 {
+                return Err(McdxError::Invalid(format!(
+                    "localDefine expects 2 children, got {}",
+                    children.len()
+                )));
+            }
+            let target = parse_expr(children[0], depth + 1)?;
+            if !matches!(target, Expr::Ident(_) | Expr::Index { .. }) {
+                return Err(McdxError::Invalid(
+                    "localDefine target must be an identifier or indexed element".to_string(),
+                ));
+            }
+            let expr = parse_expr(children[1], depth + 1)?;
+            Ok(ProgramStep::LocalAssign { target, expr })
+        }
+        "if" => parse_if_step(node, depth),
+        "for" => {
+            let children = collect_element_children(node);
+            if children.len() != 3 {
+                return Err(McdxError::Invalid(format!(
+                    "for expects 3 children, got {}",
+                    children.len()
+                )));
+            }
+            let var_node = unwrap_parens(children[0])?;
+            let var = if local_name(var_node) == "id" {
+                parse_id(var_node)?
+            } else if local_name(var_node) == "boundVars" {
+                let first = var_node
+                    .children()
+                    .find(Node::is_element)
+                    .ok_or_else(|| McdxError::Invalid("for boundVars is empty".to_string()))?;
+                let first = unwrap_parens(first)?;
+                if local_name(first) != "id" {
+                    return Err(McdxError::Invalid(
+                        "for loop variable must be an identifier".to_string(),
+                    ));
+                }
+                parse_id(first)?
+            } else {
+                return Err(McdxError::Invalid(
+                    "for loop variable must be an identifier".to_string(),
+                ));
+            };
+            let iterable = parse_expr(children[1], depth + 1)?;
+            let body = parse_program_container(children[2], depth + 1)?;
+            Ok(ProgramStep::For {
+                var,
+                iterable,
+                body,
+            })
+        }
+        "while" => {
+            let children = collect_element_children(node);
+            if children.len() != 2 {
+                return Err(McdxError::Invalid(format!(
+                    "while expects 2 children, got {}",
+                    children.len()
+                )));
+            }
+            let condition = parse_expr(children[0], depth + 1)?;
+            let body = parse_program_container(children[1], depth + 1)?;
+            Ok(ProgramStep::While { condition, body })
+        }
+        "tryCatch" => {
+            let children = collect_element_children(node);
+            if children.len() != 2 {
+                return Err(McdxError::Invalid(format!(
+                    "tryCatch expects 2 children, got {}",
+                    children.len()
+                )));
+            }
+            let body = parse_program_container(children[0], depth + 1)?;
+            let on_error = parse_program_container(children[1], depth + 1)?;
+            Ok(ProgramStep::Try { body, on_error })
+        }
+        "return" => {
+            let inner = node
+                .children()
+                .find(Node::is_element)
+                .ok_or_else(|| McdxError::Invalid("return has no expression".to_string()))?;
+            Ok(ProgramStep::Return(parse_expr(inner, depth + 1)?))
+        }
+        "break" => Ok(ProgramStep::Break),
+        "continue" => Ok(ProgramStep::Continue),
+        "program" => Ok(ProgramStep::Expr(parse_program_expr(node, depth)?)),
+        "otherwise" => Err(McdxError::Unsupported {
+            element: "otherwise".to_string(),
+        }),
+        _ => Ok(ProgramStep::Expr(parse_expr(node, depth + 1)?)),
+    }
+}
+
+fn parse_test_then_pair(
+    node: Node<'_, '_>,
+    depth: usize,
+) -> Result<(Expr, Vec<ProgramStep>), McdxError> {
+    let mut test = None;
+    let mut then = None;
+    for child in node.children().filter(Node::is_element) {
+        match local_name(child) {
+            "test" => {
+                let inner = child
+                    .children()
+                    .find(Node::is_element)
+                    .ok_or_else(|| McdxError::Invalid("if test has no expression".to_string()))?;
+                test = Some(parse_expr(inner, depth + 1)?);
+            }
+            "then" => {
+                then = Some(parse_program_container(child, depth + 1)?);
+            }
+            other => {
+                return Err(McdxError::Invalid(format!(
+                    "unexpected <{other}> in conditional branch"
+                )));
+            }
+        }
+    }
+    let test = test.ok_or_else(|| McdxError::Invalid("if branch has no test".to_string()))?;
+    let then = then.ok_or_else(|| McdxError::Invalid("if branch has no then".to_string()))?;
+    Ok((test, then))
+}
+
+fn parse_if_step(node: Node<'_, '_>, depth: usize) -> Result<ProgramStep, McdxError> {
+    let children = collect_element_children(node);
+    let mut index;
+    if children.len() < 2 {
+        return Err(McdxError::Invalid(
+            "if requires test and then children".to_string(),
+        ));
+    }
+    let (condition, then_body) = {
+        let first = children[0];
+        let second = children[1];
+        if local_name(first) == "test" || local_name(first) == "then" {
+            let mut test = None;
+            let mut then = None;
+            for child in [first, second] {
+                match local_name(child) {
+                    "test" => {
+                        let inner = child.children().find(Node::is_element).ok_or_else(|| {
+                            McdxError::Invalid("if test has no expression".to_string())
+                        })?;
+                        test = Some(parse_expr(inner, depth + 1)?);
+                    }
+                    "then" => then = Some(parse_program_container(child, depth + 1)?),
+                    other => {
+                        return Err(McdxError::Invalid(format!(
+                            "expected <test>/<then>, found <{other}>"
+                        )));
+                    }
+                }
+            }
+            let test = test.ok_or_else(|| McdxError::Invalid("if has no test".to_string()))?;
+            let then = then.ok_or_else(|| McdxError::Invalid("if has no then".to_string()))?;
+            index = 2usize;
+            (test, then)
+        } else {
+            // Tolerate legacy flat `if(test, then, ...)` declarations.
+            let condition = parse_expr(first, depth + 1)?;
+            let then_body = parse_program_container(second, depth + 1)?;
+            index = 2usize;
+            (condition, then_body)
+        }
+    };
+    let mut branches = Vec::new();
+    let mut else_body = None;
+    while index < children.len() {
+        let child = children[index];
+        match local_name(child) {
+            "elseif" => {
+                let (condition, body) = parse_test_then_pair(child, depth)?;
+                branches.push(ConditionalBranch {
+                    kind: ConditionalBranchKind::ElseIf,
+                    condition,
+                    body,
+                });
+            }
+            "alsoif" => {
+                let (condition, body) = parse_test_then_pair(child, depth)?;
+                branches.push(ConditionalBranch {
+                    kind: ConditionalBranchKind::AlsoIf,
+                    condition,
+                    body,
+                });
+            }
+            "else" => {
+                else_body = Some(parse_program_container(child, depth + 1)?);
+            }
+            other => {
+                return Err(McdxError::Invalid(format!(
+                    "unexpected <{other}> in if step"
+                )));
+            }
+        }
+        index += 1;
+    }
+    Ok(ProgramStep::If {
+        condition,
+        then_body,
+        branches,
+        else_body,
+    })
+}
+
+fn parse_solver_call(
+    callee_node: Node<'_, '_>,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    let name = normalize_solver_name(local_name(callee_node));
+    let mut args = Vec::new();
+    for operand in operands {
+        if local_name(*operand) == "sequence" {
+            let mut saw_child = false;
+            for child in operand.children().filter(Node::is_element) {
+                saw_child = true;
+                args.push(parse_expr(child, depth + 1)?);
+            }
+            if !saw_child {
+                return Err(McdxError::Invalid("sequence has no arguments".to_string()));
+            }
+        } else {
+            args.push(parse_expr(*operand, depth + 1)?);
+        }
+    }
+    Ok(Expr::Call { name, args })
+}
+
+fn normalize_solver_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "polyroots" => lower,
+        _ => name.to_string(),
+    }
+}
+
+fn normalize_call_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "odesolve" | "polyroots" => lower,
+        _ => trimmed.to_string(),
+    }
+}
+
+fn is_scriptable_control(element: &str) -> bool {
+    matches!(
+        element,
+        "ComboBoxControl"
+            | "ListBoxScriptableControl"
+            | "CheckBoxScriptableControl"
+            | "TextBoxScriptableControl"
+            | "RadioButtonScriptableControl"
+            | "ButtonScriptableControl"
+            | "SliderScriptableControl"
+    )
+}
+
+fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let mut children = node.children().filter(Node::is_element);
+    let operator_node = children
+        .next()
+        .ok_or_else(|| McdxError::Invalid("apply has no operator".to_string()))?;
+    let operator = local_name(operator_node);
+    let operands: Vec<Node<'_, '_>> = children.collect();
+    match operator {
+        "plus" | "minus" | "mult" | "div" | "pow" | "equal" | "notEqual" | "lessThan"
+        | "lessOrEqual" | "greaterThan" | "greaterOrEqual" | "and" | "or" => {
+            parse_binary_apply(operator, &operands, depth)
+        }
+        "neg" | "sqrt" | "absval" | "not" | "factorial" | "percent" | "conjugate" | "transpose"
+        | "determinant" | "vectorize" | "vectorSum" | "degree_op" => {
+            parse_unary_apply(operator, &operands, depth)
+        }
+        "scale" => parse_scale_apply(&operands, depth),
+        "nthRoot" => parse_nth_root_apply(&operands, depth),
+        "log" => {
+            let args = operands
+                .iter()
+                .filter(|operand| local_name(**operand) != "placeholder")
+                .map(|operand| parse_expr(*operand, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Expr::Call {
+                name: "log".to_string(),
+                args,
+            })
+        }
+        "indexer" => parse_indexer_apply(&operands, depth),
+        "matrow" | "matcol" | "crossProduct" | "polar" | "elementOf" | "xor" => {
+            parse_named_binary_apply(operator, &operands, depth)
+        }
+        "integral" => parse_integral_op(operator_node, &operands, depth),
+        "derivative" | "partDerivative" => parse_derivative_op(operator, &operands, depth),
+        "summation" | "product" => parse_iteration_op(operator, &operands, depth),
+        "limit" => parse_limit_op(operator_node, &operands, depth),
+        "gradient" => parse_gradient_op(&operands, depth),
+        "id" => parse_id_apply(operator_node, &operands, depth),
+        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
+            parse_solver_call(operator_node, &operands, depth)
+        }
+        "real" | "imag" | "complex" | "str" | "parens" | "range" | "unitedValue" | "sequence"
+        | "apply" | "define" | "eval" | "function" => Err(McdxError::Unsupported {
+            element: operator.to_string(),
+        }),
+        other => Err(McdxError::Unsupported {
+            element: other.to_string(),
+        }),
+    }
+}
+
+#[inline(never)]
+fn parse_binary_apply(
+    operator: &str,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    if operands.len() != 2 {
+        return Err(McdxError::Invalid(format!(
+            "binary operator <{operator}> expects 2 operands, got {}",
+            operands.len()
+        )));
+    }
+    if operator == "mult" {
+        if local_name(operands[0]) == "id" && element_text(operands[0]).trim() == "%" {
+            return Ok(Expr::percent(parse_expr(operands[1], depth + 1)?));
+        }
+        if local_name(operands[1]) == "id" && element_text(operands[1]).trim() == "%" {
+            return Ok(Expr::percent(parse_expr(operands[0], depth + 1)?));
+        }
+    }
+    let lhs = parse_expr(operands[0], depth + 1)?;
+    let rhs = parse_expr(operands[1], depth + 1)?;
+    Ok(match operator {
+        "plus" | "minus" | "mult" | "div" | "pow" => Expr::Binary {
+            op: match operator {
+                "plus" => BinOp::Add,
+                "minus" => BinOp::Sub,
+                "mult" => BinOp::Mul,
+                "div" => BinOp::Div,
+                _ => BinOp::Pow,
+            },
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        "and" | "or" => Expr::Logical {
+            op: if operator == "and" {
+                LogicalOp::And
+            } else {
+                LogicalOp::Or
+            },
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        _ => Expr::Compare {
+            op: match operator {
+                "equal" => CompareOp::Eq,
+                "notEqual" => CompareOp::Ne,
+                "lessThan" => CompareOp::Lt,
+                "lessOrEqual" => CompareOp::Le,
+                "greaterThan" => CompareOp::Gt,
+                _ => CompareOp::Ge,
+            },
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+    })
+}
+
+#[inline(never)]
+fn parse_unary_apply(
+    operator: &str,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    if operands.len() != 1 {
+        return Err(McdxError::Invalid(format!(
+            "unary operator <{operator}> expects 1 operand, got {}",
+            operands.len()
+        )));
+    }
+    let argument = parse_expr(operands[0], depth + 1)?;
+    Ok(match operator {
+        "neg" => Expr::Neg(Box::new(argument)),
+        "not" => Expr::Not(Box::new(argument)),
+        "sqrt" => Expr::Call {
+            name: "sqrt".to_string(),
+            args: vec![argument],
+        },
+        "absval" => Expr::Call {
+            name: "abs".to_string(),
+            args: vec![argument],
+        },
+        "factorial" => Expr::factorial(argument),
+        "percent" => Expr::percent(argument),
+        "conjugate" => Expr::conjugate(argument),
+        "transpose" => Expr::matrix_transpose(argument),
+        "determinant" => Expr::determinant(argument),
+        "vectorize" => Expr::vectorize(argument),
+        "vectorSum" => Expr::vector_sum(argument),
+        "degree_op" => Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(argument),
+            rhs: Box::new(Expr::Ident("deg".to_string())),
+        },
+        _ => {
+            return Err(McdxError::Unsupported {
+                element: operator.into(),
+            });
+        }
+    })
+}
+
+/// `<nthRoot/>` takes the degree first (a placeholder for a plain square root)
+/// and the radicand second. Like the structured editor, the degree form maps
+/// to a fractional power.
+#[inline(never)]
+fn parse_nth_root_apply(operands: &[Node<'_, '_>], depth: usize) -> Result<Expr, McdxError> {
+    let (degree, radicand) = match operands {
+        [radicand] => (None, *radicand),
+        [degree, radicand] => (
+            (local_name(*degree) != "placeholder").then_some(*degree),
+            *radicand,
+        ),
+        _ => {
+            return Err(McdxError::Invalid(format!(
+                "nthRoot expects 2 operands, got {}",
+                operands.len()
+            )));
+        }
+    };
+    let radicand = parse_expr(radicand, depth + 1)?;
+    let Some(degree) = degree else {
+        return Ok(Expr::Call {
+            name: "sqrt".to_string(),
+            args: vec![radicand],
+        });
+    };
+    Ok(Expr::Binary {
+        op: BinOp::Pow,
+        lhs: Box::new(radicand),
+        rhs: Box::new(Expr::Binary {
+            op: BinOp::Div,
+            lhs: Box::new(Expr::Number(1.0)),
+            rhs: Box::new(parse_expr(degree, depth + 1)?),
+        }),
+    })
+}
+
+#[inline(never)]
+fn parse_scale_apply(operands: &[Node<'_, '_>], depth: usize) -> Result<Expr, McdxError> {
+    if operands.len() != 2 {
+        return Err(McdxError::Invalid(format!(
+            "binary operator <scale> expects 2 operands, got {}",
+            operands.len()
+        )));
+    }
+    let lhs = if local_name(operands[0]) == "placeholder" {
+        None
+    } else {
+        Some(parse_expr(operands[0], depth + 1)?)
+    };
+    let rhs = if local_name(operands[1]) == "placeholder" {
+        None
+    } else {
+        Some(parse_expr(operands[1], depth + 1)?)
+    };
+    match (lhs, rhs) {
+        (Some(lhs), Some(rhs)) => Ok(Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }),
+        (Some(value), None) | (None, Some(value)) => Ok(value),
+        (None, None) => Err(McdxError::Invalid(
+            "scale operator has no operands".to_string(),
+        )),
+    }
+}
+
+#[inline(never)]
+fn parse_indexer_apply(operands: &[Node<'_, '_>], depth: usize) -> Result<Expr, McdxError> {
+    if operands.len() != 2 {
+        return Err(McdxError::Invalid(format!(
+            "indexer expects 2 operands, got {}",
+            operands.len()
+        )));
+    }
+    let target = parse_expr(operands[0], depth + 1)?;
+    let mut indices = Vec::new();
+    let index_node = unwrap_apply_index_sequence(operands[1]);
+    if local_name(index_node) == "sequence" {
+        for item in index_node.children().filter(Node::is_element) {
+            indices.push(parse_expr(item, depth + 1)?);
+        }
+    } else {
+        indices.push(parse_expr(index_node, depth + 1)?);
+    }
+    if indices.is_empty() {
+        return Err(McdxError::Invalid(
+            "indexer has no index expression".to_string(),
+        ));
+    }
+    Ok(Expr::Index {
+        target: Box::new(target),
+        indices,
+    })
+}
+
+#[inline(never)]
+fn parse_named_binary_apply(
+    operator: &str,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    if operands.len() != 2 {
+        return Err(McdxError::Invalid(format!(
+            "binary operator <{operator}> expects 2 operands, got {}",
+            operands.len()
+        )));
+    }
+    let lhs = parse_expr(operands[0], depth + 1)?;
+    let rhs = parse_expr(operands[1], depth + 1)?;
+    match operator {
+        "matrow" => Ok(Expr::matrix_row(lhs, rhs)),
+        "matcol" => Ok(Expr::matrix_column(lhs, rhs)),
+        "crossProduct" => Ok(Expr::cross(lhs, rhs)),
+        "polar" => Ok(Expr::polar(lhs, rhs)),
+        "elementOf" => Ok(Expr::element_of(lhs, rhs)),
+        "xor" => Ok(Expr::xor(lhs, rhs)),
+        _ => Err(McdxError::Unsupported {
+            element: operator.into(),
+        }),
+    }
+}
+
+#[inline(never)]
+fn parse_id_apply(
+    operator_node: Node<'_, '_>,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    let name = parse_id(operator_node)?;
+    if name == "%" && operands.len() == 1 {
+        return Ok(Expr::percent(parse_expr(operands[0], depth + 1)?));
+    }
+    if name == "∈" && operands.len() == 2 {
+        let lhs = parse_expr(operands[0], depth + 1)?;
+        let rhs = parse_expr(operands[1], depth + 1)?;
+        return Ok(Expr::element_of(lhs, rhs));
+    }
+    let name = normalize_call_name(&name);
+    let mut args = Vec::new();
+    for operand in operands {
+        if local_name(*operand) == "sequence" {
+            let mut saw_child = false;
+            for child in operand.children().filter(Node::is_element) {
+                saw_child = true;
+                args.push(parse_expr(child, depth + 1)?);
+            }
+            if !saw_child {
+                return Err(McdxError::Invalid("sequence has no arguments".to_string()));
+            }
+        } else {
+            args.push(parse_expr(*operand, depth + 1)?);
+        }
+    }
+    Ok(Expr::Call { name, args })
+}
+
+fn unwrap_apply_index_sequence<'a, 'input>(node: Node<'a, 'input>) -> Node<'a, 'input> {
+    if local_name(node) == "parens"
+        && let Some(inner) = node.children().find(Node::is_element)
+        && local_name(inner) == "sequence"
+    {
+        return inner;
+    }
+    node
+}
+
+fn find_child_local<'a, 'input>(parent: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
+    parent
+        .children()
+        .filter(Node::is_element)
+        .find(|child| local_name(*child) == name)
+}
+
+fn parse_lambda(node: Node<'_, '_>, depth: usize) -> Result<(String, Expr), McdxError> {
+    let children = collect_element_children(node);
+    if children.len() < 2 {
+        return Err(McdxError::Invalid(
+            "lambda requires boundVars and a body".to_string(),
+        ));
+    }
+    let bound_vars = children[0];
+    if local_name(bound_vars) != "boundVars" {
+        return Err(McdxError::Invalid(format!(
+            "lambda expects boundVars, found <{}>",
+            local_name(bound_vars)
+        )));
+    }
+    let var_node = bound_vars
+        .children()
+        .find(Node::is_element)
+        .ok_or_else(|| McdxError::Invalid("lambda boundVars is empty".to_string()))?;
+    let var_node = unwrap_parens(var_node)?;
+    if local_name(var_node) != "id" {
+        return Err(McdxError::Invalid(format!(
+            "lambda bound variable must be an <id>, found <{}>",
+            local_name(var_node)
+        )));
+    }
+    let var = definition_name(&parse_id(var_node)?);
+    let body = parse_expr(children[1], depth + 1)?;
+    Ok((var, body))
+}
+
+fn parse_bound_wrapper(wrapper: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let inner = wrapper.children().find(Node::is_element).ok_or_else(|| {
+        McdxError::Invalid(format!("<{}> has no expression", local_name(wrapper)))
+    })?;
+    parse_expr(inner, depth + 1)
+}
+
+fn parse_derivative_op(
+    operator: &str,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    let lambda = operands
+        .iter()
+        .find(|node| local_name(**node) == "lambda")
+        .ok_or_else(|| McdxError::Invalid(format!("{operator} requires a lambda operand")))?;
+    let (var, body) = parse_lambda(*lambda, depth)?;
+    let mut order = None;
+    if let Some(degree) = operands.iter().find(|node| local_name(**node) == "degree")
+        && let Some(inner) = degree.children().find(Node::is_element)
+        && local_name(inner) != "placeholder"
+    {
+        order = Some(Box::new(parse_expr(inner, depth + 1)?));
+    }
+    if operator == "partDerivative" {
+        Ok(Expr::PartialDerivative {
+            var,
+            order,
+            body: Box::new(body),
+        })
+    } else {
+        Ok(Expr::Derivative {
+            var,
+            order,
+            body: Box::new(body),
+        })
+    }
+}
+
+fn parse_integral_op(
+    marker: Node<'_, '_>,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    let lambda = operands
+        .iter()
+        .find(|node| local_name(**node) == "lambda")
+        .ok_or_else(|| McdxError::Invalid("integral requires a lambda operand".to_string()))?;
+    let (var, body) = parse_lambda(*lambda, depth)?;
+    let mut lower = operands
+        .iter()
+        .find(|node| local_name(**node) == "lowerBound")
+        .map(|node| parse_bound_wrapper(*node, depth))
+        .transpose()?;
+    let mut upper = operands
+        .iter()
+        .find(|node| local_name(**node) == "upperBound")
+        .map(|node| parse_bound_wrapper(*node, depth))
+        .transpose()?;
+    if lower.is_none() || upper.is_none() {
+        let extras: Vec<Node<'_, '_>> = operands
+            .iter()
+            .copied()
+            .filter(|node| {
+                !matches!(
+                    local_name(*node),
+                    "lambda" | "lowerBound" | "upperBound" | "algorithm"
+                )
+            })
+            .collect();
+        if lower.is_none() && !extras.is_empty() {
+            lower = Some(parse_expr(extras[0], depth + 1)?);
+        }
+        if upper.is_none() && extras.len() > 1 {
+            upper = Some(parse_expr(extras[1], depth + 1)?);
+        }
+    }
+    let lower =
+        lower.ok_or_else(|| McdxError::Invalid("integral has no lower bound".to_string()))?;
+    let upper =
+        upper.ok_or_else(|| McdxError::Invalid("integral has no upper bound".to_string()))?;
+    let algorithm = parse_integral_algorithm(marker, operands);
+    Ok(Expr::Integral {
+        var,
+        lower: Box::new(lower),
+        upper: Box::new(upper),
+        body: Box::new(body),
+        algorithm,
+    })
+}
+
+fn parse_integral_algorithm(marker: Node<'_, '_>, operands: &[Node<'_, '_>]) -> IntegralAlgorithm {
+    if let Some(algorithm_node) = operands
+        .iter()
+        .find(|node| local_name(**node) == "algorithm")
+    {
+        let text = element_text(*algorithm_node).trim().to_string();
+        if !text.is_empty() {
+            return map_integral_algorithm_token(&text);
+        }
+    }
+    let auto_algorithm = parse_bool_attr(marker, "auto-algorithm").unwrap_or(true);
+    if auto_algorithm {
+        return IntegralAlgorithm::Auto;
+    }
+    match attr_local(marker, "algorithm") {
+        Some(token) => map_integral_algorithm_token(token),
+        None => IntegralAlgorithm::Auto,
+    }
+}
+
+fn map_integral_algorithm_token(token: &str) -> IntegralAlgorithm {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.contains("romberg") {
+        IntegralAlgorithm::Romberg
+    } else if lower.contains("infinite") {
+        IntegralAlgorithm::Infinite
+    } else if lower.contains("adaptive")
+        || lower.contains("equal-interval")
+        || lower.contains("oscillating")
+        || lower.contains("limit-end-points")
+        || lower.contains("singular")
+    {
+        IntegralAlgorithm::Adaptive
+    } else {
+        IntegralAlgorithm::Auto
+    }
+}
+
+fn parse_iteration_op(
+    operator: &str,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    let lambda = operands
+        .iter()
+        .find(|node| local_name(**node) == "lambda")
+        .ok_or_else(|| McdxError::Invalid(format!("{operator} requires a lambda operand")))?;
+    let (var, body) = parse_lambda(*lambda, depth)?;
+    let lower = operands
+        .iter()
+        .find(|node| local_name(**node) == "lowerBound")
+        .map(|node| parse_bound_wrapper(*node, depth))
+        .transpose()?;
+    let mut upper = operands
+        .iter()
+        .find(|node| local_name(**node) == "upperBound")
+        .map(|node| parse_bound_wrapper(*node, depth))
+        .transpose()?;
+    if upper.is_none() {
+        let extras: Vec<Node<'_, '_>> = operands
+            .iter()
+            .copied()
+            .filter(|node| !matches!(local_name(*node), "lambda" | "lowerBound" | "upperBound"))
+            .collect();
+        if lower.is_none() && extras.len() >= 2 {
+            let lower_expr = parse_expr(extras[0], depth + 1)?;
+            let upper_expr = parse_expr(extras[1], depth + 1)?;
+            return Ok(if operator == "product" {
+                Expr::Product {
+                    var,
+                    bounds: IterationBounds::Bounds {
+                        lower: Box::new(lower_expr),
+                        upper: Box::new(upper_expr),
+                    },
+                    body: Box::new(body),
+                }
+            } else {
+                Expr::Summation {
+                    var,
+                    bounds: IterationBounds::Bounds {
+                        lower: Box::new(lower_expr),
+                        upper: Box::new(upper_expr),
+                    },
+                    body: Box::new(body),
+                }
+            });
+        }
+        if let Some(extra) = extras.first() {
+            upper = Some(parse_expr(*extra, depth + 1)?);
+        }
+    }
+    let upper =
+        upper.ok_or_else(|| McdxError::Invalid(format!("{operator} has no upper bound")))?;
+    let bounds = match lower {
+        Some(lower) => IterationBounds::Bounds {
+            lower: Box::new(lower),
+            upper: Box::new(upper),
+        },
+        None => IterationBounds::Range(Box::new(upper)),
+    };
+    Ok(if operator == "product" {
+        Expr::Product {
+            var,
+            bounds,
+            body: Box::new(body),
+        }
+    } else {
+        Expr::Summation {
+            var,
+            bounds,
+            body: Box::new(body),
+        }
+    })
+}
+
+fn parse_limit_op(
+    marker: Node<'_, '_>,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    let lambda = operands
+        .iter()
+        .find(|node| local_name(**node) == "lambda")
+        .ok_or_else(|| McdxError::Invalid("limit requires a lambda operand".to_string()))?;
+    let (var, body) = parse_lambda(*lambda, depth)?;
+    let target_node = operands
+        .iter()
+        .find(|node| local_name(**node) != "lambda")
+        .ok_or_else(|| McdxError::Invalid("limit has no target expression".to_string()))?;
+    let target = parse_expr(*target_node, depth + 1)?;
+    let direction = match attr_local(marker, "direction").map(str::trim) {
+        Some("left") => LimitDirection::Left,
+        Some("right") => LimitDirection::Right,
+        None | Some("") => LimitDirection::TwoSided,
+        Some(other) => {
+            return Err(McdxError::Invalid(format!(
+                "unknown limit direction '{other}'"
+            )));
+        }
+    };
+    Ok(Expr::Limit {
+        var,
+        target: Box::new(target),
+        direction,
+        body: Box::new(body),
+    })
+}
+
+fn gradient_vars_from_node(node: Node<'_, '_>, depth: usize) -> Result<Vec<String>, McdxError> {
+    let node = unwrap_parens(node)?;
+    match local_name(node) {
+        "id" => Ok(vec![parse_id(node)?]),
+        "sequence" => {
+            let mut vars = Vec::new();
+            for child in node.children().filter(Node::is_element) {
+                if local_name(child) == "id" {
+                    vars.push(parse_id(child)?);
+                } else {
+                    vars.extend(gradient_vars_from_node(child, depth + 1)?);
+                }
+            }
+            Ok(vars)
+        }
+        "matrix" => {
+            let mut vars = Vec::new();
+            for child in node.children().filter(Node::is_element) {
+                if local_name(child) == "display" {
+                    continue;
+                }
+                vars.extend(gradient_vars_from_node(child, depth + 1)?);
+            }
+            Ok(vars)
+        }
+        "placeholder" => Ok(Vec::new()),
+        _ => {
+            let expr = parse_expr(node, depth + 1)?;
+            Ok(collect_identifiers_from_expr(&expr))
+        }
+    }
+}
+
+fn collect_identifiers_from_expr(expr: &Expr) -> Vec<String> {
+    fn walk(expr: &Expr, out: &mut Vec<String>) {
+        match expr {
+            Expr::Ident(name) => {
+                if !matches!(
+                    name.as_str(),
+                    "pi" | "π" | "e" | "i" | "j" | "∞" | "infinity"
+                ) && !out.iter().any(|existing| existing == name)
+                {
+                    out.push(name.clone());
+                }
+            }
+            Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::AffineQuantity { .. } => {}
+            Expr::Neg(inner) | Expr::Not(inner) | Expr::Gradient { body: inner, .. } => {
+                walk(inner, out)
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    walk(arg, out);
+                }
+            }
+            Expr::Binary { lhs, rhs, .. }
+            | Expr::Compare { lhs, rhs, .. }
+            | Expr::Logical { lhs, rhs, .. } => {
+                walk(lhs, out);
+                walk(rhs, out);
+            }
+            Expr::Vector(items) | Expr::Matrix { data: items, .. } => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            Expr::Range { start, next, end } => {
+                walk(start, out);
+                if let Some(next) = next {
+                    walk(next, out);
+                }
+                walk(end, out);
+            }
+            Expr::Index { target, indices } => {
+                walk(target, out);
+                for index in indices {
+                    walk(index, out);
+                }
+            }
+            Expr::Derivative { body, .. }
+            | Expr::PartialDerivative { body, .. }
+            | Expr::Integral { body, .. }
+            | Expr::Summation { body, .. }
+            | Expr::Product { body, .. }
+            | Expr::Limit { body, .. } => walk(body, out),
+            Expr::Program(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(expr, &mut out);
+    out
+}
+
+fn parse_gradient_op(operands: &[Node<'_, '_>], depth: usize) -> Result<Expr, McdxError> {
+    if operands.len() == 2 {
+        let body = parse_expr(operands[1], depth + 1)?;
+        let mut vars = gradient_vars_from_node(operands[0], depth)?;
+        if vars.is_empty() {
+            vars = collect_identifiers_from_expr(&body);
+        }
+        if vars.is_empty() {
+            return Err(McdxError::Invalid(
+                "gradient requires at least one variable".to_string(),
+            ));
+        }
+        return Ok(Expr::Gradient {
+            vars,
+            body: Box::new(body),
+        });
+    }
+    if operands.len() == 1 {
+        let body = parse_expr(operands[0], depth + 1)?;
+        let vars = collect_identifiers_from_expr(&body);
+        if vars.is_empty() {
+            return Err(McdxError::Invalid(
+                "gradient requires at least one variable".to_string(),
+            ));
+        }
+        return Ok(Expr::Gradient {
+            vars,
+            body: Box::new(body),
+        });
+    }
+    Err(McdxError::Invalid(format!(
+        "gradient expects 2 operands, got {}",
+        operands.len()
+    )))
+}
+
 fn parse_parens(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
-    let mut children = node.children().filter(|child| child.is_element());
+    let mut children = node.children().filter(Node::is_element);
     let inner = children
         .next()
         .ok_or_else(|| McdxError::Invalid("parens has no expression".to_string()))?;
@@ -781,120 +3419,13 @@ fn parse_parens(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
 fn parse_provenance(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     let last = node
         .children()
-        .rfind(|child| child.is_element())
+        .rfind(Node::is_element)
         .ok_or_else(|| McdxError::Invalid("provenance has no expression".to_string()))?;
     parse_expr(last, depth + 1)
 }
 
-fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
-    let mut children = node.children().filter(|child| child.is_element());
-    let operator_node = children
-        .next()
-        .ok_or_else(|| McdxError::Invalid("apply has no operator".to_string()))?;
-    let operator = local_name(operator_node);
-    let operands: Vec<Node<'_, '_>> = children.collect();
-
-    match operator {
-        "plus" | "minus" | "mult" | "div" | "pow" | "equal" | "notEqual" | "lessThan"
-        | "lessOrEqual" | "greaterThan" | "greaterOrEqual" | "and" | "or" => {
-            if operands.len() != 2 {
-                return Err(McdxError::Invalid(format!(
-                    "binary operator <{operator}> expects 2 operands, got {}",
-                    operands.len()
-                )));
-            }
-            let lhs = parse_expr(operands[0], depth + 1)?;
-            let rhs = parse_expr(operands[1], depth + 1)?;
-            Ok(match operator {
-                "plus" | "minus" | "mult" | "div" | "pow" => Expr::Binary {
-                    op: match operator {
-                        "plus" => BinOp::Add,
-                        "minus" => BinOp::Sub,
-                        "mult" => BinOp::Mul,
-                        "div" => BinOp::Div,
-                        _ => BinOp::Pow,
-                    },
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                "and" | "or" => Expr::Logical {
-                    op: if operator == "and" {
-                        LogicalOp::And
-                    } else {
-                        LogicalOp::Or
-                    },
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                _ => Expr::Compare {
-                    op: match operator {
-                        "equal" => CompareOp::Eq,
-                        "notEqual" => CompareOp::Ne,
-                        "lessThan" => CompareOp::Lt,
-                        "lessOrEqual" => CompareOp::Le,
-                        "greaterThan" => CompareOp::Gt,
-                        _ => CompareOp::Ge,
-                    },
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-            })
-        }
-        "neg" | "sqrt" | "absval" | "not" => {
-            if operands.len() != 1 {
-                return Err(McdxError::Invalid(format!(
-                    "unary operator <{operator}> expects 1 operand, got {}",
-                    operands.len()
-                )));
-            }
-            let argument = parse_expr(operands[0], depth + 1)?;
-            Ok(match operator {
-                "neg" => Expr::Neg(Box::new(argument)),
-                "not" => Expr::Not(Box::new(argument)),
-                "sqrt" => Expr::Call {
-                    name: "sqrt".to_string(),
-                    args: vec![argument],
-                },
-                _ => Expr::Call {
-                    name: "abs".to_string(),
-                    args: vec![argument],
-                },
-            })
-        }
-        "id" => {
-            let name = parse_id(operator_node)?;
-            let mut args = Vec::new();
-            for operand in operands {
-                if local_name(operand) == "sequence" {
-                    let mut saw_child = false;
-                    for child in operand.children().filter(|child| child.is_element()) {
-                        saw_child = true;
-                        args.push(parse_expr(child, depth + 1)?);
-                    }
-                    if !saw_child {
-                        return Err(McdxError::Invalid("sequence has no arguments".to_string()));
-                    }
-                } else {
-                    args.push(parse_expr(operand, depth + 1)?);
-                }
-            }
-            Ok(Expr::Call { name, args })
-        }
-        // Function application has an expression as its first child; a
-        // non-identifier callee cannot be represented in the Mathcrab AST, so
-        // report the offending callee element.
-        "real" | "imag" | "complex" | "str" | "parens" | "range" | "unitedValue" | "sequence"
-        | "apply" | "define" | "eval" | "function" => Err(McdxError::Unsupported {
-            element: operator.to_string(),
-        }),
-        other => Err(McdxError::Unsupported {
-            element: other.to_string(),
-        }),
-    }
-}
-
 fn parse_range(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
-    let children: Vec<Node<'_, '_>> = node.children().filter(|child| child.is_element()).collect();
+    let children: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
     if children.len() != 2 {
         return Err(McdxError::Invalid(format!(
             "range expects 2 children, got {}",
@@ -902,10 +3433,7 @@ fn parse_range(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         )));
     }
     if local_name(children[0]) == "sequence" {
-        let seq: Vec<Node<'_, '_>> = children[0]
-            .children()
-            .filter(|child| child.is_element())
-            .collect();
+        let seq: Vec<Node<'_, '_>> = children[0].children().filter(Node::is_element).collect();
         if seq.len() != 2 {
             return Err(McdxError::Invalid(format!(
                 "stepped range sequence expects 2 expressions, got {}",
@@ -932,7 +3460,7 @@ fn parse_range(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
 }
 
 fn parse_united_value(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
-    let children: Vec<Node<'_, '_>> = node.children().filter(|child| child.is_element()).collect();
+    let children: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
     if children.len() != 2 {
         return Err(McdxError::Invalid(format!(
             "unitedValue expects a base value and unitMonomial, got {} children",
@@ -973,8 +3501,7 @@ struct ParsedUnitMonomial {
 }
 
 fn parse_unit_monomial(node: Node<'_, '_>) -> Result<ParsedUnitMonomial, McdxError> {
-    let references: Vec<Node<'_, '_>> =
-        node.children().filter(|child| child.is_element()).collect();
+    let references: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
     if references.is_empty() {
         return Err(McdxError::Invalid(
             "unitMonomial has no unitReference".to_string(),
@@ -1167,8 +3694,6 @@ fn canonical_unit_symbol(canonical: &str) -> Option<String> {
     if let Some(symbol) = direct {
         return Some(symbol.to_string());
     }
-    // Metric prefix names used by Mathcad's unit descriptor canonical names
-    // (for example `kilometer`, `millimeter`, `microsecond`, `megawatt`).
     const PREFIX_NAMES: &[(&str, &str)] = &[
         ("yotta", "Y"),
         ("zetta", "Z"),
@@ -1217,7 +3742,7 @@ fn canonical_unit_symbol(canonical: &str) -> Option<String> {
 }
 
 fn parse_complex(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
-    let children: Vec<Node<'_, '_>> = node.children().filter(|child| child.is_element()).collect();
+    let children: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
     match children.len() {
         0 => Err(McdxError::Invalid("complex has no components".to_string())),
         1 => parse_expr(children[0], depth + 1),
@@ -1342,6 +3867,95 @@ fn parse_id(node: Node<'_, '_>) -> Result<String, McdxError> {
     Ok(name.to_string())
 }
 
+/// Characters Prime accepts inside a compound unit name such as `km/h`.
+const UNIT_PRODUCT_CHARS: [char; 4] = ['·', '⋅', '*', '×'];
+
+/// Map a Prime identifier to a valid Mathcrab name.
+///
+/// Prime names may contain characters Mathcrab reserves for operators, e.g.
+/// the unit definitions `km/h` and `ft·lbf`.
+fn definition_name(raw: &str) -> String {
+    if mathcrab_core::is_valid_identifier(raw) {
+        return raw.to_string();
+    }
+    let mut name = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '/' => name.push_str("_per_"),
+            _ if ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉') => name.push(ch),
+            '\'' | '′' => name.push_str("_prime"),
+            _ => name.push('_'),
+        }
+    }
+    if !mathcrab_core::is_valid_identifier(&name) {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// Expression for an identifier reference.
+///
+/// Compound unit names expand to their product/quotient (`km/h` → `km / h`);
+/// other names outside Mathcrab's identifier set are renamed consistently with
+/// [`definition_name`].
+fn ident_expr(raw: &str) -> Expr {
+    if mathcrab_core::is_valid_identifier(raw) || !raw.chars().any(char::is_alphabetic) {
+        return Expr::Ident(raw.to_string());
+    }
+    let is_factor = |factor: &str| {
+        mathcrab_core::is_valid_identifier(factor) && lookup_unit_info(factor).is_some()
+    };
+    let is_compound = raw.contains('/') || raw.contains(UNIT_PRODUCT_CHARS);
+    if is_compound
+        && raw
+            .split('/')
+            .flat_map(|part| part.split(UNIT_PRODUCT_CHARS))
+            .all(is_factor)
+    {
+        let product = |part: &str| {
+            part.split(UNIT_PRODUCT_CHARS)
+                .map(|factor| Expr::Ident(factor.to_string()))
+                .reduce(|lhs, rhs| Expr::Binary {
+                    op: BinOp::Mul,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                })
+        };
+        if let Some(expr) = raw
+            .split('/')
+            .filter_map(product)
+            .reduce(|lhs, rhs| Expr::Binary {
+                op: BinOp::Div,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        {
+            return expr;
+        }
+    }
+    Expr::Ident(definition_name(raw))
+}
+
+/// Original definition target name when [`definition_name`] had to change it.
+fn renamed_definition(math: Node<'_, '_>) -> Option<(String, String)> {
+    let define = math.children().find(|child| {
+        matches!(
+            local_name(*child),
+            "define" | "globalDefine" | "localDefine"
+        )
+    })?;
+    let mut target = define.children().find(Node::is_element)?;
+    while matches!(local_name(target), "function" | "apply") {
+        target = target.children().find(Node::is_element)?;
+    }
+    if local_name(target) != "id" {
+        return None;
+    }
+    let raw = parse_id(target).ok()?;
+    let name = definition_name(&raw);
+    (raw != name).then_some((raw, name))
+}
+
 fn element_text(node: Node<'_, '_>) -> String {
     let mut text = String::new();
     for descendant in node.descendants() {
@@ -1354,80 +3968,3296 @@ fn element_text(node: Node<'_, '_>) -> String {
     text
 }
 
-fn extract_text<R: Read + Seek>(
-    text_region: Node<'_, '_>,
+// ---------------------------------------------------------------------------
+// Settings parts: calculation.xml / presentation.xml
+// ---------------------------------------------------------------------------
+
+fn parse_i32_attr(node: Node<'_, '_>, name: &str) -> Option<i32> {
+    attr_local(node, name)?.trim().parse::<i32>().ok()
+}
+
+fn parse_u64_attr(node: Node<'_, '_>, name: &str) -> Option<u64> {
+    attr_local(node, name)?.trim().parse::<u64>().ok()
+}
+
+fn parse_f64_attr(node: Node<'_, '_>, name: &str) -> Option<f64> {
+    let value = attr_local(node, name)?.trim().parse::<f64>().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn import_calculation_settings<R: Read + Seek>(
+    worksheet: &mut Worksheet,
     parts: &mut McdxParts<'_, R>,
-) -> Result<String, McdxError> {
-    let mut output = String::new();
-    for child in text_region.children() {
+    warnings: &mut Vec<McdxWarning>,
+) -> Result<(), McdxError> {
+    let Some(xml) = parts.read_text_part(CALCULATION_PART, MAX_SETTINGS_XML_BYTES)? else {
+        return Ok(());
+    };
+    let document = match Document::parse(&xml) {
+        Ok(document) => document,
+        Err(error) => {
+            push_warning(
+                warnings,
+                None,
+                McdxWarningKind::UnsupportedSetting,
+                "calculation",
+                format!("calculation.xml is not well-formed XML: {error}"),
+            );
+            return Ok(());
+        }
+    };
+    let root = document.root_element();
+    if local_name(root) != "calculation" {
+        push_warning(
+            warnings,
+            None,
+            McdxWarningKind::UnsupportedSetting,
+            local_name(root),
+            "unexpected root element in calculation.xml; settings were skipped",
+        );
+        return Ok(());
+    }
+    if let Some(cache_worksheet) = parse_bool_attr(root, "cache-worksheet") {
+        record_source_metadata(
+            worksheet,
+            "cache_worksheet",
+            JsonValue::Bool(cache_worksheet),
+        );
+    }
+
+    for child in root.children().filter(Node::is_element) {
+        match local_name(child) {
+            "builtInVariables" => {
+                let mut calc = worksheet.calculation;
+                if let Some(origin) = parse_i32_attr(child, "array-origin") {
+                    calc.origin = origin;
+                }
+                if let Some(tol) = parse_f64_attr(child, "convergence-tolerance") {
+                    calc.tol = tol.clamp(0.0, 1.0);
+                }
+                if let Some(ctol) = parse_f64_attr(child, "constraint-tolerance") {
+                    calc.ctol = ctol.clamp(0.0, 1.0);
+                }
+                if let Some(seed) = parse_u64_attr(child, "random-seed") {
+                    calc.random_seed = seed;
+                }
+                worksheet.calculation = calc;
+                if let Some(value) = attr_local(child, "prn-precision")
+                    && let Ok(parsed) = value.trim().parse::<i64>()
+                {
+                    record_source_metadata(worksheet, "prn_precision", JsonValue::from(parsed));
+                }
+                if let Some(value) = attr_local(child, "prn-col-width")
+                    && let Ok(parsed) = value.trim().parse::<i64>()
+                {
+                    record_source_metadata(worksheet, "prn_col_width", JsonValue::from(parsed));
+                }
+            }
+            "calculationBehavior" => {
+                let mut calc = worksheet.calculation;
+                if let Some(value) = parse_bool_attr(child, "automatic-recalculation") {
+                    calc.auto_recalculate = value;
+                }
+                if let Some(value) = parse_bool_attr(child, "matrix-strict-singularity-check") {
+                    calc.strict_singularity_check = value;
+                }
+                if let Some(value) = parse_bool_attr(child, "exact-boolean") {
+                    calc.exact_boolean = value;
+                }
+                if let Some(value) = parse_bool_attr(child, "units-in-symbolics") {
+                    calc.units_in_symbolics = value;
+                }
+                if let Some(value) = parse_bool_attr(child, "constants-in-symbolics") {
+                    calc.constants_in_symbolics = value;
+                }
+                if let Some(value) = attr_local(child, "zero-over-zero") {
+                    calc.zero_over_zero = match value.trim() {
+                        "0" | "zero" => ZeroOverZeroPolicy::Zero,
+                        _ => ZeroOverZeroPolicy::Error,
+                    };
+                }
+                worksheet.calculation = calc;
+                for (attr, key) in [
+                    ("strings-use-origin", "strings_use_origin"),
+                    ("bin-oct-hex-mode", "bin_oct_hex_mode"),
+                    ("optimize-expressions", "optimize_expressions"),
+                ] {
+                    if let Some(value) = parse_bool_attr(child, attr) {
+                        record_source_metadata(worksheet, key, JsonValue::Bool(value));
+                    }
+                }
+                if let Some(engine) = attr_local(child, "symbolic-engine") {
+                    record_source_metadata(
+                        worksheet,
+                        "symbolic_engine",
+                        JsonValue::String(engine.to_string()),
+                    );
+                }
+            }
+            "units" => {
+                let mut raw_name = None;
+                if let Some(current) = find_child_local(child, "currentUnitSystem")
+                    && let Some(name) = attr_local(current, "name")
+                {
+                    raw_name = Some(name.trim().to_ascii_lowercase());
+                }
+                if let Some(custom) = find_child_local(child, "customUnitSystem") {
+                    if raw_name.is_none()
+                        && let Some(base) = attr_local(custom, "base-unit-system")
+                    {
+                        raw_name = Some(base.trim().to_ascii_lowercase());
+                    }
+                    if let Some(base) = attr_local(custom, "base-unit-system") {
+                        record_source_metadata(
+                            worksheet,
+                            "custom_unit_base_system",
+                            JsonValue::String(base.to_string()),
+                        );
+                    }
+                    let mut base_units = Vec::new();
+                    let mut derived_units = Vec::new();
+                    for list in custom.children().filter(Node::is_element) {
+                        let target = match local_name(list) {
+                            "baseUnits" => &mut base_units,
+                            "derivedUnits" => &mut derived_units,
+                            _ => continue,
+                        };
+                        for unit in list.children().filter(Node::is_element) {
+                            if local_name(unit) != "unit" {
+                                continue;
+                            }
+                            let unit_name = attr_local(unit, "unit-name").unwrap_or("");
+                            let quantity = attr_local(unit, "quantity-name").unwrap_or("");
+                            if !unit_name.is_empty() || !quantity.is_empty() {
+                                target.push(JsonValue::String(format!("{quantity}:{unit_name}")));
+                            }
+                        }
+                    }
+                    if !base_units.is_empty() {
+                        record_source_metadata(
+                            worksheet,
+                            "custom_base_units",
+                            JsonValue::Array(base_units),
+                        );
+                    }
+                    if !derived_units.is_empty() {
+                        record_source_metadata(
+                            worksheet,
+                            "custom_derived_units",
+                            JsonValue::Array(derived_units),
+                        );
+                    }
+                }
+                if let Some(name) = raw_name {
+                    match name.as_str() {
+                        "si" | "mks" => worksheet.settings.unit_system = UnitSystem::Si,
+                        "us" => worksheet.settings.unit_system = UnitSystem::Us,
+                        "cgs" => worksheet.settings.unit_system = UnitSystem::Cgs,
+                        "none" => {
+                            worksheet.settings.unit_system = UnitSystem::Si;
+                            push_warning(
+                                warnings,
+                                None,
+                                McdxWarningKind::UnsupportedSetting,
+                                "currentUnitSystem",
+                                "unit system 'none' has no direct worksheet equivalent; using SI display units",
+                            );
+                        }
+                        "custom" => {
+                            push_warning(
+                                warnings,
+                                None,
+                                McdxWarningKind::UnsupportedSetting,
+                                "currentUnitSystem",
+                                "custom unit system mapped to its base system (custom simplifications stored in metadata)",
+                            );
+                        }
+                        _ => {}
+                    }
+                    record_source_metadata(worksheet, "unit_system", JsonValue::String(name));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn import_presentation_settings<R: Read + Seek>(
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+) -> Result<(), McdxError> {
+    let Some(xml) = parts.read_text_part(PRESENTATION_PART, MAX_SETTINGS_XML_BYTES)? else {
+        return Ok(());
+    };
+    let document = match Document::parse(&xml) {
+        Ok(document) => document,
+        Err(error) => {
+            push_warning(
+                warnings,
+                None,
+                McdxWarningKind::UnsupportedSetting,
+                "presentation",
+                format!("presentation.xml is not well-formed XML: {error}"),
+            );
+            return Ok(());
+        }
+    };
+    let root = document.root_element();
+    if local_name(root) != "presentation" {
+        push_warning(
+            warnings,
+            None,
+            McdxWarningKind::UnsupportedSetting,
+            local_name(root),
+            "unexpected root element in presentation.xml; settings were skipped",
+        );
+        return Ok(());
+    }
+
+    for child in root.children().filter(Node::is_element) {
+        match local_name(child) {
+            "pageModel" => {
+                let paper = attr_local(child, "paper-code").unwrap_or("Letter");
+                let orientation = attr_local(child, "orientation").unwrap_or("Portrait");
+                let width_attr = parse_f64_attr(child, "page-width").filter(|value| *value > 0.0);
+                let height_attr = parse_f64_attr(child, "page-height").filter(|value| *value > 0.0);
+                let (mut width, mut height) = match (width_attr, height_attr) {
+                    (Some(width), Some(height)) => (width, height),
+                    _ => paper_dimensions(paper),
+                };
+                if orientation.eq_ignore_ascii_case("Landscape") && width < height {
+                    std::mem::swap(&mut width, &mut height);
+                }
+                if width.is_finite()
+                    && height.is_finite()
+                    && width > 0.0
+                    && height > 0.0
+                    && width <= f64::from(crate::MAX_PAGE_DIMENSION_PT)
+                    && height <= f64::from(crate::MAX_PAGE_DIMENSION_PT)
+                {
+                    worksheet.pages = vec![Page {
+                        width: width as f32,
+                        height: height as f32,
+                    }];
+                } else {
+                    push_warning(
+                        warnings,
+                        None,
+                        McdxWarningKind::UnsupportedSetting,
+                        "pageModel",
+                        "page dimensions in presentation.xml are invalid; kept default page size",
+                    );
+                }
+
+                let page = worksheet.pages.first().copied().unwrap_or_default();
+                let margin_type = attr_local(child, "margin-type").unwrap_or("Standard");
+                worksheet.page_margins =
+                    resolve_page_margins(page, margin_type, attr_local(child, "page-margin"));
+                if worksheet.page_margins.is_none() {
+                    push_warning(
+                        warnings,
+                        None,
+                        McdxWarningKind::UnsupportedSetting,
+                        "pageModel",
+                        format!("page margins '{margin_type}' are invalid; using standard margins"),
+                    );
+                    worksheet.page_margins = resolve_page_margins(page, "Standard", None);
+                }
+
+                let mut presentation = worksheet.page_presentation;
+                if let Some(grid) = attr_local(child, "grid-size") {
+                    presentation.grid_size = if grid.trim().eq_ignore_ascii_case("Fine") {
+                        GridSize::Fine
+                    } else {
+                        GridSize::Standard
+                    };
+                }
+                if let Some(value) = parse_bool_attr(child, "show-page-frame") {
+                    presentation.show_page_frame = value;
+                }
+                if let Some(value) = parse_bool_attr(child, "show-hf-grid") {
+                    presentation.show_hf_grid = value;
+                }
+                worksheet.page_presentation = presentation;
+
+                if let Some(value) = attr_local(child, "starting-page-number")
+                    .and_then(|raw| raw.trim().parse::<u32>().ok())
+                {
+                    worksheet.header_footer.starting_page_number =
+                        value.min(crate::mcrab::MAX_PAGE_NUMBER);
+                }
+                if let Some(value) = attr_local(child, "total-pages-offset")
+                    .and_then(|raw| raw.trim().parse::<i32>().ok())
+                {
+                    worksheet.header_footer.total_pages_offset = value.clamp(
+                        -crate::mcrab::MAX_TOTAL_PAGES_OFFSET,
+                        crate::mcrab::MAX_TOTAL_PAGES_OFFSET,
+                    );
+                }
+                if let Some(value) = parse_bool_attr(child, "is-first-page-header-footer-different")
+                {
+                    worksheet.header_footer.different_first_page = value;
+                }
+
+                for (attr, key) in [
+                    ("paper-code", "paper_code"),
+                    ("orientation", "orientation"),
+                    ("margin-type", "margin_type"),
+                    ("page-margin", "page_margin"),
+                ] {
+                    if let Some(value) = attr_local(child, attr) {
+                        record_source_metadata(
+                            worksheet,
+                            key,
+                            JsonValue::String(value.to_string()),
+                        );
+                    }
+                }
+            }
+            "mathRendering" => {
+                if let Some(results) = child
+                    .children()
+                    .filter(Node::is_element)
+                    .find(|grandchild| local_name(*grandchild) == "results")
+                {
+                    let mut format = worksheet.result_format;
+                    apply_result_format_node(results, &mut format);
+                    worksheet.result_format = format;
+                    worksheet.settings.precision = format.precision.clamp(1, 15);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn paper_dimensions(paper: &str) -> (f64, f64) {
+    match paper.trim() {
+        "A1" => (1683.78, 2383.94),
+        "A2" => (1190.55, 1683.78),
+        "A3" => (841.89, 1190.55),
+        "A4" => (595.276, 841.89),
+        "A5" => (419.53, 595.28),
+        "Legal" => (612.0, 1008.0),
+        "Ledger" => (792.0, 1224.0),
+        _ => (612.0, 792.0),
+    }
+}
+
+fn parse_number_style_token(token: &str) -> Option<NumberStyle> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "general" => Some(NumberStyle::General),
+        "decimal" => Some(NumberStyle::Decimal),
+        "scientific" => Some(NumberStyle::Scientific),
+        "engineering" => Some(NumberStyle::Engineering),
+        "fraction" => Some(NumberStyle::Fraction),
+        "percent" => Some(NumberStyle::Percent),
+        _ => None,
+    }
+}
+
+fn apply_result_format_attrs(node: Node<'_, '_>, format: &mut ResultFormat) {
+    if let Some(raw) = attr_local(node, "precision")
+        && let Ok(parsed) = raw.trim().parse::<u8>()
+    {
+        format.precision = parsed.min(crate::MAX_PRECISION);
+    }
+    if let Some(value) = parse_bool_attr(node, "show-trailing-zeros") {
+        format.show_trailing_zeros = value;
+    }
+    if let Some(value) = parse_bool_attr(node, "use-e-notation") {
+        format.use_e_notation = value;
+    }
+    if let Some(value) = parse_bool_attr(node, "use-mixed-numbers") {
+        format.use_mixed_numbers = value;
+    }
+    if let Some(radix) = attr_local(node, "radix").and_then(|token| Radix::from_str(token).ok()) {
+        format.radix = radix;
+    }
+    if let Some(display) =
+        attr_local(node, "imaginary-value").and_then(|token| ComplexDisplay::from_str(token).ok())
+    {
+        format.complex_display = display;
+    }
+    if let Some(raw) = attr_local(node, "exponential-threshold")
+        && let Ok(parsed) = raw.trim().parse::<u8>()
+    {
+        format.exponential_threshold = parsed.clamp(
+            crate::MIN_EXPONENTIAL_THRESHOLD,
+            crate::MAX_EXPONENTIAL_THRESHOLD,
+        );
+    }
+    if let Some(raw) = attr_local(node, "zero-threshold")
+        && let Ok(parsed) = raw.trim().parse::<u16>()
+    {
+        format.zero_threshold = parsed.clamp(crate::MIN_THRESHOLD, crate::MAX_THRESHOLD);
+    }
+    if let Some(raw) = attr_local(node, "complex-threshold")
+        && let Ok(parsed) = raw.trim().parse::<u16>()
+    {
+        format.complex_threshold = parsed.clamp(crate::MIN_THRESHOLD, crate::MAX_THRESHOLD);
+    }
+}
+
+use std::str::FromStr;
+
+fn apply_result_format_node(node: Node<'_, '_>, format: &mut ResultFormat) {
+    for child in node.children().filter(Node::is_element) {
+        match local_name(child) {
+            "general" | "decimal" | "scientific" | "engineering" | "fraction" | "percent" => {
+                if let Some(style) = parse_number_style_token(local_name(child)) {
+                    format.number_style = style;
+                }
+                apply_result_format_attrs(child, format);
+            }
+            "matrix" => {
+                if let Some(value) = parse_bool_attr(child, "expand-nested-arrays") {
+                    format.matrix.expand_nested_arrays = value;
+                }
+                if let Some(value) = parse_bool_attr(child, "show-indices") {
+                    format.matrix.show_indices = value;
+                }
+                if let Some(raw) = attr_local(child, "offset")
+                    && let Some((row, column)) = parse_pair_usize(raw)
+                {
+                    format.matrix.offset = TableCoordinate::new(row, column);
+                }
+                if let Some(raw) = attr_local(child, "size")
+                    && let Some((rows, columns)) = parse_pair_usize(raw)
+                    && rows >= 1
+                    && columns >= 1
+                {
+                    format.matrix.size = TableSize::new(rows, columns);
+                }
+            }
+            "unit" => {
+                if let Some(value) = parse_bool_attr(child, "format-units") {
+                    format.unit.format_units = value;
+                }
+                if let Some(value) = parse_bool_attr(child, "simplify-units") {
+                    format.unit.simplify_units = value;
+                }
+                if let Some(value) = parse_bool_attr(child, "fractional-unit-exponent") {
+                    format.unit.fractional_unit_exponent = value;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Some older files put number attributes directly on the result format node.
+    if !node.children().any(|child| child.is_element()) {
+        apply_result_format_attrs(node, format);
+    }
+}
+
+fn parse_pair_usize(raw: &str) -> Option<(usize, usize)> {
+    let (left, right) = raw.trim().split_once(',')?;
+    Some((
+        left.trim().parse::<usize>().ok()?,
+        right.trim().parse::<usize>().ok()?,
+    ))
+}
+
+fn parse_result_format_override_node(node: Node<'_, '_>) -> ResultFormatOverride {
+    let mut override_format = ResultFormatOverride::default();
+    let apply_attrs = |style_node: Node<'_, '_>, target: &mut ResultFormatOverride| {
+        if let Some(raw) = attr_local(style_node, "precision")
+            && let Ok(parsed) = raw.trim().parse::<u8>()
+        {
+            target.precision = Some(parsed.min(crate::MAX_PRECISION));
+        }
+        if let Some(value) = parse_bool_attr(style_node, "show-trailing-zeros") {
+            target.show_trailing_zeros = Some(value);
+        }
+        if let Some(value) = parse_bool_attr(style_node, "use-e-notation") {
+            target.use_e_notation = Some(value);
+        }
+        if let Some(value) = parse_bool_attr(style_node, "use-mixed-numbers") {
+            target.use_mixed_numbers = Some(value);
+        }
+        if let Some(radix) =
+            attr_local(style_node, "radix").and_then(|token| Radix::from_str(token).ok())
+        {
+            target.radix = Some(radix);
+        }
+        if let Some(display) = attr_local(style_node, "imaginary-value")
+            .and_then(|token| ComplexDisplay::from_str(token).ok())
+        {
+            target.complex_display = Some(display);
+        }
+        if let Some(raw) = attr_local(style_node, "exponential-threshold")
+            && let Ok(parsed) = raw.trim().parse::<u8>()
+        {
+            target.exponential_threshold = Some(parsed.clamp(
+                crate::MIN_EXPONENTIAL_THRESHOLD,
+                crate::MAX_EXPONENTIAL_THRESHOLD,
+            ));
+        }
+        if let Some(raw) = attr_local(style_node, "zero-threshold")
+            && let Ok(parsed) = raw.trim().parse::<u16>()
+        {
+            target.zero_threshold = Some(parsed.clamp(crate::MIN_THRESHOLD, crate::MAX_THRESHOLD));
+        }
+        if let Some(raw) = attr_local(style_node, "complex-threshold")
+            && let Ok(parsed) = raw.trim().parse::<u16>()
+        {
+            target.complex_threshold =
+                Some(parsed.clamp(crate::MIN_THRESHOLD, crate::MAX_THRESHOLD));
+        }
+    };
+    for child in node.children().filter(Node::is_element) {
+        match local_name(child) {
+            "general" | "decimal" | "scientific" | "engineering" | "fraction" | "percent" => {
+                if let Some(style) = parse_number_style_token(local_name(child)) {
+                    override_format.number_style = Some(style);
+                }
+                apply_attrs(child, &mut override_format);
+            }
+            "matrix" => {
+                let mut matrix = MatrixFormatOverride::default();
+                if let Some(value) = parse_bool_attr(child, "expand-nested-arrays") {
+                    matrix.expand_nested_arrays = Some(value);
+                }
+                if let Some(value) = parse_bool_attr(child, "show-indices") {
+                    matrix.show_indices = Some(value);
+                }
+                if let Some(raw) = attr_local(child, "offset")
+                    && let Some((row, column)) = parse_pair_usize(raw)
+                {
+                    matrix.offset = Some(TableCoordinate::new(row, column));
+                }
+                if let Some(raw) = attr_local(child, "size")
+                    && let Some((rows, columns)) = parse_pair_usize(raw)
+                    && rows >= 1
+                    && columns >= 1
+                {
+                    matrix.size = Some(TableSize::new(rows, columns));
+                }
+                if !matrix.is_empty() {
+                    override_format.matrix = Some(matrix);
+                }
+            }
+            "unit" => {
+                let mut unit = UnitFormatOverride::default();
+                if let Some(value) = parse_bool_attr(child, "format-units") {
+                    unit.format_units = Some(value);
+                }
+                if let Some(value) = parse_bool_attr(child, "simplify-units") {
+                    unit.simplify_units = Some(value);
+                }
+                if let Some(value) = parse_bool_attr(child, "fractional-unit-exponent") {
+                    unit.fractional_unit_exponent = Some(value);
+                }
+                if !unit.is_empty() {
+                    override_format.unit = Some(unit);
+                }
+            }
+            _ => {}
+        }
+    }
+    if override_format.number_style.is_none()
+        && override_format.precision.is_none()
+        && override_format.show_trailing_zeros.is_none()
+        && override_format.use_e_notation.is_none()
+        && override_format.use_mixed_numbers.is_none()
+        && override_format.radix.is_none()
+        && override_format.complex_display.is_none()
+        && override_format.exponential_threshold.is_none()
+        && override_format.zero_threshold.is_none()
+        && override_format.complex_threshold.is_none()
+    {
+        apply_attrs(node, &mut override_format);
+    }
+    override_format
+}
+
+// ---------------------------------------------------------------------------
+// Header/footer parts
+// ---------------------------------------------------------------------------
+
+fn import_header_footer_parts<R: Read + Seek>(
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+) -> Result<(), McdxError> {
+    if let Some(xml) = parts.read_text_part(HEADER_PART, MAX_SETTINGS_XML_BYTES)? {
+        let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
+        let root = doc.root_element();
+        if local_name(root) == "header" {
+            let items = parse_header_footer_root(root, HEADER_PART, parts, warnings, None)?;
+            worksheet.header_footer.header = items;
+        }
+    }
+    if let Some(xml) = parts.read_text_part(FOOTER_PART, MAX_SETTINGS_XML_BYTES)? {
+        let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
+        let root = doc.root_element();
+        if local_name(root) == "footer" {
+            let items = parse_header_footer_root(root, FOOTER_PART, parts, warnings, None)?;
+            worksheet.header_footer.footer = items;
+        }
+    }
+    if let Some(xml) = parts.read_text_part(HEADERS_PART, MAX_SETTINGS_XML_BYTES)? {
+        let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
+        let root = doc.root_element();
+        if local_name(root) == "headers" {
+            let mut has_first_page = false;
+            for child in root.children().filter(Node::is_element) {
+                match local_name(child) {
+                    "header" => {
+                        let items =
+                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, None)?;
+                        worksheet.header_footer.header = items;
+                    }
+                    "first-page-header" => {
+                        has_first_page = true;
+                        let items =
+                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, None)?;
+                        worksheet.header_footer.first_page_header = items;
+                    }
+                    _ => {}
+                }
+            }
+            if has_first_page {
+                worksheet.header_footer.different_first_page = true;
+            }
+        }
+    }
+    if let Some(xml) = parts.read_text_part(FOOTERS_PART, MAX_SETTINGS_XML_BYTES)? {
+        let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
+        let root = doc.root_element();
+        if local_name(root) == "footers" {
+            let mut has_first_page = false;
+            for child in root.children().filter(Node::is_element) {
+                match local_name(child) {
+                    "footer" => {
+                        let items =
+                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, None)?;
+                        worksheet.header_footer.footer = items;
+                    }
+                    "first-page-footer" => {
+                        has_first_page = true;
+                        let items =
+                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, None)?;
+                        worksheet.header_footer.first_page_footer = items;
+                    }
+                    _ => {}
+                }
+            }
+            if has_first_page {
+                worksheet.header_footer.different_first_page = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Convert a worksheet50 `<fieldText>` to Mathcrab header/footer items.
+///
+/// Prime stores the rendered field cache in `<text>` and the field format in
+/// the field element's `template` attribute (for example
+/// `Page_@PageNo_of_@PagesTotal`). A cached text ending in whitespace is a
+/// prefix written by older/synthetic fixtures; a complete rendered value is
+/// ignored and the field template is decomposed instead.
+fn parse_field_text<R: Read + Seek>(
+    content: Node<'_, '_>,
+    part: &str,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    region_id: Option<&str>,
+) -> Result<Vec<HeaderFooterItem>, McdxError> {
+    let mut cached = String::new();
+    let mut field_name: Option<String> = None;
+    let mut template: Option<String> = None;
+    for child in content.children().filter(Node::is_element) {
+        match local_name(child) {
+            "text" => {
+                let doc =
+                    parse_text_document_from_node(child, part, parts, warnings, region_id, 0)?;
+                cached = doc.document.plain_text();
+            }
+            name @ ("pageNumber" | "dateSaved" | "fileName" | "filePath") => {
+                field_name = Some(name.to_string());
+                template = attr_local(child, "template")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+            }
+            _ => {}
+        }
+    }
+    let Some(field_name) = field_name else {
+        return Ok(if cached.is_empty() {
+            Vec::new()
+        } else {
+            vec![HeaderFooterItem::Text(cached)]
+        });
+    };
+    let field = match field_name.as_str() {
+        "pageNumber" => HeaderFooterField::PageNumber,
+        "dateSaved" => HeaderFooterField::SavedDate,
+        "fileName" => HeaderFooterField::FileName,
+        _ => HeaderFooterField::FilePath,
+    };
+    let prefix_cached =
+        !cached.is_empty() && cached.chars().last().is_some_and(char::is_whitespace);
+    if prefix_cached {
+        let mut out = vec![HeaderFooterItem::Text(cached)];
+        out.push(HeaderFooterItem::Field(field));
+        return Ok(out);
+    }
+    if field == HeaderFooterField::PageNumber
+        && let Some(template) = template
+    {
+        let mut out = Vec::new();
+        let normalized = template.replace('_', " ");
+        let mut rest = normalized.as_str();
+        while !rest.is_empty() {
+            let next = [
+                ("@PagesTotal", Some(HeaderFooterField::TotalPages)),
+                ("@PageNo", Some(HeaderFooterField::PageNumber)),
+                ("#", Some(HeaderFooterField::PageNumber)),
+            ]
+            .into_iter()
+            .filter_map(|(token, field)| rest.find(token).map(|index| (index, token, field)))
+            .min_by_key(|(index, _, _)| *index);
+            match next {
+                Some((0, token, field)) => {
+                    out.push(HeaderFooterItem::Field(field.expect("page number token")));
+                    rest = &rest[token.len()..];
+                }
+                Some((index, _, _)) => {
+                    out.push(HeaderFooterItem::Text(rest[..index].to_string()));
+                    rest = &rest[index..];
+                }
+                None => {
+                    out.push(HeaderFooterItem::Text(rest.to_string()));
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(HeaderFooterItem::Field(field));
+        }
+        return Ok(out);
+    }
+    Ok(vec![HeaderFooterItem::Field(field)])
+}
+
+fn parse_header_footer_root<R: Read + Seek>(
+    root: Node<'_, '_>,
+    part: &str,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    _region_id: Option<&str>,
+) -> Result<Vec<HeaderFooterItem>, McdxError> {
+    let mut items = Vec::new();
+    let Some(regions) = root
+        .children()
+        .find(|child| child.is_element() && local_name(*child) == "regions")
+    else {
+        return Ok(items);
+    };
+    for region in regions.children().filter(Node::is_element) {
+        if local_name(region) != "region" {
+            continue;
+        }
+        let region_id = attr_local(region, "region-id");
+        for content in region.children().filter(Node::is_element) {
+            match local_name(content) {
+                "fieldText" => {
+                    let field_items = parse_field_text(content, part, parts, warnings, region_id)?;
+                    items.extend(field_items);
+                }
+                "text" => {
+                    let doc = parse_text_document_from_node(
+                        content, part, parts, warnings, region_id, 0,
+                    )?;
+                    let text = doc.document.plain_text();
+                    if !text.is_empty() {
+                        items.push(HeaderFooterItem::Text(text));
+                    }
+                }
+                "math" => match parse_math_region(content) {
+                    Ok((statement, _)) => items.push(HeaderFooterItem::Math(statement)),
+                    Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
+                        push_warning(
+                            warnings,
+                            region_id,
+                            McdxWarningKind::UnsupportedControl,
+                            &element,
+                            format!("scriptable control <{element}> in header/footer was skipped"),
+                        );
+                    }
+                    Err(error) => return Err(error),
+                },
+                "picture" => match parse_picture_content(content, part, parts, None)? {
+                    Ok(image) => items.push(HeaderFooterItem::Image(image)),
+                    Err(reason) => push_warning(
+                        warnings,
+                        region_id,
+                        McdxWarningKind::UnsupportedResource,
+                        "picture",
+                        reason,
+                    ),
+                },
+                "excelComponent" | "chartComponent" | "oleObject" => {
+                    let element = local_name(content);
+                    push_warning(
+                        warnings,
+                        region_id,
+                        McdxWarningKind::UnsupportedControl,
+                        element,
+                        format!(
+                            "unsupported proprietary control <{element}> in header/footer was skipped"
+                        ),
+                    );
+                }
+                other => {
+                    push_warning(
+                        warnings,
+                        region_id,
+                        McdxWarningKind::UnsupportedRegion,
+                        other,
+                        format!("unsupported header/footer region <{other}> was skipped"),
+                    );
+                }
+            }
+        }
+        if items.len() >= crate::mcrab::MAX_HEADER_FOOTER_ITEMS {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+// ---------------------------------------------------------------------------
+// worksheet50 regions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct RegionFlags {
+    disable_calc: bool,
+    show_border: bool,
+    optimize: bool,
+    result_format: Option<ResultFormatOverride>,
+}
+
+struct ParsedRegion {
+    region: Region,
+    size: Option<Size>,
+}
+
+fn flatten_regions<R: Read + Seek>(
+    regions: Node<'_, '_>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+    parent_position: Option<Position>,
+) -> Result<(), McdxError> {
+    if depth > MAX_REGION_DEPTH {
+        return Err(McdxError::Invalid("region nesting is too deep".to_string()));
+    }
+    for child in regions.children() {
+        if !child.is_element() {
+            continue;
+        }
+        if local_name(child) != "region" {
+            return Err(McdxError::Invalid(format!(
+                "unexpected <{}> inside <regions>",
+                local_name(child)
+            )));
+        }
+        let items = parse_region_node(child, worksheet, parts, warnings, depth, parent_position)?;
+        commit_parsed_regions(worksheet, items)?;
+    }
+    Ok(())
+}
+
+fn commit_parsed_regions(
+    worksheet: &mut Worksheet,
+    items: Vec<ParsedRegion>,
+) -> Result<(), McdxError> {
+    if worksheet.regions.len().saturating_add(items.len()) > crate::mcrab::MAX_REGIONS {
+        return Err(McdxError::Invalid(format!(
+            "region count exceeds maximum {}",
+            crate::mcrab::MAX_REGIONS
+        )));
+    }
+    for item in items {
+        let id = item.region.id;
+        worksheet.regions.push(item.region);
+        if let Some(size) = item.size {
+            worksheet.region_sizes.insert(id, size);
+        }
+    }
+    Ok(())
+}
+
+fn build_parsed_region(
+    worksheet: &mut Worksheet,
+    flags: &RegionFlags,
+    pos: Position,
+    size: Option<Size>,
+    kind: RegionKind,
+) -> Result<ParsedRegion, McdxError> {
+    let id = worksheet
+        .allocate_region_id()
+        .ok_or_else(|| McdxError::Invalid("too many regions in worksheet".to_string()))?;
+    let region = Region {
+        id,
+        pos,
+        kind,
+        disable_calc: flags.disable_calc,
+        show_border: flags.show_border,
+        optimize: flags.optimize,
+        display_unit: None,
+        result_format: flags.result_format.clone(),
+    };
+    Ok(ParsedRegion { region, size })
+}
+
+fn parse_region_node<R: Read + Seek>(
+    region: Node<'_, '_>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+    parent_position: Option<Position>,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    if depth > MAX_REGION_DEPTH {
+        return Err(McdxError::Invalid("region nesting is too deep".to_string()));
+    }
+    let position = parse_position(region, parent_position)?;
+    let size = parse_region_size(region)?;
+    let region_id = attr_local(region, "region-id");
+    let mut saw_content = false;
+    let mut items = Vec::new();
+    let mut size = size;
+    if size.is_none()
+        && region
+            .children()
+            .any(|child| matches!(local_name(child), "text" | "plot" | "picture"))
+    {
+        size = parse_rendered_region_size(region);
+    }
+    for child in region.children() {
+        if !child.is_element() {
+            continue;
+        }
+        let element = local_name(child);
+        if matches!(
+            element,
+            "mc14-conversion-loss-annotations" | "metadata" | "indexes" | "rendering"
+        ) {
+            continue;
+        }
+        saw_content = true;
+        let mut produced = dispatch_region_content(
+            element, child, region, position, size, region_id, worksheet, parts, warnings, depth,
+        )?;
+        items.append(&mut produced);
+    }
+    if !saw_content {
+        return Err(McdxError::Invalid(
+            "region has no supported content".to_string(),
+        ));
+    }
+    Ok(items)
+}
+
+fn base_region_flags(region: Node<'_, '_>) -> RegionFlags {
+    RegionFlags {
+        disable_calc: parse_bool_attr(region, "disable-calc").unwrap_or(false),
+        show_border: parse_bool_attr(region, "show-border").unwrap_or(false),
+        optimize: false,
+        result_format: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn dispatch_region_content<R: Read + Seek>(
+    element: &str,
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    match element {
+        "math" => handle_region_math(
+            child, region, position, size, region_id, worksheet, warnings,
+        ),
+        "text" => handle_region_text(
+            child, region, position, size, region_id, worksheet, parts, warnings, depth,
+        ),
+        "plot" => handle_region_plot(
+            child, region, position, size, region_id, worksheet, parts, warnings,
+        ),
+        "Area" => handle_region_area(
+            child, region, position, size, region_id, worksheet, parts, warnings, depth,
+        ),
+        "solveblock" => handle_region_solveblock(
+            child, region, position, size, region_id, worksheet, parts, warnings, depth,
+        ),
+        "spec-table" => handle_region_spec_table(
+            child, region, position, size, region_id, worksheet, warnings, depth,
+        ),
+        "pageBreak" => Ok(vec![build_parsed_region(
+            worksheet,
+            &base_region_flags(region),
+            position,
+            size,
+            RegionKind::PageBreak,
+        )?]),
+        "picture" => handle_region_picture(
+            child, region, position, size, region_id, worksheet, parts, warnings,
+        ),
+        "reference" => handle_region_reference(
+            child, region, position, size, region_id, worksheet, warnings,
+        ),
+        "regions" => handle_region_regions(child, position, worksheet, parts, warnings, depth),
+        "excelComponent" | "chartComponent" | "oleObject" => {
+            push_warning(
+                warnings,
+                region_id,
+                McdxWarningKind::UnsupportedControl,
+                element,
+                format!("proprietary control <{element}> is not supported and was skipped"),
+            );
+            Ok(Vec::new())
+        }
+        "oldAnimation" | "ProtectedItem" => {
+            push_warning(
+                warnings,
+                region_id,
+                McdxWarningKind::UnsupportedRegion,
+                element,
+                format!("unsupported region <{element}> was skipped"),
+            );
+            Ok(Vec::new())
+        }
+        other => {
+            push_warning(
+                warnings,
+                region_id,
+                McdxWarningKind::UnsupportedRegion,
+                other,
+                format!("unsupported region content <{other}> was skipped"),
+            );
+            Ok(Vec::new())
+        }
+    }
+}
+
+#[inline(never)]
+fn handle_region_math(
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    warnings: &mut Vec<McdxWarning>,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    match parse_math_region(child) {
+        Ok((statement, meta)) => {
+            let mut flags = base_region_flags(region);
+            flags.optimize = meta.optimize;
+            flags.result_format = meta.result_format;
+            if let Some(disable) = meta.disable_calc {
+                flags.disable_calc = disable;
+            }
+            if let Some((raw, name)) = renamed_definition(child) {
+                push_warning(
+                    warnings,
+                    region_id,
+                    McdxWarningKind::Approximated,
+                    "id",
+                    format!("name '{raw}' is not a valid identifier; imported as '{name}'"),
+                );
+            }
+            Ok(vec![build_parsed_region(
+                worksheet,
+                &flags,
+                position,
+                size,
+                RegionKind::Math(statement),
+            )?])
+        }
+        Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
+            push_warning(
+                warnings,
+                region_id,
+                McdxWarningKind::UnsupportedControl,
+                &element,
+                format!("scriptable control <{element}> in math region was skipped"),
+            );
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_region_text<R: Read + Seek>(
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let mut flags = base_region_flags(region);
+    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+        flags.disable_calc = disable;
+    }
+    parse_text_content(
+        child, worksheet, parts, warnings, depth, position, size, region_id, &flags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_region_plot<R: Read + Seek>(
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let mut flags = base_region_flags(region);
+    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+        flags.disable_calc = disable;
+    }
+    let plot_size = size.or_else(|| parse_plot_dimensions(child));
+    match parse_plot_content(child, worksheet, parts, warnings, region_id, size, 0) {
+        Ok(Some(plot)) => Ok(vec![build_parsed_region(
+            worksheet,
+            &flags,
+            position,
+            plot_size,
+            RegionKind::Plot(plot),
+        )?]),
+        Ok(None) => Ok(Vec::new()),
+        Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
+            push_warning(
+                warnings,
+                region_id,
+                McdxWarningKind::UnsupportedControl,
+                &element,
+                format!("scriptable control <{element}> in plot was skipped"),
+            );
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_region_area<R: Read + Seek>(
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let area = parse_area_content(
+        child,
+        worksheet,
+        parts,
+        warnings,
+        depth + 1,
+        position,
+        region_id,
+    )?;
+    let mut flags = base_region_flags(region);
+    flags.show_border = parse_bool_ci(child, "IsBorderVisible").unwrap_or(true);
+    Ok(vec![build_parsed_region(
+        worksheet,
+        &flags,
+        position,
+        size,
+        RegionKind::Area(area),
+    )?])
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_region_solveblock<R: Read + Seek>(
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let block = parse_solveblock_content(
+        child,
+        worksheet,
+        parts,
+        warnings,
+        depth + 1,
+        position,
+        region_id,
+    )?;
+    let mut flags = base_region_flags(region);
+    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+        flags.disable_calc = disable;
+    }
+    Ok(vec![build_parsed_region(
+        worksheet,
+        &flags,
+        position,
+        size,
+        RegionKind::SolveBlock(block),
+    )?])
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_region_spec_table(
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let mut flags = base_region_flags(region);
+    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+        flags.disable_calc = disable;
+    }
+    match parse_spec_table_content(child, depth) {
+        Ok(Ok(table)) => Ok(vec![build_parsed_region(
+            worksheet,
+            &flags,
+            position,
+            size,
+            RegionKind::Table(table),
+        )?]),
+        Ok(Err(reason)) => {
+            push_warning(
+                warnings,
+                region_id,
+                McdxWarningKind::UnsupportedResource,
+                "spec-table",
+                reason,
+            );
+            Ok(Vec::new())
+        }
+        Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
+            push_warning(
+                warnings,
+                region_id,
+                McdxWarningKind::UnsupportedControl,
+                &element,
+                format!("scriptable control <{element}> in spec-table was skipped"),
+            );
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_region_picture<R: Read + Seek>(
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let mut flags = base_region_flags(region);
+    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+        flags.disable_calc = disable;
+    }
+    match parse_picture_content(child, WORKSHEET_PART, parts, size)? {
+        Ok(image) => Ok(vec![build_parsed_region(
+            worksheet,
+            &flags,
+            position,
+            size,
+            RegionKind::Image(image),
+        )?]),
+        Err(reason) => {
+            push_warning(
+                warnings,
+                region_id,
+                McdxWarningKind::UnsupportedResource,
+                "picture",
+                reason,
+            );
+            Ok(Vec::new())
+        }
+    }
+}
+
+#[inline(never)]
+fn handle_region_reference(
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    warnings: &mut Vec<McdxWarning>,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let mut flags = base_region_flags(region);
+    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+        flags.disable_calc = disable;
+    }
+    match parse_reference_content(child) {
+        Ok(Ok(include)) => Ok(vec![build_parsed_region(
+            worksheet,
+            &flags,
+            position,
+            size,
+            RegionKind::Include(include),
+        )?]),
+        Ok(Err(reason)) => {
+            push_warning(
+                warnings,
+                region_id,
+                McdxWarningKind::UnsupportedResource,
+                "reference",
+                reason,
+            );
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[inline(never)]
+fn handle_region_regions<R: Read + Seek>(
+    child: Node<'_, '_>,
+    position: Position,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let mut items = Vec::new();
+    for nested in child.children().filter(Node::is_element) {
+        if local_name(nested) != "region" {
+            return Err(McdxError::Invalid(format!(
+                "unexpected <{}> inside <regions>",
+                local_name(nested)
+            )));
+        }
+        let mut nested_items = parse_region_node(
+            nested,
+            worksheet,
+            parts,
+            warnings,
+            depth + 1,
+            Some(position),
+        )?;
+        items.append(&mut nested_items);
+    }
+    Ok(items)
+}
+
+fn parse_position(
+    region: Node<'_, '_>,
+    parent_position: Option<Position>,
+) -> Result<Position, McdxError> {
+    let fallback = parent_position.unwrap_or(Position { x: 0.0, y: 0.0 });
+    let y = parse_coordinate(region, "top")?.unwrap_or(fallback.y);
+    let x = parse_coordinate(region, "left")?.unwrap_or(fallback.x);
+    Ok(Position { x, y })
+}
+
+fn parse_region_size(region: Node<'_, '_>) -> Result<Option<Size>, McdxError> {
+    let width = parse_coordinate(region, "width")?;
+    let height = parse_coordinate(region, "height")?;
+    let (Some(width), Some(height)) = (width, height) else {
+        return Ok(None);
+    };
+    if width <= 0.0 || height <= 0.0 {
+        return Err(McdxError::Invalid(format!(
+            "non-positive region size {width}x{height}"
+        )));
+    }
+    Ok(Some(Size { width, height }))
+}
+
+/// Size of a text, plot, or picture region that lacks an explicit
+/// `width`/`height` pair.
+///
+/// Prime writes `width` only for user-resized text and always records the
+/// rendered `actualWidth`/`actualHeight`, so those fill the missing extent.
+fn parse_rendered_region_size(region: Node<'_, '_>) -> Option<Size> {
+    let extent = |explicit: &str, rendered: &str| {
+        [explicit, rendered].into_iter().find_map(|name| {
+            let value = attr_local(region, name)?.trim().parse::<f32>().ok()?;
+            let points = value * POINTS_PER_DIP;
+            (points.is_finite() && points > 0.0).then_some(points)
+        })
+    };
+    let width = extent("width", "actualWidth")?;
+    // Text grows with its content, so one line is a safe minimum height.
+    let height = extent("height", "actualHeight").unwrap_or(16.0);
+    Some(Size { width, height })
+}
+
+/// Parse a page geometry attribute expressed in Mathcad DIPs and return it in
+/// document points. Missing attributes return `Ok(None)`.
+fn parse_coordinate(node: Node<'_, '_>, attribute: &str) -> Result<Option<f32>, McdxError> {
+    let Some(raw) = attr_local(node, attribute) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(McdxError::Invalid(format!(
+            "empty {attribute} coordinate on region"
+        )));
+    }
+    let value: f32 = trimmed.parse().map_err(|_| {
+        McdxError::Invalid(format!("invalid {attribute} coordinate '{raw}' on region"))
+    })?;
+    if !value.is_finite() {
+        return Err(McdxError::Invalid(format!(
+            "non-finite {attribute} coordinate '{raw}' on region"
+        )));
+    }
+    let points = value * POINTS_PER_DIP;
+    if !points.is_finite() {
+        return Err(McdxError::Invalid(format!(
+            "converted {attribute} coordinate '{raw}' on region is not finite"
+        )));
+    }
+    Ok(Some(points))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_text_content<R: Read + Seek>(
+    text_node: Node<'_, '_>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+    position: Position,
+    size: Option<Size>,
+    region_id: Option<&str>,
+    flags: &RegionFlags,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let ParsedText {
+        mut document,
+        placeholders,
+    } = parse_text_document_from_node(
+        text_node,
+        WORKSHEET_PART,
+        parts,
+        warnings,
+        region_id,
+        depth,
+    )?;
+    let mut nested_regions = Vec::new();
+    for regions_child in text_node
+        .children()
+        .filter(|child| child.is_element() && local_name(*child) == "regions")
+    {
+        for nested in regions_child.children().filter(Node::is_element) {
+            if local_name(nested) == "region" {
+                nested_regions.push(nested);
+            }
+        }
+    }
+    let plain = rich_document_is_plain(&document);
+    let has_inline_math = nested_regions
+        .iter()
+        .any(|region| direct_math_child(*region).is_some());
+    let has_caret_math = nested_regions.iter().any(|region| {
+        direct_math_child(*region).is_some() && attr_local(*region, "text-caret-position").is_some()
+    });
+    let embed_inline = has_inline_math && (!plain || has_caret_math);
+
+    let mut items = Vec::new();
+    let mut extra_regions = Vec::new();
+    if !plain || embed_inline {
+        struct InlineMath {
+            offset: Option<usize>,
+            id: u64,
+            statement: Statement,
+            consumed: bool,
+        }
+        let mut embedded: Vec<InlineMath> = Vec::new();
+        for nested in &nested_regions {
+            if embed_inline && let Some(math_node) = direct_math_child(*nested) {
+                let offset = attr_local(*nested, "text-caret-position")
+                    .and_then(|raw| raw.trim().parse::<usize>().ok());
+                match parse_math_region(math_node) {
+                    Ok((statement, _)) => {
+                        let id = worksheet.allocate_region_id().ok_or_else(|| {
+                            McdxError::Invalid("too many regions in worksheet".to_string())
+                        })?;
+                        embedded.push(InlineMath {
+                            offset,
+                            id,
+                            statement,
+                            consumed: false,
+                        });
+                    }
+                    Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
+                        push_warning(
+                            warnings,
+                            region_id,
+                            McdxWarningKind::UnsupportedControl,
+                            &element,
+                            format!("scriptable control <{element}> in inline math was skipped"),
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let mut nested_items = parse_region_node(
+                    *nested,
+                    worksheet,
+                    parts,
+                    warnings,
+                    depth + 1,
+                    Some(position),
+                )?;
+                extra_regions.append(&mut nested_items);
+            }
+        }
+        let careted_count = embedded.iter().filter(|item| item.offset.is_some()).count();
+        if careted_count > 0
+            && careted_count == embedded.len()
+            && placeholders.len() == careted_count
+        {
+            // Prime stores WPF `TextPointer` symbol offsets in
+            // `text-caret-position` and leaves one-space `<Run>` placeholders
+            // in the FlowDocument; pair carets in document order with those
+            // placeholder runs and replace each space with the math object.
+            let mut carets: Vec<(usize, usize)> = embedded
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| item.offset.map(|offset| (offset, index)))
+                .collect();
+            carets.sort_by_key(|(offset, _)| *offset);
+            let mut inserts: Vec<(usize, usize, u64, Statement)> = Vec::new();
+            let mut ordered_placeholders = placeholders.clone();
+            ordered_placeholders.sort_by_key(|&(paragraph, offset)| (paragraph, offset));
+            for ((_, index), (paragraph, char_offset)) in
+                carets.into_iter().zip(ordered_placeholders)
+            {
+                let item = &mut embedded[index];
+                item.consumed = true;
+                inserts.push((paragraph, char_offset, item.id, item.statement.clone()));
+            }
+            inserts.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
+            for (paragraph, char_offset, id, statement) in inserts {
+                insert_embedded_math_replacing_placeholder(
+                    &mut document,
+                    paragraph,
+                    char_offset,
+                    id,
+                    statement,
+                );
+            }
+        }
+        for item in embedded {
+            if !item.consumed {
+                insert_embedded_math(&mut document, item.offset, item.id, item.statement);
+            }
+        }
+        items.push(build_parsed_region(
+            worksheet,
+            flags,
+            position,
+            size,
+            RegionKind::RichText(document),
+        )?);
+        items.extend(extra_regions);
+    } else {
+        items.push(build_parsed_region(
+            worksheet,
+            flags,
+            position,
+            size,
+            RegionKind::Text(document.plain_text()),
+        )?);
+        for nested in nested_regions {
+            let mut nested_items = parse_region_node(
+                nested,
+                worksheet,
+                parts,
+                warnings,
+                depth + 1,
+                Some(position),
+            )?;
+            items.append(&mut nested_items);
+        }
+    }
+    Ok(items)
+}
+
+fn direct_math_child<'a, 'input>(region: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+    region
+        .children()
+        .filter(Node::is_element)
+        .find(|child| local_name(*child) == "math")
+}
+
+fn parse_text_document_from_node<R: Read + Seek>(
+    text_node: Node<'_, '_>,
+    part: &str,
+    parts: &mut McdxParts<'_, R>,
+    _warnings: &mut Vec<McdxWarning>,
+    _region_id: Option<&str>,
+    _depth: usize,
+) -> Result<ParsedText, McdxError> {
+    if let Some(item_idref) = attr_local(text_node, "item-idref")
+        && !item_idref.trim().is_empty()
+        && let Some(document) = parts.flow_document_rich(part, item_idref.trim())?
+    {
+        return Ok(document);
+    }
+    let mut collector = XamlCollector::default();
+    let ctx = XamlContext::default();
+    for child in text_node.children() {
         if !child.is_element() {
             continue;
         }
         match local_name(child) {
-            "FlowDocument" => collect_flow(child, &mut output),
-            "Run" => collect_run(child, &mut output),
-            _ => {}
+            "regions" => {}
+            name if is_xaml_block_element(name) => {
+                parse_xaml_block(child, &mut collector, &ctx, 0, "text region")?;
+            }
+            _ => {
+                parse_xaml_inline_element(child, &mut collector, &ctx, 0, "text region")?;
+            }
         }
     }
-    let inline = output.trim().to_string();
-    if let Some(item_idref) = attr_local(text_region, "item-idref")
-        && !item_idref.trim().is_empty()
-        && let Some(text) = parts.flow_document_text(item_idref.trim())?
+    collector.flush();
+    Ok(collector.finish())
+}
+
+fn parse_picture_content<R: Read + Seek>(
+    picture_node: Node<'_, '_>,
+    part: &str,
+    parts: &mut McdxParts<'_, R>,
+    region_size: Option<Size>,
+) -> Result<Result<ImageContent, String>, McdxError> {
+    let Some(format_node) = picture_node.children().find(Node::is_element) else {
+        return Ok(Err("picture region has no image payload".to_string()));
+    };
+    let format_name = local_name(format_node);
+    let format = match format_name.to_ascii_lowercase().as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        other => {
+            return Ok(Err(format!(
+                "unsupported picture format <{other}> was skipped"
+            )));
+        }
+    };
+    let Some(item_idref) = attr_local(format_node, "item-idref") else {
+        return Ok(Err("picture payload is missing item-idref".to_string()));
+    };
+    let Some(bytes) = parts.picture_related_bytes(part, item_idref.trim())? else {
+        return Ok(Err(format!(
+            "picture relationship '{item_idref}' does not resolve to a package part"
+        )));
+    };
+    if bytes.len() > crate::mcrab::MAX_IMAGE_BYTES {
+        return Ok(Err(
+            "picture payload exceeds the maximum embedded image size".to_string(),
+        ));
+    }
+    let magic_ok = match format {
+        ImageFormat::Png => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        ImageFormat::Jpeg => bytes.starts_with(&[0xFF, 0xD8]),
+    };
+    if !magic_ok {
+        return Ok(Err(
+            "picture payload does not match its declared PNG/JPEG format".to_string(),
+        ));
+    }
+    let display_width = attr_ci(format_node, "display-width")
+        .and_then(|raw| raw.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value * POINTS_PER_DIP)
+        .or_else(|| region_size.map(|size| size.width))
+        .unwrap_or_else(|| image_natural_dimensions(&bytes, format).0);
+    let display_height = attr_ci(format_node, "display-height")
+        .and_then(|raw| raw.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value * POINTS_PER_DIP)
+        .or_else(|| region_size.map(|size| size.height))
+        .unwrap_or_else(|| image_natural_dimensions(&bytes, format).1);
+    let display_width = display_width.clamp(1.0, crate::mcrab::MAX_IMAGE_DISPLAY_PT);
+    let display_height = display_height.clamp(1.0, crate::mcrab::MAX_IMAGE_DISPLAY_PT);
+    Ok(Ok(ImageContent {
+        source: ImageSource::Embedded {
+            format,
+            base64: base64_encode(&bytes),
+        },
+        display_width,
+        display_height,
+        preserve_aspect_ratio: true,
+    }))
+}
+
+fn image_natural_dimensions(bytes: &[u8], format: ImageFormat) -> (f32, f32) {
+    if format == ImageFormat::Png
+        && bytes.len() >= 24
+        && let Some(width) = bytes
+            .get(16..20)
+            .map(|chunk| u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        && let Some(height) = bytes
+            .get(20..24)
+            .map(|chunk| u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        && width > 0
+        && height > 0
     {
-        return Ok(text);
+        return (
+            (width as f32 * 0.75).max(1.0),
+            (height as f32 * 0.75).max(1.0),
+        );
     }
-    Ok(inline)
+    (100.0, 100.0)
 }
 
-fn collect_run(run: Node<'_, '_>, output: &mut String) {
-    for descendant in run.descendants() {
-        if descendant.is_text()
-            && let Some(chunk) = descendant.text()
+fn parse_reference_content(
+    reference_node: Node<'_, '_>,
+) -> Result<Result<IncludeWorksheet, String>, McdxError> {
+    let Some(href) = attr_local(reference_node, "href") else {
+        return Ok(Err("reference region has no href attribute".to_string()));
+    };
+    let trimmed = href.trim().replace('\\', "/");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.len() > crate::mcrab::MAX_RELATIVE_PATH_LEN
+    {
+        return Ok(Err(format!(
+            "include reference '{href}' is not a safe relative path"
+        )));
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for segment in trimmed.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                return Ok(Err(format!(
+                    "include reference '{href}' contains a traversal component"
+                )));
+            }
+            other => segments.push(other.to_string()),
+        }
+    }
+    if segments.is_empty() {
+        return Ok(Err("include reference path is empty".to_string()));
+    }
+    let last = segments.last_mut().expect("non-empty path");
+    let lower = last.to_ascii_lowercase();
+    if !lower.ends_with(".mcrab") {
+        if let Some(dot) = last.rfind('.') {
+            last.truncate(dot);
+        }
+        last.push_str(".mcrab");
+    }
+    let path = segments.join("/");
+    Ok(Ok(IncludeWorksheet { path }))
+}
+
+fn parse_spec_table_content(
+    node: Node<'_, '_>,
+    depth: usize,
+) -> Result<Result<TableData, String>, McdxError> {
+    let math_nodes: Vec<Node<'_, '_>> = node
+        .children()
+        .filter(|child| child.is_element() && local_name(*child) == "math")
+        .collect();
+    if math_nodes.is_empty() {
+        return Ok(Err("spec-table has no column math regions".to_string()));
+    }
+    let mut names = Vec::new();
+    let mut columns_values: Vec<Vec<f64>> = Vec::new();
+    for math_node in math_nodes {
+        let (statement, _) = match parse_math_region(math_node) {
+            Ok(parsed) => parsed,
+            Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
+                return Ok(Err(format!(
+                    "scriptable control <{element}> in spec-table column"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        let Statement::Define { name, expr } = statement else {
+            return Ok(Err("spec-table column is not a definition".to_string()));
+        };
+        if !mathcrab_core::is_valid_identifier(&name) {
+            return Ok(Err(format!(
+                "spec-table column name '{name}' is not a valid identifier"
+            )));
+        }
+        if names.iter().any(|existing: &String| existing == &name) {
+            return Ok(Err(format!("duplicate spec-table column name '{name}'")));
+        }
+        let Some(matrix) = find_matrix_expression(&expr) else {
+            return Ok(Err(format!(
+                "spec-table column '{name}' does not contain a numeric column vector"
+            )));
+        };
+        let values = match evaluate_numeric_column(matrix) {
+            Some(values) => values,
+            None => {
+                return Ok(Err(format!(
+                    "spec-table column '{name}' has non-numeric cells"
+                )));
+            }
+        };
+        if values.len() > crate::mcrab::MAX_TABLE_ROWS {
+            return Ok(Err(format!(
+                "spec-table column '{name}' exceeds the maximum row count"
+            )));
+        }
+        names.push(name);
+        columns_values.push(values);
+    }
+    if names.len() > crate::mcrab::MAX_TABLE_COLUMNS {
+        return Ok(Err("spec-table exceeds maximum column count".to_string()));
+    }
+    let row_count = columns_values.first().map_or(0, Vec::len);
+    if columns_values
+        .iter()
+        .any(|values| values.len() != row_count)
+    {
+        return Ok(Err(
+            "spec-table columns have differing row counts".to_string()
+        ));
+    }
+    if row_count.saturating_mul(names.len()) > crate::mcrab::MAX_TABLE_CELLS {
+        return Ok(Err("spec-table exceeds maximum cell count".to_string()));
+    }
+    let columns = names
+        .into_iter()
+        .map(|name| TableColumn { name, unit: None })
+        .collect();
+    let mut rows = Vec::with_capacity(row_count);
+    for row_index in 0..row_count {
+        let mut row = Vec::with_capacity(columns_values.len());
+        for values in &columns_values {
+            row.push(values[row_index]);
+        }
+        rows.push(row);
+    }
+    let _ = depth;
+    Ok(Ok(TableData { columns, rows }))
+}
+
+fn find_matrix_expression(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Matrix { .. } | Expr::Vector(_) => Some(expr),
+        Expr::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => find_matrix_expression(lhs).or_else(|| find_matrix_expression(rhs)),
+        Expr::Neg(inner) => find_matrix_expression(inner),
+        _ => None,
+    }
+}
+
+fn evaluate_numeric_column(expr: &Expr) -> Option<Vec<f64>> {
+    let env = mathcrab_core::Environment::new();
+    let value = env.eval(expr).ok()?;
+    let items = match value {
+        mathcrab_core::Value::Vector(items) => items,
+        mathcrab_core::Value::Matrix(matrix) => {
+            if matrix.cols != 1 && matrix.rows != 1 {
+                return None;
+            }
+            matrix.data
+        }
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let number = match item {
+            mathcrab_core::Value::Number(mathcrab_core::Number::Real(value)) => value,
+            mathcrab_core::Value::Number(_) => return None,
+            mathcrab_core::Value::Quantity(quantity) => {
+                if quantity.value.im() != 0.0 {
+                    return None;
+                }
+                quantity.value.re()
+            }
+            _ => return None,
+        };
+        if !number.is_finite() {
+            return None;
+        }
+        out.push(number);
+    }
+    Some(out)
+}
+
+fn parse_area_content<R: Read + Seek>(
+    area_node: Node<'_, '_>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+    parent_position: Position,
+    _region_id: Option<&str>,
+) -> Result<Area, McdxError> {
+    if depth > MAX_REGION_DEPTH {
+        return Err(McdxError::Invalid("region nesting is too deep".to_string()));
+    }
+    let collapsed = parse_bool_ci(area_node, "IsCollapsed").unwrap_or(false);
+    let show_border = parse_bool_ci(area_node, "IsBorderVisible").unwrap_or(true);
+    let height = attr_ci(area_node, "AreaHeight")
+        .and_then(|raw| raw.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value * POINTS_PER_DIP)
+        .unwrap_or(0.0);
+    let mut locked = false;
+    let mut protection_hash = None;
+    if let Some(protection) = find_child_local(area_node, "ProtectionData") {
+        if let Some(password) = attr_ci(protection, "Password")
+            && !password.trim().is_empty()
         {
-            output.push_str(chunk);
+            locked = true;
+            if password.len() <= crate::mcrab::MAX_PROTECTION_HASH_LEN
+                && !password.chars().any(char::is_control)
+            {
+                protection_hash = Some(password.to_string());
+            }
+        }
+        if let Some(level) = attr_ci(protection, "ProtectionLevel")
+            && !level.trim().eq_ignore_ascii_case("None")
+            && !level.trim().is_empty()
+        {
+            locked = true;
         }
     }
+
+    let mut children = Vec::new();
+    if let Some(regions) = find_child_local(area_node, "regions") {
+        for child in regions.children().filter(Node::is_element) {
+            if local_name(child) != "region" {
+                continue;
+            }
+            let mut parsed = parse_region_node(
+                child,
+                worksheet,
+                parts,
+                warnings,
+                depth + 1,
+                Some(parent_position),
+            )?;
+            children.extend(parsed.drain(..).map(|item| item.region));
+            if children.len() > crate::mcrab::MAX_CONTAINER_CHILDREN {
+                return Err(McdxError::Invalid(format!(
+                    "area child count exceeds maximum {}",
+                    crate::mcrab::MAX_CONTAINER_CHILDREN
+                )));
+            }
+        }
+    }
+    Ok(Area {
+        collapsed,
+        show_border,
+        height,
+        locked,
+        protection_hash,
+        children,
+    })
 }
 
-fn collect_flow(node: Node<'_, '_>, output: &mut String) {
-    for child in node.children() {
-        if child.is_text() {
-            if let Some(chunk) = child.text() {
-                if chunk.chars().all(char::is_whitespace) {
-                    // Pretty-printed XAML indentation contains line breaks and
-                    // is not content. A horizontal whitespace node between
-                    // runs (for example `<Run>Hello</Run> <Run>world</Run>`)
-                    // is preserved as a single separating space.
-                    if !chunk.contains(['\n', '\r'])
-                        && !output.is_empty()
-                        && !output.chars().last().is_some_and(char::is_whitespace)
+fn parse_solveblock_content<R: Read + Seek>(
+    solveblock_node: Node<'_, '_>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    depth: usize,
+    parent_position: Position,
+    region_id: Option<&str>,
+) -> Result<SolveBlock, McdxError> {
+    if depth > MAX_REGION_DEPTH {
+        return Err(McdxError::Invalid("region nesting is too deep".to_string()));
+    }
+    let mut children = Vec::new();
+    if let Some(regions) = find_child_local(solveblock_node, "regions") {
+        for child in regions.children().filter(Node::is_element) {
+            if local_name(child) != "region" {
+                continue;
+            }
+            let role_attr = attr_local(child, "solve-block-category").map(str::trim);
+            let explicit_role = match role_attr {
+                Some("guess-value") => Some(SolveBlockRole::Guess),
+                Some("constraint") => Some(SolveBlockRole::Constraint),
+                Some("solver") => Some(SolveBlockRole::Solver),
+                _ => None,
+            };
+            let mut parsed = parse_region_node(
+                child,
+                worksheet,
+                parts,
+                warnings,
+                depth + 1,
+                Some(parent_position),
+            )?;
+            for item in parsed.drain(..) {
+                let role = explicit_role.unwrap_or_else(|| match &item.region.kind {
+                    RegionKind::Math(Statement::Define { .. }) => SolveBlockRole::Guess,
+                    RegionKind::Math(Statement::Evaluate(Expr::Call { name, .. }))
+                        if matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "find" | "minimize" | "maximize" | "minerr" | "odesolve"
+                        ) =>
                     {
-                        output.push(' ');
+                        SolveBlockRole::Solver
                     }
+                    _ => SolveBlockRole::Constraint,
+                });
+                children.push(SolveBlockChild {
+                    role,
+                    region: item.region,
+                });
+                if children.len() > crate::mcrab::MAX_CONTAINER_CHILDREN {
+                    return Err(McdxError::Invalid(format!(
+                        "solve block child count exceeds maximum {}",
+                        crate::mcrab::MAX_CONTAINER_CHILDREN
+                    )));
+                }
+            }
+        }
+    }
+    let _ = region_id;
+    Ok(SolveBlock { children })
+}
+
+// ---------------------------------------------------------------------------
+// worksheet50 plot regions
+// ---------------------------------------------------------------------------
+
+fn parse_plot_dimensions(plot_node: Node<'_, '_>) -> Option<Size> {
+    let convert = |node: Node<'_, '_>, attr: &str| -> Option<f32> {
+        let raw = attr_ci(node, attr)?.trim().parse::<f32>().ok()?;
+        if raw.is_finite() && raw > 0.0 {
+            let points = raw * POINTS_PER_DIP;
+            (points.is_finite() && points > 0.0).then_some(points)
+        } else {
+            None
+        }
+    };
+    if let (Some(width), Some(height)) = (convert(plot_node, "width"), convert(plot_node, "height"))
+    {
+        return Some(Size { width, height });
+    }
+    if let Some(kind_node) = plot_node.children().find(|child| {
+        child.is_element()
+            && matches!(
+                local_name(*child),
+                "xyPlot" | "polarPlot" | "contourPlot" | "plot3D"
+            )
+    }) && let Some(graph_size) = find_child_local(kind_node, "graph-size")
+        && let (Some(width), Some(height)) =
+            (convert(graph_size, "width"), convert(graph_size, "height"))
+    {
+        return Some(Size { width, height });
+    }
+    None
+}
+
+struct ParsedPlotAxis {
+    spec: AxisSpec,
+    equations: Vec<Option<String>>,
+    grid_lines: Option<bool>,
+    grid_color: Option<PlotColor>,
+    markers: Vec<MarkerSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DomainAxisRole {
+    X,
+    Y,
+}
+
+fn parse_plot_content<R: Read + Seek>(
+    plot_node: Node<'_, '_>,
+    _worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    region_id: Option<&str>,
+    _region_size: Option<Size>,
+    depth: usize,
+) -> Result<Option<PlotRegion>, McdxError> {
+    let kind_node = plot_node.children().find(|child| {
+        child.is_element()
+            && matches!(
+                local_name(*child),
+                "xyPlot" | "polarPlot" | "contourPlot" | "plot3D"
+            )
+    });
+    let Some(kind_node) = kind_node else {
+        return Err(McdxError::Invalid(
+            "plot region has no xyPlot/polarPlot/contourPlot/plot3D content".to_string(),
+        ));
+    };
+    let show_axis_expressions = parse_bool_attr(plot_node, "show-axis-expressions").unwrap_or(true);
+    let background_type = attr_local(plot_node, "background-type").unwrap_or("paper");
+    let title = parse_plot_title(kind_node, parts, warnings, region_id, depth)?;
+    let legend = parse_plot_legend(kind_node);
+
+    match local_name(kind_node) {
+        "xyPlot" => {
+            let mut region = PlotRegion::xy();
+            region.show_axis_expressions = show_axis_expressions;
+            region.equal_scale = parse_bool_attr(kind_node, "equal-scale").unwrap_or(false);
+            region.plot.title = title.unwrap_or_default();
+            let mut axis_expressions = PlotAxisExpressions::default();
+            let x_axes = parse_xy_axes(kind_node, "xAxis", depth)?;
+            let y_axes = parse_xy_axes(kind_node, "yAxis", depth)?;
+            if !x_axes.is_empty() {
+                region.plot.x_axes = x_axes.iter().map(|axis| axis.spec.clone()).collect();
+            }
+            if !y_axes.is_empty() {
+                region.plot.y_axes = y_axes.iter().map(|axis| axis.spec.clone()).collect();
+            }
+            let primary_x = x_axes.first();
+            let primary_y = y_axes.first();
+            if let Some(axis) = primary_x {
+                apply_axis_expression_overrides(
+                    &mut axis_expressions,
+                    DomainAxisRole::X,
+                    &axis.equations,
+                );
+                // Equations on an axis are trace arguments, not axis-domain
+                // overrides; domain expressions are handled below.
+            }
+            apply_domain_expression_overrides(
+                &mut axis_expressions,
+                DomainAxisRole::X,
+                kind_node,
+                "xAxis",
+            )?;
+            apply_domain_expression_overrides(
+                &mut axis_expressions,
+                DomainAxisRole::Y,
+                kind_node,
+                "yAxis",
+            )?;
+            region.axis_expressions = axis_expressions;
+            let styles = parse_plot_trace_styles(kind_node, PlotKind::Xy)?;
+            let x_equations = primary_x
+                .map(|axis| axis.equations.as_slice())
+                .unwrap_or(&[]);
+            let y_equations = primary_y
+                .map(|axis| axis.equations.as_slice())
+                .unwrap_or(&[]);
+            let trace_count = styles.len().max(x_equations.len()).max(y_equations.len());
+            for index in 0..trace_count {
+                let style = styles
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| TraceStyleInfo::default_for(index));
+                let y_expr = y_equations.get(index).cloned().flatten();
+                let x_source = x_equations.get(index).cloned().flatten();
+                let x_expr = x_source.filter(|source| {
+                    let trimmed = source.trim();
+                    !trimmed.is_empty() && trimmed != "x"
+                });
+                if y_expr.is_none() && x_expr.is_none() {
+                    continue;
+                }
+                region.plot.traces.push(TraceSpec {
+                    name: style.name.clone(),
+                    x_expr,
+                    y_expr,
+                    r_expr: None,
+                    theta_expr: None,
+                    style: style.style,
+                    line_style: style.line_style,
+                    thickness: style.thickness,
+                    symbol: style.symbol,
+                    symbol_size: style.symbol_size,
+                    color: style.color.unwrap_or_else(|| PlotColor::palette(index)),
+                    x_axis: 0,
+                    y_axis: 0,
+                    parameter: None,
+                    domain: Default::default(),
+                    data_expr: None,
+                });
+            }
+            region.plot.gridlines = build_grid_spec(primary_x, primary_y);
+            region.plot.markers = combine_markers(primary_x, primary_y);
+            region.plot.background = background_for_type(background_type);
+            region.plot.legend = legend;
+            Ok(Some(region))
+        }
+        "polarPlot" => {
+            let mut region = PlotRegion::polar();
+            region.show_axis_expressions = show_axis_expressions;
+            region.plot.title = title.unwrap_or_default();
+            let mut axis_expressions = PlotAxisExpressions::default();
+            let angular_axes = parse_xy_axes(kind_node, "angularAxis", depth)?;
+            let radial_axes = parse_xy_axes(kind_node, "radialAxis", depth)?;
+            if !angular_axes.is_empty() {
+                region.plot.x_axes = angular_axes.iter().map(|axis| axis.spec.clone()).collect();
+            }
+            if !radial_axes.is_empty() {
+                region.plot.y_axes = radial_axes.iter().map(|axis| axis.spec.clone()).collect();
+            }
+            let primary_angular = angular_axes.first();
+            let primary_radial = radial_axes.first();
+            apply_domain_expression_overrides(
+                &mut axis_expressions,
+                DomainAxisRole::X,
+                kind_node,
+                "angularAxis",
+            )?;
+            apply_domain_expression_overrides(
+                &mut axis_expressions,
+                DomainAxisRole::Y,
+                kind_node,
+                "radialAxis",
+            )?;
+            region.axis_expressions = axis_expressions;
+            let styles = parse_plot_trace_styles(kind_node, PlotKind::Polar)?;
+            let r_equations = primary_radial
+                .map(|axis| axis.equations.as_slice())
+                .unwrap_or(&[]);
+            let theta_equations = primary_angular
+                .map(|axis| axis.equations.as_slice())
+                .unwrap_or(&[]);
+            let trace_count = styles
+                .len()
+                .max(r_equations.len())
+                .max(theta_equations.len());
+            for index in 0..trace_count {
+                let style = styles
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| TraceStyleInfo::default_for(index));
+                let r_expr = r_equations.get(index).cloned().flatten();
+                let theta_source = theta_equations.get(index).cloned().flatten();
+                let theta_expr = theta_source.filter(|source| {
+                    let trimmed = source.trim();
+                    !trimmed.is_empty() && trimmed != "theta" && trimmed != "θ"
+                });
+                if r_expr.is_none() && theta_expr.is_none() {
+                    continue;
+                }
+                region.plot.traces.push(TraceSpec {
+                    name: style.name.clone(),
+                    x_expr: None,
+                    y_expr: None,
+                    r_expr,
+                    theta_expr,
+                    style: style.style,
+                    line_style: style.line_style,
+                    thickness: style.thickness,
+                    symbol: style.symbol,
+                    symbol_size: style.symbol_size,
+                    color: style.color.unwrap_or_else(|| PlotColor::palette(index)),
+                    x_axis: 0,
+                    y_axis: 0,
+                    parameter: None,
+                    domain: Default::default(),
+                    data_expr: None,
+                });
+            }
+            region.plot.gridlines = build_grid_spec(primary_angular, primary_radial);
+            region.plot.markers = combine_markers(primary_angular, primary_radial);
+            region.plot.background = background_for_type(background_type);
+            region.plot.legend = legend;
+            Ok(Some(region))
+        }
+        "contourPlot" | "plot3D" => {
+            let is_contour = local_name(kind_node) == "contourPlot";
+            let mut region = if is_contour {
+                PlotRegion::contour()
+            } else {
+                PlotRegion::plot3d()
+            };
+            region.show_axis_expressions = show_axis_expressions;
+            region.equal_scale = parse_bool_attr(kind_node, "equal-scale").unwrap_or(false);
+            region.plot.title = title.unwrap_or_default();
+            let mut axis_expressions = PlotAxisExpressions::default();
+            let x_axes = parse_xy_axes(kind_node, "xAxis", depth)?;
+            let y_axes = parse_xy_axes(kind_node, "yAxis", depth)?;
+            if !x_axes.is_empty() {
+                region.plot.x_axes = x_axes.iter().map(|axis| axis.spec.clone()).collect();
+            }
+            if !y_axes.is_empty() {
+                region.plot.y_axes = y_axes.iter().map(|axis| axis.spec.clone()).collect();
+            }
+            apply_domain_expression_overrides(
+                &mut axis_expressions,
+                DomainAxisRole::X,
+                kind_node,
+                "xAxis",
+            )?;
+            apply_domain_expression_overrides(
+                &mut axis_expressions,
+                DomainAxisRole::Y,
+                kind_node,
+                "yAxis",
+            )?;
+            region.axis_expressions = axis_expressions;
+            let styles = parse_plot_trace_styles(
+                kind_node,
+                if is_contour {
+                    PlotKind::Contour
                 } else {
-                    output.push_str(chunk);
-                }
-            }
-        } else if child.is_element() {
-            match local_name(child) {
-                "Run" => collect_run(child, output),
-                "LineBreak" => push_newline(output),
-                "Paragraph" | "Section" | "ListItem" | "TableCell" | "BlockUIContainer"
-                | "Figure" | "Floater" => {
-                    let start = output.len();
-                    collect_flow(child, output);
-                    if output.len() > start {
-                        push_newline(output);
+                    PlotKind::Plot3D
+                },
+            )?;
+            let mut equations = Vec::new();
+            if let Some(plot_equations) = find_child_local(kind_node, "plotEquations") {
+                for equation in plot_equations
+                    .children()
+                    .filter(|child| child.is_element() && local_name(*child) == "plotEquation")
+                {
+                    if let Some(math_node) = equation
+                        .children()
+                        .find(|child| child.is_element() && local_name(*child) == "math")
+                    {
+                        equations.push(parse_plot_math_source(math_node, depth)?);
                     }
                 }
-                _ => collect_flow(child, output),
             }
+            if is_contour {
+                if let Some(equation) = find_child_local(kind_node, "plotEquation")
+                    && let Some(math_node) = equation
+                        .children()
+                        .find(|child| child.is_element() && local_name(*child) == "math")
+                {
+                    equations.push(parse_plot_math_source(math_node, depth)?);
+                }
+                if let Some(contour_node) = find_child_local(kind_node, "contour")
+                    && let Some(contour) = region.plot.contour.as_mut()
+                {
+                    if let Some(label_attr) = attr_local(contour_node, "show-lables")
+                        .or_else(|| attr_local(contour_node, "show-labels"))
+                    {
+                        contour.show_labels = label_attr.eq_ignore_ascii_case("true");
+                    }
+                    if let Some(scheme) = attr_local(contour_node, "color-scheme") {
+                        contour.colormap = parse_plot_colormap_name(scheme);
+                    }
+                }
+            } else if let Some(camera) = find_child_local(kind_node, "CameraType") {
+                let camera = element_text(camera);
+                if camera.trim().eq_ignore_ascii_case("orthographic")
+                    && let Some(plot3d) = region.plot.plot3d.as_mut()
+                {
+                    plot3d.projection = mathcrab_plot::Projection::Orthographic;
+                }
+            }
+            let count = styles.len().max(equations.len());
+            for index in 0..count {
+                let style = styles
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| TraceStyleInfo::default_for(index));
+                let Some(Some(expression)) = equations.get(index).cloned() else {
+                    continue;
+                };
+                region.plot.traces.push(TraceSpec {
+                    name: style.name.clone(),
+                    x_expr: None,
+                    y_expr: None,
+                    r_expr: None,
+                    theta_expr: None,
+                    style: style.style,
+                    line_style: style.line_style,
+                    thickness: style.thickness,
+                    symbol: style.symbol,
+                    symbol_size: style.symbol_size,
+                    color: style.color.unwrap_or_else(|| PlotColor::palette(index)),
+                    x_axis: 0,
+                    y_axis: 0,
+                    parameter: None,
+                    domain: Default::default(),
+                    data_expr: Some(expression),
+                });
+            }
+            region.plot.gridlines = build_grid_spec(x_axes.first(), y_axes.first());
+            region.plot.markers = combine_markers(x_axes.first(), y_axes.first());
+            region.plot.background = background_for_type(background_type);
+            region.plot.legend = legend;
+            Ok(Some(region))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn apply_axis_expression_overrides(
+    _axis_expressions: &mut PlotAxisExpressions,
+    _role: DomainAxisRole,
+    _equations: &[Option<String>],
+) {
+}
+
+fn apply_domain_expression_overrides(
+    axis_expressions: &mut PlotAxisExpressions,
+    role: DomainAxisRole,
+    plot_kind_node: Node<'_, '_>,
+    axis_name: &str,
+) -> Result<(), McdxError> {
+    let Some(axes_node) = find_child_local(plot_kind_node, "axes") else {
+        return Ok(());
+    };
+    let Some(axis_node) = axes_node
+        .children()
+        .find(|child| child.is_element() && local_name(*child) == axis_name)
+    else {
+        return Ok(());
+    };
+    let Some(domain_node) = axis_node.children().find(|child| {
+        child.is_element()
+            && matches!(
+                local_name(*child),
+                "xyDomain" | "angularDomain" | "radialDomain" | "zDomain"
+            )
+    }) else {
+        return Ok(());
+    };
+    for (child_name, target) in match role {
+        DomainAxisRole::X => [
+            ("startValue", &mut axis_expressions.x_min),
+            ("endValue", &mut axis_expressions.x_max),
+            ("secondTickValue", &mut axis_expressions.x_tick_step),
+        ],
+        DomainAxisRole::Y => [
+            ("startValue", &mut axis_expressions.y_min),
+            ("endValue", &mut axis_expressions.y_max),
+            ("secondTickValue", &mut axis_expressions.y_tick_step),
+        ],
+    } {
+        let Some(value_node) = find_child_local(domain_node, child_name) else {
+            continue;
+        };
+        if let Some(source) = parse_plot_value_source(value_node, 1)?
+            && !is_numeric_literal_source(&source)
+        {
+            *target = Some(source);
+        }
+    }
+    Ok(())
+}
+
+fn parse_plot_value_source(
+    value_node: Node<'_, '_>,
+    depth: usize,
+) -> Result<Option<String>, McdxError> {
+    let Some(inner) = value_node.children().find(Node::is_element) else {
+        return Ok(None);
+    };
+    if local_name(inner) == "placeholder" {
+        return Ok(None);
+    }
+    let expr = parse_expr(inner, depth + 1)?;
+    Ok(Some(expr_to_source(&expr)))
+}
+
+fn is_numeric_literal_source(source: &str) -> bool {
+    source.trim().parse::<f64>().is_ok()
+}
+
+fn parse_xy_axes(
+    plot_kind_node: Node<'_, '_>,
+    axis_name: &str,
+    depth: usize,
+) -> Result<Vec<ParsedPlotAxis>, McdxError> {
+    let Some(axes_node) = find_child_local(plot_kind_node, "axes") else {
+        return Ok(Vec::new());
+    };
+    let mut axis_nodes: Vec<Node<'_, '_>> = axes_node
+        .children()
+        .filter(|child| child.is_element() && local_name(*child) == axis_name)
+        .collect();
+    axis_nodes.sort_by_key(|node| {
+        attr_local(*node, "rank")
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .unwrap_or(1)
+    });
+    let mut axes = Vec::new();
+    for node in axis_nodes {
+        axes.push(parse_plot_axis(node, depth)?);
+        if axes.len() >= crate::mcrab::MAX_PLOT_AXES {
+            break;
+        }
+    }
+    Ok(axes)
+}
+
+fn parse_plot_axis(node: Node<'_, '_>, depth: usize) -> Result<ParsedPlotAxis, McdxError> {
+    let mut spec = AxisSpec::new();
+    if let Some(axis_line) = find_child_local(node, "axisLine")
+        && let Some(position) = attr_local(axis_line, "position")
+    {
+        spec.axis_style = if position.trim().eq_ignore_ascii_case("origin") {
+            mathcrab_plot::AxisStyle::Crossed
+        } else {
+            mathcrab_plot::AxisStyle::Boxed
+        };
+    }
+    if let Some(axis_label) = find_child_local(node, "axisLabel") {
+        if let Some(title_node) = find_child_local(axis_label, "title") {
+            if let Some(text) = plot_title_text(title_node)? {
+                let text = text.trim();
+                if !text.is_empty() {
+                    spec.label = Some(text.to_string());
+                }
+            }
+        } else {
+            let text = element_text(axis_label);
+            let text = text.trim();
+            if !text.is_empty() {
+                spec.label = Some(text.to_string());
+            }
+        }
+    }
+    if let Some(domain_node) = node.children().find(|child| {
+        child.is_element()
+            && matches!(
+                local_name(*child),
+                "xyDomain" | "angularDomain" | "radialDomain" | "zDomain"
+            )
+    }) {
+        if let Some(scale) = attr_local(domain_node, "scale-type") {
+            spec.scale = if scale.trim().eq_ignore_ascii_case("logarithmic") {
+                AxisScale::Log10
+            } else {
+                AxisScale::Linear
+            };
+        }
+        for (child_name, slot) in [
+            ("startValue", 0u8),
+            ("endValue", 1u8),
+            ("secondTickValue", 2u8),
+        ] {
+            let Some(value_node) = find_child_local(domain_node, child_name) else {
+                continue;
+            };
+            if let Some(number) = parse_plot_numeric_value(value_node, depth)? {
+                match slot {
+                    0 => spec.min = Some(number),
+                    1 => spec.max = Some(number),
+                    _ => {
+                        if number > 0.0 {
+                            spec.tick_step = Some(number);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if spec.min.is_none()
+        && let Some(value) = parse_f64_attr(node, "start")
+    {
+        spec.min = Some(value);
+    }
+    if spec.max.is_none()
+        && let Some(value) = parse_f64_attr(node, "end")
+    {
+        spec.max = Some(value);
+    }
+    if spec.scale == AxisScale::Log10
+        && let Some(min) = spec.min
+        && min <= 0.0
+    {
+        spec.min = None;
+    }
+
+    let equations = parse_plot_equations(node, depth)?;
+    let mut grid_lines = None;
+    let mut grid_color = None;
+    if let Some(axis_grid) = find_child_local(node, "axisGrid")
+        && let Some(lines) = find_child_local(axis_grid, "gridLines")
+    {
+        grid_lines = parse_bool_attr(lines, "display");
+        grid_color = attr_local(lines, "color").and_then(parse_plot_color);
+    }
+    let mut markers = Vec::new();
+    if let Some(markers_node) = find_child_local(node, "markers") {
+        for marker_node in markers_node
+            .children()
+            .filter(|child| child.is_element() && local_name(*child) == "marker")
+        {
+            if parse_bool_attr(marker_node, "display") == Some(false) {
+                continue;
+            }
+            let value = parse_f64_attr(marker_node, "value").or_else(|| {
+                find_child_local(marker_node, "real")
+                    .and_then(|real| element_text(real).trim().parse::<f64>().ok())
+            });
+            let Some(value) = value.filter(|value| value.is_finite()) else {
+                continue;
+            };
+            let orientation = if local_name(node) == "xAxis" || local_name(node) == "angularAxis" {
+                MarkerOrientation::Vertical
+            } else {
+                MarkerOrientation::Horizontal
+            };
+            let color = attr_local(marker_node, "color")
+                .and_then(parse_plot_color)
+                .unwrap_or(PlotColor::DARK_GRAY);
+            let line_style = attr_local(marker_node, "line-style")
+                .map(parse_plot_line_style)
+                .unwrap_or(PlotLineStyle::Dashed);
+            let thickness = parse_f64_attr(marker_node, "line-weight")
+                .filter(|value| *value >= 0.25)
+                .unwrap_or(1.0);
+            let mut marker = if orientation == MarkerOrientation::Vertical {
+                MarkerSpec::vertical(value)
+            } else {
+                MarkerSpec::horizontal(value)
+            };
+            marker.color = color;
+            marker.line_style = line_style;
+            marker.thickness = thickness;
+            markers.push(marker);
+            if markers.len() >= crate::mcrab::MAX_PLOT_MARKERS {
+                break;
+            }
+        }
+    }
+    Ok(ParsedPlotAxis {
+        spec,
+        equations,
+        grid_lines,
+        grid_color,
+        markers,
+    })
+}
+
+fn parse_plot_numeric_value(
+    value_node: Node<'_, '_>,
+    depth: usize,
+) -> Result<Option<f64>, McdxError> {
+    let Some(inner) = value_node.children().find(Node::is_element) else {
+        return Ok(None);
+    };
+    if local_name(inner) == "placeholder" {
+        return Ok(None);
+    }
+    let expr = parse_expr(inner, depth + 1)?;
+    match expr {
+        Expr::Number(value) => Ok(Some(value)),
+        Expr::Neg(inner) => match *inner {
+            Expr::Number(value) => Ok(Some(-value)),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn parse_plot_equations(
+    axis_node: Node<'_, '_>,
+    depth: usize,
+) -> Result<Vec<Option<String>>, McdxError> {
+    let mut equations = Vec::new();
+    let Some(plot_equations) = find_child_local(axis_node, "plotEquations") else {
+        return Ok(equations);
+    };
+    for equation in plot_equations
+        .children()
+        .filter(|child| child.is_element() && local_name(*child) == "plotEquation")
+    {
+        let math_node = equation
+            .children()
+            .filter(Node::is_element)
+            .find(|child| local_name(*child) == "math");
+        match math_node {
+            Some(math_node) => equations.push(parse_plot_math_source(math_node, depth)?),
+            None => equations.push(None),
+        }
+    }
+    Ok(equations)
+}
+
+fn parse_plot_math_source(
+    math_node: Node<'_, '_>,
+    depth: usize,
+) -> Result<Option<String>, McdxError> {
+    let expression_node = math_node.children().filter(Node::is_element).find(|child| {
+        !matches!(
+            local_name(*child),
+            "resultFormat" | "formattingOverride" | "unitOverride" | "result"
+        )
+    });
+    let Some(expression_node) = expression_node else {
+        return Ok(None);
+    };
+    if local_name(expression_node) == "placeholder" {
+        return Ok(None);
+    }
+    let (statement, _) = parse_math_region(math_node)?;
+    let _ = depth;
+    Ok(statement_to_source(&statement))
+}
+
+fn statement_to_source(statement: &Statement) -> Option<String> {
+    match statement {
+        Statement::Evaluate(expr) => Some(expr_to_source(expr)),
+        Statement::Define { name, expr } => Some(format!("{name} := {}", expr_to_source(expr))),
+        Statement::GlobalDefine { name, expr } => {
+            Some(format!("{name} ≡ {}", expr_to_source(expr)))
+        }
+        Statement::DefineFunction { name, params, body } => Some(format!(
+            "{name}({}) := {}",
+            params.join(", "),
+            expr_to_source(body)
+        )),
+        Statement::SymbolicEval { expr, .. } => Some(expr_to_source(expr)),
+    }
+}
+
+fn expr_to_source(expr: &Expr) -> String {
+    fn wrapped(expr: &Expr) -> String {
+        format!("({})", expr_to_source(expr))
+    }
+    match expr {
+        Expr::Number(value) => {
+            if value.fract() == 0.0 && value.abs() < 1e15 {
+                format!("{}", *value as i64)
+            } else {
+                format!("{value}")
+            }
+        }
+        Expr::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
+        Expr::String(text) => format!("{text:?}"),
+        Expr::AffineQuantity { value, unit } => format!("{value} {unit}"),
+        Expr::Ident(name) => name.clone(),
+        Expr::Neg(inner) => format!("-{}", wrapped(inner)),
+        Expr::Not(inner) => format!("!{}", wrapped(inner)),
+        Expr::Call { name, args } => match name.as_str() {
+            "factorial" if args.len() == 1 => format!("{}(factorial)", wrapped(&args[0])),
+            "percent" if args.len() == 1 => format!("{}%", wrapped(&args[0])),
+            "conjugate" if args.len() == 1 => format!("conj{}", wrapped(&args[0])),
+            "transpose" if args.len() == 1 => format!("transpose{}", wrapped(&args[0])),
+            "det" if args.len() == 1 => format!("det{}", wrapped(&args[0])),
+            "vector_sum" if args.len() == 1 => format!("sum{}", wrapped(&args[0])),
+            "vectorize" if args.len() == 1 => format!("vectorize{}", wrapped(&args[0])),
+            "polar" if args.len() == 2 => {
+                format!(
+                    "({} ∠ {})",
+                    expr_to_source(&args[0]),
+                    expr_to_source(&args[1])
+                )
+            }
+            "cross" if args.len() == 2 => {
+                format!(
+                    "({} × {})",
+                    expr_to_source(&args[0]),
+                    expr_to_source(&args[1])
+                )
+            }
+            "inverse" if args.len() == 1 => format!("{}^-1", wrapped(&args[0])),
+            "matrow" | "matcol" | "xor" | "element_of" if args.len() == 2 => {
+                let op = match name.as_str() {
+                    "xor" => "⊕",
+                    "element_of" => "∈",
+                    _ => ",",
+                };
+                if op == "," {
+                    format!(
+                        "{}({}, {})",
+                        name,
+                        expr_to_source(&args[0]),
+                        expr_to_source(&args[1])
+                    )
+                } else {
+                    format!(
+                        "({} {op} {})",
+                        expr_to_source(&args[0]),
+                        expr_to_source(&args[1])
+                    )
+                }
+            }
+            _ => format!(
+                "{}({})",
+                name,
+                args.iter()
+                    .map(expr_to_source)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
+        Expr::Binary { op, lhs, rhs } => {
+            let symbol = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Pow => "^",
+            };
+            format!("({} {symbol} {})", expr_to_source(lhs), expr_to_source(rhs))
+        }
+        Expr::Compare { op, lhs, rhs } => {
+            let symbol = match op {
+                CompareOp::Eq => "==",
+                CompareOp::Ne => "!=",
+                CompareOp::Lt => "<",
+                CompareOp::Le => "<=",
+                CompareOp::Gt => ">",
+                CompareOp::Ge => ">=",
+            };
+            format!("({} {symbol} {})", expr_to_source(lhs), expr_to_source(rhs))
+        }
+        Expr::Logical { op, lhs, rhs } => {
+            let symbol = match op {
+                LogicalOp::And => "&&",
+                LogicalOp::Or => "||",
+            };
+            format!("({} {symbol} {})", expr_to_source(lhs), expr_to_source(rhs))
+        }
+        Expr::Vector(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(expr_to_source)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expr::Matrix { rows, cols, data } => {
+            let mut out = String::from("[");
+            for row in 0..*rows {
+                if row > 0 {
+                    out.push_str("; ");
+                }
+                for col in 0..*cols {
+                    if col > 0 {
+                        out.push_str(", ");
+                    }
+                    if let Some(cell) = data.get(row * *cols + col) {
+                        out.push_str(&expr_to_source(cell));
+                    }
+                }
+            }
+            out.push(']');
+            out
+        }
+        Expr::Range { start, next, end } => match next {
+            Some(next) => format!(
+                "{}, {} .. {}",
+                expr_to_source(start),
+                expr_to_source(next),
+                expr_to_source(end)
+            ),
+            None => format!("{} .. {}", expr_to_source(start), expr_to_source(end)),
+        },
+        Expr::Index { target, indices } => format!(
+            "{}[{}]",
+            expr_to_source(target),
+            indices
+                .iter()
+                .map(expr_to_source)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expr::Derivative { var, order, body } => match order {
+            Some(order) => format!(
+                "diff({}, {var}, {})",
+                expr_to_source(body),
+                expr_to_source(order)
+            ),
+            None => format!("diff({}, {var})", expr_to_source(body)),
+        },
+        Expr::PartialDerivative { var, order, body } => match order {
+            Some(order) => format!(
+                "pdiff({}, {var}, {})",
+                expr_to_source(body),
+                expr_to_source(order)
+            ),
+            None => format!("pdiff({}, {var})", expr_to_source(body)),
+        },
+        Expr::Integral {
+            var,
+            lower,
+            upper,
+            body,
+            algorithm,
+        } => {
+            let name = match algorithm {
+                IntegralAlgorithm::Romberg => "romberg",
+                _ => "int",
+            };
+            format!(
+                "{name}({}, {var}, {}, {})",
+                expr_to_source(body),
+                expr_to_source(lower),
+                expr_to_source(upper)
+            )
+        }
+        Expr::Summation { var, bounds, body } => match bounds {
+            IterationBounds::Bounds { lower, upper } => format!(
+                "sum({}, {var}, {}, {})",
+                expr_to_source(body),
+                expr_to_source(lower),
+                expr_to_source(upper)
+            ),
+            IterationBounds::Range(range) => format!(
+                "sum({}, {var} in {})",
+                expr_to_source(body),
+                expr_to_source(range)
+            ),
+        },
+        Expr::Product { var, bounds, body } => match bounds {
+            IterationBounds::Bounds { lower, upper } => format!(
+                "prod({}, {var}, {}, {})",
+                expr_to_source(body),
+                expr_to_source(lower),
+                expr_to_source(upper)
+            ),
+            IterationBounds::Range(range) => format!(
+                "prod({}, {var} in {})",
+                expr_to_source(body),
+                expr_to_source(range)
+            ),
+        },
+        Expr::Gradient { vars, body } => {
+            format!("grad({}, {})", expr_to_source(body), vars.join(", "))
+        }
+        Expr::Limit {
+            var,
+            target,
+            direction,
+            body,
+        } => {
+            let direction = match direction {
+                LimitDirection::TwoSided => "",
+                LimitDirection::Left => ", left",
+                LimitDirection::Right => ", right",
+            };
+            format!(
+                "lim({}, {var}, {}{direction})",
+                expr_to_source(body),
+                expr_to_source(target)
+            )
+        }
+        Expr::Program(_) => "0".to_string(),
+    }
+}
+
+fn parse_plot_title<R: Read + Seek>(
+    kind_node: Node<'_, '_>,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+    region_id: Option<&str>,
+    depth: usize,
+) -> Result<Option<String>, McdxError> {
+    if let Some(plot_title) = find_child_local(kind_node, "plotTitle") {
+        if let Some(title_node) = find_child_local(plot_title, "title") {
+            let document = parse_text_document_from_node(
+                title_node,
+                WORKSHEET_PART,
+                parts,
+                warnings,
+                region_id,
+                depth,
+            )?;
+            let text = document.document.plain_text();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        return Ok(None);
+    }
+    if let Some(title_node) = find_child_local(kind_node, "title")
+        && let Some(text) = plot_title_text(title_node)?
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn plot_title_text(title_node: Node<'_, '_>) -> Result<Option<String>, McdxError> {
+    let mut collector = XamlCollector::default();
+    let ctx = XamlContext::default();
+    let mut any = false;
+    for child in title_node.children() {
+        if !child.is_element() {
+            continue;
+        }
+        any = true;
+        let name = local_name(child);
+        if is_xaml_block_element(name) {
+            parse_xaml_block(child, &mut collector, &ctx, 0, "plot title")?;
+        } else if name == "FlowDocument" || name == "Run" {
+            parse_xaml_inline_element(child, &mut collector, &ctx, 0, "plot title")?;
+        }
+    }
+    if !any {
+        let text = element_text(title_node);
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(text));
+    }
+    collector.flush();
+    let document = collector.finish();
+    let text = document.document.plain_text();
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+
+#[derive(Clone)]
+struct TraceStyleInfo {
+    name: Option<String>,
+    style: TraceStyle,
+    line_style: PlotLineStyle,
+    thickness: f64,
+    symbol: SymbolKind,
+    symbol_size: f64,
+    color: Option<PlotColor>,
+}
+
+impl TraceStyleInfo {
+    fn default_for(index: usize) -> Self {
+        Self {
+            name: None,
+            style: TraceStyle::Lines,
+            line_style: PlotLineStyle::Solid,
+            thickness: 1.0,
+            symbol: SymbolKind::Circle,
+            symbol_size: 3.0,
+            color: Some(PlotColor::palette(index)),
         }
     }
 }
 
-fn push_newline(output: &mut String) {
-    if !output.is_empty() && !output.ends_with('\n') {
-        output.push('\n');
+fn parse_plot_trace_styles(
+    kind_node: Node<'_, '_>,
+    _kind: PlotKind,
+) -> Result<Vec<TraceStyleInfo>, McdxError> {
+    let mut styles = Vec::new();
+    let Some(traces_node) = find_child_local(kind_node, "traces") else {
+        return Ok(styles);
+    };
+    for trace in traces_node
+        .children()
+        .filter(|child| child.is_element() && matches!(local_name(*child), "trace" | "trace3D"))
+    {
+        let mut info = TraceStyleInfo::default_for(styles.len());
+        if let Some(style_node) = find_child_local(trace, "traceStyle") {
+            let style_text = element_text(style_node).trim().to_ascii_lowercase();
+            let symbol = attr_local(style_node, "symbol")
+                .map(parse_plot_symbol)
+                .unwrap_or(SymbolKind::Circle);
+            let has_symbol = attr_local(style_node, "symbol")
+                .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"));
+            info.style = match style_text.as_str() {
+                "columns" | "bars" | "boxes" => TraceStyle::Bar,
+                "stems" => TraceStyle::Stem,
+                "effects" => TraceStyle::Lines,
+                "lines" | "" => {
+                    if has_symbol {
+                        TraceStyle::LinesAndPoints
+                    } else {
+                        TraceStyle::Lines
+                    }
+                }
+                "curve" | "surface" | "waterfall" => TraceStyle::Lines,
+                _ => TraceStyle::Lines,
+            };
+            if has_symbol {
+                info.symbol = symbol;
+                if let Some(weight) = parse_f64_attr(style_node, "symbol-weight")
+                    && weight.is_finite()
+                    && weight > 0.0
+                {
+                    info.symbol_size = weight.clamp(0.5, 9.0) * 2.0;
+                }
+            } else if info.style == TraceStyle::Points {
+                info.symbol = symbol;
+            }
+            info.line_style = attr_local(style_node, "line-style")
+                .map(parse_plot_line_style)
+                .unwrap_or(PlotLineStyle::Solid);
+            info.thickness = parse_f64_attr(style_node, "line-weight")
+                .filter(|value| (0.25..=9.0).contains(value))
+                .unwrap_or(1.0);
+            info.color = attr_local(style_node, "color").and_then(parse_plot_color);
+            if let Some(text) = attr_local(style_node, "SurfaceFill").and_then(parse_plot_color) {
+                info.color.get_or_insert(text);
+            }
+        }
+        if let Some(label) = find_child_local(trace, "traceLabel") {
+            let text = element_text(label).trim().to_string();
+            if !text.is_empty() {
+                info.name = Some(text);
+            }
+        }
+        styles.push(info);
+        if styles.len() >= crate::mcrab::MAX_PLOT_TRACES {
+            break;
+        }
     }
+    Ok(styles)
+}
+
+fn parse_plot_colormap_name(raw: &str) -> mathcrab_plot::ColorMap {
+    use mathcrab_plot::ColorMap;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "grayscale" | "greyscale" | "gray" | "grey" => ColorMap::Grayscale,
+        "gamma" | "gammacolormap" => ColorMap::Gamma,
+        "topographical" | "topographic" => ColorMap::Topographical,
+        "blue" | "blues" => ColorMap::Blue,
+        "red" => ColorMap::Red,
+        "green" => ColorMap::Green,
+        "none" => ColorMap::None,
+        _ => ColorMap::Rainbow,
+    }
+}
+
+fn parse_plot_color(raw: &str) -> Option<PlotColor> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#')?;
+    let parse_pair = |text: &str| u8::from_str_radix(text, 16).ok();
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some(PlotColor::rgb(r, g, b))
+        }
+        6 => Some(PlotColor::rgb(
+            parse_pair(&hex[0..2])?,
+            parse_pair(&hex[2..4])?,
+            parse_pair(&hex[4..6])?,
+        )),
+        8 => Some(PlotColor::rgba(
+            parse_pair(&hex[2..4])?,
+            parse_pair(&hex[4..6])?,
+            parse_pair(&hex[6..8])?,
+            parse_pair(&hex[0..2])?,
+        )),
+        _ => None,
+    }
+}
+
+fn parse_plot_line_style(raw: &str) -> PlotLineStyle {
+    let normalized: String = raw
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
+        .flat_map(char::to_lowercase)
+        .collect();
+    if normalized.contains("dashdot") {
+        PlotLineStyle::DashDot
+    } else if normalized.contains("dash") {
+        PlotLineStyle::Dashed
+    } else if normalized.contains("dot") || normalized.contains("dotted") {
+        PlotLineStyle::Dotted
+    } else {
+        PlotLineStyle::Solid
+    }
+}
+
+fn parse_plot_symbol(raw: &str) -> SymbolKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x" => SymbolKind::Cross,
+        "plus" => SymbolKind::Plus,
+        "rectangle" | "filledrectangle" | "box" => SymbolKind::Square,
+        "rhombus" | "filledrhombus" => SymbolKind::Diamond,
+        "triangle" | "filledtriangle" => SymbolKind::Triangle,
+        _ => SymbolKind::Circle,
+    }
+}
+
+fn build_grid_spec(x_axis: Option<&ParsedPlotAxis>, y_axis: Option<&ParsedPlotAxis>) -> GridSpec {
+    let defaults = GridSpec::default();
+    let color = x_axis
+        .and_then(|axis| axis.grid_color)
+        .or_else(|| y_axis.and_then(|axis| axis.grid_color))
+        .unwrap_or(defaults.color);
+    GridSpec {
+        x: x_axis.and_then(|axis| axis.grid_lines).unwrap_or(true),
+        y: y_axis.and_then(|axis| axis.grid_lines).unwrap_or(true),
+        color,
+        ..defaults
+    }
+}
+
+fn combine_markers(
+    x_axis: Option<&ParsedPlotAxis>,
+    y_axis: Option<&ParsedPlotAxis>,
+) -> Vec<MarkerSpec> {
+    let mut markers = Vec::new();
+    if let Some(axis) = x_axis {
+        markers.extend(axis.markers.iter().cloned());
+    }
+    if let Some(axis) = y_axis {
+        markers.extend(axis.markers.iter().cloned());
+    }
+    markers.truncate(crate::mcrab::MAX_PLOT_MARKERS);
+    markers
+}
+
+fn background_for_type(background_type: &str) -> BackgroundSpec {
+    let color = match background_type.trim().to_ascii_lowercase().as_str() {
+        "white" => PlotColor::WHITE,
+        "transparent" => PlotColor::WHITE,
+        "paper" | "" => PlotColor::rgb(246, 250, 246),
+        _ => PlotColor::WHITE,
+    };
+    BackgroundSpec { color }
+}
+
+fn parse_plot_legend(kind_node: Node<'_, '_>) -> LegendSpec {
+    let mut legend = LegendSpec::default();
+    let Some(legend_node) = find_child_local(kind_node, "legend") else {
+        return legend;
+    };
+    legend.visible = parse_bool_attr(legend_node, "display").unwrap_or(false);
+    if let Some(position) = attr_local(legend_node, "position") {
+        legend.position = match position.trim().to_ascii_lowercase().as_str() {
+            "top-left" => LegendPosition::TopLeft,
+            "top-right" => LegendPosition::TopRight,
+            "bottom-left" | "below" => LegendPosition::BottomLeft,
+            "bottom-right" => LegendPosition::BottomRight,
+            _ => LegendPosition::TopRight,
+        };
+    }
+    legend
 }

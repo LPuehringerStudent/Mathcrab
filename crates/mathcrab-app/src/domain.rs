@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 use mathcrab_core::{EvalError, Expr, FormatOptions, Statement, Value};
 use mathcrab_document::{
-    McrabError, Page, PageViewMode, PlotRegion, Position, Region, RegionKind, ResultFormat,
-    RichTextDocument, Worksheet, read_mcrab_path,
+    McdxError, McdxWarning, McrabError, Page, PageViewMode, PlotRegion, Position, Region,
+    RegionKind, ResultFormat, RichTextDocument, Worksheet, read_mcdx_path_with_report,
+    read_mcrab_path,
 };
 use mathcrab_plot::PlotKind;
 use mathcrab_render::{
@@ -77,36 +78,48 @@ pub const DEFAULT_TEXT_WIDTH: f32 = 360.0;
 /// (0.2 in = 14.4 pt).
 pub const PAGE_GAP: f32 = 14.4;
 
-/// Error loading a `.mcrab` document, retaining the attempted path.
+/// Error loading a `.mcrab` or `.mcdx` document, retaining the attempted path.
 #[derive(Debug)]
 pub struct DocumentError {
     /// Path that was opened.
     pub path: PathBuf,
-    /// Underlying document format or I/O error.
+    /// Underlying `.mcrab` format or I/O error.
     pub source: McrabError,
+    /// Underlying `.mcdx` import error when the opened file was an `.mcdx`.
+    pub import: Option<Box<McdxError>>,
 }
 
 impl fmt::Display for DocumentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.path.display(), self.source)
+        if let Some(import) = &self.import {
+            write!(f, "{}: mcdx import failed: {import}", self.path.display())
+        } else {
+            write!(f, "{}: {}", self.path.display(), self.source)
+        }
     }
 }
 
 impl std::error::Error for DocumentError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
+        if let Some(import) = &self.import {
+            Some(import)
+        } else {
+            Some(&self.source)
+        }
     }
 }
 
 /// An open worksheet document and its transient edit metadata.
 #[derive(Debug, Clone)]
 pub struct Document {
-    /// Source path, or `None` for a new unsaved document.
+    /// Source path, or `None` for a new unsaved document or imported `.mcdx`.
     pub path: Option<PathBuf>,
     /// Persistent worksheet model.
     pub worksheet: Worksheet,
     /// Whether the document has unsaved changes.
     pub dirty: bool,
+    /// Non-fatal conversion warnings produced while importing `.mcdx`.
+    pub warnings: Vec<McdxWarning>,
 }
 
 impl Document {
@@ -116,6 +129,7 @@ impl Document {
             path: None,
             worksheet: Worksheet::new("Untitled"),
             dirty: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -125,7 +139,13 @@ impl Document {
             path: None,
             worksheet,
             dirty: false,
+            warnings: Vec::new(),
         }
+    }
+
+    /// Non-fatal conversion warnings from the source `.mcdx`, if any.
+    pub fn warnings(&self) -> &[McdxWarning] {
+        &self.warnings
     }
 
     /// Display name for the document: file name, title, or `Untitled`.
@@ -158,21 +178,52 @@ impl Document {
     }
 }
 
-/// Load and validate a `.mcrab` file into a clean [`Document`].
+/// Load and validate a `.mcrab` or `.mcdx` file into a clean [`Document`].
 ///
-/// Missing, unreadable and malformed files return a [`DocumentError`] with no
-/// partially populated document.
+/// `.mcdx` files are imported as unsaved documents (`path = None`) carrying any
+/// non-fatal conversion warnings. Missing, unreadable and malformed files
+/// return a [`DocumentError`] with no partially populated document.
 pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> {
     let path = path.as_ref();
+    let is_mcdx = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mcdx"));
+    if is_mcdx {
+        return match read_mcdx_path_with_report(path) {
+            Ok(report) => {
+                let mut worksheet = report.worksheet;
+                if worksheet.title.trim().is_empty()
+                    && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+                    && !stem.is_empty()
+                {
+                    worksheet.title = stem.to_string();
+                }
+                Ok(Document {
+                    path: None,
+                    worksheet,
+                    dirty: false,
+                    warnings: report.warnings,
+                })
+            }
+            Err(error) => Err(DocumentError {
+                path: path.to_path_buf(),
+                source: McrabError::InvalidJson(format!("mcdx import failed: {error}")),
+                import: Some(Box::new(error)),
+            }),
+        };
+    }
     match read_mcrab_path(path) {
         Ok(worksheet) => Ok(Document {
             path: Some(path.to_path_buf()),
             worksheet,
             dirty: false,
+            warnings: Vec::new(),
         }),
         Err(source) => Err(DocumentError {
             path: path.to_path_buf(),
             source,
+            import: None,
         }),
     }
 }

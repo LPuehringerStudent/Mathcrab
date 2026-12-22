@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Direct `.mcdx` open in the desktop app (`File → Open`, CLI argument and
+  drag-and-drop) as an unsaved worksheet with a non-blocking conversion-warning
+  banner, full `math50`/`worksheet50` import coverage (calculus, programming,
+  symbolic keywords, matrices, units, solver nodes, rich text with inline math,
+  XY/polar/contour/3D plots, areas, images, input tables, solve blocks,
+  includes, headers/footers and calculation/presentation settings), and
+  self-contained HTML5/MathML/SVG and RTF 1 export through `File → Export` and
+  `mathcrab convert`.
 - Single-surface 2D structural math editor (`StructEditor`) replacing linear text boxes
   in math regions, with Mathcad-style keyboard shortcuts (`:` define, `=` evaluate, `/`
   stacked fraction, `^` superscript power, `\` square root, `Ctrl+\` nth root, `Ctrl+G`
@@ -140,6 +148,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Calculation preserves current results, disabled area children remain visible
   (dimmed), area children can be edited/saved, image resize preserves aspect ratio
   on vertical drags, and header/footer paths handle both POSIX and Windows paths.
+- `.mcdx` import and HTML/RTF export parity fixes: imported `left`/`top`
+  coordinates are mapped from body-relative DIPs to page-local points with
+  worksheet margins and continuous multi-page `top` values; borrowed page
+  margins (`margin-type`, `page-margin`) participate in layout and export;
+  WPF `FontSize` DIPs convert to points and inherit from `FlowDocument`/
+  `Section`; rich-text placeholders and `text-caret-position` symbol offsets
+  replace the one-space placeholder run; `fieldText` templates are decomposed
+  while ignoring cached rendered values; compound unit names (`km/h`,
+  `ft·lbf`) import with warnings and still serialize; text/rich-text wrapping
+  prefers word boundaries; HTML MathML parenthesizes precedence, renders
+  second derivatives and matrix transpose/inverse as valid MathML, and lays
+  out area/solve-block children in flow; RTF uses valid header/footer groups,
+  context fields and balanced groups; HTML/RTF export evaluates with worksheet
+  `ORIGIN`/`TOL`/`CTOL`/`rand_seed`; and GUI PDF export no longer offsets
+  page-local regions by margins a second time.
 
 ## [0.1.0] - 2026-12-21
 
