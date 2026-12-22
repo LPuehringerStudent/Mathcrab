@@ -262,16 +262,16 @@ fn flattens_nested_regions_in_text_recursively() {
 fn unsupported_math_elements_return_explicit_error() {
     let cases = [
         (
-            r#"<region region-id="0"><math><ml:matrix><ml:real>1</ml:real></ml:matrix></math></region>"#,
-            "matrix",
+            r#"<region region-id="0"><math><ml:placeholder/></math></region>"#,
+            "placeholder",
         ),
         (
-            r#"<region region-id="0"><math><ml:symEval><ml:id>x</ml:id></ml:symEval></math></region>"#,
-            "symEval",
+            r#"<region region-id="0"><math><ml:chem><ml:real>1</ml:real></ml:chem></math></region>"#,
+            "chem",
         ),
         (
-            r#"<region region-id="0"><math><ml:apply><ml:factorial/><ml:real>3</ml:real></ml:apply></math></region>"#,
-            "factorial",
+            r#"<region region-id="0"><math><ml:apply><ml:unknownOp/><ml:real>3</ml:real></ml:apply></math></region>"#,
+            "unknownOp",
         ),
     ];
 

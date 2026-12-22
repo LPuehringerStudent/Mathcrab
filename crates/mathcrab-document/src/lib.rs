@@ -11,12 +11,18 @@ use std::collections::BTreeMap;
 use mathcrab_core::Statement;
 use mathcrab_plot::{AxisSpec, Plot, PlotKind};
 
+pub mod export;
 pub mod mcdx;
 pub mod mcrab;
 pub mod richtext;
 pub mod settings;
 
-pub use mcdx::{McdxError, read_mcdx_bytes, read_mcdx_path, read_mcdx_reader};
+pub use export::{worksheet_to_html, worksheet_to_rtf};
+pub use mcdx::{
+    ImportReport, McdxError, McdxWarning, McdxWarningKind, import_mcdx_bytes, import_mcdx_path,
+    read_mcdx_bytes, read_mcdx_bytes_with_report, read_mcdx_path, read_mcdx_path_with_report,
+    read_mcdx_reader, read_mcdx_reader_with_report,
+};
 pub use mcrab::{
     FORMAT_NAME, FORMAT_VERSION, MAX_AST_DEPTH, MAX_CONTAINER_CHILDREN, MAX_CONTAINER_DEPTH,
     MAX_FILE_BYTES, MAX_HEADER_FOOTER_ITEMS, MAX_HEADER_FOOTER_TEXT_BYTES, MAX_IMAGE_BYTES,

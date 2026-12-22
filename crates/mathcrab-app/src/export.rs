@@ -50,6 +50,18 @@ use mathcrab_plot::{
 };
 use mathcrab_render::LayoutStyle;
 
+pub use mathcrab_document::export::{worksheet_to_html, worksheet_to_rtf};
+
+/// Render a worksheet as a self-contained HTML document.
+pub fn export_worksheet_html(worksheet: &Worksheet) -> String {
+    worksheet_to_html(worksheet)
+}
+
+/// Render a worksheet as an RTF 1 document.
+pub fn export_worksheet_rtf(worksheet: &Worksheet) -> String {
+    worksheet_to_rtf(worksheet)
+}
+
 use crate::document_io::write_bytes_atomic;
 use crate::page_setup::PageSetup;
 

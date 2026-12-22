@@ -12,7 +12,8 @@ use mathcrab_core::{
     EvalError, Expr, FormatOptions, Statement, Value, format_value, format_value_in_unit,
 };
 use mathcrab_document::{
-    McrabError, Page, PlotRegion, Position, RegionKind, Worksheet, read_mcrab_path,
+    McrabError, McdxError, McdxWarning, Page, PlotRegion, Position, RegionKind, Worksheet,
+    read_mcdx_path_with_report, read_mcrab_path,
 };
 use mathcrab_plot::PlotKind;
 use mathcrab_render::{LayoutBox, LayoutStyle, layout, to_text};
@@ -59,36 +60,48 @@ pub const DEFAULT_TEXT_WIDTH: f32 = 360.0;
 /// (0.2 in = 14.4 pt).
 pub const PAGE_GAP: f32 = 14.4;
 
-/// Error loading a `.mcrab` document, retaining the attempted path.
+/// Error loading a `.mcrab` or `.mcdx` document, retaining the attempted path.
 #[derive(Debug)]
 pub struct DocumentError {
     /// Path that was opened.
     pub path: PathBuf,
-    /// Underlying document format or I/O error.
+    /// Underlying `.mcrab` format or I/O error.
     pub source: McrabError,
+    /// Underlying `.mcdx` import error when the opened file was an `.mcdx`.
+    pub import: Option<McdxError>,
 }
 
 impl fmt::Display for DocumentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.path.display(), self.source)
+        if let Some(import) = &self.import {
+            write!(f, "{}: mcdx import failed: {import}", self.path.display())
+        } else {
+            write!(f, "{}: {}", self.path.display(), self.source)
+        }
     }
 }
 
 impl std::error::Error for DocumentError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
+        if let Some(import) = &self.import {
+            Some(import)
+        } else {
+            Some(&self.source)
+        }
     }
 }
 
 /// An open worksheet document and its transient edit metadata.
 #[derive(Debug, Clone)]
 pub struct Document {
-    /// Source path, or `None` for a new unsaved document.
+    /// Source path, or `None` for a new unsaved document or imported `.mcdx`.
     pub path: Option<PathBuf>,
     /// Persistent worksheet model.
     pub worksheet: Worksheet,
     /// Whether the document has unsaved changes.
     pub dirty: bool,
+    /// Non-fatal conversion warnings produced while importing `.mcdx`.
+    pub warnings: Vec<McdxWarning>,
 }
 
 impl Document {
@@ -98,6 +111,7 @@ impl Document {
             path: None,
             worksheet: Worksheet::new("Untitled"),
             dirty: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -107,7 +121,13 @@ impl Document {
             path: None,
             worksheet,
             dirty: false,
+            warnings: Vec::new(),
         }
+    }
+
+    /// Non-fatal conversion warnings from the source `.mcdx`, if any.
+    pub fn warnings(&self) -> &[McdxWarning] {
+        &self.warnings
     }
 
     /// Display name for the document: file name, title, or `Untitled`.
@@ -146,15 +166,45 @@ impl Document {
 /// partially populated document.
 pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> {
     let path = path.as_ref();
+    let is_mcdx = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mcdx"));
+    if is_mcdx {
+        return match read_mcdx_path_with_report(path) {
+            Ok(report) => {
+                let mut worksheet = report.worksheet;
+                if worksheet.title.trim().is_empty()
+                    && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+                    && !stem.is_empty()
+                {
+                    worksheet.title = stem.to_string();
+                }
+                Ok(Document {
+                    path: None,
+                    worksheet,
+                    dirty: false,
+                    warnings: report.warnings,
+                })
+            }
+            Err(error) => Err(DocumentError {
+                path: path.to_path_buf(),
+                source: McrabError::InvalidJson(format!("mcdx import failed: {error}")),
+                import: Some(error),
+            }),
+        };
+    }
     match read_mcrab_path(path) {
         Ok(worksheet) => Ok(Document {
             path: Some(path.to_path_buf()),
             worksheet,
             dirty: false,
+            warnings: Vec::new(),
         }),
         Err(source) => Err(DocumentError {
             path: path.to_path_buf(),
             source,
+            import: None,
         }),
     }
 }
@@ -1100,6 +1150,38 @@ pub fn evaluate_worksheet_with_options(
                     },
                 });
             }
+            RegionKind::RichText(document) => {
+                let editing = false;
+                let display_text =
+                    rich_text_display_text(document, evaluations, opts);
+                let width = text_region_width(worksheet, region.id, page, region.pos);
+                let explicit = worksheet.region_size(region.id);
+                let content_width = explicit.map_or(width, |size| {
+                    let explicit_width = finite_positive(size.width);
+                    if explicit_width > 0.0 {
+                        explicit_width
+                    } else {
+                        width
+                    }
+                });
+                let lines = wrapped_line_count(&display_text, content_width, TEXT_FONT_SIZE);
+                let content_height = lines as f32 * TEXT_LINE_HEIGHT;
+                let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
+                let bounds = Size {
+                    width: (width + 2.0 * REGION_PADDING).max(24.0),
+                    height: (content_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
+                };
+                displays.push(RegionDisplay {
+                    id: region.id,
+                    page,
+                    pos: region.pos,
+                    bounds,
+                    kind: RegionDisplayKind::Text {
+                        text: display_text,
+                        editing,
+                    },
+                });
+            }
             RegionKind::Plot(plot) => {
                 let (default_width, default_height) = default_plot_size(plot.plot.kind);
                 let explicit = worksheet.region_size(region.id);
@@ -1132,6 +1214,42 @@ pub fn evaluate_worksheet_with_options(
         }
     }
     displays
+}
+
+fn rich_text_display_text(
+    document: &mathcrab_document::RichTextDocument,
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
+    opts: &FormatOptions,
+) -> String {
+    let mut out = String::new();
+    for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
+        if paragraph_index > 0 {
+            out.push('\n');
+        }
+        for inline in &paragraph.inlines {
+            match inline {
+                mathcrab_document::InlineNode::Run { text, .. } => out.push_str(text),
+                mathcrab_document::InlineNode::Hyperlink { runs, .. } => {
+                    for run in runs {
+                        out.push_str(&run.text);
+                    }
+                }
+                mathcrab_document::InlineNode::EmbeddedMath { id, statement } => {
+                    out.push_str(&to_text(statement));
+                    if matches!(statement, Statement::Evaluate(_))
+                        && let Some(result) = evaluations
+                            .get(id)
+                            .and_then(|evaluation| evaluation.result.as_ref())
+                        && let Ok(value) = result
+                    {
+                        out.push_str(" = ");
+                        out.push_str(&format_value(value, opts));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Snapshot the worksheet environment visible to each plot region in reading

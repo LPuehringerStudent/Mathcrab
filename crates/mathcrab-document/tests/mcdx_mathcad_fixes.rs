@@ -458,12 +458,16 @@ fn unknown_units_and_malformed_supported_shapes_are_reported() {
         other => panic!("expected depth rejection for 257 parens, got {other:?}"),
     }
 
-    // globalDefine is not silently reinterpreted as an ordinary define.
+    // globalDefine maps to Statement::GlobalDefine, not an ordinary define.
     let global = worksheet_xml(
         r#"<region><math><ml:globalDefine><ml:id>x</ml:id><ml:real>1</ml:real></ml:globalDefine></math></region>"#,
     );
-    match read_mcdx_bytes(&mcdx_with_xml(&global)).unwrap_err() {
-        McdxError::Unsupported { element } => assert_eq!(element, "globalDefine"),
-        other => panic!("expected Unsupported(globalDefine), got {other:?}"),
-    }
+    let ws = read_mcdx_bytes(&mcdx_with_xml(&global)).expect("globalDefine should import");
+    assert_eq!(
+        ws.regions()[0].kind,
+        RegionKind::Math(Statement::GlobalDefine {
+            name: "x".into(),
+            expr: Expr::Number(1.0),
+        })
+    );
 }
