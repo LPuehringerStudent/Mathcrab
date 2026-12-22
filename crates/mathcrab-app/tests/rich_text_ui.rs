@@ -616,7 +616,8 @@ fn hyperlink_dialog_find_replace_panel_and_replace_all_undo() {
         dialog_inputs[0].type_text("https://mathcrab.example/start");
     }
     harness.run();
-    harness.get_by_label("Insert").click();
+    // Enter in the address field submits the Hyperlink dialog.
+    harness.key_press(egui::Key::Enter);
     harness.run();
     let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
         panic!("rich text display");
