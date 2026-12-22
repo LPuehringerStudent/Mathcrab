@@ -618,6 +618,50 @@ fn symbolic_evaluation_renders_keyword_stack_arrow_and_optional_result() {
 }
 
 #[test]
+fn symbolic_to_text_emits_arrow_separated_keyword_stacks() {
+    let statement = Statement::SymbolicEval {
+        expr: bin(BinOp::Pow, bin(BinOp::Add, id("x"), num(1.0)), num(3.0)),
+        keywords: vec![
+            SymbolicKeyword {
+                name: "expand".into(),
+                arguments: vec![],
+            },
+            SymbolicKeyword {
+                name: "factor".into(),
+                arguments: vec![id("x")],
+            },
+        ],
+        hide_lhs: true,
+        hide_keywords: true,
+    };
+    let text = mathcrab_render::to_text(&statement);
+    assert_eq!(
+        text,
+        "((x + 1)^3) -> expand -> factor(x) hide_lhs hide_keywords"
+    );
+}
+
+#[test]
+fn deep_bounded_layout_and_to_text_fit_in_one_megabyte_debug_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let mut expr = num(1.0);
+            for _ in 0..(mathcrab_render::MAX_LAYOUT_DEPTH + 64) {
+                expr = bin(BinOp::Add, expr, num(1.0));
+            }
+            let laid = layout_rich(&expr, &LayoutStyle::default());
+            let metrics = laid.metrics();
+            assert!(metrics.width.0.is_finite() && metrics.width.0 >= 0.0);
+            assert!(metrics.height.0.is_finite() && metrics.height.0 >= 0.0);
+            let text = mathcrab_render::to_text(&expr);
+            assert!(!text.is_empty());
+        })
+        .expect("spawn deep-layout regression worker");
+    handle.join().expect("deep layout must not overflow stack");
+}
+
+#[test]
 fn bracketed_matrices_stretch_brackets_to_full_matrix_height() {
     let style = LayoutStyle::new(12.0);
     let shaper = DeterministicShaper::default();

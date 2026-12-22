@@ -171,3 +171,22 @@ fn calculus_and_program_worksheets_run_and_check_cleanly() {
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
     assert!(stdout(&out).contains("\"ok\":true"));
 }
+
+#[test]
+fn symbolic_assume_comparisons_and_modifiers_run_cleanly() {
+    let out = mathcrab(&["-e", "sqrt(x^2) -> assume(x > 0) -> simplify"]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        line_output("sqrt(x^2) -> assume(x > 0) -> simplify", "x")
+    );
+    assert_eq!(stderr(&out), "");
+
+    let out = mathcrab(&["-e", "sqrt(x^2) -> simplify, max"]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        line_output("sqrt(x^2) -> simplify, max", "abs(x)")
+    );
+    assert_eq!(stderr(&out), "");
+}
