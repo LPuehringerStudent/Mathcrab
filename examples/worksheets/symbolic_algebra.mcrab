@@ -1,0 +1,975 @@
+{
+  "format": "mathcrab.worksheet",
+  "version": 0,
+  "title": "Symbolic Algebra & Matrix Eigenanalysis",
+  "pages": [
+    {
+      "width": 612.0,
+      "height": 792.0
+    }
+  ],
+  "regions": [
+    {
+      "id": 0,
+      "page": 0,
+      "position": {
+        "x": 48.0,
+        "y": 52.0
+      },
+      "size": {
+        "width": 516.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "title"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Symbolic Algebra & Matrix Eigenanalysis"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Mathcad symbolic evaluation stacks commands over the right arrow →. The transformations below exercise the algebraic keyword set supported by the symbolic engine, followed by numeric matrix eigenvalues, eigenvectors, determinant and inverse."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 1,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 138.0
+      },
+      "size": {
+        "width": 280.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "1 · Symbolic keyword stack"
+              }
+            ]
+          },
+          {
+            "style": {
+              "list_kind": "bullet"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "expand, factor, simplify, collect, substitute, parfrac, float, explicit, assume and combine."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 198.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "pow",
+          "lhs": {
+            "kind": "binary",
+            "op": "add",
+            "lhs": {
+              "kind": "ident",
+              "name": "x"
+            },
+            "rhs": {
+              "kind": "number",
+              "value": 1.0
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 3.0
+          }
+        },
+        "keywords": [
+          {
+            "name": "expand",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 234.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "binary",
+            "op": "sub",
+            "lhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "x"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 3.0
+              }
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "number",
+                "value": 3.0
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "pow",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "x"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 2.0
+                }
+              }
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 2.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "x"
+            }
+          }
+        },
+        "keywords": [
+          {
+            "name": "factor",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 270.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "binary",
+            "op": "add",
+            "lhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "x"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 2.0
+              }
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "number",
+                "value": 2.0
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "x"
+              }
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 1.0
+          }
+        },
+        "keywords": [
+          {
+            "name": "simplify",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 306.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "binary",
+            "op": "pow",
+            "lhs": {
+              "kind": "ident",
+              "name": "x"
+            },
+            "rhs": {
+              "kind": "number",
+              "value": 2.0
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 3.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "x"
+            }
+          }
+        },
+        "keywords": [
+          {
+            "name": "collect",
+            "arguments": [
+              {
+                "kind": "ident",
+                "name": "x"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 6,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 342.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "binary",
+            "op": "pow",
+            "lhs": {
+              "kind": "ident",
+              "name": "x"
+            },
+            "rhs": {
+              "kind": "number",
+              "value": 2.0
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 1.0
+          }
+        },
+        "keywords": [
+          {
+            "name": "substitute",
+            "arguments": [
+              {
+                "kind": "compare",
+                "op": "eq",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "x"
+                },
+                "rhs": {
+                  "kind": "binary",
+                  "op": "add",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "y"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 1.0
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 378.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "number",
+            "value": 1.0
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "sub",
+            "lhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "x"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 2.0
+              }
+            },
+            "rhs": {
+              "kind": "number",
+              "value": 1.0
+            }
+          }
+        },
+        "keywords": [
+          {
+            "name": "parfrac",
+            "arguments": [
+              {
+                "kind": "ident",
+                "name": "x"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 8,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 427.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "ident",
+          "name": "pi"
+        },
+        "keywords": [
+          {
+            "name": "float",
+            "arguments": [
+              {
+                "kind": "number",
+                "value": 6.0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 9,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 463.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "a",
+        "expr": {
+          "kind": "number",
+          "value": 2.0
+        }
+      }
+    },
+    {
+      "id": 10,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 489.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "binary",
+            "op": "pow",
+            "lhs": {
+              "kind": "ident",
+              "name": "a"
+            },
+            "rhs": {
+              "kind": "number",
+              "value": 2.0
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 3.0
+          }
+        },
+        "keywords": [
+          {
+            "name": "explicit",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 11,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 525.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "call",
+          "name": "sqrt",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "x"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 2.0
+              }
+            }
+          ]
+        },
+        "keywords": [
+          {
+            "name": "assume",
+            "arguments": [
+              {
+                "kind": "compare",
+                "op": "gt",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "x"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 0.0
+                }
+              }
+            ]
+          },
+          {
+            "name": "simplify",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 12,
+      "page": 0,
+      "position": {
+        "x": 40.0,
+        "y": 570.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "call",
+            "name": "ln",
+            "args": [
+              {
+                "kind": "ident",
+                "name": "x"
+              }
+            ]
+          },
+          "rhs": {
+            "kind": "call",
+            "name": "ln",
+            "args": [
+              {
+                "kind": "ident",
+                "name": "y"
+              }
+            ]
+          }
+        },
+        "keywords": [
+          {
+            "name": "combine",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 13,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 138.0
+      },
+      "size": {
+        "width": 210.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "2 · Matrix eigenanalysis"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 14,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 176.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "A",
+        "expr": {
+          "kind": "matrix",
+          "rows": 2,
+          "cols": 2,
+          "data": [
+            {
+              "kind": "number",
+              "value": 4.0
+            },
+            {
+              "kind": "number",
+              "value": 1.0
+            },
+            {
+              "kind": "number",
+              "value": 2.0
+            },
+            {
+              "kind": "number",
+              "value": 3.0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 15,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 224.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "lambda",
+        "expr": {
+          "kind": "call",
+          "name": "eigenvals",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "A"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 16,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 256.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "V",
+        "expr": {
+          "kind": "call",
+          "name": "eigenvecs",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "A"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 17,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 288.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "det_A",
+        "expr": {
+          "kind": "call",
+          "name": "det",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "A"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 18,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 320.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "inv_A",
+        "expr": {
+          "kind": "call",
+          "name": "inverse",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "A"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 19,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 352.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "tr_A",
+        "expr": {
+          "kind": "call",
+          "name": "tr",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "A"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 20,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 384.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "lambda_prod",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "index",
+            "target": {
+              "kind": "ident",
+              "name": "lambda"
+            },
+            "indices": [
+              {
+                "kind": "number",
+                "value": 0.0
+              }
+            ]
+          },
+          "rhs": {
+            "kind": "index",
+            "target": {
+              "kind": "ident",
+              "name": "lambda"
+            },
+            "indices": [
+              {
+                "kind": "number",
+                "value": 1.0
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 21,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 416.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "lambda_sum",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "index",
+            "target": {
+              "kind": "ident",
+              "name": "lambda"
+            },
+            "indices": [
+              {
+                "kind": "number",
+                "value": 0.0
+              }
+            ]
+          },
+          "rhs": {
+            "kind": "index",
+            "target": {
+              "kind": "ident",
+              "name": "lambda"
+            },
+            "indices": [
+              {
+                "kind": "number",
+                "value": 1.0
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 22,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 448.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "evaluate",
+        "expr": {
+          "kind": "call",
+          "name": "transpose",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "A"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 23,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 484.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "evaluate",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "ident",
+            "name": "A"
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "inv_A"
+          }
+        }
+      }
+    },
+    {
+      "id": 24,
+      "page": 0,
+      "position": {
+        "x": 346.0,
+        "y": 532.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "evaluate",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "ident",
+            "name": "inv_A"
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "A"
+          }
+        }
+      }
+    }
+  ],
+  "settings": {
+    "unit_system": "si",
+    "show_units": true,
+    "precision": 5
+  },
+  "header_footer": {
+    "header": [
+{
+        "kind": "text",
+        "text": "Mathcrab Symbolics · Algebra & Eigenanalysis"
+      },
+{
+        "kind": "text",
+        "text": "  ·  Page "
+      },
+{
+        "kind": "field",
+        "field": "page_number"
+      },
+{
+        "kind": "text",
+        "text": " of "
+      },
+{
+        "kind": "field",
+        "field": "total_pages"
+      }
+    ],
+    "footer": [
+{
+        "kind": "text",
+        "text": "Symbolic keyword stack and matrix operators"
+      },
+{
+        "kind": "text",
+        "text": "  ·  "
+      },
+{
+        "kind": "field",
+        "field": "file_name"
+      }
+    ],
+    "first_page_header": [],
+    "first_page_footer": [],
+    "different_first_page": false,
+    "starting_page_number": 1,
+    "total_pages_offset": 0
+  },
+  "metadata": {
+    "author": "Mathcrab examples",
+    "description": "Symbolic keyword stack (simplify, expand, factor, collect, substitute, parfrac, float, explicit, assume, combine) and 2×2 matrix eigenanalysis."
+  }
+}
