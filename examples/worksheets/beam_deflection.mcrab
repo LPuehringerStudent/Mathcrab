@@ -1,0 +1,1937 @@
+{
+  "format": "mathcrab.worksheet",
+  "version": 0,
+  "title": "Simply Supported Beam — UDL Deflection",
+  "pages": [
+    {
+      "width": 612.0,
+      "height": 792.0
+    },
+    {
+      "width": 612.0,
+      "height": 792.0
+    },
+    {
+      "width": 612.0,
+      "height": 792.0
+    }
+  ],
+  "regions": [
+    {
+      "id": 0,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 52.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "title"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Simply Supported Beam — Uniform Load Deflection"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Euler–Bernoulli beam with uniform distributed load w. Deflection is positive downward; internal shear and moment follow dM/dx = V and dV/dx = −w."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 1,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 122.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "1 · Design inputs and section properties"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 160.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "L",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 6.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "m"
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "page": 0,
+      "position": {
+        "x": 344.0,
+        "y": 160.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "w",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 12.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "kN"
+            }
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "m"
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 204.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "E",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 210.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "GPa"
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "page": 0,
+      "position": {
+        "x": 344.0,
+        "y": 204.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "I",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 4250.0
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "pow",
+            "lhs": {
+              "kind": "ident",
+              "name": "cm"
+            },
+            "rhs": {
+              "kind": "number",
+              "value": 4.0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 240.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "h",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 400.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "mm"
+          }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "page": 0,
+      "position": {
+        "x": 344.0,
+        "y": 240.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "EI",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "ident",
+            "name": "E"
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "I"
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 276.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "R",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "ident",
+              "name": "w"
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "L"
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 2.0
+          }
+        }
+      }
+    },
+    {
+      "id": 9,
+      "page": 0,
+      "position": {
+        "x": 344.0,
+        "y": 276.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "M_max",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "ident",
+              "name": "w"
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "L"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 2.0
+              }
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 8.0
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 320.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "sigma_max",
+        "expr": {
+          "kind": "call",
+          "name": "to_unit",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "div",
+              "lhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "M_max"
+                },
+                "rhs": {
+                  "kind": "binary",
+                  "op": "div",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "h"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 2.0
+                  }
+                }
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "I"
+              }
+            },
+            {
+              "kind": "string",
+              "value": "MPa"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 11,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 382.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "delta_allow_mm",
+        "expr": {
+          "kind": "call",
+          "name": "to_unit",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "div",
+              "lhs": {
+                "kind": "ident",
+                "name": "L"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 250.0
+              }
+            },
+            {
+              "kind": "string",
+              "value": "mm"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 12,
+      "page": 0,
+      "position": {
+        "x": 344.0,
+        "y": 382.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "delta_max",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "number",
+                "value": 5.0
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "w"
+              }
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "L"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 4.0
+              }
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 384.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "EI"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 13,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 432.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "delta_mm",
+        "expr": {
+          "kind": "call",
+          "name": "to_unit",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "delta_max"
+            },
+            {
+              "kind": "string",
+              "value": "mm"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 14,
+      "page": 0,
+      "position": {
+        "x": 344.0,
+        "y": 432.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "utilization",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "ident",
+            "name": "delta_mm"
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "delta_allow_mm"
+          }
+        }
+      }
+    },
+    {
+      "id": 15,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 480.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "utilization_stress",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "ident",
+            "name": "sigma_max"
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 275.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "MPa"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 16,
+      "page": 0,
+      "position": {
+        "x": 54.0,
+        "y": 540.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "All section and load inputs are stored in SI quantities (kN, m, GPa, cm^4, mm). Limit deflection is L/250; allowable bending stress is 275 MPa."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 18,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 54.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "2 · Shear, moment, deflection and calculus checks"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Closed-form field equations and numerical d/dx and ∫ checks: dM/dx equals V, ∫₀ᴸ M dx equals wL³/12, and the local deflection formula matches the midspan closed form."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 19,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 126.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "V",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "ident",
+            "name": "w"
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "sub",
+            "lhs": {
+              "kind": "binary",
+              "op": "div",
+              "lhs": {
+                "kind": "ident",
+                "name": "L"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 2.0
+              }
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "x"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 20,
+      "page": 1,
+      "position": {
+        "x": 318.0,
+        "y": 126.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "M",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "ident",
+                "name": "w"
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "x"
+              }
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "sub",
+              "lhs": {
+                "kind": "ident",
+                "name": "L"
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "x"
+              }
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 2.0
+          }
+        }
+      }
+    },
+    {
+      "id": 21,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 170.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "delta",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "ident",
+                "name": "w"
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "x"
+              }
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "add",
+              "lhs": {
+                "kind": "binary",
+                "op": "sub",
+                "lhs": {
+                  "kind": "binary",
+                  "op": "pow",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "L"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 3.0
+                  }
+                },
+                "rhs": {
+                  "kind": "binary",
+                  "op": "mul",
+                  "lhs": {
+                    "kind": "binary",
+                    "op": "mul",
+                    "lhs": {
+                      "kind": "number",
+                      "value": 2.0
+                    },
+                    "rhs": {
+                      "kind": "ident",
+                      "name": "L"
+                    }
+                  },
+                  "rhs": {
+                    "kind": "binary",
+                    "op": "pow",
+                    "lhs": {
+                      "kind": "ident",
+                      "name": "x"
+                    },
+                    "rhs": {
+                      "kind": "number",
+                      "value": 2.0
+                    }
+                  }
+                }
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "pow",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "x"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 3.0
+                }
+              }
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 24.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "EI"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 22,
+      "page": 1,
+      "position": {
+        "x": 318.0,
+        "y": 170.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "V_kN",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "ident",
+              "name": "w"
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "sub",
+              "lhs": {
+                "kind": "binary",
+                "op": "div",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "L"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 2.0
+                }
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "binary",
+                  "op": "mul",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "x"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 1.0
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "m"
+                }
+              }
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 1.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "kN"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 23,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 230.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "M_kNm",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "ident",
+                "name": "w"
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "binary",
+                  "op": "mul",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "x"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 1.0
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "m"
+                }
+              }
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "sub",
+              "lhs": {
+                "kind": "ident",
+                "name": "L"
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "binary",
+                  "op": "mul",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "x"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 1.0
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "m"
+                }
+              }
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "binary",
+                  "op": "mul",
+                  "lhs": {
+                    "kind": "number",
+                    "value": 2.0
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 1.0
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "kN"
+                }
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 1.0
+              }
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "m"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 24,
+      "page": 1,
+      "position": {
+        "x": 318.0,
+        "y": 230.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "delta_plot",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "call",
+            "name": "delta",
+            "args": [
+              {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "binary",
+                  "op": "mul",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "x"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 1.0
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "m"
+                }
+              }
+            ]
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 1.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "mm"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 25,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 274.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "x",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "ident",
+            "name": "L"
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 4.0
+          }
+        }
+      }
+    },
+    {
+      "id": 26,
+      "page": 1,
+      "position": {
+        "x": 318.0,
+        "y": 274.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "delta_mid",
+        "expr": {
+          "kind": "call",
+          "name": "delta",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "div",
+              "lhs": {
+                "kind": "ident",
+                "name": "L"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 2.0
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 27,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 318.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "M_check",
+        "expr": {
+          "kind": "derivative",
+          "var": "x",
+          "body": {
+            "kind": "call",
+            "name": "M",
+            "args": [
+              {
+                "kind": "ident",
+                "name": "x"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 28,
+      "page": 1,
+      "position": {
+        "x": 318.0,
+        "y": 318.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "delta_diff",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "sub",
+            "lhs": {
+              "kind": "ident",
+              "name": "delta_mid"
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "delta_max"
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 1.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "mm"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 29,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 362.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "V_quarter",
+        "expr": {
+          "kind": "call",
+          "name": "V",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 30,
+      "page": 1,
+      "position": {
+        "x": 318.0,
+        "y": 362.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "V_res",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "sub",
+            "lhs": {
+              "kind": "ident",
+              "name": "M_check"
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "V_quarter"
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 1.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "kN"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 31,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 406.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "I_moment",
+        "expr": {
+          "kind": "integral",
+          "var": "x",
+          "lower": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 0.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "m"
+            }
+          },
+          "upper": {
+            "kind": "ident",
+            "name": "L"
+          },
+          "body": {
+            "kind": "call",
+            "name": "M",
+            "args": [
+              {
+                "kind": "ident",
+                "name": "x"
+              }
+            ]
+          },
+          "algorithm": "auto"
+        }
+      }
+    },
+    {
+      "id": 32,
+      "page": 1,
+      "position": {
+        "x": 318.0,
+        "y": 406.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "I_formula",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "ident",
+              "name": "w"
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "L"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 3.0
+              }
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 12.0
+          }
+        }
+      }
+    },
+    {
+      "id": 33,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 470.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "I_residual",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "binary",
+            "op": "sub",
+            "lhs": {
+              "kind": "ident",
+              "name": "I_moment"
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "I_formula"
+            }
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "number",
+                  "value": 1.0
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "kN"
+                }
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 1.0
+              }
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "m"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 2.0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 34,
+      "page": 1,
+      "position": {
+        "x": 318.0,
+        "y": 470.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "theta_quarter",
+        "expr": {
+          "kind": "derivative",
+          "var": "x",
+          "body": {
+            "kind": "call",
+            "name": "delta",
+            "args": [
+              {
+                "kind": "ident",
+                "name": "x"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 40,
+      "page": 1,
+      "position": {
+        "x": 54.0,
+        "y": 526.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Design summary — maximum deflection "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 35,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "delta_mm"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": " versus limit "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 36,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "delta_allow_mm"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": " (utilization "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 37,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "utilization"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": "); peak bending stress "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 38,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "sigma_max"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": " (utilization "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 39,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "utilization_stress"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": "). Calculus checks verify dM/dx = V and ∫M dx = wL³/12."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 42,
+      "page": 2,
+      "position": {
+        "x": 54.0,
+        "y": 54.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "3 · Shear, bending-moment and deflection diagrams"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "The plots sample the closed-form beam equations. Change L, w, E, I or h on page 1 and every diagram recalculates."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 43,
+      "page": 2,
+      "position": {
+        "x": 42.0,
+        "y": 128.0
+      },
+      "size": {
+        "width": 248.0,
+        "height": 220.0
+      },
+      "kind": "plot",
+      "plot_kind": "xy",
+      "title": "Shear force V(x)",
+      "x_expression": "x",
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": null,
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": null
+      },
+      "x_axes": [
+        {
+          "min": 0.0,
+          "max": 6.0,
+          "tick_step": 1.0,
+          "scale": "linear",
+          "unit": null,
+          "label": "x",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": null,
+          "max": null,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": null,
+          "label": "V (kN)",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "V(x) / kN",
+          "x_expr": null,
+          "y_expr": "V_kN(x)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "solid",
+          "thickness": 2.0,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [31, 119, 180, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        }
+      ],
+      "markers": [
+        {
+          "orientation": "horizontal",
+          "value": 0.0,
+          "axis": 0,
+          "unit": null,
+          "label": "V = 0",
+          "color": [64, 64, 64, 255],
+          "line_style": "dashed",
+          "thickness": 1.0
+        }
+      ],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": false,
+        "position": "top_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    },
+    {
+      "id": 44,
+      "page": 2,
+      "position": {
+        "x": 312.0,
+        "y": 128.0
+      },
+      "size": {
+        "width": 248.0,
+        "height": 220.0
+      },
+      "kind": "plot",
+      "plot_kind": "xy",
+      "title": "Bending moment M(x)",
+      "x_expression": "x",
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": null,
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": null
+      },
+      "x_axes": [
+        {
+          "min": 0.0,
+          "max": 6.0,
+          "tick_step": 1.0,
+          "scale": "linear",
+          "unit": null,
+          "label": "x",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": null,
+          "max": null,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": null,
+          "label": "M (kN·m)",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "M(x) / kN·m",
+          "x_expr": null,
+          "y_expr": "M_kNm(x)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "solid",
+          "thickness": 2.0,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [255, 127, 14, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        }
+      ],
+      "markers": [
+        {
+          "orientation": "vertical",
+          "value": 3.0,
+          "axis": 0,
+          "unit": null,
+          "label": "x = L/2",
+          "color": [64, 64, 64, 255],
+          "line_style": "dashed",
+          "thickness": 1.0
+        }
+      ],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": false,
+        "position": "top_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    },
+    {
+      "id": 45,
+      "page": 2,
+      "position": {
+        "x": 177.0,
+        "y": 386.0
+      },
+      "size": {
+        "width": 248.0,
+        "height": 220.0
+      },
+      "kind": "plot",
+      "plot_kind": "xy",
+      "title": "Deflection δ(x)",
+      "x_expression": "x",
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": null,
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": null
+      },
+      "x_axes": [
+        {
+          "min": 0.0,
+          "max": 6.0,
+          "tick_step": 1.0,
+          "scale": "linear",
+          "unit": null,
+          "label": "x",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": null,
+          "max": null,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": null,
+          "label": "δ (mm)",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "δ(x)",
+          "x_expr": null,
+          "y_expr": "delta_plot(x)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "solid",
+          "thickness": 2.0,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [44, 160, 44, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        }
+      ],
+      "markers": [
+        {
+          "orientation": "vertical",
+          "value": 3.0,
+          "axis": 0,
+          "unit": null,
+          "label": "x = L/2",
+          "color": [64, 64, 64, 255],
+          "line_style": "dashed",
+          "thickness": 1.0
+        }
+      ],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": false,
+        "position": "top_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    },
+    {
+      "id": 46,
+      "page": 2,
+      "position": {
+        "x": 54.0,
+        "y": 642.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Sign convention: positive shear and sagging moment are plotted; deflection is positive downward. The dashed guides mark zero shear and midspan x = L/2."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "settings": {
+    "unit_system": "si",
+    "show_units": true,
+    "precision": 5
+  },
+  "header_footer": {
+    "header": [
+{
+        "kind": "text",
+        "text": "Mathcrab Structural Analysis · Beam Deflection"
+      },
+{
+        "kind": "text",
+        "text": "  ·  Page "
+      },
+{
+        "kind": "field",
+        "field": "page_number"
+      },
+{
+        "kind": "text",
+        "text": " of "
+      },
+{
+        "kind": "field",
+        "field": "total_pages"
+      }
+    ],
+    "footer": [
+{
+        "kind": "text",
+        "text": "SI units · Euler–Bernoulli theory"
+      },
+{
+        "kind": "text",
+        "text": "  ·  "
+      },
+{
+        "kind": "field",
+        "field": "file_name"
+      }
+    ],
+    "first_page_header": [],
+    "first_page_footer": [],
+    "different_first_page": false,
+    "starting_page_number": 1,
+    "total_pages_offset": 0
+  },
+  "metadata": {
+    "author": "Mathcrab examples",
+    "description": "Euler–Bernoulli simply supported beam under uniform load with SI units, calculus checks and diagrams."
+  }
+}
