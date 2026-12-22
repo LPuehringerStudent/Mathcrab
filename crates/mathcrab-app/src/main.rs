@@ -1,6 +1,6 @@
 //! Mathcrab desktop application launcher.
 //!
-//! Use `mathcrab-app [--open] [path.mcrab]` to start the worksheet shell.
+//! Use `mathcrab-app [--open] [path.mcrab|path.mcdx]` to start the worksheet shell.
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -9,7 +9,7 @@ use mathcrab_app::app::MathcrabApp;
 use mathcrab_app::branding;
 use mathcrab_app::startup::parse_args;
 
-const USAGE: &str = "Usage: mathcrab-app [--open <path.mcrab> | <path.mcrab>]";
+const USAGE: &str = "Usage: mathcrab-app [--open <path.mcrab|path.mcdx> | <path.mcrab|path.mcdx>]";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();

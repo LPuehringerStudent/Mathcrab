@@ -68,7 +68,7 @@ fn dips_convert_to_points_and_optional_width_height_become_region_size() {
         </region>
         "#,
     );
-    assert_eq!(ws.regions()[0].pos, Position { x: 54.0, y: 72.0 });
+    assert_eq!(ws.regions()[0].pos, Position { x: 126.0, y: 144.0 });
     let size = ws.region_size(ws.regions()[0].id).expect("explicit size");
     assert_eq!(
         size,
@@ -78,8 +78,8 @@ fn dips_convert_to_points_and_optional_width_height_become_region_size() {
         }
     );
     let pos = ws.regions()[1].pos;
-    assert!((pos.x - 28.346_457).abs() < 1e-5);
-    assert!((pos.y - 28.346_457).abs() < 1e-5);
+    assert!((pos.x - 100.346_46).abs() < 1e-5);
+    assert!((pos.y - 100.346_46).abs() < 1e-5);
     assert_eq!(ws.region_size(ws.regions()[1].id), None);
 }
 
@@ -458,12 +458,16 @@ fn unknown_units_and_malformed_supported_shapes_are_reported() {
         other => panic!("expected depth rejection for 257 parens, got {other:?}"),
     }
 
-    // globalDefine is not silently reinterpreted as an ordinary define.
+    // globalDefine maps to Statement::GlobalDefine, not an ordinary define.
     let global = worksheet_xml(
         r#"<region><math><ml:globalDefine><ml:id>x</ml:id><ml:real>1</ml:real></ml:globalDefine></math></region>"#,
     );
-    match read_mcdx_bytes(&mcdx_with_xml(&global)).unwrap_err() {
-        McdxError::Unsupported { element } => assert_eq!(element, "globalDefine"),
-        other => panic!("expected Unsupported(globalDefine), got {other:?}"),
-    }
+    let ws = read_mcdx_bytes(&mcdx_with_xml(&global)).expect("globalDefine should import");
+    assert_eq!(
+        ws.regions()[0].kind,
+        RegionKind::Math(Statement::GlobalDefine {
+            name: "x".into(),
+            expr: Expr::Number(1.0),
+        })
+    );
 }

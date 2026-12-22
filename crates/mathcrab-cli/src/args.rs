@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 /// Compact usage line printed after argument errors.
 pub(crate) const USAGE: &str = "usage: mathcrab <file> | mathcrab -e \"<expr>\" | \
 mathcrab run|import|check [--format text|json] [--mcdx] <file> | \
-mathcrab convert [--format text|json] [--force] <input.mcdx> <output.mcrab>";
+mathcrab convert [--format text|json|html|rtf] [--force] <input.mcdx> <output.mcrab|.html|.rtf>";
 
 /// Full help text printed by `--help` and subcommand `--help`.
 pub(crate) const HELP: &str = "\
@@ -20,6 +20,8 @@ Usage:
   mathcrab check [OPTIONS] <file>          Parse and evaluate, reporting errors only
   mathcrab convert [OPTIONS] <input.mcdx> <output.mcrab>
                                            Convert an .mcdx worksheet to canonical .mcrab
+  mathcrab convert [OPTIONS] <input.mcdx> <output.html|output.rtf>
+                                           Export an .mcdx worksheet to HTML or RTF
   mathcrab --help                          Show this help
   mathcrab --version                       Show the program version
 
@@ -31,16 +33,19 @@ Worksheet input:
 
 Options:
   --format text|json   Output results as text (default) or JSON
+                       (convert also accepts html or rtf to choose the output format)
   --mcdx               Treat <file> as an .mcdx archive (also detected by extension)
   --force              In convert, overwrite an existing output file
   -h, --help           Show this help
   -V, --version        Show the program version
 
 convert:
-  Reads <input.mcdx> with the .mcdx importer and writes <output.mcrab> using the
-  canonical .mcrab writer. The output path must end in .mcrab. Existing output
+  Reads <input.mcdx> with the .mcdx importer and writes canonical .mcrab, a
+  self-contained HTML document, or RTF depending on the output extension
+  (.mcrab, .html/.htm, .rtf) or an explicit --format html|rtf. Existing output
   files are rejected unless --force is given; failed imports or writes leave no
   partial output. Text and math regions keep their positions, text, and AST.
+  Non-fatal import warnings are reported on stderr.
 
 JSON output:
   run/import: {\"ok\":bool,\"command\":...,\"source_kind\":\"text\"|\"mcdx\"|\"mcrab\",
@@ -66,6 +71,33 @@ Exit codes:
 pub(crate) enum OutputFormat {
     Text,
     Json,
+}
+
+/// Output format for `convert`: report format and/or export target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConvertFormat {
+    Text,
+    Json,
+    Html,
+    Rtf,
+}
+
+/// Document format written by `convert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConvertTarget {
+    Mcrab,
+    Html,
+    Rtf,
+}
+
+impl ConvertTarget {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Mcrab => "mcrab",
+            Self::Html => "html",
+            Self::Rtf => "rtf",
+        }
+    }
 }
 
 /// Worksheet subcommands that share path, format and import options.
@@ -107,7 +139,8 @@ pub(crate) enum Command {
         input: PathBuf,
         output: PathBuf,
         force: bool,
-        format: OutputFormat,
+        format: ConvertFormat,
+        target: ConvertTarget,
     },
 }
 
@@ -243,7 +276,7 @@ fn parse_worksheet(subcommand: Subcommand, args: &[OsString]) -> Result<Command,
 }
 
 fn parse_convert(args: &[OsString]) -> Result<Command, String> {
-    let mut format = OutputFormat::Text;
+    let mut format = ConvertFormat::Text;
     let mut force = false;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut positional_only = false;
@@ -266,15 +299,17 @@ fn parse_convert(args: &[OsString]) -> Result<Command, String> {
                 }
                 Some("--format") => {
                     let Some(value) = args.get(index + 1) else {
-                        return Err("--format requires a value: text or json".to_string());
+                        return Err(
+                            "--format requires a value: text, json, html, or rtf".to_string()
+                        );
                     };
-                    format = parse_format(value)?;
+                    format = parse_convert_format(value)?;
                     index += 2;
                     continue;
                 }
                 Some(option) if option.starts_with("--format=") => {
                     let value = &option["--format=".len()..];
-                    format = parse_format_value(value)?;
+                    format = parse_convert_format_value(value)?;
                     index += 1;
                     continue;
                 }
@@ -303,18 +338,69 @@ fn parse_convert(args: &[OsString]) -> Result<Command, String> {
             output.display()
         ));
     }
-    if !has_extension(&output, "mcrab") {
-        return Err(format!(
-            "output path '{}' must have a .mcrab extension",
-            output.display()
-        ));
-    }
+    let target = match format {
+        ConvertFormat::Html => {
+            if !(has_extension(&output, "html") || has_extension(&output, "htm")) {
+                return Err(format!(
+                    "output path '{}' must have a .html or .htm extension with --format html",
+                    output.display()
+                ));
+            }
+            ConvertTarget::Html
+        }
+        ConvertFormat::Rtf => {
+            if !has_extension(&output, "rtf") {
+                return Err(format!(
+                    "output path '{}' must have a .rtf extension with --format rtf",
+                    output.display()
+                ));
+            }
+            ConvertTarget::Rtf
+        }
+        ConvertFormat::Text | ConvertFormat::Json => {
+            if has_extension(&output, "mcrab") {
+                ConvertTarget::Mcrab
+            } else if has_extension(&output, "html") || has_extension(&output, "htm") {
+                ConvertTarget::Html
+            } else if has_extension(&output, "rtf") {
+                ConvertTarget::Rtf
+            } else {
+                return Err(format!(
+                    "output path '{}' must have a .mcrab extension (or .html, .htm, or .rtf)",
+                    output.display()
+                ));
+            }
+        }
+    };
     Ok(Command::Convert {
         input,
         output,
         force,
         format,
+        target,
     })
+}
+
+fn parse_convert_format(value: &OsString) -> Result<ConvertFormat, String> {
+    match value.to_str() {
+        Some(value) => parse_convert_format_value(value),
+        None => Err(
+            "invalid --format value: not valid UTF-8 (expected 'text', 'json', 'html', or 'rtf')"
+                .to_string(),
+        ),
+    }
+}
+
+fn parse_convert_format_value(value: &str) -> Result<ConvertFormat, String> {
+    match value {
+        "text" => Ok(ConvertFormat::Text),
+        "json" => Ok(ConvertFormat::Json),
+        "html" => Ok(ConvertFormat::Html),
+        "rtf" => Ok(ConvertFormat::Rtf),
+        other => Err(format!(
+            "invalid --format value '{other}' (expected 'text', 'json', 'html', or 'rtf')"
+        )),
+    }
 }
 
 fn parse_format(value: &OsString) -> Result<OutputFormat, String> {
@@ -403,7 +489,8 @@ mod tests {
                 input: PathBuf::from("in.mcdx"),
                 output: PathBuf::from("out.mcrab"),
                 force: false,
-                format: OutputFormat::Text,
+                format: ConvertFormat::Text,
+                target: ConvertTarget::Mcrab,
             })
         );
         assert_eq!(
@@ -418,7 +505,8 @@ mod tests {
                 input: PathBuf::from("in.mcdx"),
                 output: PathBuf::from("out.mcrab"),
                 force: true,
-                format: OutputFormat::Json,
+                format: ConvertFormat::Json,
+                target: ConvertTarget::Mcrab,
             })
         );
         assert_eq!(
@@ -427,7 +515,50 @@ mod tests {
                 input: PathBuf::from("-in.mcdx"),
                 output: PathBuf::from("out.MCRAB"),
                 force: false,
-                format: OutputFormat::Text,
+                format: ConvertFormat::Text,
+                target: ConvertTarget::Mcrab,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["convert", "in.mcdx", "out.html"])),
+            Ok(Command::Convert {
+                input: PathBuf::from("in.mcdx"),
+                output: PathBuf::from("out.html"),
+                force: false,
+                format: ConvertFormat::Text,
+                target: ConvertTarget::Html,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["convert", "in.mcdx", "out.rtf"])),
+            Ok(Command::Convert {
+                input: PathBuf::from("in.mcdx"),
+                output: PathBuf::from("out.rtf"),
+                force: false,
+                format: ConvertFormat::Text,
+                target: ConvertTarget::Rtf,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "convert", "--format", "html", "in.mcdx", "out.htm"
+            ])),
+            Ok(Command::Convert {
+                input: PathBuf::from("in.mcdx"),
+                output: PathBuf::from("out.htm"),
+                force: false,
+                format: ConvertFormat::Html,
+                target: ConvertTarget::Html,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["convert", "--format=rtf", "in.mcdx", "out.rtf"])),
+            Ok(Command::Convert {
+                input: PathBuf::from("in.mcdx"),
+                output: PathBuf::from("out.rtf"),
+                force: false,
+                format: ConvertFormat::Rtf,
+                target: ConvertTarget::Rtf,
             })
         );
     }
