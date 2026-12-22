@@ -1129,6 +1129,7 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                 ));
             }
         }
+        RegionDisplayKind::RichText { .. } => {}
     }
     ink
 }
@@ -1597,7 +1598,9 @@ fn pdf_geometry_matches_screen_draw_ops_for_fractions_radicals_arrays_and_text()
                 &LayoutStyle::new(MATH_FONT_SIZE),
                 Point::default(),
             )),
-            RegionDisplayKind::Text { .. } | RegionDisplayKind::Plot { .. } => None,
+            RegionDisplayKind::Text { .. }
+            | RegionDisplayKind::RichText { .. }
+            | RegionDisplayKind::Plot { .. } => None,
         })
         .flatten()
         .collect();
