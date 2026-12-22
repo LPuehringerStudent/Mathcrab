@@ -3710,7 +3710,7 @@ fn validate_plot_region(region: &PlotRegion, path: &str) -> Result<(), McrabErro
         }
         match &contour.levels {
             ContourLevels::Auto { count } => {
-                if *count == 0 || *count + 1 > MAX_CONTOUR_LEVELS {
+                if *count == 0 || *count >= MAX_CONTOUR_LEVELS {
                     return Err(validation(
                         child_path(&contour_path, "levels"),
                         format!(

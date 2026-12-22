@@ -2473,24 +2473,18 @@ impl Environment {
                         ],
                         &scalar_ctx,
                     )?;
-                    match result {
-                        Value::Vector(items) if items.len() == 3 => {
-                            xs.push(mesh_real_value(&items[0], "CreateMesh x")?);
-                            ys.push(mesh_real_value(&items[1], "CreateMesh y")?);
-                            zs.push(mesh_real_value(&items[2], "CreateMesh z")?);
-                        }
-                        other => {
-                            if is_scalar_element(&other) {
-                                xs.push(Value::Number(Number::Real(u)));
-                                ys.push(Value::Number(Number::Real(v)));
-                                zs.push(mesh_real_value(&other, "CreateMesh z")?);
-                            } else {
-                                return Err(ValueError::InvalidArgument(
-                                    "CreateMesh function must return a scalar or 3-element vector"
-                                        .into(),
-                                ));
-                            }
-                        }
+                    if let Some([item_x, item_y, item_z]) = three_component_values(&result) {
+                        xs.push(mesh_real_value(item_x, "CreateMesh x")?);
+                        ys.push(mesh_real_value(item_y, "CreateMesh y")?);
+                        zs.push(mesh_real_value(item_z, "CreateMesh z")?);
+                    } else if is_scalar_element(&result) {
+                        xs.push(Value::Number(Number::Real(u)));
+                        ys.push(Value::Number(Number::Real(v)));
+                        zs.push(mesh_real_value(&result, "CreateMesh z")?);
+                    } else {
+                        return Err(ValueError::InvalidArgument(
+                            "CreateMesh function must return a scalar or 3-element vector".into(),
+                        ));
                     }
                 }
             }
@@ -2610,22 +2604,18 @@ impl Environment {
                     vec![t_value],
                     &scalar_ctx,
                 )?;
-                match result {
-                    Value::Vector(items) if items.len() == 3 => {
-                        xs.push(mesh_real_value(&items[0], "CreateSpace x")?);
-                        ys.push(mesh_real_value(&items[1], "CreateSpace y")?);
-                        zs.push(mesh_real_value(&items[2], "CreateSpace z")?);
-                    }
-                    other if is_scalar_element(&other) => {
-                        xs.push(Value::Number(Number::Real(t)));
-                        ys.push(Value::Number(Number::Real(t)));
-                        zs.push(mesh_real_value(&other, "CreateSpace z")?);
-                    }
-                    _ => {
-                        return Err(ValueError::InvalidArgument(
-                            "CreateSpace function must return a scalar or 3-element vector".into(),
-                        ));
-                    }
+                if let Some([item_x, item_y, item_z]) = three_component_values(&result) {
+                    xs.push(mesh_real_value(item_x, "CreateSpace x")?);
+                    ys.push(mesh_real_value(item_y, "CreateSpace y")?);
+                    zs.push(mesh_real_value(item_z, "CreateSpace z")?);
+                } else if is_scalar_element(&result) {
+                    xs.push(Value::Number(Number::Real(t)));
+                    ys.push(Value::Number(Number::Real(t)));
+                    zs.push(mesh_real_value(&result, "CreateSpace z")?);
+                } else {
+                    return Err(ValueError::InvalidArgument(
+                        "CreateSpace function must return a scalar or 3-element vector".into(),
+                    ));
                 }
             }
         }
@@ -3803,6 +3793,18 @@ fn mesh_grid_count(value: &Value, name: &str) -> Result<usize, ValueError> {
         )));
     }
     Ok(raw as usize)
+}
+
+fn three_component_values(value: &Value) -> Option<[&Value; 3]> {
+    match value {
+        Value::Vector(items) if items.len() == 3 => Some([&items[0], &items[1], &items[2]]),
+        Value::Matrix(matrix)
+            if (matrix.rows == 3 && matrix.cols == 1) || (matrix.rows == 1 && matrix.cols == 3) =>
+        {
+            Some([&matrix.data[0], &matrix.data[1], &matrix.data[2]])
+        }
+        _ => None,
+    }
 }
 
 fn mesh_real_value(value: &Value, context: &str) -> Result<Value, ValueError> {
