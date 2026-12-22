@@ -321,6 +321,8 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 parse_error: None,
                 editing: false,
                 eval_state: RegionState::Ok,
+                result_matrix: None,
+                result_embedded: false,
             },
         },
         RegionDisplay {
@@ -350,6 +352,8 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 parse_error: None,
                 editing: false,
                 eval_state: RegionState::Empty,
+                result_matrix: None,
+                result_embedded: false,
             },
         },
     ];
@@ -443,6 +447,79 @@ fn missing_glyphs_and_blank_regions_export_without_panicking() {
     assert_eq!(pdf.declared_page_count, Some(1));
     assert_eq!(pdf.media_boxes, vec![(612.0, 792.0)]);
     assert!(String::from_utf8_lossy(&pdf.page_content_streams[0]).contains("BT"));
+}
+
+#[test]
+fn worksheet_input_controls_export_as_labelled_pdf_cards() {
+    use mathcrab_app::controls::{
+        checkbox_control, combobox_control, default_beam_profile_rows, default_material_options,
+        radiobutton_control, slider_control, textbox_control,
+    };
+
+    let mut ws = Worksheet::new("Control export");
+    ws.add(
+        Position { x: 48.0, y: 48.0 },
+        RegionKind::Control(slider_control(
+            "load",
+            "Load",
+            0.0,
+            100.0,
+            5.0,
+            25.0,
+            Some("kN"),
+        )),
+    );
+    ws.add(
+        Position { x: 370.0, y: 48.0 },
+        RegionKind::Control(checkbox_control("enabled", "Enabled", true, false)),
+    );
+    ws.add(
+        Position { x: 48.0, y: 116.0 },
+        RegionKind::Control(combobox_control(
+            "profile",
+            "Beam profile",
+            default_beam_profile_rows(),
+            2,
+        )),
+    );
+    ws.add(
+        Position { x: 370.0, y: 116.0 },
+        RegionKind::Control(textbox_control("factor", "Factor", "2", None)),
+    );
+    ws.add(
+        Position { x: 48.0, y: 196.0 },
+        RegionKind::Control(radiobutton_control(
+            "material",
+            "Material",
+            default_material_options(),
+            1,
+        )),
+    );
+
+    let displays = mathcrab_app::domain::worksheet_displays(
+        &ws,
+        mathcrab_app::page_setup::Margins::uniform(mathcrab_app::page_setup::DEFAULT_MARGIN_PT),
+    );
+    assert_eq!(displays.document_regions.len(), 5);
+    assert!(displays.document_regions.iter().all(|region| matches!(
+        region.kind,
+        mathcrab_app::document_regions::DocumentRegionKind::Control { .. }
+    )));
+
+    let bytes = export_worksheet_pdf(&ws, PageSelection::AllPages)
+        .expect("control worksheet should export");
+    let pdf = PdfSummary::parse(bytes);
+    assert_eq!(pdf.declared_page_count, Some(1));
+    let content = String::from_utf8_lossy(&pdf.page_content_streams[0]);
+    assert!(
+        content.matches("BT").count() >= 5,
+        "each input control should draw a visible text run in the PDF"
+    );
+    assert!(contains_line_token(
+        pdf.page_content_streams[0].as_slice(),
+        "f"
+    ));
+    assert!(String::from_utf8_lossy(&pdf.raw).contains("/Type/FontDescriptor"));
 }
 
 #[test]

@@ -78,14 +78,17 @@ use eframe::egui::{
     self, Color32, FontId, Pos2, Stroke, StrokeKind, Vec2,
     text::{LayoutJob, TextFormat},
 };
-use mathcrab_core::{CompareOp, FormatOptions, Statement, Value};
+use mathcrab_core::{CompareOp, Expr, FormatOptions, Statement, Value};
 use mathcrab_document::{
-    ControlKind, ControlRegion, GridSize, HeaderFooterField, HeaderFooterItem, ImageContent,
-    PageViewMode, PlotRegion, RegionKind, Size as DocSize, SliderOrientation, TableData,
+    ComplexDisplay, ControlKind, ControlRegion, GridSize, HeaderFooterField, HeaderFooterItem,
+    ImageContent, InlineNode, ListKind, NamedTextStyle, NumberStyle, PageViewMode, PlotRegion,
+    Radix, RegionKind, ResultFormat, RichTextDocument, Size as DocSize, SliderOrientation,
+    TableData, TextAlignment, TextScript,
 };
 use mathcrab_plot::{
-    AxisScale, AxisStyle, Color as PlotColor, LineStyle as PlotLineStyle, MarkerSpec, PlotDrawOp,
-    PlotKind, SymbolKind as PlotSymbolKind, TextAnchor, TraceStyle as PlotTraceStyle,
+    AxisScale, AxisStyle, Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
+    MarkerSpec, PlotDrawOp, PlotKind, Projection as PlotProjection, SymbolKind as PlotSymbolKind,
+    TextAnchor, TraceStyle as PlotTraceStyle,
 };
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextRole, TextShaper, TextStyle, Width,
@@ -117,6 +120,14 @@ use crate::export::{
     HeaderFooterExportContext, PageSelection, export_pdf_with_presentation,
     export_pdf_with_presentation_to_path,
 };
+use crate::find_replace::{
+    FindMatch, FindOptions, FindReplaceQuery, FindReplaceState, MatchLocation, apply_replacement,
+    replace_all,
+};
+use crate::formatting::{
+    IdentifierLabel, ResultFormatEdit, apply_result_format_edit, effective_result_format,
+    layout_equals_result, region_has_custom_format,
+};
 use crate::functions_browser::{self, FunctionBrowser, FunctionBrowserGroup};
 use crate::icons::{Icon, IconRaster, rasterize};
 use crate::layout_map::MathGeometry;
@@ -141,18 +152,27 @@ use crate::render_bridge::{
     DrawOp, Point, Rect as DocRect, layout_to_draw_ops, math_layout_to_draw_ops,
 };
 use crate::ribbon_model::{
-    GREEK_PALETTE, InputControlTool, MAX_PRECISION, MIN_PRECISION, NumberFormatStyle,
-    OPERATOR_PALETTE, OperatorPaletteKind, PLOT_COLORS, PLOT_LINE_STYLES, PLOT_SYMBOLS,
-    PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab, UNIT_PALETTE,
+    CONSTANTS_PALETTE, GREEK_PALETTE, InputControlTool, MATRIX_OPERATORS, MatrixOperatorKind,
+    OPERATOR_PALETTE, OperatorPaletteKind, PLOT_COLORMAPS, PLOT_COLORS, PLOT_LINE_STYLES,
+    PLOT_SYMBOLS, PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab,
+    TEXT_COLOR_PALETTE, TEXT_FONT_FAMILIES, TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE,
     UnitCategory,
+};
+use crate::rich_text_editor::{
+    CurrentTextFormat, DEFAULT_RICH_TEXT_FONT_SIZE, EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_PAD_Y,
+    EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, HyperlinkDialog, HyperlinkOperation,
+    RichTextEditor, RichTextLayout, RichTextLayoutOptions, RichTextMeasurer, RichTextPosition,
+    RichTextSegmentKind, RunFont, TextFormatAction, layout_rich_text, parse_html_color,
 };
 use crate::session::{
     EditorSession, ParseState, linear_source_for_statement, materialize_worksheet_for_save,
 };
 use crate::startup::StartupOptions;
 use crate::struct_editor::{
-    MathEditAction, MathEditNode, MathEditOutcome, MathEditStmt, PathStep, SlotMap, StructEditor,
+    InfixKind, MathEditAction, MathEditNode, MathEditOutcome, MathEditStmt, PathStep, PostfixKind,
+    ProgramStatementKind, SlotMap, StructEditor,
 };
+use crate::symbolic_bridge::{SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS};
 use crate::text_layout::{TextGeometry, TextMeasurer};
 use crate::view_model::{DEFAULT_PAN, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
@@ -273,6 +293,138 @@ struct ActiveTextGeometry {
 }
 
 #[derive(Debug, Clone)]
+struct ActiveRichGeometry {
+    region_id: u64,
+    content_origin: Point,
+    layout: RichTextLayout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindField {
+    Find,
+    Replace,
+}
+
+#[derive(Debug, Clone)]
+struct HyperlinkDialogState {
+    region_id: u64,
+    dialog: HyperlinkDialog,
+    focus_address: bool,
+}
+
+/// Rich text font families registered in `install_ui_font`.
+const TEXT_FONT_REGULAR_FAMILY: &str = "mathcrab-text-regular";
+const TEXT_FONT_BOLD_FAMILY: &str = "mathcrab-text-bold";
+const TEXT_FONT_ITALIC_FAMILY: &str = "mathcrab-text-italic";
+
+fn rich_text_font_family(bold: bool, italic: bool) -> egui::FontFamily {
+    let name = if bold {
+        TEXT_FONT_BOLD_FAMILY
+    } else if italic {
+        TEXT_FONT_ITALIC_FAMILY
+    } else {
+        TEXT_FONT_REGULAR_FAMILY
+    };
+    egui::FontFamily::Name(name.into())
+}
+
+/// Real font-metric measurer for rich text canvas layout.
+struct CanvasRichTextMeasurer<'a> {
+    painter: &'a egui::Painter,
+    zoom: f32,
+}
+
+impl CanvasRichTextMeasurer<'_> {
+    fn scaled(&self, font_size: f32) -> f32 {
+        (font_size * self.zoom.max(0.25)).max(1.0)
+    }
+}
+
+impl RichTextMeasurer for CanvasRichTextMeasurer<'_> {
+    fn measure_text(&self, text: &str, font: &RunFont<'_>) -> f32 {
+        if text.is_empty() || !font.size_pt.is_finite() || font.size_pt <= 0.0 {
+            return 0.0;
+        }
+        let z = self.zoom.max(0.25);
+        let font_id = FontId::new(
+            self.scaled(font.size_pt),
+            rich_text_font_family(font.bold, font.italic),
+        );
+        let mut format = TextFormat::simple(font_id, Color32::WHITE);
+        format.italics = false;
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        job.append(text, 0.0, format);
+        (self.painter.layout_job(job).size().x / z).max(0.0)
+    }
+
+    fn measure_embedded_math(
+        &self,
+        statement: &Statement,
+        result_text: Option<&str>,
+        base_font_size: f32,
+    ) -> EmbeddedMathMetrics {
+        let shaper = EguiShaper::new(self.painter, self.zoom);
+        let style = LayoutStyle::new(base_font_size);
+        let layout =
+            layout_statement_with_options(statement, &style, &shaper, LayoutOptions::default());
+        let math_width = layout.width().0.max(0.0);
+        let math_height = layout.height().0.max(base_font_size * 0.8);
+        let math_baseline = layout.baseline().0.max(base_font_size * 0.8);
+        let result_width = result_text
+            .filter(|text| !text.is_empty())
+            .map_or(0.0, |text| {
+                EMBEDDED_MATH_RESULT_GAP
+                    + self.measure_text(
+                        text,
+                        &RunFont {
+                            family: None,
+                            size_pt: base_font_size,
+                            bold: false,
+                            italic: false,
+                        },
+                    )
+            });
+        EmbeddedMathMetrics {
+            width: EMBEDDED_MATH_PAD_X * 2.0 + math_width + result_width,
+            height: (math_height + EMBEDDED_MATH_PAD_Y * 2.0).max(base_font_size * 1.2),
+            baseline: math_baseline + EMBEDDED_MATH_PAD_Y,
+        }
+    }
+}
+
+fn color32_from_html(value: &str) -> Option<Color32> {
+    parse_html_color(value).map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a))
+}
+
+fn layout_rich_region(
+    document: &RichTextDocument,
+    outcomes: &std::collections::BTreeMap<u64, Option<crate::domain::EvalOutcome>>,
+    wrap_width: f32,
+    painter: &egui::Painter,
+    zoom: f32,
+    active_embedded: Option<(u64, String)>,
+) -> RichTextLayout {
+    let mut embedded_results = std::collections::BTreeMap::new();
+    for (id, outcome) in outcomes {
+        if let Some(outcome) = outcome {
+            embedded_results.insert(*id, outcome.sheet_text());
+        }
+    }
+    let measurer = CanvasRichTextMeasurer { painter, zoom };
+    layout_rich_text(
+        document,
+        wrap_width,
+        TEXT_FONT_SIZE,
+        &measurer,
+        &RichTextLayoutOptions {
+            embedded_results,
+            active_embedded,
+        },
+    )
+}
+
+#[derive(Debug, Clone)]
 struct RegionDrag {
     region_id: u64,
     before: DocumentSnapshot,
@@ -285,6 +437,14 @@ struct ResizeDrag {
     before: DocumentSnapshot,
     start_doc: Point,
     start_bounds: crate::domain::Size,
+}
+
+/// Active camera-orbit drag inside a 3D plot region.
+#[derive(Debug, Clone)]
+struct Plot3DDrag {
+    region_id: u64,
+    before: DocumentSnapshot,
+    last_screen: Pos2,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -331,6 +491,15 @@ struct PlotRibbonInfo {
     legend_visible: bool,
     show_axis_expressions: bool,
     equal_scale: bool,
+    contour_filled: bool,
+    contour_labels: bool,
+    contour_colorbar: bool,
+    plot3d_wireframe: bool,
+    plot3d_surface_fill: bool,
+    plot3d_use_colormap: bool,
+    plot3d_colormap: PlotColorMap,
+    plot3d_perspective: bool,
+    plot3d_colorbar: bool,
 }
 
 /// Default egui animation duration when reduced motion is disabled.
@@ -411,13 +580,27 @@ pub struct MathcrabApp {
     structure_revision: u64,
     active_geometry: Option<ActiveGeometry>,
     active_text_geometry: Option<ActiveTextGeometry>,
+    active_rich_geometry: Option<ActiveRichGeometry>,
     drag_selection_anchor: Option<(u64, usize)>,
+    rich_drag_anchor: Option<(u64, RichTextPosition)>,
+    find_open: bool,
+    find_text: String,
+    find_replace_text: String,
+    find_options: FindOptions,
+    find_state: FindReplaceState,
+    find_field_focus: Option<FindField>,
+    find_field_focused: bool,
+    find_status_message: Option<String>,
+    find_last_revision: u64,
+    find_last_structure_revision: u64,
+    hyperlink_dialog: Option<HyperlinkDialogState>,
     history: DocumentHistory,
     placement: Option<RegionTool>,
     insertion: Option<InsertionPoint>,
     current_page: usize,
     region_drag: Option<RegionDrag>,
     resize_drag: Option<ResizeDrag>,
+    plot3d_drag: Option<Plot3DDrag>,
     marquee: Option<MarqueeDrag>,
     workspace: WorkspaceTabs,
     header_footer_editor: Option<HeaderFooterEditor>,
@@ -443,7 +626,11 @@ pub struct MathcrabApp {
     plot_active_trace: usize,
     plot_crosshair: bool,
     plot_hover: Option<(u64, PlotHover)>,
+    matrix_picker_rows: usize,
+    matrix_picker_cols: usize,
+    active_label: IdentifierLabel,
     functions_browser: FunctionBrowser,
+    control_edit_before: Option<(u64, DocumentSnapshot)>,
 }
 
 /// Pending interactive input-control edit collected while rendering widgets.
@@ -454,6 +641,18 @@ enum ControlChange {
     ComboBox(u64, usize),
     TextBox(u64, String),
     RadioButton(u64, usize),
+}
+
+impl ControlChange {
+    fn region_id(&self) -> u64 {
+        match self {
+            Self::Slider(id, _)
+            | Self::CheckBox(id, _)
+            | Self::ComboBox(id, _)
+            | Self::TextBox(id, _)
+            | Self::RadioButton(id, _) => *id,
+        }
+    }
 }
 
 impl MathcrabApp {
@@ -532,13 +731,27 @@ impl MathcrabApp {
             structure_revision: 0,
             active_geometry: None,
             active_text_geometry: None,
+            active_rich_geometry: None,
             drag_selection_anchor: None,
+            rich_drag_anchor: None,
+            find_open: false,
+            find_text: String::new(),
+            find_replace_text: String::new(),
+            find_options: FindOptions::default(),
+            find_state: FindReplaceState::new(),
+            find_field_focus: None,
+            find_field_focused: false,
+            find_status_message: None,
+            find_last_revision: u64::MAX,
+            find_last_structure_revision: u64::MAX,
+            hyperlink_dialog: None,
             history: DocumentHistory::default(),
             placement: None,
             insertion: None,
             current_page: 0,
             region_drag: None,
             resize_drag: None,
+            plot3d_drag: None,
             marquee: None,
             workspace: WorkspaceTabs::default(),
             header_footer_editor: None,
@@ -564,7 +777,11 @@ impl MathcrabApp {
             plot_active_trace: 0,
             plot_crosshair: true,
             plot_hover: None,
+            matrix_picker_rows: 2,
+            matrix_picker_cols: 2,
+            active_label: IdentifierLabel::Auto,
             functions_browser: FunctionBrowser::new(),
+            control_edit_before: None,
         };
         app.model.view = ViewState::new(app.preferences.zoom, DEFAULT_PAN);
         app.last_sheet_revision = app.editor.revision();
@@ -635,6 +852,7 @@ impl MathcrabApp {
         if self.workspace.is_empty() {
             return;
         }
+        self.commit_control_undo();
         let state = self.current_tab_state();
         self.workspace.replace_active(state);
     }
@@ -673,6 +891,7 @@ impl MathcrabApp {
         self.last_title.clear();
         self.status_error = None;
         self.status_notice = None;
+        self.control_edit_before = None;
     }
 
     /// Number of open document tabs.
@@ -966,6 +1185,8 @@ impl MathcrabApp {
                 .first()
                 .map_or(AxisStyle::Boxed, |axis| axis.axis_style)
                 == AxisStyle::Boxed;
+        let contour = plot.plot.contour.clone().unwrap_or_default();
+        let plot3d = plot.plot.plot3d.clone().unwrap_or_default();
         Some(PlotRibbonInfo {
             kind: plot.plot.kind,
             trace_count: plot.plot.traces.len(),
@@ -984,6 +1205,15 @@ impl MathcrabApp {
             legend_visible: plot.plot.legend.visible,
             show_axis_expressions: plot.show_axis_expressions,
             equal_scale: plot.equal_scale,
+            contour_filled: contour.filled,
+            contour_labels: contour.show_labels,
+            contour_colorbar: contour.show_colorbar,
+            plot3d_wireframe: plot3d.wireframe,
+            plot3d_surface_fill: plot3d.surface_fill,
+            plot3d_use_colormap: plot3d.use_colormap,
+            plot3d_colormap: plot3d.colormap,
+            plot3d_perspective: plot3d.projection == PlotProjection::Perspective,
+            plot3d_colorbar: plot3d.show_colorbar,
         })
     }
 
@@ -1053,6 +1283,28 @@ impl MathcrabApp {
             y: doc_point.y - content_origin.y,
         };
         plot_ui::pick_field(render, local).map(|field| (region.id, field))
+    }
+
+    /// Active 3D plot region whose rendered scene area contains `doc_point`.
+    fn plot3d_hit_at_doc(&self, doc_point: Point) -> Option<u64> {
+        let hit = self.sheet.hit_test(doc_point)?;
+        let region = self.sheet.regions.iter().find(|region| region.id == hit)?;
+        let RegionDisplayKind::Plot { plot, render } = &region.kind else {
+            return None;
+        };
+        if plot.plot.kind != PlotKind::Plot3D {
+            return None;
+        }
+        let page_origin = self.sheet.page_origin(region.page);
+        let content_origin = Point {
+            x: page_origin.x + region.pos.x + REGION_PADDING,
+            y: page_origin.y + region.pos.y + REGION_PADDING,
+        };
+        let local = Point {
+            x: doc_point.x - content_origin.x,
+            y: doc_point.y - content_origin.y,
+        };
+        plot_ui::plot_scene_contains(render, local).then_some(region.id)
     }
 
     /// Current preferences.
@@ -1231,6 +1483,7 @@ impl MathcrabApp {
         self.table_editor = None;
         self.workspace.cancel_pending_close();
         self.dialog_focus_pending = false;
+        self.hyperlink_dialog = None;
     }
 
     /// Whether the page-setup modal is currently open.
@@ -1253,6 +1506,7 @@ impl MathcrabApp {
             || self.display_dialog.is_some()
             || self.shortcuts_dialog_open
             || self.about_dialog_open
+            || self.hyperlink_dialog.is_some()
             || self.header_footer_editor.is_some()
             || self.table_editor.is_some()
             || self.workspace.pending_close().is_some()
@@ -1403,12 +1657,15 @@ impl MathcrabApp {
         self.insertion = None;
         self.active_geometry = None;
         self.active_text_geometry = None;
+        self.active_rich_geometry = None;
         self.struct_editor = None;
         self.struct_select_all = false;
         self.active_slot_map = None;
         self.drag_selection_anchor = None;
+        self.rich_drag_anchor = None;
         self.region_drag = None;
         self.resize_drag = None;
+        self.plot3d_drag = None;
         self.marquee = None;
         self.header_footer_editor = None;
         self.header_footer_before = None;
@@ -1421,6 +1678,7 @@ impl MathcrabApp {
         self.last_structure_revision = self.structure_revision;
         self.last_sheet_revision = self.editor.revision();
         self.last_sheet_active = None;
+        self.control_edit_before = None;
         self.last_title.clear();
         self.last_autosave_ms = 0;
         self.status_notice = None;
@@ -1431,6 +1689,16 @@ impl MathcrabApp {
         self.focus_is_canvas = true;
         self.pending_region_focus = None;
         self.last_focused_region = None;
+        self.find_open = false;
+        self.find_field_focus = None;
+        self.find_field_focused = false;
+        self.find_state = FindReplaceState::new();
+        self.find_text.clear();
+        self.find_replace_text.clear();
+        self.find_status_message = None;
+        self.find_last_revision = u64::MAX;
+        self.find_last_structure_revision = u64::MAX;
+        self.hyperlink_dialog = None;
         if !self.workspace.is_empty() {
             let state = self.current_tab_state();
             self.workspace.replace_active(state);
@@ -1908,7 +2176,7 @@ impl MathcrabApp {
 
     fn finish_structural(&mut self, label: &str, before: DocumentSnapshot) -> bool {
         let after = self.capture_snapshot();
-        if before.worksheet == after.worksheet {
+        if before.worksheet == after.worksheet && before.editor == after.editor {
             return false;
         }
         self.history.record_structural(StructuralTransaction {
@@ -1933,9 +2201,12 @@ impl MathcrabApp {
         self.model.view = snapshot.view;
         self.active_geometry = None;
         self.active_text_geometry = None;
+        self.active_rich_geometry = None;
         self.drag_selection_anchor = None;
+        self.rich_drag_anchor = None;
         self.region_drag = None;
         self.resize_drag = None;
+        self.plot3d_drag = None;
         self.marquee = None;
         self.placement = None;
         self.insertion = None;
@@ -1945,7 +2216,7 @@ impl MathcrabApp {
         self.plot_field_edit = None;
         self.plot_hover = None;
         if let Some(active_id) = self.editor.active_region()
-            && !self.editor.region_is_text(active_id)
+            && self.editor.region_is_math(active_id)
         {
             self.init_struct_editor_for(active_id);
         }
@@ -2077,6 +2348,7 @@ impl MathcrabApp {
     fn rebuild_active_geometry(&mut self) {
         self.active_geometry = None;
         self.active_text_geometry = None;
+        self.active_rich_geometry = None;
         let Some(region_id) = self.editor.active_region() else {
             return;
         };
@@ -2128,6 +2400,7 @@ impl MathcrabApp {
                     geometry,
                 });
             }
+            RegionDisplayKind::RichText { .. } => {}
             RegionDisplayKind::Plot { .. } => {}
         }
     }
@@ -2801,6 +3074,13 @@ impl MathcrabApp {
         for _ in 1..arity.max(1) {
             self.apply_math_action(MathEditAction::InsertChar(','));
         }
+        let focused = self
+            .struct_editor
+            .as_mut()
+            .is_some_and(|(_, se)| se.focus_first_call_argument());
+        if focused {
+            self.sync_struct_editor_to_session();
+        }
     }
 
     fn next_free_insert_position(&self) -> (usize, mathcrab_document::Position) {
@@ -2896,13 +3176,31 @@ impl MathcrabApp {
 
     /// Apply interactive control widget changes and trigger incremental
     /// recalculation of downstream regions.
-    fn apply_control_changes(&mut self, changes: Vec<ControlChange>) {
+    ///
+    /// Changes on one control are grouped into a single structural undo
+    /// transaction: a continuous slider drag commits when the pointer is
+    /// released, while click/programmatic edits commit immediately.
+    fn apply_control_changes(&mut self, changes: Vec<ControlChange>, pointer_down: bool) {
         if changes.is_empty() {
+            if !pointer_down {
+                self.commit_control_undo();
+            }
             return;
         }
         self.flush_editor_journal();
         let mut changed = false;
         for change in changes {
+            let id = change.region_id();
+            if self
+                .control_edit_before
+                .as_ref()
+                .is_some_and(|(pending_id, _)| *pending_id != id)
+            {
+                self.commit_control_undo();
+            }
+            if self.control_edit_before.is_none() {
+                self.control_edit_before = Some((id, self.capture_snapshot()));
+            }
             changed |= match change {
                 ControlChange::Slider(id, value) => {
                     controls::set_slider_value(&mut self.document.worksheet, id, value)
@@ -2926,6 +3224,27 @@ impl MathcrabApp {
             self.structure_revision = self.structure_revision.wrapping_add(1);
             self.sync_sheet_if_needed();
         }
+        if !pointer_down {
+            self.commit_control_undo();
+        }
+    }
+
+    /// Finish the pending interactive-control edit as one structural undo
+    /// transaction when the worksheet actually changed.
+    fn commit_control_undo(&mut self) {
+        let Some((_, before)) = self.control_edit_before.take() else {
+            return;
+        };
+        let after = self.capture_snapshot();
+        if before.worksheet == after.worksheet && before.editor == after.editor {
+            return;
+        }
+        self.history.record_structural(StructuralTransaction {
+            label: "adjust input control".to_string(),
+            before,
+            after,
+        });
+        self.history.break_coalescing();
     }
 
     /// Insert a Type-2 Data Import definition region (`READCSV` or `READEXCEL`)
@@ -3358,7 +3677,9 @@ impl MathcrabApp {
                                         .filter(|flag| *flag)
                                 })
                             }
-                            RegionDisplayKind::Text { .. } | RegionDisplayKind::Plot { .. } => None,
+                            RegionDisplayKind::Text { .. }
+                            | RegionDisplayKind::RichText { .. }
+                            | RegionDisplayKind::Plot { .. } => None,
                         })
                         .unwrap_or(false);
                     if parse_error || state_error || raw_error || outcome_error {
@@ -3446,8 +3767,565 @@ impl MathcrabApp {
                 }
                 false
             }
+            RegionKind::RichText(_) => {
+                if self
+                    .editor
+                    .open_rich_text_region(&self.document.worksheet, region_id)
+                {
+                    self.struct_editor = None;
+                    self.active_slot_map = None;
+                    self.history.break_coalescing();
+                    return true;
+                }
+                false
+            }
             RegionKind::Table(_) => self.open_table_editor(region_id),
             _ => false,
+        }
+    }
+
+    fn active_rich_text_editing(&self) -> bool {
+        self.editor
+            .active_region()
+            .is_some_and(|region_id| self.editor.region_is_rich_text(region_id))
+    }
+
+    /// Apply a live rich text edit with a unified app-level undo snapshot.
+    fn apply_rich_edit(
+        &mut self,
+        label: &str,
+        edit: impl FnOnce(&mut RichTextEditor) -> bool,
+    ) -> bool {
+        if !self.active_rich_text_editing() {
+            return false;
+        }
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        let region_id = self.editor.active_region();
+        let mut changed = false;
+        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+            changed = edit(editor);
+        }
+        if !changed {
+            return false;
+        }
+        if let Some(region_id) = region_id {
+            self.editor.touch_rich_text_region(region_id);
+        }
+        self.document.mark_dirty();
+        self.finish_structural(label, before);
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+        self.sync_sheet_if_needed();
+        true
+    }
+
+    fn apply_text_format_action(&mut self, action: TextFormatAction) -> bool {
+        if !self.active_rich_text_editing() {
+            self.status_error =
+                Some("Select or edit a rich text box to apply text formatting".to_string());
+            return false;
+        }
+        let label = action.label();
+        self.apply_rich_edit(label, |editor| editor.apply_action(&action))
+    }
+
+    fn next_region_or_embedded_id(&self) -> u64 {
+        let mut next_id = next_worksheet_content_id(&self.document.worksheet);
+        for region in self.document.worksheet.evaluation_order() {
+            if let Some(document) = self.editor.region_rich_text_document(region.id) {
+                for embedded in document.embedded_math() {
+                    next_id = next_id.max(embedded.id.saturating_add(1));
+                }
+            }
+        }
+        next_id
+    }
+
+    fn insert_rich_embedded_math(&mut self) -> bool {
+        if !self.active_rich_text_editing() {
+            return false;
+        }
+        let id = self.next_region_or_embedded_id();
+        self.document.worksheet.reserve_id_through(id);
+        self.apply_rich_edit("insert embedded math", move |editor| {
+            editor.insert_embedded_math_with_source(id, Statement::Evaluate(Expr::Number(0.0)), "0")
+        })
+    }
+
+    fn open_hyperlink_dialog(&mut self) -> bool {
+        if !self.active_rich_text_editing() {
+            self.status_error =
+                Some("Select or edit a rich text box to insert a hyperlink".to_string());
+            return false;
+        }
+        let Some(region_id) = self.editor.active_region() else {
+            return false;
+        };
+        if self
+            .editor
+            .active_rich_text_editor()
+            .is_some_and(|editor| editor.embedded_edit().is_some())
+        {
+            self.apply_rich_edit("finish embedded math", |editor| {
+                editor.commit_embedded_edit()
+            });
+        }
+        let dialog = {
+            let link_target = self
+                .editor
+                .active_rich_text_editor_mut()
+                .and_then(|editor| {
+                    editor.hyperlink_edit_target().map(|(url, start, end)| {
+                        editor.set_selection(start, end);
+                        (url, editor.selected_text())
+                    })
+                });
+            match link_target {
+                Some((url, text)) => HyperlinkDialog::new_edit(&url, &text),
+                None => {
+                    let context = self
+                        .editor
+                        .active_rich_text_editor()
+                        .map(RichTextEditor::selected_text)
+                        .unwrap_or_default();
+                    HyperlinkDialog::new_insert(&context)
+                }
+            }
+        };
+        self.hyperlink_dialog = Some(HyperlinkDialogState {
+            region_id,
+            dialog,
+            focus_address: true,
+        });
+        true
+    }
+
+    fn open_find_panel(&mut self, replace_mode: bool) {
+        self.find_open = true;
+        self.find_field_focus = Some(if replace_mode {
+            FindField::Replace
+        } else {
+            FindField::Find
+        });
+        self.find_status_message = None;
+        if self.find_text.is_empty()
+            && let Some(editor) = self.editor.active_rich_text_editor()
+        {
+            let selected = editor.selected_text();
+            if !selected.is_empty() && !selected.contains('\n') {
+                self.find_text = selected;
+            }
+        }
+        self.find_last_revision = u64::MAX;
+    }
+
+    fn refresh_find_matches(&mut self) {
+        if !self.find_open {
+            return;
+        }
+        self.find_state.query = FindReplaceQuery::replace(
+            self.find_text.clone(),
+            self.find_replace_text.clone(),
+            self.find_options,
+        );
+        self.find_state
+            .refresh(&self.document.worksheet, Some(&self.editor));
+        self.find_last_revision = self.editor.revision();
+        self.find_last_structure_revision = self.structure_revision;
+    }
+
+    fn focus_find_match(&mut self, matched: &FindMatch) {
+        let region_id = matched.region_id();
+        self.model.selected_region = Some(region_id);
+        if let Some(page) = self.document.worksheet.region_page(region_id) {
+            self.current_page = page;
+        }
+        let location = matched.location;
+        if self.active_rich_text_editing()
+            && let MatchLocation::RichText {
+                region_id: match_region,
+                paragraph,
+                start,
+                end,
+            } = location
+            && match_region == self.editor.active_region().unwrap_or(u64::MAX)
+            && let Some(editor) = self.editor.active_rich_text_editor_mut()
+        {
+            editor.set_selection(
+                RichTextPosition::new(paragraph, start),
+                RichTextPosition::new(paragraph, end),
+            );
+        }
+    }
+
+    fn show_find_panel(&mut self, ctx: &egui::Context) {
+        if !self.find_open {
+            return;
+        }
+        let query_changed = self.find_state.query.find_text != self.find_text
+            || self.find_state.query.replace_text.as_deref()
+                != Some(self.find_replace_text.as_str())
+            || self.find_state.query.options != self.find_options;
+        if query_changed
+            || self.find_last_revision != self.editor.revision()
+            || self.find_last_structure_revision != self.structure_revision
+        {
+            self.refresh_find_matches();
+        }
+        let mut close = false;
+        let mut find_next = false;
+        let mut find_previous = false;
+        let mut do_replace = false;
+        let mut do_replace_all = false;
+        let window = egui::Window::new("Find & Replace")
+            .id(egui::Id::unique("mathcrab-find-replace"))
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::RIGHT_TOP, [-18.0, 118.0])
+            .default_width(430.0);
+        window.show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Find & Replace").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Close")
+                        .on_hover_text("Close Find & Replace (Esc)")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+            ui.separator();
+            let find_focused = self.find_field_focused;
+            let mut focus_find = false;
+            let mut focus_replace = false;
+            ui.horizontal(|ui| {
+                ui.label("Find:");
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.find_text)
+                        .id(egui::Id::unique("mathcrab-find-input"))
+                        .hint_text("Find text or math")
+                        .desired_width(300.0),
+                );
+                if self.find_field_focus == Some(FindField::Find) {
+                    response.request_focus();
+                    self.find_field_focus = None;
+                }
+                if response.has_focus() {
+                    focus_find = true;
+                }
+                if response.changed() {
+                    self.find_status_message = None;
+                }
+                if response.has_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    if ctx.input(|input| input.modifiers.shift) {
+                        find_previous = true;
+                    } else {
+                        find_next = true;
+                    }
+                }
+                if response.has_focus() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Replace:");
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.find_replace_text)
+                        .id(egui::Id::unique("mathcrab-replace-input"))
+                        .hint_text("Replace with")
+                        .desired_width(300.0),
+                );
+                if self.find_field_focus == Some(FindField::Replace) {
+                    response.request_focus();
+                    self.find_field_focus = None;
+                }
+                if response.has_focus() {
+                    focus_replace = true;
+                }
+                if response.changed() {
+                    self.find_status_message = None;
+                }
+                if response.has_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    do_replace = true;
+                }
+                if response.has_focus() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+            self.find_field_focused = focus_find || focus_replace;
+            let _ = find_focused;
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.find_options.match_case, "Match case");
+                ui.checkbox(&mut self.find_options.whole_word_only, "Whole word");
+                ui.checkbox(&mut self.find_options.find_in_math, "Find in math");
+                ui.checkbox(&mut self.find_options.find_in_text, "Find in text");
+                ui.checkbox(&mut self.find_options.highlight_all, "Highlight all");
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Previous")
+                    .on_hover_text("Previous match (Shift+Enter)")
+                    .clicked()
+                {
+                    find_previous = true;
+                }
+                if ui
+                    .button("Next")
+                    .on_hover_text("Next match (Enter)")
+                    .clicked()
+                {
+                    find_next = true;
+                }
+                if ui
+                    .button("Replace")
+                    .on_hover_text("Replace current match")
+                    .clicked()
+                {
+                    do_replace = true;
+                }
+                if ui
+                    .button("Replace All")
+                    .on_hover_text("Replace all matches (undoable)")
+                    .clicked()
+                {
+                    do_replace_all = true;
+                }
+            });
+            let status = if self.find_text.is_empty() {
+                "Enter text to find".to_string()
+            } else if self.find_state.match_count() == 0 {
+                "No matches".to_string()
+            } else if let Some(current) = self.find_state.current {
+                format!(
+                    "{} match(es) · {} of {}",
+                    self.find_state.match_count(),
+                    current + 1,
+                    self.find_state.match_count()
+                )
+            } else {
+                format!("{} match(es)", self.find_state.match_count())
+            };
+            if let Some(message) = &self.find_status_message {
+                ui.label(egui::RichText::new(message).strong());
+            }
+            ui.label(egui::RichText::new(status).weak());
+        });
+        if close {
+            self.find_open = false;
+            self.find_field_focused = false;
+            self.find_field_focus = None;
+            return;
+        }
+        if find_next {
+            if let Some(index) = self
+                .find_state
+                .find_next(&self.document.worksheet, Some(&self.editor))
+                && let Some(matched) = self.find_state.matches.get(index).cloned()
+            {
+                self.focus_find_match(&matched);
+            }
+            self.find_status_message = None;
+        }
+        if find_previous {
+            if let Some(index) = self
+                .find_state
+                .find_previous(&self.document.worksheet, Some(&self.editor))
+                && let Some(matched) = self.find_state.matches.get(index).cloned()
+            {
+                self.focus_find_match(&matched);
+            }
+            self.find_status_message = None;
+        }
+        if do_replace {
+            let before = self.capture_snapshot();
+            let mut replaced = false;
+            let Some(replacement) = self.find_state.query.replace_text.clone() else {
+                return;
+            };
+            let matches = self.find_state.matches.clone();
+            let index = self
+                .find_state
+                .current
+                .or_else(|| (!matches.is_empty()).then_some(0));
+            if let Some(index) = index
+                && let Some(matched) = matches.get(index)
+            {
+                replaced = apply_replacement(
+                    &self.document.worksheet,
+                    &mut self.editor,
+                    matched.location,
+                    &replacement,
+                );
+                if replaced {
+                    self.find_state.current = Some(index);
+                }
+            }
+            if replaced {
+                self.document.mark_dirty();
+                self.finish_structural("replace", before);
+                self.structure_revision = self.structure_revision.wrapping_add(1);
+                self.sync_sheet_if_needed();
+                self.find_last_revision = u64::MAX;
+                self.refresh_find_matches();
+                self.find_status_message = Some("Replaced 1 occurrence".to_string());
+            } else {
+                self.find_status_message = Some("Nothing to replace".to_string());
+            }
+        }
+        if do_replace_all {
+            let before = self.capture_snapshot();
+            let outcome = replace_all(
+                &self.document.worksheet,
+                &mut self.editor,
+                &self.find_state.query,
+            );
+            if outcome.replaced > 0 {
+                self.document.mark_dirty();
+                self.finish_structural("replace all", before);
+                self.structure_revision = self.structure_revision.wrapping_add(1);
+                self.sync_sheet_if_needed();
+                self.find_last_revision = u64::MAX;
+                self.refresh_find_matches();
+                self.find_status_message = Some(if outcome.skipped > 0 {
+                    format!(
+                        "Replaced {} occurrence(s), skipped {}",
+                        outcome.replaced, outcome.skipped
+                    )
+                } else {
+                    format!("Replaced {} occurrence(s)", outcome.replaced)
+                });
+            } else if outcome.skipped > 0 {
+                self.find_status_message = Some(format!(
+                    "No matches replaced ({} invalid replacement(s) skipped)",
+                    outcome.skipped
+                ));
+            } else {
+                self.find_status_message = Some("No matches replaced".to_string());
+            }
+        }
+    }
+
+    fn show_hyperlink_dialog(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.hyperlink_dialog.as_mut() else {
+            return;
+        };
+        let mut apply = false;
+        let mut remove = false;
+        let mut cancel = false;
+        let mut close = false;
+        egui::Window::new("Hyperlink")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.label("Address (URL or #bookmark):");
+                let address = ui.add(
+                    egui::TextEdit::singleline(&mut state.dialog.url)
+                        .id(egui::Id::unique("mathcrab-hyperlink-url"))
+                        .hint_text("https://example.com")
+                        .desired_width(340.0),
+                );
+                if state.focus_address {
+                    address.request_focus();
+                    state.focus_address = false;
+                }
+                if address.changed() {
+                    state.dialog.error = None;
+                }
+                ui.label("Text to display:");
+                let text = ui.add_enabled(
+                    state.dialog.can_edit_text,
+                    egui::TextEdit::singleline(&mut state.dialog.text)
+                        .id(egui::Id::unique("mathcrab-hyperlink-text"))
+                        .hint_text("Text to display")
+                        .desired_width(340.0),
+                );
+                let _ = text;
+                if let Some(error) = &state.dialog.error {
+                    ui.colored_label(egui::Color32::from_rgb(0xb0, 0x1e, 0x1e), error);
+                }
+                ui.horizontal(|ui| {
+                    let apply_label = if state.dialog.original_url.is_some() {
+                        "Update"
+                    } else {
+                        "Insert"
+                    };
+                    if ui.button(apply_label).clicked() {
+                        apply = true;
+                    }
+                    if state.dialog.original_url.is_some() && ui.button("Remove Link").clicked() {
+                        remove = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+        if cancel || close {
+            self.hyperlink_dialog = None;
+            return;
+        }
+        if remove {
+            let region_id = state.region_id;
+            if self.editor.active_region() == Some(region_id) {
+                self.apply_rich_edit("remove hyperlink", |editor| editor.remove_hyperlink());
+            }
+            self.hyperlink_dialog = None;
+            return;
+        }
+        if apply {
+            let valid = state.dialog.validate();
+            if !valid {
+                return;
+            }
+            let url = state.dialog.url.trim().to_string();
+            let text = if state.dialog.text.trim().is_empty() {
+                None
+            } else {
+                Some(state.dialog.text.trim().to_string())
+            };
+            let operation = state.dialog.operation();
+            let region_id = state.region_id;
+            let success = if self.editor.active_region() == Some(region_id) {
+                match operation {
+                    HyperlinkOperation::Delete => {
+                        self.apply_rich_edit("remove hyperlink", |editor| editor.remove_hyperlink())
+                    }
+                    HyperlinkOperation::Insert | HyperlinkOperation::Edit => {
+                        let mut error: Option<String> = None;
+                        let changed =
+                            self.apply_rich_edit("insert hyperlink", |editor| {
+                                match editor.apply_hyperlink(&url, text.as_deref()) {
+                                    Ok(()) => true,
+                                    Err(message) => {
+                                        error = Some(message);
+                                        false
+                                    }
+                                }
+                            });
+                        if let Some(message) = error {
+                            if let Some(state) = self.hyperlink_dialog.as_mut() {
+                                state.dialog.error = Some(message);
+                            }
+                            return;
+                        }
+                        changed
+                    }
+                    HyperlinkOperation::None => false,
+                }
+            } else {
+                false
+            };
+            if success {
+                self.hyperlink_dialog = None;
+            }
         }
     }
 
@@ -3459,6 +4337,7 @@ impl MathcrabApp {
     }
 
     fn finish_editing(&mut self) {
+        self.commit_control_undo();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
         }
@@ -3468,11 +4347,14 @@ impl MathcrabApp {
         self.active_slot_map = None;
         self.active_geometry = None;
         self.active_text_geometry = None;
+        self.active_rich_geometry = None;
         self.drag_selection_anchor = None;
+        self.rich_drag_anchor = None;
         self.history.break_coalescing();
     }
 
     fn perform_undo(&mut self) -> bool {
+        self.commit_control_undo();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
         }
@@ -3494,7 +4376,7 @@ impl MathcrabApp {
         };
         if applied {
             if let Some(active_id) = self.editor.active_region()
-                && !self.editor.region_is_text(active_id)
+                && self.editor.region_is_math(active_id)
             {
                 self.init_struct_editor_for(active_id);
             }
@@ -3507,6 +4389,7 @@ impl MathcrabApp {
     }
 
     fn perform_redo(&mut self) -> bool {
+        self.commit_control_undo();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
         }
@@ -3528,7 +4411,7 @@ impl MathcrabApp {
         };
         if applied {
             if let Some(active_id) = self.editor.active_region()
-                && !self.editor.region_is_text(active_id)
+                && self.editor.region_is_math(active_id)
             {
                 self.init_struct_editor_for(active_id);
             }
@@ -3649,6 +4532,14 @@ impl MathcrabApp {
                 self.struct_editor = None;
                 self.active_slot_map = None;
             }
+            RegionTool::RichText => {
+                let document = RichTextDocument::from_plain_text("");
+                self.editor.register_rich_text_region(id, &document);
+                self.editor
+                    .open_rich_text_region(&self.document.worksheet, id);
+                self.struct_editor = None;
+                self.active_slot_map = None;
+            }
         }
         self.model.set_selection(Some(id));
         self.current_page = page;
@@ -3683,7 +4574,12 @@ impl MathcrabApp {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        let id = create_region_at(&mut self.document.worksheet, RegionTool::Text, page, pos)?;
+        let id = create_region_at(
+            &mut self.document.worksheet,
+            RegionTool::RichText,
+            page,
+            pos,
+        )?;
         self.document.worksheet.set_region_size(
             id,
             Some(DocSize {
@@ -3691,8 +4587,10 @@ impl MathcrabApp {
                 height: TEXT_LINE_HEIGHT,
             }),
         );
-        self.editor.register_text_region(id, "");
-        self.editor.open_text_region(&self.document.worksheet, id);
+        let document = RichTextDocument::from_plain_text("");
+        self.editor.register_rich_text_region(id, &document);
+        self.editor
+            .open_rich_text_region(&self.document.worksheet, id);
         self.struct_editor = None;
         self.active_slot_map = None;
         self.model.set_selection(Some(id));
@@ -3782,6 +4680,8 @@ impl MathcrabApp {
         let plot = match kind {
             PlotKind::Xy => PlotRegion::xy(),
             PlotKind::Polar => PlotRegion::polar(),
+            PlotKind::Contour => PlotRegion::contour(),
+            PlotKind::Plot3D => PlotRegion::plot3d(),
         };
         let id = self
             .document
@@ -3951,6 +4851,14 @@ impl MathcrabApp {
             RibbonAction::InsertPolarPlot => {
                 return self.create_plot_on_current_page(PlotKind::Polar).is_some();
             }
+            RibbonAction::InsertContourPlot => {
+                return self
+                    .create_plot_on_current_page(PlotKind::Contour)
+                    .is_some();
+            }
+            RibbonAction::InsertPlot3DPlot => {
+                return self.create_plot_on_current_page(PlotKind::Plot3D).is_some();
+            }
             RibbonAction::PlotToggleCrosshair => {
                 self.plot_crosshair = !self.plot_crosshair;
                 return true;
@@ -4078,6 +4986,84 @@ impl MathcrabApp {
                 RibbonAction::PlotToggleAxisExpressions => {
                     plot.show_axis_expressions = !plot.show_axis_expressions;
                 }
+                RibbonAction::PlotToggleContourFill => {
+                    if plot.plot.kind == PlotKind::Contour {
+                        let spec = plot.plot.contour.get_or_insert_with(Default::default);
+                        spec.filled = !spec.filled;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggleContourLabels => {
+                    if plot.plot.kind == PlotKind::Contour {
+                        let spec = plot.plot.contour.get_or_insert_with(Default::default);
+                        spec.show_labels = !spec.show_labels;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggleContourColorbar => {
+                    if plot.plot.kind == PlotKind::Contour {
+                        let spec = plot.plot.contour.get_or_insert_with(Default::default);
+                        spec.show_colorbar = !spec.show_colorbar;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DWireframe => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.wireframe = !spec.wireframe;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DSurfaceFill => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.surface_fill = !spec.surface_fill;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DColormap => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.use_colormap = !spec.use_colormap;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotSet3DColormap(colormap) => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.colormap = colormap;
+                        if colormap != PlotColorMap::None {
+                            spec.use_colormap = true;
+                        }
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DProjection => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.projection = match spec.projection {
+                            PlotProjection::Perspective => PlotProjection::Orthographic,
+                            PlotProjection::Orthographic => PlotProjection::Perspective,
+                        };
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DColorbar => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.show_colorbar = !spec.show_colorbar;
+                    } else {
+                        handled = false;
+                    }
+                }
                 _ => handled = false,
             }
         }
@@ -4097,8 +5083,29 @@ impl MathcrabApp {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
+        let live_rich = self.editor.region_rich_text_document(id).cloned();
         let new_id = duplicate_region(&mut self.document.worksheet, id)?;
-        if !self.editor.duplicate_region_source(id, new_id) {
+        if let Some(mut document) = live_rich {
+            let mut next_id = self.next_region_or_embedded_id();
+            let first_id = next_id;
+            for paragraph in &mut document.paragraphs {
+                for inline in &mut paragraph.inlines {
+                    if let InlineNode::EmbeddedMath { id, .. } = inline {
+                        *id = next_id;
+                        next_id = next_id.saturating_add(1);
+                    }
+                }
+            }
+            if next_id > first_id {
+                self.document
+                    .worksheet
+                    .reserve_id_through(next_id.saturating_sub(1));
+            }
+            self.document
+                .worksheet
+                .replace_region_kind(new_id, RegionKind::RichText(document.clone()));
+            self.editor.register_rich_text_region(new_id, &document);
+        } else if !self.editor.duplicate_region_source(id, new_id) {
             self.editor
                 .ensure_region_from_worksheet(&self.document.worksheet, new_id);
         }
@@ -4360,6 +5367,9 @@ impl MathcrabApp {
         let error_count = self.error_trace.len();
 
         let mut ribbon_actions: Vec<RibbonAction> = Vec::new();
+        let mut text_actions: Vec<TextFormatAction> = Vec::new();
+        let mut open_hyperlink = false;
+        let mut insert_inline_math = false;
         let mut open_recent: Option<PathBuf> = None;
         let mut recovery_restore = false;
         let mut recovery_discard = false;
@@ -4380,10 +5390,26 @@ impl MathcrabApp {
         let active_tab = self.ribbon_state.active_tab;
         let active_plot = self.active_plot_info();
         let plot_crosshair = self.plot_crosshair;
-        let number_format = self.ribbon_state.number_format;
-        let precision = self.ribbon_state.precision;
-        let simplify_units = self.ribbon_state.simplify_units;
-        let unicode_exponents = self.ribbon_state.unicode_exponents;
+        let current_text_format: Option<CurrentTextFormat> = if self.active_rich_text_editing() {
+            self.editor
+                .active_rich_text_editor()
+                .map(RichTextEditor::current_format)
+        } else {
+            None
+        };
+        let format_target = self.formatting_target_region();
+        let active_result_format = effective_result_format(&self.document.worksheet, format_target);
+        let target_has_override = format_target
+            .and_then(|id| self.document.worksheet.region(id))
+            .and_then(|region| region.result_format.as_ref())
+            .is_some_and(|override_format| !override_format.is_empty());
+        let custom_format_active = match format_target {
+            Some(id) => region_has_custom_format(&self.document.worksheet, id),
+            None => self.document.worksheet.result_format != ResultFormat::default(),
+        };
+        let active_label = self.active_label;
+        let picker_rows = self.matrix_picker_rows;
+        let picker_cols = self.matrix_picker_cols;
         let page_presentation = self.document.worksheet.page_presentation;
         let calculation = self.document.worksheet.calculation;
         let unit_system = UnitSystemSetting::from_worksheet(&self.document.worksheet);
@@ -4530,28 +5556,34 @@ impl MathcrabApp {
                     ribbon_actions.push(RibbonAction::Redo);
                 }
                 ui.separator();
-                for &tab in RibbonTab::ALL {
-                    let is_active = active_tab == tab;
-                    let text = if is_active {
-                        egui::RichText::new(tab.label())
-                            .strong()
-                            .color(ribbon_palette.accent_text)
-                    } else {
-                        egui::RichText::new(tab.label())
-                    };
-                    let tab_resp = ui.selectable_label(is_active, text);
-                    if is_active {
-                        let rect = tab_resp.rect;
-                        ui.painter().hline(
-                            rect.x_range(),
-                            rect.max.y,
-                            Stroke::new(2.0, ribbon_palette.accent_text),
-                        );
+                ui.scope(|ui| {
+                    // Compact tab spacing so all nine Prime 12 Ribbon tabs
+                    // coexist with File/Undo/Redo and F5/Shortcuts at 1280px.
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+                    for &tab in RibbonTab::ALL {
+                        let is_active = active_tab == tab;
+                        let text = if is_active {
+                            egui::RichText::new(tab.label())
+                                .strong()
+                                .color(ribbon_palette.accent_text)
+                        } else {
+                            egui::RichText::new(tab.label())
+                        };
+                        let tab_resp = ui.selectable_label(is_active, text);
+                        if is_active {
+                            let rect = tab_resp.rect;
+                            ui.painter().hline(
+                                rect.x_range(),
+                                rect.max.y,
+                                Stroke::new(2.0, ribbon_palette.accent_text),
+                            );
+                        }
+                        if tab_resp.clicked() {
+                            self.ribbon_state.select_tab(tab);
+                        }
                     }
-                    if tab_resp.clicked() {
-                        self.ribbon_state.select_tab(tab);
-                    }
-                }
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(icon_button(Icon::Keyboard, "? Shortcuts (F1)"))
@@ -4573,7 +5605,17 @@ impl MathcrabApp {
             ui.separator();
 
             // Row 2: Compact grouped Ribbon band for the active tab (never wraps onto 3 rows).
-            ui.horizontal(|ui| match self.ribbon_state.active_tab {
+            if active_tab == RibbonTab::TextFormatting {
+                show_text_formatting_ribbon(
+                    ui,
+                    current_text_format.as_ref(),
+                    &mut text_actions,
+                    &mut ribbon_actions,
+                    &mut open_hyperlink,
+                    &mut insert_inline_math,
+                );
+            } else {
+                ui.horizontal(|ui| match self.ribbon_state.active_tab {
                 RibbonTab::Math => {
                     // Regions group
                     let math_selected = placement == Some(RegionTool::Math);
@@ -4592,7 +5634,7 @@ impl MathcrabApp {
                     {
                         ribbon_actions.push(RibbonAction::InsertMath);
                     }
-                    let text_selected = placement == Some(RegionTool::Text);
+                    let text_selected = placement == Some(RegionTool::RichText);
                     if ui
                         .add_enabled(
                             !editing,
@@ -4601,7 +5643,9 @@ impl MathcrabApp {
                                 (img(Icon::TextRegion), "Text box"),
                             ),
                         )
-                        .on_hover_text("Insert a floating text box (Ctrl/Cmd+T)")
+                        .on_hover_text(
+                            "Insert a rich text box with formatting and inline math",
+                        )
                         .clicked()
                     {
                         ribbon_actions.push(RibbonAction::InsertTextBox);
@@ -4699,7 +5743,211 @@ impl MathcrabApp {
                             });
                     });
 
+                    ui.menu_button("Calculus", |ui| {
+                        ui.label(egui::RichText::new("Calculus").strong());
+                        if ui.button("∫  Integral (Ctrl+Shift+I)").clicked() {
+                            ribbon_actions.push(RibbonAction::InsertIntegral);
+                            ui.close();
+                        }
+                        if ui.button("d/dx  Derivative (Ctrl+Shift+D)").clicked() {
+                            ribbon_actions.push(RibbonAction::InsertDerivative { partial: false });
+                            ui.close();
+                        }
+                        if ui.button("∂/∂x  Partial Derivative (Ctrl+Shift+P)").clicked() {
+                            ribbon_actions.push(RibbonAction::InsertDerivative { partial: true });
+                            ui.close();
+                        }
+                        if ui.button("∑  Summation (Ctrl+Shift+S)").clicked() {
+                            ribbon_actions.push(RibbonAction::InsertSummation);
+                            ui.close();
+                        }
+                        if ui.button("∏  Product (Ctrl+Shift+3)").clicked() {
+                            ribbon_actions.push(RibbonAction::InsertProduct);
+                            ui.close();
+                        }
+                        if ui.button("lim  Limit").clicked() {
+                            ribbon_actions.push(RibbonAction::InsertLimit);
+                            ui.close();
+                        }
+                        if ui.button("∇  Gradient").clicked() {
+                            ribbon_actions.push(RibbonAction::InsertGradient);
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Symbolic Evaluation").strong());
+                        if ui.button("→  Symbolic Evaluation (Ctrl+.)").clicked() {
+                            ribbon_actions.push(RibbonAction::InsertSymbolicEval);
+                            ui.close();
+                        }
+                        if ui.button("Hide LHS").clicked() {
+                            ribbon_actions.push(RibbonAction::ToggleHideSymbolicLhs);
+                            ui.close();
+                        }
+                        if ui.button("Hide Keywords").clicked() {
+                            ribbon_actions.push(RibbonAction::ToggleHideSymbolicKeywords);
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Extended Operators").strong());
+                        egui::Grid::new("ribbon_extended_ops_grid")
+                            .num_columns(3)
+                            .spacing([6.0, 4.0])
+                            .show(ui, |ui| {
+                                for (label, action) in [
+                                    ("n!", RibbonAction::InsertPostfix(PostfixKind::Factorial)),
+                                    ("%", RibbonAction::InsertPostfix(PostfixKind::Percent)),
+                                    ("Mᵀ (Ctrl+Shift+T)", RibbonAction::InsertPostfix(PostfixKind::Transpose)),
+                                    ("M⁻¹", RibbonAction::InsertPostfix(PostfixKind::Inverse)),
+                                    ("x̄ Conjugate", RibbonAction::InsertPostfix(PostfixKind::Conjugate)),
+                                    ("→v Vectorize", RibbonAction::InsertPostfix(PostfixKind::Vectorize)),
+                                    ("u × v Cross (Ctrl+8)", RibbonAction::InsertInfix(InfixKind::Cross)),
+                                    ("|M| Determinant", RibbonAction::InsertPostfix(PostfixKind::Determinant)),
+                                    ("∑v Vector Sum", RibbonAction::InsertPostfix(PostfixKind::VectorSum)),
+                                    ("M⟨r⟩ Row", RibbonAction::InsertInfix(InfixKind::MatrixRow)),
+                                    ("M⟨c⟩ Column (Ctrl+Shift+6)", RibbonAction::InsertInfix(InfixKind::MatrixColumn)),
+                                    ("≡ Global Define (Ctrl+Shift+G)", RibbonAction::InsertGlobalDefine),
+                                    ("= Bold Equality (Ctrl+=)", RibbonAction::InsertBoldEqual),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        ribbon_actions.push(action);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.menu_button("Programming", |ui| {
+                        ui.label(egui::RichText::new("Programming").strong());
+                        ui.separator();
+                        for (label, action) in [
+                            ("Program block ]", RibbonAction::InsertProgram),
+                            ("Local assignment ←", RibbonAction::InsertProgramStatement(ProgramStatementKind::LocalAssign)),
+                            ("if", RibbonAction::InsertProgramStatement(ProgramStatementKind::If)),
+                            ("else if", RibbonAction::InsertProgramStatement(ProgramStatementKind::ElseIf)),
+                            ("also if", RibbonAction::InsertProgramStatement(ProgramStatementKind::AlsoIf)),
+                            ("else", RibbonAction::InsertProgramStatement(ProgramStatementKind::Else)),
+                            ("for", RibbonAction::InsertProgramStatement(ProgramStatementKind::For)),
+                            ("while", RibbonAction::InsertProgramStatement(ProgramStatementKind::While)),
+                            ("return", RibbonAction::InsertProgramStatement(ProgramStatementKind::Return)),
+                            ("break", RibbonAction::InsertProgramStatement(ProgramStatementKind::Break)),
+                            ("continue", RibbonAction::InsertProgramStatement(ProgramStatementKind::Continue)),
+                            ("try / on error", RibbonAction::InsertProgramStatement(ProgramStatementKind::Try)),
+                        ] {
+                            if ui.button(label).clicked() {
+                                ribbon_actions.push(action);
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    ui.menu_button("Symbolics", |ui| {
+                        ui.label(egui::RichText::new("Symbolic Keywords & Modifiers").strong());
+                        ui.separator();
+                        if ui.button("→ Insert Symbolic Evaluation (Ctrl+.)").clicked() {
+                            ribbon_actions.push(RibbonAction::InsertSymbolicEval);
+                            ui.close();
+                        }
+                        if ui.button("Remove Last Keyword").clicked() {
+                            ribbon_actions.push(RibbonAction::RemoveSymbolicKeyword);
+                            ui.close();
+                        }
+                        if ui.button("Hide LHS").clicked() {
+                            ribbon_actions.push(RibbonAction::ToggleHideSymbolicLhs);
+                            ui.close();
+                        }
+                        if ui.button("Hide Keywords").clicked() {
+                            ribbon_actions.push(RibbonAction::ToggleHideSymbolicKeywords);
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Keywords").small().strong());
+                        egui::Grid::new("ribbon_symbolic_keywords_grid")
+                            .num_columns(3)
+                            .spacing([4.0, 3.0])
+                            .show(ui, |ui| {
+                                for (idx, item) in SYMBOLIC_KEYWORDS.iter().enumerate() {
+                                    if ui
+                                        .button(item.name)
+                                        .on_hover_text(item.description)
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::AddSymbolicKeyword(item.name));
+                                        ui.close();
+                                    }
+                                    if (idx + 1) % 3 == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        ui.label(egui::RichText::new("Modifiers").small().strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for item in SYMBOLIC_MODIFIERS {
+                                if ui
+                                    .button(item.name)
+                                    .on_hover_text(item.description)
+                                    .clicked()
+                                {
+                                    ribbon_actions
+                                        .push(RibbonAction::AddSymbolicKeyword(item.name));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+
+                    ui.menu_button("Constants", |ui| {
+                        ui.label(egui::RichText::new("Math Constants").strong());
+                        ui.separator();
+                        egui::Grid::new("ribbon_constants_grid")
+                            .num_columns(2)
+                            .spacing([6.0, 4.0])
+                            .show(ui, |ui| {
+                                for (idx, item) in CONSTANTS_PALETTE.iter().enumerate() {
+                                    if ui
+                                        .button(format!("{}  {}", item.symbol, item.label))
+                                        .clicked()
+                                    {
+                                        ribbon_actions.push(RibbonAction::InsertConstant(item.symbol));
+                                        ui.close();
+                                    }
+                                    if (idx + 1) % 2 == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.menu_button("Labels", |ui| {
+                        ui.label(egui::RichText::new("Identifier Labels").strong());
+                        ui.separator();
+                        for &label in IdentifierLabel::ALL {
+                            if ui
+                                .selectable_label(active_label == label, label.label())
+                                .on_hover_text(format!("Assign '{}' label style to the active token", label.label()))
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::SetLabel(label));
+                                ui.close();
+                            }
+                        }
+                    });
+
                     ui.menu_button("Units", |ui| {
+                        ui.label(egui::RichText::new("Unit System").strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for &kind in UnitSystemSetting::ALL {
+                                if ui
+                                    .selectable_label(unit_system == kind, kind.label())
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::SetUnitSystem(kind));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.separator();
                         ui.label(egui::RichText::new("Engineering Units").strong());
                         ui.separator();
                         egui::ScrollArea::vertical()
@@ -4735,269 +5983,704 @@ impl MathcrabApp {
                             });
                     });
                 }
-                RibbonTab::Formatting => {
-                    ui.label("Number format:");
-                    for &style in NumberFormatStyle::ALL {
-                        let is_selected = number_format == style;
-                        if ui
-                            .selectable_label(is_selected, style.label())
-                            .on_hover_text(format!("Format numeric results as {}", style.label()))
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::SetNumberFormat(style));
-                        }
+                RibbonTab::MatricesTables => {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding.x = 4.0;
+                    ui.vertical(|ui| {
+                        ui.label(format!("Insert Matrix: {picker_rows}×{picker_cols}"));
+                        egui::Grid::new("ribbon_matrix_size_picker")
+                            .spacing([1.0, 1.0])
+                            .show(ui, |ui| {
+                                for r in 1..=6usize {
+                                    for c in 1..=8usize {
+                                        let selected = r <= picker_rows && c <= picker_cols;
+                                        let text = if selected { "■" } else { "□" };
+                                        let btn = egui::Button::new(text)
+                                            .min_size(Vec2::splat(13.0));
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_text(format!("Insert {r}×{c} matrix"))
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::MatrixSetSize {
+                                                rows: r,
+                                                cols: c,
+                                            });
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                    ui.separator();
+                    if ui
+                        .button("Insert Above")
+                        .on_hover_text("Insert a row above the active matrix cell")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::MatrixInsertRowAbove);
+                    }
+                    if ui
+                        .button("Insert Below")
+                        .on_hover_text("Insert a row below the active matrix cell")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::MatrixInsertRowBelow);
+                    }
+                    if ui
+                        .button("Insert Left")
+                        .on_hover_text("Insert a column left of the active matrix cell")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::MatrixInsertColLeft);
+                    }
+                    if ui
+                        .button("Insert Right")
+                        .on_hover_text("Insert a column right of the active matrix cell")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::MatrixInsertColRight);
+                    }
+                    if ui
+                        .button("Delete Row")
+                        .on_hover_text("Delete the active matrix row")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::MatrixDeleteRow);
+                    }
+                    if ui
+                        .button("Delete Column")
+                        .on_hover_text("Delete the active matrix column")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::MatrixDeleteCol);
                     }
                     ui.separator();
+                    ui.menu_button("Matrix Operators", |ui| {
+                        ui.label(egui::RichText::new("Matrix & Vector Operators").strong());
+                        ui.separator();
+                        egui::Grid::new("ribbon_matrix_operators_grid")
+                            .num_columns(2)
+                            .spacing([6.0, 4.0])
+                            .show(ui, |ui| {
+                                for (idx, item) in MATRIX_OPERATORS.iter().enumerate() {
+                                    if ui
+                                        .button(format!("{}  {}", item.glyph, item.label))
+                                        .on_hover_text(format!(
+                                            "{} (shortcut: {})",
+                                            item.label, item.shortcut
+                                        ))
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::InsertMatrixOperator(item.kind));
+                                        ui.close();
+                                    }
+                                    if (idx + 1) % 2 == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+                }
+                RibbonTab::Formatting => {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding.x = 4.0;
+                    let target_name = if format_target.is_some() {
+                        "Region"
+                    } else {
+                        "Worksheet"
+                    };
+                    ui.label(format!("Apply to: {target_name}"));
+                    ui.separator();
+                    ui.menu_button(
+                        format!("Number: {}", number_style_label(active_result_format.number_style)),
+                        |ui| {
+                            for style in [
+                                NumberStyle::General,
+                                NumberStyle::Decimal,
+                                NumberStyle::Scientific,
+                                NumberStyle::Engineering,
+                                NumberStyle::Percent,
+                                NumberStyle::Fraction,
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        active_result_format.number_style == style,
+                                        number_style_label(style),
+                                    )
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                        ResultFormatEdit::SetNumberStyle(Some(style)),
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                            if format_target.is_some() {
+                                ui.separator();
+                                if ui.button("Inherit Worksheet").clicked() {
+                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                        ResultFormatEdit::SetNumberStyle(None),
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
                     ui.label("Precision:");
                     if ui
-                        .add_enabled(precision > MIN_PRECISION, egui::Button::new("−"))
-                        .on_hover_text("Decrease display precision")
+                        .add_enabled(
+                            active_result_format.precision > 0,
+                            egui::Button::new("−"),
+                        )
+                        .on_hover_text("Decrease decimal places")
                         .clicked()
                     {
-                        ribbon_actions
-                            .push(RibbonAction::SetPrecision(precision.saturating_sub(1)));
+                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                            ResultFormatEdit::SetPrecision(Some(
+                                active_result_format.precision.saturating_sub(1),
+                            )),
+                        ));
                     }
-                    ui.label(egui::RichText::new(format!("{precision}")).strong());
-                    if ui
-                        .add_enabled(precision < MAX_PRECISION, egui::Button::new("+"))
-                        .on_hover_text("Increase display precision")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::SetPrecision(precision + 1));
-                    }
-                    ui.separator();
-                    let mut simplify = simplify_units;
-                    if ui
-                        .checkbox(&mut simplify, "Simplify SI Units")
-                        .on_hover_text("Display derived SI symbols (N, J, W, Pa, …)")
-                        .changed()
-                    {
-                        ribbon_actions.push(RibbonAction::ToggleSimplifyUnits);
-                    }
-                    let mut unicode_exp = unicode_exponents;
-                    if ui
-                        .checkbox(&mut unicode_exp, "Unicode Exponents")
-                        .on_hover_text("Display unit exponents as superscripts (m², s⁻²)")
-                        .changed()
-                    {
-                        ribbon_actions.push(RibbonAction::ToggleUnicodeExponents);
-                    }
-                }
-                RibbonTab::Plots => {
-                    let plot_enabled = active_plot.is_some() && !editing;
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.spacing_mut().button_padding.x = 4.0;
+                    ui.label(egui::RichText::new(active_result_format.precision.to_string()).strong());
                     if ui
                         .add_enabled(
-                            !editing,
-                            icon_button(Icon::PlotXy, "XY Plot"),
+                            active_result_format.precision < 15,
+                            egui::Button::new("+"),
                         )
+                        .on_hover_text("Increase decimal places")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                            ResultFormatEdit::SetPrecision(Some(
+                                active_result_format.precision.saturating_add(1).min(15),
+                            )),
+                        ));
+                    }
+                    let mut trailing = active_result_format.show_trailing_zeros;
+                    if ui
+                        .checkbox(&mut trailing, "Trailing Zeros")
+                        .on_hover_text("Show trailing zeros after the decimal point")
+                        .changed()
+                    {
+                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                            ResultFormatEdit::SetTrailingZeros(Some(trailing)),
+                        ));
+                    }
+                    let mut mixed = active_result_format.use_mixed_numbers;
+                    if ui
+                        .checkbox(&mut mixed, "Mixed")
+                        .on_hover_text("Display improper fractions as mixed numbers")
+                        .changed()
+                    {
+                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                            ResultFormatEdit::SetMixedNumbers(Some(mixed)),
+                        ));
+                    }
+                    ui.menu_button(
+                        format!("Radix: {}", radix_label(active_result_format.radix)),
+                        |ui| {
+                            for radix in [Radix::Decimal, Radix::Binary, Radix::Octal, Radix::Hexadecimal] {
+                                if ui
+                                    .selectable_label(
+                                        active_result_format.radix == radix,
+                                        radix_label(radix),
+                                    )
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                        ResultFormatEdit::SetRadix(Some(radix)),
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                    ui.menu_button(
+                        format!(
+                            "Complex: {}",
+                            complex_label(active_result_format.complex_display)
+                        ),
+                        |ui| {
+                            for display in [
+                                ComplexDisplay::CartesianI,
+                                ComplexDisplay::CartesianJ,
+                                ComplexDisplay::PolarRadians,
+                                ComplexDisplay::PolarPiRadians,
+                                ComplexDisplay::PolarDegrees,
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        active_result_format.complex_display == display,
+                                        complex_label(display),
+                                    )
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                        ResultFormatEdit::SetComplex(Some(display)),
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                    ui.menu_button("Thresholds", |ui| {
+                        ui.label(egui::RichText::new("Display Thresholds").strong());
+                        ui.separator();
+                        let mut zero = active_result_format.zero_threshold;
+                        ui.label("Zero threshold:");
+                        if ui
+                            .add(egui::Slider::new(&mut zero, 0..=307))
+                            .changed()
+                        {
+                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                ResultFormatEdit::SetZeroThreshold(Some(zero)),
+                            ));
+                        }
+                        let mut complex = active_result_format.complex_threshold;
+                        ui.label("Complex threshold:");
+                        if ui
+                            .add(egui::Slider::new(&mut complex, 0..=307))
+                            .changed()
+                        {
+                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                ResultFormatEdit::SetComplexThreshold(Some(complex)),
+                            ));
+                        }
+                        let mut exp = active_result_format.exponential_threshold;
+                        ui.label("Exponential threshold:");
+                        if ui
+                            .add(egui::Slider::new(&mut exp, 0..=15))
+                            .changed()
+                        {
+                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                ResultFormatEdit::SetExponentialThreshold(Some(exp)),
+                            ));
+                        }
+                    });
+                    ui.menu_button("Matrix", |ui| {
+                        ui.label(egui::RichText::new("Matrix Display").strong());
+                        ui.separator();
+                        let mut show_indices = active_result_format.matrix.show_indices;
+                        if ui
+                            .checkbox(&mut show_indices, "Show Indices")
+                            .on_hover_text("Show row and column indices on matrix results")
+                            .changed()
+                        {
+                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                ResultFormatEdit::SetMatrixShowIndices(Some(show_indices)),
+                            ));
+                        }
+                        let mut expand_nested = active_result_format.matrix.expand_nested_arrays;
+                        if ui
+                            .checkbox(&mut expand_nested, "Expand Nested Arrays")
+                            .changed()
+                        {
+                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                ResultFormatEdit::SetMatrixExpandNested(Some(expand_nested)),
+                            ));
+                        }
+                    });
+                    ui.menu_button(format!("Labels: {}", active_label.label()), |ui| {
+                        ui.label(egui::RichText::new("Identifier Label Styling").strong());
+                        ui.separator();
+                        for &label in IdentifierLabel::ALL {
+                            if ui
+                                .selectable_label(active_label == label, label.label())
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::SetLabel(label));
+                                ui.close();
+                            }
+                        }
+                    });
+                    if ui
+                        .add_enabled(
+                            custom_format_active || target_has_override,
+                            egui::Button::new("Clear Override"),
+                        )
+                        .on_hover_text("Clear per-region result formatting overrides")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                            ResultFormatEdit::ClearAll,
+                        ));
+                    }
+                }
+                RibbonTab::TextFormatting => {}
+                RibbonTab::Plots => {
+                    let plot_enabled = active_plot.is_some() && !editing;
+                    let plot_info = active_plot;
+                    let active_kind = active_plot.map(|info| info.kind);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().button_padding = egui::vec2(2.0, 2.0);
+                    if ui
+                        .add_enabled(!editing, egui::Button::new("XY Plot"))
                         .on_hover_text("Insert an interactive XY plot at the insertion point (Ctrl+2)")
                         .clicked()
                     {
                         ribbon_actions.push(RibbonAction::InsertXyPlot);
                     }
                     if ui
-                        .add_enabled(
-                            !editing,
-                            icon_button(Icon::PlotXy, "Polar Plot"),
-                        )
+                        .add_enabled(!editing, egui::Button::new("Polar Plot"))
                         .on_hover_text("Insert an interactive polar plot at the insertion point (Ctrl+7)")
                         .clicked()
                     {
                         ribbon_actions.push(RibbonAction::InsertPolarPlot);
                     }
-                    ui.separator();
                     if ui
-                        .add_enabled(plot_enabled, egui::Button::new("Add Trace"))
-                        .on_hover_text("Add another trace expression row to the active plot")
+                        .add_enabled(!editing, egui::Button::new("Contour"))
+                        .on_hover_text("Insert a 2D contour plot at the insertion point (Ctrl+5)")
                         .clicked()
                     {
-                        ribbon_actions.push(RibbonAction::PlotAddTrace);
+                        ribbon_actions.push(RibbonAction::InsertContourPlot);
                     }
                     if ui
-                        .add_enabled(
-                            plot_enabled && active_plot.is_some_and(|info| info.trace_count > 0),
-                            egui::Button::new("Remove Trace"),
-                        )
-                        .on_hover_text("Remove the active trace from the plot")
+                        .add_enabled(!editing, egui::Button::new("3D Plot"))
+                        .on_hover_text("Insert an interactive 3D surface/mesh/scatter plot (Ctrl+3)")
                         .clicked()
                     {
-                        ribbon_actions.push(RibbonAction::PlotDeleteTrace);
+                        ribbon_actions.push(RibbonAction::InsertPlot3DPlot);
                     }
-                    let plot_info = active_plot;
-                    ui.add_enabled_ui(plot_enabled, |ui| {
-                        ui.menu_button("Trace Type", |ui| {
-                            if let Some(info) = plot_info {
-                                for &(style, label) in PLOT_TRACE_STYLES {
-                                    if ui
-                                        .selectable_label(info.trace_style == style, label)
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetTraceStyle(style));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace rendering style (Line, Bar, Scatter, …)");
-                        ui.menu_button("Line Style", |ui| {
-                            if let Some(info) = plot_info {
-                                for &(style, label) in PLOT_LINE_STYLES {
-                                    if ui
-                                        .selectable_label(info.line_style == style, label)
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetLineStyle(style));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace line dash style");
-                        ui.menu_button("Thickness", |ui| {
-                            if let Some(info) = plot_info {
-                                for &thickness in PLOT_THICKNESSES {
-                                    let label = format_thickness(thickness);
-                                    if ui
-                                        .selectable_label(
-                                            (info.thickness - thickness).abs() < 1e-6,
-                                            label,
-                                        )
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetThickness(thickness));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace line thickness in points");
-                        ui.menu_button("Symbol", |ui| {
-                            if let Some(info) = plot_info {
-                                for &(symbol, label) in PLOT_SYMBOLS {
-                                    if ui
-                                        .selectable_label(info.symbol == symbol, label)
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetSymbol(symbol));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace point symbol marker");
-                        ui.menu_button("Color", |ui| {
-                            if let Some(info) = plot_info {
-                                for &(label, color) in PLOT_COLORS {
-                                    let text = egui::RichText::new(format!("■ {label}"))
-                                        .color(Color32::from_rgb(color.r, color.g, color.b));
-                                    if ui
-                                        .selectable_label(info.color == color, text)
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetColor(color));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace color");
-                        if ui
-                            .selectable_label(
-                                plot_info.is_some_and(|info| info.legend_visible),
-                                "Legend",
-                            )
-                            .on_hover_text("Toggle the plot legend")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleLegend);
-                        }
-                    });
                     ui.separator();
-                    ui.add_enabled_ui(plot_enabled, |ui| {
-                        if ui
-                            .selectable_label(
-                                plot_info.is_some_and(|info| info.log_x),
-                                "Log Scale X",
-                            )
-                            .on_hover_text("Toggle base-10 logarithmic X/θ axis scaling")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleLogX);
-                        }
-                        if ui
-                            .selectable_label(
-                                plot_info.is_some_and(|info| info.log_y),
-                                "Log Scale Y",
-                            )
-                            .on_hover_text("Toggle base-10 logarithmic Y/r axis scaling")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleLogY);
-                        }
-                        let boxed = plot_info.is_none_or(|info| info.boxed);
-                        if ui
-                            .selectable_label(false, if boxed { "Boxed" } else { "Crossed" })
-                            .on_hover_text("Toggle Crossed/Boxed axis style")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleBoxedCrossed);
-                        }
-                        let gridlines = plot_info
-                            .is_some_and(|info| info.gridlines_x || info.gridlines_y);
-                        if ui
-                            .selectable_label(gridlines, "Gridlines")
-                            .on_hover_text("Toggle plot gridlines")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleGridlines);
-                        }
-                        ui.menu_button("Markers", |ui| {
-                            if ui.button("Vertical Marker").clicked() {
-                                ribbon_actions.push(RibbonAction::PlotAddVerticalMarker);
-                                ui.close();
+                    if active_kind == Some(PlotKind::Contour) {
+                        ui.add_enabled_ui(plot_enabled, |ui| {
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.contour_filled),
+                                    "Fill",
+                                )
+                                .on_hover_text("Toggle filled contour color bands")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleContourFill);
                             }
-                            if ui.button("Horizontal Marker").clicked() {
-                                ribbon_actions.push(RibbonAction::PlotAddHorizontalMarker);
-                                ui.close();
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.contour_labels),
+                                    "Labels",
+                                )
+                                .on_hover_text("Toggle contour value labels")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleContourLabels);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.contour_colorbar),
+                                    "Colorbar",
+                                )
+                                .on_hover_text("Toggle contour color bar legend")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleContourColorbar);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.show_axis_expressions),
+                                    "Axis Expr",
+                                )
+                                .on_hover_text("Toggle inline axis-expression placeholders")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                            }
+                        });
+                    } else if active_kind == Some(PlotKind::Plot3D) {
+                        ui.add_enabled_ui(plot_enabled, |ui| {
+                            if ui
+                                .button("Add Trace")
+                                .on_hover_text("Add another 3D trace expression row")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotAddTrace);
                             }
                             if ui
                                 .add_enabled(
-                                    plot_info.is_some_and(|info| info.marker_count > 0),
-                                    egui::Button::new("Clear Markers"),
+                                    plot_info.is_some_and(|info| info.trace_count > 0),
+                                    egui::Button::new("Remove Trace"),
                                 )
+                                .on_hover_text("Remove the active 3D trace")
                                 .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::PlotClearMarkers);
-                                ui.close();
+                                ribbon_actions.push(RibbonAction::PlotDeleteTrace);
                             }
-                        })
-                        .response
-                        .on_hover_text("Add or clear vertical/horizontal marker lines");
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.plot3d_wireframe),
+                                    "Wireframe",
+                                )
+                                .on_hover_text("Toggle 3D wireframe edges")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DWireframe);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.plot3d_surface_fill),
+                                    "Surface Fill",
+                                )
+                                .on_hover_text("Toggle shaded 3D surface fill")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DSurfaceFill);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.plot3d_use_colormap),
+                                    "Colormap",
+                                )
+                                .on_hover_text("Toggle colormap surface coloring")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DColormap);
+                            }
+                            ui.menu_button("Palette", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(colormap, label) in PLOT_COLORMAPS {
+                                        if ui
+                                            .selectable_label(info.plot3d_colormap == colormap, label)
+                                            .clicked()
+                                        {
+                                            ribbon_actions
+                                                .push(RibbonAction::PlotSet3DColormap(colormap));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Select the 3D colormap palette");
+                            let perspective = plot_info.is_some_and(|info| info.plot3d_perspective);
+                            if ui
+                                .selectable_label(
+                                    perspective,
+                                    if perspective {
+                                        "Perspective"
+                                    } else {
+                                        "Orthographic"
+                                    },
+                                )
+                                .on_hover_text("Toggle Perspective/Orthographic 3D projection")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DProjection);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.plot3d_colorbar),
+                                    "Colorbar",
+                                )
+                                .on_hover_text("Toggle 3D Z color bar legend")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DColorbar);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.show_axis_expressions),
+                                    "Axis Expr",
+                                )
+                                .on_hover_text("Toggle inline axis-expression placeholders")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                            }
+                        });
+                    } else {
                         if ui
-                            .selectable_label(plot_crosshair, "Crosshair")
-                            .on_hover_text("Toggle live hover crosshair and coordinate readout")
+                            .add_enabled(plot_enabled, egui::Button::new("Add Trace"))
+                            .on_hover_text("Add another trace expression row to the active plot")
                             .clicked()
                         {
-                            ribbon_actions.push(RibbonAction::PlotToggleCrosshair);
+                            ribbon_actions.push(RibbonAction::PlotAddTrace);
                         }
                         if ui
-                            .selectable_label(
-                                plot_info.is_some_and(|info| info.show_axis_expressions),
-                                "Axis Expr",
+                            .add_enabled(
+                                plot_enabled
+                                    && active_plot.is_some_and(|info| info.trace_count > 0),
+                                egui::Button::new("Remove Trace"),
                             )
-                            .on_hover_text("Toggle inline axis-expression placeholders")
+                            .on_hover_text("Remove the active trace from the plot")
                             .clicked()
                         {
-                            ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                            ribbon_actions.push(RibbonAction::PlotDeleteTrace);
                         }
-                    });
+                        ui.add_enabled_ui(plot_enabled, |ui| {
+                            ui.menu_button("Trace Type", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(style, label) in PLOT_TRACE_STYLES {
+                                        if ui
+                                            .selectable_label(info.trace_style == style, label)
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetTraceStyle(style));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace rendering style (Line, Bar, Scatter, …)");
+                            ui.menu_button("Line Style", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(style, label) in PLOT_LINE_STYLES {
+                                        if ui
+                                            .selectable_label(info.line_style == style, label)
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetLineStyle(style));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace line dash style");
+                            ui.menu_button("Thickness", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &thickness in PLOT_THICKNESSES {
+                                        let label = format_thickness(thickness);
+                                        if ui
+                                            .selectable_label(
+                                                (info.thickness - thickness).abs() < 1e-6,
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetThickness(thickness));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace line thickness in points");
+                            ui.menu_button("Symbol", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(symbol, label) in PLOT_SYMBOLS {
+                                        if ui
+                                            .selectable_label(info.symbol == symbol, label)
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetSymbol(symbol));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace point symbol marker");
+                            ui.menu_button("Color", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(label, color) in PLOT_COLORS {
+                                        let text = egui::RichText::new(format!("■ {label}"))
+                                            .color(Color32::from_rgb(color.r, color.g, color.b));
+                                        if ui
+                                            .selectable_label(info.color == color, text)
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetColor(color));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace color");
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.legend_visible),
+                                    "Legend",
+                                )
+                                .on_hover_text("Toggle the plot legend")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleLegend);
+                            }
+                        });
+                        ui.separator();
+                        ui.add_enabled_ui(plot_enabled, |ui| {
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.log_x),
+                                    "Log Scale X",
+                                )
+                                .on_hover_text("Toggle base-10 logarithmic X/θ axis scaling")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleLogX);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.log_y),
+                                    "Log Scale Y",
+                                )
+                                .on_hover_text("Toggle base-10 logarithmic Y/r axis scaling")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleLogY);
+                            }
+                            let boxed = plot_info.is_none_or(|info| info.boxed);
+                            if ui
+                                .selectable_label(false, if boxed { "Boxed" } else { "Crossed" })
+                                .on_hover_text("Toggle Crossed/Boxed axis style")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleBoxedCrossed);
+                            }
+                            let gridlines = plot_info
+                                .is_some_and(|info| info.gridlines_x || info.gridlines_y);
+                            if ui
+                                .selectable_label(gridlines, "Gridlines")
+                                .on_hover_text("Toggle plot gridlines")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleGridlines);
+                            }
+                            ui.menu_button("Markers", |ui| {
+                                if ui.button("Vertical Marker").clicked() {
+                                    ribbon_actions.push(RibbonAction::PlotAddVerticalMarker);
+                                    ui.close();
+                                }
+                                if ui.button("Horizontal Marker").clicked() {
+                                    ribbon_actions.push(RibbonAction::PlotAddHorizontalMarker);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        plot_info.is_some_and(|info| info.marker_count > 0),
+                                        egui::Button::new("Clear Markers"),
+                                    )
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::PlotClearMarkers);
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Add or clear vertical/horizontal marker lines");
+                            if ui
+                                .selectable_label(plot_crosshair, "Crosshair")
+                                .on_hover_text("Toggle live hover crosshair and coordinate readout")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleCrosshair);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.show_axis_expressions),
+                                    "Axis Expr",
+                                )
+                                .on_hover_text("Toggle inline axis-expression placeholders")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                            }
+                        });
+                    }
                 }
                 RibbonTab::Document => {
                     ui.vertical(|ui| {
@@ -5558,6 +7241,7 @@ impl MathcrabApp {
                     });
                 }
             });
+            }
 
             if let Some(snapshot) = &recovery_first {
                 ui.separator();
@@ -5610,6 +7294,15 @@ impl MathcrabApp {
         }
         for action in ribbon_actions {
             self.handle_ribbon_action(action, &ctx);
+        }
+        for action in text_actions {
+            self.apply_text_format_action(action);
+        }
+        if open_hyperlink {
+            self.open_hyperlink_dialog();
+        }
+        if insert_inline_math {
+            self.insert_rich_embedded_math();
         }
         self.sync_sheet_if_needed();
         self.update_window_title(&ctx);
@@ -5790,10 +7483,10 @@ impl MathcrabApp {
                 }
             }
             RibbonAction::InsertTextBox => {
-                if self.placement == Some(RegionTool::Text) {
+                if self.placement == Some(RegionTool::RichText) {
                     self.placement = None;
                 } else {
-                    self.begin_placement(RegionTool::Text);
+                    self.begin_placement(RegionTool::RichText);
                 }
             }
             RibbonAction::InsertTextBlock => {
@@ -5882,6 +7575,12 @@ impl MathcrabApp {
             }
             RibbonAction::RecalculateNow => {
                 self.force_recalculate();
+            }
+            RibbonAction::OpenFind => {
+                self.open_find_panel(false);
+            }
+            RibbonAction::OpenReplace => {
+                self.open_find_panel(true);
             }
             RibbonAction::SetPageViewMode(mode) => {
                 self.set_page_view_mode(mode);
@@ -5978,6 +7677,17 @@ impl MathcrabApp {
             }
             RibbonAction::InsertXyPlot
             | RibbonAction::InsertPolarPlot
+            | RibbonAction::InsertContourPlot
+            | RibbonAction::InsertPlot3DPlot
+            | RibbonAction::PlotToggleContourFill
+            | RibbonAction::PlotToggleContourLabels
+            | RibbonAction::PlotToggleContourColorbar
+            | RibbonAction::PlotToggle3DWireframe
+            | RibbonAction::PlotToggle3DSurfaceFill
+            | RibbonAction::PlotToggle3DColormap
+            | RibbonAction::PlotSet3DColormap(_)
+            | RibbonAction::PlotToggle3DProjection
+            | RibbonAction::PlotToggle3DColorbar
             | RibbonAction::PlotAddTrace
             | RibbonAction::PlotDeleteTrace
             | RibbonAction::PlotSetTraceStyle(_)
@@ -6015,6 +7725,171 @@ impl MathcrabApp {
             RibbonAction::InsertInputControl(tool) => {
                 self.insert_input_control(tool);
             }
+            RibbonAction::InsertIntegral => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertIntegral);
+                }
+            }
+            RibbonAction::InsertDerivative { partial } => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertDerivative { partial });
+                }
+            }
+            RibbonAction::InsertSummation => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertSummation);
+                }
+            }
+            RibbonAction::InsertProduct => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertProduct);
+                }
+            }
+            RibbonAction::InsertLimit => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertLimit);
+                }
+            }
+            RibbonAction::InsertGradient => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertGradient);
+                }
+            }
+            RibbonAction::InsertPostfix(kind) => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertPostfix(kind));
+                }
+            }
+            RibbonAction::InsertInfix(kind) => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertInfix(kind));
+                }
+            }
+            RibbonAction::InsertGlobalDefine => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertGlobalDefine);
+                }
+            }
+            RibbonAction::InsertBoldEqual => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertBoldEqual);
+                }
+            }
+            RibbonAction::InsertSymbolicEval => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertSymbolicEval);
+                }
+            }
+            RibbonAction::InsertProgram => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertProgram);
+                }
+            }
+            RibbonAction::InsertProgramStatement(kind) => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertProgramStatement(kind));
+                }
+            }
+            RibbonAction::AddSymbolicKeyword(name) => {
+                if self.ensure_math_editing() {
+                    if matches!(
+                        self.struct_editor.as_ref().map(|(_, se)| se.stmt()),
+                        Some(MathEditStmt::SymbolicEval { .. })
+                    ) {
+                        self.apply_math_action(MathEditAction::AddSymbolicKeyword(name));
+                    } else {
+                        self.apply_math_action(MathEditAction::InsertSymbolicEval);
+                        self.apply_math_action(MathEditAction::AddSymbolicKeyword(name));
+                    }
+                }
+            }
+            RibbonAction::RemoveSymbolicKeyword => {
+                self.apply_math_action(MathEditAction::RemoveSymbolicKeyword);
+            }
+            RibbonAction::ToggleHideSymbolicLhs => {
+                self.apply_math_action(MathEditAction::ToggleHideSymbolicLhs);
+            }
+            RibbonAction::ToggleHideSymbolicKeywords => {
+                self.apply_math_action(MathEditAction::ToggleHideSymbolicKeywords);
+            }
+            RibbonAction::SetLabel(label) => {
+                self.active_label = label;
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::SetLabel(label));
+                }
+            }
+            RibbonAction::ResultFormatEdit(edit) => {
+                self.apply_result_format_ribbon_edit(edit);
+            }
+            RibbonAction::MatrixInsertRowAbove => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::MatrixInsertRowAbove);
+                }
+            }
+            RibbonAction::MatrixInsertRowBelow => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::MatrixInsertRowBelow);
+                }
+            }
+            RibbonAction::MatrixInsertColLeft => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::MatrixInsertColLeft);
+                }
+            }
+            RibbonAction::MatrixInsertColRight => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::MatrixInsertColRight);
+                }
+            }
+            RibbonAction::MatrixDeleteRow => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::MatrixDeleteRow);
+                }
+            }
+            RibbonAction::MatrixDeleteCol => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::MatrixDeleteCol);
+                }
+            }
+            RibbonAction::MatrixSetSize { rows, cols } => {
+                self.matrix_picker_rows = rows.clamp(1, 6);
+                self.matrix_picker_cols = cols.clamp(1, 8);
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertMatrix { rows, cols });
+                }
+            }
+            RibbonAction::InsertMatrixOperator(kind) => {
+                if self.ensure_math_editing() {
+                    let edit_action = match kind {
+                        MatrixOperatorKind::Transpose => {
+                            MathEditAction::InsertPostfix(PostfixKind::Transpose)
+                        }
+                        MatrixOperatorKind::Determinant => {
+                            MathEditAction::InsertPostfix(PostfixKind::Determinant)
+                        }
+                        MatrixOperatorKind::Inverse => {
+                            MathEditAction::InsertPostfix(PostfixKind::Inverse)
+                        }
+                        MatrixOperatorKind::Cross => MathEditAction::InsertInfix(InfixKind::Cross),
+                        MatrixOperatorKind::Vectorize => {
+                            MathEditAction::InsertPostfix(PostfixKind::Vectorize)
+                        }
+                        MatrixOperatorKind::MatrixRow => {
+                            MathEditAction::InsertInfix(InfixKind::MatrixRow)
+                        }
+                        MatrixOperatorKind::MatrixColumn => {
+                            MathEditAction::InsertInfix(InfixKind::MatrixColumn)
+                        }
+                        MatrixOperatorKind::VectorSum => {
+                            MathEditAction::InsertPostfix(PostfixKind::VectorSum)
+                        }
+                    };
+                    self.apply_math_action(edit_action);
+                }
+            }
+            RibbonAction::InsertConstant(symbol) => {
+                self.insert_ribbon_constant(symbol);
+            }
         }
     }
 
@@ -6027,6 +7902,56 @@ impl MathcrabApp {
         }
         self.create_region_on_current_page(RegionTool::Math)
             .is_some()
+    }
+
+    fn ensure_math_editing(&mut self) -> bool {
+        if self.active_math_editing() {
+            return true;
+        }
+        if self.editor.is_editing() {
+            return false;
+        }
+        if let Some(region_id) = self.model.selected_region
+            && self
+                .document
+                .worksheet
+                .region(region_id)
+                .is_some_and(|region| matches!(region.kind, mathcrab_document::RegionKind::Math(_)))
+        {
+            return self.start_editing_region(region_id);
+        }
+        self.create_region_on_current_page(RegionTool::Math)
+            .is_some()
+    }
+
+    fn formatting_target_region(&self) -> Option<u64> {
+        self.model.selected_region.filter(|region_id| {
+            self.document
+                .worksheet
+                .region(*region_id)
+                .is_some_and(|region| matches!(region.kind, mathcrab_document::RegionKind::Math(_)))
+        })
+    }
+
+    fn apply_result_format_ribbon_edit(&mut self, edit: ResultFormatEdit) {
+        let target = self.formatting_target_region();
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        apply_result_format_edit(&mut self.document.worksheet, target, edit);
+        self.finish_structural("format result", before);
+    }
+
+    fn insert_ribbon_constant(&mut self, symbol: &str) {
+        if self.active_math_editing() {
+            self.apply_math_text(symbol);
+        } else if self.editor.is_editing() {
+            self.editor.insert_text(symbol);
+            if self.editor.dirty() {
+                self.document.mark_dirty();
+            }
+        } else if self.ensure_active_math_region() {
+            self.apply_math_text(symbol);
+        }
     }
 
     fn insert_ribbon_operator(&mut self, kind: OperatorPaletteKind) {
@@ -6203,6 +8128,18 @@ impl MathcrabApp {
             }
             return;
         }
+        if self.find_open {
+            let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            if escape {
+                ctx.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
+                self.find_open = false;
+                self.find_field_focused = false;
+                self.find_field_focus = None;
+                return;
+            }
+        }
         let dropped_paths: Vec<PathBuf> = ctx.input(|input| {
             input
                 .raw
@@ -6215,6 +8152,8 @@ impl MathcrabApp {
             self.drop_path(&path);
         }
 
+        let rich_editing = self.active_rich_text_editing();
+        let math_editing = self.active_math_editing();
         let (
             open,
             new,
@@ -6231,8 +8170,12 @@ impl MathcrabApp {
             create_math,
             create_text_block,
             recalculate,
+            find,
+            replace,
             create_xy_plot,
             create_polar_plot,
+            create_contour_plot,
+            create_plot3d,
         ) = ctx.input(|input| {
             let command = input.modifiers.command || input.modifiers.ctrl;
             let shift = input.modifiers.shift;
@@ -6244,16 +8187,20 @@ impl MathcrabApp {
                 command && input.key_pressed(egui::Key::Tab) && !shift,
                 command && input.key_pressed(egui::Key::Tab) && shift,
                 command && !shift && input.key_pressed(egui::Key::S),
-                command && shift && input.key_pressed(egui::Key::S),
+                command && shift && input.key_pressed(egui::Key::S) && !math_editing,
                 command && shift && input.key_pressed(egui::Key::E),
-                command && shift && input.key_pressed(egui::Key::P),
+                command && shift && input.key_pressed(egui::Key::P) && !math_editing,
                 command && !shift && input.key_pressed(egui::Key::Comma),
                 !command && input.key_pressed(egui::Key::F1),
-                command && shift && input.key_pressed(egui::Key::M),
+                command && shift && input.key_pressed(egui::Key::M) && !rich_editing,
                 command && shift && input.key_pressed(egui::Key::T),
                 !shift && input.key_pressed(egui::Key::F5),
+                command && !shift && input.key_pressed(egui::Key::F),
+                command && !shift && input.key_pressed(egui::Key::H),
                 command && !shift && input.key_pressed(egui::Key::Num2),
                 command && !shift && input.key_pressed(egui::Key::Num7),
+                command && !shift && input.key_pressed(egui::Key::Num5),
+                command && !shift && input.key_pressed(egui::Key::Num3),
             )
         });
         if open {
@@ -6301,16 +8248,31 @@ impl MathcrabApp {
         if recalculate {
             self.force_recalculate();
         }
+        if find {
+            self.open_find_panel(false);
+        }
+        if replace {
+            self.open_find_panel(true);
+        }
         if create_xy_plot {
             self.create_plot_on_current_page(PlotKind::Xy);
         }
         if create_polar_plot {
             self.create_plot_on_current_page(PlotKind::Polar);
         }
+        if create_contour_plot {
+            self.create_plot_on_current_page(PlotKind::Contour);
+        }
+        if create_plot3d {
+            self.create_plot_on_current_page(PlotKind::Plot3D);
+        }
     }
 
     fn process_editor_events(&mut self, ctx: &egui::Context) {
         if self.any_dialog_open() {
+            return;
+        }
+        if self.find_open && self.find_field_focused {
             return;
         }
         if self.plot_field_edit.is_some() {
@@ -6375,7 +8337,18 @@ impl MathcrabApp {
         for event in events {
             match event {
                 egui::Event::Copy => {
-                    if self.active_math_editing() {
+                    if self.active_rich_text_editing() {
+                        let text = self.editor.active_rich_text_editor().and_then(|editor| {
+                            if editor.embedded_edit().is_some() {
+                                editor.embedded_selected_source()
+                            } else {
+                                editor.copy_selection()
+                            }
+                        });
+                        if let Some(text) = text {
+                            ctx.copy_text(text);
+                        }
+                    } else if self.active_math_editing() {
                         if let Some(text) = self.copy_math_selection() {
                             ctx.copy_text(text);
                         }
@@ -6386,7 +8359,24 @@ impl MathcrabApp {
                     }
                 }
                 egui::Event::Cut => {
-                    if self.active_math_editing() {
+                    if self.active_rich_text_editing() {
+                        let embedded = self
+                            .editor
+                            .active_rich_text_editor()
+                            .is_some_and(|editor| editor.embedded_edit().is_some());
+                        let mut copied = None;
+                        self.apply_rich_edit("cut", |editor| {
+                            copied = if embedded {
+                                editor.cut_embedded_selection()
+                            } else {
+                                editor.cut_selection()
+                            };
+                            copied.is_some()
+                        });
+                        if let Some(text) = copied {
+                            ctx.copy_text(text);
+                        }
+                    } else if self.active_math_editing() {
                         if let Some(text) = self.cut_math_selection() {
                             ctx.copy_text(text);
                         }
@@ -6397,14 +8387,38 @@ impl MathcrabApp {
                     }
                 }
                 egui::Event::Paste(text) => {
-                    if self.active_math_editing() {
+                    if self.active_rich_text_editing() {
+                        if self
+                            .editor
+                            .active_rich_text_editor()
+                            .is_some_and(|editor| editor.embedded_edit().is_some())
+                        {
+                            self.apply_rich_edit("paste math", |editor| {
+                                editor.insert_embedded_edit_text(&text)
+                            });
+                        } else {
+                            self.apply_rich_edit("paste", |editor| editor.paste(&text));
+                        }
+                    } else if self.active_math_editing() {
                         self.paste_math_text(&text);
                     } else if self.editor.is_editing() {
                         self.editor.paste(&text);
                     }
                 }
                 egui::Event::Text(text) => {
-                    if self.active_math_editing() {
+                    if self.active_rich_text_editing() {
+                        if self
+                            .editor
+                            .active_rich_text_editor()
+                            .is_some_and(|editor| editor.embedded_edit().is_some())
+                        {
+                            self.apply_rich_edit("edit embedded math", |editor| {
+                                editor.insert_embedded_edit_text(&text)
+                            });
+                        } else {
+                            self.apply_rich_edit("type", |editor| editor.insert_text(&text));
+                        }
+                    } else if self.active_math_editing() {
                         if text == " " && has_space_key {
                             continue;
                         }
@@ -6422,7 +8436,22 @@ impl MathcrabApp {
                                 self.editor.set_ime_preedit(&text);
                             }
                             egui::ImeEvent::Commit(text) => {
-                                if self.active_math_editing() {
+                                if self.active_rich_text_editing() {
+                                    self.editor.clear_ime_preedit();
+                                    if self
+                                        .editor
+                                        .active_rich_text_editor()
+                                        .is_some_and(|editor| editor.embedded_edit().is_some())
+                                    {
+                                        self.apply_rich_edit("edit embedded math", |editor| {
+                                            editor.insert_embedded_edit_text(&text)
+                                        });
+                                    } else {
+                                        self.apply_rich_edit("type", |editor| {
+                                            editor.insert_text(&text)
+                                        });
+                                    }
+                                } else if self.active_math_editing() {
                                     self.editor.clear_ime_preedit();
                                     self.apply_math_text(&text);
                                 } else {
@@ -6432,7 +8461,9 @@ impl MathcrabApp {
                             egui::ImeEvent::DeleteSurrounding {
                                 before_chars,
                                 after_chars,
-                            } if !self.active_math_editing() => {
+                            } if !self.active_math_editing()
+                                && !self.active_rich_text_editing() =>
+                            {
                                 self.editor
                                     .delete_ime_surrounding(before_chars, after_chars);
                             }
@@ -6548,9 +8579,9 @@ impl MathcrabApp {
         let extend = modifiers.shift;
         if self.active_math_editing() {
             if command {
-                match key {
-                    egui::Key::Z => {
-                        if modifiers.shift {
+                if modifiers.shift {
+                    match key {
+                        egui::Key::Z => {
                             let can_struct_redo = self
                                 .struct_editor
                                 .as_ref()
@@ -6560,16 +8591,53 @@ impl MathcrabApp {
                             } else {
                                 self.perform_redo();
                             }
+                        }
+                        egui::Key::I => {
+                            self.apply_math_action(MathEditAction::InsertIntegral);
+                        }
+                        egui::Key::D => {
+                            self.apply_math_action(MathEditAction::InsertDerivative {
+                                partial: false,
+                            });
+                        }
+                        egui::Key::P => {
+                            self.apply_math_action(MathEditAction::InsertDerivative {
+                                partial: true,
+                            });
+                        }
+                        egui::Key::S => {
+                            self.apply_math_action(MathEditAction::InsertSummation);
+                        }
+                        egui::Key::Num3 => {
+                            self.apply_math_action(MathEditAction::InsertProduct);
+                        }
+                        egui::Key::T => {
+                            self.apply_math_action(MathEditAction::InsertPostfix(
+                                PostfixKind::Transpose,
+                            ));
+                        }
+                        egui::Key::G => {
+                            self.apply_math_action(MathEditAction::InsertGlobalDefine);
+                        }
+                        egui::Key::Num6 => {
+                            self.apply_math_action(MathEditAction::InsertInfix(
+                                InfixKind::MatrixColumn,
+                            ));
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                match key {
+                    egui::Key::Z => {
+                        let can_struct_undo = self
+                            .struct_editor
+                            .as_ref()
+                            .is_some_and(|(_, se)| se.can_undo());
+                        if can_struct_undo {
+                            self.apply_math_action(MathEditAction::Undo);
                         } else {
-                            let can_struct_undo = self
-                                .struct_editor
-                                .as_ref()
-                                .is_some_and(|(_, se)| se.can_undo());
-                            if can_struct_undo {
-                                self.apply_math_action(MathEditAction::Undo);
-                            } else {
-                                self.perform_undo();
-                            }
+                            self.perform_undo();
                         }
                     }
                     egui::Key::Y => {
@@ -6603,14 +8671,23 @@ impl MathcrabApp {
                             ctx.copy_text(text);
                         }
                     }
-                    egui::Key::G if !modifiers.shift => {
+                    egui::Key::G => {
                         self.apply_math_action(MathEditAction::ToggleGreek);
                     }
-                    egui::Key::M if !modifiers.shift => {
+                    egui::Key::M => {
                         self.apply_math_action(MathEditAction::InsertMatrix { rows: 2, cols: 2 });
                     }
                     egui::Key::Backslash => {
                         self.apply_math_action(MathEditAction::NthRoot);
+                    }
+                    egui::Key::Period => {
+                        self.apply_math_action(MathEditAction::InsertSymbolicEval);
+                    }
+                    egui::Key::Equals => {
+                        self.apply_math_action(MathEditAction::InsertBoldEqual);
+                    }
+                    egui::Key::Num8 => {
+                        self.apply_math_action(MathEditAction::InsertInfix(InfixKind::Cross));
                     }
                     _ => {}
                 }
@@ -6687,6 +8764,221 @@ impl MathcrabApp {
                 }
                 egui::Key::Delete => {
                     self.apply_math_action(MathEditAction::Delete);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.active_rich_text_editing() {
+            let embedded_editing = self
+                .editor
+                .active_rich_text_editor()
+                .is_some_and(|editor| editor.embedded_edit().is_some());
+            if command {
+                match key {
+                    egui::Key::Z => {
+                        if modifiers.shift {
+                            self.perform_redo();
+                        } else {
+                            self.perform_undo();
+                        }
+                    }
+                    egui::Key::Y => {
+                        self.perform_redo();
+                    }
+                    egui::Key::A => {
+                        if embedded_editing {
+                            if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                                editor.select_all_embedded_edit();
+                            }
+                        } else if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                            editor.select_all();
+                        }
+                        self.history.break_coalescing();
+                    }
+                    egui::Key::C => {
+                        let text = self.editor.active_rich_text_editor().and_then(|editor| {
+                            if editor.embedded_edit().is_some() {
+                                editor.embedded_selected_source()
+                            } else {
+                                editor.copy_selection()
+                            }
+                        });
+                        if let Some(text) = text {
+                            ctx.copy_text(text);
+                        }
+                    }
+                    egui::Key::X => {
+                        let mut copied = None;
+                        self.apply_rich_edit("cut", |editor| {
+                            copied = if editor.embedded_edit().is_some() {
+                                editor.cut_embedded_selection()
+                            } else {
+                                editor.cut_selection()
+                            };
+                            copied.is_some()
+                        });
+                        if let Some(text) = copied {
+                            ctx.copy_text(text);
+                        }
+                    }
+                    egui::Key::B if !modifiers.shift && !embedded_editing => {
+                        self.apply_text_format_action(TextFormatAction::ToggleBold);
+                    }
+                    egui::Key::I if !modifiers.shift && !embedded_editing => {
+                        self.apply_text_format_action(TextFormatAction::ToggleItalic);
+                    }
+                    egui::Key::U if !modifiers.shift && !embedded_editing => {
+                        self.apply_text_format_action(TextFormatAction::ToggleUnderline);
+                    }
+                    egui::Key::K if !modifiers.shift => {
+                        self.open_hyperlink_dialog();
+                    }
+                    egui::Key::M if modifiers.shift && !embedded_editing => {
+                        self.insert_rich_embedded_math();
+                    }
+                    egui::Key::Home => {
+                        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                            if embedded_editing {
+                                editor.set_embedded_edit_caret(0);
+                            } else {
+                                editor.move_document_start(extend);
+                            }
+                        }
+                        self.history.break_coalescing();
+                    }
+                    egui::Key::End => {
+                        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                            if embedded_editing {
+                                let len =
+                                    editor.embedded_edit().map_or(0, |edit| edit.source.len());
+                                editor.set_embedded_edit_caret(len);
+                            } else {
+                                editor.move_document_end(extend);
+                            }
+                        }
+                        self.history.break_coalescing();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if modifiers.alt {
+                return;
+            }
+            if embedded_editing {
+                match key {
+                    egui::Key::Escape | egui::Key::Enter => {
+                        self.apply_rich_edit("finish embedded math", |editor| {
+                            editor.commit_embedded_edit()
+                        });
+                    }
+                    egui::Key::Tab => {
+                        ctx.input_mut(|input| {
+                            input.consume_key(modifiers, egui::Key::Tab);
+                        });
+                        self.apply_rich_edit("finish embedded math", |editor| {
+                            editor.commit_embedded_edit()
+                        });
+                    }
+                    egui::Key::ArrowLeft => {
+                        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                            editor.move_embedded_edit_left(extend);
+                        }
+                    }
+                    egui::Key::ArrowRight => {
+                        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                            editor.move_embedded_edit_right(extend);
+                        }
+                    }
+                    egui::Key::Backspace => {
+                        self.apply_rich_edit("edit embedded math", |editor| {
+                            editor.backspace_embedded_edit()
+                        });
+                    }
+                    egui::Key::Delete => {
+                        self.apply_rich_edit("edit embedded math", |editor| {
+                            editor.delete_embedded_edit()
+                        });
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            match key {
+                egui::Key::Escape => {
+                    let embedded = self
+                        .editor
+                        .active_rich_text_editor()
+                        .is_some_and(|editor| editor.embedded_edit().is_some());
+                    if embedded {
+                        self.apply_rich_edit("finish embedded math", |editor| {
+                            editor.commit_embedded_edit()
+                        });
+                    } else {
+                        let region = self.editor.active_region();
+                        self.finish_editing();
+                        self.pending_region_focus = region;
+                    }
+                }
+                egui::Key::ArrowLeft => {
+                    if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                        editor.move_left(extend);
+                    }
+                    self.history.break_coalescing();
+                }
+                egui::Key::ArrowRight => {
+                    if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                        editor.move_right(extend);
+                    }
+                    self.history.break_coalescing();
+                }
+                egui::Key::ArrowUp => {
+                    if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                        editor.move_up(extend);
+                    }
+                    self.history.break_coalescing();
+                }
+                egui::Key::ArrowDown => {
+                    if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                        editor.move_down(extend);
+                    }
+                    self.history.break_coalescing();
+                }
+                egui::Key::Home => {
+                    if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                        editor.move_home(extend);
+                    }
+                    self.history.break_coalescing();
+                }
+                egui::Key::End => {
+                    if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                        editor.move_end(extend);
+                    }
+                    self.history.break_coalescing();
+                }
+                egui::Key::Backspace => {
+                    self.apply_rich_edit("backspace", |editor| editor.backspace());
+                }
+                egui::Key::Delete => {
+                    self.apply_rich_edit("delete", |editor| editor.delete());
+                }
+                egui::Key::Enter => {
+                    let enter_embedded =
+                        self.editor.active_rich_text_editor().is_some_and(|editor| {
+                            editor
+                                .embedded_math_id_at(editor.selection().focus)
+                                .is_some()
+                        });
+                    if enter_embedded {
+                        let mut entered = false;
+                        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                            entered = editor.enter_embedded_math_at_caret();
+                        }
+                        let _ = entered;
+                    } else {
+                        self.apply_rich_edit("newline", |editor| editor.insert_newline());
+                    }
                 }
                 _ => {}
             }
@@ -7012,6 +9304,8 @@ impl MathcrabApp {
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        self.show_find_panel(ctx);
+        self.show_hyperlink_dialog(ctx);
         self.show_page_setup_dialog(ctx);
         self.show_display_dialog(ctx);
         self.show_shortcuts_dialog(ctx);
@@ -7424,10 +9718,14 @@ impl MathcrabApp {
                 "File: Ctrl/Cmd+N new · Ctrl/Cmd+O open · Ctrl/Cmd+S save · Shift+Ctrl/Cmd+S save as",
                 "Export: Shift+Ctrl/Cmd+E export all pages · PDF menu: current page, print/open",
                 "Settings: Ctrl/Cmd+Shift+P page setup · Ctrl/Cmd+, display preferences · F1 shortcuts · F5 recalculate",
-                "Create: click page and type (\" for text) · Ctrl+Shift+M math · Ctrl+T text box · Ctrl+Shift+T text block",
+                "Create: click page and type (\" for text) · Ctrl+Shift+M math · Ctrl+Shift+T text block · Ctrl+T new tab · Ctrl+W close tab",
+                "Rich text: Ctrl+B bold · Ctrl+I italic · Ctrl+U underline · Ctrl+K hyperlink · Ctrl+Shift+M inline math · Ctrl+F find · Ctrl+H replace",
                 "Math edit: : define (:=) · = evaluate · / fraction · ^ power · \\ sqrt · Ctrl+\\ nth root · [ subscript · | abs · ( parens",
                 "Math advanced: Ctrl+G Latin↔Greek · Ctrl+M 2×2 matrix · Shift+Space add col / shrink sel · Shift+Enter add row",
-                "Plots: Ctrl+2 insert XY plot · Ctrl+7 insert polar plot · click axis/trace placeholders to edit inline",
+                "Calculus: Ctrl+Shift+I integral · Ctrl+Shift+D derivative · Ctrl+Shift+P partial derivative · Ctrl+Shift+S sum · Ctrl+Shift+3 product",
+                "Programming: ] program block · Enter adds step · { local assign ← · if/for/while/try via Programming menu",
+                "Symbolics & operators: Ctrl+. symbolic → · Ctrl+Shift+T transpose · Ctrl+8 cross · Ctrl+Shift+G global define · Ctrl+= bold equal",
+                "Plots: Ctrl+2 XY · Ctrl+7 polar · Ctrl+5 contour · Ctrl+3 3D · drag 3D to orbit · scroll over 3D to zoom",
                 "Math nav: Space expand selection · Tab/Shift+Tab next/prev slot · Arrows 2D navigate · Enter commit & advance below",
                 "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Ctrl+D duplicate",
                 "Canvas: Tab/Shift+Tab focus · Enter/F2 edit · Esc leave edit/clear · Arrows move 10 pt · Shift+Arrows resize · Delete removes",
@@ -7643,6 +9941,179 @@ impl MathcrabApp {
         None
     }
 
+    fn pointer_rich_position_at(&self, doc_point: Point) -> Option<RichTextPosition> {
+        let geometry = self.active_rich_geometry.as_ref()?;
+        if self.editor.active_region() != Some(geometry.region_id) {
+            return None;
+        }
+        let document = self.editor.region_rich_text_document(geometry.region_id)?;
+        let local = Point {
+            x: doc_point.x - geometry.content_origin.x,
+            y: doc_point.y - geometry.content_origin.y,
+        };
+        Some(geometry.layout.hit_test(document, local))
+    }
+
+    fn pointer_rich_embedded_at(&self, doc_point: Point) -> Option<u64> {
+        let geometry = self.active_rich_geometry.as_ref()?;
+        if self.editor.active_region() != Some(geometry.region_id) {
+            return None;
+        }
+        let local = Point {
+            x: doc_point.x - geometry.content_origin.x,
+            y: doc_point.y - geometry.content_origin.y,
+        };
+        geometry
+            .layout
+            .embedded_math_rect_at(local)
+            .map(|(id, _)| id)
+    }
+
+    fn paint_find_highlights(
+        &self,
+        painter: &egui::Painter,
+        region: &RegionDisplay,
+        canvas_min: Pos2,
+        palette: Palette,
+        shaper: &EguiShaper<'_>,
+    ) {
+        if !self.find_open || self.find_state.matches.is_empty() {
+            return;
+        }
+        let page_origin = self.sheet.page_origin(region.page);
+        let content_origin = Point {
+            x: page_origin.x + region.pos.x + REGION_PADDING,
+            y: page_origin.y + region.pos.y + REGION_PADDING,
+        };
+        let zoom = self.model.view.zoom();
+        let highlight_all = self.find_options.highlight_all;
+        for (index, matched) in self.find_state.matches.iter().enumerate() {
+            if matched.region_id() != region.id {
+                continue;
+            }
+            let is_current = self.find_state.current == Some(index);
+            if !is_current && !highlight_all {
+                continue;
+            }
+            let color = if is_current {
+                Color32::from_rgba_unmultiplied(242, 107, 29, 150)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 220, 40, 120)
+            };
+            let rects: Vec<DocRect> = match (&region.kind, matched.location) {
+                (RegionDisplayKind::Text { text, .. }, MatchLocation::Text { start, end, .. }) => {
+                    let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
+                    let geometry = TextGeometry::new_with_measurer(
+                        text,
+                        wrap_width,
+                        TEXT_FONT_SIZE,
+                        TEXT_LINE_HEIGHT,
+                        shaper,
+                    );
+                    let range = start.min(text.len())..end.min(text.len());
+                    geometry.selection_rects(text, &range)
+                }
+                (
+                    RegionDisplayKind::RichText {
+                        document, outcomes, ..
+                    },
+                    MatchLocation::RichText {
+                        paragraph,
+                        start,
+                        end,
+                        ..
+                    },
+                ) => {
+                    let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
+                    let active_embedded =
+                        self.editor.active_rich_text_editor().and_then(|editor| {
+                            editor
+                                .embedded_edit()
+                                .map(|edit| (edit.id, edit.source.clone()))
+                        });
+                    let layout = layout_rich_region(
+                        document,
+                        outcomes,
+                        wrap_width,
+                        painter,
+                        zoom,
+                        active_embedded,
+                    );
+                    layout.selection_rects(
+                        document,
+                        RichTextPosition::new(paragraph, start),
+                        RichTextPosition::new(paragraph, end),
+                    )
+                }
+                (
+                    RegionDisplayKind::RichText {
+                        document, outcomes, ..
+                    },
+                    MatchLocation::EmbeddedMath { id, .. },
+                ) => {
+                    let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
+                    let active_embedded =
+                        self.editor.active_rich_text_editor().and_then(|editor| {
+                            editor
+                                .embedded_edit()
+                                .map(|edit| (edit.id, edit.source.clone()))
+                        });
+                    let layout = layout_rich_region(
+                        document,
+                        outcomes,
+                        wrap_width,
+                        painter,
+                        zoom,
+                        active_embedded,
+                    );
+                    layout
+                        .lines
+                        .iter()
+                        .flat_map(|line| {
+                            line.segments.iter().filter_map(move |segment| {
+                                let RichTextSegmentKind::EmbeddedMath { id: seg_id, .. } =
+                                    &segment.kind
+                                else {
+                                    return None;
+                                };
+                                (*seg_id == id).then(|| {
+                                    DocRect::new(
+                                        segment.x,
+                                        line.baseline - line.ascent,
+                                        segment.width.max(1.0),
+                                        line.height.max(1.0),
+                                    )
+                                })
+                            })
+                        })
+                        .collect()
+                }
+                (
+                    RegionDisplayKind::Math { source, layout, .. },
+                    MatchLocation::Math { start, end, .. },
+                ) => {
+                    let style = LayoutStyle::new(MATH_FONT_SIZE);
+                    let geometry = MathGeometry::from_math_layout(source, layout, &style);
+                    geometry.selection_rects(&(start..end))
+                }
+                _ => Vec::new(),
+            };
+            for rect in rects {
+                let screen =
+                    local_rect_to_screen(&self.model.view, rect, content_origin, canvas_min);
+                let expanded = screen.expand(1.0);
+                painter.rect_filled(expanded, 1.0, color);
+                if is_current {
+                    painter.rect_stroke(
+                        expanded,
+                        1.0,
+                        Stroke::new(1.5, palette.selection_border),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+    }
     fn prepare_image_textures(&mut self, ctx: &egui::Context) -> HashMap<u64, egui::TextureHandle> {
         let mut entries = Vec::new();
         for region in &self.sheet.document_regions {
@@ -7726,13 +10197,15 @@ impl MathcrabApp {
         });
 
         // Keyboard zoom shortcuts work even without the pointer over the canvas.
+        let math_editing_for_zoom = self.active_math_editing();
         let (key_zoom_in, key_zoom_out, key_zoom_reset) = ui.input(|input| {
             let command = input.modifiers.command;
             (
                 command
+                    && !math_editing_for_zoom
                     && (input.key_pressed(egui::Key::Plus) || input.key_pressed(egui::Key::Equals)),
-                command && input.key_pressed(egui::Key::Minus),
-                command && input.key_pressed(egui::Key::Num0),
+                command && !math_editing_for_zoom && input.key_pressed(egui::Key::Minus),
+                command && !math_editing_for_zoom && input.key_pressed(egui::Key::Num0),
             )
         });
         if key_zoom_in {
@@ -7794,6 +10267,39 @@ impl MathcrabApp {
                 geometry,
             });
         }
+        self.active_rich_geometry = None;
+        if let Some(region_id) = self.editor.active_region()
+            && self.editor.region_is_rich_text(region_id)
+            && let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id)
+            && let RegionDisplayKind::RichText {
+                document, outcomes, ..
+            } = &region.kind
+        {
+            let page_origin = self.sheet.page_origin(region.page);
+            let content_origin = Point {
+                x: page_origin.x + region.pos.x + REGION_PADDING,
+                y: page_origin.y + region.pos.y + REGION_PADDING,
+            };
+            let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
+            let active_embedded = self.editor.active_rich_text_editor().and_then(|editor| {
+                editor
+                    .embedded_edit()
+                    .map(|edit| (edit.id, edit.source.clone()))
+            });
+            let layout = layout_rich_region(
+                document,
+                outcomes,
+                wrap_width,
+                &shaper_painter,
+                self.model.view.zoom(),
+                active_embedded,
+            );
+            self.active_rich_geometry = Some(ActiveRichGeometry {
+                region_id,
+                content_origin,
+                layout,
+            });
+        }
 
         let pointer = ui.input(|input| input.pointer.hover_pos());
         let (scroll_delta, zoom_delta) =
@@ -7805,7 +10311,29 @@ impl MathcrabApp {
                 x: pointer.x - canvas_min.x,
                 y: pointer.y - canvas_min.y,
             };
-            if (zoom_delta - 1.0).abs() > 1e-4 {
+            let plot3d_under_pointer = {
+                let doc_point = self.model.view.screen_to_doc(anchor);
+                self.plot3d_hit_at_doc(doc_point)
+            };
+            if let Some(region_id) = plot3d_under_pointer {
+                let factor = if (zoom_delta - 1.0).abs() > 1e-4 {
+                    f64::from(zoom_delta)
+                } else if scroll_delta != Vec2::ZERO {
+                    (f64::from(scroll_delta.y) * 0.0025).exp()
+                } else {
+                    1.0
+                };
+                if (factor - 1.0).abs() > 1.0e-6 {
+                    let before = self.capture_snapshot();
+                    if let Some(region) = self.document.worksheet.region_mut(region_id)
+                        && let mathcrab_document::RegionKind::Plot(plot) = &mut region.kind
+                    {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.zoom_by(factor);
+                    }
+                    self.finish_structural("zoom 3D plot", before);
+                }
+            } else if (zoom_delta - 1.0).abs() > 1e-4 {
                 self.model.view.zoom_at(anchor, zoom_delta);
                 self.model
                     .view
@@ -7825,6 +10353,7 @@ impl MathcrabApp {
         // Editing drag-selection takes precedence inside the active region.
         if self.editor.is_editing()
             && !self.active_math_editing()
+            && !self.active_rich_text_editing()
             && response.drag_started_by(egui::PointerButton::Primary)
             && let Some(position) = response.interact_pointer_pos()
         {
@@ -7840,6 +10369,56 @@ impl MathcrabApp {
                 self.drag_selection_anchor = Some((region_id, offset));
                 self.editor.set_caret(offset);
                 self.history.break_coalescing();
+                handled_region_drag = true;
+            }
+        }
+        if self.editor.is_editing()
+            && self.active_rich_text_editing()
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(position) = response.interact_pointer_pos()
+        {
+            let canvas_point = Point {
+                x: position.x - canvas_min.x,
+                y: position.y - canvas_min.y,
+            };
+            let doc_point = self.model.view.screen_to_doc(canvas_point);
+            if self.active_region_contains_doc(doc_point)
+                && let Some(rich_pos) = self.pointer_rich_position_at(doc_point)
+                && let Some(region_id) = self.editor.active_region()
+            {
+                if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                    if editor.embedded_edit().is_some() {
+                        editor.commit_embedded_edit();
+                    }
+                    editor.set_caret(rich_pos);
+                }
+                self.rich_drag_anchor = Some((region_id, rich_pos));
+                self.history.break_coalescing();
+                handled_region_drag = true;
+            }
+        }
+        if let Some((region_id, anchor)) = self.rich_drag_anchor {
+            if !primary_down {
+                self.rich_drag_anchor = None;
+                handled_region_drag = true;
+            } else if response.dragged_by(egui::PointerButton::Primary) {
+                let position = response
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|input| input.pointer.interact_pos()));
+                if let Some(position) = position
+                    && self.editor.active_region() == Some(region_id)
+                {
+                    let canvas_point = Point {
+                        x: position.x - canvas_min.x,
+                        y: position.y - canvas_min.y,
+                    };
+                    let doc_point = self.model.view.screen_to_doc(canvas_point);
+                    if let Some(rich_pos) = self.pointer_rich_position_at(doc_point)
+                        && let Some(editor) = self.editor.active_rich_text_editor_mut()
+                    {
+                        editor.set_selection(anchor, rich_pos);
+                    }
+                }
                 handled_region_drag = true;
             }
         }
@@ -7871,6 +10450,7 @@ impl MathcrabApp {
         if self.placement.is_none()
             && !self.editor.is_editing()
             && self.drag_selection_anchor.is_none()
+            && self.rich_drag_anchor.is_none()
             && self.region_drag.is_none()
             && self.resize_drag.is_none()
             && response.drag_started_by(egui::PointerButton::Primary)
@@ -7930,7 +10510,35 @@ impl MathcrabApp {
                 started = true;
             }
 
-            let hit_info = if press_on_plot_field || marquee_modifier {
+            let press_on_plot3d = if !started && !press_on_plot_field {
+                self.plot3d_hit_at_doc(press_doc)
+            } else {
+                None
+            };
+            if !started && let Some(region_id) = press_on_plot3d {
+                if self.plot_field_edit.is_some() {
+                    self.finish_plot_field_edit();
+                }
+                self.model.selected_region = Some(region_id);
+                if let Some(region) = self
+                    .sheet
+                    .regions
+                    .iter()
+                    .find(|region| region.id == region_id)
+                {
+                    self.current_page = region.page;
+                }
+                self.flush_editor_journal();
+                let before = self.capture_snapshot();
+                self.plot3d_drag = Some(Plot3DDrag {
+                    region_id,
+                    before,
+                    last_screen: press_screen,
+                });
+                started = true;
+            }
+
+            let hit_info = if press_on_plot_field || started || marquee_modifier {
                 None
             } else {
                 self.sheet.hit_test(press_doc).and_then(|hit| {
@@ -7974,6 +10582,39 @@ impl MathcrabApp {
             }
             if started {
                 handled_region_drag = true;
+            }
+        }
+
+        // Continue an active 3D camera-orbit drag.
+        if self.plot3d_drag.is_some() {
+            handled_region_drag = true;
+            if !primary_down {
+                let drag = self.plot3d_drag.take().expect("checked 3D drag");
+                self.finish_structural("orbit 3D plot", drag.before);
+            } else if response.dragged_by(egui::PointerButton::Primary) {
+                let position = response
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|input| input.pointer.interact_pos()));
+                if let Some(position) = position {
+                    let (region_id, last_screen) = {
+                        let drag = self.plot3d_drag.as_ref().expect("checked 3D drag");
+                        (drag.region_id, drag.last_screen)
+                    };
+                    let delta = Vec2::new(position.x - last_screen.x, position.y - last_screen.y);
+                    if delta != Vec2::ZERO {
+                        if let Some(region) = self.document.worksheet.region_mut(region_id)
+                            && let mathcrab_document::RegionKind::Plot(plot) = &mut region.kind
+                        {
+                            let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                            spec.orbit(-f64::from(delta.x) * 0.6, f64::from(delta.y) * 0.6);
+                        }
+                        self.structure_revision = self.structure_revision.wrapping_add(1);
+                        self.sync_sheet_if_needed();
+                    }
+                    if let Some(drag) = self.plot3d_drag.as_mut() {
+                        drag.last_screen = position;
+                    }
+                }
             }
         }
 
@@ -8157,6 +10798,7 @@ impl MathcrabApp {
 
         if !handled_region_drag
             && self.drag_selection_anchor.is_none()
+            && self.rich_drag_anchor.is_none()
             && self.marquee.is_none()
             && (response.dragged_by(egui::PointerButton::Primary)
                 || response.dragged_by(egui::PointerButton::Middle))
@@ -8280,6 +10922,7 @@ impl MathcrabApp {
                                         self.active_eval_embedded_text(region_id, outcome.as_ref())
                                     }
                                     RegionDisplayKind::Text { .. }
+                                    | RegionDisplayKind::RichText { .. }
                                     | RegionDisplayKind::Plot { .. } => None,
                                 };
                                 let defined_names = self.defined_names_up_to(region_id);
@@ -8294,6 +10937,55 @@ impl MathcrabApp {
                                     );
                                     se.place_cursor_at_point(local, &slot_map, &shaper);
                                 }
+                            }
+                        } else if self.active_rich_text_editing() {
+                            if let Some(embedded_id) = self.pointer_rich_embedded_at(doc_point) {
+                                let already_editing =
+                                    self.editor.active_rich_text_editor().is_some_and(|editor| {
+                                        editor.active_embedded_math_id() == Some(embedded_id)
+                                    });
+                                if !already_editing {
+                                    let source =
+                                        self.editor.active_rich_text_editor().and_then(|editor| {
+                                            editor
+                                                .document()
+                                                .embedded_math()
+                                                .find(|item| item.id == embedded_id)
+                                                .map(|item| {
+                                                    linear_source_for_statement(item.statement)
+                                                })
+                                        });
+                                    if let Some(source) = source {
+                                        self.apply_rich_edit("edit embedded math", |editor| {
+                                            if editor.embedded_edit().is_some() {
+                                                editor.commit_embedded_edit();
+                                            }
+                                            editor.enter_embedded_math_edit(
+                                                embedded_id,
+                                                &source,
+                                                true,
+                                            )
+                                        });
+                                    }
+                                }
+                            } else if let Some(rich_pos) = self.pointer_rich_position_at(doc_point)
+                            {
+                                let double_clicked = response.double_clicked();
+                                let shift = ui.input(|input| input.modifiers.shift);
+                                if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                                    if editor.embedded_edit().is_some() {
+                                        editor.commit_embedded_edit();
+                                    }
+                                    if double_clicked {
+                                        editor.select_word_at(rich_pos);
+                                    } else if shift {
+                                        let anchor = editor.selection().anchor;
+                                        editor.set_selection(anchor, rich_pos);
+                                    } else {
+                                        editor.set_caret(rich_pos);
+                                    }
+                                }
+                                self.history.break_coalescing();
                             }
                         } else if let Some(offset) = self.pointer_source_offset_at(doc_point) {
                             if response.double_clicked() {
@@ -8648,7 +11340,8 @@ impl MathcrabApp {
                 }
             }
         }
-        self.apply_control_changes(control_changes);
+        let pointer_down = ui.input(|input| input.pointer.primary_down());
+        self.apply_control_changes(control_changes, pointer_down);
         if let Some(marquee) = self.marquee {
             let rect = DocRect::new(
                 marquee.start_doc.x.min(marquee.current_doc.x),
@@ -8743,6 +11436,13 @@ impl MathcrabApp {
                 let clip = screen.intersect(canvas_rect);
                 if clip.is_positive() {
                     let region_painter = painter.with_clip_rect(clip);
+                    self.paint_find_highlights(
+                        &region_painter,
+                        region,
+                        canvas_min,
+                        palette,
+                        &paint_shaper,
+                    );
                     let region_hover = plot_hover_now
                         .as_ref()
                         .filter(|(id, _)| *id == region.id)
@@ -8816,6 +11516,21 @@ impl MathcrabApp {
                     };
                     (region.accessible_label(), text.clone(), role, *editing)
                 }
+                RegionDisplayKind::RichText {
+                    document, editing, ..
+                } => {
+                    let role = if *editing {
+                        egui::accesskit::Role::MultilineTextInput
+                    } else {
+                        egui::accesskit::Role::Button
+                    };
+                    (
+                        region.accessible_label(),
+                        document.plain_text(),
+                        role,
+                        *editing,
+                    )
+                }
                 RegionDisplayKind::Plot { plot, render } => {
                     let editing = self
                         .plot_field_edit
@@ -8835,6 +11550,10 @@ impl MathcrabApp {
                                     .filter(|expression| !expression.trim().is_empty()),
                                 PlotKind::Polar => trace
                                     .r_expr
+                                    .as_deref()
+                                    .filter(|expression| !expression.trim().is_empty()),
+                                PlotKind::Contour | PlotKind::Plot3D => trace
+                                    .data_expr
                                     .as_deref()
                                     .filter(|expression| !expression.trim().is_empty()),
                             })
@@ -8875,7 +11594,9 @@ impl MathcrabApp {
                     },
                 );
             });
-            if editing || pending_focus_id == Some(region.id) {
+            let dialog_or_find_focused =
+                self.any_dialog_open() || (self.find_open && self.find_field_focused);
+            if !dialog_or_find_focused && (editing || pending_focus_id == Some(region.id)) {
                 region_response.request_focus();
             }
         }
@@ -8972,7 +11693,8 @@ impl MathcrabApp {
         if *active_id != region_id || self.editor.active_region() != Some(region_id) {
             return None;
         }
-        if !matches!(se.stmt(), MathEditStmt::Evaluate { .. }) {
+        let is_symbolic = matches!(se.stmt(), MathEditStmt::SymbolicEval { .. });
+        if !is_symbolic && !matches!(se.stmt(), MathEditStmt::Evaluate { .. }) {
             return None;
         }
         let outcome = outcome?;
@@ -8981,6 +11703,9 @@ impl MathcrabApp {
         }
         let raw = outcome.sheet_text();
         let val_str = raw.strip_prefix("= ").unwrap_or(&raw).trim();
+        if is_symbolic {
+            return Some(val_str.to_string());
+        }
         if let Some(unit) = se.unit_slot_source() {
             let unit = unit.trim();
             if !unit.is_empty() {
@@ -9004,13 +11729,26 @@ impl MathcrabApp {
             && *active_id == region.id
             && self.editor.active_region() == Some(region.id)
         {
-            let eval_text = match &region.kind {
-                RegionDisplayKind::Math { outcome, .. } => {
-                    self.active_eval_embedded_text(region.id, outcome.as_ref())
+            let (eval_text, embedded) = match &region.kind {
+                RegionDisplayKind::Math {
+                    outcome,
+                    result_matrix,
+                    ..
+                } => {
+                    let active_matrix = result_matrix.is_some()
+                        && matches!(se.stmt(), MathEditStmt::Evaluate { .. });
+                    if active_matrix {
+                        (None, false)
+                    } else {
+                        let text = self.active_eval_embedded_text(region.id, outcome.as_ref());
+                        let embedded = text.is_some();
+                        (text, embedded)
+                    }
                 }
-                RegionDisplayKind::Text { .. } | RegionDisplayKind::Plot { .. } => None,
+                RegionDisplayKind::Text { .. }
+                | RegionDisplayKind::RichText { .. }
+                | RegionDisplayKind::Plot { .. } => (None, false),
             };
-            let embedded = eval_text.is_some();
             let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
             let (layout_box, slot_map) = se.to_layout_box_with_eval_and_units(
                 &style,
@@ -9019,6 +11757,13 @@ impl MathcrabApp {
                 Some(&unit_pred),
             );
             return Some((layout_box, Some(slot_map), embedded));
+        }
+        if let RegionDisplayKind::Math {
+            result_embedded: true,
+            ..
+        } = &region.kind
+        {
+            return None;
         }
         let stmt = match self.editor.region_parse_state(region.id) {
             Some(ParseState::Valid(stmt)) => Some(stmt),
@@ -9061,6 +11806,8 @@ impl MathcrabApp {
         let RegionDisplayKind::Math {
             outcome,
             parse_error,
+            result_matrix,
+            result_embedded,
             ..
         } = &region.kind
         else {
@@ -9088,10 +11835,20 @@ impl MathcrabApp {
         if let Some(outcome) = outcome {
             match outcome.placement() {
                 ResultPlacement::Inline => {
-                    if !eval_embedded {
-                        let result_text = self.inline_result_text(region.id, outcome);
-                        let result_w = shaper.measure_width(&result_text, MATH_FONT_SIZE);
-                        content_w = content_w.max(layout_box.width().0 + RESULT_GAP + result_w);
+                    if !eval_embedded && !*result_embedded {
+                        if let Some(grid) = result_matrix {
+                            let grid_style = LayoutStyle::new(MATH_FONT_SIZE);
+                            let grid_layout = grid.to_layout(&grid_style, shaper);
+                            let combined = layout_equals_result(grid_layout, &grid_style, shaper);
+                            content_w = content_w
+                                .max(layout_box.width().0 + RESULT_GAP + combined.width().0);
+                            content_h = content_h
+                                .max(combined.height().0.max(baseline + MATH_FONT_SIZE * 0.25));
+                        } else {
+                            let result_text = self.inline_result_text(region.id, outcome);
+                            let result_w = shaper.measure_width(&result_text, MATH_FONT_SIZE);
+                            content_w = content_w.max(layout_box.width().0 + RESULT_GAP + result_w);
+                        }
                     }
                     content_h = content_h.max(baseline + MATH_FONT_SIZE * 0.25);
                 }
@@ -9140,6 +11897,8 @@ impl MathcrabApp {
                 outcome,
                 parse_error,
                 editing,
+                result_matrix,
+                result_embedded,
                 ..
             } => {
                 let page_origin = self.sheet.page_origin(region.page);
@@ -9333,36 +12092,61 @@ impl MathcrabApp {
                     };
                     match outcome.placement() {
                         ResultPlacement::Inline => {
-                            if !eval_embedded {
-                                let result_text = self.inline_result_text(region.id, outcome);
-                                let run = DrawOp::TextRun {
-                                    origin: Point {
+                            if !eval_embedded && !*result_embedded {
+                                if let Some(grid) = result_matrix {
+                                    let grid_style = LayoutStyle::new(MATH_FONT_SIZE);
+                                    let grid_layout = grid.to_layout(&grid_style, shaper);
+                                    let combined =
+                                        layout_equals_result(grid_layout, &grid_style, shaper);
+                                    let origin = Point {
                                         x: content_origin.x + expr_width + RESULT_GAP,
-                                        y: content_origin.y + expr_baseline - MATH_FONT_SIZE * 0.8,
-                                    },
-                                    baseline: content_origin.y + expr_baseline,
-                                    text: result_text,
-                                    font_size: MATH_FONT_SIZE,
-                                    italic: false,
-                                    bold: false,
-                                    source: None,
-                                };
-                                paint_draw_ops(
-                                    painter,
-                                    canvas_min,
-                                    &self.model.view,
-                                    &[run],
-                                    palette,
-                                    DrawOpPaintStyle {
-                                        override_color: Some(color),
-                                        is_unit: &unit_pred,
-                                        embedded_eval: None,
-                                    },
-                                );
+                                        y: content_origin.y + expr_baseline - combined.baseline().0,
+                                    };
+                                    let ops = layout_to_draw_ops(&combined, origin);
+                                    paint_draw_ops(
+                                        painter,
+                                        canvas_min,
+                                        &self.model.view,
+                                        &ops,
+                                        palette,
+                                        DrawOpPaintStyle {
+                                            override_color: Some(color),
+                                            is_unit: &unit_pred,
+                                            embedded_eval: None,
+                                        },
+                                    );
+                                } else {
+                                    let result_text = self.inline_result_text(region.id, outcome);
+                                    let run = DrawOp::TextRun {
+                                        origin: Point {
+                                            x: content_origin.x + expr_width + RESULT_GAP,
+                                            y: content_origin.y + expr_baseline
+                                                - MATH_FONT_SIZE * 0.8,
+                                        },
+                                        baseline: content_origin.y + expr_baseline,
+                                        text: result_text,
+                                        font_size: MATH_FONT_SIZE,
+                                        italic: false,
+                                        bold: false,
+                                        source: None,
+                                    };
+                                    paint_draw_ops(
+                                        painter,
+                                        canvas_min,
+                                        &self.model.view,
+                                        &[run],
+                                        palette,
+                                        DrawOpPaintStyle {
+                                            override_color: Some(color),
+                                            is_unit: &unit_pred,
+                                            embedded_eval: None,
+                                        },
+                                    );
+                                }
                             }
                         }
                         ResultPlacement::Below => {
-                            if !suppress_parse_error {
+                            if !suppress_parse_error && !*result_embedded {
                                 let run = DrawOp::TextRun {
                                     origin: Point {
                                         x: content_origin.x,
@@ -9389,6 +12173,458 @@ impl MathcrabApp {
                                 );
                             }
                         }
+                    }
+                }
+            }
+            RegionDisplayKind::RichText {
+                document,
+                outcomes,
+                editing,
+            } => {
+                let page_origin = self.sheet.page_origin(region.page);
+                let content_origin = Point {
+                    x: page_origin.x + region.pos.x + REGION_PADDING,
+                    y: page_origin.y + region.pos.y + REGION_PADDING,
+                };
+                let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
+                let active_editing = *editing && self.editor.active_region() == Some(region.id);
+                let embedded_state = if active_editing {
+                    self.editor.active_rich_text_editor().and_then(|editor| {
+                        editor.embedded_edit().map(|edit| {
+                            (
+                                edit.id,
+                                edit.source.clone(),
+                                edit.selection,
+                                edit.parse_error.clone(),
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
+                let active_embedded = embedded_state
+                    .as_ref()
+                    .map(|(id, source, ..)| (*id, source.clone()));
+                let layout = layout_rich_region(
+                    document,
+                    outcomes,
+                    wrap_width,
+                    painter,
+                    zoom,
+                    active_embedded,
+                );
+                let selection = active_editing
+                    .then(|| {
+                        self.editor
+                            .active_rich_text_editor()
+                            .map(RichTextEditor::selection)
+                    })
+                    .flatten();
+                if let Some(selection) = selection
+                    && !selection.is_empty()
+                {
+                    for rect in layout.selection_rects(document, selection.start(), selection.end())
+                    {
+                        let screen = local_rect_to_screen(
+                            &self.model.view,
+                            rect,
+                            content_origin,
+                            canvas_min,
+                        );
+                        painter.rect_filled(screen, 0.0, palette.editor_selection);
+                    }
+                }
+                let link_color = Color32::from_rgb(0x05, 0x63, 0xC1);
+                let measurer = CanvasRichTextMeasurer { painter, zoom };
+                let defined_names = self.defined_names_up_to(region.id);
+                let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
+                for line in &layout.lines {
+                    let baseline_screen = doc_point_to_screen(
+                        &self.model.view,
+                        Point {
+                            x: content_origin.x,
+                            y: content_origin.y + line.baseline,
+                        },
+                        canvas_min,
+                    )
+                    .y;
+                    if let Some(marker) = &line.marker {
+                        let x_screen = doc_point_to_screen(
+                            &self.model.view,
+                            Point {
+                                x: content_origin.x + marker.x,
+                                y: content_origin.y + line.baseline,
+                            },
+                            canvas_min,
+                        )
+                        .x;
+                        painter.text(
+                            Pos2::new(x_screen, baseline_screen - TEXT_FONT_SIZE * 0.8 * zoom),
+                            egui::Align2::LEFT_TOP,
+                            &marker.text,
+                            FontId::new(
+                                (TEXT_FONT_SIZE * zoom).max(1.0),
+                                rich_text_font_family(true, false),
+                            ),
+                            palette.ink,
+                        );
+                    }
+                    for segment in &line.segments {
+                        match &segment.kind {
+                            RichTextSegmentKind::Text {
+                                text, style, url, ..
+                            } => {
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                let x_doc = content_origin.x + segment.x;
+                                let baseline_doc = content_origin.y + segment.baseline;
+                                let segment_screen = doc_point_to_screen(
+                                    &self.model.view,
+                                    Point {
+                                        x: x_doc,
+                                        y: baseline_doc,
+                                    },
+                                    canvas_min,
+                                );
+                                let x_screen = segment_screen.x;
+                                let segment_baseline_screen = segment_screen.y;
+                                let visual_width = segment.visual_width();
+                                let size = (segment.font_size * zoom).max(1.0);
+                                if let Some(highlight) =
+                                    style.highlight.as_deref().and_then(color32_from_html)
+                                    && highlight.a() > 0
+                                {
+                                    let rect = doc_rect_to_screen(
+                                        &self.model.view,
+                                        DocRect::new(
+                                            x_doc,
+                                            baseline_doc - segment.font_size * 0.95,
+                                            visual_width,
+                                            segment.font_size * 1.25,
+                                        ),
+                                        canvas_min,
+                                    );
+                                    painter.rect_filled(rect, 0.0, highlight);
+                                }
+                                let color = style
+                                    .color
+                                    .as_deref()
+                                    .and_then(color32_from_html)
+                                    .unwrap_or(if url.is_some() {
+                                        link_color
+                                    } else {
+                                        palette.ink
+                                    });
+                                let font_id = FontId::new(
+                                    size,
+                                    rich_text_font_family(style.bold, style.italic),
+                                );
+                                for (chunk_dx, chunk) in segment.justified_chunks() {
+                                    painter.text(
+                                        Pos2::new(
+                                            x_screen + chunk_dx * zoom,
+                                            segment_baseline_screen
+                                                - segment.font_size * 0.8 * zoom,
+                                        ),
+                                        egui::Align2::LEFT_TOP,
+                                        chunk,
+                                        font_id.clone(),
+                                        color,
+                                    );
+                                }
+                                let line_color = if url.is_some() && style.color.is_none() {
+                                    link_color
+                                } else {
+                                    color
+                                };
+                                let width = (segment.font_size * 0.06 * zoom).max(1.0);
+                                if style.underline || url.is_some() {
+                                    let y =
+                                        segment_baseline_screen + segment.font_size * 0.13 * zoom;
+                                    painter.line_segment(
+                                        [
+                                            Pos2::new(x_screen, y),
+                                            Pos2::new(x_screen + visual_width * zoom, y),
+                                        ],
+                                        Stroke::new(width, line_color),
+                                    );
+                                }
+                                if style.strikethrough {
+                                    let y =
+                                        segment_baseline_screen - segment.font_size * 0.28 * zoom;
+                                    painter.line_segment(
+                                        [
+                                            Pos2::new(x_screen, y),
+                                            Pos2::new(x_screen + visual_width * zoom, y),
+                                        ],
+                                        Stroke::new(width, line_color),
+                                    );
+                                }
+                            }
+                            RichTextSegmentKind::EmbeddedMath {
+                                inline: _,
+                                id,
+                                statement,
+                                result_text,
+                                metrics,
+                                ..
+                            } => {
+                                let x_doc = content_origin.x + segment.x;
+                                let baseline_doc = content_origin.y + segment.baseline;
+                                let box_rect = DocRect::new(
+                                    x_doc,
+                                    baseline_doc - metrics.baseline,
+                                    segment.width.max(1.0),
+                                    metrics.height.max(1.0),
+                                );
+                                let box_screen =
+                                    doc_rect_to_screen(&self.model.view, box_rect, canvas_min);
+                                painter.rect_filled(
+                                    box_screen,
+                                    2.0,
+                                    Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 12),
+                                );
+                                painter.rect_stroke(
+                                    box_screen,
+                                    2.0,
+                                    Stroke::new(
+                                        if embedded_state
+                                            .as_ref()
+                                            .is_some_and(|(eid, ..)| eid == id)
+                                        {
+                                            1.5
+                                        } else {
+                                            0.75
+                                        },
+                                        if embedded_state
+                                            .as_ref()
+                                            .is_some_and(|(eid, ..)| eid == id)
+                                        {
+                                            palette.active_math_border
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 90)
+                                        },
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                let active_source =
+                                    embedded_state.as_ref().filter(|(eid, ..)| eid == id);
+                                if let Some((_, source, edit_selection, parse_error)) =
+                                    active_source
+                                {
+                                    let source_x_doc = x_doc + EMBEDDED_MATH_PAD_X;
+                                    let source_screen = doc_point_to_screen(
+                                        &self.model.view,
+                                        Point {
+                                            x: source_x_doc,
+                                            y: baseline_doc,
+                                        },
+                                        canvas_min,
+                                    );
+                                    let source_width = measurer.measure_text(
+                                        source,
+                                        &RunFont {
+                                            family: None,
+                                            size_pt: TEXT_FONT_SIZE,
+                                            bold: false,
+                                            italic: false,
+                                        },
+                                    );
+                                    painter.text(
+                                        Pos2::new(
+                                            source_screen.x,
+                                            source_screen.y - TEXT_FONT_SIZE * 0.8 * zoom,
+                                        ),
+                                        egui::Align2::LEFT_TOP,
+                                        source,
+                                        FontId::new(
+                                            (TEXT_FONT_SIZE * zoom).max(1.0),
+                                            rich_text_font_family(false, false),
+                                        ),
+                                        palette.active_math_border,
+                                    );
+                                    if let Some(result) = result_text {
+                                        let result_rect = doc_rect_to_screen(
+                                            &self.model.view,
+                                            DocRect::new(
+                                                source_x_doc
+                                                    + source_width
+                                                    + EMBEDDED_MATH_RESULT_GAP,
+                                                baseline_doc - TEXT_FONT_SIZE * 0.95,
+                                                segment.width,
+                                                TEXT_FONT_SIZE * 1.25,
+                                            ),
+                                            canvas_min,
+                                        );
+                                        let result_color = match outcomes.get(id) {
+                                            Some(Some(outcome)) if outcome.is_error() => {
+                                                palette.error
+                                            }
+                                            _ => palette.result,
+                                        };
+                                        painter.text(
+                                            Pos2::new(
+                                                result_rect.min.x,
+                                                result_rect.min.y + TEXT_FONT_SIZE * 0.15 * zoom,
+                                            ),
+                                            egui::Align2::LEFT_TOP,
+                                            result,
+                                            FontId::new(
+                                                (TEXT_FONT_SIZE * zoom).max(1.0),
+                                                rich_text_font_family(false, false),
+                                            ),
+                                            result_color,
+                                        );
+                                    }
+                                    let clamped = edit_selection.clamped(source);
+                                    let prefix = &source[..clamped.focus.min(source.len())];
+                                    let caret_dx = measurer.measure_text(
+                                        prefix,
+                                        &RunFont {
+                                            family: None,
+                                            size_pt: TEXT_FONT_SIZE,
+                                            bold: false,
+                                            italic: false,
+                                        },
+                                    );
+                                    let caret_x = source_screen.x + caret_dx * zoom;
+                                    painter.line_segment(
+                                        [
+                                            Pos2::new(
+                                                caret_x,
+                                                baseline_screen - TEXT_FONT_SIZE * 0.85 * zoom,
+                                            ),
+                                            Pos2::new(
+                                                caret_x,
+                                                baseline_screen + TEXT_FONT_SIZE * 0.2 * zoom,
+                                            ),
+                                        ],
+                                        Stroke::new((1.5 * zoom).max(1.0), palette.caret),
+                                    );
+                                    if let Some(error) = parse_error {
+                                        let error_screen = doc_point_to_screen(
+                                            &self.model.view,
+                                            Point {
+                                                x: x_doc,
+                                                y: baseline_doc + metrics.height * 0.55,
+                                            },
+                                            canvas_min,
+                                        );
+                                        painter.text(
+                                            error_screen,
+                                            egui::Align2::LEFT_TOP,
+                                            error,
+                                            FontId::new(
+                                                (9.0 * zoom).max(1.0),
+                                                rich_text_font_family(false, false),
+                                            ),
+                                            palette.error,
+                                        );
+                                    }
+                                } else {
+                                    let style = LayoutStyle::new(TEXT_FONT_SIZE);
+                                    let layout_box = layout_statement_with_options(
+                                        statement,
+                                        &style,
+                                        shaper,
+                                        LayoutOptions::with_unit_predicate(&unit_pred),
+                                    );
+                                    let math_origin = Point {
+                                        x: x_doc + EMBEDDED_MATH_PAD_X,
+                                        y: content_origin.y + segment.baseline - metrics.baseline
+                                            + EMBEDDED_MATH_PAD_Y,
+                                    };
+                                    let ops = layout_to_draw_ops(&layout_box, math_origin);
+                                    paint_draw_ops(
+                                        painter,
+                                        canvas_min,
+                                        &self.model.view,
+                                        &ops,
+                                        palette,
+                                        DrawOpPaintStyle {
+                                            override_color: None,
+                                            is_unit: &unit_pred,
+                                            embedded_eval: None,
+                                        },
+                                    );
+                                    if let Some(result) = result_text {
+                                        let result_x_doc = math_origin.x
+                                            + layout_box.width().0.max(0.0)
+                                            + EMBEDDED_MATH_RESULT_GAP;
+                                        let result_screen = doc_point_to_screen(
+                                            &self.model.view,
+                                            Point {
+                                                x: result_x_doc,
+                                                y: baseline_doc,
+                                            },
+                                            canvas_min,
+                                        );
+                                        let result_color = match outcomes.get(id) {
+                                            Some(Some(outcome)) if outcome.is_error() => {
+                                                palette.error
+                                            }
+                                            Some(Some(outcome)) if outcome.is_stale() => {
+                                                palette.stale
+                                            }
+                                            _ => palette.result,
+                                        };
+                                        painter.text(
+                                            Pos2::new(
+                                                result_screen.x,
+                                                result_screen.y - TEXT_FONT_SIZE * 0.8 * zoom,
+                                            ),
+                                            egui::Align2::LEFT_TOP,
+                                            result,
+                                            FontId::new(
+                                                (TEXT_FONT_SIZE * zoom).max(1.0),
+                                                rich_text_font_family(false, false),
+                                            ),
+                                            result_color,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if active_editing
+                    && embedded_state.is_none()
+                    && let Some(selection) = selection
+                {
+                    let caret = layout.caret_rect(document, selection.focus, TEXT_FONT_SIZE);
+                    let caret_top = doc_point_to_screen(
+                        &self.model.view,
+                        Point {
+                            x: content_origin.x + caret.x,
+                            y: content_origin.y + caret.top,
+                        },
+                        canvas_min,
+                    );
+                    let caret_bottom = doc_point_to_screen(
+                        &self.model.view,
+                        Point {
+                            x: content_origin.x + caret.x,
+                            y: content_origin.y + caret.top + caret.height,
+                        },
+                        canvas_min,
+                    );
+                    painter.line_segment(
+                        [caret_top, caret_bottom],
+                        Stroke::new((1.5 * zoom).max(1.0), palette.caret),
+                    );
+                    let preedit = self.editor.ime_preedit();
+                    if !preedit.is_empty() {
+                        painter.text(
+                            caret_top,
+                            egui::Align2::LEFT_TOP,
+                            preedit,
+                            FontId::new(
+                                (TEXT_FONT_SIZE * zoom).max(1.0),
+                                rich_text_font_family(false, false),
+                            ),
+                            palette.result,
+                        );
                     }
                 }
             }
@@ -9757,10 +12993,12 @@ fn region_accessibility_description(
 ) -> String {
     let kind = match &region.kind {
         RegionDisplayKind::Math { .. } => "Math region",
-        RegionDisplayKind::Text { .. } => "Text region",
+        RegionDisplayKind::Text { .. } | RegionDisplayKind::RichText { .. } => "Text region",
         RegionDisplayKind::Plot { plot, .. } => match plot.plot.kind {
             PlotKind::Xy => "XY plot region",
             PlotKind::Polar => "Polar plot region",
+            PlotKind::Contour => "Contour plot region",
+            PlotKind::Plot3D => "3D plot region",
         },
     };
     let state = if editing {
@@ -9782,6 +13020,270 @@ fn region_accessibility_description(
     )
 }
 
+/// Render the two-row `Text Formatting` Ribbon tab so every Font, Paragraph,
+/// Styles, Link, Embedded Math and Find/Replace control stays visible at the
+/// application's default window width.
+fn show_text_formatting_ribbon(
+    ui: &mut egui::Ui,
+    current_text_format: Option<&CurrentTextFormat>,
+    text_actions: &mut Vec<TextFormatAction>,
+    ribbon_actions: &mut Vec<RibbonAction>,
+    open_hyperlink: &mut bool,
+    insert_inline_math: &mut bool,
+) {
+    let fmt = current_text_format;
+    let enabled = fmt.is_some();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                let style_name = fmt.map_or(NamedTextStyle::Normal, |f| f.style_name);
+                let style_label = match style_name {
+                    NamedTextStyle::Normal => "Normal",
+                    NamedTextStyle::Title => "Title",
+                    NamedTextStyle::Heading1 => "Heading 1",
+                    NamedTextStyle::Heading2 => "Heading 2",
+                    NamedTextStyle::Heading3 => "Heading 3",
+                };
+                ui.menu_button(format!("Styles: {style_label}"), |ui| {
+                    for (style, label) in [
+                        (NamedTextStyle::Normal, "Normal"),
+                        (NamedTextStyle::Title, "Title"),
+                        (NamedTextStyle::Heading1, "Heading 1"),
+                        (NamedTextStyle::Heading2, "Heading 2"),
+                        (NamedTextStyle::Heading3, "Heading 3"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            text_actions.push(TextFormatAction::SetNamedStyle(style));
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Paragraph text style preset");
+                if ui
+                    .button("Clear Formatting")
+                    .on_hover_text("Clear character and paragraph formatting")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::ClearFormatting);
+                }
+                ui.separator();
+                let family = fmt
+                    .and_then(|f| f.font_family.clone())
+                    .unwrap_or_else(|| "Liberation Sans".to_string());
+                egui::ComboBox::new("text_font_family", "Font")
+                    .selected_text(family.clone())
+                    .width(116.0)
+                    .show_ui(ui, |ui| {
+                        for &candidate in TEXT_FONT_FAMILIES {
+                            if ui
+                                .selectable_label(family == candidate, candidate)
+                                .clicked()
+                            {
+                                text_actions.push(TextFormatAction::SetFontFamily(Some(
+                                    candidate.to_string(),
+                                )));
+                            }
+                        }
+                    });
+                let size = fmt
+                    .and_then(|f| f.font_size)
+                    .unwrap_or(DEFAULT_RICH_TEXT_FONT_SIZE);
+                egui::ComboBox::new("text_font_size", "Size")
+                    .selected_text(format!("{size:.0} pt"))
+                    .width(62.0)
+                    .show_ui(ui, |ui| {
+                        for &candidate in TEXT_FONT_SIZES {
+                            if ui
+                                .selectable_label(
+                                    (size - candidate).abs() < 0.01,
+                                    format!("{candidate:.0} pt"),
+                                )
+                                .clicked()
+                            {
+                                text_actions.push(TextFormatAction::SetFontSize(Some(candidate)));
+                            }
+                        }
+                    });
+                if ui
+                    .selectable_label(fmt.is_some_and(|f| f.bold), "B")
+                    .on_hover_text("Bold (Ctrl+B)")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::ToggleBold);
+                }
+                if ui
+                    .selectable_label(fmt.is_some_and(|f| f.italic), "I")
+                    .on_hover_text("Italic (Ctrl+I)")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::ToggleItalic);
+                }
+                if ui
+                    .selectable_label(fmt.is_some_and(|f| f.underline), "U")
+                    .on_hover_text("Underline (Ctrl+U)")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::ToggleUnderline);
+                }
+                if ui
+                    .selectable_label(fmt.is_some_and(|f| f.strikethrough), "S")
+                    .on_hover_text("Strikethrough")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::ToggleStrikethrough);
+                }
+                if ui
+                    .selectable_label(fmt.is_some_and(|f| f.script == TextScript::Subscript), "x₂")
+                    .on_hover_text("Subscript")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::ToggleSubscript);
+                }
+                if ui
+                    .selectable_label(
+                        fmt.is_some_and(|f| f.script == TextScript::Superscript),
+                        "x²",
+                    )
+                    .on_hover_text("Superscript")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::ToggleSuperscript);
+                }
+                ui.menu_button("A Color", |ui| {
+                    ui.label(egui::RichText::new("Font Color").strong());
+                    egui::Grid::new("text_color_grid")
+                        .num_columns(4)
+                        .show(ui, |ui| {
+                            for (index, swatch) in TEXT_COLOR_PALETTE.iter().enumerate() {
+                                if ui.button(swatch.name).on_hover_text(swatch.hex).clicked() {
+                                    let color = if swatch.name == "Automatic" {
+                                        None
+                                    } else {
+                                        Some(swatch.hex.to_string())
+                                    };
+                                    text_actions.push(TextFormatAction::SetColor(color));
+                                    ui.close();
+                                }
+                                if (index + 1) % 4 == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                })
+                .response
+                .on_hover_text("Font color");
+                ui.menu_button("Highlight", |ui| {
+                    ui.label(egui::RichText::new("Highlight Color").strong());
+                    egui::Grid::new("text_highlight_grid")
+                        .num_columns(4)
+                        .show(ui, |ui| {
+                            for (index, swatch) in TEXT_HIGHLIGHT_PALETTE.iter().enumerate() {
+                                if ui.button(swatch.name).on_hover_text(swatch.hex).clicked() {
+                                    let color = if swatch.name == "No Highlight" {
+                                        None
+                                    } else {
+                                        Some(swatch.hex.to_string())
+                                    };
+                                    text_actions.push(TextFormatAction::SetHighlight(color));
+                                    ui.close();
+                                }
+                                if (index + 1) % 4 == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                })
+                .response
+                .on_hover_text("Text highlight color");
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                let alignment = fmt.map_or(TextAlignment::Left, |f| f.alignment);
+                for (value, label, hint) in [
+                    (TextAlignment::Left, "Left", "Align left"),
+                    (TextAlignment::Center, "Center", "Center"),
+                    (TextAlignment::Right, "Right", "Align right"),
+                    (TextAlignment::Justify, "Justify", "Justify"),
+                ] {
+                    if ui
+                        .selectable_label(alignment == value, label)
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        text_actions.push(TextFormatAction::SetAlignment(value));
+                    }
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(
+                        fmt.is_some_and(|f| f.list_kind == ListKind::Bullet),
+                        "• List",
+                    )
+                    .on_hover_text("Toggle bulleted list")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::ToggleList(ListKind::Bullet));
+                }
+                if ui
+                    .selectable_label(
+                        fmt.is_some_and(|f| f.list_kind == ListKind::Numbered),
+                        "1. List",
+                    )
+                    .on_hover_text("Toggle numbered list")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::ToggleList(ListKind::Numbered));
+                }
+                if ui
+                    .button("Indent +")
+                    .on_hover_text("Increase indentation")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::IncreaseIndent);
+                }
+                if ui
+                    .button("Indent −")
+                    .on_hover_text("Decrease indentation")
+                    .clicked()
+                {
+                    text_actions.push(TextFormatAction::DecreaseIndent);
+                }
+                ui.separator();
+            });
+            if ui
+                .button("Link…")
+                .on_hover_text("Insert or edit a hyperlink (Ctrl+K)")
+                .clicked()
+            {
+                *open_hyperlink = true;
+            }
+            if ui
+                .button("Embedded Math")
+                .on_hover_text("Insert live inline embedded math (Ctrl+Shift+M)")
+                .clicked()
+            {
+                *insert_inline_math = true;
+            }
+            if ui
+                .button("Find…")
+                .on_hover_text("Find text or math (Ctrl+F)")
+                .clicked()
+            {
+                ribbon_actions.push(RibbonAction::OpenFind);
+            }
+            if ui
+                .button("Replace…")
+                .on_hover_text("Find and replace (Ctrl+H)")
+                .clicked()
+            {
+                ribbon_actions.push(RibbonAction::OpenReplace);
+            }
+        });
+    });
+}
 #[allow(clippy::too_many_arguments)]
 fn paint_header_footer_items(
     painter: &egui::Painter,
@@ -10149,9 +13651,12 @@ fn paint_document_region(
             } else if disabled {
                 palette.disabled_ink
             } else {
-                palette.region_border
+                palette.control_border
             };
-            painter.rect_filled(screen, 4.0, palette.chrome_raised);
+            // Controls live on the white worksheet page and keep a clean
+            // paper-appropriate card in both light and dark UI themes, like
+            // Mathcad Prime 12's worksheet input controls.
+            painter.rect_filled(screen, 4.0, palette.control_surface);
             painter.rect_stroke(screen, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
         }
     }
@@ -10176,7 +13681,24 @@ fn render_control_region(
         .id_salt(("mathcrab-control", id))
         .max_rect(inner)
         .layout(egui::Layout::top_down(egui::Align::Min));
+    // Worksheet controls are rendered on the always-light paper surface, so
+    // scope a light widget style even when the application chrome is dark.
+    let mut control_style = (**ui.style()).clone();
+    control_style.visuals = egui::Visuals::light();
+    control_style.visuals.panel_fill = Color32::from_rgb(250, 249, 246);
+    control_style.visuals.window_fill = Color32::from_rgb(250, 249, 246);
+    control_style.visuals.extreme_bg_color = Color32::from_rgb(255, 255, 255);
+    control_style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(228, 232, 240);
+    control_style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(238, 241, 247);
+    control_style.visuals.widgets.inactive.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgb(170, 175, 186));
+    control_style.visuals.widgets.hovered.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgb(120, 126, 140));
+    control_style.visuals.selection.bg_fill = Color32::from_rgb(214, 228, 248);
+    control_style.visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(35, 95, 170));
+    let popup_style = control_style.clone();
     ui.scope_builder(builder, |ui| {
+        ui.set_style(control_style);
         ui.set_clip_rect(clip);
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
         ui.add_enabled_ui(!disabled, |ui| {
@@ -10277,6 +13799,7 @@ fn render_control_region(
                     let combo = egui::ComboBox::from_id_salt(("mathcrab-control-combo", id))
                         .selected_text(selected_label.clone())
                         .width(ui.available_width().max(60.0))
+                        .popup_style(popup_style.into())
                         .show_ui(ui, |ui| {
                             for (index, row) in rows.iter().enumerate() {
                                 let text = format!(
@@ -10375,22 +13898,70 @@ fn format_control_number(value: f64, unit: Option<&str>) -> String {
     }
 }
 
+/// Next free region/content id after every region and inline embedded math
+/// id currently present in `worksheet`.
+fn next_worksheet_content_id(worksheet: &mathcrab_document::Worksheet) -> u64 {
+    let mut max_id = 0u64;
+    for region in worksheet.evaluation_order() {
+        max_id = max_id.max(region.id);
+        if let RegionKind::RichText(document) = &region.kind {
+            for embedded in document.embedded_math() {
+                max_id = max_id.max(embedded.id);
+            }
+        }
+    }
+    max_id.saturating_add(1)
+}
+
 /// Registers Inter as the UI chrome font. Text styles (buttons, labels,
 /// headings) use it; painter text on the worksheet canvas does not.
 fn install_ui_font(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let default_proportional = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     fonts.font_data.insert(
         "Inter".to_owned(),
         std::sync::Arc::new(egui::FontData::from_static(branding::UI_FONT_TTF)),
     );
-    let mut chain = vec!["Inter".to_owned()];
-    chain.extend(
-        fonts
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default(),
+    fonts.font_data.insert(
+        "LiberationSans-Regular".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::FONT_REGULAR_BYTES,
+        )),
     );
+    fonts.font_data.insert(
+        "LiberationSans-Bold".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(crate::export::FONT_BOLD_BYTES)),
+    );
+    fonts.font_data.insert(
+        "LiberationSans-Italic".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::FONT_ITALIC_BYTES,
+        )),
+    );
+    let mut regular_chain = vec!["LiberationSans-Regular".to_owned()];
+    regular_chain.extend(default_proportional.iter().cloned());
+    let mut bold_chain = vec!["LiberationSans-Bold".to_owned()];
+    bold_chain.extend(default_proportional.iter().cloned());
+    let mut italic_chain = vec!["LiberationSans-Italic".to_owned()];
+    italic_chain.extend(default_proportional.iter().cloned());
+    fonts.families.insert(
+        egui::FontFamily::Name(TEXT_FONT_REGULAR_FAMILY.into()),
+        regular_chain,
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name(TEXT_FONT_BOLD_FAMILY.into()),
+        bold_chain,
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name(TEXT_FONT_ITALIC_FAMILY.into()),
+        italic_chain,
+    );
+    let mut chain = vec!["Inter".to_owned()];
+    chain.extend(default_proportional);
     let family = egui::FontFamily::Name(UI_FONT_FAMILY.into());
     fonts.families.insert(family.clone(), chain);
     ctx.set_fonts(fonts);
@@ -10545,6 +14116,10 @@ struct Palette {
     solve_border: Color32,
     /// Dimmed ink for disabled regions.
     disabled_ink: Color32,
+    /// Paper-resident input-control card surface (light in both UI themes).
+    control_surface: Color32,
+    /// Paper-resident input-control card border ink.
+    control_border: Color32,
 }
 
 impl Palette {
@@ -10587,6 +14162,8 @@ impl Palette {
                 solve_panel: Color32::from_rgb(238, 241, 246),
                 solve_border: Color32::from_rgb(80, 110, 160),
                 disabled_ink: Color32::from_rgba_unmultiplied(90, 94, 102, 150),
+                control_surface: Color32::from_rgb(250, 249, 246),
+                control_border: Color32::from_rgb(150, 156, 168),
             }
         } else {
             Self {
@@ -10626,6 +14203,8 @@ impl Palette {
                 solve_panel: Color32::from_rgb(242, 245, 250),
                 solve_border: Color32::from_rgb(70, 100, 160),
                 disabled_ink: Color32::from_rgba_unmultiplied(120, 124, 132, 170),
+                control_surface: Color32::from_rgb(250, 249, 246),
+                control_border: Color32::from_rgb(150, 156, 168),
             }
         }
     }
@@ -10738,6 +14317,36 @@ fn format_thickness(thickness: f32) -> String {
         format!("{} pt", thickness as i32)
     } else {
         format!("{thickness:.1} pt")
+    }
+}
+
+fn number_style_label(style: NumberStyle) -> &'static str {
+    match style {
+        NumberStyle::General => "General",
+        NumberStyle::Decimal => "Decimal",
+        NumberStyle::Scientific => "Scientific",
+        NumberStyle::Engineering => "Engineering",
+        NumberStyle::Fraction => "Fraction",
+        NumberStyle::Percent => "Percent",
+    }
+}
+
+fn radix_label(radix: Radix) -> &'static str {
+    match radix {
+        Radix::Decimal => "Dec",
+        Radix::Binary => "Bin",
+        Radix::Octal => "Oct",
+        Radix::Hexadecimal => "Hex",
+    }
+}
+
+fn complex_label(display: ComplexDisplay) -> &'static str {
+    match display {
+        ComplexDisplay::CartesianI => "i",
+        ComplexDisplay::CartesianJ => "j",
+        ComplexDisplay::PolarRadians => "Polar rad",
+        ComplexDisplay::PolarPiRadians => "Polar pi",
+        ComplexDisplay::PolarDegrees => "Polar deg",
     }
 }
 
@@ -11084,6 +14693,43 @@ fn paint_plot_scene(
                     stroke.thickness as f32,
                     zoom,
                 );
+            }
+            PlotDrawOp::Polygon {
+                points,
+                fill,
+                stroke,
+            } => {
+                let screen_points: Vec<Pos2> = points
+                    .iter()
+                    .map(|point| {
+                        doc_point_to_screen(
+                            view,
+                            Point {
+                                x: content_origin.x + point.x as f32,
+                                y: content_origin.y + point.y as f32,
+                            },
+                            canvas_min,
+                        )
+                    })
+                    .collect();
+                if screen_points.len() < 3 {
+                    continue;
+                }
+                let fill_color = plot_color32(*fill);
+                let mut mesh = egui::Mesh::default();
+                for &point in &screen_points {
+                    mesh.colored_vertex(point, fill_color);
+                }
+                for index in 1..screen_points.len() - 1 {
+                    mesh.add_triangle(0, index as u32, index as u32 + 1);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                if let Some(stroke) = stroke {
+                    painter.add(egui::Shape::closed_line(
+                        screen_points,
+                        plot_stroke_to_egui(*stroke, zoom),
+                    ));
+                }
             }
             PlotDrawOp::Rect { rect, fill, stroke } => {
                 let doc_rect = DocRect::new(

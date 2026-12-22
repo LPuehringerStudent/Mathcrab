@@ -8,14 +8,16 @@
 use mathcrab_core::FormatOptions;
 use mathcrab_document::{GridSize, PageViewMode};
 use mathcrab_plot::{
-    Color as PlotColor, LineStyle as PlotLineStyle, SymbolKind as PlotSymbolKind,
-    TraceStyle as PlotTraceStyle,
+    Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
+    SymbolKind as PlotSymbolKind, TraceStyle as PlotTraceStyle,
 };
 
 use crate::calculation::UnitSystemSetting;
 use crate::controls::DataImportKind;
 use crate::error_tracing::ErrorNavigation;
+use crate::formatting::{IdentifierLabel, ResultFormatEdit};
 use crate::region_arrange::{AlignmentEdge, SeparationAxis};
+use crate::struct_editor::{InfixKind, PostfixKind, ProgramStatementKind};
 
 /// Minimum display precision (significant digits or fixed decimal places).
 pub const MIN_PRECISION: usize = 1;
@@ -29,11 +31,18 @@ pub const DEFAULT_PRECISION: usize = 4;
 /// Top-level tabs displayed in the worksheet Ribbon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RibbonTab {
-    /// Math authoring: regions, operators, Greek symbols, and units.
+    /// Math authoring: regions, operators, calculus, programming, symbolic
+    /// keywords, constants, labels, and units.
     #[default]
     Math,
-    /// Result formatting: number style, precision, and unit display toggles.
+    /// Matrices/Tables: visual `M × N` insert grid, row/column editing, and
+    /// matrix/vector operators.
+    MatricesTables,
+    /// Math Formatting: per-region result formatting, matrix display options,
+    /// and identifier label styling.
     Formatting,
+    /// Rich text formatting: font, paragraph, lists, styles and links.
+    TextFormatting,
     /// Document and page layout: pages, page setup, view modes, headers and
     /// footers, collapsible areas, images, tables, solve blocks and
     /// align/separate arrangement.
@@ -53,22 +62,26 @@ pub enum RibbonTab {
 }
 
 impl RibbonTab {
-    /// All ribbon tabs in display order.
+    /// All ribbon tabs in display order, matching Mathcad Prime 12's Ribbon.
     pub const ALL: &'static [Self] = &[
         Self::Math,
-        Self::Formatting,
-        Self::Plots,
-        Self::Document,
-        Self::Calculation,
-        Self::Functions,
         Self::InputOutput,
+        Self::Functions,
+        Self::MatricesTables,
+        Self::Plots,
+        Self::Formatting,
+        Self::TextFormatting,
+        Self::Calculation,
+        Self::Document,
     ];
 
     /// Human-readable tab title.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Math => "Math",
-            Self::Formatting => "Formatting",
+            Self::MatricesTables => "Matrices/Tables",
+            Self::Formatting => "Math Formatting",
+            Self::TextFormatting => "Text Formatting",
             Self::Document => "Document",
             Self::Calculation => "Calculation",
             Self::Plots => "Plots",
@@ -81,12 +94,14 @@ impl RibbonTab {
     pub const fn index(self) -> usize {
         match self {
             Self::Math => 0,
-            Self::Formatting => 1,
-            Self::Plots => 2,
-            Self::Document => 3,
-            Self::Calculation => 4,
-            Self::Functions => 5,
-            Self::InputOutput => 6,
+            Self::InputOutput => 1,
+            Self::Functions => 2,
+            Self::MatricesTables => 3,
+            Self::Plots => 4,
+            Self::Formatting => 5,
+            Self::TextFormatting => 6,
+            Self::Calculation => 7,
+            Self::Document => 8,
         }
     }
 }
@@ -127,6 +142,271 @@ impl InputControlTool {
         }
     }
 }
+
+/// Named color swatch for font and highlight color pickers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorSwatch {
+    /// Accessible color name.
+    pub name: &'static str,
+    /// HTML color in `#rrggbb` form.
+    pub hex: &'static str,
+}
+
+/// Font families offered by the Text Formatting Ribbon tab.
+pub const TEXT_FONT_FAMILIES: &[&str] = &[
+    "Liberation Sans",
+    "Arial",
+    "Calibri",
+    "Times New Roman",
+    "Georgia",
+    "Courier New",
+    "Verdana",
+    "Tahoma",
+];
+
+/// Font sizes in points offered by the Text Formatting Ribbon tab.
+pub const TEXT_FONT_SIZES: &[f32] = &[
+    8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0, 32.0, 36.0, 48.0, 72.0,
+];
+
+/// Standard font color palette (Mathcad-style theme colors).
+pub const TEXT_COLOR_PALETTE: &[ColorSwatch] = &[
+    ColorSwatch {
+        name: "Automatic",
+        hex: "#000000",
+    },
+    ColorSwatch {
+        name: "Dark Red",
+        hex: "#c00000",
+    },
+    ColorSwatch {
+        name: "Red",
+        hex: "#ff0000",
+    },
+    ColorSwatch {
+        name: "Orange",
+        hex: "#ed7d31",
+    },
+    ColorSwatch {
+        name: "Gold",
+        hex: "#ffc000",
+    },
+    ColorSwatch {
+        name: "Green",
+        hex: "#00b050",
+    },
+    ColorSwatch {
+        name: "Teal",
+        hex: "#008080",
+    },
+    ColorSwatch {
+        name: "Blue",
+        hex: "#0070c0",
+    },
+    ColorSwatch {
+        name: "Dark Blue",
+        hex: "#002060",
+    },
+    ColorSwatch {
+        name: "Purple",
+        hex: "#7030a0",
+    },
+    ColorSwatch {
+        name: "Gray",
+        hex: "#7f7f7f",
+    },
+    ColorSwatch {
+        name: "Dark Gray",
+        hex: "#404040",
+    },
+    ColorSwatch {
+        name: "Black",
+        hex: "#000000",
+    },
+    ColorSwatch {
+        name: "White",
+        hex: "#ffffff",
+    },
+];
+
+/// Highlight color palette for the Text Formatting Ribbon tab.
+pub const TEXT_HIGHLIGHT_PALETTE: &[ColorSwatch] = &[
+    ColorSwatch {
+        name: "No Highlight",
+        hex: "#00000000",
+    },
+    ColorSwatch {
+        name: "Yellow",
+        hex: "#ffff00",
+    },
+    ColorSwatch {
+        name: "Bright Green",
+        hex: "#00ff00",
+    },
+    ColorSwatch {
+        name: "Turquoise",
+        hex: "#00ffff",
+    },
+    ColorSwatch {
+        name: "Pink",
+        hex: "#ff00ff",
+    },
+    ColorSwatch {
+        name: "Light Blue",
+        hex: "#80d8ff",
+    },
+    ColorSwatch {
+        name: "Light Orange",
+        hex: "#ffcc80",
+    },
+    ColorSwatch {
+        name: "Light Gray",
+        hex: "#d9d9d9",
+    },
+];
+
+/// Matrix/vector operator shortcuts offered by the Matrices/Tables tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatrixOperatorKind {
+    /// Matrix transpose `Mᵀ`.
+    Transpose,
+    /// Matrix determinant `|M|`.
+    Determinant,
+    /// Matrix inverse `M⁻¹`.
+    Inverse,
+    /// Vector cross product `u × v`.
+    Cross,
+    /// Element-wise vectorization `→v`.
+    Vectorize,
+    /// Matrix row selector `M^<r>`.
+    MatrixRow,
+    /// Matrix column selector `M^<c>`.
+    MatrixColumn,
+    /// Vector sum `∑v`.
+    VectorSum,
+}
+
+/// Metadata for a matrix/vector operator button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MatrixOperatorItem {
+    /// Operator variant.
+    pub kind: MatrixOperatorKind,
+    /// Button glyph.
+    pub glyph: &'static str,
+    /// Human-readable label.
+    pub label: &'static str,
+    /// Mathcad shortcut hint.
+    pub shortcut: &'static str,
+}
+
+/// Matrix/vector operator gallery shown in the Matrices/Tables tab.
+pub const MATRIX_OPERATORS: &[MatrixOperatorItem] = &[
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Transpose,
+        glyph: "Mᵀ",
+        label: "Transpose",
+        shortcut: "Ctrl+Shift+T",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Determinant,
+        glyph: "|M|",
+        label: "Determinant",
+        shortcut: "|M|",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Inverse,
+        glyph: "M⁻¹",
+        label: "Inverse",
+        shortcut: "M⁻¹",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Cross,
+        glyph: "u × v",
+        label: "Cross Product",
+        shortcut: "Ctrl+8",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::Vectorize,
+        glyph: "→v",
+        label: "Vectorize",
+        shortcut: "Ctrl+Shift+6",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::MatrixRow,
+        glyph: "M⟨r⟩",
+        label: "Row",
+        shortcut: "M^<r>",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::MatrixColumn,
+        glyph: "M⟨c⟩",
+        label: "Column",
+        shortcut: "M^<c>",
+    },
+    MatrixOperatorItem {
+        kind: MatrixOperatorKind::VectorSum,
+        glyph: "∑v",
+        label: "Vector Sum",
+        shortcut: "∑v",
+    },
+];
+
+/// Built-in math constant offered in the Constants ▾ menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConstantPaletteItem {
+    /// Symbol inserted at the caret.
+    pub symbol: &'static str,
+    /// Human-readable name.
+    pub label: &'static str,
+}
+
+/// Mathcad constants catalog shown in the Math tab.
+pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
+    ConstantPaletteItem {
+        symbol: "π",
+        label: "Pi",
+    },
+    ConstantPaletteItem {
+        symbol: "e",
+        label: "Euler's number",
+    },
+    ConstantPaletteItem {
+        symbol: "g",
+        label: "Gravitational acceleration",
+    },
+    ConstantPaletteItem {
+        symbol: "c",
+        label: "Speed of light",
+    },
+    ConstantPaletteItem {
+        symbol: "∞",
+        label: "Infinity",
+    },
+    ConstantPaletteItem {
+        symbol: "i",
+        label: "Imaginary unit",
+    },
+    ConstantPaletteItem {
+        symbol: "G",
+        label: "Gravitational constant",
+    },
+    ConstantPaletteItem {
+        symbol: "h",
+        label: "Planck constant",
+    },
+    ConstantPaletteItem {
+        symbol: "k",
+        label: "Boltzmann constant",
+    },
+    ConstantPaletteItem {
+        symbol: "N",
+        label: "Avogadro constant",
+    },
+    ConstantPaletteItem {
+        symbol: "R",
+        label: "Gas constant",
+    },
+];
 
 /// Available trace line thicknesses in document points, matching Mathcad
 /// Prime's `PlotLineTicknessType` menu (`0.5`, `1`, `2`, `4`, `6`).
@@ -169,6 +449,18 @@ pub const PLOT_SYMBOLS: &[(PlotSymbolKind, &str)] = &[
     (PlotSymbolKind::Cross, "Cross"),
     (PlotSymbolKind::Plus, "Plus"),
     (PlotSymbolKind::Triangle, "Triangle"),
+];
+
+/// Surface and contour colormap palettes offered by the Plots Ribbon tab.
+pub const PLOT_COLORMAPS: &[(PlotColorMap, &str)] = &[
+    (PlotColorMap::Rainbow, "Rainbow"),
+    (PlotColorMap::Grayscale, "Grayscale"),
+    (PlotColorMap::Gamma, "Gamma"),
+    (PlotColorMap::Topographical, "Topographical"),
+    (PlotColorMap::Blue, "Blue"),
+    (PlotColorMap::Red, "Red"),
+    (PlotColorMap::Green, "Green"),
+    (PlotColorMap::None, "None"),
 ];
 
 /// Numeric result formatting style selectable from the Formatting ribbon tab.
@@ -412,6 +704,10 @@ pub enum RibbonAction {
     CycleTheme,
     /// Trigger an immediate full worksheet recalculation.
     RecalculateNow,
+    /// Open the Find & Replace panel focused on the Find field (Ctrl/Cmd+F).
+    OpenFind,
+    /// Open the Find & Replace panel focused on the Replace field (Ctrl/Cmd+H).
+    OpenReplace,
     /// Switch between Page View and Draft View.
     SetPageViewMode(PageViewMode),
     /// Select Standard or Fine worksheet grid spacing.
@@ -472,6 +768,10 @@ pub enum RibbonAction {
     InsertXyPlot,
     /// Insert a new interactive polar plot region at the insertion point.
     InsertPolarPlot,
+    /// Insert a new 2D contour plot region at the insertion point.
+    InsertContourPlot,
+    /// Insert a new interactive 3D surface/mesh/scatter plot region.
+    InsertPlot3DPlot,
     /// Append a new empty trace to the active plot region.
     PlotAddTrace,
     /// Delete the active trace from the active plot region.
@@ -519,6 +819,88 @@ pub enum RibbonAction {
     ReloadIncludes,
     /// Insert an interactive input control bound to a worksheet variable.
     InsertInputControl(InputControlTool),
+    /// Insert a definite integral template.
+    InsertIntegral,
+    /// Insert a derivative or partial derivative template.
+    InsertDerivative {
+        /// True for a partial derivative.
+        partial: bool,
+    },
+    /// Insert a summation template.
+    InsertSummation,
+    /// Insert a product template.
+    InsertProduct,
+    /// Insert a limit template.
+    InsertLimit,
+    /// Insert a gradient template.
+    InsertGradient,
+    /// Wrap the active expression with a postfix/accent operator.
+    InsertPostfix(PostfixKind),
+    /// Insert an infix operator with the active expression on the left.
+    InsertInfix(InfixKind),
+    /// Convert the current statement into a global definition (`≡`).
+    InsertGlobalDefine,
+    /// Insert a bold equality comparison (`=`).
+    InsertBoldEqual,
+    /// Insert a symbolic evaluation arrow (`→`).
+    InsertSymbolicEval,
+    /// Insert a vertical-bar program block.
+    InsertProgram,
+    /// Insert a programming construct inside the program block.
+    InsertProgramStatement(ProgramStatementKind),
+    /// Add a keyword or modifier to the symbolic evaluation stack.
+    AddSymbolicKeyword(&'static str),
+    /// Remove the active keyword from the symbolic evaluation stack.
+    RemoveSymbolicKeyword,
+    /// Toggle `Hide LHS` on the symbolic evaluation.
+    ToggleHideSymbolicLhs,
+    /// Toggle `Hide Keywords` on the symbolic evaluation.
+    ToggleHideSymbolicKeywords,
+    /// Apply an identifier label style to the active token.
+    SetLabel(IdentifierLabel),
+    /// Apply a per-region (or worksheet default) result-format edit.
+    ResultFormatEdit(ResultFormatEdit),
+    /// Insert a matrix row above the active cell.
+    MatrixInsertRowAbove,
+    /// Insert a matrix row below the active cell.
+    MatrixInsertRowBelow,
+    /// Insert a matrix column left of the active cell.
+    MatrixInsertColLeft,
+    /// Insert a matrix column right of the active cell.
+    MatrixInsertColRight,
+    /// Delete the active matrix row.
+    MatrixDeleteRow,
+    /// Delete the active matrix column.
+    MatrixDeleteCol,
+    /// Insert a matrix of the selected visual-picker dimensions.
+    MatrixSetSize {
+        /// Row count.
+        rows: usize,
+        /// Column count.
+        cols: usize,
+    },
+    /// Insert a matrix/vector operator shortcut.
+    InsertMatrixOperator(MatrixOperatorKind),
+    /// Insert a built-in math constant symbol.
+    InsertConstant(&'static str),
+    /// Toggle filled color bands on the active contour plot.
+    PlotToggleContourFill,
+    /// Toggle contour value labels on the active contour plot.
+    PlotToggleContourLabels,
+    /// Toggle 3D wireframe edges on the active 3D plot.
+    PlotToggle3DWireframe,
+    /// Toggle shaded surface fill on the active 3D plot.
+    PlotToggle3DSurfaceFill,
+    /// Toggle colormap surface coloring on the active 3D plot.
+    PlotToggle3DColormap,
+    /// Select the 3D colormap palette.
+    PlotSet3DColormap(PlotColorMap),
+    /// Toggle between perspective and orthographic 3D projection.
+    PlotToggle3DProjection,
+    /// Toggle the 3D Z-axis color bar legend.
+    PlotToggle3DColorbar,
+    /// Toggle contour color bar legend visibility.
+    PlotToggleContourColorbar,
 }
 
 /// Pure UI state owned by the Ribbon controller.
@@ -1159,19 +1541,22 @@ mod tests {
 
     #[test]
     fn ribbon_tabs_all_and_indices_are_consistent() {
-        assert_eq!(RibbonTab::ALL.len(), 7);
+        assert_eq!(RibbonTab::ALL.len(), 9);
         assert_eq!(
             RibbonTab::ALL,
             &[
                 RibbonTab::Math,
-                RibbonTab::Formatting,
-                RibbonTab::Plots,
-                RibbonTab::Document,
-                RibbonTab::Calculation,
+                RibbonTab::InputOutput,
                 RibbonTab::Functions,
-                RibbonTab::InputOutput
+                RibbonTab::MatricesTables,
+                RibbonTab::Plots,
+                RibbonTab::Formatting,
+                RibbonTab::TextFormatting,
+                RibbonTab::Calculation,
+                RibbonTab::Document
             ]
         );
+        assert_eq!(RibbonTab::Formatting.label(), "Math Formatting");
         assert_eq!(RibbonTab::Calculation.label(), "Calculation");
         assert_eq!(RibbonTab::Plots.label(), "Plots");
         assert_eq!(RibbonTab::Functions.label(), "Functions");
@@ -1180,10 +1565,20 @@ mod tests {
             assert_eq!(tab.index(), expected_idx);
             assert!(!tab.label().is_empty());
         }
+        assert_eq!(RibbonTab::TextFormatting.label(), "Text Formatting");
+        assert_eq!(RibbonTab::Plots.label(), "Plots");
         assert_eq!(RibbonTab::default(), RibbonTab::Math);
         assert_eq!(InputControlTool::ALL.len(), 5);
         for &tool in InputControlTool::ALL {
             assert!(!tool.label().is_empty());
+        }
+        assert!(!TEXT_FONT_FAMILIES.is_empty());
+        assert!(!TEXT_FONT_SIZES.is_empty());
+        assert!(!TEXT_COLOR_PALETTE.is_empty());
+        assert!(!TEXT_HIGHLIGHT_PALETTE.is_empty());
+        for swatch in TEXT_COLOR_PALETTE.iter().chain(TEXT_HIGHLIGHT_PALETTE) {
+            assert!(swatch.hex.starts_with('#'));
+            assert!(!swatch.name.is_empty());
         }
     }
 

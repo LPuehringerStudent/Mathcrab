@@ -965,7 +965,33 @@ impl PlotRegion {
         Self::new(plot)
     }
 
-    /// Plot kind (`Xy` or `Polar`).
+    /// Create an empty contour plot with Mathcad Prime defaults: linear
+    /// ranges `-10..10` on X and Y, labels, and default contour options.
+    pub fn contour() -> Self {
+        let mut plot = Plot::contour();
+        plot.x_axes = vec![
+            AxisSpec::new()
+                .with_range(DEFAULT_XY_AXIS_RANGE.0, DEFAULT_XY_AXIS_RANGE.1)
+                .with_label("x"),
+        ];
+        plot.y_axes = vec![
+            AxisSpec::new()
+                .with_range(DEFAULT_XY_AXIS_RANGE.0, DEFAULT_XY_AXIS_RANGE.1)
+                .with_label("y"),
+        ];
+        Self::new(plot)
+    }
+
+    /// Create an empty 3D plot with auto-ranged X/Y axes, a default Z axis,
+    /// and default camera/surface options.
+    pub fn plot3d() -> Self {
+        let mut plot = Plot::plot3d();
+        plot.x_axes = vec![AxisSpec::new().with_label("x")];
+        plot.y_axes = vec![AxisSpec::new().with_label("y")];
+        Self::new(plot)
+    }
+
+    /// Plot kind (`Xy`, `Polar`, `Contour`, or `Plot3D`).
     pub fn kind(&self) -> PlotKind {
         self.plot.kind
     }
@@ -1293,6 +1319,20 @@ impl Worksheet {
         let id = self.next_id;
         self.next_id = id.checked_add(1)?;
         Some(id)
+    }
+
+    /// Ensure future [`Self::add`]/[`Self::allocate_region_id`] ids are
+    /// greater than `id`.
+    ///
+    /// Inline embedded math inside rich text regions shares the worksheet id
+    /// space; callers assigning such ids outside the worksheet allocator use
+    /// this so later region allocations cannot collide with them.
+    pub fn reserve_id_through(&mut self, id: u64) {
+        if let Some(next) = id.checked_add(1)
+            && self.next_id < next
+        {
+            self.next_id = next;
+        }
     }
 
     pub fn regions(&self) -> &[Region] {

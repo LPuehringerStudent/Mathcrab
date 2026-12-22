@@ -238,6 +238,8 @@ fn math_region_with_style(
             parse_error: None,
             editing: false,
             eval_state: RegionState::Empty,
+            result_matrix: None,
+            result_embedded: false,
         },
     }
 }
@@ -1068,7 +1070,10 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
     };
     match &region.kind {
         RegionDisplayKind::Math {
-            layout, outcome, ..
+            layout,
+            outcome,
+            result_embedded,
+            ..
         } => {
             let style = LayoutStyle::new(MATH_FONT_SIZE);
             for op in math_layout_to_draw_ops(layout, &style, content_origin) {
@@ -1092,7 +1097,9 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                     }
                 }
             }
-            if let Some(outcome) = outcome {
+            if let Some(outcome) = outcome
+                && !*result_embedded
+            {
                 let lines = math_lines_for(layout, false, false, Some(outcome));
                 let origin = lines.result_origin.expect("result origin");
                 let baseline = lines.result_baseline.expect("result baseline");
@@ -1120,6 +1127,7 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                 ));
             }
         }
+        RegionDisplayKind::RichText { .. } => {}
     }
     ink
 }
@@ -1588,7 +1596,9 @@ fn pdf_geometry_matches_screen_draw_ops_for_fractions_radicals_arrays_and_text()
                 &LayoutStyle::new(MATH_FONT_SIZE),
                 Point::default(),
             )),
-            RegionDisplayKind::Text { .. } | RegionDisplayKind::Plot { .. } => None,
+            RegionDisplayKind::Text { .. }
+            | RegionDisplayKind::RichText { .. }
+            | RegionDisplayKind::Plot { .. } => None,
         })
         .flatten()
         .collect();

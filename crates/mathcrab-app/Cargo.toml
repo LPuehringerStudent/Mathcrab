@@ -25,6 +25,7 @@ mathcrab-io = { path = "../mathcrab-io" }
 mathcrab-parser.workspace = true
 mathcrab-plot = { path = "../mathcrab-plot" }
 mathcrab-render.workspace = true
+mathcrab-symbolic = { path = "../mathcrab-symbolic" }
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "clipboard",
