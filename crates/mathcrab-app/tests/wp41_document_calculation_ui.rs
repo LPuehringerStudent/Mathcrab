@@ -430,6 +430,42 @@ fn document_regions_evaluate_tables_solve_blocks_and_export_presentation_pdf() {
 
     let solve_id =
         document_regions::insert_solve_block(&mut ws, 0, Position { x: 72.0, y: 340.0 }).unwrap();
+    use mathcrab_document::SolveBlockRole;
+    document_regions::append_solve_block_child(
+        &mut ws,
+        solve_id,
+        SolveBlockRole::Guess,
+        RegionKind::Math(Statement::Define {
+            name: "x".into(),
+            expr: Expr::Number(2.0),
+        }),
+    )
+    .unwrap();
+    document_regions::append_solve_block_child(
+        &mut ws,
+        solve_id,
+        SolveBlockRole::Constraint,
+        RegionKind::Math(eval(Expr::Compare {
+            op: mathcrab_core::CompareOp::Eq,
+            lhs: Box::new(Expr::Binary {
+                op: BinOp::Pow,
+                lhs: Box::new(Expr::Ident("x".into())),
+                rhs: Box::new(Expr::Number(2.0)),
+            }),
+            rhs: Box::new(Expr::Number(4.0)),
+        })),
+    )
+    .unwrap();
+    document_regions::append_solve_block_child(
+        &mut ws,
+        solve_id,
+        SolveBlockRole::Solver,
+        RegionKind::Math(eval(Expr::Call {
+            name: "Find".into(),
+            args: vec![Expr::Ident("x".into())],
+        })),
+    )
+    .unwrap();
     let break_id =
         document_regions::insert_page_break(&mut ws, 0, Position { x: 72.0, y: 620.0 }).unwrap();
 
