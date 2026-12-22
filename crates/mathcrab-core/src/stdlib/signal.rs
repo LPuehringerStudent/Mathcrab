@@ -446,14 +446,14 @@ fn builtin_fftshift(args: &[Value]) -> Result<Value, ValueError> {
     let shifted = match shape {
         None => {
             let len = data.len();
-            let shift = len / 2;
+            let shift = len.saturating_sub(1) / 2;
             (0..len)
                 .map(|i| data[roll_index(i, shift, len)])
                 .collect::<Vec<_>>()
         }
         Some((rows, cols)) => {
-            let row_shift = rows / 2;
-            let col_shift = cols / 2;
+            let row_shift = rows.saturating_sub(1) / 2;
+            let col_shift = cols.saturating_sub(1) / 2;
             let mut out = vec![C64::zero(); rows * cols];
             for r in 0..rows {
                 let source_row = roll_index(r, row_shift, rows);
@@ -958,9 +958,9 @@ fn welch_config(
         args.get(n_index)
             .ok_or_else(|| ValueError::InvalidArgument("missing subdivision count".into()))?,
     )?;
-    if n < 1 || n as usize > signal_len {
+    if n < 1 || n as usize >= signal_len {
         return Err(ValueError::InvalidArgument(
-            "subdivision count must be between 1 and the signal length".into(),
+            "number of intervals must be < length of array".into(),
         ));
     }
     let n = n as usize;
@@ -979,7 +979,7 @@ fn welch_config(
     for l in 1..=signal_len {
         let overlap = (l as f64 * r).floor() as usize;
         let span = (l - overlap) * n + overlap;
-        if span <= signal_len {
+        if span < signal_len {
             best_l = l;
         } else {
             break;

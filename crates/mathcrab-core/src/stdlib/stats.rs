@@ -7,8 +7,8 @@ use crate::numeric::Number;
 use crate::value::{Value, ValueKind};
 
 use super::fitting::linear_fit;
+use super::real_scalar;
 use super::util::{nonnegative_integer, real_integer, real_number, wrong_arity};
-use super::{collect_real_elements, real_scalar};
 
 #[inline(never)]
 pub(crate) fn dispatch(
@@ -222,6 +222,14 @@ fn builtin_median(args: &[Value]) -> Result<Value, ValueError> {
 
 fn builtin_mode(args: &[Value]) -> Result<Value, ValueError> {
     let data = collect_stats_data(args, "mode")?;
+    if data.len() == 1 {
+        let value = data.values[0];
+        return if data.is_quantity() {
+            finish_real(&data, value.0, "mode")
+        } else {
+            finish_complex(value.0, value.1)
+        };
+    }
     let mut groups: Vec<((f64, f64), usize)> = Vec::new();
     for &value in &data.values {
         if let Some((_, count)) = groups
@@ -362,16 +370,26 @@ fn builtin_stdev(args: &[Value], sample: bool, name: &str) -> Result<Value, Valu
 
 fn builtin_skew(args: &[Value]) -> Result<Value, ValueError> {
     let data = collect_stats_data(args, "skew")?;
-    let values = data.real_slice("real scalar or array")?;
-    let n = values.len();
+    let n = data.len();
     if n < 3 {
         return Err(ValueError::InvalidArgument(
             "not enough sample points".into(),
         ));
     }
     let nf = n as f64;
-    let mean = values.iter().sum::<f64>() / nf;
-    let sum_sq: f64 = values.iter().map(|value| (value - mean).powi(2)).sum();
+    let mean_re = data.values.iter().map(|(re, _)| *re).sum::<f64>() / nf;
+    let mean_im = data.values.iter().map(|(_, im)| *im).sum::<f64>() / nf;
+    let mut sum_sq = 0.0;
+    let mut sum_cube_re = 0.0;
+    let mut sum_cube_im = 0.0;
+    for &(re, im) in &data.values {
+        let dx = re - mean_re;
+        let dy = im - mean_im;
+        sum_sq += dx * dx + dy * dy;
+        // Real and imaginary parts of (dx + i*dy)^3.
+        sum_cube_re += dx * dx * dx - 3.0 * dx * dy * dy;
+        sum_cube_im += 3.0 * dx * dx * dy - dy * dy * dy;
+    }
     let sample_var = sum_sq / (nf - 1.0);
     if sample_var <= 0.0 {
         return Err(ValueError::InvalidArgument(
@@ -379,43 +397,54 @@ fn builtin_skew(args: &[Value]) -> Result<Value, ValueError> {
         ));
     }
     let s = sample_var.sqrt();
-    let sum_cube: f64 = values.iter().map(|value| (value - mean).powi(3)).sum();
-    let skew = (nf / ((nf - 1.0) * (nf - 2.0))) * sum_cube / (s * s * s);
-    if skew.is_finite() {
-        Number::real(skew).map(Value::Number)
-    } else {
-        Err(ValueError::NonFiniteResult)
+    let factor = nf / ((nf - 1.0) * (nf - 2.0) * (s * s * s));
+    let skew_re = factor * sum_cube_re;
+    let skew_im = factor * sum_cube_im;
+    if !skew_re.is_finite() || !skew_im.is_finite() {
+        return Err(ValueError::NonFiniteResult);
     }
+    finish_complex(skew_re, skew_im)
 }
 
 fn builtin_kurt(args: &[Value]) -> Result<Value, ValueError> {
     let data = collect_stats_data(args, "kurt")?;
-    let values = data.real_slice("real scalar or array")?;
-    let n = values.len();
+    let n = data.len();
     if n < 4 {
         return Err(ValueError::InvalidArgument(
             "not enough sample points".into(),
         ));
     }
     let nf = n as f64;
-    let mean = values.iter().sum::<f64>() / nf;
-    let sum_sq: f64 = values.iter().map(|value| (value - mean).powi(2)).sum();
+    let mean_re = data.values.iter().map(|(re, _)| *re).sum::<f64>() / nf;
+    let mean_im = data.values.iter().map(|(_, im)| *im).sum::<f64>() / nf;
+    let mut sum_sq = 0.0;
+    let mut sum_fourth_re = 0.0;
+    let mut sum_fourth_im = 0.0;
+    for &(re, im) in &data.values {
+        let dx = re - mean_re;
+        let dy = im - mean_im;
+        sum_sq += dx * dx + dy * dy;
+        // (dx + i*dy)^4 = a^2 - b^2 + 2abi with a = dx^2 - dy^2, b = 2dxdy.
+        let a = dx * dx - dy * dy;
+        let b = 2.0 * dx * dy;
+        sum_fourth_re += a * a - b * b;
+        sum_fourth_im += 2.0 * a * b;
+    }
     let sample_var = sum_sq / (nf - 1.0);
     if sample_var <= 0.0 {
         return Err(ValueError::InvalidArgument(
             "standard deviation must not be zero".into(),
         ));
     }
-    let s2 = sample_var;
-    let sum_fourth: f64 = values.iter().map(|value| (value - mean).powi(4)).sum();
     let factor = nf * (nf + 1.0) / ((nf - 1.0) * (nf - 2.0) * (nf - 3.0));
-    let kurt =
-        factor * sum_fourth / (s2 * s2) - 3.0 * (nf - 1.0) * (nf - 1.0) / ((nf - 2.0) * (nf - 3.0));
-    if kurt.is_finite() {
-        Number::real(kurt).map(Value::Number)
-    } else {
-        Err(ValueError::NonFiniteResult)
+    let scale = factor / (sample_var * sample_var);
+    let adjustment = 3.0 * (nf - 1.0) * (nf - 1.0) / ((nf - 2.0) * (nf - 3.0));
+    let kurt_re = scale * sum_fourth_re - adjustment;
+    let kurt_im = scale * sum_fourth_im;
+    if !kurt_re.is_finite() || !kurt_im.is_finite() {
+        return Err(ValueError::NonFiniteResult);
     }
+    finish_complex(kurt_re, kurt_im)
 }
 
 fn two_datasets(args: &[Value], name: &str) -> Result<(StatsData, StatsData), ValueError> {
@@ -530,8 +559,8 @@ fn builtin_stderr(args: &[Value]) -> Result<Value, ValueError> {
         [a, b] => (a, b),
         _ => return Err(wrong_arity("stderr", "2", args.len())),
     };
-    let vx = collect_real_elements(vx_arg, false, "a real vector")?;
-    let vy = collect_real_elements(vy_arg, false, "a real vector")?;
+    let (vx, _, _) = real_array_with_dim_impl(vx_arg, "stderr", false)?;
+    let (vy, dim, display) = real_array_with_dim_impl(vy_arg, "stderr", false)?;
     if vx.len() != vy.len() {
         return Err(ValueError::InvalidArgument(
             "unequal vector dimensions".into(),
@@ -550,7 +579,14 @@ fn builtin_stderr(args: &[Value]) -> Result<Value, ValueError> {
         .map(|(x, y)| (y - (a + b * x)).powi(2))
         .sum();
     let value = (sse / (n - 2) as f64).sqrt();
-    Number::real(value).map(Value::Number)
+    if !value.is_finite() {
+        return Err(ValueError::NonFiniteResult);
+    }
+    if dim.is_dimensionless() {
+        Number::real(value).map(Value::Number)
+    } else {
+        Value::quantity(Number::real(value)?, dim, display)
+    }
 }
 
 fn builtin_percentile(args: &[Value]) -> Result<Value, ValueError> {
@@ -602,6 +638,14 @@ fn real_array_with_dim(
     value: &Value,
     name: &str,
 ) -> Result<(Vec<f64>, Dimension, Option<String>), ValueError> {
+    real_array_with_dim_impl(value, name, true)
+}
+
+fn real_array_with_dim_impl(
+    value: &Value,
+    name: &str,
+    allow_complex_real_part: bool,
+) -> Result<(Vec<f64>, Dimension, Option<String>), ValueError> {
     let items: Vec<Value> = match value {
         Value::Vector(items) => items.clone(),
         Value::Matrix(matrix) => matrix.data.clone(),
@@ -634,6 +678,12 @@ fn real_array_with_dim(
             Value::Number(Number::Complex(c)) => {
                 if dim.is_some() {
                     return Err(ValueError::DimensionMismatch);
+                }
+                if !allow_complex_real_part {
+                    return Err(ValueError::TypeMismatch {
+                        expected: "a real vector",
+                        found: ValueKind::Number,
+                    });
                 }
                 // Mathcad percentile ignores imaginary parts.
                 values.push(c.re);
@@ -677,7 +727,7 @@ fn builtin_combin(args: &[Value]) -> Result<Value, ValueError> {
     let n = nonnegative_integer(n_arg)?;
     let k = nonnegative_integer(k_arg)?;
     if k > n {
-        return Number::real(0.0).map(Value::Number);
+        return Err(ValueError::InvalidArgument("domain error".into()));
     }
     let k = k.min(n - k);
     let mut result = 1.0_f64;
@@ -698,7 +748,7 @@ fn builtin_permut(args: &[Value]) -> Result<Value, ValueError> {
     let n = nonnegative_integer(n_arg)?;
     let k = nonnegative_integer(k_arg)?;
     if k > n {
-        return Number::real(0.0).map(Value::Number);
+        return Err(ValueError::InvalidArgument("domain error".into()));
     }
     let mut result = 1.0_f64;
     for i in 0..k {

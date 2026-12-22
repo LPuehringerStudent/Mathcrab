@@ -309,10 +309,7 @@ where
     if args.len() != arity {
         return Err(wrong_arity(name, arity_label(arity), args.len()));
     }
-    if args.len() == 1 {
-        return op(&args[0], &[]).and_then(real_f64);
-    }
-    let params = &args[1..];
+    let params = if args.len() > 1 { &args[1..] } else { &[] };
     match &args[0] {
         Value::Vector(items) => {
             let mut data = Vec::with_capacity(items.len());
@@ -329,6 +326,16 @@ where
                 data.push(Value::Number(Number::real(value)?));
             }
             Value::matrix(matrix.rows, matrix.cols, data)
+        }
+        Value::Range(range) => {
+            let len = range.len();
+            let mut data = Vec::with_capacity(len);
+            for index in 0..len {
+                let item = range.element(index)?;
+                let value = op(&item, params)?;
+                data.push(Value::Number(Number::real(value)?));
+            }
+            Value::vector(data)
         }
         _ => op(&args[0], params).and_then(real_f64),
     }
@@ -1716,11 +1723,40 @@ fn builtin_rnbinom(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError>
 }
 
 fn builtin_rnd(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
-    let value = match args {
-        [x] => real_scalar(x, "a real number")?,
+    let x = match args {
+        [x] => x,
         _ => return Err(wrong_arity("rnd", "1", args.len())),
     };
-    real_f64(require_finite(uniform(rng) * value)?)
+    let draw = |item: &Value| -> Result<Value, ValueError> {
+        let value = real_scalar(item, "a real number")?;
+        real_f64(require_finite(uniform(rng) * value)?)
+    };
+    match x {
+        Value::Vector(items) => {
+            let mut data = Vec::with_capacity(items.len());
+            for item in items {
+                data.push(draw(item)?);
+            }
+            Value::vector(data)
+        }
+        Value::Matrix(matrix) => {
+            let mut data = Vec::with_capacity(matrix.data.len());
+            for item in &matrix.data {
+                data.push(draw(item)?);
+            }
+            Value::matrix(matrix.rows, matrix.cols, data)
+        }
+        Value::Range(range) => {
+            let len = range.len();
+            let mut data = Vec::with_capacity(len);
+            for index in 0..len {
+                let item = range.element(index)?;
+                data.push(draw(&item)?);
+            }
+            Value::vector(data)
+        }
+        _ => draw(x),
+    }
 }
 
 fn builtin_seed(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
