@@ -116,9 +116,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     empty slots render as clean Mathcad-style dashed placeholder boxes.
   - Solve Blocks are real editable containers with unclipped vertical
     `Guess Values` / `Constraints` / `Solver` bands. Users can click a band to
-    type real 2D math regions (`x := 1`, `x^2 = 9`, `Find(x) =`, `Minerr`,
-    `Minimize`, `Maximize`, `Odesolve`), add/delete/edit child regions, evaluate
-    live with `mathcrab-core`, and save/reopen the block and its children.
+    type real 2D math regions (`x := 1`, equality constraints `x^2 = 9` /
+    `x^2 == 9`, inequality constraints `x <= 5` / `x >= 0`, `Find(x) =`,
+    `Minerr`, `Minimize`, `Maximize`, `Odesolve`), add/edit/delete multiple
+    guesses and constraints, evaluate live with `mathcrab-core`, undo/redo, and
+    save/reopen the block and its children.
   - Collapsible Areas are real containers: insertion avoids overlapping existing
     regions or wraps the selection, typing inside an expanded area creates child
     regions, dragging regions into/out of an area adopts/detaches them, the
@@ -127,9 +129,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     in reading order, and children persist in `.mcrab`.
   - Programs can be continued after `for`/`while`/`if`/`try` bodies from the
     keyboard (`Right`/`Down`, `Shift+Enter`, Space+Enter, Enter on an empty inner
-    line, and Backspace deleting empty placeholder lines), and program rendering
-    now uses Prime 12's double/nested vertical bars, `for i ∈ 1..n`, and
-    variable-styled local program variables such as `s`.
+    line, and Backspace deleting empty placeholder lines without dropping the
+    enclosing loop), and program rendering now uses Prime 12's double/nested
+    vertical bars (including PDF export), `for i ∈ 1..n`, and variable-styled
+    local program variables such as `s`.
 - WP-40 math formatting and 2D result polish: Math Formatting results now use
   Mathcad Prime's shortest-decimal half-away-from-zero rounding and Unicode
   superscript scientific/engineering exponents (`12.35 × 10³`, `1.235 × 10⁴`);

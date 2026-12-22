@@ -2238,8 +2238,17 @@ impl MathcrabApp {
         match save_worksheet_atomic(path, &materialized) {
             Ok(()) => {
                 self.document.worksheet = materialized;
-                for removed in removed_solve_children {
-                    self.editor.remove_region_source(removed);
+                for removed in &removed_solve_children {
+                    self.editor.remove_region_source(*removed);
+                }
+                if self
+                    .struct_editor
+                    .as_ref()
+                    .is_some_and(|(region_id, _)| removed_solve_children.contains(region_id))
+                {
+                    self.struct_editor = None;
+                    self.struct_select_all = false;
+                    self.active_slot_map = None;
                 }
                 self.document.path = Some(path.to_path_buf());
                 self.document.dirty = false;
@@ -3244,7 +3253,14 @@ impl MathcrabApp {
                     return;
                 }
                 if in_solve_block_constraint && ch_to_send == '=' {
-                    se.apply(MathEditAction::InsertBoldEqual)
+                    // `==`, `<=`, and `>=` all map to a single comparison
+                    // operator; ignore the second `=` once the comparison's
+                    // right-hand placeholder is already open.
+                    if se.cursor_at_compare_rhs_placeholder() {
+                        MathEditOutcome::NoOp
+                    } else {
+                        se.apply(MathEditAction::InsertBoldEqual)
+                    }
                 } else {
                     se.apply(MathEditAction::InsertChar(ch_to_send))
                 }
@@ -3526,10 +3542,13 @@ impl MathcrabApp {
         let before = self.capture_snapshot();
         let id = if !selected.is_empty() && all_same_page {
             let page = selection_page.unwrap_or(self.current_page);
-            let page_origin = self.sheet.page_origin(page);
             let mut min_y = f32::INFINITY;
             let mut max_y = f32::NEG_INFINITY;
+            let mut selected_positions = Vec::with_capacity(selected.len());
             for region_id in &selected {
+                let Some(stored) = self.document.worksheet.region(*region_id) else {
+                    continue;
+                };
                 let rect =
                     if let Some(region) = self.sheet.regions.iter().find(|r| r.id == *region_id) {
                         self.sheet.region_rect(region)
@@ -3538,8 +3557,11 @@ impl MathcrabApp {
                     } else {
                         continue;
                     };
-                min_y = min_y.min(rect.y - page_origin.y);
-                max_y = max_y.max(rect.y - page_origin.y + rect.height);
+                let stored_x = stored.pos.x;
+                let stored_y = stored.pos.y;
+                selected_positions.push((*region_id, stored_x, stored_y));
+                min_y = min_y.min(stored_y);
+                max_y = max_y.max(stored_y + rect.height);
             }
             if !min_y.is_finite() || !max_y.is_finite() {
                 min_y = margins.top.max(72.0);
@@ -3561,18 +3583,15 @@ impl MathcrabApp {
             {
                 area.height = height;
             }
-            for region_id in &selected {
-                let Some(region) = self.document.worksheet.region(*region_id) else {
-                    continue;
-                };
+            for (region_id, stored_x, stored_y) in selected_positions {
                 let local_pos = mathcrab_document::Position {
-                    x: (region.pos.x - margins.left).max(document_regions::AREA_CHILD_INDENT_PT),
-                    y: (region.pos.y - top).max(AREA_HEADER_HEIGHT_PT + 2.0),
+                    x: (stored_x - margins.left).max(document_regions::AREA_CHILD_INDENT_PT),
+                    y: (stored_y - top).max(AREA_HEADER_HEIGHT_PT + 2.0),
                 };
                 document_regions::adopt_region_into_area(
                     &mut self.document.worksheet,
                     area_id,
-                    *region_id,
+                    region_id,
                     local_pos,
                 );
             }
@@ -3609,7 +3628,7 @@ impl MathcrabApp {
     }
 
     fn free_band_insert_y(&self, page: usize, band_height: f32) -> f32 {
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let page_height = self
             .document
             .worksheet
@@ -3617,10 +3636,27 @@ impl MathcrabApp {
             .get(page)
             .map_or(792.0, |info| info.height);
         let mut bottom = margins.top.max(24.0);
-        for placement in self.sheet.layout.placements.values() {
-            if placement.page == page && !placement.hidden && placement.parent.is_none() {
-                bottom = bottom.max(placement.pos.y + placement.bounds.height);
+        for region in self.document.worksheet.regions() {
+            if self.document.worksheet.region_page(region.id).unwrap_or(0) != page {
+                continue;
             }
+            let Some(placement) = self.sheet.layout.placement(region.id) else {
+                continue;
+            };
+            if placement.hidden || placement.parent.is_some() {
+                continue;
+            }
+            let height = match &region.kind {
+                RegionKind::Area(_) => self
+                    .sheet
+                    .layout
+                    .area(region.id)
+                    .map_or(placement.bounds.height, |area| area.expanded_height),
+                _ => placement.bounds.height,
+            };
+            // Stored coordinates describe the expanded layout; collapsing an
+            // area shifts following regions up only at display time.
+            bottom = bottom.max(region.pos.y + height);
         }
         let base = if bottom <= margins.top.max(24.0) {
             margins.top.max(72.0)
@@ -3704,7 +3740,7 @@ impl MathcrabApp {
     pub fn insert_solve_block(&mut self) -> Option<u64> {
         self.finish_editing();
         self.flush_editor_journal();
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let page = self
             .current_page
             .min(self.document.worksheet.pages.len().saturating_sub(1));
@@ -11841,7 +11877,8 @@ impl MathcrabApp {
                         if let Some(visual) = self.sheet.layout.area(area_id) {
                             let local = mathcrab_document::Position {
                                 x: (target.x - page_origin.x - visual.pos.x).max(0.0),
-                                y: (target.y - page_origin.y - visual.pos.y).max(0.0),
+                                y: (target.y - page_origin.y - visual.pos.y)
+                                    .max(AREA_HEADER_HEIGHT_PT + 2.0),
                             };
                             if document_regions::set_area_child_position(
                                 &mut self.document.worksheet,
@@ -13209,8 +13246,7 @@ impl MathcrabApp {
                             painter.rect_filled(screen, 2.0, palette.struct_selection_fill);
                         }
 
-                        let mut ops = layout_to_draw_ops(&layout_box, content_origin);
-                        append_program_bar_ops(&layout_box, content_origin, &mut ops);
+                        let ops = layout_to_draw_ops(&layout_box, content_origin);
                         let override_color = if disabled {
                             Some(palette.disabled_ink)
                         } else if !suppress_parse_error && parse_error.is_some() {
@@ -13256,19 +13292,7 @@ impl MathcrabApp {
                             eval_embedded,
                         )
                     } else {
-                        let mut ops = math_layout_to_draw_ops(layout, &style, content_origin);
-                        let head_width = layout
-                            .head
-                            .as_deref()
-                            .map_or(0.0, |head| shaper.measure_width(head, MATH_FONT_SIZE));
-                        append_program_bar_ops(
-                            &layout.body,
-                            Point {
-                                x: content_origin.x + head_width,
-                                y: content_origin.y,
-                            },
-                            &mut ops,
-                        );
+                        let ops = math_layout_to_draw_ops(layout, &style, content_origin);
                         let override_color = if disabled {
                             Some(palette.disabled_ink)
                         } else if parse_error.is_some() {
@@ -13826,8 +13850,7 @@ impl MathcrabApp {
                                         y: content_origin.y + segment.baseline - metrics.baseline
                                             + EMBEDDED_MATH_PAD_Y,
                                     };
-                                    let mut ops = layout_to_draw_ops(&layout_box, math_origin);
-                                    append_program_bar_ops(&layout_box, math_origin, &mut ops);
+                                    let ops = layout_to_draw_ops(&layout_box, math_origin);
                                     paint_draw_ops(
                                         painter,
                                         canvas_min,
@@ -16111,108 +16134,6 @@ struct DrawOpPaintStyle<'a> {
     embedded_eval: Option<(&'a str, Color32)>,
 }
 
-/// Augment program-block draw ops with Mathcad Prime 12's double vertical
-/// block bars and nested bars around indented loop/if/try bodies.
-///
-/// The render bridge already emits the first outer bar of each
-/// [`mathcrab_render::ProgramBox`]; this adds the companion bar plus nested
-/// bars for each indentation level so programs read like Prime's `||` blocks.
-fn append_program_bar_ops(node: &mathcrab_render::LayoutBox, origin: Point, ops: &mut Vec<DrawOp>) {
-    match node {
-        mathcrab_render::LayoutBox::Program(program) => {
-            let ox = if origin.x.is_finite() { origin.x } else { 0.0 };
-            let oy = if origin.y.is_finite() { origin.y } else { 0.0 };
-            let padding = program.padding.0.max(0.0);
-            let bar_width = program.bar_width.0.max(0.0);
-            let bar_gap = program.bar_gap.0.max(0.0);
-            let height = program.metrics.height.0.max(0.0);
-            let top = oy + padding;
-            let bottom = (oy + height - padding).max(top);
-            let first_x = ox + bar_width * 0.5;
-            let stroke = bar_width.max(1.0);
-            let spacing = (bar_width * 1.7).max(1.7);
-            let second_x = first_x + spacing;
-            ops.push(DrawOp::Line {
-                from: Point {
-                    x: second_x,
-                    y: top,
-                },
-                to: Point {
-                    x: second_x,
-                    y: bottom,
-                },
-                width: stroke,
-            });
-            let base_x = ox + bar_width + bar_gap;
-            let indent_width = program.indent_width.0.max(1.0);
-            let line_gap = program.line_gap.0.max(0.0);
-            let mut lines: Vec<(f32, f32, usize)> = Vec::with_capacity(program.lines.len());
-            let mut y = top;
-            for line in &program.lines {
-                let metrics = line.content.metrics();
-                let line_height = metrics.height.0.max(0.0).max(1.0);
-                lines.push((y, y + line_height, line.indent));
-                y += line_height + line_gap;
-            }
-            let max_indent = lines
-                .iter()
-                .map(|(_, _, indent)| *indent)
-                .max()
-                .unwrap_or(0);
-            for level in 1..=max_indent {
-                let mut run_start: Option<f32> = None;
-                let mut run_end = 0.0_f32;
-                let flush = |start: &mut Option<f32>, end: f32, ops: &mut Vec<DrawOp>| {
-                    let Some(top) = start.take() else {
-                        return;
-                    };
-                    let x = base_x + (level as f32 - 1.0) * indent_width + indent_width * 0.42;
-                    let nested_stroke = (bar_width * 0.72).max(0.8);
-                    let separation = (bar_width * 1.15).max(1.25);
-                    for offset in [0.0_f32, separation] {
-                        ops.push(DrawOp::Line {
-                            from: Point {
-                                x: x + offset,
-                                y: top,
-                            },
-                            to: Point {
-                                x: x + offset,
-                                y: end,
-                            },
-                            width: nested_stroke,
-                        });
-                    }
-                };
-                for &(line_top, line_bottom, indent) in &lines {
-                    if indent >= level {
-                        if run_start.is_none() {
-                            run_start = Some(line_top);
-                        }
-                        run_end = line_bottom;
-                    } else if run_start.is_some() {
-                        flush(&mut run_start, run_end, ops);
-                    }
-                }
-                if run_start.is_some() {
-                    flush(&mut run_start, run_end, ops);
-                }
-            }
-        }
-        mathcrab_render::LayoutBox::Row(row) => {
-            let row_baseline_y = origin.y + row.metrics.baseline.0.max(0.0);
-            let gap = row.gap.0.max(0.0);
-            let mut x = origin.x;
-            for child in &row.children {
-                let metrics = child.metrics();
-                let child_y = row_baseline_y - metrics.baseline.0.max(0.0);
-                append_program_bar_ops(child, Point { x, y: child_y }, ops);
-                x += metrics.width.0.max(0.0) + gap;
-            }
-        }
-        _ => {}
-    }
-}
-
 fn paint_draw_ops(
     painter: &egui::Painter,
     canvas_min: Pos2,
@@ -16704,8 +16625,7 @@ mod tests {
             &mathcrab_render::DeterministicShaper::default(),
             LayoutOptions::default(),
         );
-        let mut ops = layout_to_draw_ops(&layout_box, Point::default());
-        append_program_bar_ops(&layout_box, Point::default(), &mut ops);
+        let ops = layout_to_draw_ops(&layout_box, Point::default());
         let vertical: Vec<(f32, f32)> = ops
             .into_iter()
             .filter_map(|op| match op {

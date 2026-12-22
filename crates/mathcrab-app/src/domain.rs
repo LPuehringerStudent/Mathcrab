@@ -1277,38 +1277,47 @@ fn collect_math_text_regions(worksheet: &Worksheet) -> Vec<(&Region, usize)> {
 fn solve_block_with_live_children(
     block: &SolveBlock,
     editor: Option<&EditorSession>,
-) -> SolveBlock {
+) -> (SolveBlock, bool) {
     let mut live = block.clone();
     let Some(editor) = editor else {
-        return live;
+        return (live, false);
     };
+    let mut incomplete = false;
     live.children.retain_mut(|child| {
         if !matches!(child.region.kind, RegionKind::Math(_)) {
             return true;
         }
         match editor.region_parse_state(child.region.id) {
-            Some(ParseState::Empty) => false,
+            Some(ParseState::Empty) => {
+                incomplete = true;
+                false
+            }
             Some(ParseState::Valid(parsed)) => {
                 child.region.kind = RegionKind::Math(parsed.clone());
                 true
             }
             Some(ParseState::Invalid(_)) => {
-                let source = editor.region_source(child.region.id).unwrap_or_default();
-                // Placeholder-bearing incomplete regions are not evaluated;
-                // completed-but-invalid regions also skip until fixed.
-                let _ = StructEditor::from_incomplete_source(source);
+                incomplete = true;
                 false
             }
             None => true,
         }
     });
-    live
+    (live, incomplete)
 }
 
 fn solve_block_has_solver(block: &SolveBlock) -> bool {
     block.children.iter().any(|child| {
-        child.role == SolveBlockRole::Solver
-            && matches!(&child.region.kind, RegionKind::Math(Statement::Evaluate(_)))
+        if child.role != SolveBlockRole::Solver {
+            return false;
+        }
+        match &child.region.kind {
+            RegionKind::Math(Statement::Evaluate(_)) => true,
+            RegionKind::Math(Statement::Define { expr, .. }) => {
+                matches!(expr, Expr::Call { .. })
+            }
+            _ => false,
+        }
     })
 }
 
@@ -1363,10 +1372,11 @@ fn evaluate_solve_blocks(
                 }
             }
             RegionKind::SolveBlock(block) => {
-                let live = solve_block_with_live_children(block, editor);
-                if !solve_block_has_solver(&live) {
-                    // A clean/empty or partially authored solve block has no
-                    // result yet and must not render a scary error.
+                let (live, incomplete) = solve_block_with_live_children(block, editor);
+                if incomplete || !solve_block_has_solver(&live) {
+                    // A clean/empty, placeholder-bearing, or partially authored
+                    // solve block has no result yet and must not render a
+                    // scary error or stale result.
                     continue;
                 }
                 match solve_block_ui::evaluate_solve_block(&live, &env, opts) {

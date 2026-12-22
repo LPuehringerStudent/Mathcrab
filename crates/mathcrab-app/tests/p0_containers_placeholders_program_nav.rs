@@ -834,3 +834,607 @@ fn program_keyboard_authoring_for_loop_and_outer_return_evaluates_55() {
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+fn app_with_path_and_dirs(path: &Path, dir: &Path) -> MathcrabApp {
+    let app = MathcrabApp::with_paths(
+        StartupOptions {
+            open: Some(path.to_path_buf()),
+        },
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    assert!(app.status_error().is_none(), "{:?}", app.status_error());
+    app
+}
+
+fn solve_band_blank_point(
+    harness: &Harness<'static, MathcrabApp>,
+    block_id: u64,
+    role: SolveBlockRole,
+) -> egui::Pos2 {
+    let region = harness
+        .state()
+        .sheet()
+        .document_region(block_id)
+        .expect("solve block display")
+        .clone();
+    let visual = harness
+        .state()
+        .sheet()
+        .layout
+        .solve_block(block_id)
+        .expect("solve block visual")
+        .clone();
+    let band = visual
+        .bands
+        .iter()
+        .find(|band| band.role == role)
+        .expect("band");
+    let rect = harness
+        .get_by_label_contains(&format!("Solve block {block_id}"))
+        .rect();
+    let x = rect.min.x
+        + ((band.content_rect.x + band.content_rect.width - 8.0).max(4.0)
+            / region.bounds.width.max(1.0))
+            * rect.width();
+    let y = rect.min.y
+        + ((band.rect.y + band.rect.height * 0.5) / region.bounds.height.max(1.0)) * rect.height();
+    egui::pos2(x, y)
+}
+
+fn type_in_solve_band(
+    harness: &mut Harness<'static, MathcrabApp>,
+    block_id: u64,
+    role: SolveBlockRole,
+    text: &str,
+) {
+    let point = solve_band_blank_point(harness, block_id, role);
+    click_canvas_at(harness, point);
+    assert!(
+        harness.state().editing_region().is_some(),
+        "click in {role:?} band should start editing"
+    );
+    harness.event(egui::Event::Text(text.into()));
+    harness.run();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+}
+
+#[test]
+fn incomplete_placeholders_survive_click_away_and_save_cleanly() {
+    let dir = temp_dir("incomplete-save");
+    let mut ws = Worksheet::new("incomplete save");
+    let id = ws.add(
+        Position { x: 72.0, y: 72.0 },
+        RegionKind::Math(Statement::Define {
+            name: "Q".into(),
+            expr: Expr::Number(7.0),
+        }),
+    );
+    let path = write_worksheet(&dir, "incomplete-save.mcrab", &ws);
+    let mut harness = build_harness(app_with_path_and_dirs(&path, &dir));
+
+    harness.get_by_label_contains("Math region 0:").click();
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(id));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    harness.event(egui::Event::Text("Q:7*".into()));
+    harness.run();
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::I,
+    );
+    harness.run();
+    harness.event(egui::Event::Text("0".into()));
+    harness.run();
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    harness.event(egui::Event::Text("5".into()));
+    harness.run();
+    let expected = harness
+        .state()
+        .editor()
+        .active_source()
+        .unwrap_or_default()
+        .to_string();
+    assert!(expected.contains('∫'), "{expected}");
+    assert!(expected.contains('▯'), "{expected}");
+
+    // Click away on the empty page: edit mode closes but the placeholder
+    // source and placeholder layout remain, without a parse error.
+    let region_rect = harness.get_by_label_contains("Math region 0:").rect();
+    click_canvas_at(
+        &mut harness,
+        egui::pos2(region_rect.max.x + 120.0, region_rect.max.y + 120.0),
+    );
+    assert_eq!(harness.state().editing_region(), None);
+    let source = harness
+        .state()
+        .editor()
+        .region_source(id)
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(source, expected);
+    let RegionDisplayKind::Math {
+        parse_error,
+        outcome,
+        ..
+    } = &harness
+        .state()
+        .sheet()
+        .regions
+        .iter()
+        .find(|region| region.id == id)
+        .unwrap()
+        .kind
+    else {
+        panic!("expected math region");
+    };
+    assert!(parse_error.is_none(), "{parse_error:?}");
+    assert!(outcome.is_none(), "{outcome:?}");
+
+    // Re-open edit mode after clicking away: the structural tree still has
+    // its integral and empty placeholder slots.
+    harness.get_by_label_contains("Math region 0:").click();
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(id));
+    let reopened_struct = harness.state().struct_editor().expect("struct editor");
+    assert!(reopened_struct.has_placeholders());
+    let reopened_source = reopened_struct.to_canonical_source();
+    assert!(reopened_source.contains('∫'), "{reopened_source}");
+    assert!(reopened_source.contains('▯'), "{reopened_source}");
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
+    // Autosave and save must not fail or report errors with placeholders in
+    // the live source.
+    let snapshot = harness.state_mut().autosave_now();
+    assert!(
+        snapshot.is_some(),
+        "autosave should write a recovery snapshot: {:?}",
+        harness.state().status_error()
+    );
+    assert!(harness.state().status_error().is_none());
+    let saved = dir.join("saved-incomplete.mcrab");
+    assert!(harness.state_mut().save_to_path(&saved));
+    assert!(harness.state().status_error().is_none());
+    let reopened = app_with_path(&saved);
+    assert!(reopened.status_error().is_none());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn solve_block_typed_constraints_support_equality_inequalities_and_undo() {
+    let dir = temp_dir("solve-block-constraints");
+    let mut app = app_with_paths(&dir);
+    let block_id = app.insert_solve_block().expect("solve block inserted");
+    let mut harness = build_harness(app);
+    harness.run();
+
+    type_in_solve_band(&mut harness, block_id, SolveBlockRole::Guess, "x:2");
+    type_in_solve_band(&mut harness, block_id, SolveBlockRole::Guess, "y:1");
+    type_in_solve_band(&mut harness, block_id, SolveBlockRole::Constraint, "x^2==9");
+    type_in_solve_band(&mut harness, block_id, SolveBlockRole::Constraint, "y=4");
+    type_in_solve_band(&mut harness, block_id, SolveBlockRole::Constraint, "x>=0");
+    type_in_solve_band(&mut harness, block_id, SolveBlockRole::Constraint, "x<=5");
+
+    let constraint_sources: Vec<String> = {
+        let RegionKind::SolveBlock(block) = &harness
+            .state()
+            .document()
+            .worksheet
+            .region(block_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("solve block expected");
+        };
+        assert_eq!(block.children.len(), 6);
+        assert_eq!(
+            block
+                .children
+                .iter()
+                .filter(|child| child.role == SolveBlockRole::Guess)
+                .count(),
+            2
+        );
+        let constraints: Vec<u64> = block
+            .children
+            .iter()
+            .filter(|child| child.role == SolveBlockRole::Constraint)
+            .map(|child| child.region.id)
+            .collect();
+        assert_eq!(constraints.len(), 4);
+        constraints
+            .iter()
+            .map(|id| {
+                harness
+                    .state()
+                    .editor()
+                    .region_source(*id)
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    };
+    assert_eq!(
+        constraint_sources,
+        vec![
+            "x^2 == 9".to_string(),
+            "y == 4".to_string(),
+            "x >= 0".to_string(),
+            "x <= 5".to_string()
+        ]
+    );
+
+    type_in_solve_band(&mut harness, block_id, SolveBlockRole::Solver, "Find(x,y)=");
+    let solver_id = {
+        let RegionKind::SolveBlock(block) = &harness
+            .state()
+            .document()
+            .worksheet
+            .region(block_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("solve block expected");
+        };
+        assert_eq!(block.children.len(), 7);
+        block
+            .children
+            .iter()
+            .find(|child| child.role == SolveBlockRole::Solver)
+            .unwrap()
+            .region
+            .id
+    };
+    let solver_outcome = outcome_for(harness.state(), solver_id).expect("solver outcome");
+    assert!(!solver_outcome.is_error(), "{solver_outcome:?}");
+    let text = solver_outcome.text();
+    assert!(text.contains('3') && text.contains('4'), "{text}");
+
+    // Edit an existing guess region (double-click/Enter path via selection).
+    let guess_id = {
+        let RegionKind::SolveBlock(block) = &harness
+            .state()
+            .document()
+            .worksheet
+            .region(block_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("solve block expected");
+        };
+        block.children[0].region.id
+    };
+    assert!(harness.state_mut().select_region(guess_id));
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(guess_id));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    harness.event(egui::Event::Text("x:4".into()));
+    harness.run();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(
+        harness.state().editor().region_source(guess_id),
+        Some("x := 4")
+    );
+    let solver_outcome = outcome_for(harness.state(), solver_id).expect("solver outcome");
+    assert!(!solver_outcome.is_error(), "{solver_outcome:?}");
+
+    // Delete a constraint and undo/redo through app history.
+    let y_constraint = {
+        let RegionKind::SolveBlock(block) = &harness
+            .state()
+            .document()
+            .worksheet
+            .region(block_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("solve block expected");
+        };
+        block.children[2].region.id
+    };
+    assert!(harness.state_mut().select_region(y_constraint));
+    assert!(harness.state_mut().delete_selected_region());
+    harness.run();
+    let count_after_delete = {
+        let RegionKind::SolveBlock(block) = &harness
+            .state()
+            .document()
+            .worksheet
+            .region(block_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("solve block expected");
+        };
+        block.children.len()
+    };
+    assert_eq!(count_after_delete, 6);
+    assert!(harness.state_mut().undo());
+    harness.run();
+    let RegionKind::SolveBlock(block) = &harness
+        .state()
+        .document()
+        .worksheet
+        .region(block_id)
+        .unwrap()
+        .kind
+    else {
+        panic!("solve block expected");
+    };
+    assert_eq!(block.children.len(), 7);
+    let solver_outcome = outcome_for(harness.state(), solver_id).expect("solver outcome");
+    assert!(!solver_outcome.is_error(), "{solver_outcome:?}");
+
+    // Save and reopen all children, roles and the live solver result.
+    let path = dir.join("solve-constraints.mcrab");
+    assert!(harness.state_mut().save_to_path(&path));
+    let reopened = app_with_path(&path);
+    let RegionKind::SolveBlock(saved) =
+        &reopened.document().worksheet.region(block_id).unwrap().kind
+    else {
+        panic!("saved solve block expected");
+    };
+    assert_eq!(saved.children.len(), 7);
+    assert_eq!(
+        saved
+            .children
+            .iter()
+            .filter(|child| child.role == SolveBlockRole::Guess)
+            .count(),
+        2
+    );
+    assert_eq!(
+        saved
+            .children
+            .iter()
+            .filter(|child| child.role == SolveBlockRole::Constraint)
+            .count(),
+        4
+    );
+    assert_eq!(
+        saved
+            .children
+            .iter()
+            .filter(|child| child.role == SolveBlockRole::Solver)
+            .count(),
+        1
+    );
+    let display = reopened
+        .sheet()
+        .document_region(block_id)
+        .expect("reopened solve block display");
+    assert!(matches!(
+        display.kind,
+        DocumentRegionKind::SolveBlock {
+            result: Some(Ok(_)),
+            ..
+        }
+    ));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn solve_block_odesolve_accepts_guess_function_and_solver_call() {
+    let dir = temp_dir("solve-block-odesolve");
+    let mut app = app_with_paths(&dir);
+    let block_id = app.insert_solve_block().expect("solve block inserted");
+    let mut harness = build_harness(app);
+    harness.run();
+
+    type_in_solve_band(&mut harness, block_id, SolveBlockRole::Guess, "D(x,y):=-y");
+    type_in_solve_band(
+        &mut harness,
+        block_id,
+        SolveBlockRole::Solver,
+        "Odesolve(1,0,1,10,D)=",
+    );
+    let solver_id = {
+        let RegionKind::SolveBlock(block) = &harness
+            .state()
+            .document()
+            .worksheet
+            .region(block_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("solve block expected");
+        };
+        block.children.last().unwrap().region.id
+    };
+    let solver_outcome = outcome_for(harness.state(), solver_id).expect("odesolve outcome");
+    assert!(!solver_outcome.is_error(), "{solver_outcome:?}");
+    assert!(
+        solver_outcome.text().contains("solution(t)"),
+        "{}",
+        solver_outcome.text()
+    );
+    let display = harness
+        .state()
+        .sheet()
+        .document_region(block_id)
+        .expect("solve block display");
+    assert!(matches!(
+        display.kind,
+        DocumentRegionKind::SolveBlock {
+            result: Some(Ok(_)),
+            ..
+        }
+    ));
+
+    let path = dir.join("odesolve.mcrab");
+    assert!(harness.state_mut().save_to_path(&path));
+    let reopened = app_with_path(&path);
+    let display = reopened
+        .sheet()
+        .document_region(block_id)
+        .expect("reopened solve block display");
+    assert!(matches!(
+        display.kind,
+        DocumentRegionKind::SolveBlock {
+            result: Some(Ok(_)),
+            ..
+        }
+    ));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn collapsed_area_persists_and_children_still_evaluate_after_reopen() {
+    let dir = temp_dir("area-persist-collapsed");
+    let mut ws = Worksheet::new("collapsed area persistence");
+    let area_id =
+        document_regions::insert_collapsible_area(&mut ws, 0, Position { x: 72.0, y: 72.0 })
+            .unwrap();
+    let child_id = document_regions::append_area_child(
+        &mut ws,
+        area_id,
+        Position { x: 24.0, y: 26.0 },
+        RegionKind::Math(Statement::Define {
+            name: "a".into(),
+            expr: Expr::Number(5.0),
+        }),
+    )
+    .unwrap();
+    let consumer_id = ws.add(
+        Position { x: 72.0, y: 360.0 },
+        RegionKind::Math(Statement::Evaluate(Expr::Binary {
+            op: mathcrab_core::BinOp::Mul,
+            lhs: Box::new(Expr::Ident("a".into())),
+            rhs: Box::new(Expr::Number(2.0)),
+        })),
+    );
+    let path = write_worksheet(&dir, "collapsed-area.mcrab", &ws);
+    let mut app = app_with_path(&path);
+    assert_eq!(app.toggle_area_collapsed(area_id), Some(true));
+    let expanded_y = app
+        .sheet()
+        .regions
+        .iter()
+        .find(|region| region.id == consumer_id)
+        .unwrap()
+        .pos
+        .y;
+    assert!(
+        !app.sheet()
+            .regions
+            .iter()
+            .any(|region| region.id == child_id)
+    );
+    assert_eq!(
+        outcome_for(&app, consumer_id),
+        Some(EvalOutcome::Value("10".into()))
+    );
+    let saved = dir.join("collapsed-area-saved.mcrab");
+    assert!(app.save_to_path(&saved));
+
+    let reopened = app_with_path(&saved);
+    assert!(reopened.status_error().is_none());
+    let RegionKind::Area(saved_area) = &reopened.document().worksheet.region(area_id).unwrap().kind
+    else {
+        panic!("saved area expected");
+    };
+    assert!(saved_area.collapsed, "collapsed flag must round-trip");
+    assert!(
+        !reopened
+            .sheet()
+            .regions
+            .iter()
+            .any(|region| region.id == child_id),
+        "collapsed area children stay hidden on reopen"
+    );
+    let reopened_y = reopened
+        .sheet()
+        .regions
+        .iter()
+        .find(|region| region.id == consumer_id)
+        .unwrap()
+        .pos
+        .y;
+    assert!(
+        (reopened_y - expanded_y).abs() < 1e-3,
+        "downstream position should match collapsed layout: {reopened_y} vs {expanded_y}"
+    );
+    let mut reopened = reopened;
+    assert_eq!(reopened.toggle_area_collapsed(area_id), Some(false));
+    assert!(
+        reopened
+            .sheet()
+            .regions
+            .iter()
+            .any(|region| region.id == child_id),
+        "expanding after reopen restores children"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn empty_solve_block_band_placeholders_do_not_error_or_persist_as_demo_math() {
+    let dir = temp_dir("solve-empty-placeholder");
+    let mut app = app_with_paths(&dir);
+    let block_id = app.insert_solve_block().expect("solve block inserted");
+    let mut harness = build_harness(app);
+    harness.run();
+
+    let point = solve_band_blank_point(&harness, block_id, SolveBlockRole::Guess);
+    click_canvas_at(&mut harness, point);
+    assert!(harness.state().editing_region().is_some());
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), None);
+    {
+        let RegionKind::SolveBlock(block) = &harness
+            .state()
+            .document()
+            .worksheet
+            .region(block_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("solve block expected");
+        };
+        assert_eq!(block.children.len(), 1);
+    }
+    assert!(matches!(
+        &harness
+            .state()
+            .sheet()
+            .document_region(block_id)
+            .unwrap()
+            .kind,
+        DocumentRegionKind::SolveBlock { result: None, .. }
+    ));
+
+    let snapshot = harness.state_mut().autosave_now();
+    assert!(snapshot.is_some(), "{:?}", harness.state().status_error());
+    let path = dir.join("empty-placeholder.mcrab");
+    assert!(harness.state_mut().save_to_path(&path));
+    assert!(harness.state().status_error().is_none());
+    let reopened = app_with_path(&path);
+    assert!(reopened.status_error().is_none());
+    let RegionKind::SolveBlock(block) =
+        &reopened.document().worksheet.region(block_id).unwrap().kind
+    else {
+        panic!("saved solve block expected");
+    };
+    assert!(
+        block.children.is_empty(),
+        "empty placeholder child must not persist as demo math"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
