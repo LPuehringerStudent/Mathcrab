@@ -842,6 +842,9 @@ pub enum RibbonAction {
     InsertGlobalDefine,
     /// Insert a bold equality comparison (`=`).
     InsertBoldEqual,
+    /// Toggle an equation line break (`Ctrl+Shift+Enter`) on the active
+    /// binary operator.
+    ToggleEquationBreak,
     /// Insert a symbolic evaluation arrow (`→`).
     InsertSymbolicEval,
     /// Insert a vertical-bar program block.
