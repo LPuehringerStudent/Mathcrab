@@ -1,0 +1,1551 @@
+//! Per-region result formatting, 2D matrix result layout, and identifier
+//! label styling for the Mathcrab desktop app.
+//!
+//! This module is pure and toolkit-free. It mirrors Mathcad Prime 12's
+//! `ResultFormat` / `NumberFormat` / `MatrixFormat` semantics from
+//! `managed/Ptc.Controls.Core/NumberFormat.cs` and
+//! `notes/result-formatting.md`, and implements the per-region
+//! [`ResultFormatOverride`] schema from `mathcrab-document`.
+
+use mathcrab_core::{
+    BinOp, ComplexForm, Expr, FormatOptions, Number, Value, format_value, lookup_unit_info,
+};
+use mathcrab_document::{
+    ComplexDisplay, MatrixFormat, MatrixFormatOverride, NumberStyle, Radix, ResultFormat,
+    ResultFormatOverride, TableCoordinate, TableSize, UnitFormatOverride, Worksheet,
+};
+use mathcrab_render::{
+    Baseline, Height, LayoutBox, LayoutStyle, Metrics, Row, Text, TextShaper, TextStyle, Width,
+    layout_matrix,
+};
+
+/// Semantic identifier label styles from Mathcad Prime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum IdentifierLabel {
+    /// Infer the label from context (default).
+    #[default]
+    Auto,
+    /// Mathematical variable (italic).
+    Variable,
+    /// Physical unit or built-in unit constant (upright).
+    Unit,
+    /// Built-in mathematical constant such as `π` or `e` (upright bold).
+    Constant,
+    /// Function name such as `sin` (upright).
+    Function,
+    /// System-defined constant or workspace symbol (bold italic).
+    System,
+    /// Language keyword such as `if` or `true` (bold).
+    Keyword,
+}
+
+impl IdentifierLabel {
+    /// All selectable label styles in Ribbon order.
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Variable,
+        Self::Unit,
+        Self::Constant,
+        Self::Function,
+        Self::System,
+        Self::Keyword,
+    ];
+
+    /// Human-readable label for Ribbon buttons and tooltips.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Variable => "Variable",
+            Self::Unit => "Unit",
+            Self::Constant => "Constant",
+            Self::Function => "Function",
+            Self::System => "System",
+            Self::Keyword => "Keyword",
+        }
+    }
+
+    /// Distinct visual style for this label.
+    pub const fn text_style(self) -> TextStyle {
+        match self {
+            Self::Auto | Self::Function | Self::Unit => TextStyle::NORMAL,
+            Self::Variable => TextStyle::ITALIC,
+            Self::Constant => TextStyle::BOLD,
+            Self::System => TextStyle::BOLD_ITALIC,
+            Self::Keyword => TextStyle::BOLD,
+        }
+    }
+
+    /// Parse a label name from source or `.mcrab` metadata.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Auto" | "auto" => Some(Self::Auto),
+            "Variable" | "variable" | "VARIABLE" => Some(Self::Variable),
+            "Unit" | "unit" | "UNIT" => Some(Self::Unit),
+            "Constant" | "constant" | "CONSTANT" => Some(Self::Constant),
+            "Function" | "function" | "FUNCTION" => Some(Self::Function),
+            "System" | "system" | "SYSTEM" => Some(Self::System),
+            "Keyword" | "keyword" | "KEYWORD" => Some(Self::Keyword),
+            _ => None,
+        }
+    }
+
+    /// True when this label is an explicit override rather than `Auto`.
+    pub const fn is_explicit(self) -> bool {
+        !matches!(self, Self::Auto)
+    }
+}
+
+/// Contextual classification used when a token has no explicit label override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelContext<'a> {
+    /// A unit symbol (`kg`, `m`, `°C`, …).
+    Unit,
+    /// A numeric literal or boolean keyword.
+    Literal,
+    /// A built-in mathematical constant (`π`, `e`, `∞`, `i`).
+    Constant,
+    /// A known function name (`sin`, `sqrt`, …).
+    Function,
+    /// A plain identifier.
+    Identifier(&'a str),
+}
+
+/// Classify a token under Mathcad's auto-label rules.
+pub fn auto_label(text: &str, context: LabelContext<'_>) -> IdentifierLabel {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return IdentifierLabel::Auto;
+    }
+    if matches!(
+        trimmed,
+        "if" | "else"
+            | "for"
+            | "while"
+            | "return"
+            | "break"
+            | "continue"
+            | "try"
+            | "on"
+            | "error"
+            | "true"
+            | "false"
+    ) {
+        return IdentifierLabel::Keyword;
+    }
+    match context {
+        LabelContext::Unit => IdentifierLabel::Unit,
+        LabelContext::Literal => IdentifierLabel::Auto,
+        LabelContext::Constant => IdentifierLabel::Constant,
+        LabelContext::Function => IdentifierLabel::Function,
+        LabelContext::Identifier(_) => {
+            if matches!(trimmed, "π" | "pi" | "e" | "∞" | "i" | "j") {
+                IdentifierLabel::Constant
+            } else {
+                IdentifierLabel::Variable
+            }
+        }
+    }
+}
+
+/// Resolve the visual [`TextStyle`] for an identifier token.
+pub fn resolved_label_style(
+    text: &str,
+    is_identifier: bool,
+    is_unit: bool,
+    explicit: Option<IdentifierLabel>,
+) -> TextStyle {
+    if let Some(label) = explicit
+        && label.is_explicit()
+    {
+        return label.text_style();
+    }
+    if is_unit {
+        return IdentifierLabel::Unit.text_style();
+    }
+    if !is_identifier {
+        return TextStyle::NORMAL;
+    }
+    auto_label(text, LabelContext::Identifier(text)).text_style()
+}
+
+/// Formats a numeric result according to Mathcad Prime's `ResultFormat`.
+///
+/// Handles general/decimal/scientific/engineering/percent/fraction styles,
+/// trailing zeros, radix conversion, complex display styles, thresholds, and
+/// matrix/vector cell formatting.
+pub fn format_value_with_result_format(value: &Value, format: &ResultFormat) -> String {
+    format_value_with_base(value, format, None)
+}
+
+/// Formats a value using a per-region [`ResultFormatOverride`] applied on top
+/// of a worksheet baseline format.
+pub fn format_value_with_override(
+    value: &Value,
+    base: &ResultFormat,
+    override_format: Option<&ResultFormatOverride>,
+) -> String {
+    let effective = override_format.map_or(*base, |ov| base.apply_override(ov));
+    format_value_with_result_format(value, &effective)
+}
+
+fn format_value_with_base(
+    value: &Value,
+    format: &ResultFormat,
+    display_unit: Option<&str>,
+) -> String {
+    match value {
+        Value::Number(number) => format_number_with_format(*number, format),
+        Value::Quantity(quantity) => format_quantity_with_format(quantity, format),
+        Value::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
+        Value::String(text) => {
+            mathcrab_core::format_value(&Value::String(text.clone()), &FormatOptions::default())
+        }
+        Value::Vector(items) => {
+            let grid =
+                formatted_matrix_from_values(items.len().max(1), 1, items, format, display_unit);
+            grid.flat_text()
+        }
+        Value::Matrix(matrix) => {
+            let grid = formatted_matrix_from_values(
+                matrix.rows,
+                matrix.cols,
+                &matrix.data,
+                format,
+                display_unit,
+            );
+            grid.flat_text()
+        }
+        Value::Range(_) | Value::Function(_) | Value::Error(_) | Value::Undefined => {
+            format_value(value, &FormatOptions::default())
+        }
+    }
+}
+
+/// Format a value while converting to an explicit display unit first.
+pub fn format_value_in_unit_with_result_format(
+    value: &Value,
+    unit: &str,
+    format: &ResultFormat,
+) -> Result<String, String> {
+    match value {
+        Value::Quantity(quantity) => {
+            let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+            if info.dim != quantity.dim {
+                return Err("incompatible units".into());
+            }
+            let converted = convert_number_to_unit(quantity.value, unit)?;
+            let mut out = format_number_with_format(converted, format);
+            if format.unit.format_units {
+                out.push(' ');
+                out.push_str(unit);
+            }
+            Ok(out)
+        }
+        Value::Number(number) => {
+            let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+            if !info.dim.is_dimensionless() {
+                return Err("incompatible units".into());
+            }
+            let converted = convert_number_to_unit(*number, unit)?;
+            let mut out = format_number_with_format(converted, format);
+            if format.unit.format_units {
+                out.push(' ');
+                out.push_str(unit);
+            }
+            Ok(out)
+        }
+        Value::Vector(_) | Value::Matrix(_) => {
+            // Convert each scalar element to the requested unit.
+            match value {
+                Value::Vector(items) => {
+                    let mut converted = Vec::with_capacity(items.len());
+                    for item in items {
+                        converted.push(convert_value_to_unit(item, unit, format)?);
+                    }
+                    let grid = formatted_matrix_from_values(
+                        converted.len().max(1),
+                        1,
+                        &converted,
+                        format,
+                        Some(unit),
+                    );
+                    Ok(grid.flat_text())
+                }
+                Value::Matrix(matrix) => {
+                    let mut converted = Vec::with_capacity(matrix.data.len());
+                    for item in &matrix.data {
+                        converted.push(convert_value_to_unit(item, unit, format)?);
+                    }
+                    let grid = formatted_matrix_from_values(
+                        matrix.rows,
+                        matrix.cols,
+                        &converted,
+                        format,
+                        Some(unit),
+                    );
+                    Ok(grid.flat_text())
+                }
+                _ => unreachable!(),
+            }
+        }
+        _ => Err("value cannot be converted to a unit".into()),
+    }
+}
+
+fn convert_value_to_unit(
+    value: &Value,
+    unit: &str,
+    format: &ResultFormat,
+) -> Result<Value, String> {
+    match value {
+        Value::Quantity(quantity) => {
+            let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+            if info.dim != quantity.dim {
+                return Err("incompatible units".into());
+            }
+            let converted = convert_number_to_unit(quantity.value, unit)?;
+            Value::quantity(converted, quantity.dim, Some(unit.to_string()))
+                .map_err(|err| err.to_string())
+                .map(|value| {
+                    let mut qty = value;
+                    if let Value::Quantity(q) = &mut qty {
+                        q.display = Some(unit.to_string());
+                    }
+                    let _ = format;
+                    qty
+                })
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn convert_number_to_unit(number: Number, unit: &str) -> Result<Number, String> {
+    let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+    let re = info.scale.from_si(number.re());
+    let im = info.scale.from_si(number.im());
+    if !re.is_finite() || !im.is_finite() {
+        return Err("non-finite converted value".into());
+    }
+    Number::complex(re, im).map_err(|err| err.to_string())
+}
+
+fn format_quantity_with_format(
+    quantity: &mathcrab_core::QuantityValue,
+    format: &ResultFormat,
+) -> String {
+    let mut number = quantity.value;
+    let suffix = if format.unit.format_units {
+        if let Some(symbol) = &quantity.display {
+            if lookup_unit_info(symbol).is_some() {
+                let converted = convert_number_to_unit(number, symbol);
+                if let Ok(converted) = converted {
+                    number = converted;
+                    Some(symbol.clone())
+                } else {
+                    fallback_unit_suffix(quantity, format)
+                }
+            } else {
+                fallback_unit_suffix(quantity, format)
+            }
+        } else {
+            fallback_unit_suffix(quantity, format)
+        }
+    } else {
+        None
+    };
+    let mut rendered = format_number_with_format(number, format);
+    if let Some(unit) = suffix {
+        let needs_parens = matches!(number, Number::Complex(c) if c.re != 0.0);
+        if needs_parens {
+            rendered = format!("({rendered}) {unit}");
+        } else {
+            rendered.push(' ');
+            rendered.push_str(&unit);
+        }
+    }
+    rendered
+}
+
+fn fallback_unit_suffix(
+    quantity: &mathcrab_core::QuantityValue,
+    format: &ResultFormat,
+) -> Option<String> {
+    let opts = FormatOptions {
+        show_units: true,
+        simplify_units: format.unit.simplify_units,
+        unicode_exponents: true,
+        ..FormatOptions::default()
+    };
+    let text = format_value(&Value::Quantity(quantity.clone()), &opts);
+    // Strip the leading formatted number token (up to the first space) and keep
+    // the dimension suffix produced by mathcrab-core.
+    text.split_once(' ')
+        .map(|(_, suffix)| suffix.trim().to_string())
+        .filter(|suffix| !suffix.is_empty())
+}
+
+/// Format a Mathcrab [`Number`] according to `format`.
+pub fn format_number_with_format(number: Number, format: &ResultFormat) -> String {
+    let threshold = 10_f64.powi(-i32::from(format.zero_threshold));
+    let mut re = number.re();
+    let mut im = number.im();
+    if re.abs() < threshold {
+        re = 0.0;
+    }
+    if im.abs() < threshold {
+        im = 0.0;
+    }
+    if re != 0.0 && im != 0.0 {
+        let complex_threshold = 10_f64.powi(i32::from(format.complex_threshold));
+        if (re / im).abs() > complex_threshold {
+            im = 0.0;
+        } else if (im / re).abs() > complex_threshold {
+            re = 0.0;
+        }
+    }
+    if im == 0.0 {
+        return format_real_with_format(re, format);
+    }
+    let complex = mathcrab_core::Complex::new(re, im);
+    match format.complex_display {
+        ComplexDisplay::CartesianI => format_cartesian_complex(re, im, 'i', format),
+        ComplexDisplay::CartesianJ => format_cartesian_complex(re, im, 'j', format),
+        ComplexDisplay::PolarRadians => {
+            let magnitude = complex.magnitude().unwrap_or(0.0);
+            let angle = complex.arg().unwrap_or(0.0);
+            format!(
+                "{} ∠ {} rad",
+                format_real_with_format(magnitude, format),
+                format_real_with_format(angle, format)
+            )
+        }
+        ComplexDisplay::PolarPiRadians => {
+            let magnitude = complex.magnitude().unwrap_or(0.0);
+            let ratio = complex.arg().unwrap_or(0.0) / std::f64::consts::PI;
+            let frac = approximate_rational(ratio, 1000);
+            let angle = if frac.0 == 0 {
+                "0".to_string()
+            } else if frac.1 == 1 {
+                if frac.0 == 1 {
+                    "π".to_string()
+                } else if frac.0 == -1 {
+                    "-π".to_string()
+                } else {
+                    format!("{}π", frac.0)
+                }
+            } else if frac.0 == 1 {
+                format!("π/{}", frac.1)
+            } else if frac.0 == -1 {
+                format!("-π/{}", frac.1)
+            } else {
+                format!("{}π/{}", frac.0, frac.1)
+            };
+            format!("{} ∠ {}", format_real_with_format(magnitude, format), angle)
+        }
+        ComplexDisplay::PolarDegrees => {
+            let magnitude = complex.magnitude().unwrap_or(0.0);
+            let angle = complex.arg().unwrap_or(0.0).to_degrees();
+            format!(
+                "{} ∠ {}°",
+                format_real_with_format(magnitude, format),
+                format_real_with_format(angle, format)
+            )
+        }
+    }
+}
+
+fn format_cartesian_complex(re: f64, im: f64, imaginary: char, format: &ResultFormat) -> String {
+    let re_text = format_real_with_format(re, format);
+    let sign = if im < 0.0 { '-' } else { '+' };
+    let abs_im = im.abs();
+    let im_text = if (abs_im - 1.0).abs() < 1e-12 {
+        imaginary.to_string()
+    } else {
+        format!("{}{}", format_real_with_format(abs_im, format), imaginary)
+    };
+    if re == 0.0 {
+        if im < 0.0 {
+            format!("-{im_text}")
+        } else {
+            im_text
+        }
+    } else {
+        format!("{re_text} {sign} {im_text}")
+    }
+}
+
+/// Format a real value using a Mathcad [`ResultFormat`].
+pub fn format_real_with_format(value: f64, format: &ResultFormat) -> String {
+    if !value.is_finite() {
+        return "non-finite".to_string();
+    }
+    let zero_threshold = 10_f64.powi(-i32::from(format.zero_threshold));
+    let value = if value.abs() < zero_threshold || value == 0.0 {
+        0.0
+    } else {
+        value
+    };
+    if format.number_style != NumberStyle::Fraction
+        && format.radix != Radix::Decimal
+        && value.fract().abs() < 1e-9
+        && value.abs() < 9.0e15
+    {
+        return format_radix_integer(value as i128, format.radix);
+    }
+    match format.number_style {
+        NumberStyle::General => {
+            if should_display_scientific(value, format) {
+                format_exponential(value, 1, format)
+            } else {
+                format_fixed_decimal(value, format)
+            }
+        }
+        NumberStyle::Decimal => format_fixed_decimal(value, format),
+        NumberStyle::Scientific => format_exponential(value, 1, format),
+        NumberStyle::Engineering => format_exponential(value, 3, format),
+        NumberStyle::Percent => {
+            let scaled = value * 100.0;
+            format!("{}%", format_fixed_decimal(scaled, format))
+        }
+        NumberStyle::Fraction => {
+            let rounded = round_to_precision(value, format);
+            if format.use_mixed_numbers {
+                format_mixed_number(rounded)
+            } else {
+                let (num, den) = approximate_rational(rounded, 1_000_000);
+                if den == 1 {
+                    num.to_string()
+                } else {
+                    format!("{num}/{den}")
+                }
+            }
+        }
+    }
+}
+
+fn round_to_precision(value: f64, format: &ResultFormat) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    let sig = usize::from(format.precision.clamp(0, 15).max(1));
+    if value == 0.0 {
+        0.0
+    } else {
+        let exponent = value.abs().log10().floor() as i32;
+        let factor = 10_f64.powi(i32::try_from(sig).unwrap_or(15) - exponent - 1);
+        (value * factor).round() / factor
+    }
+}
+
+fn should_display_scientific(value: f64, format: &ResultFormat) -> bool {
+    if value == 0.0 || !value.is_finite() {
+        return false;
+    }
+    let threshold = format.exponential_threshold.max(1);
+    let base = f64::from(format.radix.base());
+    let abs = value.abs();
+    let low_exp = i32::from(threshold.saturating_sub(1));
+    let high_exp = i32::from(threshold);
+    abs < base.powi(-low_exp) || abs >= base.powi(high_exp)
+}
+
+fn format_fixed_decimal(value: f64, format: &ResultFormat) -> String {
+    let places = usize::from(format.precision.min(15));
+    let raw = format!("{value:.places$}");
+    let raw = if raw.starts_with('-') && raw.chars().skip(1).all(|c| c == '0' || c == '.') {
+        raw[1..].to_string()
+    } else {
+        raw
+    };
+    if format.show_trailing_zeros {
+        raw
+    } else {
+        let trimmed = trim_decimal_text(&raw);
+        if trimmed == "-0" {
+            "0".to_string()
+        } else {
+            trimmed
+        }
+    }
+}
+
+fn format_exponential(value: f64, power_base: i32, format: &ResultFormat) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let abs = value.abs();
+    let raw_exp = abs.log10().floor() as i32;
+    let exp = raw_exp.div_euclid(power_base) * power_base;
+    let mantissa = value / 10_f64.powi(exp);
+    let significant = usize::from(format.precision.clamp(0, 15).max(1));
+    let sig_digits = significant + 1;
+    let digits_after = sig_digits.saturating_sub(1);
+    let raw = format!("{mantissa:.digits_after$}");
+    let mantissa_text = if format.show_trailing_zeros {
+        raw
+    } else {
+        trim_decimal_text(&raw)
+    };
+    let mantissa_text = if mantissa_text == "-0" {
+        "0".to_string()
+    } else {
+        mantissa_text
+    };
+    if format.use_e_notation {
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{mantissa_text}E{sign}{:03}", exp.unsigned_abs().min(999))
+    } else if exp == 0 {
+        mantissa_text
+    } else if exp == 1 {
+        format!("{mantissa_text} × 10")
+    } else {
+        format!("{mantissa_text} × 10^{exp}")
+    }
+}
+
+fn trim_decimal_text(raw: &str) -> String {
+    if !raw.contains('.') {
+        return raw.to_string();
+    }
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Format an integer in the requested radix using `0b`/`0o`/`0x` prefixes.
+pub fn format_radix_integer(value: i128, radix: Radix) -> String {
+    if radix == Radix::Decimal {
+        return value.to_string();
+    }
+    let base = i128::from(radix.base());
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    if magnitude == 0 {
+        return format!("{}0", radix.prefix());
+    }
+    let mut digits = Vec::new();
+    while magnitude > 0 {
+        let digit = (magnitude % base as u128) as u8;
+        digits.push(match digit {
+            0..=9 => char::from(b'0' + digit),
+            10..=15 => char::from(b'A' + (digit - 10)),
+            _ => '?',
+        });
+        magnitude /= base as u128;
+    }
+    digits.reverse();
+    let digits: String = digits.into_iter().collect();
+    format!(
+        "{}{}{digits}",
+        if negative { "-" } else { "" },
+        radix.prefix()
+    )
+}
+
+/// Approximate a real number as an exact rational `(numerator, denominator)`
+/// using continued fractions with bounded denominator.
+pub fn approximate_rational(value: f64, max_denominator: i128) -> (i128, i128) {
+    if !value.is_finite() {
+        return (0, 1);
+    }
+    let negative = value < 0.0;
+    let x = value.abs();
+    let max_den = max_denominator.max(1);
+    let mut h_prev = 0_i128;
+    let mut h = 1_i128;
+    let mut k_prev = 1_i128;
+    let mut k = 0_i128;
+    let mut remainder = x;
+    for _ in 0..64 {
+        let a = remainder.floor();
+        if !a.is_finite() || a.abs() > 1e15 {
+            break;
+        }
+        let a = a as i128;
+        let h_next = a.saturating_mul(h).saturating_add(h_prev);
+        let k_next = a.saturating_mul(k).saturating_add(k_prev);
+        if k_next > max_den && k_next != 0 {
+            break;
+        }
+        h_prev = h;
+        h = h_next;
+        k_prev = k;
+        k = k_next;
+        let frac = remainder - a as f64;
+        if frac.abs() < 1e-14 {
+            break;
+        }
+        remainder = 1.0 / frac;
+    }
+    if k == 0 {
+        return (0, 1);
+    }
+    let num = if negative { -h } else { h };
+    (num, k)
+}
+
+fn format_mixed_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let (num, den) = approximate_rational(value, 1_000_000);
+    if den == 1 {
+        return num.to_string();
+    }
+    let negative = num < 0;
+    let abs_num = num.abs();
+    let whole = abs_num / den;
+    let rem = abs_num % den;
+    let sign = if negative { "-" } else { "" };
+    if whole == 0 {
+        format!("{sign}{rem}/{den}")
+    } else {
+        format!("{sign}{whole} {rem}/{den}")
+    }
+}
+
+/// A structured 2D matrix or vector result ready for bracketed typesetting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormattedMatrix {
+    /// Visible row count.
+    pub rows: usize,
+    /// Visible column count.
+    pub cols: usize,
+    /// Row-major cell text.
+    pub cells: Vec<String>,
+    /// Whether row/column index headers are shown.
+    pub show_indices: bool,
+    /// Top row offset for viewport display.
+    pub row_offset: usize,
+    /// Left column offset for viewport display.
+    pub col_offset: usize,
+    /// Full underlying matrix row count.
+    pub total_rows: usize,
+    /// Full underlying matrix column count.
+    pub total_cols: usize,
+    /// Whether nested arrays should expand.
+    pub expand_nested_arrays: bool,
+    /// True when the source value was a 1D vector.
+    pub is_vector: bool,
+}
+
+impl FormattedMatrix {
+    /// Build a display grid from a runtime value, applying matrix format rules.
+    pub fn from_value(value: &Value, format: &ResultFormat) -> Option<Self> {
+        Self::from_value_with_unit(value, format, None)
+    }
+
+    /// Build a display grid with an optional display-unit conversion applied
+    /// to quantity cells.
+    pub fn from_value_with_unit(
+        value: &Value,
+        format: &ResultFormat,
+        display_unit: Option<&str>,
+    ) -> Option<Self> {
+        match value {
+            Value::Vector(items) => Some(formatted_matrix_from_values(
+                items.len().max(1),
+                1,
+                items,
+                format,
+                display_unit,
+            )),
+            Value::Matrix(matrix) => Some(formatted_matrix_from_values(
+                matrix.rows,
+                matrix.cols,
+                &matrix.data,
+                format,
+                display_unit,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Cell at visible `(row, col)`.
+    pub fn cell(&self, row: usize, col: usize) -> Option<&str> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        self.cells.get(row * self.cols + col).map(String::as_str)
+    }
+
+    /// Plain-text row strings used for accessibility labels.
+    pub fn text_rows(&self) -> Vec<String> {
+        (0..self.rows)
+            .map(|row| {
+                (0..self.cols)
+                    .map(|col| self.cell(row, col).unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .collect()
+    }
+
+    /// Compact single-line fallback representation (`[a, b; c, d]`).
+    pub fn flat_text(&self) -> String {
+        format!("[{}]", self.text_rows().join("; "))
+    }
+
+    /// Lay out the matrix/vector as a bracketed 2D grid.
+    pub fn to_layout(&self, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+        let text_style =
+            TextStyle::for_role(mathcrab_render::TextRole::Number, style.italic_identifiers);
+        let index_style = TextStyle::NORMAL;
+        let index_font = (style.font_size * 0.7).max(1.0);
+        let mut rows: Vec<Vec<LayoutBox>> = Vec::with_capacity(self.rows + 1);
+        if self.show_indices {
+            let mut header = Vec::with_capacity(self.cols + 1);
+            header.push(text_box("", style.font_size, TextStyle::NORMAL, shaper));
+            for col in 0..self.cols {
+                let label = (self.col_offset + col).to_string();
+                header.push(text_box(&label, index_font, index_style, shaper));
+            }
+            rows.push(header);
+        }
+        for row in 0..self.rows {
+            let mut row_boxes = Vec::with_capacity(self.cols + usize::from(self.show_indices));
+            if self.show_indices {
+                let label = (self.row_offset + row).to_string();
+                row_boxes.push(text_box(&label, index_font, index_style, shaper));
+            }
+            for col in 0..self.cols {
+                let cell = self.cell(row, col).unwrap_or("");
+                row_boxes.push(text_box(cell, style.font_size, text_style, shaper));
+            }
+            rows.push(row_boxes);
+        }
+        let grid = layout_matrix(&rows, style);
+        let grid_metrics = grid.metrics();
+        let gap = Width(style.font_size * 0.08);
+        let open = delimiter_box("[", grid_metrics, style, shaper);
+        let close = delimiter_box("]", grid_metrics, style, shaper);
+        LayoutBox::Row(Row {
+            metrics: row_metrics(&[open.metrics(), grid_metrics, close.metrics()], gap.0, 0.0),
+            children: vec![open, grid, close],
+            gap,
+        })
+    }
+}
+
+fn formatted_matrix_from_values(
+    rows: usize,
+    cols: usize,
+    data: &[Value],
+    format: &ResultFormat,
+    display_unit: Option<&str>,
+) -> FormattedMatrix {
+    let rows = rows.max(1);
+    let cols = cols.max(1);
+    let total_rows = rows;
+    let total_cols = cols;
+    let format_matrix = format.matrix;
+    let cell_count = rows.saturating_mul(cols);
+    let use_viewport = cell_count > 2500
+        || format_matrix.size != TableSize::default()
+        || format_matrix.offset != TableCoordinate::default();
+    let (row_start, col_start, visible_rows, visible_cols) = if use_viewport {
+        let row_start = format_matrix.offset.row.min(rows.saturating_sub(1));
+        let col_start = format_matrix.offset.column.min(cols.saturating_sub(1));
+        let visible_rows = format_matrix.size.rows.min(rows - row_start).max(1);
+        let visible_cols = format_matrix.size.columns.min(cols - col_start).max(1);
+        (row_start, col_start, visible_rows, visible_cols)
+    } else {
+        (0, 0, rows, cols)
+    };
+    let mut cells = Vec::with_capacity(visible_rows * visible_cols);
+    for row in 0..visible_rows {
+        for col in 0..visible_cols {
+            let source_row = row_start + row;
+            let source_col = col_start + col;
+            let value = data.get(source_row * cols + source_col);
+            let text = match value {
+                Some(Value::Quantity(quantity)) => {
+                    let cell_format = *format;
+                    if let Some(unit) = display_unit {
+                        match format_quantity_converted(quantity, unit, &cell_format) {
+                            Some(text) => text,
+                            None => format_quantity_with_format(quantity, &cell_format),
+                        }
+                    } else {
+                        format_quantity_with_format(quantity, &cell_format)
+                    }
+                }
+                Some(value) => format_value_with_base(value, format, display_unit),
+                None => String::new(),
+            };
+            cells.push(text);
+        }
+    }
+    FormattedMatrix {
+        rows: visible_rows,
+        cols: visible_cols,
+        cells,
+        show_indices: format_matrix.show_indices,
+        row_offset: row_start,
+        col_offset: col_start,
+        total_rows,
+        total_cols,
+        expand_nested_arrays: format_matrix.expand_nested_arrays,
+        is_vector: cols == 1 && total_rows > 1,
+    }
+}
+
+fn format_quantity_converted(
+    quantity: &mathcrab_core::QuantityValue,
+    unit: &str,
+    format: &ResultFormat,
+) -> Option<String> {
+    let info = lookup_unit_info(unit)?;
+    if info.dim != quantity.dim {
+        return None;
+    }
+    let converted = convert_number_to_unit(quantity.value, unit).ok()?;
+    let mut out = format_number_with_format(converted, format);
+    if format.unit.format_units {
+        out.push(' ');
+        out.push_str(unit);
+    }
+    Some(out)
+}
+
+fn delimiter_box(
+    glyph: &str,
+    inner: Metrics,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let base = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper);
+    let base_metrics = base.metrics();
+    let height = base_metrics.height.0.max(inner.height.0);
+    let baseline = if inner.height.0 > base_metrics.height.0 {
+        inner.baseline.0.clamp(0.0, height)
+    } else {
+        base_metrics.baseline.0.clamp(0.0, height)
+    };
+    LayoutBox::Text(Text {
+        metrics: Metrics::new(
+            base_metrics.width,
+            Height(height.max(0.0)),
+            Baseline(baseline.max(0.0)),
+        ),
+        text: glyph.to_string(),
+        font_size: style.font_size.max(0.0),
+        style: TextStyle::NORMAL,
+        source: None,
+    })
+}
+
+fn text_box(text: &str, font_size: f32, style: TextStyle, shaper: &dyn TextShaper) -> LayoutBox {
+    let font_size = if font_size.is_finite() {
+        font_size.max(0.0)
+    } else {
+        0.0
+    };
+    let raw = shaper.measure(text, font_size, style);
+    let width = if raw.width.0.is_finite() {
+        raw.width.0.max(0.0)
+    } else {
+        0.0
+    };
+    let height = if raw.height.0.is_finite() {
+        raw.height.0.max(0.0)
+    } else {
+        0.0
+    };
+    let baseline = if raw.baseline.0.is_finite() {
+        raw.baseline.0.clamp(0.0, height)
+    } else {
+        0.0
+    };
+    LayoutBox::Text(Text {
+        metrics: Metrics::new(Width(width), Height(height), Baseline(baseline)),
+        text: text.to_string(),
+        font_size,
+        style,
+        source: None,
+    })
+}
+
+fn row_metrics(metrics: &[Metrics], gap: f32, _baseline_shift: f32) -> Metrics {
+    let width: f32 = metrics.iter().map(|m| m.width.0.max(0.0)).sum::<f32>()
+        + gap * metrics.len().saturating_sub(1) as f32;
+    let ascent = metrics
+        .iter()
+        .map(|m| m.baseline.0.max(0.0))
+        .fold(0.0_f32, f32::max);
+    let descent = metrics
+        .iter()
+        .map(|m| (m.height.0 - m.baseline.0).max(0.0))
+        .fold(0.0_f32, f32::max);
+    Metrics::new(
+        Width(width.max(0.0)),
+        Height(ascent + descent),
+        Baseline(ascent),
+    )
+}
+
+/// Combine `= ` and a result layout on a shared baseline (used when painting
+/// a 2D matrix result beside an evaluation during live editing).
+pub fn layout_equals_result(
+    result: LayoutBox,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let eq = text_box("=", style.font_size, TextStyle::NORMAL, shaper);
+    let gap = Width(style.font_size * style.operator_gap);
+    let eq_metrics = eq.metrics();
+    let result_metrics = result.metrics();
+    let metrics = row_metrics(&[eq_metrics, result_metrics], gap.0, 0.0);
+    LayoutBox::Row(Row {
+        metrics,
+        children: vec![eq, result],
+        gap,
+    })
+}
+
+/// Combine an expression layout and an evaluated result layout on a shared
+/// baseline with a `= ` operator between them.
+pub fn combine_with_result(
+    expr: LayoutBox,
+    result: LayoutBox,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let gap = Width(style.font_size * style.operator_gap);
+    let eq = text_box("=", style.font_size, TextStyle::NORMAL, shaper);
+    let children = vec![expr, eq, result];
+    let metrics = row_metrics(
+        &children.iter().map(LayoutBox::metrics).collect::<Vec<_>>(),
+        gap.0,
+        0.0,
+    );
+    LayoutBox::Row(Row {
+        metrics,
+        children,
+        gap,
+    })
+}
+
+/// Concrete [`ResultFormat`] edit produced by the Math Formatting Ribbon tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultFormatEdit {
+    /// Set the number style override.
+    SetNumberStyle(Option<NumberStyle>),
+    /// Set the decimal precision override (`0..=15`).
+    SetPrecision(Option<u8>),
+    /// Set the trailing-zeros override.
+    SetTrailingZeros(Option<bool>),
+    /// Set the `E`-notation override.
+    SetENotation(Option<bool>),
+    /// Set the mixed-numbers override.
+    SetMixedNumbers(Option<bool>),
+    /// Set the radix override.
+    SetRadix(Option<Radix>),
+    /// Set the complex display override.
+    SetComplex(Option<ComplexDisplay>),
+    /// Set the exponential threshold override.
+    SetExponentialThreshold(Option<u8>),
+    /// Set the zero threshold override.
+    SetZeroThreshold(Option<u16>),
+    /// Set the complex threshold override.
+    SetComplexThreshold(Option<u16>),
+    /// Set/clear the matrix expand-nested-arrays override.
+    SetMatrixExpandNested(Option<bool>),
+    /// Set/clear the matrix show-indices override.
+    SetMatrixShowIndices(Option<bool>),
+    /// Set/clear the matrix viewport size override.
+    SetMatrixSize(Option<TableSize>),
+    /// Set/clear the matrix viewport offset override.
+    SetMatrixOffset(Option<TableCoordinate>),
+    /// Set/clear the unit formatting override.
+    SetFormatUnits(Option<bool>),
+    /// Set/clear the unit simplification override.
+    SetSimplifyUnits(Option<bool>),
+    /// Clear every per-region override (or reset worksheet formatting).
+    ClearAll,
+}
+
+impl ResultFormatEdit {
+    /// Apply this edit to a concrete worksheet-level [`ResultFormat`].
+    pub fn apply_to_format(self, format: &mut ResultFormat) {
+        match self {
+            Self::SetNumberStyle(Some(value)) => format.number_style = value,
+            Self::SetNumberStyle(None) => format.number_style = NumberStyle::General,
+            Self::SetPrecision(Some(value)) => {
+                format.precision = value.min(15);
+            }
+            Self::SetPrecision(None) => format.precision = 3,
+            Self::SetTrailingZeros(Some(value)) => format.show_trailing_zeros = value,
+            Self::SetTrailingZeros(None) => format.show_trailing_zeros = false,
+            Self::SetENotation(Some(value)) => format.use_e_notation = value,
+            Self::SetENotation(None) => format.use_e_notation = false,
+            Self::SetMixedNumbers(Some(value)) => format.use_mixed_numbers = value,
+            Self::SetMixedNumbers(None) => format.use_mixed_numbers = false,
+            Self::SetRadix(Some(value)) => format.radix = value,
+            Self::SetRadix(None) => format.radix = Radix::Decimal,
+            Self::SetComplex(Some(value)) => format.complex_display = value,
+            Self::SetComplex(None) => format.complex_display = ComplexDisplay::CartesianI,
+            Self::SetExponentialThreshold(Some(value)) => {
+                format.exponential_threshold = value.min(15);
+            }
+            Self::SetExponentialThreshold(None) => format.exponential_threshold = 3,
+            Self::SetZeroThreshold(Some(value)) => {
+                format.zero_threshold = value.min(307);
+            }
+            Self::SetZeroThreshold(None) => format.zero_threshold = 15,
+            Self::SetComplexThreshold(Some(value)) => {
+                format.complex_threshold = value.min(307);
+            }
+            Self::SetComplexThreshold(None) => format.complex_threshold = 10,
+            Self::SetMatrixExpandNested(Some(value)) => {
+                format.matrix.expand_nested_arrays = value;
+            }
+            Self::SetMatrixExpandNested(None) => {
+                format.matrix.expand_nested_arrays = false;
+            }
+            Self::SetMatrixShowIndices(Some(value)) => {
+                format.matrix.show_indices = value;
+            }
+            Self::SetMatrixShowIndices(None) => {
+                format.matrix.show_indices = false;
+            }
+            Self::SetMatrixSize(Some(value)) => {
+                format.matrix.size = TableSize::new(value.rows, value.columns);
+            }
+            Self::SetMatrixSize(None) => format.matrix.size = TableSize::default(),
+            Self::SetMatrixOffset(Some(value)) => format.matrix.offset = value,
+            Self::SetMatrixOffset(None) => format.matrix.offset = TableCoordinate::default(),
+            Self::SetFormatUnits(Some(value)) => format.unit.format_units = value,
+            Self::SetFormatUnits(None) => format.unit.format_units = true,
+            Self::SetSimplifyUnits(Some(value)) => format.unit.simplify_units = value,
+            Self::SetSimplifyUnits(None) => format.unit.simplify_units = true,
+            Self::ClearAll => *format = ResultFormat::default(),
+        }
+    }
+
+    /// Apply this edit to a per-region [`ResultFormatOverride`].
+    pub fn apply_to_override(self, override_format: &mut ResultFormatOverride) {
+        match self {
+            Self::SetNumberStyle(value) => override_format.number_style = value,
+            Self::SetPrecision(value) => {
+                override_format.precision = value.map(|v| v.min(15));
+            }
+            Self::SetTrailingZeros(value) => override_format.show_trailing_zeros = value,
+            Self::SetENotation(value) => override_format.use_e_notation = value,
+            Self::SetMixedNumbers(value) => override_format.use_mixed_numbers = value,
+            Self::SetRadix(value) => override_format.radix = value,
+            Self::SetComplex(value) => override_format.complex_display = value,
+            Self::SetExponentialThreshold(value) => {
+                override_format.exponential_threshold = value.map(|v| v.min(15));
+            }
+            Self::SetZeroThreshold(value) => {
+                override_format.zero_threshold = value.map(|v| v.min(307));
+            }
+            Self::SetComplexThreshold(value) => {
+                override_format.complex_threshold = value.map(|v| v.min(307));
+            }
+            Self::SetMatrixExpandNested(value) => {
+                let matrix = override_format
+                    .matrix
+                    .get_or_insert_with(MatrixFormatOverride::default);
+                matrix.expand_nested_arrays = value;
+            }
+            Self::SetMatrixShowIndices(value) => {
+                let matrix = override_format
+                    .matrix
+                    .get_or_insert_with(MatrixFormatOverride::default);
+                matrix.show_indices = value;
+            }
+            Self::SetMatrixSize(value) => {
+                let matrix = override_format
+                    .matrix
+                    .get_or_insert_with(MatrixFormatOverride::default);
+                matrix.size = value.map(|size| TableSize::new(size.rows, size.columns));
+            }
+            Self::SetMatrixOffset(value) => {
+                let matrix = override_format
+                    .matrix
+                    .get_or_insert_with(MatrixFormatOverride::default);
+                matrix.offset = value;
+            }
+            Self::SetFormatUnits(value) => {
+                let unit = override_format
+                    .unit
+                    .get_or_insert_with(UnitFormatOverride::default);
+                unit.format_units = value;
+            }
+            Self::SetSimplifyUnits(value) => {
+                let unit = override_format
+                    .unit
+                    .get_or_insert_with(UnitFormatOverride::default);
+                unit.simplify_units = value;
+            }
+            Self::ClearAll => *override_format = ResultFormatOverride::default(),
+        }
+        if let Some(matrix) = &override_format.matrix
+            && matrix.is_empty()
+        {
+            override_format.matrix = None;
+        }
+        if let Some(unit) = &override_format.unit
+            && unit.is_empty()
+        {
+            override_format.unit = None;
+        }
+    }
+}
+
+/// Apply a [`ResultFormatEdit`] to `region_id`'s per-region override, or to
+/// the worksheet-wide default when no region id is supplied.
+pub fn apply_result_format_edit(
+    worksheet: &mut Worksheet,
+    region_id: Option<u64>,
+    edit: ResultFormatEdit,
+) {
+    if let Some(region_id) = region_id
+        && let Some(region) = worksheet.region_mut(region_id)
+    {
+        let mut override_format = region.result_format.clone().unwrap_or_default();
+        edit.apply_to_override(&mut override_format);
+        region.result_format = if override_format.is_empty() {
+            None
+        } else {
+            Some(override_format)
+        };
+        return;
+    }
+    edit.apply_to_format(&mut worksheet.result_format);
+}
+
+/// Resolve the effective [`ResultFormat`] for a region.
+pub fn effective_result_format(worksheet: &Worksheet, region_id: Option<u64>) -> ResultFormat {
+    let base = worksheet.result_format;
+    match region_id
+        .and_then(|id| worksheet.region(id))
+        .and_then(|region| region.result_format.as_ref())
+    {
+        Some(override_format) => base.apply_override(override_format),
+        None => base,
+    }
+}
+
+/// True when a result format differs from the Prime defaults.
+pub fn is_custom_result_format(format: &ResultFormat) -> bool {
+    *format != ResultFormat::default()
+}
+
+/// True when a region or the worksheet carries non-default formatting.
+pub fn region_has_custom_format(worksheet: &Worksheet, region_id: u64) -> bool {
+    is_custom_result_format(&worksheet.result_format)
+        || worksheet
+            .region(region_id)
+            .and_then(|region| region.result_format.as_ref())
+            .is_some_and(|override_format| !override_format.is_empty())
+}
+
+/// Convert a [`ResultFormat`] to the legacy core [`FormatOptions`] for
+/// downstream helpers that still consume it.
+pub fn to_legacy_format_options(format: &ResultFormat) -> FormatOptions {
+    let mut opts = FormatOptions {
+        significant_digits: format.precision.clamp(1, 15),
+        show_units: format.unit.format_units,
+        simplify_units: format.unit.simplify_units,
+        unicode_exponents: true,
+        complex_form: match format.complex_display {
+            ComplexDisplay::CartesianI | ComplexDisplay::CartesianJ => ComplexForm::Rectangular,
+            ComplexDisplay::PolarRadians
+            | ComplexDisplay::PolarPiRadians
+            | ComplexDisplay::PolarDegrees => ComplexForm::Polar,
+        },
+        ..FormatOptions::default()
+    };
+    match format.number_style {
+        NumberStyle::General => {}
+        NumberStyle::Decimal => {
+            opts.fixed_decimals = Some(format.precision.min(15));
+            opts.scientific = Some(false);
+        }
+        NumberStyle::Scientific => {
+            opts.scientific = Some(true);
+        }
+        NumberStyle::Engineering => {
+            opts.engineering = true;
+        }
+        NumberStyle::Fraction | NumberStyle::Percent => {}
+    }
+    opts
+}
+
+/// Build a layout box for a symbolic result string, attempting to parse the
+/// canonical expression into a structured 2D layout.
+pub fn symbolic_result_layout(
+    result_text: &str,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    if let Ok(statement) = mathcrab_parser::parse_statement(result_text)
+        && let mathcrab_core::Statement::Evaluate(expr) = statement
+    {
+        let options = mathcrab_render::LayoutOptions::default();
+        return mathcrab_render::layout_with_options(&expr, style, shaper, options);
+    }
+    text_box(result_text, style.font_size, TextStyle::NORMAL, shaper)
+}
+
+/// Parse a symbolic result string into a core [`Expr`] for embeddable layout.
+pub fn symbolic_result_expr(result_text: &str) -> Option<Expr> {
+    let normalized = result_text.replace("pi", "π");
+    match mathcrab_parser::parse_statement(&normalized) {
+        Ok(mathcrab_core::Statement::Evaluate(expr)) => Some(expr),
+        _ => None,
+    }
+}
+
+/// Build a worksheet-compatible [`ResultFormat`] from legacy core
+/// [`FormatOptions`] (used when no per-region or worksheet override is set).
+pub fn result_format_from_legacy_options(opts: &FormatOptions) -> ResultFormat {
+    let mut fmt = ResultFormat {
+        precision: opts.significant_digits.clamp(0, 15),
+        unit: mathcrab_document::UnitFormat {
+            format_units: opts.show_units,
+            simplify_units: opts.simplify_units,
+            fractional_unit_exponent: false,
+        },
+        ..ResultFormat::default()
+    };
+    if opts.scientific == Some(true) {
+        fmt.number_style = NumberStyle::Scientific;
+    } else if opts.engineering {
+        fmt.number_style = NumberStyle::Engineering;
+    } else if opts.fixed_decimals.is_some() || opts.scientific == Some(false) {
+        fmt.number_style = NumberStyle::Decimal;
+    }
+    fmt.complex_display = match opts.complex_form {
+        ComplexForm::Rectangular => ComplexDisplay::CartesianI,
+        ComplexForm::Polar => ComplexDisplay::PolarDegrees,
+    };
+    fmt.unit.format_units = opts.show_units;
+    fmt.unit.simplify_units = opts.simplify_units;
+    fmt
+}
+
+/// Construct a cancellation-friendly canonical source fragment for tests.
+pub fn canonical_expr_text(expr: &Expr) -> String {
+    match expr {
+        Expr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } => format!(
+            "{} + {}",
+            canonical_expr_text(lhs),
+            canonical_expr_text(rhs)
+        ),
+        _ => mathcrab_render::to_text(expr),
+    }
+}
+
+/// Validate a matrix format's viewport (helper used by Ribbon controls).
+pub fn matrix_format_from_override(base: &MatrixFormat, ov: &MatrixFormatOverride) -> MatrixFormat {
+    ov.apply_to(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mathcrab_core::{Matrix, Number};
+    use mathcrab_render::DeterministicShaper;
+
+    #[test]
+    fn number_styles_and_precision() {
+        let mut fmt = ResultFormat {
+            number_style: NumberStyle::Decimal,
+            precision: 2,
+            show_trailing_zeros: false,
+            ..ResultFormat::default()
+        };
+        assert_eq!(format_real_with_format(std::f64::consts::PI, &fmt), "3.14");
+        fmt.show_trailing_zeros = true;
+        assert_eq!(format_real_with_format(3.0, &fmt), "3.00");
+        fmt.number_style = NumberStyle::Scientific;
+        fmt.precision = 3;
+        fmt.show_trailing_zeros = false;
+        let sci = format_real_with_format(12345.0, &fmt);
+        assert!(sci.contains("× 10^4"), "{sci}");
+        fmt.use_e_notation = true;
+        let e = format_real_with_format(12345.0, &fmt);
+        assert!(e.contains("E+004"), "{e}");
+        fmt.number_style = NumberStyle::Engineering;
+        fmt.use_e_notation = false;
+        let eng = format_real_with_format(12345.0, &fmt);
+        assert!(eng.contains("12.3") && eng.contains("10^3"), "{eng}");
+        fmt.number_style = NumberStyle::Percent;
+        fmt.precision = 1;
+        let pct = format_real_with_format(0.125, &fmt);
+        assert_eq!(pct, "12.5%");
+    }
+
+    #[test]
+    fn fraction_and_mixed_numbers() {
+        let mut fmt = ResultFormat {
+            number_style: NumberStyle::Fraction,
+            use_mixed_numbers: false,
+            ..ResultFormat::default()
+        };
+        assert_eq!(format_real_with_format(0.75, &fmt), "3/4");
+        assert_eq!(format_real_with_format(-1.5, &fmt), "-3/2");
+        fmt.use_mixed_numbers = true;
+        assert_eq!(format_real_with_format(1.25, &fmt), "1 1/4");
+        assert_eq!(format_real_with_format(-2.5, &fmt), "-2 1/2");
+        assert_eq!(format_real_with_format(3.0, &fmt), "3");
+    }
+
+    #[test]
+    fn radix_switching_formats_integers() {
+        let mut fmt = ResultFormat {
+            radix: Radix::Hexadecimal,
+            ..ResultFormat::default()
+        };
+        assert_eq!(format_real_with_format(255.0, &fmt), "0xFF");
+        fmt.radix = Radix::Binary;
+        assert_eq!(format_real_with_format(10.0, &fmt), "0b1010");
+        fmt.radix = Radix::Octal;
+        assert_eq!(format_real_with_format(64.0, &fmt), "0o100");
+        assert_eq!(format_radix_integer(-16, Radix::Hexadecimal), "-0x10");
+    }
+
+    #[test]
+    fn complex_display_styles_and_thresholds() {
+        let mut fmt = ResultFormat {
+            complex_display: ComplexDisplay::CartesianI,
+            zero_threshold: 15,
+            complex_threshold: 10,
+            ..ResultFormat::default()
+        };
+        let z = Number::complex(3.0, 4.0).unwrap();
+        assert_eq!(format_number_with_format(z, &fmt), "3 + 4i");
+        fmt.complex_display = ComplexDisplay::CartesianJ;
+        assert_eq!(format_number_with_format(z, &fmt), "3 + 4j");
+        fmt.complex_display = ComplexDisplay::PolarDegrees;
+        let polar = format_number_with_format(z, &fmt);
+        assert!(polar.contains("5") && polar.contains("∠") && polar.contains('°'));
+        fmt.complex_display = ComplexDisplay::PolarPiRadians;
+        let pi_polar = format_number_with_format(Number::complex(0.0, 1.0).unwrap(), &fmt);
+        assert!(pi_polar.contains("∠") && pi_polar.contains('π'));
+        // Complex threshold suppresses negligible imaginary part.
+        fmt.complex_display = ComplexDisplay::CartesianI;
+        fmt.complex_threshold = 3;
+        let tiny_imag = Number::complex(500.0, 1e-6).unwrap();
+        assert_eq!(format_number_with_format(tiny_imag, &fmt), "500");
+    }
+
+    #[test]
+    fn zero_threshold_rounds_tiny_values_to_zero() {
+        let fmt = ResultFormat {
+            zero_threshold: 3,
+            ..ResultFormat::default()
+        };
+        assert_eq!(format_real_with_format(1e-4, &fmt), "0");
+        assert_ne!(format_real_with_format(1e-2, &fmt), "0");
+    }
+
+    #[test]
+    fn matrix_result_formats_cells_indices_and_viewport() {
+        let values = vec![
+            Value::Number(Number::real(1.0).unwrap()),
+            Value::Number(Number::real(2.0).unwrap()),
+            Value::Number(Number::real(3.0).unwrap()),
+            Value::Number(Number::real(4.0).unwrap()),
+        ];
+        let matrix = Value::Matrix(Matrix::new(2, 2, values).unwrap());
+        let mut fmt = ResultFormat::default();
+        let grid = FormattedMatrix::from_value(&matrix, &fmt).unwrap();
+        assert_eq!(grid.rows, 2);
+        assert_eq!(grid.cols, 2);
+        assert_eq!(grid.flat_text(), "[1, 2; 3, 4]");
+        fmt.matrix.show_indices = true;
+        fmt.matrix.size = TableSize::new(2, 2);
+        let grid = FormattedMatrix::from_value(&matrix, &fmt).unwrap();
+        assert!(grid.show_indices);
+        let style = LayoutStyle::default();
+        let shaper = DeterministicShaper::default();
+        let layout = grid.to_layout(&style, &shaper);
+        let LayoutBox::Row(row) = layout else {
+            panic!("expected bracketed matrix row");
+        };
+        assert!(
+            row.children
+                .iter()
+                .any(|child| matches!(child, LayoutBox::Matrix(_)))
+        );
+    }
+
+    #[test]
+    fn override_edits_apply_per_region_or_worksheet() {
+        let mut ws = Worksheet::new("fmt");
+        let id = ws.add(
+            mathcrab_document::Position::default(),
+            mathcrab_document::RegionKind::Math(mathcrab_core::Statement::Evaluate(Expr::Number(
+                1.0,
+            ))),
+        );
+        apply_result_format_edit(
+            &mut ws,
+            Some(id),
+            ResultFormatEdit::SetRadix(Some(Radix::Hexadecimal)),
+        );
+        apply_result_format_edit(&mut ws, Some(id), ResultFormatEdit::SetPrecision(Some(2)));
+        let region = ws.region(id).unwrap();
+        assert_eq!(
+            region.result_format.as_ref().unwrap().radix,
+            Some(Radix::Hexadecimal)
+        );
+        assert_eq!(region.result_format.as_ref().unwrap().precision, Some(2));
+        assert_eq!(ws.result_format, ResultFormat::default());
+        let effective = effective_result_format(&ws, Some(id));
+        assert_eq!(effective.radix, Radix::Hexadecimal);
+        assert_eq!(effective.precision, 2);
+
+        apply_result_format_edit(&mut ws, Some(id), ResultFormatEdit::ClearAll);
+        assert!(ws.region(id).unwrap().result_format.is_none());
+
+        apply_result_format_edit(
+            &mut ws,
+            None,
+            ResultFormatEdit::SetNumberStyle(Some(NumberStyle::Engineering)),
+        );
+        assert_eq!(ws.result_format.number_style, NumberStyle::Engineering);
+        apply_result_format_edit(&mut ws, None, ResultFormatEdit::ClearAll);
+        assert_eq!(ws.result_format, ResultFormat::default());
+    }
+
+    #[test]
+    fn identifier_label_styles_are_distinct() {
+        let styles: Vec<TextStyle> = IdentifierLabel::ALL
+            .iter()
+            .map(|label| label.text_style())
+            .collect();
+        assert!(styles.contains(&TextStyle::ITALIC));
+        assert!(styles.contains(&TextStyle::BOLD));
+        assert!(styles.contains(&TextStyle::BOLD_ITALIC));
+        assert_eq!(
+            auto_label("π", LabelContext::Identifier("π")),
+            IdentifierLabel::Constant
+        );
+        assert_eq!(
+            auto_label("if", LabelContext::Identifier("if")),
+            IdentifierLabel::Keyword
+        );
+    }
+
+    #[test]
+    fn symbolic_result_layout_parses_canonical_text() {
+        let style = LayoutStyle::default();
+        let shaper = DeterministicShaper::default();
+        let layout = symbolic_result_layout("x^3 + 3*x^2 + 3*x + 1", &style, &shaper);
+        assert!(layout.width().0 > 0.0);
+    }
+}

@@ -12,11 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in math regions, with Mathcad-style keyboard shortcuts (`:` define, `=` evaluate, `/`
   stacked fraction, `^` superscript power, `\` square root, `Ctrl+\` nth root, `Ctrl+G`
   Latin-to-Greek toggle, `Ctrl+M` matrix, `Space` structural selection expansion).
-- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Text Formatting`, `Plots`,
-  `Document`, `Calculation`) with Operators, Greek Symbols, and Engineering Units
-  palettes plus live number formatting controls (General, Decimal, Scientific,
-  Engineering with multiples-of-3 exponents, precision, derived SI unit
-  simplification, and Unicode superscript exponents).
+- Tabbed Mathcad-style Ribbon (`Math`, `Matrices/Tables`, `Math Formatting`,
+  `Text Formatting`, `Plots`, `Document`, `Calculation`) with Operators, Greek
+  Symbols, and Engineering Units palettes plus live number formatting controls
+  (General, Decimal, Scientific, Engineering with multiples-of-3 exponents,
+  precision, derived SI unit simplification, and Unicode superscript exponents).
+- `Matrices/Tables` and `Math Formatting` Ribbon tabs with a visual `M × N` matrix
+  picker, matrix row/column editing, matrix/vector operators, per-region result
+  formatting overrides (number style, fractions/mixed numbers/percent, radix,
+  complex/polar display, thresholds, matrix display options and identifier label
+  styling), plus expanded 2D structural editing for calculus, programming blocks,
+  symbolic `→` evaluation and live 2D matrix/vector result layouts.
 - Rich-text authoring workflow: the two-row `Text Formatting` Ribbon tab (font
   family/size, Bold/Italic/Underline/Strikethrough/Subscript/Superscript, font and
   highlight color pickers, Left/Center/Right/Justify alignment, Bullet/Numbered
