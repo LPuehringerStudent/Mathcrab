@@ -207,7 +207,7 @@ impl TextStyle {
     }
 
     /// Infer the semantic [`TextRole`] of a text run, optionally consulting a
-    /// unit predicate to distinguish upright units from function names.
+    /// unit predicate to tell bold units from other bold runs.
     pub fn infer_role_with(
         text: &str,
         style: Self,
@@ -225,10 +225,10 @@ impl TextStyle {
         if is_number_token(text) {
             return TextRole::Number;
         }
-        // Units are bold italic in Mathcad Prime; check the unit predicate
-        // before the generic italic-variable fallback so navy unit styling
-        // survives the bold-italic face.
-        if is_unit.is_some_and(|pred| pred(text)) || text.starts_with('°') {
+        // Units are bold in Mathcad Prime, so a light run is a variable,
+        // function or script label even when it is spelled like a unit: `min`
+        // the function, or the `T` of a transpose.
+        if (style.bold && is_unit.is_some_and(|pred| pred(text))) || text.starts_with('°') {
             return TextRole::Unit;
         }
         if style.italic {

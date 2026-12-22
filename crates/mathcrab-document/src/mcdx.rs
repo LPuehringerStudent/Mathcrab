@@ -6868,6 +6868,9 @@ fn expr_to_source(expr: &Expr) -> String {
                     }
                 }
             }
+            if *rows == 1 && *cols > 1 {
+                out.push(';');
+            }
             out.push(']');
             out
         }

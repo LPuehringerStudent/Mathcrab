@@ -30,7 +30,11 @@
             "inlines": [
               {
                 "kind": "run",
-                "text": "Symbolic Algebra & Matrix Eigenanalysis"
+                "text": "Symbolic Algebra & Matrix Eigenanalysis",
+                "style": {
+                  "font_size": 18.0,
+                  "bold": true
+                }
               }
             ]
           },
@@ -66,7 +70,11 @@
             "inlines": [
               {
                 "kind": "run",
-                "text": "1 · Symbolic keyword stack"
+                "text": "1 · Symbolic keyword stack",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
               }
             ]
           },
@@ -610,7 +618,11 @@
             "inlines": [
               {
                 "kind": "run",
-                "text": "2 · Matrix eigenanalysis"
+                "text": "2 · Matrix eigenanalysis",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
               }
             ]
           }
@@ -928,7 +940,13 @@
   "settings": {
     "unit_system": "si",
     "show_units": true,
-    "precision": 5
+    "precision": 5,
+    "page_margins": {
+      "left": 36.0,
+      "top": 36.0,
+      "right": 36.0,
+      "bottom": 36.0
+    }
   },
   "header_footer": {
     "header": [

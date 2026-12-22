@@ -972,6 +972,50 @@ pub struct PlotRegion {
 }
 
 impl PlotRegion {
+    /// Plot over the values the worksheet already gives the X-axis expression.
+    ///
+    /// Prime traces `y(x)` against exactly the points of a range variable or
+    /// vector named on the X axis, and only falls back to a `-10..10` QuickPlot
+    /// when that name is undefined. The default limits then give way to the data.
+    /// `plot` is the working copy of [`Self::plot`] about to be evaluated.
+    pub fn bind_defined_abscissa(&self, env: &mathcrab_core::Environment, plot: &mut Plot) {
+        if plot.kind != PlotKind::Xy {
+            return;
+        }
+        let source = self
+            .x_expression
+            .as_deref()
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+            .unwrap_or("x");
+        let Ok(expr) = mathcrab_plot::parse_expression(source) else {
+            return;
+        };
+        if !matches!(
+            env.eval(&expr),
+            Ok(mathcrab_core::Value::Range(_) | mathcrab_core::Value::Vector(_))
+        ) {
+            return;
+        }
+        let mut bound = false;
+        for trace in &mut plot.traces {
+            if trace.x_expr.is_none() && trace.domain == mathcrab_plot::TraceDomain::Auto {
+                trace.x_expr = Some(source.to_string());
+                bound = true;
+            }
+        }
+        if !bound {
+            return;
+        }
+        let (min, max) = DEFAULT_XY_AXIS_RANGE;
+        for axis in &mut plot.x_axes {
+            if (axis.min, axis.max) == (Some(min), Some(max)) {
+                axis.min = None;
+                axis.max = None;
+            }
+        }
+    }
+
     /// Wrap a plot model as a worksheet plot region with default presentation.
     pub fn new(plot: Plot) -> Self {
         Self {

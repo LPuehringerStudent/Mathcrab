@@ -33,10 +33,10 @@ pub mod tree;
 
 pub use geometry::{Baseline, Height, Metrics, Width};
 pub use layout::{
-    LayoutOptions, LayoutStyle, MAX_LAYOUT_DEPTH, layout, layout_fraction, layout_matrix,
-    layout_placeholder, layout_radical, layout_statement, layout_statement_with_options,
-    layout_subscript, layout_superscript, layout_symbolic_eval, layout_with_options,
-    layout_with_shaper,
+    LayoutOptions, LayoutStyle, MAX_LAYOUT_DEPTH, compact_symbolic_arrow, is_builtin_function,
+    layout, layout_fraction, layout_matrix, layout_placeholder, layout_radical, layout_statement,
+    layout_statement_with_options, layout_subscript, layout_superscript, layout_symbolic_eval,
+    layout_with_options, layout_with_shaper,
 };
 pub use shaper::{DeterministicShaper, TextShaper};
 pub use tree::{

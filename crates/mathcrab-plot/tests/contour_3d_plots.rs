@@ -742,3 +742,31 @@ fn plot3d_classifies_single_row_scatter_and_matrix_curves_with_origin() {
         "expected x-parameterized curve"
     );
 }
+
+#[test]
+fn a_function_name_plots_the_function_over_the_axes() {
+    let env = env_with(&[
+        "f(u, v) := u * v",
+        "helix(t) := [cos(t); sin(t); t]",
+        "h(a, b, c) := a + b + c",
+    ]);
+    let evaluate = |mut plot: Plot, source: &str| {
+        plot.traces.push(TraceSpec::data(source));
+        evaluate_plot_with_env(&plot, &env, &PlotLimits::default())
+    };
+    let kind = |source: &str| {
+        evaluate(Plot::plot3d(), source)
+            .expect("3D plot evaluates")
+            .plot3d
+            .expect("plot3d payload")
+            .traces[0]
+            .geometry
+            .kind()
+    };
+    assert_eq!(kind("f"), Trace3DKind::Surface);
+    assert_eq!(kind("helix"), Trace3DKind::Curve);
+    let named = evaluate(Plot::contour(), "f").expect("contour evaluates");
+    let called = evaluate(Plot::contour(), "f(x, y)").expect("contour evaluates");
+    assert_eq!(named.contour, called.contour);
+    assert!(evaluate(Plot::plot3d(), "h").is_err(), "three arguments");
+}

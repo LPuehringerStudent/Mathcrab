@@ -54,6 +54,7 @@ pub mod solve_block_ui;
 pub mod startup;
 pub mod struct_editor;
 pub mod symbolic_bridge;
+pub mod symbolic_display;
 pub mod text_layout;
 pub mod view_model;
 pub mod worksheet_authoring;
