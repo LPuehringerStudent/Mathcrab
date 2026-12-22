@@ -470,10 +470,10 @@ fn imports_and_runs_synthetic_mcdx() {
     let forced = temp.write("forced.bin", valid_mcdx_fixture());
     let forced_str = utf8_path(&forced);
     let expected_text = concat!(
-        "region 1 (27, 54) → 2\n",
-        "region 3 (7.5, 112.5) → 6\n",
-        "region 0 (9, 150) → 8\n",
-        "region 4 (0, 165) → 8 m\n"
+        "region 1 (99, 126) → 2\n",
+        "region 3 (79.5, 184.5) → 6\n",
+        "region 0 (81, 222) → 8\n",
+        "region 4 (72, 237) → 8 m\n"
     );
 
     let out = mathcrab(&["import", path_str]);
@@ -512,10 +512,10 @@ fn imports_and_runs_synthetic_mcdx() {
         stdout_text(&out),
         concat!(
             "{\"ok\":true,\"command\":\"import\",\"source_kind\":\"mcdx\",\"results\":[",
-            "{\"region_id\":1,\"x\":27,\"y\":54,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
-            "{\"region_id\":3,\"x\":7.5,\"y\":112.5,\"value\":6,\"dimension\":\"\",\"display\":\"6\"},",
-            "{\"region_id\":0,\"x\":9,\"y\":150,\"value\":8,\"dimension\":\"\",\"display\":\"8\"},",
-            "{\"region_id\":4,\"x\":0,\"y\":165,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
+            "{\"region_id\":1,\"x\":99,\"y\":126,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
+            "{\"region_id\":3,\"x\":79.5,\"y\":184.5,\"value\":6,\"dimension\":\"\",\"display\":\"6\"},",
+            "{\"region_id\":0,\"x\":81,\"y\":222,\"value\":8,\"dimension\":\"\",\"display\":\"8\"},",
+            "{\"region_id\":4,\"x\":72,\"y\":237,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
             "],\"errors\":[]}\n"
         )
     );
@@ -535,7 +535,7 @@ fn mcdx_eval_errors_report_region_locations() {
     let temp = TempDir::new();
     let path = temp.write("error.mcdx", error_mcdx_fixture());
     let path_str = utf8_path(&path);
-    let expected_stderr = "region 0 (15, 7.5): this variable is undefined: missing\n";
+    let expected_stderr = "region 0 (87, 79.5): this variable is undefined: missing\n";
 
     let out = mathcrab(&["import", path_str]);
     assert_eq!(exit_code(&out), 1);
@@ -548,7 +548,7 @@ fn mcdx_eval_errors_report_region_locations() {
         stdout_text(&out),
         concat!(
             "{\"ok\":false,\"command\":\"import\",\"source_kind\":\"mcdx\",\"results\":[],\"errors\":[",
-            "{\"region_id\":0,\"x\":15,\"y\":7.5,\"message\":\"this variable is undefined: missing\"}",
+            "{\"region_id\":0,\"x\":87,\"y\":79.5,\"message\":\"this variable is undefined: missing\"}",
             "]}\n"
         )
     );
@@ -623,14 +623,12 @@ fn malformed_mcdx_imports_fail_cleanly() {
 
     let unsupported = temp.write(
         "unsupported.mcdx",
-        mcdx_with_regions(
-            r#"<region region-id="0"><math><ml:matrix><ml:real>1</ml:real></ml:matrix></math></region>"#,
-        ),
+        mcdx_with_regions(r#"<region region-id="0"><math><ml:placeholder/></math></region>"#),
     );
     let out = mathcrab(&["import", utf8_path(&unsupported)]);
     assert_eq!(exit_code(&out), 4);
     assert!(
-        stderr_text(&out).contains("unsupported math element: matrix"),
+        stderr_text(&out).contains("unsupported math element: placeholder"),
         "stderr={}",
         stderr_text(&out)
     );
@@ -1396,10 +1394,10 @@ fn convert_mcdx_to_mcrab_is_canonical_and_runs() {
     );
 
     let expected_run = concat!(
-        "region 1 (27, 54) → 2\n",
-        "region 3 (7.5, 112.5) → 6\n",
-        "region 0 (9, 150) → 8\n",
-        "region 4 (0, 165) → 8 m\n"
+        "region 1 (99, 126) → 2\n",
+        "region 3 (79.5, 184.5) → 6\n",
+        "region 0 (81, 222) → 8\n",
+        "region 4 (72, 237) → 8 m\n"
     );
     let out = mathcrab(&["run", input_str]);
     assert_eq!(exit_code(&out), 0);
@@ -1416,10 +1414,10 @@ fn convert_mcdx_to_mcrab_is_canonical_and_runs() {
         stdout_text(&out),
         concat!(
             "{\"ok\":true,\"command\":\"run\",\"source_kind\":\"mcrab\",\"results\":[",
-            "{\"region_id\":1,\"x\":27,\"y\":54,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
-            "{\"region_id\":3,\"x\":7.5,\"y\":112.5,\"value\":6,\"dimension\":\"\",\"display\":\"6\"},",
-            "{\"region_id\":0,\"x\":9,\"y\":150,\"value\":8,\"dimension\":\"\",\"display\":\"8\"},",
-            "{\"region_id\":4,\"x\":0,\"y\":165,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
+            "{\"region_id\":1,\"x\":99,\"y\":126,\"value\":2,\"dimension\":\"\",\"display\":\"2\"},",
+            "{\"region_id\":3,\"x\":79.5,\"y\":184.5,\"value\":6,\"dimension\":\"\",\"display\":\"6\"},",
+            "{\"region_id\":0,\"x\":81,\"y\":222,\"value\":8,\"dimension\":\"\",\"display\":\"8\"},",
+            "{\"region_id\":4,\"x\":72,\"y\":237,\"value\":8,\"dimension\":\"m\",\"display\":\"8 m\"}",
             "],\"errors\":[]}\n"
         )
     );
@@ -1537,13 +1535,11 @@ fn convert_json_and_overwrite_and_write_failures() {
 
     let unsupported = temp.write(
         "unsupported.mcdx",
-        mcdx_with_regions(
-            r#"<region region-id="0"><math><ml:matrix><ml:real>1</ml:real></ml:matrix></math></region>"#,
-        ),
+        mcdx_with_regions(r#"<region region-id="0"><math><ml:placeholder/></math></region>"#),
     );
     let out = mathcrab(&["convert", utf8_path(&unsupported), new_output_str]);
     assert_eq!(exit_code(&out), 4);
-    assert!(stderr_text(&out).contains("unsupported math element: matrix"));
+    assert!(stderr_text(&out).contains("unsupported math element: placeholder"));
     assert!(!new_output.exists());
 
     let no_parent = temp.path().join("missing-dir").join("out.mcrab");
@@ -1834,4 +1830,113 @@ fn worksheet_settings_control_cli_display_precision_and_unit_visibility() {
     let stdout = stdout_text(&out);
     assert!(stdout.contains("\"display\":\"0.333\""), "stdout={stdout}");
     assert!(stdout.contains("\"display\":\"5\""), "stdout={stdout}");
+}
+
+#[test]
+fn convert_html_and_rtf_exports_and_reports_mcdx_warnings() {
+    let temp = TempDir::new();
+    let input = temp.write(
+        "warning.mcdx",
+        mcdx_with_regions(
+            r#"
+            <region region-id="0" top="10" left="0">
+              <math><ml:define><ml:id>x</ml:id><ml:real>6</ml:real></ml:define></math>
+            </region>
+            <region region-id="1" top="40" left="0">
+              <math><ml:apply><ml:mult/><ml:id>x</ml:id><ml:real>7</ml:real></ml:apply></math>
+            </region>
+            <region region-id="2" top="80" left="0">
+              <text><FlowDocument xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"><Paragraph><Run>Styled note</Run></Paragraph></FlowDocument></text>
+            </region>
+            <region region-id="3" top="120" left="0">
+              <excelComponent resultRef="9"><regions/></excelComponent>
+            </region>
+            "#,
+        ),
+    );
+    let input_str = utf8_path(&input);
+
+    let html_path = temp.path().join("out.html");
+    let html_str = utf8_path(&html_path);
+    let out = mathcrab(&["convert", input_str, html_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert!(
+        stdout_text(&out).contains("(3 regions)"),
+        "stdout={}",
+        stdout_text(&out)
+    );
+    let stderr = stderr_text(&out);
+    assert!(
+        stderr.contains("warning: region 3")
+            && stderr.contains("unsupported_control")
+            && stderr.contains("excelComponent"),
+        "stderr={stderr}"
+    );
+    let html = fs::read_to_string(&html_path).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"), "html={html}");
+    assert!(html.contains("<math xmlns=\"http://www.w3.org/1998/Math/MathML\""));
+    assert!(html.contains("Styled note"));
+    assert!(html.trim_end().ends_with("</html>"));
+
+    let rtf_path = temp.path().join("out.rtf");
+    let rtf_str = utf8_path(&rtf_path);
+    let out = mathcrab(&["convert", "--format", "json", input_str, rtf_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    let stdout = stdout_text(&out);
+    assert!(
+        stdout.contains("\"target_kind\":\"rtf\""),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("\"regions\":3"), "stdout={stdout}");
+    assert!(stdout.contains("\"warnings\":["), "stdout={stdout}");
+    assert!(
+        stderr_text(&out).contains("unsupported_control"),
+        "stderr={}",
+        stderr_text(&out)
+    );
+    let rtf = fs::read_to_string(&rtf_path).unwrap();
+    assert!(rtf.starts_with("{\\rtf1"), "rtf={rtf}");
+    assert!(rtf.contains("Styled note"));
+    assert!(rtf.contains("42"));
+    assert!(rtf.trim_end().ends_with('}'));
+
+    // Explicit --format html accepts .htm and rejects mismatched extensions.
+    let htm_path = temp.path().join("out.htm");
+    let out = mathcrab(&[
+        "convert",
+        "--format",
+        "html",
+        input_str,
+        utf8_path(&htm_path),
+    ]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert!(
+        fs::read_to_string(&htm_path)
+            .unwrap()
+            .starts_with("<!DOCTYPE html>")
+    );
+
+    let bad_html = temp.path().join("bad.html");
+    let out = mathcrab(&[
+        "convert",
+        input_str,
+        utf8_path(&bad_html),
+        "--format",
+        "rtf",
+    ]);
+    assert_eq!(exit_code(&out), 2);
+    assert!(stderr_text(&out).contains(".rtf extension"));
+    assert!(!bad_html.exists());
+
+    let bad_rtf = temp.path().join("bad.rtf");
+    let out = mathcrab(&[
+        "convert",
+        "--format",
+        "html",
+        input_str,
+        utf8_path(&bad_rtf),
+    ]);
+    assert_eq!(exit_code(&out), 2);
+    assert!(stderr_text(&out).contains(".html or .htm extension"));
+    assert!(!bad_rtf.exists());
 }

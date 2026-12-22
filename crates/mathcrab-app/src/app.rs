@@ -70,6 +70,7 @@
 //!   export always use the persisted setup.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -104,7 +105,7 @@ use crate::document_history::{
 use crate::document_io::{
     AUTOSAVE_INTERVAL_MS, RecoverySnapshot, autosave_dir_for_preferences, default_autosave_dir,
     list_recovery_snapshots, remove_recovery_for, remove_recovery_snapshot, save_worksheet_atomic,
-    write_recovery_snapshot,
+    write_bytes_atomic, write_recovery_snapshot,
 };
 use crate::document_regions::{
     self, AREA_HEADER_HEIGHT_PT, DocumentRegionDisplay, DocumentRegionKind,
@@ -118,7 +119,8 @@ use crate::editor::{EditBuffer, Template};
 use crate::error_tracing::{ErrorNavigation, ErrorTrace};
 use crate::export::{
     HeaderFooterExportContext, PageSelection, export_pdf_with_presentation,
-    export_pdf_with_presentation_to_path,
+    export_pdf_with_presentation_to_path, worksheet_to_html_with_context,
+    worksheet_to_rtf_with_context,
 };
 use crate::find_replace::{
     FindMatch, FindOptions, FindReplaceQuery, FindReplaceState, MatchLocation, apply_replacement,
@@ -135,7 +137,7 @@ use crate::page_presentation::{
     self, HEADER_FOOTER_FONT_SIZE_PT, HeaderFooterBand, HeaderFooterContext, HeaderFooterEditor,
     ResolvedHeaderFooterItem,
 };
-use crate::page_setup::{MAX_MARGIN_PT, PageOrientation, PageSetup, PageSize};
+use crate::page_setup::{MAX_MARGIN_PT, Margins, PageOrientation, PageSetup, PageSize};
 use crate::plot_ui::{
     self, PlotFieldId, PlotHover, PlotRenderData, add_trace as plot_add_trace,
     remove_trace as plot_remove_trace,
@@ -1177,7 +1179,7 @@ impl MathcrabApp {
         let display_units: HashMap<u64, String> = HashMap::new();
         let mut options = self.ribbon_state.to_format_options();
         options.show_units = document.worksheet.settings.show_units;
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let auto = document.worksheet.calculation.auto_recalculate;
         let sheet = WorksheetView::from_worksheet_with_engine_config_and_base(
             &document.worksheet,
@@ -1793,8 +1795,19 @@ impl MathcrabApp {
         self.flush_editor_journal();
         let before = self.capture_snapshot();
         let old_pages = self.document.worksheet.pages.clone();
+        let old_margins = self.document.worksheet.page_margins;
         setup.apply_to_worksheet_pages(&mut self.document.worksheet);
-        if self.document.worksheet.pages == old_pages {
+        if self.document.worksheet.page_margins.is_some() {
+            self.document.worksheet.page_margins = Some(mathcrab_document::PageMargins {
+                left: setup.margins.left,
+                top: setup.margins.top,
+                right: setup.margins.right,
+                bottom: setup.margins.bottom,
+            });
+        }
+        if self.document.worksheet.pages == old_pages
+            && self.document.worksheet.page_margins == old_margins
+        {
             return false;
         }
         self.finish_structural("page setup", before)
@@ -2010,13 +2023,14 @@ impl MathcrabApp {
             )));
         let opts = self.effective_format_options();
         let auto = self.document.worksheet.calculation.auto_recalculate;
+        let margins = self.effective_margins();
         self.sheet = WorksheetView::from_worksheet_with_engine_config_and_base(
             &self.document.worksheet,
             &self.editor,
             &mut self.evaluator,
             &opts,
             &self.display_units,
-            self.preferences.page_setup.margins.sanitized(),
+            margins,
             auto,
             Some(&base_dir),
         );
@@ -2083,13 +2097,41 @@ impl MathcrabApp {
         let path = path.as_ref();
         match load_document(path) {
             Ok(document) => {
+                let is_mcdx = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mcdx"));
+                let warnings = document.warnings.clone();
+                let region_count = document.worksheet.regions().len();
                 if self.document_is_pristine_blank() {
                     self.apply_loaded_document(document);
                 } else {
                     self.open_document_in_new_tab(document);
                 }
                 self.status_error = None;
-                self.status_notice = None;
+                self.status_notice = if is_mcdx {
+                    let mut notice = format!(
+                        "Imported {} as an unsaved Mathcrab worksheet ({region_count} region(s))",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    );
+                    if !warnings.is_empty() {
+                        let _ = write!(
+                            notice,
+                            " with {} conversion warning(s): {}",
+                            warnings.len(),
+                            warnings[0]
+                        );
+                        if warnings.len() > 1 {
+                            notice.push_str("; …");
+                        }
+                    }
+                    notice.push_str(" — save as .mcrab to keep changes.");
+                    Some(notice)
+                } else {
+                    None
+                };
                 self.preferences.add_recent(path);
                 self.persist_preferences();
                 true
@@ -2104,18 +2146,20 @@ impl MathcrabApp {
 
     /// Handle a path dropped on the window.
     ///
-    /// `.mcrab` files are opened; other extensions produce a clear error and
-    /// leave the current document untouched.
+    /// `.mcrab` and `.mcdx` files are opened; other extensions produce a clear
+    /// error and leave the current document untouched.
     pub fn drop_path(&mut self, path: &Path) {
-        let is_mcrab = path
+        let supported = path
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("mcrab"));
-        if is_mcrab {
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("mcrab") || extension.eq_ignore_ascii_case("mcdx")
+            });
+        if supported {
             self.open_path(path);
         } else {
             self.status_error = Some(format!(
-                "Unsupported dropped file {}: expected a .mcrab worksheet",
+                "Unsupported dropped file {}: expected a .mcrab or .mcdx worksheet",
                 path.display()
             ));
         }
@@ -2136,13 +2180,14 @@ impl MathcrabApp {
         self.status_notice = None;
     }
 
-    /// Open the native file dialog and load the picked `.mcrab` file.
+    /// Open the native file dialog and load the picked `.mcrab` or `.mcdx`
+    /// file.
     ///
     /// The dialog blocks the UI thread; the document load itself is
     /// fail-closed and reports errors in the status bar.
     pub fn open_with_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Mathcrab worksheet", &["mcrab"])
+            .add_filter("Mathcrab or Mathcad worksheets", &["mcrab", "mcdx"])
             .pick_file()
         {
             self.open_path(path);
@@ -2227,13 +2272,77 @@ impl MathcrabApp {
         }
     }
 
-    /// Export the live worksheet to a vector PDF at `path` without dialogs.
-    ///
-    /// This is the headless/testable export command API: it syncs the live
-    /// editor state into the display cache, serializes all requested pages
-    /// through [`crate::export`] and writes atomically. Failures leave any
-    /// previous file untouched and report an error in the status bar instead
-    /// of panicking; success records a status notice with the page count.
+    /// Effective page margins: margins stored on the worksheet take precedence
+    /// over the application page-setup preference.
+    fn effective_margins(&self) -> Margins {
+        self.effective_margins_for(&self.document.worksheet)
+    }
+
+    fn effective_margins_for(&self, worksheet: &mathcrab_document::Worksheet) -> Margins {
+        if let Some(margins) = worksheet.page_margins {
+            let page = worksheet.pages.first().copied().unwrap_or_default();
+            Margins {
+                top: margins.top,
+                right: margins.right,
+                bottom: margins.bottom,
+                left: margins.left,
+            }
+            .sanitized_for(page.width, page.height)
+        } else {
+            self.preferences.page_setup.margins.sanitized()
+        }
+    }
+
+    /// Page setup used for PDF export: document pages and worksheet margins
+    /// for imported documents, or the persisted page setup otherwise.
+    fn effective_export_page_setup(&self) -> Option<PageSetup> {
+        let worksheet = &self.document.worksheet;
+        if worksheet.page_margins.is_none() {
+            return Some(self.preferences.page_setup);
+        }
+        let page = worksheet.pages.first().copied().unwrap_or_default();
+        if !page.width.is_finite() || !page.height.is_finite() {
+            return None;
+        }
+        let (short, long) = if page.width <= page.height {
+            (page.width, page.height)
+        } else {
+            (page.height, page.width)
+        };
+        let size = if (short - PageSize::Letter.portrait_dimensions_pt().0).abs() < 1.0
+            && (long - PageSize::Letter.portrait_dimensions_pt().1).abs() < 1.0
+        {
+            PageSize::Letter
+        } else if (short - PageSize::A4.portrait_dimensions_pt().0).abs() < 1.0
+            && (long - PageSize::A4.portrait_dimensions_pt().1).abs() < 1.0
+        {
+            PageSize::A4
+        } else {
+            return None;
+        };
+        let orientation = if page.width > page.height {
+            PageOrientation::Landscape
+        } else {
+            PageOrientation::Portrait
+        };
+        Some(PageSetup {
+            size,
+            orientation,
+            margins: self.effective_margins(),
+        })
+    }
+
+    fn export_context(&self) -> crate::export::ExportContext {
+        crate::export::ExportContext {
+            file_name: page_presentation::file_name_display(
+                self.document.path.as_deref(),
+                &self.document.worksheet.title,
+            ),
+            file_path: page_presentation::file_path_display(self.document.path.as_deref()),
+            saved_date: page_presentation::saved_date_for_path(self.document.path.as_deref()),
+        }
+    }
+
     fn pdf_export_context(&self) -> HeaderFooterExportContext {
         HeaderFooterExportContext {
             file_name: page_presentation::file_name_display(
@@ -2248,13 +2357,22 @@ impl MathcrabApp {
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
+            page_margins: Some(self.effective_margins()),
         }
     }
 
+    /// Export the live worksheet to a vector PDF at `path` without dialogs.
+    ///
+    /// This is the headless/testable export command API: it syncs the live
+    /// editor state into the display cache, serializes all requested pages
+    /// through [`crate::export`] and writes atomically. Failures leave any
+    /// previous file untouched and report an error in the status bar instead
+    /// of panicking; success records a status notice with the page count.
     pub fn export_pdf_to_path(&mut self, path: impl AsRef<Path>, selection: PageSelection) -> bool {
         let path = path.as_ref();
         self.sync_sheet_if_needed();
         let context = self.pdf_export_context();
+        let setup = self.effective_export_page_setup();
         match export_pdf_with_presentation_to_path(
             path,
             &self.document.worksheet.title,
@@ -2264,7 +2382,7 @@ impl MathcrabApp {
             &self.document.worksheet.header_footer,
             &context,
             selection,
-            Some(&self.preferences.page_setup),
+            setup.as_ref(),
         ) {
             Ok(report) => {
                 self.status_error = None;
@@ -2296,6 +2414,7 @@ impl MathcrabApp {
     ) -> Result<Vec<u8>, crate::export::ExportError> {
         self.sync_sheet_if_needed();
         let context = self.pdf_export_context();
+        let setup = self.effective_export_page_setup();
         export_pdf_with_presentation(
             &self.document.worksheet.title,
             &self.document.worksheet.pages,
@@ -2304,8 +2423,118 @@ impl MathcrabApp {
             &self.document.worksheet.header_footer,
             &context,
             selection,
-            Some(&self.preferences.page_setup),
+            setup.as_ref(),
         )
+    }
+
+    /// Export the live worksheet to a self-contained HTML document at `path`.
+    pub fn export_html_to_path(&mut self, path: impl AsRef<Path>) -> bool {
+        let path = path.as_ref();
+        self.flush_editor_journal();
+        let materialized = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
+        let context = self.export_context();
+        let html = worksheet_to_html_with_context(&materialized, &context);
+        match write_bytes_atomic(path, html.as_bytes()) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Exported HTML to {}", path.display()));
+                true
+            }
+            Err(error) => {
+                self.status_notice = None;
+                self.status_error = Some(format!(
+                    "Failed to export HTML to {}: {error}",
+                    path.display()
+                ));
+                false
+            }
+        }
+    }
+
+    /// Export the live worksheet to an RTF document at `path`.
+    pub fn export_rtf_to_path(&mut self, path: impl AsRef<Path>) -> bool {
+        let path = path.as_ref();
+        self.flush_editor_journal();
+        let materialized = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
+        let context = self.export_context();
+        let rtf = worksheet_to_rtf_with_context(&materialized, &context);
+        match write_bytes_atomic(path, rtf.as_bytes()) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Exported RTF to {}", path.display()));
+                true
+            }
+            Err(error) => {
+                self.status_notice = None;
+                self.status_error = Some(format!(
+                    "Failed to export RTF to {}: {error}",
+                    path.display()
+                ));
+                false
+            }
+        }
+    }
+
+    fn default_export_file_name_for(&self, extension: &str) -> String {
+        let display = self.document.display_name();
+        let stem = Path::new(&display)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("worksheet");
+        format!("{stem}.{extension}")
+    }
+
+    /// Show the native save dialog (or injected path override) and export HTML.
+    pub fn export_html_with_dialog(&mut self) -> bool {
+        let path = if let Some(path) = self.export_path_override.clone() {
+            path
+        } else {
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter("HTML document", &["html", "htm"])
+                .set_file_name(self.default_export_file_name_for("html"));
+            if let Some(parent) = self.document.path.as_ref().and_then(|path| path.parent()) {
+                dialog = dialog.set_directory(parent);
+            }
+            let Some(path) = dialog.save_file() else {
+                return false;
+            };
+            path
+        };
+        let path = if path.extension().is_none() {
+            let mut with_extension = path;
+            with_extension.set_extension("html");
+            with_extension
+        } else {
+            path
+        };
+        self.export_html_to_path(path)
+    }
+
+    /// Show the native save dialog (or injected path override) and export RTF.
+    pub fn export_rtf_with_dialog(&mut self) -> bool {
+        let path = if let Some(path) = self.export_path_override.clone() {
+            path
+        } else {
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter("Rich Text Format", &["rtf"])
+                .set_file_name(self.default_export_file_name_for("rtf"));
+            if let Some(parent) = self.document.path.as_ref().and_then(|path| path.parent()) {
+                dialog = dialog.set_directory(parent);
+            }
+            let Some(path) = dialog.save_file() else {
+                return false;
+            };
+            path
+        };
+        let path = if path.extension().is_none() {
+            let mut with_extension = path;
+            with_extension.set_extension("rtf");
+            with_extension
+        } else {
+            path
+        };
+        self.export_rtf_to_path(path)
     }
 
     fn default_export_file_name(&self) -> String {
@@ -2395,6 +2624,7 @@ impl MathcrabApp {
         let path = self.temp_pdf_path();
         self.sync_sheet_if_needed();
         let context = self.pdf_export_context();
+        let setup = self.effective_export_page_setup();
         match export_pdf_with_presentation_to_path(
             &path,
             &self.document.worksheet.title,
@@ -2404,7 +2634,7 @@ impl MathcrabApp {
             &self.document.worksheet.header_footer,
             &context,
             selection,
-            Some(&self.preferences.page_setup),
+            setup.as_ref(),
         ) {
             Ok(report) => {
                 self.status_error = None;
@@ -2697,7 +2927,7 @@ impl MathcrabApp {
 
     fn rebuild_sheet(&mut self, evaluate: bool) {
         let opts = self.effective_format_options();
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let base_dir = controls::worksheet_base_dir(self.document.path.as_deref());
         self.evaluator
             .set_io_policy(Some(controls::worksheet_io_policy(
@@ -3107,7 +3337,7 @@ impl MathcrabApp {
         let page = self
             .current_page
             .min(self.document.worksheet.pages.len().saturating_sub(1));
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let count = self.document.worksheet.regions().len() as f32;
         (
             page,
@@ -3273,7 +3503,7 @@ impl MathcrabApp {
     pub fn insert_collapsible_area(&mut self) -> Option<u64> {
         self.finish_editing();
         self.flush_editor_journal();
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let selected: Vec<u64> = self
             .selected_ids()
             .into_iter()
@@ -5217,7 +5447,7 @@ impl MathcrabApp {
     /// Create a full-width text block spanning the content width between page
     /// margins (`Ctrl/Cmd+Shift+T`).
     pub fn create_text_block_on_current_page(&mut self) -> Option<u64> {
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let (page, y) = if let Some(point) = self.insertion_point() {
             (point.page, point.pos.y)
         } else {
@@ -5278,7 +5508,7 @@ impl MathcrabApp {
             return self.create_region(tool, point.page, point.pos);
         }
         let count = self.document.worksheet.regions().len() as f32;
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let base_x = margins.left.max(72.0);
         let base_y = margins.top.max(72.0);
         let pos = mathcrab_document::Position {
@@ -5298,7 +5528,7 @@ impl MathcrabApp {
             return self.create_plot(kind, point.page, point.pos);
         }
         let count = self.document.worksheet.regions().len() as f32;
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let (default_w, default_h) = plot_ui::default_plot_size(kind);
         let page = self
             .current_page
@@ -6129,7 +6359,7 @@ impl MathcrabApp {
                     if ui
                         .add(icon_button(Icon::FileOpen, "Open…"))
                         .on_hover_text(
-                            "Open a .mcrab worksheet (Ctrl/Cmd+O); files can also be dropped on the window",
+                            "Open a .mcrab or .mcdx worksheet (Ctrl/Cmd+O); files can also be dropped on the window",
                         )
                         .clicked()
                     {
@@ -6190,6 +6420,22 @@ impl MathcrabApp {
                         .clicked()
                     {
                         ribbon_actions.push(RibbonAction::ExportPdfCurrent);
+                        ui.close();
+                    }
+                    if ui
+                        .add(icon_button(Icon::ExportPdf, "Export HTML…"))
+                        .on_hover_text("Export all pages to a self-contained HTML document")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::ExportHtml);
+                        ui.close();
+                    }
+                    if ui
+                        .add(icon_button(Icon::ExportPdf, "Export RTF…"))
+                        .on_hover_text("Export the worksheet to a Rich Text Format document")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::ExportRtf);
                         ui.close();
                     }
                     if ui
@@ -8134,6 +8380,12 @@ impl MathcrabApp {
             }
             RibbonAction::ExportPdfCurrent => {
                 self.export_current_page_with_dialog();
+            }
+            RibbonAction::ExportHtml => {
+                self.export_html_with_dialog();
+            }
+            RibbonAction::ExportRtf => {
+                self.export_rtf_with_dialog();
             }
             RibbonAction::PrintPdf => {
                 self.print_or_open_pdf(PageSelection::AllPages);
@@ -10918,7 +11170,7 @@ impl MathcrabApp {
         let shaper = EguiShaper::new(&shaper_painter, self.model.view.zoom());
         let image_textures = self.prepare_image_textures(ui.ctx());
         let presentation = self.document.worksheet.page_presentation;
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let saved_date = page_presentation::saved_date_for_path(self.document.path.as_deref());
         let header_file_name = page_presentation::file_name_display(
             self.document.path.as_deref(),

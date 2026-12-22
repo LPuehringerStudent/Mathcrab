@@ -6,16 +6,16 @@ use std::path::PathBuf;
 /// Parsed startup options.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StartupOptions {
-    /// Optional `.mcrab` path to open at startup.
+    /// Optional `.mcrab` or `.mcdx` path to open at startup.
     pub open: Option<PathBuf>,
 }
 
 /// Parse application arguments (excluding `argv[0]`).
 ///
 /// Accepted forms:
-/// - `--open <path.mcrab>`
-/// - `--open=<path.mcrab>`
-/// - a single positional `<path.mcrab>`
+/// - `--open <path.mcrab|path.mcdx>`
+/// - `--open=<path.mcrab|path.mcdx>`
+/// - a single positional `<path.mcrab|path.mcdx>`
 ///
 /// Unknown flags and extra positional arguments return a usage message.
 pub fn parse_args<I, S>(args: I) -> Result<StartupOptions, String>
