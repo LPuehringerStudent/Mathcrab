@@ -2502,7 +2502,7 @@ fn harness_failure_contract_for_every_check_family() {
     assert_eq!(failure.source.as_deref(), Some("@"));
 
     let mismatch_expr = Expr::Matrix {
-        rows: 1,
+        rows: 0,
         cols: 2,
         data: vec![number(1.0), number(2.0)],
     };

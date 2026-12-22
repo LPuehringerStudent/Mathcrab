@@ -21,7 +21,9 @@ use mathcrab_core::{
 
 use crate::contour::{ColorMap, draw_continuous_colorbar};
 use crate::error::PlotError;
-use crate::eval::{EvaluatedPlot, ResolvedAxis, parse_expression, resolve_axis};
+use crate::eval::{
+    EvaluatedPlot, ResolvedAxis, apply_named_function, parse_expression, resolve_axis,
+};
 use crate::geometry::{
     Point, Rect, clip_polygon, clip_polyline, clip_segment, measure_text, rects_overlap,
 };
@@ -899,7 +901,7 @@ fn evaluate_trace3d(
     trace_index: usize,
     budget: &mut Eval3DBudget,
 ) -> Result<Trace3DGeometry, PlotError> {
-    let expr = parse_expression(source)?;
+    let expr = apply_named_function(parse_expression(source)?, env);
     let x_unit = x_spec.unit.as_deref().and_then(lookup_unit_info);
     let y_unit = y_spec.unit.as_deref().and_then(lookup_unit_info);
     let x_dim = x_unit

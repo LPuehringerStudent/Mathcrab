@@ -105,7 +105,7 @@ pub enum LabelContext<'a> {
     Unit,
     /// A numeric literal or boolean keyword.
     Literal,
-    /// A built-in mathematical constant (`π`, `e`, `∞`, `i`).
+    /// A built-in mathematical constant (`π`, `e`, `∞`).
     Constant,
     /// A known function name (`sin`, `sqrt`, …).
     Function,
@@ -141,7 +141,7 @@ pub fn auto_label(text: &str, context: LabelContext<'_>) -> IdentifierLabel {
         LabelContext::Constant => IdentifierLabel::Constant,
         LabelContext::Function => IdentifierLabel::Function,
         LabelContext::Identifier(_) => {
-            if matches!(trimmed, "π" | "pi" | "e" | "∞" | "i" | "j") {
+            if matches!(trimmed, "π" | "pi" | "e" | "∞") {
                 IdentifierLabel::Constant
             } else {
                 IdentifierLabel::Variable
@@ -512,10 +512,14 @@ pub fn format_real_with_format(value: f64, format: &ResultFormat) -> String {
     };
     if format.number_style != NumberStyle::Fraction
         && format.radix != Radix::Decimal
-        && value.fract().abs() < 1e-9
         && value.abs() < 9.0e15
     {
-        return format_radix_integer(value as i128, format.radix);
+        if value.fract().abs() < 1e-9 {
+            return format_radix_integer(value as i128, format.radix);
+        }
+        if !should_display_scientific(value, format) {
+            return format_radix_real(value, format);
+        }
     }
     match format.number_style {
         NumberStyle::General => {
@@ -695,34 +699,85 @@ fn format_exponential(value: f64, power_base: i32, format: &ResultFormat) -> Str
     }
 }
 
-/// Format an integer in the requested radix using `0b`/`0o`/`0x` prefixes.
+/// Format an integer in the requested radix the way Prime writes it: a `b`,
+/// `o` or `h` suffix, lower-case digits, and a leading `0` whenever a
+/// hexadecimal number would otherwise start with a letter (`0ffh`).
 pub fn format_radix_integer(value: i128, radix: Radix) -> String {
     if radix == Radix::Decimal {
         return value.to_string();
     }
-    let base = i128::from(radix.base());
-    let negative = value < 0;
+    format!("{}{}", radix_digits(value, radix), radix.suffix())
+}
+
+/// Digits of `value` in `radix`, with sign and leading zero but no suffix.
+fn radix_digits(value: i128, radix: Radix) -> String {
+    let base = u128::from(radix.base());
     let mut magnitude = value.unsigned_abs();
-    if magnitude == 0 {
-        return format!("{}0", radix.prefix());
-    }
     let mut digits = Vec::new();
-    while magnitude > 0 {
-        let digit = (magnitude % base as u128) as u8;
-        digits.push(match digit {
-            0..=9 => char::from(b'0' + digit),
-            10..=15 => char::from(b'A' + (digit - 10)),
-            _ => '?',
-        });
-        magnitude /= base as u128;
+    loop {
+        let digit = u32::try_from(magnitude % base).unwrap_or(0);
+        digits.push(char::from_digit(digit, radix.base()).unwrap_or('?'));
+        magnitude /= base;
+        if magnitude == 0 {
+            break;
+        }
     }
-    digits.reverse();
-    let digits: String = digits.into_iter().collect();
-    format!(
-        "{}{}{digits}",
-        if negative { "-" } else { "" },
-        radix.prefix()
-    )
+    if digits.last().is_some_and(char::is_ascii_alphabetic) {
+        digits.push('0');
+    }
+    if value < 0 {
+        digits.push('-');
+    }
+    digits.iter().rev().collect()
+}
+
+/// Format a real in a non-decimal radix with up to `format.precision`
+/// fractional digits (`255.5` → `0ff.8h`).
+fn format_radix_real(value: f64, format: &ResultFormat) -> String {
+    let base = f64::from(format.radix.base());
+    let places = usize::from(format.precision.min(15));
+    let mut whole = value.abs().trunc() as i128;
+    let mut rest = value.abs().fract();
+    let mut digits = Vec::with_capacity(places);
+    for _ in 0..places {
+        rest *= base;
+        digits.push(rest.trunc() as u32);
+        rest = rest.fract();
+    }
+    // Round half up on the first dropped digit and carry leftwards.
+    if rest * 2.0 >= 1.0 {
+        let mut carry = true;
+        for digit in digits.iter_mut().rev() {
+            *digit += 1;
+            carry = *digit == format.radix.base();
+            if !carry {
+                break;
+            }
+            *digit = 0;
+        }
+        whole += i128::from(carry);
+    }
+    if !format.show_trailing_zeros {
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+    }
+    let negative = value < 0.0 && (whole != 0 || digits.iter().any(|digit| *digit != 0));
+    let mut text = String::new();
+    if negative {
+        text.push('-');
+    }
+    text.push_str(&radix_digits(whole, format.radix));
+    if !digits.is_empty() {
+        text.push('.');
+        text.extend(
+            digits
+                .iter()
+                .filter_map(|digit| char::from_digit(*digit, format.radix.base())),
+        );
+    }
+    text.push_str(format.radix.suffix());
+    text
 }
 
 /// Approximate a real number as an exact rational `(numerator, denominator)`
@@ -922,14 +977,10 @@ impl FormattedMatrix {
             children: bracket_children,
             gap,
         });
-        // Prime `VisualMatrixNode` sets `BaselineToMidPointAdjustment` to half
-        // the glyph ink height so a matrix centers vertically against adjacent
-        // math text (`A = [matrix]`), while its own grid stays top-aligned.
-        let matrix_center_offset = (base_size * 0.3).max(0.0);
         if !self.show_indices {
             let width = bracket_row.width().0;
             let height = bracket_row.height().0;
-            let baseline = (grid_metrics.baseline.0 + matrix_center_offset).clamp(0.0, height);
+            let baseline = grid_metrics.baseline.0.clamp(0.0, height);
             return LayoutBox::Matrix(Matrix {
                 metrics: Metrics::new(Width(width), Height(height), Baseline(baseline)),
                 rows: vec![vec![bracket_row]],
@@ -1067,8 +1118,7 @@ impl FormattedMatrix {
         });
         let total_height = column_heading_height + HEADING_GAP_BELOW + grid_metrics.height.0;
         let grid_offset = column_heading_height + HEADING_GAP_BELOW;
-        let baseline =
-            (grid_offset + grid_metrics.baseline.0 + matrix_center_offset).clamp(0.0, total_height);
+        let baseline = (grid_offset + grid_metrics.baseline.0).clamp(0.0, total_height);
         LayoutBox::Matrix(Matrix {
             metrics: Metrics::new(
                 Width(total_width.max(column_offset + grid_metrics.width.0)),
@@ -1325,6 +1375,17 @@ pub fn layout_equals_result(
         children: vec![eq, result],
         gap,
     })
+}
+
+/// Typeset the `= value` suffix of an equation embedded in a paragraph from
+/// its [`crate::domain::EvalOutcome::embedded_text`].
+pub fn embedded_result_layout(
+    text: &str,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let value = text.strip_prefix("= ").unwrap_or(text);
+    layout_equals_result(formatted_result_layout(value, style, shaper), style, shaper)
 }
 
 /// Combine an expression layout and an evaluated result layout on a shared
@@ -1885,7 +1946,7 @@ fn parse_scientific_prefix(
         TextStyle::NORMAL,
         shaper,
     );
-    let dot = text_box("·", style.font_size, TextStyle::NORMAL, shaper);
+    let dot = text_box("·", style.font_size, TextStyle::BOLD, shaper);
     let base_ten = text_box("10", style.font_size, TextStyle::NORMAL, shaper);
     let power = if exponent.is_empty() {
         base_ten
@@ -2310,12 +2371,18 @@ mod tests {
             radix: Radix::Hexadecimal,
             ..ResultFormat::default()
         };
-        assert_eq!(format_real_with_format(255.0, &fmt), "0xFF");
+        assert_eq!(format_real_with_format(255.0, &fmt), "0ffh");
         fmt.radix = Radix::Binary;
-        assert_eq!(format_real_with_format(10.0, &fmt), "0b1010");
+        assert_eq!(format_real_with_format(10.0, &fmt), "1010b");
         fmt.radix = Radix::Octal;
-        assert_eq!(format_real_with_format(64.0, &fmt), "0o100");
-        assert_eq!(format_radix_integer(-16, Radix::Hexadecimal), "-0x10");
+        assert_eq!(format_real_with_format(64.0, &fmt), "100o");
+        assert_eq!(format_radix_integer(-16, Radix::Hexadecimal), "-10h");
+        assert_eq!(format_radix_integer(-10, Radix::Hexadecimal), "-0ah");
+        assert_eq!(format_radix_integer(0, Radix::Binary), "0b");
+        fmt.radix = Radix::Hexadecimal;
+        assert_eq!(format_real_with_format(255.5, &fmt), "0ff.8h");
+        assert_eq!(format_real_with_format(-10.0625, &fmt), "-0a.1h");
+        assert_eq!(format_real_with_format(15.999_999_9, &fmt), "10h");
     }
 
     #[test]

@@ -26,6 +26,10 @@ fn vector_and_matrix_worked_examples() {
     assert_eq!(formatted("v := [1, 2, 3]"), "[1, 2, 3]");
     assert_eq!(formatted("v := [1, 2, 3]\nv[1] ="), "2");
     assert_eq!(formatted("A := [1, 2; 3, 4]"), "[1, 2; 3, 4]");
+    assert_eq!(formatted("A := [1, 2, 3;]\ncols(A) ="), "3");
+    assert_eq!(formatted("A := [1, 2, 3;]\nrows(A) ="), "1");
+    assert_eq!(formatted("v := [1, 2, 3]\nvᵀ * v ="), "[14]");
+    assert_eq!(formatted("v := [1, 2, 3]\nrows(vᵀ) ="), "1");
     assert_eq!(formatted("A := [1, 2; 3, 4]\nA[0, 1] ="), "2");
     assert_eq!(formatted("A := [1, 2; 3, 4]\nrows(A) ="), "2");
     assert_eq!(formatted("A := [1, 2; 3, 4]\ncols(A) ="), "2");

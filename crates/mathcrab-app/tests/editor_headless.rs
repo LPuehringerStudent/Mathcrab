@@ -297,7 +297,7 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
         harness
             .state()
             .struct_editor()
-            .is_some_and(|se| se.cursor().selection_depth > 0)
+            .is_some_and(|se| se.cursor().has_selection())
     );
     harness.key_press(egui::Key::Backspace);
     harness.run();
