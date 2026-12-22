@@ -2665,6 +2665,40 @@ impl Default for StructEditor {
     }
 }
 
+/// Replace placeholder glyphs in canonical structural source with
+/// [`PLACEHOLDER_TOKEN`] while leaving string-literal contents untouched.
+pub fn placeholder_token_source(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in source.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if PLACEHOLDER_GLYPH.starts_with(ch) || ch == '□' {
+            out.push_str(PLACEHOLDER_TOKEN);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// True when a statement AST still contains placeholder slots represented by
+/// [`PLACEHOLDER_TOKEN`] (e.g. an incomplete inline embedded math expression).
+pub fn statement_has_placeholders(statement: &Statement) -> bool {
+    StructEditor::from_statement(statement).has_placeholders()
+}
+
 impl StructEditor {
     /// Create a new editor containing a single empty [`MathEditNode::Placeholder`].
     pub fn new_empty() -> Self {
@@ -2759,9 +2793,7 @@ impl StructEditor {
         {
             return Ok(Self::new_empty());
         }
-        let normalized = src
-            .replace(PLACEHOLDER_GLYPH, PLACEHOLDER_TOKEN)
-            .replace('□', PLACEHOLDER_TOKEN);
+        let normalized = placeholder_token_source(src);
         let marked = mark_grouping_parens(&normalized);
         let parsed = mathcrab_parser::parse_statement(&marked)?;
         let mut editor = Self::from_statement(&parsed);
@@ -2973,6 +3005,25 @@ impl StructEditor {
                 })
             }
         }
+    }
+
+    /// Convert the current structural tree into a [`Statement`], including
+    /// unfilled placeholder slots.
+    ///
+    /// Unlike [`Self::to_statement`], placeholders are serialized through the
+    /// linear parser as reserved identifier tokens that the renderer draws as
+    /// placeholder boxes and [`Self::from_statement`] converts back to
+    /// [`MathEditNode::Placeholder`] nodes. This preserves incomplete inline
+    /// math structure across commit/re-open without a stale last-valid AST.
+    pub fn to_statement_with_placeholders(&self) -> Option<Statement> {
+        if let Some(statement) = self.to_statement() {
+            return Some(statement);
+        }
+        if !self.has_placeholders() {
+            return None;
+        }
+        let source = placeholder_token_source(&self.to_canonical_source());
+        mathcrab_parser::parse_statement(&source).ok()
     }
 
     /// Convert the primary expression into a core [`Expr`] suitable for
@@ -9642,6 +9693,46 @@ mod tests {
             );
             assert_eq!(editor.to_canonical_source(), source);
         }
+    }
+
+    #[test]
+    fn incomplete_statement_skeleton_round_trips_placeholders() {
+        for source in [
+            "Q := 7 * ∫(▯, ▯, ▯, ▯)",
+            "q := diff(▯, ▯)",
+            "sqrt(▯)",
+            "f(n) := { s ← 0; for i in 1..n { s ← s + i^2 }; ▯ }",
+            "x^2 + ▯ =",
+            "[1, ▯; ▯, 4]",
+        ] {
+            let editor = StructEditor::from_source(source).unwrap();
+            let statement = editor
+                .to_statement_with_placeholders()
+                .unwrap_or_else(|| panic!("skeleton statement for {source}"));
+            assert!(
+                statement_has_placeholders(&statement),
+                "expected placeholder token in {source}"
+            );
+            let restored = StructEditor::from_statement(&statement);
+            assert!(
+                restored.has_placeholders(),
+                "restored editor lost placeholders in {source}"
+            );
+            assert!(
+                restored.to_canonical_source().contains('▯'),
+                "canonical source lost placeholder glyph in {source}: {}",
+                restored.to_canonical_source()
+            );
+        }
+        // String literals containing the placeholder glyph stay literal.
+        let editor = StructEditor::from_source("s := \"▯\" + ▯").unwrap();
+        let statement = editor
+            .to_statement_with_placeholders()
+            .expect("mixed string and placeholder");
+        let restored = StructEditor::from_statement(&statement);
+        let canonical = restored.to_canonical_source();
+        assert!(canonical.contains("\"▯\""), "{canonical}");
+        assert!(canonical.contains(" + ▯"), "{canonical}");
     }
 
     #[test]

@@ -1367,6 +1367,9 @@ pub fn region_specs_with_base(
                 };
                 specs.push(RegionSpec::text(text_id, live_document.plain_text()));
                 for embedded in live_document.embedded_math() {
+                    if crate::struct_editor::statement_has_placeholders(embedded.statement) {
+                        continue;
+                    }
                     let embedded_id = if used_ids.insert(embedded.id) {
                         embedded.id
                     } else {
@@ -1570,6 +1573,9 @@ fn evaluate_solve_blocks(
                     .and_then(|editor| editor.region_rich_text_document(region.id))
                     .unwrap_or(document);
                 for embedded in live.embedded_math() {
+                    if crate::struct_editor::statement_has_placeholders(embedded.statement) {
+                        continue;
+                    }
                     let _ = env.exec(embedded.statement);
                 }
             }
@@ -1872,7 +1878,9 @@ fn build_region_display(
             let active_format = effective_region_result_format(worksheet, region.id, opts);
             for embedded in live_document.embedded_math() {
                 let shows_result = matches!(embedded.statement, Statement::Evaluate(_));
-                let outcome = if is_disabled {
+                let outcome = if is_disabled
+                    || crate::struct_editor::statement_has_placeholders(embedded.statement)
+                {
                     None
                 } else {
                     outcome_from_evaluation_with_format(
