@@ -911,6 +911,7 @@ fn draw_region(
             layout,
             outcome,
             editing,
+            result_embedded,
             ..
         } => {
             // An empty region being edited only shows the UI placeholder;
@@ -923,7 +924,9 @@ fn draw_region(
             for op in &ops {
                 draw_draw_op(surface, fonts, op, budget)?;
             }
-            if let Some(outcome) = outcome {
+            if let Some(outcome) = outcome
+                && !*result_embedded
+            {
                 // Editing/parse diagnostic lines are UI overlays, so place the
                 // result as if the region were not being edited.
                 let lines = math_lines_for(layout, false, false, Some(outcome));
