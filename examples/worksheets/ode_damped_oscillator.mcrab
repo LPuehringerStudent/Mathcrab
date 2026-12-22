@@ -1,0 +1,1871 @@
+{
+  "format": "mathcrab.worksheet",
+  "version": 0,
+  "title": "Damped Harmonic Oscillator — ODE Simulation",
+  "pages": [
+    {
+      "width": 612.0,
+      "height": 792.0
+    },
+    {
+      "width": 612.0,
+      "height": 792.0
+    },
+    {
+      "width": 612.0,
+      "height": 792.0
+    }
+  ],
+  "regions": [
+    {
+      "id": 0,
+      "page": 0,
+      "position": {
+        "x": 48.0,
+        "y": 44.0
+      },
+      "size": {
+        "width": 516.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "title"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Damped Harmonic Oscillator — ODE Simulation"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Single-degree-of-freedom spring–mass–damper with viscous damping. Move the damping-ratio ζ and natural-frequency f_n sliders to recalculate the analytical response, ODE solver comparisons and both plots."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 1,
+      "page": 0,
+      "position": {
+        "x": 48.0,
+        "y": 108.0
+      },
+      "size": {
+        "width": 516.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "1 · Nominal inputs (fallback definitions for headless evaluation)"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "page": 0,
+      "position": {
+        "x": 48.0,
+        "y": 136.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "mass",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 2.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "kg"
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "page": 0,
+      "position": {
+        "x": 300.0,
+        "y": 136.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "X0",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 50.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "mm"
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "page": 0,
+      "position": {
+        "x": 48.0,
+        "y": 162.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "zeta",
+        "expr": {
+          "kind": "number",
+          "value": 0.15
+        }
+      }
+    },
+    {
+      "id": 5,
+      "page": 0,
+      "position": {
+        "x": 300.0,
+        "y": 162.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "f_n",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 1.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "Hz"
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "page": 0,
+      "position": {
+        "x": 48.0,
+        "y": 192.0
+      },
+      "size": {
+        "width": 516.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "2 · Interactive controls — damping ratio ζ and natural frequency f_n"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "page": 0,
+      "position": {
+        "x": 48.0,
+        "y": 224.0
+      },
+      "size": {
+        "width": 240.0,
+        "height": 56.0
+      },
+      "kind": "control",
+      "control": {
+        "variable": "zeta",
+        "label": "Damping ratio ζ",
+        "kind": "slider",
+        "min": 0.02,
+        "max": 0.6,
+        "step": 0.01,
+        "orientation": "horizontal",
+        "value": 0.15
+      }
+    },
+    {
+      "id": 8,
+      "page": 0,
+      "position": {
+        "x": 312.0,
+        "y": 224.0
+      },
+      "size": {
+        "width": 240.0,
+        "height": 56.0
+      },
+      "kind": "control",
+      "control": {
+        "variable": "f_n",
+        "label": "Natural frequency f_n",
+        "kind": "slider",
+        "min": 0.5,
+        "max": 2.5,
+        "step": 0.05,
+        "orientation": "horizontal",
+        "value": 1.0,
+        "unit": "Hz"
+      }
+    },
+    {
+      "id": 9,
+      "page": 0,
+      "position": {
+        "x": 48.0,
+        "y": 282.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Drag either slider: ζ and f_n re-evaluate in reading order immediately before the derivation block, and all derived constants, solver results and plots update live."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 17,
+      "page": 0,
+      "position": {
+        "x": 48.0,
+        "y": 336.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 300.0
+      },
+      "show_border": true,
+      "kind": "area",
+      "collapsed": false,
+      "height": 300.0,
+      "locked": false,
+      "children": [
+        {
+          "id": 10,
+          "position": {
+            "x": 14.0,
+            "y": 26.0
+          },
+          "kind": "rich_text",
+          "rich_text": {
+            "paragraphs": [
+              {
+                "style": {
+                  "style_name": "heading2"
+                },
+                "inlines": [
+                  {
+                    "kind": "run",
+                    "text": "Derivation · State-space formulation (collapsible area)"
+                  }
+                ]
+              },
+              {
+                "inlines": [
+                  {
+                    "kind": "run",
+                    "text": "EOM: mass·y'' + c_damp·y' + k·y = 0 with ω_n = 2π·f_n, c_damp = 2·ζ·ω_n·mass and ω_d = ω_n·√(1−ζ²). State vector Y = [y, y'] obeys Y' = [Y₁, −(k/mass)·Y₀ − 2·ζ·ω_n·Y₁]."
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": 11,
+          "position": {
+            "x": 14.0,
+            "y": 126.0
+          },
+          "kind": "math",
+          "statement": {
+            "kind": "define",
+            "name": "omega_n",
+            "expr": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "number",
+                  "value": 2.0
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "pi"
+                }
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "f_n"
+              }
+            }
+          }
+        },
+        {
+          "id": 12,
+          "position": {
+            "x": 14.0,
+            "y": 156.0
+          },
+          "kind": "math",
+          "statement": {
+            "kind": "define",
+            "name": "k",
+            "expr": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "ident",
+                "name": "mass"
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "pow",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "omega_n"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 2.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": 13,
+          "position": {
+            "x": 14.0,
+            "y": 186.0
+          },
+          "kind": "math",
+          "statement": {
+            "kind": "define",
+            "name": "c_damp",
+            "expr": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "binary",
+                  "op": "mul",
+                  "lhs": {
+                    "kind": "number",
+                    "value": 2.0
+                  },
+                  "rhs": {
+                    "kind": "ident",
+                    "name": "zeta"
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "omega_n"
+                }
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "mass"
+              }
+            }
+          }
+        },
+        {
+          "id": 14,
+          "position": {
+            "x": 14.0,
+            "y": 216.0
+          },
+          "kind": "math",
+          "statement": {
+            "kind": "define",
+            "name": "omega_d",
+            "expr": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "ident",
+                "name": "omega_n"
+              },
+              "rhs": {
+                "kind": "call",
+                "name": "sqrt",
+                "args": [
+                  {
+                    "kind": "binary",
+                    "op": "sub",
+                    "lhs": {
+                      "kind": "number",
+                      "value": 1.0
+                    },
+                    "rhs": {
+                      "kind": "binary",
+                      "op": "pow",
+                      "lhs": {
+                        "kind": "ident",
+                        "name": "zeta"
+                      },
+                      "rhs": {
+                        "kind": "number",
+                        "value": 2.0
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": 15,
+          "position": {
+            "x": 14.0,
+            "y": 250.0
+          },
+          "kind": "math",
+          "statement": {
+            "kind": "define",
+            "name": "y0",
+            "expr": {
+              "kind": "vector",
+              "items": [
+                {
+                  "kind": "ident",
+                  "name": "X0"
+                },
+                {
+                  "kind": "binary",
+                  "op": "div",
+                  "lhs": {
+                    "kind": "binary",
+                    "op": "mul",
+                    "lhs": {
+                      "kind": "number",
+                      "value": 0.0
+                    },
+                    "rhs": {
+                      "kind": "ident",
+                      "name": "m"
+                    }
+                  },
+                  "rhs": {
+                    "kind": "ident",
+                    "name": "s"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": 16,
+          "position": {
+            "x": 14.0,
+            "y": 312.0
+          },
+          "kind": "math",
+          "statement": {
+            "kind": "define_function",
+            "name": "D",
+            "params": [
+              "t",
+              "Y"
+            ],
+            "body": {
+              "kind": "vector",
+              "items": [
+                {
+                  "kind": "index",
+                  "target": {
+                    "kind": "ident",
+                    "name": "Y"
+                  },
+                  "indices": [
+                    {
+                      "kind": "number",
+                      "value": 1.0
+                    }
+                  ]
+                },
+                {
+                  "kind": "binary",
+                  "op": "sub",
+                  "lhs": {
+                    "kind": "binary",
+                    "op": "mul",
+                    "lhs": {
+                      "kind": "neg",
+                      "expr": {
+                        "kind": "binary",
+                        "op": "div",
+                        "lhs": {
+                          "kind": "ident",
+                          "name": "k"
+                        },
+                        "rhs": {
+                          "kind": "ident",
+                          "name": "mass"
+                        }
+                      }
+                    },
+                    "rhs": {
+                      "kind": "index",
+                      "target": {
+                        "kind": "ident",
+                        "name": "Y"
+                      },
+                      "indices": [
+                        {
+                          "kind": "number",
+                          "value": 0.0
+                        }
+                      ]
+                    }
+                  },
+                  "rhs": {
+                    "kind": "binary",
+                    "op": "mul",
+                    "lhs": {
+                      "kind": "binary",
+                      "op": "mul",
+                      "lhs": {
+                        "kind": "binary",
+                        "op": "mul",
+                        "lhs": {
+                          "kind": "number",
+                          "value": 2.0
+                        },
+                        "rhs": {
+                          "kind": "ident",
+                          "name": "zeta"
+                        }
+                      },
+                      "rhs": {
+                        "kind": "ident",
+                        "name": "omega_n"
+                      }
+                    },
+                    "rhs": {
+                      "kind": "index",
+                      "target": {
+                        "kind": "ident",
+                        "name": "Y"
+                      },
+                      "indices": [
+                        {
+                          "kind": "number",
+                          "value": 1.0
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 50.0
+      },
+      "size": {
+        "width": 516.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "3 · Numerical integration results"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "rkfixed (RK4), Rkadapt (Dormand–Prince 5(4)) and Odesolve are compared with the closed-form underdamped response."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 20,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 108.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "t0",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 0.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "s"
+          }
+        }
+      }
+    },
+    {
+      "id": 21,
+      "page": 1,
+      "position": {
+        "x": 300.0,
+        "y": 108.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "t1",
+        "expr": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "number",
+            "value": 3.0
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "s"
+          }
+        }
+      }
+    },
+    {
+      "id": 22,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 136.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "n_steps",
+        "expr": {
+          "kind": "number",
+          "value": 40.0
+        }
+      }
+    },
+    {
+      "id": 23,
+      "page": 1,
+      "position": {
+        "x": 300.0,
+        "y": 136.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "sig",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "ident",
+            "name": "zeta"
+          },
+          "rhs": {
+            "kind": "call",
+            "name": "sqrt",
+            "args": [
+              {
+                "kind": "binary",
+                "op": "sub",
+                "lhs": {
+                  "kind": "number",
+                  "value": 1.0
+                },
+                "rhs": {
+                  "kind": "binary",
+                  "op": "pow",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "zeta"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 2.0
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 24,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 184.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "sol_rk",
+        "expr": {
+          "kind": "call",
+          "name": "rkfixed",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "y0"
+            },
+            {
+              "kind": "ident",
+              "name": "t0"
+            },
+            {
+              "kind": "ident",
+              "name": "t1"
+            },
+            {
+              "kind": "ident",
+              "name": "n_steps"
+            },
+            {
+              "kind": "ident",
+              "name": "D"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 25,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 212.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "sol_adapt",
+        "expr": {
+          "kind": "call",
+          "name": "Rkadapt",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "y0"
+            },
+            {
+              "kind": "ident",
+              "name": "t0"
+            },
+            {
+              "kind": "ident",
+              "name": "t1"
+            },
+            {
+              "kind": "ident",
+              "name": "n_steps"
+            },
+            {
+              "kind": "ident",
+              "name": "D"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 26,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 240.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "ode_sol",
+        "expr": {
+          "kind": "call",
+          "name": "Odesolve",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "y0"
+            },
+            {
+              "kind": "ident",
+              "name": "t0"
+            },
+            {
+              "kind": "ident",
+              "name": "t1"
+            },
+            {
+              "kind": "ident",
+              "name": "n_steps"
+            },
+            {
+              "kind": "ident",
+              "name": "D"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 27,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 268.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "decay",
+        "params": [
+          "t"
+        ],
+        "body": {
+          "kind": "call",
+          "name": "exp",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "neg",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "zeta"
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "omega_n"
+                }
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "t"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 28,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 296.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "osc",
+        "params": [
+          "t"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "call",
+            "name": "cos",
+            "args": [
+              {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "omega_d"
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "t"
+                }
+              }
+            ]
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "ident",
+              "name": "sig"
+            },
+            "rhs": {
+              "kind": "call",
+              "name": "sin",
+              "args": [
+                {
+                  "kind": "binary",
+                  "op": "mul",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "omega_d"
+                  },
+                  "rhs": {
+                    "kind": "ident",
+                    "name": "t"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 29,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 324.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "disp_ana",
+        "params": [
+          "t"
+        ],
+        "body": {
+          "kind": "binary",
+          "op": "mul",
+          "lhs": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "ident",
+              "name": "X0"
+            },
+            "rhs": {
+              "kind": "call",
+              "name": "decay",
+              "args": [
+                {
+                  "kind": "ident",
+                  "name": "t"
+                }
+              ]
+            }
+          },
+          "rhs": {
+            "kind": "call",
+            "name": "osc",
+            "args": [
+              {
+                "kind": "ident",
+                "name": "t"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 30,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 352.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "vel_ana",
+        "params": [
+          "t"
+        ],
+        "body": {
+          "kind": "derivative",
+          "var": "t",
+          "body": {
+            "kind": "call",
+            "name": "disp_ana",
+            "args": [
+              {
+                "kind": "ident",
+                "name": "t"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 31,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 396.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "rk_adapt_diff",
+        "expr": {
+          "kind": "call",
+          "name": "to_unit",
+          "args": [
+            {
+              "kind": "call",
+              "name": "abs",
+              "args": [
+                {
+                  "kind": "binary",
+                  "op": "sub",
+                  "lhs": {
+                    "kind": "index",
+                    "target": {
+                      "kind": "ident",
+                      "name": "sol_rk"
+                    },
+                    "indices": [
+                      {
+                        "kind": "ident",
+                        "name": "n_steps"
+                      },
+                      {
+                        "kind": "number",
+                        "value": 1.0
+                      }
+                    ]
+                  },
+                  "rhs": {
+                    "kind": "index",
+                    "target": {
+                      "kind": "ident",
+                      "name": "sol_adapt"
+                    },
+                    "indices": [
+                      {
+                        "kind": "ident",
+                        "name": "n_steps"
+                      },
+                      {
+                        "kind": "number",
+                        "value": 1.0
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "string",
+              "value": "mm"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 32,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 426.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "ode_ana_diff",
+        "expr": {
+          "kind": "call",
+          "name": "to_unit",
+          "args": [
+            {
+              "kind": "call",
+              "name": "abs",
+              "args": [
+                {
+                  "kind": "binary",
+                  "op": "sub",
+                  "lhs": {
+                    "kind": "index",
+                    "target": {
+                      "kind": "call",
+                      "name": "ode_sol",
+                      "args": [
+                        {
+                          "kind": "ident",
+                          "name": "t1"
+                        }
+                      ]
+                    },
+                    "indices": [
+                      {
+                        "kind": "number",
+                        "value": 0.0
+                      }
+                    ]
+                  },
+                  "rhs": {
+                    "kind": "call",
+                    "name": "disp_ana",
+                    "args": [
+                      {
+                        "kind": "ident",
+                        "name": "t1"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "string",
+              "value": "mm"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 33,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 456.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "disp_t",
+        "params": [
+          "t"
+        ],
+        "body": {
+          "kind": "call",
+          "name": "disp_ana",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "t"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 1.0
+                }
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "s"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 34,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 484.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "vel_t",
+        "params": [
+          "t"
+        ],
+        "body": {
+          "kind": "call",
+          "name": "vel_ana",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "t"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 1.0
+                }
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "s"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 35,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 512.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "phase_r",
+        "params": [
+          "t"
+        ],
+        "body": {
+          "kind": "call",
+          "name": "sqrt",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "add",
+              "lhs": {
+                "kind": "binary",
+                "op": "pow",
+                "lhs": {
+                  "kind": "call",
+                  "name": "disp_t",
+                  "args": [
+                    {
+                      "kind": "ident",
+                      "name": "t"
+                    }
+                  ]
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 2.0
+                }
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "pow",
+                "lhs": {
+                  "kind": "binary",
+                  "op": "div",
+                  "lhs": {
+                    "kind": "call",
+                    "name": "vel_t",
+                    "args": [
+                      {
+                        "kind": "ident",
+                        "name": "t"
+                      }
+                    ]
+                  },
+                  "rhs": {
+                    "kind": "ident",
+                    "name": "omega_n"
+                  }
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 2.0
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 36,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 556.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "phase_theta",
+        "params": [
+          "t"
+        ],
+        "body": {
+          "kind": "call",
+          "name": "atan2",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "div",
+              "lhs": {
+                "kind": "call",
+                "name": "vel_t",
+                "args": [
+                  {
+                    "kind": "ident",
+                    "name": "t"
+                  }
+                ]
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "binary",
+                  "op": "mul",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "omega_n"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 1.0
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "m"
+                }
+              }
+            },
+            {
+              "kind": "binary",
+              "op": "div",
+              "lhs": {
+                "kind": "call",
+                "name": "disp_t",
+                "args": [
+                  {
+                    "kind": "ident",
+                    "name": "t"
+                  }
+                ]
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "number",
+                  "value": 1.0
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "m"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 39,
+      "page": 1,
+      "position": {
+        "x": 48.0,
+        "y": 604.0
+      },
+      "size": {
+        "width": 516.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Numerical agreement — |RK4 − Rkadapt| = "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 37,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "rk_adapt_diff"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": " mm; |Odesolve − analytical| = "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 38,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "ode_ana_diff"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": " mm."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 41,
+      "page": 2,
+      "position": {
+        "x": 48.0,
+        "y": 54.0
+      },
+      "size": {
+        "width": 516.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "4 · Time response and phase-plane plots"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "XY plot: RK4 sample points overlaid on the analytical response and exponential envelope. Polar plot: dimensionless phase-plane orbit (radius scaled in mm, angle in radians)."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 42,
+      "page": 2,
+      "position": {
+        "x": 36.0,
+        "y": 140.0
+      },
+      "size": {
+        "width": 262.0,
+        "height": 270.0
+      },
+      "kind": "plot",
+      "plot_kind": "xy",
+      "title": "Damped response y(t)",
+      "x_expression": "t",
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": null,
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": null
+      },
+      "x_axes": [
+        {
+          "min": 0.0,
+          "max": 3.0,
+          "tick_step": 0.5,
+          "scale": "linear",
+          "unit": "s",
+          "label": "t",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": null,
+          "max": null,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": "mm",
+          "label": "y",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "RK4 samples",
+          "x_expr": "matcol(sol_rk, 0)",
+          "y_expr": "matcol(sol_rk, 1)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "points",
+          "line_style": "solid",
+          "thickness": 1.0,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [31, 119, 180, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        },
+        {
+          "name": "Analytical y(t)",
+          "x_expr": null,
+          "y_expr": "disp_ana(t)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "solid",
+          "thickness": 1.5,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [214, 39, 40, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        },
+        {
+          "name": "Envelope",
+          "x_expr": null,
+          "y_expr": "X0 * exp(-zeta * omega_n * t)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "dashed",
+          "thickness": 1.0,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [128, 128, 128, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        },
+        {
+          "name": "−Envelope",
+          "x_expr": null,
+          "y_expr": "-(X0 * exp(-zeta * omega_n * t))",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "dashed",
+          "thickness": 1.0,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [128, 128, 128, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        }
+      ],
+      "markers": [],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": false,
+        "position": "top_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    },
+    {
+      "id": 43,
+      "page": 2,
+      "position": {
+        "x": 316.0,
+        "y": 140.0
+      },
+      "size": {
+        "width": 250.0,
+        "height": 270.0
+      },
+      "kind": "plot",
+      "plot_kind": "polar",
+      "title": "Phase-plane orbit (r–θ)",
+      "x_expression": null,
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": null,
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": null
+      },
+      "x_axes": [
+        {
+          "min": 0.0,
+          "max": 360.0,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": "deg",
+          "label": "θ",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": 0.0,
+          "max": 55.0,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": "mm",
+          "label": "r",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "Phase orbit",
+          "x_expr": null,
+          "y_expr": null,
+          "r_expr": "phase_r(t)",
+          "theta_expr": "phase_theta(t)",
+          "style": "lines_and_points",
+          "line_style": "solid",
+          "thickness": 1.5,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [148, 103, 189, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": "t",
+          "domain": {"kind": "range", "min": 0.0, "max": 3.0}
+        }
+      ],
+      "markers": [],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": false,
+        "position": "top_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    },
+    {
+      "id": 44,
+      "page": 2,
+      "position": {
+        "x": 48.0,
+        "y": 450.0
+      },
+      "size": {
+        "width": 516.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading2"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Interpretation"
+              }
+            ]
+          },
+          {
+            "style": {
+              "list_kind": "bullet"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "The blue points are fixed-step RK4 state samples from rkfixed; the red curve is the analytical underdamped solution."
+              }
+            ]
+          },
+          {
+            "style": {
+              "list_kind": "bullet"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "The polar curve traces the phase-plane state (displacement and scaled velocity) as time advances from 0 to 3 s."
+              }
+            ]
+          },
+          {
+            "style": {
+              "list_kind": "bullet"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Dragging the ζ or f_n slider recalculates decay, frequency, both ODE comparisons and both plots."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "settings": {
+    "unit_system": "si",
+    "show_units": true,
+    "precision": 5
+  },
+  "header_footer": {
+    "header": [
+{
+        "kind": "text",
+        "text": "Mathcrab Dynamics · Damped Oscillator"
+      },
+{
+        "kind": "text",
+        "text": "  ·  Page "
+      },
+{
+        "kind": "field",
+        "field": "page_number"
+      },
+{
+        "kind": "text",
+        "text": " of "
+      },
+{
+        "kind": "field",
+        "field": "total_pages"
+      }
+    ],
+    "footer": [
+{
+        "kind": "text",
+        "text": "Spring–mass–damper · state-space ODE integration"
+      },
+{
+        "kind": "text",
+        "text": "  ·  "
+      },
+{
+        "kind": "field",
+        "field": "file_name"
+      }
+    ],
+    "first_page_header": [],
+    "first_page_footer": [],
+    "different_first_page": false,
+    "starting_page_number": 1,
+    "total_pages_offset": 0
+  },
+  "metadata": {
+    "author": "Mathcrab examples",
+    "description": "Damped harmonic oscillator with interactive slider controls, Odesolve/Rkadapt/rkfixed solvers, XY & polar plots and a collapsible derivation area."
+  }
+}
