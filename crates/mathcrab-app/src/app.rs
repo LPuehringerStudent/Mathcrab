@@ -80,9 +80,9 @@ use eframe::egui::{
 };
 use mathcrab_core::{CompareOp, Expr, FormatOptions, Statement, Value};
 use mathcrab_document::{
-    GridSize, HeaderFooterField, HeaderFooterItem, ImageContent, ListKind, NamedTextStyle,
-    PageViewMode, PlotRegion, RegionKind, RichTextDocument, Size as DocSize, TableData,
-    TextAlignment, TextScript,
+    GridSize, HeaderFooterField, HeaderFooterItem, ImageContent, InlineNode, ListKind,
+    NamedTextStyle, PageViewMode, PlotRegion, RegionKind, RichTextDocument, Size as DocSize,
+    TableData, TextAlignment, TextScript,
 };
 use mathcrab_plot::{
     AxisScale, AxisStyle, Color as PlotColor, LineStyle as PlotLineStyle, MarkerSpec, PlotDrawOp,
@@ -3331,29 +3331,24 @@ impl MathcrabApp {
         self.apply_rich_edit(label, |editor| editor.apply_action(&action))
     }
 
+    fn next_region_or_embedded_id(&self) -> u64 {
+        let mut next_id = next_worksheet_content_id(&self.document.worksheet);
+        for region in self.document.worksheet.evaluation_order() {
+            if let Some(document) = self.editor.region_rich_text_document(region.id) {
+                for embedded in document.embedded_math() {
+                    next_id = next_id.max(embedded.id.saturating_add(1));
+                }
+            }
+        }
+        next_id
+    }
+
     fn insert_rich_embedded_math(&mut self) -> bool {
         if !self.active_rich_text_editing() {
             return false;
         }
-        let mut max_id = self
-            .document
-            .worksheet
-            .regions()
-            .iter()
-            .map(|region| region.id)
-            .max()
-            .unwrap_or(0);
-        for region in self.document.worksheet.regions() {
-            if let mathcrab_document::RegionKind::RichText(document) = &region.kind {
-                for embedded in document.embedded_math() {
-                    max_id = max_id.max(embedded.id);
-                }
-            }
-        }
-        if let Some(editor) = self.editor.active_rich_text_editor() {
-            max_id = max_id.max(editor.next_embedded_math_id().saturating_sub(1));
-        }
-        let id = max_id.saturating_add(1);
+        let id = self.next_region_or_embedded_id();
+        self.document.worksheet.reserve_id_through(id);
         self.apply_rich_edit("insert embedded math", move |editor| {
             editor.insert_embedded_math_with_source(id, Statement::Evaluate(Expr::Number(0.0)), "0")
         })
@@ -3605,14 +3600,15 @@ impl MathcrabApp {
                 "Enter text to find".to_string()
             } else if self.find_state.match_count() == 0 {
                 "No matches".to_string()
-            } else {
-                let current = self.find_state.current.map_or(0, |index| index + 1);
+            } else if let Some(current) = self.find_state.current {
                 format!(
                     "{} match(es) · {} of {}",
                     self.find_state.match_count(),
-                    current.max(1),
+                    current + 1,
                     self.find_state.match_count()
                 )
+            } else {
+                format!("{} match(es)", self.find_state.match_count())
             };
             if let Some(message) = &self.find_status_message {
                 ui.label(egui::RichText::new(message).strong());
@@ -3652,8 +3648,12 @@ impl MathcrabApp {
                 return;
             };
             let matches = self.find_state.matches.clone();
-            if let Some(current) = self.find_state.current
-                && let Some(matched) = matches.get(current)
+            let index = self
+                .find_state
+                .current
+                .or_else(|| (!matches.is_empty()).then_some(0));
+            if let Some(index) = index
+                && let Some(matched) = matches.get(index)
             {
                 replaced = apply_replacement(
                     &self.document.worksheet,
@@ -3661,6 +3661,9 @@ impl MathcrabApp {
                     matched.location,
                     &replacement,
                 );
+                if replaced {
+                    self.find_state.current = Some(index);
+                }
             }
             if replaced {
                 self.document.mark_dirty();
@@ -3696,6 +3699,11 @@ impl MathcrabApp {
                 } else {
                     format!("Replaced {} occurrence(s)", outcome.replaced)
                 });
+            } else if outcome.skipped > 0 {
+                self.find_status_message = Some(format!(
+                    "No matches replaced ({} invalid replacement(s) skipped)",
+                    outcome.skipped
+                ));
             } else {
                 self.find_status_message = Some("No matches replaced".to_string());
             }
@@ -4486,8 +4494,29 @@ impl MathcrabApp {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
+        let live_rich = self.editor.region_rich_text_document(id).cloned();
         let new_id = duplicate_region(&mut self.document.worksheet, id)?;
-        if !self.editor.duplicate_region_source(id, new_id) {
+        if let Some(mut document) = live_rich {
+            let mut next_id = self.next_region_or_embedded_id();
+            let first_id = next_id;
+            for paragraph in &mut document.paragraphs {
+                for inline in &mut paragraph.inlines {
+                    if let InlineNode::EmbeddedMath { id, .. } = inline {
+                        *id = next_id;
+                        next_id = next_id.saturating_add(1);
+                    }
+                }
+            }
+            if next_id > first_id {
+                self.document
+                    .worksheet
+                    .reserve_id_through(next_id.saturating_sub(1));
+            }
+            self.document
+                .worksheet
+                .replace_region_kind(new_id, RegionKind::RichText(document.clone()));
+            self.editor.register_rich_text_region(new_id, &document);
+        } else if !self.editor.duplicate_region_source(id, new_id) {
             self.editor
                 .ensure_region_from_worksheet(&self.document.worksheet, new_id);
         }
@@ -6672,11 +6701,14 @@ impl MathcrabApp {
             match event {
                 egui::Event::Copy => {
                     if self.active_rich_text_editing() {
-                        if let Some(text) = self
-                            .editor
-                            .active_rich_text_editor()
-                            .and_then(RichTextEditor::copy_selection)
-                        {
+                        let text = self.editor.active_rich_text_editor().and_then(|editor| {
+                            if editor.embedded_edit().is_some() {
+                                editor.embedded_selected_source()
+                            } else {
+                                editor.copy_selection()
+                            }
+                        });
+                        if let Some(text) = text {
                             ctx.copy_text(text);
                         }
                     } else if self.active_math_editing() {
@@ -6691,9 +6723,17 @@ impl MathcrabApp {
                 }
                 egui::Event::Cut => {
                     if self.active_rich_text_editing() {
+                        let embedded = self
+                            .editor
+                            .active_rich_text_editor()
+                            .is_some_and(|editor| editor.embedded_edit().is_some());
                         let mut copied = None;
                         self.apply_rich_edit("cut", |editor| {
-                            copied = editor.cut_selection();
+                            copied = if embedded {
+                                editor.cut_embedded_selection()
+                            } else {
+                                editor.cut_selection()
+                            };
                             copied.is_some()
                         });
                         if let Some(text) = copied {
@@ -7074,18 +7114,25 @@ impl MathcrabApp {
                         self.history.break_coalescing();
                     }
                     egui::Key::C => {
-                        if let Some(text) = self
-                            .editor
-                            .active_rich_text_editor()
-                            .and_then(RichTextEditor::copy_selection)
-                        {
+                        let text = self.editor.active_rich_text_editor().and_then(|editor| {
+                            if editor.embedded_edit().is_some() {
+                                editor.embedded_selected_source()
+                            } else {
+                                editor.copy_selection()
+                            }
+                        });
+                        if let Some(text) = text {
                             ctx.copy_text(text);
                         }
                     }
                     egui::Key::X => {
                         let mut copied = None;
                         self.apply_rich_edit("cut", |editor| {
-                            copied = editor.cut_selection();
+                            copied = if editor.embedded_edit().is_some() {
+                                editor.cut_embedded_selection()
+                            } else {
+                                editor.cut_selection()
+                            };
                             copied.is_some()
                         });
                         if let Some(text) = copied {
@@ -7872,6 +7919,7 @@ impl MathcrabApp {
                 "Export: Shift+Ctrl/Cmd+E export all pages · PDF menu: current page, print/open",
                 "Settings: Ctrl/Cmd+Shift+P page setup · Ctrl/Cmd+, display preferences · F1 shortcuts · F5 recalculate",
                 "Create: click page and type (\" for text) · Ctrl+Shift+M math · Ctrl+Shift+T text block · Ctrl+T new tab · Ctrl+W close tab",
+                "Rich text: Ctrl+B bold · Ctrl+I italic · Ctrl+U underline · Ctrl+K hyperlink · Ctrl+Shift+M inline math · Ctrl+F find · Ctrl+H replace",
                 "Math edit: : define (:=) · = evaluate · / fraction · ^ power · \\ sqrt · Ctrl+\\ nth root · [ subscript · | abs · ( parens",
                 "Math advanced: Ctrl+G Latin↔Greek · Ctrl+M 2×2 matrix · Shift+Space add col / shrink sel · Shift+Enter add row",
                 "Plots: Ctrl+2 insert XY plot · Ctrl+7 insert polar plot · click axis/trace placeholders to edit inline",
@@ -10257,15 +10305,17 @@ impl MathcrabApp {
                                 }
                                 let x_doc = content_origin.x + segment.x;
                                 let baseline_doc = content_origin.y + segment.baseline;
-                                let x_screen = doc_point_to_screen(
+                                let segment_screen = doc_point_to_screen(
                                     &self.model.view,
                                     Point {
                                         x: x_doc,
                                         y: baseline_doc,
                                     },
                                     canvas_min,
-                                )
-                                .x;
+                                );
+                                let x_screen = segment_screen.x;
+                                let segment_baseline_screen = segment_screen.y;
+                                let visual_width = segment.visual_width();
                                 let size = (segment.font_size * zoom).max(1.0);
                                 if let Some(highlight) =
                                     style.highlight.as_deref().and_then(color32_from_html)
@@ -10276,7 +10326,7 @@ impl MathcrabApp {
                                         DocRect::new(
                                             x_doc,
                                             baseline_doc - segment.font_size * 0.95,
-                                            segment.width,
+                                            visual_width,
                                             segment.font_size * 1.25,
                                         ),
                                         canvas_min,
@@ -10300,7 +10350,8 @@ impl MathcrabApp {
                                     painter.text(
                                         Pos2::new(
                                             x_screen + chunk_dx * zoom,
-                                            baseline_screen - segment.font_size * 0.8 * zoom,
+                                            segment_baseline_screen
+                                                - segment.font_size * 0.8 * zoom,
                                         ),
                                         egui::Align2::LEFT_TOP,
                                         chunk,
@@ -10315,21 +10366,23 @@ impl MathcrabApp {
                                 };
                                 let width = (segment.font_size * 0.06 * zoom).max(1.0);
                                 if style.underline || url.is_some() {
-                                    let y = baseline_screen + segment.font_size * 0.13 * zoom;
+                                    let y =
+                                        segment_baseline_screen + segment.font_size * 0.13 * zoom;
                                     painter.line_segment(
                                         [
                                             Pos2::new(x_screen, y),
-                                            Pos2::new(x_screen + segment.width * zoom, y),
+                                            Pos2::new(x_screen + visual_width * zoom, y),
                                         ],
                                         Stroke::new(width, line_color),
                                     );
                                 }
                                 if style.strikethrough {
-                                    let y = baseline_screen - segment.font_size * 0.28 * zoom;
+                                    let y =
+                                        segment_baseline_screen - segment.font_size * 0.28 * zoom;
                                     painter.line_segment(
                                         [
                                             Pos2::new(x_screen, y),
-                                            Pos2::new(x_screen + segment.width * zoom, y),
+                                            Pos2::new(x_screen + visual_width * zoom, y),
                                         ],
                                         Stroke::new(width, line_color),
                                     );
@@ -11033,7 +11086,7 @@ fn show_text_formatting_ribbon(
                 .response
                 .on_hover_text("Paragraph text style preset");
                 if ui
-                    .button("Clear Format")
+                    .button("Clear Formatting")
                     .on_hover_text("Clear character and paragraph formatting")
                     .clicked()
                 {
@@ -11597,6 +11650,21 @@ fn paint_document_region(
             );
         }
     }
+}
+
+/// Next free region/content id after every region and inline embedded math
+/// id currently present in `worksheet`.
+fn next_worksheet_content_id(worksheet: &mathcrab_document::Worksheet) -> u64 {
+    let mut max_id = 0u64;
+    for region in worksheet.evaluation_order() {
+        max_id = max_id.max(region.id);
+        if let RegionKind::RichText(document) = &region.kind {
+            for embedded in document.embedded_math() {
+                max_id = max_id.max(embedded.id);
+            }
+        }
+    }
+    max_id.saturating_add(1)
 }
 
 /// Registers Inter as the UI chrome font. Text styles (buttons, labels,

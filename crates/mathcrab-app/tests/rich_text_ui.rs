@@ -10,13 +10,14 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use mathcrab_app::app::MathcrabApp;
 use mathcrab_app::domain::{EvalOutcome, RegionDisplayKind};
-use mathcrab_app::export::PageSelection;
+use mathcrab_app::export::{PageSelection, export_worksheet_pdf};
 use mathcrab_app::startup::StartupOptions;
 use mathcrab_app::worksheet_authoring::RegionTool;
 use mathcrab_core::Statement;
 use mathcrab_document::{
-    InlineNode, ListKind, NamedTextStyle, Paragraph, ParagraphStyle, Position, RichTextDocument,
-    TextAlignment, TextRunStyle, TextScript, Worksheet, read_mcrab_path, to_mcrab_string,
+    HeaderFooterItem, HeaderFooterSet, InlineNode, ListKind, NamedTextStyle, Paragraph,
+    ParagraphStyle, PlotRegion, Position, RichTextDocument, TextAlignment, TextRunStyle,
+    TextScript, Worksheet, read_mcrab_path, to_mcrab_string,
 };
 use mathcrab_parser::parse_statement;
 
@@ -192,9 +193,48 @@ fn rich_text_toolbar_shortcuts_ribbon_formatting_and_live_embedded_math() {
     };
     assert!(style.bold && style.italic && style.underline);
 
-    // Text Formatting Ribbon tab exposes styling, paragraph and style controls.
+    // Text Formatting Ribbon tab exposes styling, paragraph and style controls
+    // and every required control fits the 1280px window.
     harness.get_by_label("Text Formatting").click();
     harness.run();
+    let ribbon_labels = [
+        "Styles: Normal",
+        "Clear Formatting",
+        "B",
+        "I",
+        "U",
+        "S",
+        "x₂",
+        "x²",
+        "A Color",
+        "Highlight",
+        "Left",
+        "Center",
+        "Right",
+        "Justify",
+        "• List",
+        "1. List",
+        "Indent +",
+        "Indent −",
+        "Link…",
+        "Embedded Math",
+        "Find…",
+        "Replace…",
+    ];
+    let mut rightmost = 0.0_f32;
+    for label in ribbon_labels {
+        let rect = harness
+            .query_by_label(label)
+            .unwrap_or_else(|| panic!("missing Text Formatting ribbon control: {label}"))
+            .rect();
+        rightmost = rightmost.max(rect.max.x);
+        assert!(
+            rect.max.x <= 1280.0,
+            "Text Formatting control {label} clips: {}",
+            rect.max.x
+        );
+    }
+    assert!(rightmost > 0.0);
     harness.get_by_label("Styles: Normal").click();
     harness.run();
     harness.get_by_label("Heading 1").click();
@@ -249,7 +289,7 @@ fn rich_text_toolbar_shortcuts_ribbon_formatting_and_live_embedded_math() {
     assert_eq!(style.highlight.as_deref(), Some("#ffff00"));
 
     // Clear formatting then undo restores the formatting transaction.
-    harness.get_by_label("Clear Format").click();
+    harness.get_by_label("Clear Formatting").click();
     harness.run();
     let document = match rich_display(&harness, rich_id) {
         RegionDisplayKind::RichText { document, .. } => document,
@@ -748,4 +788,230 @@ fn rich_text_layout_uses_proportional_metrics_without_caret_drift() {
         12.0,
     );
     assert!((caret.x - (line.text_x + expected)).abs() < 1e-3);
+}
+
+#[test]
+fn combined_presentation_pdf_exports_headers_plots_and_rich_text() {
+    let mut worksheet = Worksheet::new("Combined PDF");
+    worksheet.header_footer = HeaderFooterSet {
+        header: vec![HeaderFooterItem::Text("WP39 Header".into())],
+        footer: vec![HeaderFooterItem::Text("WP39 Footer".into())],
+        ..HeaderFooterSet::default()
+    };
+    worksheet.add(
+        Position { x: 72.0, y: 60.0 },
+        mathcrab_document::RegionKind::Plot(PlotRegion::xy()),
+    );
+    let rich = RichTextDocument::new(vec![Paragraph::new(
+        ParagraphStyle {
+            alignment: TextAlignment::Left,
+            list_kind: ListKind::Bullet,
+            indent_level: 0,
+            style_name: NamedTextStyle::Heading1,
+        },
+        vec![
+            InlineNode::run(
+                "Bold heading",
+                TextRunStyle {
+                    bold: true,
+                    font_size: Some(18.0),
+                    ..TextRunStyle::default()
+                },
+            ),
+            InlineNode::plain_run(" with "),
+            InlineNode::hyperlink(
+                "https://example.com/combined",
+                vec![mathcrab_document::TextRun::new(
+                    "link",
+                    TextRunStyle {
+                        underline: true,
+                        color: Some("#0563c1".into()),
+                        ..TextRunStyle::default()
+                    },
+                )],
+            ),
+            InlineNode::plain_run(" and "),
+            InlineNode::embedded_math(7, parse("2 + 3")),
+        ],
+    )]);
+    worksheet.add(
+        Position { x: 72.0, y: 360.0 },
+        mathcrab_document::RegionKind::RichText(rich),
+    );
+    let bytes = export_worksheet_pdf(&worksheet, PageSelection::AllPages).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(raw.contains("/URI"));
+    assert!(raw.contains("https://example.com/combined"));
+    let streams = pdf_content_streams(&bytes);
+    assert!(
+        streams
+            .iter()
+            .any(|stream| String::from_utf8_lossy(stream).contains("BT")),
+        "combined PDF must contain text drawing operations"
+    );
+    assert!(
+        streams
+            .iter()
+            .any(|stream| String::from_utf8_lossy(stream).contains("m")
+                && String::from_utf8_lossy(stream).contains("l")),
+        "combined PDF must contain vector path operations for plots and rules"
+    );
+    let mut without_header = worksheet.clone();
+    without_header.header_footer = HeaderFooterSet::default();
+    let plain = export_worksheet_pdf(&without_header, PageSelection::AllPages).unwrap();
+    assert_ne!(bytes, plain, "headers/footers must affect the exported PDF");
+}
+
+#[test]
+fn replace_without_navigation_replaces_first_match_and_undoes() {
+    let dir = temp_dir("replace-first");
+    let mut worksheet = Worksheet::new("Replace first");
+    let text_id = worksheet.add(
+        Position { x: 72.0, y: 72.0 },
+        mathcrab_document::RegionKind::Text("foo foo".into()),
+    );
+    let path = dir.join("replace.mcrab");
+    fs::write(&path, to_mcrab_string(&worksheet).unwrap()).unwrap();
+    let app = MathcrabApp::with_paths(
+        StartupOptions { open: Some(path) },
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    let mut harness = build_harness(app);
+    let command_mods = egui::Modifiers {
+        ctrl: true,
+        ..egui::Modifiers::NONE
+    };
+    harness.key_press_modifiers(command_mods, egui::Key::F);
+    harness.run();
+    harness.event(egui::Event::Text("foo".into()));
+    harness.run();
+    let inputs: Vec<_> = harness
+        .get_all_by_role(egui::accesskit::Role::TextInput)
+        .collect();
+    assert!(inputs.len() >= 2);
+    inputs[1].click();
+    harness.run();
+    harness.event(egui::Event::Text("bar".into()));
+    harness.run();
+    // No Next/Previous was clicked: current is None, Replace picks the first match.
+    harness.get_by_label("Replace").click();
+    harness.run();
+    assert_eq!(
+        harness.state().editor().region_text_source(text_id),
+        Some("bar foo")
+    );
+    harness.key_press_modifiers(command_mods, egui::Key::Z);
+    harness.run();
+    assert_eq!(
+        harness.state().editor().region_text_source(text_id),
+        Some("foo foo")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_rich_text_remaps_embedded_math_ids() {
+    let dir = temp_dir("duplicate-rich");
+    let mut worksheet = Worksheet::new("Duplicate rich text");
+    let document = RichTextDocument::new(vec![Paragraph::new(
+        ParagraphStyle::default(),
+        vec![
+            InlineNode::plain_run("value "),
+            InlineNode::embedded_math(5, parse("2 + 3")),
+        ],
+    )]);
+    let rich_id = worksheet.add(
+        Position { x: 72.0, y: 72.0 },
+        mathcrab_document::RegionKind::RichText(document),
+    );
+    let path = dir.join("duplicate.mcrab");
+    fs::write(&path, to_mcrab_string(&worksheet).unwrap()).unwrap();
+    let app = MathcrabApp::with_paths(
+        StartupOptions { open: Some(path) },
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    let mut harness = build_harness(app);
+    harness.state_mut().select_region(rich_id);
+    let new_id = harness
+        .state_mut()
+        .duplicate_selected_region()
+        .expect("duplicated region");
+    harness.run();
+    let original = harness
+        .state()
+        .editor()
+        .region_rich_text_document(rich_id)
+        .expect("original live rich document");
+    let copy = harness
+        .state()
+        .editor()
+        .region_rich_text_document(new_id)
+        .expect("duplicate live rich document");
+    let original_embedded = original.embedded_math().next().unwrap().id;
+    let copy_embedded = copy.embedded_math().next().unwrap().id;
+    assert_ne!(original_embedded, copy_embedded);
+    assert_eq!(original.embedded_math().count(), 1);
+    assert_eq!(copy.embedded_math().count(), 1);
+    // Both regions evaluate their own embedded math live.
+    for (region_id, embedded_id) in [(rich_id, original_embedded), (new_id, copy_embedded)] {
+        let RegionDisplayKind::RichText {
+            document, outcomes, ..
+        } = rich_display(&harness, region_id)
+        else {
+            panic!("rich text display");
+        };
+        assert!(document.embedded_math().any(|item| item.id == embedded_id));
+        assert_eq!(
+            outcomes.get(&embedded_id),
+            Some(&Some(EvalOutcome::Value("5".into())))
+        );
+    }
+    // Adding another region after duplicate must allocate an id that does not
+    // collide with either region's inline embedded math id on save.
+    let extra = harness
+        .state_mut()
+        .create_region(RegionTool::Math, 0, Position { x: 72.0, y: 200.0 })
+        .expect("extra region");
+    assert_ne!(extra, original_embedded);
+    assert_ne!(extra, copy_embedded);
+    assert!(harness.state_mut().save_to_path(dir.join("saved.mcrab")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rich_text_typing_undo_and_redo_round_trip() {
+    let dir = temp_dir("typing-undo");
+    let app = app_with_paths(&dir);
+    let mut harness = build_harness(app);
+    let rich_id = harness
+        .state_mut()
+        .create_region(RegionTool::RichText, 0, Position { x: 72.0, y: 72.0 })
+        .expect("rich text region");
+    harness.run();
+    harness.event(egui::Event::Text("abc".into()));
+    harness.run();
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    assert_eq!(document.plain_text(), "abc");
+    let command_mods = egui::Modifiers {
+        ctrl: true,
+        ..egui::Modifiers::NONE
+    };
+    harness.key_press_modifiers(command_mods, egui::Key::Z);
+    harness.run();
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    assert_eq!(document.plain_text(), "");
+    harness.key_press_modifiers(command_mods, egui::Key::Y);
+    harness.run();
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    assert_eq!(document.plain_text(), "abc");
+    let _ = fs::remove_dir_all(&dir);
 }

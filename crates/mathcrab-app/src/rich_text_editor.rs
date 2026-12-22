@@ -644,6 +644,16 @@ pub struct RichTextSegment {
 }
 
 impl RichTextSegment {
+    /// Width occupied by this segment including justification spacing after
+    /// its whitespace clusters.
+    pub fn visual_width(&self) -> f32 {
+        let spaces = self
+            .boundaries
+            .last()
+            .map_or(0, |boundary| boundary.spaces_before);
+        self.width + self.extra_space.max(0.0) * spaces as f32
+    }
+
     /// X coordinate for a paragraph flat offset within or at the edge of this
     /// segment.
     pub fn x_at(&self, flat_offset: usize) -> Option<f32> {
@@ -705,7 +715,7 @@ impl RichTextSegment {
             return Vec::new();
         }
         if self.extra_space.abs() <= f32::EPSILON || self.boundaries.len() < 2 {
-            return vec![(self.x, text.as_str())];
+            return vec![(0.0, text.as_str())];
         }
         let mut chunks = Vec::new();
         let last = self.boundaries.len() - 1;
@@ -726,14 +736,14 @@ impl RichTextSegment {
                 && text.is_char_boundary(local_end)
             {
                 chunks.push((
-                    self.x + start.rel_x + spaces as f32 * self.extra_space,
+                    start.rel_x + spaces as f32 * self.extra_space,
                     &text[local_start..local_end],
                 ));
             }
             index = end_index;
         }
         if chunks.is_empty() {
-            vec![(self.x, text.as_str())]
+            vec![(0.0, text.as_str())]
         } else {
             chunks
         }
@@ -1156,6 +1166,121 @@ struct RichTextSnapshot {
     document: RichTextDocument,
     selection: RichTextSelection,
     typing_style: TextRunStyle,
+}
+
+/// Replace a plain-text range completely inside one hyperlink inline while
+/// preserving the hyperlink URL and the style at the replacement start.
+fn replace_within_hyperlink(
+    paragraph: &mut Paragraph,
+    start: usize,
+    end: usize,
+    replacement: &str,
+    fallback_style: &TextRunStyle,
+) -> bool {
+    if start >= end {
+        return false;
+    }
+    let mut running = 0usize;
+    let mut target_index = None;
+    let mut local_start = 0usize;
+    let mut local_end = 0usize;
+    for (index, inline) in paragraph.inlines.iter().enumerate() {
+        let len = inline_flat_len(inline);
+        let inline_start = running;
+        let inline_end = running + len;
+        running = inline_end;
+        if let InlineNode::Hyperlink { .. } = inline
+            && inline_start <= start
+            && end <= inline_end
+        {
+            target_index = Some(index);
+            local_start = start - inline_start;
+            local_end = end - inline_start;
+            break;
+        }
+    }
+    let Some(index) = target_index else {
+        return false;
+    };
+    {
+        let InlineNode::Hyperlink { runs, .. } = &mut paragraph.inlines[index] else {
+            return false;
+        };
+        let flat: String = runs.iter().map(|run| run.text.as_str()).collect();
+        if !flat.is_char_boundary(local_start) || !flat.is_char_boundary(local_end) {
+            return false;
+        }
+        let style = {
+            let mut consumed = 0usize;
+            let mut chosen = None;
+            for run in runs.iter() {
+                let run_end = consumed + run.text.len();
+                if local_start >= consumed && local_start < run_end {
+                    chosen = Some(run.style.clone());
+                    break;
+                }
+                if local_start == run_end && !run.text.is_empty() {
+                    chosen = Some(run.style.clone());
+                }
+                consumed = run_end;
+            }
+            chosen.unwrap_or_else(|| fallback_style.clone())
+        };
+        let mut next_runs: Vec<TextRun> = Vec::new();
+        let mut consumed = 0usize;
+        let mut inserted = false;
+        for run in runs.drain(..) {
+            let run_start = consumed;
+            let run_end = consumed + run.text.len();
+            consumed = run_end;
+            if run_end <= local_start {
+                next_runs.push(run);
+                continue;
+            }
+            if run_start >= local_end {
+                if !inserted {
+                    if !replacement.is_empty() {
+                        next_runs.push(TextRun::new(replacement.to_string(), style.clone()));
+                    }
+                    inserted = true;
+                }
+                next_runs.push(run);
+                continue;
+            }
+            let left_end = snap_grapheme_boundary(
+                &run.text,
+                local_start.saturating_sub(run_start).min(run.text.len()),
+            );
+            let right_start = snap_grapheme_boundary(
+                &run.text,
+                local_end.saturating_sub(run_start).min(run.text.len()),
+            );
+            if left_end > 0 {
+                next_runs.push(TextRun::new(
+                    run.text[..left_end].to_string(),
+                    run.style.clone(),
+                ));
+            }
+            if !inserted {
+                if !replacement.is_empty() {
+                    next_runs.push(TextRun::new(replacement.to_string(), style.clone()));
+                }
+                inserted = true;
+            }
+            if right_start < run.text.len() {
+                next_runs.push(TextRun::new(
+                    run.text[right_start..].to_string(),
+                    run.style.clone(),
+                ));
+            }
+        }
+        if !inserted && !replacement.is_empty() {
+            next_runs.push(TextRun::new(replacement.to_string(), style));
+        }
+        *runs = merge_runs(&next_runs);
+    }
+    merge_adjacent_runs(paragraph);
+    true
 }
 
 /// Pure rich text editor for one `RichTextDocument`.
@@ -1648,13 +1773,13 @@ impl RichTextEditor {
             let start = running;
             let end = running + len;
             if start < offset && offset < end {
-                let local = offset - start;
+                let inline_offset = offset - start;
                 match &mut paragraph.inlines[index] {
                     InlineNode::Run {
                         text: run_text,
                         style: run_style,
                     } => {
-                        let split = snap_grapheme_boundary(run_text, local);
+                        let split = snap_grapheme_boundary(run_text, inline_offset);
                         if *run_style == *style {
                             run_text.insert_str(split, text);
                             return;
@@ -1679,11 +1804,11 @@ impl RichTextEditor {
                         let mut new_runs = Vec::new();
                         for mut run in runs.drain(..) {
                             let run_end = run_start + run.text.len();
-                            if !inserted && offset >= run_start && offset <= run_end {
-                                let local = (offset - run_start).min(run.text.len());
-                                let local = snap_grapheme_boundary(&run.text, local);
-                                let right = run.text[local..].to_string();
-                                run.text.truncate(local);
+                            if !inserted && inline_offset >= run_start && inline_offset <= run_end {
+                                let run_local = (inline_offset - run_start).min(run.text.len());
+                                let run_local = snap_grapheme_boundary(&run.text, run_local);
+                                let right = run.text[run_local..].to_string();
+                                run.text.truncate(run_local);
                                 if !run.text.is_empty() {
                                     new_runs.push(run.clone());
                                 }
@@ -2654,6 +2779,34 @@ impl RichTextEditor {
         true
     }
 
+    /// Selected text inside the active embedded math source editor.
+    pub fn embedded_selected_source(&self) -> Option<String> {
+        let edit = self.embedded_edit.as_ref()?;
+        let selection = edit.selection.clamped(&edit.source);
+        if selection.is_empty() {
+            return None;
+        }
+        let start = selection.start().min(edit.source.len());
+        let end = selection.end().min(edit.source.len());
+        if !edit.source.is_char_boundary(start) || !edit.source.is_char_boundary(end) {
+            return None;
+        }
+        Some(edit.source[start..end].to_string())
+    }
+
+    /// Cut the selected text from the active embedded math source editor.
+    pub fn cut_embedded_selection(&mut self) -> Option<String> {
+        let copied = self.embedded_selected_source()?;
+        let edit = self.embedded_edit.as_mut()?;
+        let selection = edit.selection.clamped(&edit.source);
+        let start = selection.start().min(edit.source.len());
+        let end = selection.end().min(edit.source.len());
+        edit.source.replace_range(start..end, "");
+        edit.selection = Selection::caret(start);
+        self.update_embedded_source();
+        Some(copied)
+    }
+
     /// Set the caret in the active embedded math editor.
     pub fn set_embedded_edit_caret(&mut self, offset: usize) -> bool {
         let Some(edit) = self.embedded_edit.as_mut() else {
@@ -2974,6 +3127,22 @@ impl RichTextEditor {
             return false;
         }
         let before = self.document.clone();
+        if start.paragraph == end.paragraph
+            && !replacement.contains('\n')
+            && let Some(paragraph) = self.document.paragraphs.get_mut(start.paragraph)
+            && replace_within_hyperlink(
+                paragraph,
+                start.offset,
+                end.offset,
+                replacement,
+                &self.typing_style,
+            )
+        {
+            let caret = RichTextPosition::new(start.paragraph, start.offset + replacement.len());
+            self.selection = self.clamp_selection(RichTextSelection::caret(caret));
+            self.sync_typing_style_from_caret();
+            return self.commit_document(before, false);
+        }
         let style = self
             .document
             .paragraphs
@@ -3622,7 +3791,7 @@ impl RichTextLayout {
         if let Some(last) = line.segments.last()
             && offset > last.flat_end
         {
-            return last.x + last.width;
+            return last.x + last.visual_width();
         }
         line.text_x
     }
@@ -3743,7 +3912,7 @@ impl RichTextLayout {
                     let line_end_x = line
                         .segments
                         .last()
-                        .map_or(line.text_x, |segment| segment.x + segment.width);
+                        .map_or(line.text_x, |segment| segment.x + segment.visual_width());
                     x2 = x2.max(line_end_x);
                 }
                 let width = (x2 - x1).max(1.0);
@@ -4448,5 +4617,187 @@ mod tests {
         editor.undo();
         assert_eq!(editor.document().plain_text(), "red red");
         assert_eq!(editor.current_format().font_size, None);
+    }
+
+    #[test]
+    fn justified_chunks_are_segment_relative_and_visual_width_includes_spaces() {
+        let bold = TextRunStyle {
+            bold: true,
+            ..TextRunStyle::default()
+        };
+        let document = RichTextDocument::new(vec![
+            Paragraph::new(
+                ParagraphStyle {
+                    alignment: TextAlignment::Justify,
+                    ..ParagraphStyle::default()
+                },
+                vec![
+                    InlineNode::run("aa bb", bold),
+                    InlineNode::plain_run(" cc dd"),
+                ],
+            ),
+            Paragraph::new(
+                ParagraphStyle::default(),
+                vec![InlineNode::plain_run("tail")],
+            ),
+        ]);
+        let measurer = MockMeasurer;
+        let layout = layout_rich_text(
+            &document,
+            58.0,
+            12.0,
+            &measurer,
+            &RichTextLayoutOptions::default(),
+        );
+        let justified = layout
+            .lines
+            .iter()
+            .flat_map(|line| line.segments.iter())
+            .find(|segment| segment.extra_space > 0.0)
+            .expect("a justified segment");
+        assert!(justified.visual_width() > justified.width);
+        let bold = matches!(
+            &justified.kind,
+            RichTextSegmentKind::Text { style, .. } if style.bold
+        );
+        let chunks = justified.justified_chunks();
+        assert_eq!(chunks.len(), 2);
+        assert!(
+            chunks[0].0.abs() < 1e-4,
+            "first chunk must start at segment x"
+        );
+        let first_width = measurer.measure_text(
+            chunks[0].1,
+            &RunFont {
+                family: None,
+                size_pt: justified.font_size,
+                bold,
+                italic: false,
+            },
+        );
+        let gap = chunks[1].0 - (chunks[0].0 + first_width);
+        assert!(
+            (gap - justified.extra_space).abs() < 1e-3,
+            "justification gap {gap} should equal extra_space {}",
+            justified.extra_space
+        );
+    }
+
+    #[test]
+    fn replacement_inside_hyperlink_preserves_url_and_run_style() {
+        let mut document = RichTextDocument::new(vec![Paragraph::new(
+            ParagraphStyle::default(),
+            vec![
+                InlineNode::plain_run("see "),
+                InlineNode::hyperlink(
+                    "https://example.com",
+                    vec![TextRun::new(
+                        "docs here",
+                        TextRunStyle {
+                            bold: true,
+                            ..TextRunStyle::default()
+                        },
+                    )],
+                ),
+                InlineNode::plain_run(" now"),
+            ],
+        )]);
+        let mut editor = RichTextEditor::new(std::mem::take(&mut document));
+        assert!(editor.replace_range(
+            RichTextPosition::new(0, 4),
+            RichTextPosition::new(0, 8),
+            "site"
+        ));
+        let paragraph = editor.document().paragraphs[0].clone();
+        assert_eq!(paragraph.plain_text(), "see site here now");
+        let InlineNode::Hyperlink { url, runs } = &paragraph.inlines[1] else {
+            panic!("hyperlink must be preserved: {:?}", paragraph.inlines);
+        };
+        assert_eq!(url, "https://example.com");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "site here");
+        assert!(runs[0].style.bold);
+
+        // Removing the entire link text drops the empty hyperlink container.
+        assert!(editor.replace_range(
+            RichTextPosition::new(0, 4),
+            RichTextPosition::new(0, 13),
+            ""
+        ));
+        let paragraph = editor.document().paragraphs[0].clone();
+        assert_eq!(paragraph.plain_text(), "see  now");
+        assert!(
+            paragraph
+                .inlines
+                .iter()
+                .all(|inline| !matches!(inline, InlineNode::Hyperlink { .. }))
+        );
+    }
+
+    #[test]
+    fn typing_inside_hyperlink_inserts_at_link_local_caret() {
+        let mut editor = RichTextEditor::new(RichTextDocument::new(vec![Paragraph::new(
+            ParagraphStyle::default(),
+            vec![
+                InlineNode::plain_run("see "),
+                InlineNode::hyperlink(
+                    "https://example.com",
+                    vec![TextRun::new(
+                        "abc",
+                        TextRunStyle {
+                            bold: true,
+                            ..TextRunStyle::default()
+                        },
+                    )],
+                ),
+                InlineNode::plain_run(" now"),
+            ],
+        )]));
+        // Insert after "ab" inside the hyperlink (flat offset 4 + 2 = 6).
+        editor.set_caret(RichTextPosition::new(0, 6));
+        assert!(editor.insert_text("X"));
+        let paragraph = editor.document().paragraphs[0].clone();
+        assert_eq!(paragraph.plain_text(), "see abXc now");
+        let InlineNode::Hyperlink { url, runs } = &paragraph.inlines[1] else {
+            panic!("hyperlink expected: {:?}", paragraph.inlines);
+        };
+        assert_eq!(url, "https://example.com");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "abXc");
+        assert!(runs[0].style.bold);
+        // A different typing style splits the hyperlink run in place.
+        editor.set_caret(RichTextPosition::new(0, 6));
+        editor.toggle_italic();
+        assert!(editor.insert_text("Y"));
+        let paragraph = editor.document().paragraphs[0].clone();
+        assert_eq!(paragraph.plain_text(), "see abYXc now");
+        let InlineNode::Hyperlink { runs, .. } = &paragraph.inlines[1] else {
+            panic!("hyperlink expected: {:?}", paragraph.inlines);
+        };
+        assert_eq!(
+            runs.iter()
+                .map(|run| (run.text.as_str(), run.style.italic))
+                .collect::<Vec<_>>(),
+            vec![("ab", false), ("Y", true), ("Xc", false)]
+        );
+    }
+
+    #[test]
+    fn embedded_math_source_copy_and_cut_preserve_document_state() {
+        let mut editor = RichTextEditor::new(RichTextDocument::from_plain_text("value "));
+        assert!(editor.insert_embedded_math(5, parse("2 + 2")));
+        assert!(editor.enter_embedded_math_edit(5, "2 + 2", true));
+        assert_eq!(editor.embedded_selected_source().as_deref(), Some("2 + 2"));
+        assert_eq!(editor.cut_embedded_selection().as_deref(), Some("2 + 2"));
+        assert_eq!(editor.embedded_edit().unwrap().source, "");
+        assert_eq!(
+            editor.document().embedded_math().next().unwrap().statement,
+            &parse("2 + 2")
+        );
+        assert!(editor.insert_embedded_edit_text("3 * 3"));
+        assert_eq!(
+            editor.document().embedded_math().next().unwrap().statement,
+            &parse("3 * 3")
+        );
     }
 }

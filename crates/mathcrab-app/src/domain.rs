@@ -1038,7 +1038,10 @@ fn evaluate_solve_blocks(
                 }
             }
             RegionKind::RichText(document) => {
-                for embedded in document.embedded_math() {
+                let live = editor
+                    .and_then(|editor| editor.region_rich_text_document(region.id))
+                    .unwrap_or(document);
+                for embedded in live.embedded_math() {
                     let _ = env.exec(embedded.statement);
                 }
             }

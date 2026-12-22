@@ -268,7 +268,7 @@ fn find_spans(haystack: &str, needle: &str, match_case: bool) -> Vec<(usize, usi
 }
 
 fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric()
+    ch.is_alphanumeric() || ch == '_'
 }
 
 fn is_whole_word(haystack: &str, start: usize, end: usize) -> bool {
