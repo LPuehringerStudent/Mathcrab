@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use mathcrab_core::Statement;
+use mathcrab_core::{BinOp, Expr, Statement, lookup_unit_info};
 use mathcrab_plot::{AxisSpec, Plot, PlotKind};
 
 pub mod mcdx;
@@ -464,6 +464,394 @@ pub struct IncludeWorksheet {
     pub path: String,
 }
 
+/// Maximum number of named rows in a ComboBox or options in a RadioButton.
+pub const MAX_CONTROL_ROWS: usize = 512;
+
+/// Maximum UTF-8 byte length of a control variable label.
+pub const MAX_CONTROL_LABEL_LEN: usize = 256;
+
+/// Maximum UTF-8 byte length of a TextBox value string.
+pub const MAX_CONTROL_TEXT_LEN: usize = 1024;
+
+/// Orientation of a Slider control region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SliderOrientation {
+    /// Horizontal slider (default).
+    #[default]
+    Horizontal,
+    /// Vertical slider.
+    Vertical,
+}
+
+impl SliderOrientation {
+    /// Canonical `.mcrab` token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+
+    /// Parse a canonical orientation token.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "horizontal" => Some(Self::Horizontal),
+            "vertical" => Some(Self::Vertical),
+            _ => None,
+        }
+    }
+}
+
+/// One named row of a ComboBox control (label plus numeric value and unit).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComboRow {
+    /// Display label shown in the dropdown.
+    pub label: String,
+    /// Numeric value bound to the worksheet variable when selected.
+    pub value: f64,
+    /// Optional engineering unit multiplied onto the numeric value.
+    pub unit: Option<String>,
+}
+
+impl ComboRow {
+    /// Construct a named row with an optional unit.
+    pub fn new(label: impl Into<String>, value: f64, unit: Option<&str>) -> Self {
+        Self {
+            label: label.into(),
+            value,
+            unit: unit
+                .map(str::trim)
+                .filter(|unit| !unit.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// One radio option in a RadioButton group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadioOption {
+    /// Display label shown beside the radio button.
+    pub label: String,
+    /// Numeric value bound to the worksheet variable when selected.
+    pub value: f64,
+    /// Optional engineering unit multiplied onto the numeric value.
+    pub unit: Option<String>,
+}
+
+impl RadioOption {
+    /// Construct a labelled option with an optional unit.
+    pub fn new(label: impl Into<String>, value: f64, unit: Option<&str>) -> Self {
+        Self {
+            label: label.into(),
+            value,
+            unit: unit
+                .map(str::trim)
+                .filter(|unit| !unit.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// Interactive input-control payload bound to a worksheet variable.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum ControlKind {
+    /// Numeric slider with bounds, step, orientation, and optional unit.
+    Slider {
+        /// Minimum bound.
+        min: f64,
+        /// Maximum bound.
+        max: f64,
+        /// Snap/step increment (greater than zero).
+        step: f64,
+        /// Horizontal or vertical presentation.
+        orientation: SliderOrientation,
+        /// Current value.
+        value: f64,
+        /// Optional engineering unit symbol.
+        unit: Option<String>,
+    },
+    /// Boolean checkbox (true/false or 1/0).
+    CheckBox {
+        /// Current checked state.
+        checked: bool,
+        /// Bind as numeric `1`/`0` instead of boolean `true`/`false`.
+        as_number: bool,
+    },
+    /// Named dropdown with numeric values and optional units.
+    ComboBox {
+        /// Named rows offered by the dropdown.
+        rows: Vec<ComboRow>,
+        /// Currently selected row index.
+        selected: usize,
+    },
+    /// Numeric text input bound to a worksheet variable.
+    TextBox {
+        /// Text currently shown in the input field.
+        text: String,
+        /// Optional engineering unit symbol.
+        unit: Option<String>,
+    },
+    /// Mutually exclusive radio-button group.
+    RadioButton {
+        /// Selectable options.
+        options: Vec<RadioOption>,
+        /// Currently selected option index.
+        selected: usize,
+    },
+}
+
+/// Interactive worksheet input control bound to a worksheet variable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControlRegion {
+    /// Worksheet variable defined by this control (valid identifier).
+    pub variable: String,
+    /// Human-readable control label.
+    pub label: String,
+    /// Control presentation and current value.
+    pub kind: ControlKind,
+}
+
+impl ControlRegion {
+    /// Canonical control kind token (`slider`, `checkbox`, `combobox`,
+    /// `textbox`, or `radiobutton`).
+    pub fn control_kind_name(&self) -> &'static str {
+        match self.kind {
+            ControlKind::Slider { .. } => "slider",
+            ControlKind::CheckBox { .. } => "checkbox",
+            ControlKind::ComboBox { .. } => "combobox",
+            ControlKind::TextBox { .. } => "textbox",
+            ControlKind::RadioButton { .. } => "radiobutton",
+        }
+    }
+
+    /// Short readout of the currently selected label/value for display.
+    pub fn value_readout(&self) -> String {
+        match &self.kind {
+            ControlKind::Slider {
+                value,
+                min,
+                max,
+                unit,
+                ..
+            } => {
+                let clamped = value.clamp(*min, *max);
+                format_with_unit(clamped, unit.as_deref())
+            }
+            ControlKind::CheckBox { checked, as_number } => {
+                if *as_number {
+                    if *checked { "1" } else { "0" }.to_string()
+                } else if *checked {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+            ControlKind::ComboBox { rows, selected } => rows
+                .get(*selected)
+                .map_or_else(|| "(none)".to_string(), |row| row.label.clone()),
+            ControlKind::TextBox { text, .. } => text.clone(),
+            ControlKind::RadioButton { options, selected } => options
+                .get(*selected)
+                .map_or_else(|| "(none)".to_string(), |option| option.label.clone()),
+        }
+    }
+
+    /// Build the worksheet definition source and AST that binds this control's
+    /// variable when evaluated in reading order.
+    ///
+    /// Returns a diagnostic when the control carries an invalid unit, a
+    /// non-finite value, an out-of-range selection, or unparseable TextBox
+    /// text.
+    pub fn definition_statement(&self) -> Result<(String, Statement), String> {
+        let (expr, value_text) = match &self.kind {
+            ControlKind::Slider {
+                min,
+                max,
+                value,
+                unit,
+                ..
+            } => {
+                if !min.is_finite() || !max.is_finite() || min >= max {
+                    return Err("slider bounds must be finite with min < max".into());
+                }
+                if !value.is_finite() {
+                    return Err("slider value must be finite".into());
+                }
+                numeric_expr(value.clamp(*min, *max), unit.as_deref())?
+            }
+            ControlKind::CheckBox { checked, as_number } => {
+                if *as_number {
+                    (
+                        Expr::Number(if *checked { 1.0 } else { 0.0 }),
+                        if *checked { "1" } else { "0" }.to_string(),
+                    )
+                } else {
+                    (
+                        Expr::Bool(*checked),
+                        if *checked { "true" } else { "false" }.to_string(),
+                    )
+                }
+            }
+            ControlKind::ComboBox { rows, selected } => {
+                let row = rows
+                    .get(*selected)
+                    .ok_or_else(|| "combobox selection is out of range".to_string())?;
+                numeric_expr(row.value, row.unit.as_deref())?
+            }
+            ControlKind::TextBox { text, unit } => {
+                let trimmed = text.trim();
+                let value: f64 = trimmed
+                    .parse()
+                    .map_err(|_| format!("text box value {trimmed:?} is not a number"))?;
+                if !value.is_finite() {
+                    return Err("text box value must be finite".into());
+                }
+                numeric_expr(value, unit.as_deref())?
+            }
+            ControlKind::RadioButton { options, selected } => {
+                let option = options
+                    .get(*selected)
+                    .ok_or_else(|| "radio button selection is out of range".to_string())?;
+                numeric_expr(option.value, option.unit.as_deref())?
+            }
+        };
+        let source = format!("{} := {value_text}", self.variable);
+        Ok((
+            source,
+            Statement::Define {
+                name: self.variable.clone(),
+                expr,
+            },
+        ))
+    }
+}
+
+/// Validate a control unit specification such as `kN`, `MPa`, `cm^2`, or
+/// `N/mm^2`.
+///
+/// Every base symbol must resolve through [`lookup_unit_info`]; integer
+/// exponents use `^` and products/quotients use `*`/`·` and `/`. Returns the
+/// unchanged trimmed specification on success.
+pub fn validate_control_unit_symbol(spec: &str) -> Result<String, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("unit symbol must not be empty".into());
+    }
+    if trimmed.len() > 64 || trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("invalid unit symbol {spec:?}"));
+    }
+    let _ = unit_spec_expr(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+fn unit_spec_expr(spec: &str) -> Result<Expr, String> {
+    let mut numerator: Vec<Expr> = Vec::new();
+    let mut denominator: Vec<Expr> = Vec::new();
+    let mut in_denominator = false;
+    for (index, part) in spec.split('/').enumerate() {
+        if index > 0 {
+            if in_denominator {
+                return Err(format!("invalid unit symbol {spec:?}: repeated '/'"));
+            }
+            in_denominator = true;
+        }
+        if part.is_empty() {
+            return Err(format!("invalid unit symbol {spec:?}"));
+        }
+        for factor in part.split(['*', '·']) {
+            let expr = unit_factor_expr(factor, spec)?;
+            if in_denominator {
+                denominator.push(expr);
+            } else {
+                numerator.push(expr);
+            }
+        }
+    }
+    let mut terms = numerator.into_iter();
+    let mut expr = terms
+        .next()
+        .ok_or_else(|| format!("invalid unit symbol {spec:?}"))?;
+    for term in terms {
+        expr = Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(expr),
+            rhs: Box::new(term),
+        };
+    }
+    for term in denominator {
+        expr = Expr::Binary {
+            op: BinOp::Div,
+            lhs: Box::new(expr),
+            rhs: Box::new(term),
+        };
+    }
+    Ok(expr)
+}
+
+fn unit_factor_expr(factor: &str, spec: &str) -> Result<Expr, String> {
+    if factor.is_empty() {
+        return Err(format!("invalid unit symbol {spec:?}"));
+    }
+    let (symbol, exponent) = match factor.split_once('^') {
+        Some((symbol, raw)) => {
+            let exponent: i32 = raw
+                .parse()
+                .map_err(|_| format!("invalid unit exponent in {spec:?}"))?;
+            if exponent == 0 || !(-6..=6).contains(&exponent) {
+                return Err(format!("unit exponent out of range in {spec:?}"));
+            }
+            (symbol, Some(exponent))
+        }
+        None => (factor, None),
+    };
+    if lookup_unit_info(symbol).is_none() {
+        return Err(format!("unknown unit symbol {symbol:?}"));
+    }
+    let base = Expr::Ident(symbol.to_string());
+    match exponent {
+        Some(exponent) => Ok(Expr::Binary {
+            op: BinOp::Pow,
+            lhs: Box::new(base),
+            rhs: Box::new(Expr::Number(f64::from(exponent))),
+        }),
+        None => Ok(base),
+    }
+}
+
+fn numeric_expr(value: f64, unit: Option<&str>) -> Result<(Expr, String), String> {
+    if !value.is_finite() {
+        return Err("numeric value must be finite".into());
+    }
+    let value = if value == 0.0 { 0.0 } else { value };
+    let number = Expr::Number(value);
+    match unit.map(str::trim).filter(|unit| !unit.is_empty()) {
+        Some(symbol) => {
+            let unit_expr = unit_spec_expr(symbol)?;
+            let expr = Expr::Binary {
+                op: BinOp::Mul,
+                lhs: Box::new(number),
+                rhs: Box::new(unit_expr),
+            };
+            Ok((expr, format_with_unit(value, Some(symbol))))
+        }
+        None => Ok((number, format_with_unit(value, None))),
+    }
+}
+
+fn format_with_unit(value: f64, unit: Option<&str>) -> String {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    let number = if (normalized - normalized.round()).abs() < 1e-12 {
+        format!("{}", normalized.round() as i64)
+    } else {
+        format!("{normalized}")
+    };
+    match unit.map(str::trim).filter(|unit| !unit.is_empty()) {
+        Some(symbol) => format!("{number} {symbol}"),
+        None => number,
+    }
+}
+
 /// Free-form provenance/annotation map preserved by `.mcrab` save/load.
 ///
 /// Values are any valid JSON value; keys are sorted in canonical output.
@@ -615,6 +1003,9 @@ pub enum RegionKind {
     SolveBlock(SolveBlock),
     /// Include another `.mcrab` worksheet at this point in reading order.
     Include(IncludeWorksheet),
+    /// Interactive input control (slider, checkbox, combo box, text box,
+    /// radio group) binding a worksheet variable.
+    Control(ControlRegion),
     /// Interactive 2D XY or polar plot region.
     Plot(PlotRegion),
 }

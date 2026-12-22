@@ -20,11 +20,13 @@ use std::path::Path;
 
 use mathcrab_core::{BinOp, CompareOp, Expr, Statement, is_valid_identifier, lookup_unit_info};
 use mathcrab_document::{
-    Area, ImageContent, ImageFormat, ImageSource, Position, Region, RegionKind, Size, SolveBlock,
-    SolveBlockChild, SolveBlockRole, TableColumn, TableData, Worksheet,
+    Area, ControlRegion, ImageContent, ImageFormat, ImageSource, Position, Region, RegionKind,
+    Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData, Worksheet,
 };
 
+use crate::controls::{control_accessible_label, control_definition, control_size};
 use crate::domain::{PageLayout, Size as DisplaySize};
+use crate::include_sheets::{self, IncludeStatus};
 use crate::page_setup::Margins;
 use crate::render_bridge::Rect;
 use crate::solve_block_ui::{SolveBlockEvaluation, SolveBlockSections, collect_sections};
@@ -225,10 +227,19 @@ pub enum DocumentRegionKind {
     },
     /// Forced page break marker.
     PageBreak,
-    /// Included worksheet placeholder.
+    /// Included worksheet placeholder with resolved status/warnings.
     Include {
         /// Relative path of the included worksheet.
         path: String,
+        /// Resolved include status and definitions count.
+        status: IncludeStatus,
+    },
+    /// Interactive input control bound to a worksheet variable.
+    Control {
+        /// Control payload and current value.
+        control: ControlRegion,
+        /// Evaluation diagnostic (for example invalid TextBox text/unit).
+        error: Option<String>,
     },
 }
 
@@ -305,8 +316,23 @@ impl DocumentRegionDisplay {
                 label
             }
             DocumentRegionKind::PageBreak => format!("Page break region {}", self.id),
-            DocumentRegionKind::Include { path } => {
-                format!("Included worksheet {}: {path}", self.id)
+            DocumentRegionKind::Include { path, status } => {
+                format!(
+                    "Included worksheet {}: {path} ({})",
+                    self.id,
+                    status.summary()
+                )
+            }
+            DocumentRegionKind::Control { control, error } => {
+                let mut label = format!(
+                    "Input control {}: {}",
+                    self.id,
+                    control_accessible_label(control)
+                );
+                if let Some(error) = error {
+                    label.push_str(&format!(" [error: {error}]"));
+                }
+                label
             }
         }
     }
@@ -515,14 +541,36 @@ pub fn compute_layout(
                             page: page_index,
                             pos: visual_pos,
                             bounds: DisplaySize {
-                                width: 300.0,
-                                height: 24.0,
+                                width: 380.0,
+                                height: 38.0,
                             },
                             hidden: false,
                             depth: 0,
                         },
                     );
                     let _ = include;
+                }
+                RegionKind::Control(control) => {
+                    let (width, height) = control_size(control);
+                    let bounds = worksheet
+                        .region_size(region.id)
+                        .map(|size| DisplaySize {
+                            width: size.width.max(40.0),
+                            height: size.height.max(20.0),
+                        })
+                        .unwrap_or(DisplaySize { width, height });
+                    layout.placements.insert(
+                        region.id,
+                        RegionPlacement {
+                            id: region.id,
+                            parent: None,
+                            page: page_index,
+                            pos: visual_pos,
+                            bounds,
+                            hidden: false,
+                            depth: 0,
+                        },
+                    );
                 }
                 RegionKind::Math(_)
                 | RegionKind::Text(_)
@@ -722,12 +770,26 @@ fn layout_area_children(
                     page,
                     pos: visual_pos,
                     bounds: DisplaySize {
-                        width: 300.0,
-                        height: 24.0,
+                        width: 380.0,
+                        height: 38.0,
                     },
                     hidden,
                     depth,
                 });
+                *max_bottom = max_bottom.max(local_pos.y + 38.0);
+            }
+            RegionKind::Control(control) => {
+                let (width, height) = control_size(control);
+                placements.push(RegionPlacement {
+                    id: child.id,
+                    parent: Some(parent_id),
+                    page,
+                    pos: visual_pos,
+                    bounds: DisplaySize { width, height },
+                    hidden,
+                    depth,
+                });
+                *max_bottom = max_bottom.max(local_pos.y + height);
             }
             RegionKind::Math(_)
             | RegionKind::Text(_)
@@ -872,11 +934,31 @@ pub fn build_document_region_displays(
     solve_results: &BTreeMap<u64, Result<SolveBlockEvaluation, String>>,
     error_ids: &BTreeSet<u64>,
 ) -> Vec<DocumentRegionDisplay> {
+    let statuses = include_sheets::include_statuses(worksheet, None);
+    build_document_region_displays_with_statuses(
+        worksheet,
+        layout,
+        solve_results,
+        error_ids,
+        &statuses,
+    )
+}
+
+/// Build display records for all non-math/text document regions including
+/// resolved Include Worksheet statuses.
+pub fn build_document_region_displays_with_statuses(
+    worksheet: &Worksheet,
+    layout: &DocumentLayout,
+    solve_results: &BTreeMap<u64, Result<SolveBlockEvaluation, String>>,
+    error_ids: &BTreeSet<u64>,
+    include_statuses: &BTreeMap<u64, IncludeStatus>,
+) -> Vec<DocumentRegionDisplay> {
     fn visit(
         regions: &[Region],
         layout: &DocumentLayout,
         solve_results: &BTreeMap<u64, Result<SolveBlockEvaluation, String>>,
         error_ids: &BTreeSet<u64>,
+        include_statuses: &BTreeMap<u64, IncludeStatus>,
         displays: &mut Vec<DocumentRegionDisplay>,
     ) {
         for region in regions {
@@ -913,6 +995,14 @@ pub fn build_document_region_displays(
                 RegionKind::PageBreak => DocumentRegionKind::PageBreak,
                 RegionKind::Include(include) => DocumentRegionKind::Include {
                     path: include.path.clone(),
+                    status: include_statuses
+                        .get(&region.id)
+                        .cloned()
+                        .unwrap_or(IncludeStatus::Disabled),
+                },
+                RegionKind::Control(control) => DocumentRegionKind::Control {
+                    control: control.clone(),
+                    error: control_definition(control).err(),
                 },
                 RegionKind::Math(_)
                 | RegionKind::Text(_)
@@ -927,7 +1017,14 @@ pub fn build_document_region_displays(
                 kind,
             });
             if let RegionKind::Area(area) = &region.kind {
-                visit(&area.children, layout, solve_results, error_ids, displays);
+                visit(
+                    &area.children,
+                    layout,
+                    solve_results,
+                    error_ids,
+                    include_statuses,
+                    displays,
+                );
             }
         }
     }
@@ -937,6 +1034,7 @@ pub fn build_document_region_displays(
         layout,
         solve_results,
         error_ids,
+        include_statuses,
         &mut displays,
     );
     displays
@@ -1114,6 +1212,42 @@ pub fn insert_page_break(worksheet: &mut Worksheet, page: usize, pos: Position) 
         },
     };
     let id = worksheet.add(pos, RegionKind::PageBreak);
+    if page > 0 {
+        worksheet.set_region_page(id, page);
+    }
+    Some(id)
+}
+
+/// Insert an Include Worksheet region on `page` at `pos`.
+///
+/// Requires a safe relative `.mcrab` path; absolute paths, traversal
+/// components, control characters, and other extensions are rejected.
+pub fn insert_include(
+    worksheet: &mut Worksheet,
+    page: usize,
+    pos: Position,
+    path: impl Into<String>,
+) -> Option<u64> {
+    if page >= worksheet.pages.len() {
+        return None;
+    }
+    let path = path.into();
+    if path.trim().is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+        || !path.to_ascii_lowercase().ends_with(".mcrab")
+        || path
+            .split(['/', '\\'])
+            .any(|part| part.is_empty() || part == "..")
+    {
+        return None;
+    }
+    let id = worksheet.add(
+        pos,
+        RegionKind::Include(mathcrab_document::IncludeWorksheet { path }),
+    );
     if page > 0 {
         worksheet.set_region_page(id, page);
     }

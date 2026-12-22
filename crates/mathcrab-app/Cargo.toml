@@ -21,6 +21,7 @@ path = "src/main.rs"
 [dependencies]
 mathcrab-core.workspace = true
 mathcrab-document.workspace = true
+mathcrab-io = { path = "../mathcrab-io" }
 mathcrab-parser.workspace = true
 mathcrab-plot = { path = "../mathcrab-plot" }
 mathcrab-render.workspace = true

@@ -80,8 +80,8 @@ use eframe::egui::{
 };
 use mathcrab_core::{CompareOp, FormatOptions, Statement, Value};
 use mathcrab_document::{
-    GridSize, HeaderFooterField, HeaderFooterItem, ImageContent, PageViewMode, PlotRegion,
-    RegionKind, Size as DocSize, TableData,
+    ControlKind, ControlRegion, GridSize, HeaderFooterField, HeaderFooterItem, ImageContent,
+    PageViewMode, PlotRegion, RegionKind, Size as DocSize, SliderOrientation, TableData,
 };
 use mathcrab_plot::{
     AxisScale, AxisStyle, Color as PlotColor, LineStyle as PlotLineStyle, MarkerSpec, PlotDrawOp,
@@ -94,6 +94,7 @@ use mathcrab_render::{
 
 use crate::branding::{self, SPLASH_PNG, SPLASH_TEXT_STRIP};
 use crate::calculation::{UnitSystemSetting, clamp_tolerance_ui, settings_summary};
+use crate::controls::{self, DataImportKind};
 use crate::document_history::{
     DocumentHistory, DocumentSnapshot, HistoryEntry, StructuralTransaction,
 };
@@ -116,6 +117,7 @@ use crate::export::{
     HeaderFooterExportContext, PageSelection, export_pdf_with_presentation,
     export_pdf_with_presentation_to_path,
 };
+use crate::functions_browser::{self, FunctionBrowser, FunctionBrowserGroup};
 use crate::icons::{Icon, IconRaster, rasterize};
 use crate::layout_map::MathGeometry;
 use crate::page_presentation::{
@@ -139,9 +141,10 @@ use crate::render_bridge::{
     DrawOp, Point, Rect as DocRect, layout_to_draw_ops, math_layout_to_draw_ops,
 };
 use crate::ribbon_model::{
-    GREEK_PALETTE, MAX_PRECISION, MIN_PRECISION, NumberFormatStyle, OPERATOR_PALETTE,
-    OperatorPaletteKind, PLOT_COLORS, PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES,
-    PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab, UNIT_PALETTE, UnitCategory,
+    GREEK_PALETTE, InputControlTool, MAX_PRECISION, MIN_PRECISION, NumberFormatStyle,
+    OPERATOR_PALETTE, OperatorPaletteKind, PLOT_COLORS, PLOT_LINE_STYLES, PLOT_SYMBOLS,
+    PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab, UNIT_PALETTE,
+    UnitCategory,
 };
 use crate::session::{
     EditorSession, ParseState, linear_source_for_statement, materialize_worksheet_for_save,
@@ -440,6 +443,17 @@ pub struct MathcrabApp {
     plot_active_trace: usize,
     plot_crosshair: bool,
     plot_hover: Option<(u64, PlotHover)>,
+    functions_browser: FunctionBrowser,
+}
+
+/// Pending interactive input-control edit collected while rendering widgets.
+#[derive(Debug, Clone, PartialEq)]
+enum ControlChange {
+    Slider(u64, f64),
+    CheckBox(u64, bool),
+    ComboBox(u64, usize),
+    TextBox(u64, String),
+    RadioButton(u64, usize),
 }
 
 impl MathcrabApp {
@@ -550,6 +564,7 @@ impl MathcrabApp {
             plot_active_trace: 0,
             plot_crosshair: true,
             plot_hover: None,
+            functions_browser: FunctionBrowser::new(),
         };
         app.model.view = ViewState::new(app.preferences.zoom, DEFAULT_PAN);
         app.last_sheet_revision = app.editor.revision();
@@ -568,12 +583,16 @@ impl MathcrabApp {
         let editor = EditorSession::from_worksheet(&document.worksheet);
         let mut evaluator = IncrementalEngine::new();
         evaluator.set_calculation_settings(document.worksheet.calculation);
+        let base_dir = controls::worksheet_base_dir(document.path.as_deref());
+        evaluator.set_io_policy(Some(controls::worksheet_io_policy(
+            document.path.as_deref(),
+        )));
         let display_units: HashMap<u64, String> = HashMap::new();
         let mut options = self.ribbon_state.to_format_options();
         options.show_units = document.worksheet.settings.show_units;
         let margins = self.preferences.page_setup.margins.sanitized();
         let auto = document.worksheet.calculation.auto_recalculate;
-        let sheet = WorksheetView::from_worksheet_with_engine_config(
+        let sheet = WorksheetView::from_worksheet_with_engine_config_and_base(
             &document.worksheet,
             &editor,
             &mut evaluator,
@@ -581,6 +600,7 @@ impl MathcrabApp {
             &display_units,
             margins,
             auto,
+            Some(&base_dir),
         );
         let mut view = ViewportModel::new();
         view.view = ViewState::new(self.preferences.zoom, DEFAULT_PAN);
@@ -1359,9 +1379,14 @@ impl MathcrabApp {
         self.evaluator.reset();
         self.evaluator
             .set_calculation_settings(self.document.worksheet.calculation);
+        let base_dir = controls::worksheet_base_dir(self.document.path.as_deref());
+        self.evaluator
+            .set_io_policy(Some(controls::worksheet_io_policy(
+                self.document.path.as_deref(),
+            )));
         let opts = self.effective_format_options();
         let auto = self.document.worksheet.calculation.auto_recalculate;
-        self.sheet = WorksheetView::from_worksheet_with_engine_config(
+        self.sheet = WorksheetView::from_worksheet_with_engine_config_and_base(
             &self.document.worksheet,
             &self.editor,
             &mut self.evaluator,
@@ -1369,6 +1394,7 @@ impl MathcrabApp {
             &self.display_units,
             self.preferences.page_setup.margins.sanitized(),
             auto,
+            Some(&base_dir),
         );
         self.model.clear_selection();
         self.model.view = ViewState::new(self.preferences.zoom, DEFAULT_PAN);
@@ -1943,6 +1969,14 @@ impl MathcrabApp {
     fn defined_names_up_to(&self, target_region_id: u64) -> HashSet<String> {
         let mut defined = HashSet::new();
         for region in self.document.worksheet.evaluation_order() {
+            if let mathcrab_document::RegionKind::Control(control) = &region.kind {
+                defined.insert(control.variable.clone());
+            }
+            if let mathcrab_document::RegionKind::Table(table) = &region.kind {
+                for column in &table.columns {
+                    defined.insert(column.name.clone());
+                }
+            }
             if let mathcrab_document::RegionKind::Math(ws_stmt) = &region.kind {
                 // If actively editing this region in StructEditor, inspect its live LHS.
                 if let Some((active_id, se)) = &self.struct_editor
@@ -1997,7 +2031,12 @@ impl MathcrabApp {
     fn rebuild_sheet(&mut self, evaluate: bool) {
         let opts = self.effective_format_options();
         let margins = self.preferences.page_setup.margins.sanitized();
-        self.sheet = WorksheetView::from_worksheet_with_engine_config(
+        let base_dir = controls::worksheet_base_dir(self.document.path.as_deref());
+        self.evaluator
+            .set_io_policy(Some(controls::worksheet_io_policy(
+                self.document.path.as_deref(),
+            )));
+        self.sheet = WorksheetView::from_worksheet_with_engine_config_and_base(
             &self.document.worksheet,
             &self.editor,
             &mut self.evaluator,
@@ -2005,6 +2044,7 @@ impl MathcrabApp {
             &self.display_units,
             margins,
             evaluate,
+            Some(&base_dir),
         );
         if self.editor.dirty() {
             self.document.mark_dirty();
@@ -2686,6 +2726,333 @@ impl MathcrabApp {
         {
             self.insert_image_from_path(&path);
         }
+    }
+
+    /// Current active Ribbon tab.
+    pub fn ribbon_tab(&self) -> RibbonTab {
+        self.ribbon_state.active_tab
+    }
+
+    /// Switch the active Ribbon tab programmatically.
+    pub fn set_ribbon_tab(&mut self, tab: RibbonTab) {
+        self.ribbon_state.select_tab(tab);
+    }
+
+    /// Current Functions browser state.
+    pub fn functions_browser(&self) -> &FunctionBrowser {
+        &self.functions_browser
+    }
+
+    /// Mutable Functions browser state (query/category filter).
+    pub fn functions_browser_mut(&mut self) -> &mut FunctionBrowser {
+        &mut self.functions_browser
+    }
+
+    /// Whether the toggleable All Functions side panel is open.
+    pub fn functions_browser_open(&self) -> bool {
+        self.functions_browser.is_open()
+    }
+
+    /// Open the All Functions side panel.
+    pub fn open_functions_browser(&mut self) {
+        self.functions_browser.open();
+    }
+
+    /// Close the All Functions side panel.
+    pub fn close_functions_browser(&mut self) {
+        self.functions_browser.close();
+    }
+
+    /// Toggle the All Functions side panel.
+    pub fn toggle_functions_browser(&mut self) {
+        self.functions_browser.toggle();
+    }
+
+    /// Insert a registered built-in function call template into the active
+    /// math region (creating one if needed), or as text in an active text
+    /// region.
+    pub fn insert_function_from_browser(&mut self, name: &str) -> bool {
+        let Some(doc) = mathcrab_core::function_doc(name) else {
+            return false;
+        };
+        let arity = functions_browser::signature_arity(doc.signature);
+        if self.active_math_editing() {
+            self.insert_function_call_template(doc.name, arity);
+            true
+        } else if self.editor.is_editing() {
+            let template = functions_browser::insertion_text(doc);
+            self.editor.insert_text(&template);
+            if self.editor.dirty() {
+                self.document.mark_dirty();
+            }
+            self.flush_editor_journal();
+            true
+        } else if self.ensure_active_math_region() {
+            self.insert_function_call_template(doc.name, arity);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert_function_call_template(&mut self, name: &str, arity: usize) {
+        self.apply_math_text(name);
+        self.apply_math_action(MathEditAction::InsertChar('('));
+        for _ in 1..arity.max(1) {
+            self.apply_math_action(MathEditAction::InsertChar(','));
+        }
+    }
+
+    fn next_free_insert_position(&self) -> (usize, mathcrab_document::Position) {
+        if let Some(point) = self.insertion_point() {
+            return (point.page, point.pos);
+        }
+        let page = self
+            .current_page
+            .min(self.document.worksheet.pages.len().saturating_sub(1));
+        let margins = self.preferences.page_setup.margins.sanitized();
+        let page_height = self
+            .document
+            .worksheet
+            .pages
+            .get(page)
+            .map_or(792.0, |page| page.height);
+        let mut y = margins.top.max(72.0);
+        for region in &self.sheet.document_regions {
+            if region.page == page {
+                y = y.max(region.pos.y + region.bounds.height + 10.0);
+            }
+        }
+        for region in &self.sheet.regions {
+            if region.page == page {
+                y = y.max(region.pos.y + region.bounds.height + 10.0);
+            }
+        }
+        (
+            page,
+            mathcrab_document::Position {
+                x: margins.left.max(72.0),
+                y: y.min((page_height - 40.0).max(0.0)),
+            },
+        )
+    }
+
+    /// Insert an interactive input control bound to a fresh worksheet variable.
+    pub fn insert_input_control(&mut self, tool: InputControlTool) -> Option<u64> {
+        self.finish_editing();
+        self.flush_editor_journal();
+        let control = match tool {
+            InputControlTool::Slider => {
+                let variable = controls::unique_control_variable(&self.document.worksheet, "load");
+                controls::slider_control(variable, "Load", 0.0, 100.0, 5.0, 25.0, Some("kN"))
+            }
+            InputControlTool::CheckBox => {
+                let variable =
+                    controls::unique_control_variable(&self.document.worksheet, "enabled");
+                controls::checkbox_control(variable, "Enabled", true, false)
+            }
+            InputControlTool::ComboBox => {
+                let variable =
+                    controls::unique_control_variable(&self.document.worksheet, "profile");
+                controls::combobox_control(
+                    variable,
+                    "Beam profile",
+                    controls::default_beam_profile_rows(),
+                    2,
+                )
+            }
+            InputControlTool::TextBox => {
+                let variable =
+                    controls::unique_control_variable(&self.document.worksheet, "factor");
+                controls::textbox_control(variable, "Factor", "2", None)
+            }
+            InputControlTool::RadioButton => {
+                let variable =
+                    controls::unique_control_variable(&self.document.worksheet, "material");
+                controls::radiobutton_control(
+                    variable,
+                    "Material",
+                    controls::default_material_options(),
+                    0,
+                )
+            }
+        };
+        let (page, pos) = self.next_free_insert_position();
+        let before = self.capture_snapshot();
+        let id = self
+            .document
+            .worksheet
+            .add(pos, RegionKind::Control(control));
+        if page > 0 {
+            self.document.worksheet.set_region_page(id, page);
+        }
+        self.model.set_selection(Some(id));
+        self.current_page = page;
+        self.insertion = None;
+        self.finish_structural("insert input control", before);
+        self.status_error = None;
+        Some(id)
+    }
+
+    /// Apply interactive control widget changes and trigger incremental
+    /// recalculation of downstream regions.
+    fn apply_control_changes(&mut self, changes: Vec<ControlChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        self.flush_editor_journal();
+        let mut changed = false;
+        for change in changes {
+            changed |= match change {
+                ControlChange::Slider(id, value) => {
+                    controls::set_slider_value(&mut self.document.worksheet, id, value)
+                }
+                ControlChange::CheckBox(id, checked) => {
+                    controls::set_checkbox_checked(&mut self.document.worksheet, id, checked)
+                }
+                ControlChange::ComboBox(id, selected) => {
+                    controls::set_combobox_selected(&mut self.document.worksheet, id, selected)
+                }
+                ControlChange::TextBox(id, text) => {
+                    controls::set_textbox_text(&mut self.document.worksheet, id, text)
+                }
+                ControlChange::RadioButton(id, selected) => {
+                    controls::set_radiobutton_selected(&mut self.document.worksheet, id, selected)
+                }
+            };
+        }
+        if changed {
+            self.document.mark_dirty();
+            self.structure_revision = self.structure_revision.wrapping_add(1);
+            self.sync_sheet_if_needed();
+        }
+    }
+
+    /// Insert a Type-2 Data Import definition region (`READCSV` or `READEXCEL`)
+    /// referencing a file inside the worksheet folder.
+    pub fn insert_data_import_from_path(
+        &mut self,
+        kind: DataImportKind,
+        path: &Path,
+    ) -> Option<u64> {
+        self.finish_editing();
+        self.flush_editor_journal();
+        let relative = match controls::relative_worksheet_path(path, self.document.path.as_deref())
+        {
+            Ok(relative) => relative,
+            Err(error) => {
+                self.status_notice = None;
+                self.status_error = Some(format!("Data import failed: {error}"));
+                return None;
+            }
+        };
+        let variable =
+            controls::unique_control_variable(&self.document.worksheet, kind.default_variable());
+        let statement = controls::data_import_statement(kind, &relative, &variable);
+        let (page, pos) = self.next_free_insert_position();
+        let before = self.capture_snapshot();
+        let id = self
+            .document
+            .worksheet
+            .add(pos, RegionKind::Math(statement));
+        if page > 0 {
+            self.document.worksheet.set_region_page(id, page);
+        }
+        self.model.set_selection(Some(id));
+        self.current_page = page;
+        self.insertion = None;
+        self.finish_structural("insert data import", before);
+        self.status_error = None;
+        self.status_notice = Some(format!(
+            "Inserted {} definition for {}",
+            kind.function_name(),
+            relative
+        ));
+        Some(id)
+    }
+
+    fn insert_data_import_with_dialog(&mut self, kind: DataImportKind) {
+        let mut dialog =
+            rfd::FileDialog::new().add_filter(kind.function_name(), &[kind.extension()]);
+        if let Some(parent) = self
+            .document
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| self.document.path.as_deref().and_then(Path::parent))
+        {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.insert_data_import_from_path(kind, &path);
+        }
+    }
+
+    /// Insert an Include Worksheet region referencing a `.mcrab` file inside
+    /// the worksheet folder.
+    pub fn insert_include_from_path(&mut self, path: &Path) -> Option<u64> {
+        let is_mcrab = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("mcrab"));
+        if !is_mcrab {
+            self.status_notice = None;
+            self.status_error = Some(format!(
+                "Include worksheet must be a .mcrab file: {}",
+                path.display()
+            ));
+            return None;
+        }
+        self.finish_editing();
+        self.flush_editor_journal();
+        let relative = match controls::relative_worksheet_path(path, self.document.path.as_deref())
+        {
+            Ok(relative) => relative,
+            Err(error) => {
+                self.status_notice = None;
+                self.status_error = Some(format!("Include worksheet failed: {error}"));
+                return None;
+            }
+        };
+        let (page, pos) = self.next_free_insert_position();
+        let before = self.capture_snapshot();
+        let id = match document_regions::insert_include(
+            &mut self.document.worksheet,
+            page,
+            pos,
+            relative.clone(),
+        ) {
+            Some(id) => id,
+            None => {
+                self.status_notice = None;
+                self.status_error = Some(format!("Invalid include path: {relative}"));
+                return None;
+            }
+        };
+        self.model.set_selection(Some(id));
+        self.current_page = page;
+        self.insertion = None;
+        self.finish_structural("insert include worksheet", before);
+        self.status_error = None;
+        self.status_notice = Some(format!("Included worksheet: {relative}"));
+        Some(id)
+    }
+
+    fn insert_include_with_dialog(&mut self) {
+        let mut dialog = rfd::FileDialog::new().add_filter("Mathcrab worksheet", &["mcrab"]);
+        if let Some(parent) = self.document.path.as_deref().and_then(Path::parent) {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.insert_include_from_path(&path);
+        }
+    }
+
+    /// Reload included worksheet definitions and recalculate downstream
+    /// regions from disk.
+    pub fn reload_includes(&mut self) {
+        self.force_recalculate();
+        self.status_notice = Some("Reloaded included worksheets".to_string());
     }
 
     fn locked_area_blocks(&self, region_id: u64) -> bool {
@@ -5063,6 +5430,133 @@ impl MathcrabApp {
                         });
                     });
                 }
+                RibbonTab::Functions => {
+                    let category_menu =
+                        |ui: &mut egui::Ui,
+                         group: FunctionBrowserGroup,
+                         actions: &mut Vec<RibbonAction>| {
+                            ui.menu_button(group.label(), |ui| {
+                                ui.label(egui::RichText::new(group.label()).strong());
+                                ui.separator();
+                                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                                    let mut count = 0usize;
+                                    for doc in group.docs() {
+                                        count += 1;
+                                        if ui
+                                            .add(
+                                                egui::Button::new(format!(
+                                                    "{}  ·  {}",
+                                                    doc.name, doc.signature
+                                                ))
+                                                .min_size(Vec2::new(260.0, 22.0)),
+                                            )
+                                            .on_hover_text(doc.summary)
+                                            .clicked()
+                                        {
+                                            actions.push(RibbonAction::InsertFunction(doc.name));
+                                            ui.close();
+                                        }
+                                    }
+                                    if count == 0 {
+                                        ui.label("No functions in this category");
+                                    }
+                                });
+                            });
+                        };
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            let browser_open = self.functions_browser.is_open();
+                            if ui
+                                .selectable_label(browser_open, "All Functions")
+                                .on_hover_text(
+                                    "Toggle the searchable All Functions side panel with signatures and descriptions",
+                                )
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::ToggleFunctionsBrowser);
+                            }
+                            ui.separator();
+                            ui.label("Categories:");
+                            for &group in &FunctionBrowserGroup::ALL[..8] {
+                                category_menu(ui, group, &mut ribbon_actions);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_space(42.0);
+                            for &group in &FunctionBrowserGroup::ALL[8..] {
+                                category_menu(ui, group, &mut ribbon_actions);
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(
+                                    "Pick a category to insert a function template into the active math region",
+                                )
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    });
+                }
+                RibbonTab::InputOutput => {
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Data Import:");
+                            for kind in [DataImportKind::Csv, DataImportKind::Excel] {
+                                if ui
+                                    .button(kind.label())
+                                    .on_hover_text(format!(
+                                        "Pick a file and insert a {} definition in the worksheet folder",
+                                        kind.function_name()
+                                    ))
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::InsertDataImport(kind));
+                                }
+                            }
+                            ui.separator();
+                            ui.label("Include:");
+                            if ui
+                                .button("Include Worksheet…")
+                                .on_hover_text(
+                                    "Insert an Include Worksheet region importing definitions from a .mcrab file",
+                                )
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::InsertIncludeWorksheet);
+                            }
+                            if ui
+                                .button("Reload Includes")
+                                .on_hover_text(
+                                    "Reload included worksheet definitions from disk and recalculate",
+                                )
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::ReloadIncludes);
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Input Controls:");
+                            for &tool in InputControlTool::ALL {
+                                if ui
+                                    .button(tool.label())
+                                    .on_hover_text(format!(
+                                        "Insert an interactive {} control bound to a worksheet variable",
+                                        tool.label()
+                                    ))
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::InsertInputControl(tool));
+                                }
+                            }
+                            ui.separator();
+                            ui.label(format!(
+                                "IO sandbox: {}",
+                                controls::worksheet_base_dir(self.document.path.as_deref()).display()
+                            ));
+                        });
+                    });
+                }
             });
 
             if let Some(snapshot) = &recovery_first {
@@ -5240,6 +5734,19 @@ impl MathcrabApp {
         }
         if dismiss_notice {
             self.status_notice = None;
+        }
+
+        let mut browser_actions: Vec<RibbonAction> = Vec::new();
+        if self.functions_browser.is_open() {
+            egui::Panel::right("mathcrab_functions_browser_panel")
+                .resizable(true)
+                .default_size(360.0)
+                .show(ui, |ui| {
+                    self.show_functions_browser_panel(ui, &mut browser_actions);
+                });
+        }
+        for action in browser_actions {
+            self.handle_ribbon_action(action, &ctx);
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -5489,6 +5996,24 @@ impl MathcrabApp {
             | RibbonAction::PlotToggleLegend
             | RibbonAction::PlotToggleAxisExpressions => {
                 self.apply_plot_ribbon_action(action);
+            }
+            RibbonAction::ToggleFunctionsBrowser => {
+                self.toggle_functions_browser();
+            }
+            RibbonAction::InsertFunction(name) => {
+                self.insert_function_from_browser(name);
+            }
+            RibbonAction::InsertDataImport(kind) => {
+                self.insert_data_import_with_dialog(kind);
+            }
+            RibbonAction::InsertIncludeWorksheet => {
+                self.insert_include_with_dialog();
+            }
+            RibbonAction::ReloadIncludes => {
+                self.reload_includes();
+            }
+            RibbonAction::InsertInputControl(tool) => {
+                self.insert_input_control(tool);
             }
         }
     }
@@ -6367,6 +6892,123 @@ impl MathcrabApp {
             }
             _ => {}
         }
+    }
+
+    fn show_functions_browser_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<RibbonAction>) {
+        ui.horizontal(|ui| {
+            ui.heading("All Functions");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Close")
+                    .on_hover_text("Close the All Functions side panel")
+                    .clicked()
+                {
+                    self.functions_browser.close();
+                }
+            });
+        });
+        ui.label("Search the built-in function library and insert a template into the active math region.");
+        ui.separator();
+        let mut query = self.functions_browser.query().to_string();
+        let search = ui
+            .add(
+                egui::TextEdit::singleline(&mut query)
+                    .hint_text("Search name, signature, description, category…")
+                    .desired_width(f32::INFINITY),
+            )
+            .accessible_name("Search functions");
+        if search.changed() {
+            self.functions_browser.set_query(query);
+        }
+        let current_group = self.functions_browser.group();
+        let combo = egui::ComboBox::from_id_salt("functions-browser-category-filter")
+            .selected_text(current_group.map_or("All categories", |group| group.label()))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(current_group.is_none(), "All categories")
+                    .clicked()
+                {
+                    self.functions_browser.set_group(None);
+                }
+                for &group in FunctionBrowserGroup::ALL {
+                    if ui
+                        .selectable_label(current_group == Some(group), group.label())
+                        .clicked()
+                    {
+                        self.functions_browser.set_group(Some(group));
+                    }
+                }
+            });
+        combo.response.accessible_name("Function category filter");
+        let results = self.functions_browser.results();
+        ui.horizontal(|ui| {
+            ui.label(format!("{} function(s)", results.len()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Clear")
+                    .on_hover_text("Clear search query and category filter")
+                    .clicked()
+                {
+                    self.functions_browser.set_query("");
+                    self.functions_browser.set_group(None);
+                }
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for doc in &results {
+                    let doc = *doc;
+                    ui.push_id(doc.name, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                let title = ui
+                                    .add(
+                                        egui::Label::new(egui::RichText::new(doc.name).strong())
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{} — {}\nDouble-click or press Insert",
+                                        doc.signature,
+                                        doc.category.as_str()
+                                    ));
+                                if title.double_clicked() {
+                                    actions.push(RibbonAction::InsertFunction(doc.name));
+                                }
+                                ui.label(egui::RichText::new(doc.signature).small().monospace());
+                                ui.label(
+                                    egui::RichText::new(doc.summary)
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                if ui
+                                    .small_button("Insert")
+                                    .on_hover_text(format!(
+                                        "Insert {} into the active math region",
+                                        functions_browser::insertion_text(doc)
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.push(RibbonAction::InsertFunction(doc.name));
+                                }
+                                ui.label(
+                                    egui::RichText::new(doc.category.as_str())
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            });
+                        });
+                    });
+                    ui.separator();
+                }
+                if results.is_empty() {
+                    ui.label("No functions match the current search and category filter.");
+                }
+            });
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
@@ -7921,7 +8563,9 @@ impl MathcrabApp {
         }
 
         // Document regions (areas, images, input tables, solve blocks, page
-        // breaks) painted behind math/text content.
+        // breaks, include worksheets and interactive input controls) painted
+        // behind math/text content.
+        let mut control_changes: Vec<ControlChange> = Vec::new();
         for region in &self.sheet.document_regions {
             let doc_rect = self.sheet.document_region_rect(region);
             let screen = doc_rect_to_screen(&self.model.view, doc_rect, canvas_min);
@@ -7986,7 +8630,25 @@ impl MathcrabApp {
             if pending_focus_id == Some(region.id) {
                 region_response.request_focus();
             }
+            if let DocumentRegionKind::Control { control, error } = &region.kind
+                && screen.intersects(canvas_rect)
+            {
+                let clip = screen.intersect(canvas_rect);
+                if clip.is_positive() {
+                    render_control_region(
+                        ui,
+                        region.id,
+                        control,
+                        error.as_deref(),
+                        screen,
+                        clip,
+                        disabled,
+                        &mut control_changes,
+                    );
+                }
+            }
         }
+        self.apply_control_changes(control_changes);
         if let Some(marquee) = self.marquee {
             let rect = DocRect::new(
                 marquee.start_doc.x.min(marquee.current_doc.x),
@@ -9445,22 +10107,271 @@ fn paint_document_region(
                 palette.selection_border,
             );
         }
-        DocumentRegionKind::Include { path } => {
+        DocumentRegionKind::Include { path, status } => {
+            let border = if status.is_error() {
+                palette.error
+            } else if matches!(status, crate::include_sheets::IncludeStatus::Disabled) {
+                palette.disabled_ink
+            } else {
+                palette.area_border
+            };
             painter.rect_filled(screen, 2.0, palette.area_band);
-            painter.rect_stroke(
-                screen,
-                2.0,
-                Stroke::new(0.8, palette.area_border),
-                StrokeKind::Inside,
-            );
+            painter.rect_stroke(screen, 2.0, Stroke::new(0.8, border), StrokeKind::Inside);
             painter.text(
-                Pos2::new(screen.min.x + 4.0, screen.center().y),
+                Pos2::new(screen.min.x + 4.0, screen.min.y + 9.0 * zoom.min(1.2)),
                 egui::Align2::LEFT_CENTER,
                 format!("Included worksheet: {path}"),
-                FontId::proportional((9.0 * zoom).max(6.5)),
-                palette.area_border,
+                FontId::proportional((8.5 * zoom).max(6.5)),
+                border,
+            );
+            let summary = status.summary();
+            let summary = if summary.chars().count() > 64 {
+                let clipped: String = summary.chars().take(63).collect();
+                format!("{clipped}…")
+            } else {
+                summary
+            };
+            painter.text(
+                Pos2::new(screen.min.x + 4.0, screen.max.y - 8.0 * zoom.min(1.2)),
+                egui::Align2::LEFT_CENTER,
+                summary,
+                FontId::proportional((7.5 * zoom).max(6.0)),
+                if status.is_error() {
+                    palette.error
+                } else {
+                    palette.ink
+                },
             );
         }
+        DocumentRegionKind::Control { error, .. } => {
+            let border = if error.is_some() {
+                palette.error
+            } else if disabled {
+                palette.disabled_ink
+            } else {
+                palette.region_border
+            };
+            painter.rect_filled(screen, 4.0, palette.chrome_raised);
+            painter.rect_stroke(screen, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
+        }
+    }
+}
+
+/// Render an interactive input control as native egui widgets inside its
+/// document region rectangle, collecting value changes for incremental
+/// recalculation once the paint pass releases the immutable sheet borrow.
+#[allow(clippy::too_many_arguments)]
+fn render_control_region(
+    ui: &mut egui::Ui,
+    id: u64,
+    control: &ControlRegion,
+    error: Option<&str>,
+    screen: egui::Rect,
+    clip: egui::Rect,
+    disabled: bool,
+    changes: &mut Vec<ControlChange>,
+) {
+    let inner = screen.shrink2(Vec2::new(7.0, 4.0));
+    let builder = egui::UiBuilder::new()
+        .id_salt(("mathcrab-control", id))
+        .max_rect(inner)
+        .layout(egui::Layout::top_down(egui::Align::Min));
+    ui.scope_builder(builder, |ui| {
+        ui.set_clip_rect(clip);
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+        ui.add_enabled_ui(!disabled, |ui| {
+            let label_row = |ui: &mut egui::Ui, readout: Option<String>| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(egui::RichText::new(&control.label).strong().size(11.0));
+                    if let Some(readout) = readout {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(readout)
+                                    .size(10.0)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    }
+                });
+            };
+            let unit_suffix = |unit: &Option<String>| {
+                unit.as_deref()
+                    .map(str::trim)
+                    .filter(|unit| !unit.is_empty())
+                    .map(str::to_string)
+            };
+            match &control.kind {
+                ControlKind::Slider {
+                    min,
+                    max,
+                    step,
+                    orientation,
+                    value,
+                    unit,
+                } => {
+                    let mut next = *value;
+                    let readout = format_control_number(next, unit.as_deref());
+                    label_row(ui, Some(readout));
+                    let slider = egui::Slider::new(&mut next, *min..=*max)
+                        .step_by(if *step > 0.0 { *step } else { 1.0 })
+                        .show_value(true)
+                        .fixed_decimals(slider_decimals(*step));
+                    let response = match orientation {
+                        SliderOrientation::Horizontal => {
+                            ui.spacing_mut().slider_width = ui.available_width().max(40.0);
+                            ui.add(slider)
+                        }
+                        SliderOrientation::Vertical => {
+                            ui.spacing_mut().slider_width =
+                                (ui.available_height() - 2.0).clamp(36.0, 160.0);
+                            ui.vertical_centered(|ui| ui.add(slider.vertical())).inner
+                        }
+                    };
+                    response.widget_info(|| {
+                        egui::WidgetInfo::slider(
+                            ui.is_enabled(),
+                            next,
+                            format!("{} ({})", control.label, control.variable),
+                        )
+                    });
+                    if response.changed() {
+                        changes.push(ControlChange::Slider(id, next));
+                    }
+                }
+                ControlKind::CheckBox { checked, as_number } => {
+                    let mut next = *checked;
+                    let readout = if *as_number {
+                        if next { "1" } else { "0" }
+                    } else if next {
+                        "true"
+                    } else {
+                        "false"
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let response = ui.checkbox(
+                            &mut next,
+                            egui::RichText::new(&control.label).strong().size(11.0),
+                        );
+                        if response.changed() {
+                            changes.push(ControlChange::CheckBox(id, next));
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("→ {} = {}", control.variable, readout))
+                                .size(10.0)
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    });
+                }
+                ControlKind::ComboBox { rows, selected } => {
+                    let mut next = *selected;
+                    let selected_label = rows.get(next).map_or("(none)".to_string(), |row| {
+                        format!(
+                            "{}  ·  {}",
+                            row.label,
+                            format_control_number(row.value, row.unit.as_deref())
+                        )
+                    });
+                    label_row(ui, Some(format!("→ {}", control.variable)));
+                    let combo = egui::ComboBox::from_id_salt(("mathcrab-control-combo", id))
+                        .selected_text(selected_label.clone())
+                        .width(ui.available_width().max(60.0))
+                        .show_ui(ui, |ui| {
+                            for (index, row) in rows.iter().enumerate() {
+                                let text = format!(
+                                    "{}  —  {}",
+                                    row.label,
+                                    format_control_number(row.value, row.unit.as_deref())
+                                );
+                                if ui.selectable_value(&mut next, index, text).changed() {
+                                    changes.push(ControlChange::ComboBox(id, index));
+                                }
+                            }
+                        });
+                    combo.response.widget_info(|| {
+                        let mut info = egui::WidgetInfo::new(egui::accesskit::Role::ComboBox);
+                        info.enabled = ui.is_enabled();
+                        info.label = Some(format!("{} ({})", control.label, control.variable));
+                        info.current_text_value = Some(selected_label.clone());
+                        info
+                    });
+                }
+                ControlKind::TextBox { text, unit } => {
+                    let mut next = text.clone();
+                    let readout = unit_suffix(unit)
+                        .map(|unit| format!("→ {} [{unit}]", control.variable))
+                        .unwrap_or_else(|| format!("→ {}", control.variable));
+                    label_row(ui, Some(readout));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut next)
+                            .desired_width(ui.available_width().max(60.0))
+                            .hint_text("Enter a number"),
+                    );
+                    response.widget_info(|| {
+                        let mut info = egui::WidgetInfo::text_edit(
+                            ui.is_enabled(),
+                            next.as_str(),
+                            next.as_str(),
+                            "Enter a number",
+                        );
+                        info.label = Some(format!("{} ({})", control.label, control.variable));
+                        info
+                    });
+                    if response.changed() {
+                        changes.push(ControlChange::TextBox(id, next));
+                    }
+                }
+                ControlKind::RadioButton { options, selected } => {
+                    let mut next = *selected;
+                    label_row(ui, Some(format!("→ {}", control.variable)));
+                    for (index, option) in options.iter().enumerate() {
+                        let text = format!(
+                            "{}  —  {}",
+                            option.label,
+                            format_control_number(option.value, option.unit.as_deref())
+                        );
+                        let response = ui.radio_value(&mut next, index, text);
+                        if response.changed() {
+                            changes.push(ControlChange::RadioButton(id, index));
+                        }
+                    }
+                }
+            }
+            if let Some(error) = error {
+                ui.label(
+                    egui::RichText::new(format!("⚠ {error}"))
+                        .size(9.5)
+                        .color(ui.visuals().error_fg_color),
+                );
+            }
+        });
+    });
+}
+
+fn slider_decimals(step: f64) -> usize {
+    if !step.is_finite() || step <= 0.0 {
+        return 2;
+    }
+    if step >= 1.0 {
+        0
+    } else {
+        let decimals = (-step.log10()).ceil().max(0.0) as usize;
+        decimals.min(6)
+    }
+}
+
+fn format_control_number(value: f64, unit: Option<&str>) -> String {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    let number = if (normalized - normalized.round()).abs() < 1e-12 {
+        format!("{}", normalized.round() as i64)
+    } else {
+        let text = format!("{normalized:.6}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    match unit.map(str::trim).filter(|unit| !unit.is_empty()) {
+        Some(symbol) => format!("{number} {symbol}"),
+        None => number,
     }
 }
 
