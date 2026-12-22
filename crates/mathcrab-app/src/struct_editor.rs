@@ -1028,10 +1028,12 @@ impl StructEditor {
     /// Build an editor initialized from a parsed [`Statement`].
     pub fn from_statement(stmt: &Statement) -> Self {
         let edit_stmt = match stmt {
-            Statement::Define { name, expr } => MathEditStmt::Define {
-                lhs: MathEditNode::Token(name.clone()),
-                rhs: MathEditNode::from_expr(expr),
-            },
+            Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
+                MathEditStmt::Define {
+                    lhs: MathEditNode::Token(name.clone()),
+                    rhs: MathEditNode::from_expr(expr),
+                }
+            }
             Statement::DefineFunction { name, params, body } => MathEditStmt::Define {
                 lhs: MathEditNode::Call {
                     name: name.clone(),
@@ -1041,6 +1043,10 @@ impl StructEditor {
                         .collect(),
                 },
                 rhs: MathEditNode::from_expr(body),
+            },
+            Statement::SymbolicEval { .. } => MathEditStmt::Evaluate {
+                expr: MathEditNode::Token(mathcrab_render::to_text(stmt)),
+                unit_slot: None,
             },
             Statement::Evaluate(expr) => MathEditStmt::Evaluate {
                 expr: MathEditNode::from_expr(expr),
@@ -4225,6 +4231,7 @@ mod tests {
                         }
                     }
                 }
+                _ => {}
             }
         }
         collect_texts(&layout, &mut texts);

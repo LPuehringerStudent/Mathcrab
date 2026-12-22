@@ -1103,6 +1103,7 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                 ));
             }
         }
+        RegionDisplayKind::Plot { .. } => {}
         RegionDisplayKind::Text { text, .. } => {
             let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
             let geometry = TextGeometry::new(text, wrap_width, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT);
@@ -1460,7 +1461,7 @@ fn pdf_geometry_matches_screen_draw_ops_for_fractions_radicals_arrays_and_text()
                 &LayoutStyle::new(MATH_FONT_SIZE),
                 Point::default(),
             )),
-            RegionDisplayKind::Text { .. } => None,
+            RegionDisplayKind::Text { .. } | RegionDisplayKind::Plot { .. } => None,
         })
         .flatten()
         .collect();
