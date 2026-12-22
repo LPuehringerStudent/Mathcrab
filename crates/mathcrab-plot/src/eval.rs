@@ -142,6 +142,31 @@ pub struct AxisOverrideExpressions<'a> {
     pub tick_step: Option<&'a str>,
 }
 
+/// Expand a bare function name typed into a 3D or contour plot.
+///
+/// Prime plots a function of two arguments as a surface over `x` and `y`, and
+/// a function of one argument as a curve over `x`; `f` therefore means
+/// `f(x, y)` or `f(x)` there. Every other expression is returned unchanged.
+pub(crate) fn apply_named_function(expr: Expr, env: &Environment) -> Expr {
+    let Expr::Ident(name) = &expr else {
+        return expr;
+    };
+    let Some(Value::Function(function)) = env.get(name) else {
+        return expr;
+    };
+    let axes = match function.params.len() {
+        1 => &["x"][..],
+        2 => &["x", "y"][..],
+        _ => return expr,
+    };
+    Expr::operator_call(
+        name.clone(),
+        axes.iter()
+            .map(|axis| Expr::Ident((*axis).to_string()))
+            .collect(),
+    )
+}
+
 /// Parse a single plot expression.
 ///
 /// Definitions are rejected; only expressions are accepted.

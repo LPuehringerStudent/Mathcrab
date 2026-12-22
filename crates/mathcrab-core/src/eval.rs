@@ -5198,9 +5198,15 @@ fn builtin_length(args: &[Value]) -> Result<Value, ValueError> {
 fn builtin_transpose(args: &[Value]) -> Result<Value, ValueError> {
     let value = one_arg("transpose", args)?;
     match value {
+        // Prime treats a vector as a single column, so its transpose is a
+        // one-row matrix and transposing that row restores the vector.
+        Value::Vector(items) if !items.is_empty() => {
+            Matrix::new(1, items.len(), items.clone()).map(Value::Matrix)
+        }
+        Value::Matrix(matrix) if matrix.rows == 1 => Value::vector(matrix.data.clone()),
         Value::Matrix(matrix) => matrix_transpose(matrix).map(Value::Matrix),
         other => Err(ValueError::TypeMismatch {
-            expected: "a matrix",
+            expected: "a vector or matrix",
             found: other.kind(),
         }),
     }

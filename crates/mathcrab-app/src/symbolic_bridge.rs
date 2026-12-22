@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::symbolic_display::render_worksheet;
 use mathcrab_core::{BinOp, CompareOp, Expr, Statement, SymbolicKeyword, is_valid_identifier};
 use mathcrab_symbolic::{
     BuiltinFunction, CombineKind, CommandResult, Constant, ExactRational, NoCancel, Poly, Symbol,
@@ -296,7 +297,7 @@ pub fn evaluate_symbolic_statement_with_seeds(
         current = execute_keyword(&mut context, &current, keyword)?;
         display_override = None;
     }
-    Ok(display_override.unwrap_or_else(|| display_canonical(&render_canonical(&current))))
+    Ok(display_override.unwrap_or_else(|| display_canonical(&render_worksheet(&current))))
 }
 
 fn is_pure_modifier(name: &str) -> bool {
@@ -798,7 +799,10 @@ fn solve_keyword(
     if roots.len() == 1 {
         Ok((roots.into_iter().next().expect("one root"), None))
     } else {
-        let terms: Vec<String> = roots.iter().map(render_canonical).collect();
+        let terms: Vec<String> = roots
+            .iter()
+            .map(|root| display_canonical(&render_worksheet(root)))
+            .collect();
         Ok((
             roots
                 .first()
@@ -1164,12 +1168,13 @@ mod tests {
             result.contains("x^3") && result.contains("3*x^2"),
             "{result}"
         );
+        assert_eq!(result, "x^3 + 3*x^2 + 3*x + 1");
 
         let Statement::SymbolicEval { expr, keywords, .. } = symbolic("x^2 - 1 -> factor") else {
             panic!("expected symbolic eval");
         };
         let result = evaluate_symbolic_statement(&expr, &keywords).unwrap();
-        assert!(result.contains("x") && result.contains("1 + x"), "{result}");
+        assert!(result.contains("x") && result.contains("x + 1"), "{result}");
     }
 
     #[test]
@@ -1205,7 +1210,7 @@ mod tests {
             panic!("expected symbolic eval");
         };
         let result = evaluate_symbolic_statement(&expr, &keywords).unwrap();
-        assert!(result.contains("1 + x"), "{result}");
+        assert!(result.contains("x + 1"), "{result}");
     }
 
     #[test]

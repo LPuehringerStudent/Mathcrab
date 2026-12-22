@@ -440,7 +440,7 @@ fn extended_operator_notation_renders_superscripts_accents_bars_and_bold_equalit
 }
 
 #[test]
-fn program_block_renders_vertical_bar_bold_keywords_indentation_and_arrow() {
+fn program_block_renders_vertical_bar_upright_keywords_indentation_and_arrow() {
     let style = LayoutStyle::new(12.0);
     let program = Expr::Program(vec![
         ProgramStep::LocalAssign {
@@ -535,11 +535,15 @@ fn program_block_renders_vertical_bar_bold_keywords_indentation_and_arrow() {
     }
     let mut bold = Vec::new();
     collect_bold(&laid, &mut bold);
+    let mut all = Vec::new();
+    collect_texts(&laid, &mut all);
     for keyword in [
         "if", "else if", "also if", "else", "for", "while", "return", "break", "continue", "try",
         "on error",
     ] {
-        assert!(bold.iter().any(|t| t == keyword), "not bold: {keyword}");
+        // Prime sets program keywords upright in the regular weight.
+        assert!(all.iter().any(|t| t == keyword), "missing: {keyword}");
+        assert!(!bold.iter().any(|t| t == keyword), "bold: {keyword}");
     }
     let _ = ConditionalBranchKind::ElseIf;
 }

@@ -63,7 +63,7 @@
 - `Row`: width sum + gap*(n-1), zero for empty; ascent max baselines,
   descent max(height-baseline), height sum.
 - `Fraction`: width max(num,den)+2*padding; baseline = num.height + gap +
-  rule/2; height = num.height + gap + rule + gap + den.height.
+  rule/2 + 0.25 em (bar on the math axis); height = num.height + gap + rule + gap + den.height.
 - `Superscript`/`Subscript`: placement per docs; script baseline shifts up/down;
   no negative ascent/descent; height includes all content.
 - `Radical`: sign width max(nominal, index width+0.05*fs); rule+clearance;
@@ -72,7 +72,7 @@
 - `Matrix`: column widths max per column; jagged rows tolerated; missing cells
   zero-size; row heights/baselines from cell metrics; empty matrix/rows produce
   zero metrics/no column/row vectors; width/height include gaps; baseline =
-  height/2.
+  height/2 + mean row (baseline - height/2).
 - Recursion bound: `MAX_LAYOUT_DEPTH = 256`; deeper expressions replaced by
   `Text("…")` box without stack overflow/panic.
 - `layout` deterministic: same input/style → equal tree and metrics.

@@ -73,7 +73,9 @@ From low to high precedence:
 ## Arrays, ranges, calls, functions
 
 - Vectors: `[expr, expr, ...]` → `Expr::Vector`. Matrices:
-  `[a, b; c, d]` → `Expr::Matrix { rows, cols, data }` row-major; rows must
+  `[a, b; c, d]` → `Expr::Matrix { rows, cols, data }` row-major. A
+  single row is written with a trailing separator, `[a, b;]`, because `[a, b]`
+  is a (column) vector. Rows must
   have equal columns; ragged rows are parse errors at the detected position.
 - Indexing: `v[i]`, `A[i, j]`; indices are expression args in source order;
   can chain (`values(r)[2]`). Empty/missing index or malformed brackets parse
