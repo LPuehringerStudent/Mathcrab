@@ -136,13 +136,10 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
     };
     assert_eq!(outcome, &Some(EvalOutcome::Value("2".into())));
 
-    // Redo restores the edit.
-    let redo_mods = egui::Modifiers {
-        shift: true,
-        ..egui::Modifiers::COMMAND
-    };
+    // Redo restores the edit (Ctrl+Y; Ctrl+Shift+Z inserts ∞ in math edit).
+    let redo_mods = egui::Modifiers::COMMAND;
     while harness.state().editor().active_source() != Some("F / 4 =") {
-        harness.key_press_modifiers(redo_mods, egui::Key::Z);
+        harness.key_press_modifiers(redo_mods, egui::Key::Y);
         harness.run();
     }
     assert_eq!(harness.state().editor().active_source(), Some("F / 4 ="));
@@ -177,8 +174,8 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
     };
     assert!(!*editing);
     assert_eq!(source, "F / 4 =");
-    // F2 starts editing the selected math region again.
-    harness.key_press(egui::Key::F2);
+    // Enter starts editing the selected math region again.
+    harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(1));
     harness.key_press(egui::Key::Escape);
