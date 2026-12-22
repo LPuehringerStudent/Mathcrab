@@ -14,7 +14,7 @@ pub mod value;
 
 pub use ast::{
     BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
-    Statement, is_reserved_name, is_valid_identifier,
+    Statement, SymbolicKeyword, is_reserved_name, is_valid_identifier,
 };
 pub use calculus::{
     DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_DERIVATIVE_ORDER, MAX_INTEGRAL_SUBDIVISIONS,

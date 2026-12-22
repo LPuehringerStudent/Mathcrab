@@ -660,10 +660,16 @@ fn math_layout(statement: &Statement) -> MathLayout {
     let style = layout_style();
     let (head, body) = match statement {
         Statement::Define { name, expr } => (Some(format!("{name} := ")), layout(expr, &style)),
+        Statement::GlobalDefine { name, expr } => {
+            (Some(format!("{name} ≡ ")), layout(expr, &style))
+        }
         Statement::DefineFunction { name, params, body } => (
             Some(format!("{name}({}) := ", params.join(", "))),
             layout(body, &style),
         ),
+        Statement::SymbolicEval { .. } => {
+            (None, mathcrab_render::layout_statement(statement, &style))
+        }
         Statement::Evaluate(expr) => (None, layout(expr, &style)),
     };
     MathLayout { head, body }
