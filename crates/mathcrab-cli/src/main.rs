@@ -36,8 +36,8 @@ use mathcrab_document::{McrabError, write_mcrab_path};
 
 use args::{Command, OutputFormat, Subcommand, has_extension};
 use eval::{
-    EvalReport, LoadError, SourceKind, eval_statement, evaluate_text, evaluate_worksheet,
-    read_mcdx_worksheet, read_mcrab_worksheet, read_text_worksheet,
+    EvalReport, LoadError, SourceKind, eval_statement_with_display, evaluate_text,
+    evaluate_worksheet, read_mcdx_worksheet, read_mcrab_worksheet, read_text_worksheet,
 };
 use render::{
     render_check_json, render_check_load_error_json, render_check_summary_text,
@@ -137,10 +137,10 @@ fn run_legacy_text(src: &str) -> bool {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match eval_statement(&mut env, line) {
-            Ok(v) => println!(
+        match eval_statement_with_display(&mut env, line) {
+            Ok((v, display)) => println!(
                 "{line:<40} → {}",
-                format_value(&v, &FormatOptions::default())
+                display.unwrap_or_else(|| format_value(&v, &FormatOptions::default()))
             ),
             Err(e) => {
                 eprintln!("line {}: {e}", n + 1);

@@ -191,6 +191,7 @@ fn assert_invariants(node: &LayoutBox) {
                 }
             }
         }
+        _ => {}
     }
 }
 
@@ -227,6 +228,7 @@ fn collect_texts(node: &LayoutBox, out: &mut Vec<String>) {
                 }
             }
         }
+        _ => {}
     }
 }
 
@@ -790,6 +792,7 @@ fn italic_identifiers_affects_only_ident_nodes() {
                     }
                 }
             }
+            _ => {}
         }
     }
 

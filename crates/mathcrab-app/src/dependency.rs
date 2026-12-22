@@ -109,7 +109,7 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
     let _ = region;
     let mut symbols = StatementSymbols::default();
     let body = match statement {
-        Statement::Define { name, expr } => {
+        Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
             symbols.defines.push(SymbolDef {
                 name: name.clone(),
                 kind: SymbolKind::Variable,
@@ -139,7 +139,7 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
             }
             Some(expr)
         }
-        Statement::Evaluate(expr) => Some(expr),
+        Statement::SymbolicEval { expr, .. } | Statement::Evaluate(expr) => Some(expr),
     };
 
     if let Some(expr) = body {
@@ -150,7 +150,10 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
     let defines_function = matches!(statement, Statement::DefineFunction { .. });
     let own_name = match statement {
         Statement::DefineFunction { name, .. } => Some(name.as_str()),
-        Statement::Define { .. } | Statement::Evaluate(_) => None,
+        Statement::Define { .. }
+        | Statement::GlobalDefine { .. }
+        | Statement::Evaluate(_)
+        | Statement::SymbolicEval { .. } => None,
     };
     let params: BTreeSet<&str> = symbols.params.iter().map(String::as_str).collect();
 
@@ -440,8 +443,10 @@ pub fn extract_plot_symbols(region: RegionId, expressions: &[String]) -> Stateme
             continue;
         };
         let expr = match &statement {
-            Statement::Evaluate(expr) => expr,
-            Statement::Define { expr, .. } | Statement::DefineFunction { body: expr, .. } => expr,
+            Statement::Evaluate(expr) | Statement::SymbolicEval { expr, .. } => expr,
+            Statement::Define { expr, .. }
+            | Statement::GlobalDefine { expr, .. }
+            | Statement::DefineFunction { body: expr, .. } => expr,
         };
         let collected = collect_references(expr, &mut truncated);
         for reference in collected {

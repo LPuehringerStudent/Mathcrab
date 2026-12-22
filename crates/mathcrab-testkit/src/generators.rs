@@ -1837,9 +1837,11 @@ mod tests {
                 {
                     let stmt = mathcrab_parser::parse_statement(line).unwrap();
                     let expr = match &stmt {
-                        Statement::Define { expr, .. } => expr,
+                        Statement::Define { expr, .. }
+                        | Statement::GlobalDefine { expr, .. }
+                        | Statement::Evaluate(expr) => expr,
                         Statement::DefineFunction { body, .. } => body,
-                        Statement::Evaluate(expr) => expr,
+                        Statement::SymbolicEval { expr, .. } => expr,
                     };
                     assert_expr_respects_max_items(
                         expr,

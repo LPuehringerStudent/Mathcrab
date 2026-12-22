@@ -18,6 +18,7 @@ path = "src/main.rs"
 mathcrab-core.workspace = true
 mathcrab-document.workspace = true
 mathcrab-parser.workspace = true
+mathcrab-symbolic = { path = "../mathcrab-symbolic" }
 
 [lints]
 workspace = true
