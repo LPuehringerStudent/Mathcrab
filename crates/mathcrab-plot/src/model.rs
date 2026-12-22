@@ -645,7 +645,7 @@ pub enum LegendPosition {
 /// Legend appearance and placement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LegendSpec {
-    /// Whether to emit legend operations when at least one trace is named.
+    /// Whether to emit legend operations for trace expressions or names.
     pub visible: bool,
     /// Legend corner position.
     pub position: LegendPosition,
@@ -662,7 +662,9 @@ pub struct LegendSpec {
 impl Default for LegendSpec {
     fn default() -> Self {
         Self {
-            visible: true,
+            // Mathcad Prime leaves the plot legend hidden on new plots until
+            // the user toggles Legend on.
+            visible: false,
             position: LegendPosition::TopRight,
             text_color: Color::BLACK,
             background: Some(Color::WHITE),
