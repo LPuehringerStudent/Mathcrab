@@ -655,9 +655,9 @@ fn keyboard_only_walkthrough_creates_edits_moves_resizes_pages_saves_and_exports
     assert_eq!(harness.state().editing_region(), Some(0));
     assert_eq!(harness.state().view_model().selected_region, Some(0));
 
-    harness.event(egui::Event::Text("2 + 3".into()));
+    harness.event(egui::Event::Text("2 + 3 =".into()));
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("2 + 3"));
+    assert_eq!(harness.state().editor().active_source(), Some("2 + 3 ="));
     assert_eq!(
         outcome_for(harness.state(), 0),
         Some(mathcrab_app::domain::EvalOutcome::Value("5".into()))

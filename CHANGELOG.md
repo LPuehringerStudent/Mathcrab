@@ -52,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   auto-calculation), and first/previous/next/last error tracing.
 - Derived SI unit simplification (e.g. `m·kg·s^-2` → `N`) and inline display-unit
   conversion slot after `=` in evaluation regions.
-- Centered worksheet page canvas with Mathcad-style upright blue unit styling and
+- Centered worksheet page canvas with Mathcad-style bold-italic navy unit styling and
   defined-variable shadowing.
 - Unicode and Greek identifier support (`π`, `α`, `Ω`, `°`) in `.mcrab` serialization and
   autosave, extended to `℃`/`℉`.
@@ -108,6 +108,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- Mathcad Prime 12 math typography across the worksheet and vector PDF:
+  bundled Liberation Serif regular/italic/bold/bold-italic faces (with a
+  Noto Sans Math symbol fallback) render math in crisp serif while UI chrome
+  stays sans; physical units, constants and keywords use Mathcad Prime-style
+  bold-italic dark navy/green label styling, and scalar, matrix, symbolic and
+  PDF results share consistent dark ink.
+- Single unified 2-D layout between active structural editing, committed
+  regions and PDF export: explicit grouping parentheses are preserved, `()`
+  and matrix `[]` delimiters stretch cleanly around fractions and tall/matrix
+  content in both modes, superscripts add italic kerning (`M⁻¹`), and spacing
+  no longer jumps across `:=`, `=`, `→`, `(a + b)²` or operators when editing
+  ends.
+- Scientific and fraction results are typeset in 2-D: `(2.207 · 10³) J`
+  scientific mantissas/exponents and parentheses before units, stacked
+  `3/8` fractions and mixed numbers (`1 1/4`) in scalar and matrix results on
+  screen and in PDF.
+- Bare expressions typed without a trailing `=` no longer auto-evaluate or
+  show a phantom result (`3/4` stays `3/4`); an explicit `=` or a persisted
+  `.mcrab` evaluation region still evaluates and displays its result.
 - Rich text inline embedded math is now edited live with the real 2-D
   structural math editor (`StructEditor`) directly on the paragraph baseline
   instead of a raw ASCII source field (`x^2= = 9`); typing `x^2=`, `a/b=` and
