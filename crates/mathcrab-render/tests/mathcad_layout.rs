@@ -73,6 +73,7 @@ fn assert_invariants(node: &LayoutBox) {
                 }
             }
         }
+        _ => {}
     }
 }
 
@@ -109,6 +110,7 @@ fn collect_texts(node: &LayoutBox, out: &mut Vec<Text>) {
                 }
             }
         }
+        _ => {}
     }
 }
 

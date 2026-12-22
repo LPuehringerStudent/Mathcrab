@@ -1344,6 +1344,7 @@ impl FreshFeatureStats {
                 self.statement_kinds.insert("evaluate");
                 self.observe_expr(expr);
             }
+            Statement::GlobalDefine { .. } | Statement::SymbolicEval { .. } => {}
         }
     }
 
@@ -1778,9 +1779,11 @@ fn tight_default_and_capped_configs_enforce_generator_bounds() {
                 }
                 if let RegionKind::Math(statement) = &region.kind {
                     let body = match statement {
-                        Statement::Define { expr, .. } => expr,
+                        Statement::Define { expr, .. }
+                        | Statement::GlobalDefine { expr, .. }
+                        | Statement::Evaluate(expr) => expr,
                         Statement::DefineFunction { body, .. } => body,
-                        Statement::Evaluate(expr) => expr,
+                        Statement::SymbolicEval { expr, .. } => expr,
                     };
                     assert!(
                         expr_depth(body) <= config.max_depth + 5,
@@ -1844,9 +1847,11 @@ fn tight_config_string_cap_applies_to_generated_strings_excluding_unit_symbols()
         {
             let statement = parse_statement(line).unwrap();
             let expr = match &statement {
-                Statement::Define { expr, .. } => expr,
+                Statement::Define { expr, .. }
+                | Statement::GlobalDefine { expr, .. }
+                | Statement::Evaluate(expr) => expr,
                 Statement::DefineFunction { body, .. } => body,
-                Statement::Evaluate(expr) => expr,
+                Statement::SymbolicEval { expr, .. } => expr,
             };
             collect_string_violations(
                 expr,
@@ -1880,9 +1885,11 @@ fn tight_config_string_cap_applies_to_generated_strings_excluding_unit_symbols()
                 }
                 RegionKind::Math(statement) => {
                     let expr = match statement {
-                        Statement::Define { expr, .. } => expr,
+                        Statement::Define { expr, .. }
+                        | Statement::GlobalDefine { expr, .. }
+                        | Statement::Evaluate(expr) => expr,
                         Statement::DefineFunction { body, .. } => body,
-                        Statement::Evaluate(expr) => expr,
+                        Statement::SymbolicEval { expr, .. } => expr,
                     };
                     collect_string_violations(
                         expr,
@@ -1982,9 +1989,11 @@ fn tight_script_template_vectors_and_matrices_respect_max_items() {
     {
         let statement = parse_statement(line).unwrap();
         let expr = match &statement {
-            Statement::Define { expr, .. } => expr,
+            Statement::Define { expr, .. }
+            | Statement::GlobalDefine { expr, .. }
+            | Statement::Evaluate(expr) => expr,
             Statement::DefineFunction { body, .. } => body,
-            Statement::Evaluate(expr) => expr,
+            Statement::SymbolicEval { expr, .. } => expr,
         };
         collect_item_violations(
             expr,

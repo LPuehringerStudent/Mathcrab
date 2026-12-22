@@ -89,6 +89,11 @@ pub struct RegionSpec {
     pub parse_invalid: bool,
     /// True for plain text regions (never evaluated).
     pub is_text: bool,
+    /// True for plot regions tracked for dependency invalidation only.
+    pub is_plot: bool,
+    /// Plot trace and axis expression sources used for dependency edges and
+    /// plot content-change detection. Empty for non-plot regions.
+    pub plot_expressions: Vec<String>,
 }
 
 impl RegionSpec {
@@ -100,6 +105,8 @@ impl RegionSpec {
             statement: Some(statement),
             parse_invalid: false,
             is_text: false,
+            is_plot: false,
+            plot_expressions: Vec::new(),
         }
     }
 
@@ -124,6 +131,8 @@ impl RegionSpec {
             statement: last_valid,
             parse_invalid: true,
             is_text: false,
+            is_plot: false,
+            plot_expressions: Vec::new(),
         }
     }
 
@@ -135,6 +144,8 @@ impl RegionSpec {
             statement: None,
             parse_invalid: false,
             is_text: false,
+            is_plot: false,
+            plot_expressions: Vec::new(),
         }
     }
 
@@ -146,6 +157,22 @@ impl RegionSpec {
             statement: None,
             parse_invalid: false,
             is_text: true,
+            is_plot: false,
+            plot_expressions: Vec::new(),
+        }
+    }
+
+    /// Plot region spec; participates in dependency invalidation but is not
+    /// evaluated by the math engine.
+    pub fn plot(id: RegionId, source: impl Into<String>, plot_expressions: Vec<String>) -> Self {
+        Self {
+            id,
+            source: source.into(),
+            statement: None,
+            parse_invalid: false,
+            is_text: false,
+            is_plot: true,
+            plot_expressions,
         }
     }
 }
@@ -357,7 +384,9 @@ impl IncrementalEngine {
                     let changed = old_spec != &spec;
                     if changed {
                         let effective = old_spec.statement != spec.statement
-                            || old_spec.is_text != spec.is_text;
+                            || old_spec.is_text != spec.is_text
+                            || old_spec.is_plot != spec.is_plot
+                            || old_spec.plot_expressions != spec.plot_expressions;
                         let parse = old_spec.parse_invalid != spec.parse_invalid;
                         if effective {
                             effective_changed.insert(spec.id);
@@ -388,19 +417,23 @@ impl IncrementalEngine {
         }
         self.order = new_order;
 
-        let graph_inputs: Vec<(RegionId, Option<Statement>)> = self
+        let graph_inputs: Vec<(RegionId, Option<Statement>, Vec<String>)> = self
             .order
             .iter()
             .filter_map(|id| {
                 let entry = self.entries.get(id)?;
                 if entry.spec.is_text {
-                    Some((*id, None))
+                    Some((*id, None, Vec::new()))
                 } else {
-                    Some((*id, entry.spec.statement.clone()))
+                    Some((
+                        *id,
+                        entry.spec.statement.clone(),
+                        entry.spec.plot_expressions.clone(),
+                    ))
                 }
             })
             .collect();
-        let new_graph = DependencyIndex::build(&graph_inputs);
+        let new_graph = DependencyIndex::build_with_plots(&graph_inputs);
 
         for id in &self.order {
             let Some(entry) = self.entries.get_mut(id) else {
@@ -554,7 +587,17 @@ impl IncrementalEngine {
         }
         self.refresh_stale_states();
 
-        let dirty: Vec<RegionId> = self.evaluation_order_for(self.pending_dirty.iter().copied());
+        let plot_dirty: BTreeSet<RegionId> = affected
+            .iter()
+            .copied()
+            .filter(|id| self.entries.get(id).is_some_and(|entry| entry.spec.is_plot))
+            .collect();
+        let dirty: Vec<RegionId> = self.evaluation_order_for(
+            self.pending_dirty
+                .iter()
+                .copied()
+                .chain(plot_dirty.iter().copied()),
+        );
         let report = SyncReport {
             generation: self.generation,
             dirty,
@@ -607,10 +650,12 @@ impl IncrementalEngine {
                 evaluated.push(id);
             } else if let Some(Ok(value)) = &entry.result {
                 match &statement {
-                    Statement::Define { name, .. } | Statement::DefineFunction { name, .. } => {
+                    Statement::Define { name, .. }
+                    | Statement::GlobalDefine { name, .. }
+                    | Statement::DefineFunction { name, .. } => {
                         env.define(name.clone(), value.clone());
                     }
-                    Statement::Evaluate(_) => {}
+                    Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
                 }
             }
         }
