@@ -10,11 +10,14 @@ use std::path::{Path, PathBuf};
 
 use mathcrab_core::{EvalError, Expr, FormatOptions, Statement, Value};
 use mathcrab_document::{
-    McrabError, Page, PageViewMode, PlotRegion, Position, Region, RegionKind, Worksheet,
-    read_mcrab_path,
+    McrabError, Page, PageViewMode, PlotRegion, Position, Region, RegionKind, ResultFormat,
+    Worksheet, read_mcrab_path,
 };
 use mathcrab_plot::PlotKind;
-use mathcrab_render::{LayoutBox, LayoutStyle, layout, to_text};
+use mathcrab_render::{
+    DeterministicShaper, LayoutBox, LayoutOptions, LayoutStyle, layout, layout_symbolic_eval,
+    layout_with_options, to_text,
+};
 
 use crate::calculation::{
     UnitSystemSetting, environment_for_settings, format_result_for_unit_system,
@@ -23,6 +26,11 @@ use crate::dependency::RegionId;
 use crate::document_regions::{
     DocumentLayout, DocumentRegionDisplay, build_document_region_displays, compute_layout,
     disabled_region_ids, solve_block_child_ids, table_column_statements,
+};
+use crate::formatting::{
+    FormattedMatrix, combine_with_result, effective_result_format,
+    format_value_in_unit_with_result_format, format_value_with_result_format,
+    region_has_custom_format, result_format_from_legacy_options, symbolic_result_expr,
 };
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use crate::plot_ui::{
@@ -35,6 +43,7 @@ use crate::recalc::{
 use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
 use crate::solve_block_ui::{self, SolveBlockEvaluation};
+use crate::symbolic_bridge::evaluate_symbolic_statement;
 
 /// Base font size for laid-out math regions, in points.
 pub const MATH_FONT_SIZE: f32 = 12.0;
@@ -440,6 +449,11 @@ pub enum RegionDisplayKind {
         editing: bool,
         /// M3 evaluation lifecycle state attached to the region.
         eval_state: RegionState,
+        /// Structured 2D matrix/vector result grid, when the result is an array.
+        result_matrix: Option<FormattedMatrix>,
+        /// True when the evaluation result is already embedded in `layout`
+        /// (a symbolic result box or a 2D matrix grid).
+        result_embedded: bool,
     },
     /// A plain text region (plain multiline text; no inline math yet).
     Text {
@@ -676,21 +690,56 @@ fn layout_style() -> LayoutStyle {
     LayoutStyle::new(MATH_FONT_SIZE)
 }
 
-fn math_layout(statement: &Statement) -> MathLayout {
+fn math_layout(
+    statement: &Statement,
+    symbolic_result: Option<&str>,
+    matrix_result: Option<&FormattedMatrix>,
+) -> MathLayout {
     let style = layout_style();
+    let shaper = DeterministicShaper::default();
+    let options = LayoutOptions::default();
     let (head, body) = match statement {
-        Statement::Define { name, expr } => (Some(format!("{name} := ")), layout(expr, &style)),
-        Statement::GlobalDefine { name, expr } => {
-            (Some(format!("{name} ≡ ")), layout(expr, &style))
-        }
+        Statement::Define { name, expr } => (
+            Some(format!("{name} := ")),
+            layout_with_options(expr, &style, &shaper, options),
+        ),
+        Statement::GlobalDefine { name, expr } => (
+            Some(format!("{name} ≡ ")),
+            layout_with_options(expr, &style, &shaper, options),
+        ),
         Statement::DefineFunction { name, params, body } => (
             Some(format!("{name}({}) := ", params.join(", "))),
-            layout(body, &style),
+            layout_with_options(body, &style, &shaper, options),
         ),
-        Statement::SymbolicEval { .. } => {
-            (None, mathcrab_render::layout_statement(statement, &style))
+        Statement::SymbolicEval {
+            expr,
+            keywords,
+            hide_lhs,
+            hide_keywords,
+        } => {
+            let result_expr = symbolic_result.and_then(symbolic_result_expr);
+            let body = layout_symbolic_eval(
+                expr,
+                keywords,
+                result_expr.as_ref(),
+                *hide_lhs,
+                *hide_keywords,
+                &style,
+                &shaper,
+                options,
+            );
+            (None, body)
         }
-        Statement::Evaluate(expr) => (None, layout(expr, &style)),
+        Statement::Evaluate(expr) => {
+            let expr_layout = layout_with_options(expr, &style, &shaper, options);
+            let body = if let Some(grid) = matrix_result {
+                let grid_layout = grid.to_layout(&style, &shaper);
+                combine_with_result(expr_layout, grid_layout, &style, &shaper)
+            } else {
+                expr_layout
+            };
+            (None, body)
+        }
     };
     MathLayout { head, body }
 }
@@ -706,57 +755,139 @@ pub fn default_format_options(worksheet: &Worksheet) -> FormatOptions {
     }
 }
 
-fn base_outcome(
+fn format_region_value(
+    value: &Value,
+    opts: &FormatOptions,
+    display_unit: Option<&str>,
+    unit_system: UnitSystemSetting,
+    format: &ResultFormat,
+    use_result_format: bool,
+) -> Result<(String, Option<FormattedMatrix>), String> {
+    if matches!(value, Value::Vector(_) | Value::Matrix(_)) {
+        let effective = if use_result_format {
+            *format
+        } else {
+            result_format_from_legacy_options(opts)
+        };
+        if let Some(grid) = FormattedMatrix::from_value_with_unit(value, &effective, display_unit) {
+            let text = grid.flat_text();
+            return Ok((text, Some(grid)));
+        }
+    }
+    if use_result_format {
+        let rendered = if let Some(unit) = display_unit.map(str::trim).filter(|u| !u.is_empty()) {
+            format_value_in_unit_with_result_format(value, unit, format)
+        } else if unit_system.converts_display_units() {
+            if let Value::Quantity(quantity) = value
+                && let Some(unit) = unit_system.canonical_unit(quantity.dim)
+            {
+                match format_value_in_unit_with_result_format(value, unit, format) {
+                    Ok(text) => Ok(text),
+                    Err(_) => Ok(format_value_with_result_format(value, format)),
+                }
+            } else {
+                Ok(format_value_with_result_format(value, format))
+            }
+        } else {
+            Ok(format_value_with_result_format(value, format))
+        };
+        rendered.map(|text| (text, None))
+    } else {
+        format_result_for_unit_system(value, opts, display_unit, unit_system)
+            .map(|text| (text, None))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn base_outcome_with_format(
     shows_result: bool,
     result: &Result<Value, EvalError>,
     opts: &FormatOptions,
     display_unit: Option<&str>,
     unit_system: UnitSystemSetting,
-) -> Option<EvalOutcome> {
+    format: &ResultFormat,
+    use_result_format: bool,
+) -> (Option<EvalOutcome>, Option<FormattedMatrix>) {
     match result {
         Ok(value) => match value {
-            Value::Error(error) => Some(EvalOutcome::Error(format!("error: {error}"))),
-            Value::Undefined => Some(EvalOutcome::Value("undefined".to_string())),
+            Value::Error(error) => (Some(EvalOutcome::Error(format!("error: {error}"))), None),
+            Value::Undefined => (Some(EvalOutcome::Value("undefined".to_string())), None),
             _ if shows_result => {
-                match format_result_for_unit_system(value, opts, display_unit, unit_system) {
-                    Ok(formatted) => Some(EvalOutcome::Value(formatted)),
-                    Err(err) => Some(EvalOutcome::Error(format!("error: {err}"))),
+                match format_region_value(
+                    value,
+                    opts,
+                    display_unit,
+                    unit_system,
+                    format,
+                    use_result_format,
+                ) {
+                    Ok((text, grid)) => (Some(EvalOutcome::Value(text)), grid),
+                    Err(error) => (Some(EvalOutcome::Error(format!("error: {error}"))), None),
                 }
             }
-            _ => None,
+            _ => (None, None),
         },
-        Err(error) => Some(EvalOutcome::Error(format!("error: {error}"))),
+        Err(error) => (Some(EvalOutcome::Error(format!("error: {error}"))), None),
     }
 }
 
-fn outcome_from_evaluation(
+#[allow(clippy::too_many_arguments)]
+fn outcome_from_evaluation_with_format(
     shows_result: bool,
     evaluation: Option<&RegionEvaluation>,
     opts: &FormatOptions,
     display_unit: Option<&str>,
     unit_system: UnitSystemSetting,
-) -> Option<EvalOutcome> {
-    let evaluation = evaluation?;
+    format: &ResultFormat,
+    use_result_format: bool,
+) -> (Option<EvalOutcome>, Option<FormattedMatrix>) {
+    let Some(evaluation) = evaluation else {
+        return (None, None);
+    };
     match evaluation.state {
-        RegionState::Empty | RegionState::NotRun => None,
+        RegionState::Empty | RegionState::NotRun => (None, None),
         RegionState::Pending => match &evaluation.result {
-            Some(result) => base_outcome(shows_result, result, opts, display_unit, unit_system)
-                .map(EvalOutcome::into_stale),
-            None => Some(EvalOutcome::Pending),
+            Some(result) => {
+                let (outcome, grid) = base_outcome_with_format(
+                    shows_result,
+                    result,
+                    opts,
+                    display_unit,
+                    unit_system,
+                    format,
+                    use_result_format,
+                );
+                (outcome.map(EvalOutcome::into_stale), grid)
+            }
+            None => (Some(EvalOutcome::Pending), None),
         },
-        RegionState::Stale => evaluation
-            .result
-            .as_ref()
-            .and_then(|result| base_outcome(shows_result, result, opts, display_unit, unit_system))
-            .map(EvalOutcome::into_stale),
-        RegionState::Ok => evaluation
-            .result
-            .as_ref()
-            .and_then(|result| base_outcome(shows_result, result, opts, display_unit, unit_system)),
-        RegionState::Error => evaluation
-            .result
-            .as_ref()
-            .and_then(|result| base_outcome(shows_result, result, opts, display_unit, unit_system)),
+        RegionState::Stale => {
+            let Some(result) = &evaluation.result else {
+                return (None, None);
+            };
+            let (outcome, grid) = base_outcome_with_format(
+                shows_result,
+                result,
+                opts,
+                display_unit,
+                unit_system,
+                format,
+                use_result_format,
+            );
+            (outcome.map(EvalOutcome::into_stale), grid)
+        }
+        RegionState::Ok | RegionState::Error => match &evaluation.result {
+            Some(result) => base_outcome_with_format(
+                shows_result,
+                result,
+                opts,
+                display_unit,
+                unit_system,
+                format,
+                use_result_format,
+            ),
+            None => (None, None),
+        },
     }
 }
 
@@ -791,6 +922,7 @@ fn placeholder_math_layout() -> MathLayout {
     MathLayout { head: None, body }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn math_region_size(
     layout: &MathLayout,
     source: &str,
@@ -799,6 +931,7 @@ fn math_region_size(
     editing: bool,
     style: &LayoutStyle,
     explicit_size: Option<mathcrab_document::Size>,
+    result_embedded: bool,
 ) -> Size {
     let mut width = layout.content_width(style);
     if editing {
@@ -812,6 +945,7 @@ fn math_region_size(
     }
     let lines = math_lines_for(layout, editing, parse_error.is_some(), outcome);
     if let Some(outcome) = outcome
+        && !result_embedded
         && let Some(origin) = lines.result_origin
     {
         width = width
@@ -1049,59 +1183,109 @@ fn build_region_display(
     match &region.kind {
         RegionKind::Math(statement) => {
             let evaluation = evaluations.get(&region.id);
-            let eval_state = if is_disabled {
+            let mut eval_state = if is_disabled {
                 RegionState::Empty
             } else {
                 evaluation.map_or(RegionState::NotRun, |item| item.state)
             };
-            let (source, layout, parse_error, editing, shows_result) = if let Some(editor) = editor
-            {
-                let source = editor
-                    .region_source(region.id)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| to_text(statement));
-                let parse_state = editor.region_parse_state(region.id);
-                let parse_error = parse_state.and_then(ParseState::diagnostic).cloned();
-                let editing = editor.active_region() == Some(region.id);
-                let shows_result = match parse_state {
-                    Some(ParseState::Empty) => false,
-                    Some(ParseState::Valid(parsed)) => {
-                        matches!(parsed, Statement::Evaluate(_))
-                    }
-                    Some(ParseState::Invalid(_)) => matches!(
-                        editor.region_last_valid_statement(region.id),
-                        Some(Statement::Evaluate(_))
-                    ),
-                    None => matches!(statement, Statement::Evaluate(_)),
+            let (source, effective_statement, parse_error, editing, empty_source) =
+                if let Some(editor) = editor {
+                    let source = editor
+                        .region_source(region.id)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| to_text(statement));
+                    let parse_state = editor.region_parse_state(region.id);
+                    let parse_error = parse_state.and_then(ParseState::diagnostic).cloned();
+                    let editing = editor.active_region() == Some(region.id);
+                    let (effective, empty) = match parse_state {
+                        Some(ParseState::Empty) => (None, true),
+                        Some(ParseState::Valid(parsed)) => (Some(parsed.clone()), false),
+                        Some(ParseState::Invalid(_)) => {
+                            let last = editor
+                                .region_last_valid_statement(region.id)
+                                .cloned()
+                                .unwrap_or_else(|| statement.clone());
+                            (Some(last), false)
+                        }
+                        None => (Some(statement.clone()), false),
+                    };
+                    (source, effective, parse_error, editing, empty)
+                } else {
+                    (
+                        to_text(statement),
+                        Some(statement.clone()),
+                        None,
+                        false,
+                        false,
+                    )
                 };
-                let layout = match parse_state {
-                    Some(ParseState::Empty) => placeholder_math_layout(),
-                    Some(ParseState::Valid(parsed)) => math_layout(parsed),
-                    Some(ParseState::Invalid(_)) => {
-                        let last = editor
-                            .region_last_valid_statement(region.id)
-                            .unwrap_or(statement);
-                        math_layout(last)
-                    }
-                    None => math_layout(statement),
-                };
-                (source, layout, parse_error, editing, shows_result)
-            } else {
-                let source = to_text(statement);
-                let layout = math_layout(statement);
-                (
-                    source,
-                    layout,
-                    None,
-                    false,
-                    matches!(statement, Statement::Evaluate(_)),
-                )
-            };
             let display_unit = display_units.get(&region.id).map(String::as_str);
-            let outcome = if is_disabled {
-                None
+            let custom_format = region_has_custom_format(worksheet, region.id);
+            let effective_format = effective_result_format(worksheet, Some(region.id));
+            let legacy_format = result_format_from_legacy_options(opts);
+            let active_format = if custom_format {
+                &effective_format
             } else {
-                outcome_from_evaluation(shows_result, evaluation, opts, display_unit, unit_system)
+                &legacy_format
+            };
+            let mut outcome = None;
+            let mut result_matrix = None;
+            let mut result_embedded = false;
+            let mut symbolic_result = None;
+            if !is_disabled {
+                match &effective_statement {
+                    Some(Statement::SymbolicEval { expr, keywords, .. }) => {
+                        match evaluate_symbolic_statement(expr, keywords) {
+                            Ok(text) => {
+                                let parseable = symbolic_result_expr(&text).is_some();
+                                symbolic_result = Some(text.clone());
+                                outcome = Some(EvalOutcome::Value(text));
+                                result_embedded = parseable;
+                                eval_state = RegionState::Ok;
+                            }
+                            Err(message) => {
+                                outcome = Some(EvalOutcome::Error(format!("error: {message}")));
+                                eval_state = RegionState::Error;
+                            }
+                        }
+                    }
+                    Some(Statement::Evaluate(_)) => {
+                        let (computed, grid) = outcome_from_evaluation_with_format(
+                            true,
+                            evaluation,
+                            opts,
+                            display_unit,
+                            unit_system,
+                            active_format,
+                            custom_format,
+                        );
+                        outcome = computed;
+                        result_matrix = grid;
+                        result_embedded = result_matrix.is_some();
+                    }
+                    Some(_) => {
+                        let (computed, _) = outcome_from_evaluation_with_format(
+                            false,
+                            evaluation,
+                            opts,
+                            display_unit,
+                            unit_system,
+                            active_format,
+                            custom_format,
+                        );
+                        outcome = computed;
+                    }
+                    None => {}
+                }
+            }
+            let layout = if empty_source || effective_statement.is_none() {
+                placeholder_math_layout()
+            } else {
+                math_layout(
+                    effective_statement.as_ref().unwrap_or(statement),
+                    symbolic_result.as_deref(),
+                    result_matrix.as_ref(),
+                )
             };
             let bounds = math_region_size(
                 &layout,
@@ -1111,6 +1295,7 @@ fn build_region_display(
                 editing,
                 style,
                 worksheet.region_size(region.id),
+                result_embedded,
             );
             Some((
                 RegionDisplay {
@@ -1125,6 +1310,8 @@ fn build_region_display(
                         parse_error,
                         editing,
                         eval_state,
+                        result_matrix,
+                        result_embedded,
                     },
                 },
                 bounds,
