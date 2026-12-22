@@ -9,7 +9,7 @@
 
 ## Boundary and architecture
 
-- Only `app.rs` may depend on egui/eframe. All other modules are pure/toolkit-
+- Only `app.rs` and its private submodules in `app/` may depend on egui/eframe. All other modules are pure/toolkit-
   independent and unit/headlessly testable; `egui_kittest` headless tests are
   permitted in `crates/mathcrab-app/tests/` and require no display/GPU.
 - Public module map: `domain`, `dependency`, `recalc`, `scheduler`, `editor`,

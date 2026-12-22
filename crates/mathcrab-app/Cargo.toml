@@ -40,12 +40,10 @@ egui = "0.38.1"
 krilla = { version = "0.8.2", default-features = false, features = ["simple-text", "raster-images"] }
 rfd = "0.18.0"
 directories = "6.0.0"
-# PNG/JPEG decoding for the window icon, splash, image regions and PDF export.
+# PNG/JPEG decoding for the app icon, image regions and PDF export.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 # Preserves the Custom worksheet unit-system marker in worksheet metadata.
 serde_json = "1"
-# Renders the bundled SVG icon set with the theme colour (no text, no raster images).
-resvg = { version = "0.51.0", default-features = false }
 
 [dev-dependencies]
 egui_kittest = "0.38.1"

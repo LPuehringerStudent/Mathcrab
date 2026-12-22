@@ -1,5 +1,5 @@
-//! Headless tests for the branding surfaces: toolbar icons, startup splash
-//! and the About dialog.
+//! Headless tests for the branding surfaces: toolbar icons, startup and
+//! the About dialog.
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -10,7 +10,6 @@ fn harness(app: MathcrabApp) -> Harness<'static, MathcrabApp> {
     Harness::builder()
         .with_size(egui::vec2(1200.0, 800.0))
         .with_max_steps(40)
-        // Frame-rate steps, so the splash timing is observable (animations take more steps).
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(|ui, app: &mut MathcrabApp| app.show(ui), app)
 }
@@ -36,39 +35,18 @@ fn toolbar_buttons_keep_their_labels_with_icons() {
 }
 
 #[test]
-fn splash_shows_on_start_and_a_click_dismisses_it() {
-    let app = MathcrabApp::with_preferences_path(StartupOptions::default(), None).with_splash();
-    let mut harness = harness(app);
-    harness.step();
-    assert!(harness.state().splash_visible());
-
-    harness.get_by_label("File").click();
-    harness.step();
-    harness.step();
-    assert!(!harness.state().splash_visible());
-}
-
-#[test]
-fn splash_times_out_on_its_own() {
-    let app = MathcrabApp::with_preferences_path(StartupOptions::default(), None).with_splash();
-    let mut harness = harness(app);
-    harness.step();
-    assert!(harness.state().splash_visible());
-    // Hold (1.4 s) plus fade (0.3 s) at 60 frames per second, with margin.
-    for _ in 0..120 {
-        harness.step();
-    }
-    assert!(!harness.state().splash_visible());
-}
-
-#[test]
-fn splash_is_off_without_opt_in() {
+fn first_frame_is_the_interactive_worksheet() {
     let mut harness = harness(MathcrabApp::with_preferences_path(
         StartupOptions::default(),
         None,
     ));
+    // One frame, no settling: nothing may cover or delay the worksheet.
     harness.step();
-    assert!(!harness.state().splash_visible());
+    harness.get_by_label("Worksheet canvas");
+    harness.get_by_label("File").click();
+    harness.step();
+    harness.step();
+    harness.get_by_label("Open…");
 }
 
 #[test]
