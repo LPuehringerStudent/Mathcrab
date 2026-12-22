@@ -1896,6 +1896,7 @@ dependencies = [
  "mathcrab-parser",
  "mathcrab-plot",
  "mathcrab-render",
+ "mathcrab-symbolic",
  "resvg",
  "rfd",
  "serde_json",

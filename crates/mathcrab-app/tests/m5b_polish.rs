@@ -477,7 +477,10 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
     assert!(harness.get_by_label("Math").is_focused());
     harness.key_press(egui::Key::Tab);
     harness.run();
-    assert!(harness.get_by_label("Formatting").is_focused());
+    assert!(harness.get_by_label("Matrices/Tables").is_focused());
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    assert!(harness.get_by_label("Math Formatting").is_focused());
 
     // Focusing a region via keyboard/accessibility selects it and shows the
     // editor role while editing; arrow keys are locked to region movement.

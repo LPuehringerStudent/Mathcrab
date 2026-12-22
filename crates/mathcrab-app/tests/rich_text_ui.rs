@@ -1015,3 +1015,35 @@ fn rich_text_typing_undo_and_redo_round_trip() {
     assert_eq!(document.plain_text(), "abc");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ribbon_tabs_keep_wp40_and_wp39_order_and_fit_1280px() {
+    let dir = temp_dir("ribbon-tabs-order");
+    let app = app_with_paths(&dir);
+    let harness = build_harness(app);
+    let mut previous_right = 0.0_f32;
+    for label in [
+        "Math",
+        "Matrices/Tables",
+        "Math Formatting",
+        "Text Formatting",
+        "Plots",
+        "Document",
+        "Calculation",
+    ] {
+        let rect = harness.get_by_label(label).rect();
+        assert!(
+            rect.min.x >= previous_right - 2.0,
+            "tab {label} overlaps previous tab: min={} previous_right={previous_right}",
+            rect.min.x
+        );
+        assert!(rect.max.x <= 1280.0, "tab {label} clips: {}", rect.max.x);
+        previous_right = rect.max.x;
+    }
+    let shortcuts_left = harness.get_by_label_contains("Shortcuts").rect().min.x;
+    assert!(
+        previous_right <= shortcuts_left,
+        "ribbon tabs overlap right-aligned shortcuts: tabs end {previous_right}, shortcuts start {shortcuts_left}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
