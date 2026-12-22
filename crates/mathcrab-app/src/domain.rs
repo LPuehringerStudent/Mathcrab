@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 
 use mathcrab_core::{EvalError, Expr, FormatOptions, Statement, Value};
 use mathcrab_document::{
-    McrabError, Page, PageViewMode, Position, Region, RegionKind, Worksheet, read_mcrab_path,
+    McrabError, Page, PageViewMode, PlotRegion, Position, Region, RegionKind, Worksheet,
+    read_mcrab_path,
 };
+use mathcrab_plot::PlotKind;
 use mathcrab_render::{LayoutBox, LayoutStyle, layout, to_text};
 
 use crate::calculation::{
@@ -23,6 +25,10 @@ use crate::document_regions::{
     disabled_region_ids, solve_block_child_ids, table_column_statements,
 };
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
+use crate::plot_ui::{
+    PlotRenderData, default_plot_size, environment_for_region, evaluate_plot_region,
+    plot_region_expressions,
+};
 use crate::recalc::{
     IncrementalEngine, RegionEvaluation, RegionSpec, RegionState, full_recompute_with_settings,
 };
@@ -442,6 +448,13 @@ pub enum RegionDisplayKind {
         /// Whether this text region is currently in edit mode.
         editing: bool,
     },
+    /// A live 2D XY or polar plot region with evaluated layout data.
+    Plot {
+        /// Persisted plot model and inline expression placeholders.
+        plot: PlotRegion,
+        /// Evaluated scene, inline placeholder boxes, and error state.
+        render: PlotRenderData,
+    },
 }
 
 /// One positioned region prepared for the page canvas.
@@ -523,6 +536,36 @@ impl RegionDisplay {
                     format!("Text region {}: {}", self.id, text)
                 }
             }
+            RegionDisplayKind::Plot { plot, render } => {
+                let kind_name = match plot.plot.kind {
+                    PlotKind::Xy => "XY plot",
+                    PlotKind::Polar => "Polar plot",
+                };
+                if let Some(error) = &render.error {
+                    format!("{kind_name} region {}: error: {error}", self.id)
+                } else {
+                    let expressions: Vec<&str> = plot
+                        .plot
+                        .traces
+                        .iter()
+                        .filter_map(|trace| match plot.plot.kind {
+                            PlotKind::Xy => trace
+                                .y_expr
+                                .as_deref()
+                                .filter(|expression| !expression.trim().is_empty()),
+                            PlotKind::Polar => trace
+                                .r_expr
+                                .as_deref()
+                                .filter(|expression| !expression.trim().is_empty()),
+                        })
+                        .collect();
+                    if expressions.is_empty() {
+                        format!("{kind_name} region {}: (empty plot)", self.id)
+                    } else {
+                        format!("{kind_name} region {}: {}", self.id, expressions.join(", "))
+                    }
+                }
+            }
         }
     }
 
@@ -531,6 +574,24 @@ impl RegionDisplay {
         match &self.kind {
             RegionDisplayKind::Math { eval_state, .. } => *eval_state,
             RegionDisplayKind::Text { .. } => RegionState::Empty,
+            RegionDisplayKind::Plot { plot, render } => {
+                if render.error.is_some() {
+                    RegionState::Error
+                } else if plot.plot.traces.iter().any(|trace| match plot.plot.kind {
+                    PlotKind::Xy => trace
+                        .y_expr
+                        .as_deref()
+                        .is_some_and(|expression| !expression.trim().is_empty()),
+                    PlotKind::Polar => trace
+                        .r_expr
+                        .as_deref()
+                        .is_some_and(|expression| !expression.trim().is_empty()),
+                }) {
+                    RegionState::Ok
+                } else {
+                    RegionState::Empty
+                }
+            }
         }
     }
 
@@ -828,6 +889,11 @@ pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Ve
                 used_ids.insert(region.id);
                 specs.push(RegionSpec::text(region.id, source));
             }
+            RegionKind::Plot(plot) => {
+                let expressions = plot_region_expressions(plot);
+                let source = expressions.join("\n");
+                specs.push(RegionSpec::plot(region.id, source, expressions));
+            }
             RegionKind::RichText(document) => {
                 let text_id = if used_ids.insert(region.id) {
                     region.id
@@ -881,7 +947,9 @@ fn collect_math_text_regions(worksheet: &Worksheet) -> Vec<(&Region, usize)> {
     fn visit<'a>(regions: &'a [Region], page: usize, out: &mut Vec<(&'a Region, usize)>) {
         for region in regions {
             match &region.kind {
-                RegionKind::Math(_) | RegionKind::Text(_) => out.push((region, page)),
+                RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::Plot(_) => {
+                    out.push((region, page));
+                }
                 RegionKind::Area(area) => visit(&area.children, page, out),
                 _ => {}
             }
@@ -891,7 +959,9 @@ fn collect_math_text_regions(worksheet: &Worksheet) -> Vec<(&Region, usize)> {
     for region in worksheet.regions() {
         let page = worksheet.region_page(region.id).unwrap_or(0);
         match &region.kind {
-            RegionKind::Math(_) | RegionKind::Text(_) => out.push((region, page)),
+            RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::Plot(_) => {
+                out.push((region, page));
+            }
             RegionKind::Area(area) => visit(&area.children, page, &mut out),
             _ => {}
         }
@@ -1081,6 +1151,37 @@ fn build_region_display(
                 bounds,
             ))
         }
+        RegionKind::Plot(plot) => {
+            let (default_width, default_height) = default_plot_size(plot.plot.kind);
+            let explicit = worksheet.region_size(region.id);
+            let content_width = explicit.map_or(default_width, |size| {
+                let width = finite_positive(size.width);
+                if width > 0.0 { width } else { default_width }
+            });
+            let content_height = explicit.map_or(default_height, |size| {
+                let height = finite_positive(size.height);
+                if height > 0.0 { height } else { default_height }
+            });
+            let env = environment_for_region(worksheet, region.id, evaluations, editor);
+            let render = evaluate_plot_region(plot, &env, content_width, content_height);
+            let bounds = Size {
+                width: (content_width + 2.0 * REGION_PADDING).max(24.0),
+                height: (content_height + 2.0 * REGION_PADDING).max(20.0),
+            };
+            Some((
+                RegionDisplay {
+                    id: region.id,
+                    page,
+                    pos: region.pos,
+                    bounds,
+                    kind: RegionDisplayKind::Plot {
+                        plot: plot.clone(),
+                        render,
+                    },
+                },
+                bounds,
+            ))
+        }
         _ => None,
     }
 }
@@ -1119,19 +1220,21 @@ pub fn build_worksheet_displays_with_margins(
     let layout = compute_layout(worksheet, &measured, margins);
     let mut error_ids: BTreeSet<u64> = BTreeSet::new();
     for display in &base_displays {
-        let RegionDisplayKind::Math {
-            outcome,
-            parse_error,
-            eval_state,
-            ..
-        } = &display.kind
-        else {
-            continue;
+        let has_error = match &display.kind {
+            RegionDisplayKind::Math {
+                outcome,
+                parse_error,
+                eval_state,
+                ..
+            } => {
+                parse_error.is_some()
+                    || *eval_state == RegionState::Error
+                    || outcome.as_ref().is_some_and(EvalOutcome::is_error)
+                    || outcome.as_ref().is_some_and(EvalOutcome::stale_was_error)
+            }
+            RegionDisplayKind::Plot { render, .. } => render.error.is_some(),
+            RegionDisplayKind::Text { .. } => false,
         };
-        let has_error = parse_error.is_some()
-            || *eval_state == RegionState::Error
-            || outcome.as_ref().is_some_and(EvalOutcome::is_error)
-            || outcome.as_ref().is_some_and(EvalOutcome::stale_was_error);
         if has_error {
             error_ids.insert(display.id);
         }

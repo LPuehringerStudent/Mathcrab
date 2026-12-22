@@ -524,7 +524,10 @@ pub fn compute_layout(
                     );
                     let _ = include;
                 }
-                RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::RichText(_) => {
+                RegionKind::Math(_)
+                | RegionKind::Text(_)
+                | RegionKind::Plot(_)
+                | RegionKind::RichText(_) => {
                     let bounds = measured.get(&region.id).copied().unwrap_or(DisplaySize {
                         width: 120.0,
                         height: 24.0,
@@ -724,7 +727,10 @@ fn layout_area_children(
                     depth,
                 });
             }
-            RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::RichText(_) => {
+            RegionKind::Math(_)
+            | RegionKind::Text(_)
+            | RegionKind::Plot(_)
+            | RegionKind::RichText(_) => {
                 let bounds = measured.get(&child.id).copied().unwrap_or(DisplaySize {
                     width: 120.0,
                     height: 24.0,
@@ -906,7 +912,10 @@ pub fn build_document_region_displays(
                 RegionKind::Include(include) => DocumentRegionKind::Include {
                     path: include.path.clone(),
                 },
-                RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::RichText(_) => continue,
+                RegionKind::Math(_)
+                | RegionKind::Text(_)
+                | RegionKind::Plot(_)
+                | RegionKind::RichText(_) => continue,
             };
             displays.push(DocumentRegionDisplay {
                 id: region.id,

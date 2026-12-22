@@ -94,6 +94,11 @@ pub struct RegionSpec {
     pub is_text: bool,
     /// Input-table data defining column vectors when present.
     pub table: Option<TableData>,
+    /// True for plot regions tracked for dependency invalidation only.
+    pub is_plot: bool,
+    /// Plot trace and axis expression sources used for dependency edges and
+    /// plot content-change detection. Empty for non-plot regions.
+    pub plot_expressions: Vec<String>,
 }
 
 impl RegionSpec {
@@ -106,6 +111,8 @@ impl RegionSpec {
             parse_invalid: false,
             is_text: false,
             table: None,
+            is_plot: false,
+            plot_expressions: Vec::new(),
         }
     }
 
@@ -131,6 +138,8 @@ impl RegionSpec {
             parse_invalid: true,
             is_text: false,
             table: None,
+            is_plot: false,
+            plot_expressions: Vec::new(),
         }
     }
 
@@ -143,6 +152,8 @@ impl RegionSpec {
             parse_invalid: false,
             is_text: false,
             table: None,
+            is_plot: false,
+            plot_expressions: Vec::new(),
         }
     }
 
@@ -155,6 +166,23 @@ impl RegionSpec {
             parse_invalid: false,
             is_text: true,
             table: None,
+            is_plot: false,
+            plot_expressions: Vec::new(),
+        }
+    }
+
+    /// Plot region spec; participates in dependency invalidation but is not
+    /// evaluated by the math engine.
+    pub fn plot(id: RegionId, source: impl Into<String>, plot_expressions: Vec<String>) -> Self {
+        Self {
+            id,
+            source: source.into(),
+            statement: None,
+            parse_invalid: false,
+            is_text: false,
+            table: None,
+            is_plot: true,
+            plot_expressions,
         }
     }
 
@@ -167,6 +195,8 @@ impl RegionSpec {
             parse_invalid: false,
             is_text: false,
             table: Some(table),
+            is_plot: false,
+            plot_expressions: Vec::new(),
         }
     }
 
@@ -426,7 +456,9 @@ impl IncrementalEngine {
                     if changed {
                         let effective = old_spec.statement != spec.statement
                             || old_spec.table != spec.table
-                            || old_spec.is_text != spec.is_text;
+                            || old_spec.is_text != spec.is_text
+                            || old_spec.is_plot != spec.is_plot
+                            || old_spec.plot_expressions != spec.plot_expressions;
                         let parse = old_spec.parse_invalid != spec.parse_invalid;
                         if effective {
                             effective_changed.insert(spec.id);
@@ -457,15 +489,17 @@ impl IncrementalEngine {
         }
         self.order = new_order;
 
-        let graph_inputs: Vec<(RegionId, Vec<Statement>)> = self
+        let graph_inputs: Vec<(RegionId, Vec<Statement>, Vec<String>)> = self
             .order
             .iter()
             .filter_map(|id| {
                 let entry = self.entries.get(id)?;
                 if entry.spec.is_text {
-                    Some((*id, Vec::new()))
+                    Some((*id, Vec::new(), Vec::new()))
                 } else if let Some(table) = &entry.spec.table {
-                    Some((*id, table_column_statements(table)))
+                    Some((*id, table_column_statements(table), Vec::new()))
+                } else if entry.spec.is_plot {
+                    Some((*id, Vec::new(), entry.spec.plot_expressions.clone()))
                 } else {
                     Some((
                         *id,
@@ -475,11 +509,12 @@ impl IncrementalEngine {
                             .iter()
                             .cloned()
                             .collect::<Vec<Statement>>(),
+                        entry.spec.plot_expressions.clone(),
                     ))
                 }
             })
             .collect();
-        let new_graph = DependencyIndex::build_multi(&graph_inputs);
+        let new_graph = DependencyIndex::build_combined(&graph_inputs);
 
         for id in &self.order {
             let Some(entry) = self.entries.get_mut(id) else {
@@ -634,7 +669,17 @@ impl IncrementalEngine {
         }
         self.refresh_stale_states();
 
-        let dirty: Vec<RegionId> = self.evaluation_order_for(self.pending_dirty.iter().copied());
+        let plot_dirty: BTreeSet<RegionId> = affected
+            .iter()
+            .copied()
+            .filter(|id| self.entries.get(id).is_some_and(|entry| entry.spec.is_plot))
+            .collect();
+        let dirty: Vec<RegionId> = self.evaluation_order_for(
+            self.pending_dirty
+                .iter()
+                .copied()
+                .chain(plot_dirty.iter().copied()),
+        );
         let report = SyncReport {
             generation: self.generation,
             dirty,
