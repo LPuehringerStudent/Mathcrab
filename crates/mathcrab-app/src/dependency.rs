@@ -417,8 +417,10 @@ pub fn extract_plot_symbols(region: RegionId, expressions: &[String]) -> Stateme
             continue;
         };
         let expr = match &statement {
-            Statement::Evaluate(expr) => expr,
-            Statement::Define { expr, .. } | Statement::DefineFunction { body: expr, .. } => expr,
+            Statement::Evaluate(expr) | Statement::SymbolicEval { expr, .. } => expr,
+            Statement::Define { expr, .. }
+            | Statement::GlobalDefine { expr, .. }
+            | Statement::DefineFunction { body: expr, .. } => expr,
         };
         let collected = collect_references(expr, &mut truncated);
         for reference in collected {
