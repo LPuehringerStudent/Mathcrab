@@ -8,7 +8,7 @@
 //! document invariants used by canonical `.mcrab` serialization.
 
 use mathcrab_core::{Expr, Statement};
-use mathcrab_document::{Page, Position, Region, RegionKind, Size, Worksheet};
+use mathcrab_document::{Page, Position, Region, RegionKind, RichTextDocument, Size, Worksheet};
 
 use crate::domain::{PAGE_GAP, REGION_PADDING, Size as DisplaySize, page_layouts};
 use crate::render_bridge::Point;
@@ -35,6 +35,8 @@ pub enum RegionTool {
     Math,
     /// Create an empty plain text region focused for multiline text entry.
     Text,
+    /// Create a styled rich text box with inline embedded math support.
+    RichText,
 }
 
 impl RegionTool {
@@ -43,6 +45,7 @@ impl RegionTool {
         match self {
             Self::Math => "Math region",
             Self::Text => "Text region",
+            Self::RichText => "Text box",
         }
     }
 
@@ -51,6 +54,7 @@ impl RegionTool {
         match self {
             Self::Math => "Click a page or press Enter to place a math region (Esc cancels)",
             Self::Text => "Click a page or press Enter to place a text region (Esc cancels)",
+            Self::RichText => "Click a page or press Enter to place a rich text box (Esc cancels)",
         }
     }
 }
@@ -149,6 +153,7 @@ pub fn create_region_at(
     let kind = match tool {
         RegionTool::Math => RegionKind::Math(Statement::Evaluate(Expr::Number(0.0))),
         RegionTool::Text => RegionKind::Text(String::new()),
+        RegionTool::RichText => RegionKind::RichText(RichTextDocument::from_plain_text("")),
     };
     let id = worksheet.add(pos, kind);
     if page > 0 {

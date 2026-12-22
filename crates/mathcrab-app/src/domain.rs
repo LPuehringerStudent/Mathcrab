@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use mathcrab_core::{
     EvalError, Expr, FormatOptions, Statement, Value, format_value, format_value_in_unit,
 };
-use mathcrab_document::{McrabError, Page, Position, RegionKind, Worksheet, read_mcrab_path};
+use mathcrab_document::{
+    McrabError, Page, Position, RegionKind, RichTextDocument, Worksheet, read_mcrab_path,
+};
 use mathcrab_render::{LayoutBox, LayoutStyle, layout, to_text};
 
 use crate::dependency::RegionId;
@@ -431,6 +433,16 @@ pub enum RegionDisplayKind {
         /// Whether this text region is currently in edit mode.
         editing: bool,
     },
+    /// A styled rich text region with optional inline embedded math.
+    RichText {
+        /// Live rich text document (paragraph styles, runs, hyperlinks and
+        /// embedded math statements).
+        document: RichTextDocument,
+        /// Live evaluation outcomes keyed by embedded math id.
+        outcomes: BTreeMap<u64, Option<EvalOutcome>>,
+        /// Whether this rich text region is currently in edit mode.
+        editing: bool,
+    },
 }
 
 /// One positioned region prepared for the page canvas.
@@ -512,6 +524,22 @@ impl RegionDisplay {
                     format!("Text region {}: {}", self.id, text)
                 }
             }
+            RegionDisplayKind::RichText {
+                document, outcomes, ..
+            } => {
+                let text = document.plain_text();
+                let mut label = if text.trim().is_empty() && document.has_no_embedded_math() {
+                    format!("Text region {}: (empty text region)", self.id)
+                } else {
+                    format!("Text region {}: {}", self.id, text)
+                };
+                for embedded in document.embedded_math() {
+                    if let Some(Some(outcome)) = outcomes.get(&embedded.id) {
+                        label.push_str(&format!(" = {}", outcome.text()));
+                    }
+                }
+                label
+            }
         }
     }
 
@@ -519,7 +547,9 @@ impl RegionDisplay {
     pub fn eval_state(&self) -> RegionState {
         match &self.kind {
             RegionDisplayKind::Math { eval_state, .. } => *eval_state,
-            RegionDisplayKind::Text { .. } => RegionState::Empty,
+            RegionDisplayKind::Text { .. } | RegionDisplayKind::RichText { .. } => {
+                RegionState::Empty
+            }
         }
     }
 
@@ -798,13 +828,16 @@ pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Ve
                 specs.push(RegionSpec::text(region.id, source));
             }
             RegionKind::RichText(document) => {
+                let live_document = editor
+                    .and_then(|editor| editor.region_rich_text_document(region.id))
+                    .unwrap_or(document);
                 let text_id = if used_ids.insert(region.id) {
                     region.id
                 } else {
                     unique_spec_id(&mut used_ids, &mut next_synthetic)
                 };
-                specs.push(RegionSpec::text(text_id, document.plain_text()));
-                for embedded in document.embedded_math() {
+                specs.push(RegionSpec::text(text_id, live_document.plain_text()));
+                for embedded in live_document.embedded_math() {
                     let embedded_id = if used_ids.insert(embedded.id) {
                         embedded.id
                     } else {
@@ -1022,6 +1055,66 @@ pub fn evaluate_worksheet_with_options(
                     bounds,
                     kind: RegionDisplayKind::Text {
                         text: display_text,
+                        editing,
+                    },
+                });
+            }
+            RegionKind::RichText(document) => {
+                let live_document = editor
+                    .and_then(|editor| editor.region_rich_text_document(region.id))
+                    .unwrap_or(document)
+                    .clone();
+                let editing =
+                    editor.is_some_and(|editor| editor.active_region() == Some(region.id));
+                let width = text_region_width(worksheet, region.id, page, region.pos);
+                let explicit = worksheet.region_size(region.id);
+                let content_width = explicit.map_or(width, |size| {
+                    let explicit_width = finite_positive(size.width);
+                    if explicit_width > 0.0 {
+                        explicit_width
+                    } else {
+                        width
+                    }
+                });
+                let mut outcomes = BTreeMap::new();
+                let mut embedded_results = BTreeMap::new();
+                for embedded in live_document.embedded_math() {
+                    let shows_result = matches!(embedded.statement, Statement::Evaluate(_));
+                    let outcome = outcome_from_evaluation(
+                        shows_result,
+                        evaluations.get(&embedded.id),
+                        opts,
+                        None,
+                    );
+                    if let Some(outcome) = &outcome {
+                        embedded_results.insert(embedded.id, outcome.sheet_text());
+                    }
+                    outcomes.insert(embedded.id, outcome);
+                }
+                let layout = crate::rich_text_editor::layout_rich_text(
+                    &live_document,
+                    content_width,
+                    TEXT_FONT_SIZE,
+                    &crate::rich_text_editor::DeterministicRichTextMeasurer,
+                    &crate::rich_text_editor::RichTextLayoutOptions {
+                        embedded_results,
+                        active_embedded: None,
+                    },
+                );
+                let content_height = layout.height.max(TEXT_LINE_HEIGHT);
+                let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
+                let bounds = Size {
+                    width: (width + 2.0 * REGION_PADDING).max(24.0),
+                    height: (content_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
+                };
+                displays.push(RegionDisplay {
+                    id: region.id,
+                    page,
+                    pos: region.pos,
+                    bounds,
+                    kind: RegionDisplayKind::RichText {
+                        document: live_document,
+                        outcomes,
                         editing,
                     },
                 });
