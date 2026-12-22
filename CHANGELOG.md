@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   formatting controls (General, Decimal, Scientific, Engineering with multiples-of-3
   exponents, precision, derived SI unit simplification, and Unicode superscript
   exponents).
+- 2D Contour plots (`mathcrab-plot/src/contour.rs`): `z = f(x, y)` or `M×N` matrix grids, marching-squares isolines, filled color bands, automatic/custom levels, value labels, and color bar legend, with `Plots` Ribbon toggles (`Fill`, `Labels`, `Colorbar`) and `Ctrl+5`.
+- Interactive 3D surface/mesh/scatter plots (`mathcrab-plot/src/plot3d.rs`): `f(x, y)` surfaces, parametric surfaces/curves, `CreateMesh`/`CreateSpace` results, matrix heightfields, `M×3` scatter data, orthographic/perspective projection, yaw/pitch/zoom orbit (mouse drag) and scroll zoom, depth-sorted shaded/wireframe quads, 3D axes/ticks, colormap/colorbar controls, and `Ctrl+3`.
+- `CreateMesh` and `CreateSpace` built-ins for 3D plot data, plus vector PDF export of contour/3D polygons and `.mcrab` persistence (v0 backward compatible) for contour/3D options and camera state.
 - Document and Calculation Ribbon workflows: multi-document tabs
   (`Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`), headers and footers in the canvas and PDF export,
   Page and Draft views with page-boundary scratch gutter, collapsible areas, region
