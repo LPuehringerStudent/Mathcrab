@@ -36,8 +36,9 @@ Related: [RFC 0003](rfcs/0003-gui-toolkit.md) (toolkit, fonts, theming requireme
   files live in `packaging/linux/` (see `packaging/README.md`).
 - The desktop binary shows the splash over the first frames (click/key dismisses it);
   Help → About shows the same art with runtime version and licence text.
-- Theme: warm neutral chrome, brand-orange accent for selection, focus, caret and
-  links, 6 px widget corners (`apply_display_preferences` / `Palette` in `app.rs`).
+- Theme: warm neutral chrome, brand-orange accent for selection, focus, caret,
+  links, placeholders, solve-block bands, hovered or open buttons and the hairline
+  under the Ribbon tabs (units stay navy, errors red), 6 px widget corners (`apply_display_preferences` / `Palette` in `app.rs`).
 - Worksheet: the layout follows Mathcad Prime but the art is ours. Pages are light
   paper with a soft shadow and a fine 12 pt grid inside the margins (stronger every
   inch; Display preferences → "Show page grid"; never exported). Regions have no

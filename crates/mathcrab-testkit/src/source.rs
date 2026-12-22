@@ -147,7 +147,9 @@ pub fn expr_to_source(expr: &Expr) -> String {
                 let slice = &data[start..start + *cols];
                 row_strings.push(join_parenthesized(slice, ", "));
             }
-            format!("[{}]", row_strings.join("; "))
+            // `[a, b]` reads as a column vector; `[a, b;]` keeps the row shape.
+            let row_mark = if *rows == 1 && *cols > 1 { ";" } else { "" };
+            format!("[{}{row_mark}]", row_strings.join("; "))
         }
         Expr::Range { start, next, end } => match next {
             Some(next) => format!(

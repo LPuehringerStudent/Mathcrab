@@ -38,7 +38,11 @@
             "inlines": [
               {
                 "kind": "run",
-                "text": "Tensile Test Statistics & Curve Fitting"
+                "text": "Tensile Test Statistics & Curve Fitting",
+                "style": {
+                  "font_size": 18.0,
+                  "bold": true
+                }
               }
             ]
           },
@@ -74,7 +78,11 @@
             "inlines": [
               {
                 "kind": "run",
-                "text": "1 · Dataset overview"
+                "text": "1 · Dataset overview",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
               }
             ]
           }
@@ -283,7 +291,11 @@
             "inlines": [
               {
                 "kind": "run",
-                "text": "2 · Input Table and summary statistics"
+                "text": "2 · Input Table and summary statistics",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
               }
             ]
           },
@@ -698,7 +710,11 @@
             "inlines": [
               {
                 "kind": "run",
-                "text": "Distribution checks"
+                "text": "Distribution checks",
+                "style": {
+                  "font_size": 13.0,
+                  "bold": true
+                }
               }
             ]
           },
@@ -790,7 +806,11 @@
             "inlines": [
               {
                 "kind": "run",
-                "text": "3 · Regression, spline and histogram diagnostics"
+                "text": "3 · Regression, spline and histogram diagnostics",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
               }
             ]
           },
@@ -1194,7 +1214,7 @@
       "id": 38,
       "page": 2,
       "position": {
-        "x": 34.0,
+        "x": 36.0,
         "y": 430.0
       },
       "size": {
@@ -1487,7 +1507,13 @@
   "settings": {
     "unit_system": "si",
     "show_units": true,
-    "precision": 5
+    "precision": 5,
+    "page_margins": {
+      "left": 36.0,
+      "top": 36.0,
+      "right": 36.0,
+      "bottom": 36.0
+    }
   },
   "header_footer": {
     "header": [

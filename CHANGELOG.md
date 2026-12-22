@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mathcrab-bench`: performance benchmarks for startup, parsing, evaluation,
   symbolics, document I/O, layout, plotting and whole worksheets, with JSON
   reports and `--compare` against an earlier run (see `docs/benchmarking.md`).
+- Round-2 Mathcad Prime 12 parity pass on editing: `Space` selects from the
+  leaf under the caret outwards, `Tab` in the last matrix cell appends a row, a
+  comma in a matrix cell starts a step range, and `Enter` places the next region
+  one grid step below the last one (staying inside a solve-block band).
+- XY plots sample a defined range or vector named on the x axis, and 3D and
+  contour plots accept a bare function name (`f` for `f(x, y)`).
+- `[a, b;]` writes a one-row matrix, so `Aᵀ` of a column vector is a row and a
+  1×n matrix keeps its shape after editing, saving and reopening.
 - P1/P2 Mathcad Prime 12 UX overhaul: blank-canvas math shortcuts now create
   and focus a math region (`Ctrl+M` 1×1 matrix, `Ctrl+\` nth root,
   `Ctrl+Shift+I` integral, `Ctrl+Shift+4` summation, `Ctrl+.` symbolic arrow),
@@ -110,6 +118,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recalculation, undo/redo and vector PDF control-card export.
 
 ### Changed
+- More of the brand-orange accent, used sparingly: the selection box, active
+  region frame, caret, placeholders, solve-block bands, table headers, hovered
+  and open Ribbon buttons, the zoom slider and a hairline under the Ribbon tabs.
+  Units stay navy and errors stay red.
+- Math typesetting follows Prime more closely: fraction bars and matrices sit on
+  the math axis next to `=` and `:=`, scripts attach to the corner of tall bases,
+  delimiters grow around their content, and the symbolic arrow stretches under
+  its keywords.
+- Hexadecimal, octal and binary results use Prime's suffix form (`0ffh`, `100o`,
+  `1010b`, `0ff.8h`) instead of `0xFF`.
+- Symbolic results print sums in Prime's term order (`b² + 2·a·b + a²`).
+- Typing `"` on the page starts a rich text region, so inline math works in it.
+  An inline equation that fails shows a compact `= ?`, and its result is typeset
+  like any other result on screen and in PDF.
+- Error messages appear only under the selected region; other failing regions
+  keep their red outline and tooltip.
+- `Ctrl+=`, `Ctrl+-` and `Ctrl+0` no longer rescale the whole window.
+- Scrolling stops at the first and last page, and narrow windows shorten the
+  Undo, Redo, Calculate and Shortcuts buttons so every Ribbon tab stays visible.
+- The showcase worksheets have page margins and headings that fit their pages.
 - Ribbon now uses a fixed-height grouped strip with section footers across all
   nine tabs and compact typography so every control stays visible at 1280px
   and 1440px without moving the worksheet when switching tabs.
@@ -139,6 +167,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- The structural editor keeps typed parentheses and strict comparisons when a
+  region is committed.
+- `F2` focuses the function search and `Enter` inserts the best match.
+- Text typed into a dialog or search field no longer leaks into the worksheet.
+- `transpose` turns a vector into a 1×n matrix and back.
+- Functions such as `min(…)` and the transpose `T` are no longer coloured as
+  units.
+- Local variables of a program stay italic while the program is incomplete.
+- Paragraphs with a named style use its size and weight on screen and in PDF.
+- PDF headers, footers and inline equations are spaced with real font metrics.
 - Solve Block PDF export draws the container bands once and renders nested
   guess/constraint/solver math regions exactly once from the worksheet display
   list, removing duplicated child equations.

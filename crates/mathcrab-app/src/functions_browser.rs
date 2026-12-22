@@ -207,6 +207,22 @@ impl FunctionBrowser {
     pub fn results(&self) -> Vec<&'static FunctionDoc> {
         search_functions(&self.query, self.group)
     }
+
+    /// Function inserted when the user confirms the search with `Enter`: an
+    /// exact name, else a name starting with the query, else the first result.
+    pub fn best_match(&self) -> Option<&'static FunctionDoc> {
+        let query = self.query.trim().to_lowercase();
+        let results = self.results();
+        let named = |matches: &dyn Fn(&str) -> bool| {
+            results
+                .iter()
+                .copied()
+                .find(|doc| matches(&doc.name.to_lowercase()))
+        };
+        named(&|name| name == query)
+            .or_else(|| named(&|name| name.starts_with(&query)))
+            .or_else(|| results.first().copied())
+    }
 }
 
 /// Search the core function metadata registry.
