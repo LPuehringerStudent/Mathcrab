@@ -8,8 +8,8 @@
 use mathcrab_core::FormatOptions;
 use mathcrab_document::{GridSize, PageViewMode};
 use mathcrab_plot::{
-    Color as PlotColor, LineStyle as PlotLineStyle, SymbolKind as PlotSymbolKind,
-    TraceStyle as PlotTraceStyle,
+    Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
+    SymbolKind as PlotSymbolKind, TraceStyle as PlotTraceStyle,
 };
 
 use crate::calculation::UnitSystemSetting;
@@ -246,6 +246,18 @@ pub const PLOT_SYMBOLS: &[(PlotSymbolKind, &str)] = &[
     (PlotSymbolKind::Cross, "Cross"),
     (PlotSymbolKind::Plus, "Plus"),
     (PlotSymbolKind::Triangle, "Triangle"),
+];
+
+/// Surface and contour colormap palettes offered by the Plots Ribbon tab.
+pub const PLOT_COLORMAPS: &[(PlotColorMap, &str)] = &[
+    (PlotColorMap::Rainbow, "Rainbow"),
+    (PlotColorMap::Grayscale, "Grayscale"),
+    (PlotColorMap::Gamma, "Gamma"),
+    (PlotColorMap::Topographical, "Topographical"),
+    (PlotColorMap::Blue, "Blue"),
+    (PlotColorMap::Red, "Red"),
+    (PlotColorMap::Green, "Green"),
+    (PlotColorMap::None, "None"),
 ];
 
 /// Numeric result formatting style selectable from the Formatting ribbon tab.
@@ -553,6 +565,10 @@ pub enum RibbonAction {
     InsertXyPlot,
     /// Insert a new interactive polar plot region at the insertion point.
     InsertPolarPlot,
+    /// Insert a new 2D contour plot region at the insertion point.
+    InsertContourPlot,
+    /// Insert a new interactive 3D surface/mesh/scatter plot region.
+    InsertPlot3DPlot,
     /// Append a new empty trace to the active plot region.
     PlotAddTrace,
     /// Delete the active trace from the active plot region.
@@ -587,6 +603,24 @@ pub enum RibbonAction {
     PlotToggleLegend,
     /// Toggle inline axis-expression placeholders.
     PlotToggleAxisExpressions,
+    /// Toggle filled color bands on the active contour plot.
+    PlotToggleContourFill,
+    /// Toggle contour value labels on the active contour plot.
+    PlotToggleContourLabels,
+    /// Toggle 3D wireframe edges on the active 3D plot.
+    PlotToggle3DWireframe,
+    /// Toggle shaded surface fill on the active 3D plot.
+    PlotToggle3DSurfaceFill,
+    /// Toggle colormap surface coloring on the active 3D plot.
+    PlotToggle3DColormap,
+    /// Select the 3D colormap palette.
+    PlotSet3DColormap(PlotColorMap),
+    /// Toggle between perspective and orthographic 3D projection.
+    PlotToggle3DProjection,
+    /// Toggle the 3D Z-axis color bar legend.
+    PlotToggle3DColorbar,
+    /// Toggle contour color bar legend visibility.
+    PlotToggleContourColorbar,
 }
 
 /// Pure UI state owned by the Ribbon controller.

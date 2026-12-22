@@ -29,6 +29,14 @@ pub const DEFAULT_XY_HEIGHT_PT: f32 = 230.0;
 pub const DEFAULT_POLAR_WIDTH_PT: f32 = 250.0;
 /// Default polar plot content height in points (excluding region padding).
 pub const DEFAULT_POLAR_HEIGHT_PT: f32 = 250.0;
+/// Default contour plot content width in points (excluding region padding).
+pub const DEFAULT_CONTOUR_WIDTH_PT: f32 = 320.0;
+/// Default contour plot content height in points (excluding region padding).
+pub const DEFAULT_CONTOUR_HEIGHT_PT: f32 = 260.0;
+/// Default 3D plot content width in points (excluding region padding).
+pub const DEFAULT_PLOT3D_WIDTH_PT: f32 = 320.0;
+/// Default 3D plot content height in points (excluding region padding).
+pub const DEFAULT_PLOT3D_HEIGHT_PT: f32 = 280.0;
 
 /// Minimum plot content width accepted for interactive resizing.
 pub const MIN_PLOT_WIDTH_PT: f32 = 180.0;
@@ -76,19 +84,36 @@ impl PlotFieldId {
                     "X expression"
                 }
             }
-            Self::TraceY(index) => {
-                if kind == PlotKind::Polar {
+            Self::TraceY(index) => match kind {
+                PlotKind::Polar => {
                     if index == 0 {
                         "r expression"
                     } else {
                         "r expression (additional trace)"
                     }
-                } else if index == 0 {
-                    "Y expression"
-                } else {
-                    "Y expression (additional trace)"
                 }
-            }
+                PlotKind::Contour => {
+                    if index == 0 {
+                        "Z expression"
+                    } else {
+                        "Z expression (additional trace)"
+                    }
+                }
+                PlotKind::Plot3D => {
+                    if index == 0 {
+                        "3D expression"
+                    } else {
+                        "3D expression (additional trace)"
+                    }
+                }
+                PlotKind::Xy => {
+                    if index == 0 {
+                        "Y expression"
+                    } else {
+                        "Y expression (additional trace)"
+                    }
+                }
+            },
             Self::XMin => {
                 if kind == PlotKind::Polar {
                     "θ minimum expression"
@@ -221,6 +246,7 @@ pub fn plot_region_expressions(region: &PlotRegion) -> Vec<String> {
         push(&trace.y_expr);
         push(&trace.r_expr);
         push(&trace.theta_expr);
+        push(&trace.data_expr);
     }
     expressions
 }
@@ -230,6 +256,8 @@ pub fn default_plot_size(kind: PlotKind) -> (f32, f32) {
     match kind {
         PlotKind::Xy => (DEFAULT_XY_WIDTH_PT, DEFAULT_XY_HEIGHT_PT),
         PlotKind::Polar => (DEFAULT_POLAR_WIDTH_PT, DEFAULT_POLAR_HEIGHT_PT),
+        PlotKind::Contour => (DEFAULT_CONTOUR_WIDTH_PT, DEFAULT_CONTOUR_HEIGHT_PT),
+        PlotKind::Plot3D => (DEFAULT_PLOT3D_WIDTH_PT, DEFAULT_PLOT3D_HEIGHT_PT),
     }
 }
 
@@ -287,7 +315,7 @@ pub fn layout_plot_fields(
     let bottom_strip = bottom_strip_height(height);
     let kind = region.plot.kind;
     let (x_label, y_label) = match kind {
-        PlotKind::Xy => ("x", "y"),
+        PlotKind::Xy | PlotKind::Contour | PlotKind::Plot3D => ("x", "y"),
         PlotKind::Polar => ("θ", "r"),
     };
 
@@ -338,10 +366,11 @@ pub fn layout_plot_fields(
             ),
             prefix: String::new(),
             value,
-            placeholder: if kind == PlotKind::Polar {
-                "r(θ)".to_string()
-            } else {
-                "y(x)".to_string()
+            placeholder: match kind {
+                PlotKind::Polar => "r(θ)".to_string(),
+                PlotKind::Contour => "f(x,y) or M".to_string(),
+                PlotKind::Plot3D => "f(x,y) or CreateMesh(...)".to_string(),
+                PlotKind::Xy => "y(x)".to_string(),
             },
             rect: Rect::new(FIELD_PAD, y, field_width, row_height),
             swatch: Some(color),
@@ -451,6 +480,7 @@ fn trace_value_text(kind: PlotKind, trace: &TraceSpec) -> String {
     match kind {
         PlotKind::Xy => trace.y_expr.clone().unwrap_or_default(),
         PlotKind::Polar => trace.r_expr.clone().unwrap_or_default(),
+        PlotKind::Contour | PlotKind::Plot3D => trace.data_expr.clone().unwrap_or_default(),
     }
 }
 
@@ -552,6 +582,10 @@ pub fn set_field_value(region: &mut PlotRegion, id: PlotFieldId, value: &str) {
                     ..TraceSpec::default()
                 });
             }
+            if kind == PlotKind::Contour {
+                set_trace_expression(&mut region.plot.traces[index], kind, value);
+                return;
+            }
             let template = region.plot.traces[index].clone();
             let expressions = split_plot_expressions(value);
             set_trace_expression(&mut region.plot.traces[index], kind, &expressions[0]);
@@ -565,6 +599,7 @@ pub fn set_field_value(region: &mut PlotRegion, id: PlotFieldId, value: &str) {
                 trace.x_expr = None;
                 trace.r_expr = None;
                 trace.theta_expr = None;
+                trace.data_expr = None;
                 trace.domain = mathcrab_plot::TraceDomain::Auto;
                 set_trace_expression(&mut trace, kind, expression);
                 if index + offset < region.plot.traces.len() {
@@ -586,6 +621,10 @@ fn set_trace_expression(trace: &mut TraceSpec, kind: PlotKind, expression: &str)
         }
         PlotKind::Polar => {
             trace.r_expr = cleaned;
+            trace.name = None;
+        }
+        PlotKind::Contour | PlotKind::Plot3D => {
+            trace.data_expr = cleaned;
             trace.name = None;
         }
     }
@@ -722,6 +761,10 @@ fn filtered_trace(region: &PlotRegion, trace: &TraceSpec) -> bool {
             .r_expr
             .as_deref()
             .is_some_and(|expression| !expression.trim().is_empty()),
+        PlotKind::Contour | PlotKind::Plot3D => trace
+            .data_expr
+            .as_deref()
+            .is_some_and(|expression| !expression.trim().is_empty()),
     }
 }
 
@@ -852,7 +895,7 @@ pub fn evaluate_plot_region(
 
     let mut eval_plot = region.plot.clone();
     let (x_base, y_base) = match eval_plot.kind {
-        PlotKind::Xy => ("x", "y"),
+        PlotKind::Xy | PlotKind::Contour | PlotKind::Plot3D => ("x", "y"),
         PlotKind::Polar => ("θ", "r"),
     };
     for axis in &mut eval_plot.x_axes {
@@ -868,7 +911,7 @@ pub fn evaluate_plot_region(
         .map(str::trim)
         .filter(|hint| !hint.is_empty() && is_valid_identifier(hint));
     let default_parameter = match eval_plot.kind {
-        PlotKind::Xy => "x",
+        PlotKind::Xy | PlotKind::Contour | PlotKind::Plot3D => "x",
         PlotKind::Polar => "theta",
     };
     if let Some(hint) = active_hint
@@ -1003,6 +1046,15 @@ fn shift_scene(scene: PlotScene, dx: f32, dy: f32, width: f32, height: f32) -> P
                 fill,
                 stroke: stroke.map(shift_stroke),
             },
+            PlotDrawOp::Polygon {
+                points,
+                fill,
+                stroke,
+            } => PlotDrawOp::Polygon {
+                points: points.into_iter().map(|p| shift_point(p, dx, dy)).collect(),
+                fill,
+                stroke: stroke.map(shift_stroke),
+            },
             PlotDrawOp::Text {
                 position,
                 text,
@@ -1134,6 +1186,7 @@ pub fn hover_plot(data: &PlotRenderData, content_point: Point) -> Option<PlotHov
                 y_unit,
             })
         }
+        PlotKind::Contour | PlotKind::Plot3D => None,
         PlotKind::Polar => {
             let center =
                 mathcrab_plot::Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
@@ -1176,6 +1229,20 @@ pub fn hover_plot(data: &PlotRenderData, content_point: Point) -> Option<PlotHov
             })
         }
     }
+}
+
+/// True when `content_point` lies inside the rendered plot scene area.
+///
+/// Used by the app for 3D orbit/zoom gestures and plot area interactions.
+pub fn plot_scene_contains(data: &PlotRenderData, content_point: Point) -> bool {
+    let area = data.scene.plot_area;
+    if !area.is_valid() {
+        return false;
+    }
+    area.contains(mathcrab_plot::Point::new(
+        f64::from(content_point.x),
+        f64::from(content_point.y),
+    ))
 }
 
 /// Convert a `PlotDrawOp` stroke color into a CSS-style hex string for tests.

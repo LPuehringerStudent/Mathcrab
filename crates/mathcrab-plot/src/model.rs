@@ -8,6 +8,10 @@ pub enum PlotKind {
     Xy,
     /// Polar plot converting `r(θ)` traces to Cartesian drawing coordinates.
     Polar,
+    /// 2D filled/isoline contour plot of `z = f(x, y)` or a matrix.
+    Contour,
+    /// Interactive 3D surface, mesh, curve, and scatter plot.
+    Plot3D,
 }
 
 /// Linear or base-10 logarithmic axis scale.
@@ -321,6 +325,13 @@ pub struct TraceSpec {
     pub parameter: Option<String>,
     /// Sampling domain override.
     pub domain: TraceDomain,
+    /// Data expression for contour and 3D traces.
+    ///
+    /// For contour plots this is `z = f(x, y)` or an `M × N` matrix/expression.
+    /// For 3D plots this may be `f(x, y)`, a matrix heightfield, an `M × 3`
+    /// scatter matrix, `CreateMesh(...)`/`CreateSpace(...)`, or a parametric
+    /// vector/curve expression. Unused by XY and polar traces.
+    pub data_expr: Option<String>,
 }
 
 impl Default for TraceSpec {
@@ -341,6 +352,7 @@ impl Default for TraceSpec {
             y_axis: 0,
             parameter: None,
             domain: TraceDomain::Auto,
+            data_expr: None,
         }
     }
 }
@@ -439,6 +451,20 @@ impl TraceSpec {
     /// Set the sampling domain.
     pub fn with_domain(mut self, domain: TraceDomain) -> Self {
         self.domain = domain;
+        self
+    }
+
+    /// Build a contour or 3D data trace from a single expression.
+    pub fn data(expression: impl Into<String>) -> Self {
+        Self {
+            data_expr: Some(expression.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Set the contour/3D data expression.
+    pub fn with_data_expr(mut self, expression: impl Into<String>) -> Self {
+        self.data_expr = Some(expression.into());
         self
     }
 
@@ -733,6 +759,10 @@ pub struct Plot {
     pub background: BackgroundSpec,
     /// Legend settings.
     pub legend: LegendSpec,
+    /// Contour plot options when `kind` is [`PlotKind::Contour`].
+    pub contour: Option<crate::contour::ContourSpec>,
+    /// 3D plot options when `kind` is [`PlotKind::Plot3D`].
+    pub plot3d: Option<crate::plot3d::Plot3DSpec>,
 }
 
 impl Plot {
@@ -748,6 +778,8 @@ impl Plot {
             gridlines: GridSpec::default(),
             background: BackgroundSpec::default(),
             legend: LegendSpec::default(),
+            contour: None,
+            plot3d: None,
         }
     }
 
@@ -759,6 +791,20 @@ impl Plot {
     /// Create an empty polar plot.
     pub fn polar() -> Self {
         Self::new(PlotKind::Polar)
+    }
+
+    /// Create an empty contour plot with default contour options.
+    pub fn contour() -> Self {
+        let mut plot = Self::new(PlotKind::Contour);
+        plot.contour = Some(crate::contour::ContourSpec::default());
+        plot
+    }
+
+    /// Create an empty 3D plot with default surface, camera, and axis options.
+    pub fn plot3d() -> Self {
+        let mut plot = Self::new(PlotKind::Plot3D);
+        plot.plot3d = Some(crate::plot3d::Plot3DSpec::default());
+        plot
     }
 
     /// Set the plot title.
