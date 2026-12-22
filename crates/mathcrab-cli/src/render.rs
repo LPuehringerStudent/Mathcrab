@@ -144,22 +144,43 @@ pub(crate) fn render_convert_success_text(input: &Path, output: &Path, regions: 
 }
 
 /// Render a successful `convert` summary as compact JSON.
-pub(crate) fn render_convert_success_json(input: &str, output: &str, regions: usize) -> String {
+pub(crate) fn render_convert_success_json(
+    input: &str,
+    output: &str,
+    regions: usize,
+    target_kind: &str,
+    warnings: &[mathcrab_document::McdxWarning],
+) -> String {
     let mut out = String::new();
     out.push_str("{\"ok\":true,\"command\":\"convert\",\"source_kind\":\"mcdx\"");
-    out.push_str(",\"target_kind\":\"mcrab\",\"input\":");
+    out.push_str(",\"target_kind\":");
+    push_json_string(&mut out, target_kind);
+    out.push_str(",\"input\":");
     push_json_string(&mut out, input);
     out.push_str(",\"output\":");
     push_json_string(&mut out, output);
-    let _ = write!(out, ",\"regions\":{regions}}}");
+    let _ = write!(out, ",\"regions\":{regions}");
+    if !warnings.is_empty() {
+        out.push_str(",\"warnings\":[");
+        for (index, warning) in warnings.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            push_json_string(&mut out, &warning.to_string());
+        }
+        out.push(']');
+    }
+    out.push('}');
     out
 }
 
 /// Render a failed `convert` result as compact JSON.
-pub(crate) fn render_convert_error_json(message: &str) -> String {
+pub(crate) fn render_convert_error_json(message: &str, target_kind: &str) -> String {
     let mut out = String::new();
     out.push_str("{\"ok\":false,\"command\":\"convert\",\"source_kind\":\"mcdx\"");
-    out.push_str(",\"target_kind\":\"mcrab\",\"errors\":[");
+    out.push_str(",\"target_kind\":");
+    push_json_string(&mut out, target_kind);
+    out.push_str(",\"errors\":[");
     push_message_json(&mut out, message);
     out.push_str("]}");
     out

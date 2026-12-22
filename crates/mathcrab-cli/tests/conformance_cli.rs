@@ -724,7 +724,7 @@ fn arg_boundaries_end_of_options_and_dash_paths() {
 
     let out = mathcrab_in_dir(temp.path(), &["import", "--", "-in.mcdx"]);
     assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
-    assert_eq!(stdout_text(&out), "region 0 (15, 7.5) → 9\n");
+    assert_eq!(stdout_text(&out), "region 0 (87, 79.5) → 9\n");
 
     let out = mathcrab_in_dir(
         temp.path(),
@@ -1319,7 +1319,7 @@ fn region_reading_order_multipage_same_y_and_text_skipping() {
     assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
     assert_eq!(
         stdout_text(&out),
-        "region 2 (7.5, 30) → 5\nregion 0 (60, 30) → 6\n"
+        "region 2 (79.5, 102) → 5\nregion 0 (132, 102) → 6\n"
     );
 }
 
@@ -1397,26 +1397,28 @@ fn region_failure_continuation_in_mcrab_and_mcdx() {
     ] {
         let p_str = utf8_path(path);
 
-        // `.mcdx` coordinates are converted from DIPs to points (×0.75).
+        // `.mcdx` coordinates are body-relative DIPs converted to points
+        // (×0.75) and shifted by the default 72 pt page margins.
+        let margin = if expected_source == "mcdx" { 72.0 } else { 0.0 };
         // `run` text: outputs BOTH successes on stdout and BOTH errors on stderr.
         let out = mathcrab(&["run", p_str]);
         assert_eq!(exit_code(&out), 1, "{expected_source} run text");
         assert_eq!(
             stdout_text(&out),
             format!(
-                "region {r0} (0, {}) → 10\nregion {r3} (0, {}) → 15\n",
-                10.0 * scale,
-                40.0 * scale
+                "region {r0} ({margin}, {}) → 10\nregion {r3} ({margin}, {}) → 15\n",
+                margin + 10.0 * scale,
+                margin + 40.0 * scale
             ),
             "{expected_source} run text stdout"
         );
         assert_eq!(
             stderr_text(&out),
             format!(
-                "region {r1} (0, {}): this variable is undefined: nope\n\
-                 region {r4} (0, {}): division by zero\n",
-                20.0 * scale,
-                50.0 * scale
+                "region {r1} ({margin}, {}): this variable is undefined: nope\n\
+                 region {r4} ({margin}, {}): division by zero\n",
+                margin + 20.0 * scale,
+                margin + 50.0 * scale
             ),
             "{expected_source} run text stderr"
         );
