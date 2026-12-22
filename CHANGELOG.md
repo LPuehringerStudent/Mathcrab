@@ -108,6 +108,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- Rich text inline embedded math is now edited live with the real 2-D
+  structural math editor (`StructEditor`) directly on the paragraph baseline
+  instead of a raw ASCII source field (`x^2= = 9`); typing `x^2=`, `a/b=` and
+  `Ctrl+G` renders and edits crisp 2-D math with a single `=` and live
+  evaluation, refreshing when committed or when upstream variables change.
+- The `Text Formatting` Ribbon `A Color` and `Highlight` pickers now show
+  visual Mathcad-style color swatch grids with hover color names/tooltips and
+  `Automatic` / `No Highlight` actions instead of plain word lists.
+- Hyperlink dialog: pressing `Enter` in the address or display-text field now
+  submits (inserts/updates) the link, while `Esc` cancels cleanly; Find &
+  Replace highlights paint above text highlight backgrounds with vivid amber
+  fill/outline for every match and a bold orange fill/border for the active
+  current match.
+- Double-clicking a Rich Text region now enters editing with the caret placed
+  accurately at the clicked character (or inside an inline embedded math box);
+  double-clicking inside an already-editing region selects the clicked word,
+  and rich-text edit/undo transactions no longer record transient caret or
+  inline-edit mode changes.
 - Mathcad-style plot regions: unselected plots now show borderless typeset trace
   and X-axis expressions with no empty `min`/`tick`/`max` form boxes, custom
   Y/r limit expressions outside the chart border, and a full
