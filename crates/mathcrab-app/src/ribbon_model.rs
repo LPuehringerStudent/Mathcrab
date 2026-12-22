@@ -6,10 +6,15 @@
 //! invariants can be tested headlessly.
 
 use mathcrab_core::FormatOptions;
+use mathcrab_document::{GridSize, PageViewMode};
 use mathcrab_plot::{
     Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
     SymbolKind as PlotSymbolKind, TraceStyle as PlotTraceStyle,
 };
+
+use crate::calculation::UnitSystemSetting;
+use crate::error_tracing::ErrorNavigation;
+use crate::region_arrange::{AlignmentEdge, SeparationAxis};
 
 /// Minimum display precision (significant digits or fixed decimal places).
 pub const MIN_PRECISION: usize = 1;
@@ -28,8 +33,13 @@ pub enum RibbonTab {
     Math,
     /// Result formatting: number style, precision, and unit display toggles.
     Formatting,
-    /// Document and page layout: pages, page setup, grid, zoom, and theme.
+    /// Document and page layout: pages, page setup, view modes, headers and
+    /// footers, collapsible areas, images, tables, solve blocks and
+    /// align/separate arrangement.
     Document,
+    /// Calculation: Calculate Now, Auto Calculation, Disable Region, Stop All,
+    /// worksheet settings (ORIGIN/TOL/CTOL/seed/unit system) and error tracing.
+    Calculation,
     /// Plot authoring: insert plots, traces, styles, axes, markers and
     /// crosshair controls.
     Plots,
@@ -37,7 +47,13 @@ pub enum RibbonTab {
 
 impl RibbonTab {
     /// All ribbon tabs in display order.
-    pub const ALL: &'static [Self] = &[Self::Math, Self::Formatting, Self::Document, Self::Plots];
+    pub const ALL: &'static [Self] = &[
+        Self::Math,
+        Self::Formatting,
+        Self::Plots,
+        Self::Document,
+        Self::Calculation,
+    ];
 
     /// Human-readable tab title.
     pub const fn label(self) -> &'static str {
@@ -45,6 +61,7 @@ impl RibbonTab {
             Self::Math => "Math",
             Self::Formatting => "Formatting",
             Self::Document => "Document",
+            Self::Calculation => "Calculation",
             Self::Plots => "Plots",
         }
     }
@@ -54,8 +71,9 @@ impl RibbonTab {
         match self {
             Self::Math => 0,
             Self::Formatting => 1,
-            Self::Document => 2,
-            Self::Plots => 3,
+            Self::Plots => 2,
+            Self::Document => 3,
+            Self::Calculation => 4,
         }
     }
 }
@@ -356,6 +374,62 @@ pub enum RibbonAction {
     CycleTheme,
     /// Trigger an immediate full worksheet recalculation.
     RecalculateNow,
+    /// Switch between Page View and Draft View.
+    SetPageViewMode(PageViewMode),
+    /// Select Standard or Fine worksheet grid spacing.
+    SetGridSize(GridSize),
+    /// Toggle the printable page frame overlay.
+    TogglePageFrame,
+    /// Enter Header/Footer editing for the page header band.
+    EditHeader,
+    /// Enter Header/Footer editing for the page footer band.
+    EditFooter,
+    /// Insert a full-width collapsible area.
+    InsertCollapsibleArea,
+    /// Toggle collapse/expand of the selected collapsible area.
+    ToggleAreaCollapse,
+    /// Toggle border visibility of the selected collapsible area.
+    ToggleAreaBorder,
+    /// Toggle lock state of the selected collapsible area.
+    ToggleAreaLock,
+    /// Insert a forced page break.
+    InsertPageBreak,
+    /// Insert an image region from a PNG/JPEG file.
+    InsertImage,
+    /// Insert an input table defining column vectors.
+    InsertInputTable,
+    /// Insert a Solve Block container.
+    InsertSolveBlock,
+    /// Toggle the selected region's visible border.
+    ToggleShowBorder,
+    /// Align selected regions to an edge.
+    AlignSelection(AlignmentEdge),
+    /// Separate overlapping selected regions along an axis.
+    SeparateSelection(SeparationAxis),
+    /// Calculate pending/stale regions now (F5).
+    CalculateNow,
+    /// Toggle automatic worksheet recalculation.
+    ToggleAutoCalculation,
+    /// Toggle calculation disablement for the selected region.
+    ToggleDisableRegion,
+    /// Stop/cancel all pending calculations.
+    StopAllCalculations,
+    /// Set worksheet array ORIGIN (0 or 1).
+    SetOrigin(i32),
+    /// Set convergence tolerance TOL.
+    SetTol(f64),
+    /// Set constraint tolerance CTOL.
+    SetCtol(f64),
+    /// Set deterministic random seed.
+    SetRandomSeed(u64),
+    /// Toggle strict singularity checking.
+    ToggleStrictSingularity,
+    /// Toggle units and constants in symbolic evaluation.
+    ToggleSymbolicUnitsConstants,
+    /// Select the worksheet unit system.
+    SetUnitSystem(UnitSystemSetting),
+    /// Navigate failing regions (First/Previous/Next/Last Error).
+    ErrorTrace(ErrorNavigation),
     /// Insert a new interactive 2D XY plot region at the insertion point.
     InsertXyPlot,
     /// Insert a new interactive polar plot region at the insertion point.
@@ -1056,7 +1130,19 @@ mod tests {
 
     #[test]
     fn ribbon_tabs_all_and_indices_are_consistent() {
-        assert_eq!(RibbonTab::ALL.len(), 4);
+        assert_eq!(RibbonTab::ALL.len(), 5);
+        assert_eq!(
+            RibbonTab::ALL,
+            &[
+                RibbonTab::Math,
+                RibbonTab::Formatting,
+                RibbonTab::Plots,
+                RibbonTab::Document,
+                RibbonTab::Calculation
+            ]
+        );
+        assert_eq!(RibbonTab::Calculation.label(), "Calculation");
+        assert_eq!(RibbonTab::Plots.label(), "Plots");
         for (expected_idx, &tab) in RibbonTab::ALL.iter().enumerate() {
             assert_eq!(tab.index(), expected_idx);
             assert!(!tab.label().is_empty());
