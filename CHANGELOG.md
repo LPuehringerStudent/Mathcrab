@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `mathcrab-bench`: performance benchmarks for startup, parsing, evaluation,
+  symbolics, document I/O, layout, plotting and whole worksheets, with JSON
+  reports and `--compare` against an earlier run (see `docs/benchmarking.md`).
 - Round-2 Mathcad Prime 12 parity pass on editing: `Space` selects from the
   leaf under the caret outwards, `Tab` in the last matrix cell appends a row, a
   comma in a matrix cell starts a step range, and `Enter` places the next region
