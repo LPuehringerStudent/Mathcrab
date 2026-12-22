@@ -84,8 +84,9 @@ use mathcrab_document::{
     PageViewMode, PlotRegion, Radix, RegionKind, ResultFormat, Size as DocSize, TableData,
 };
 use mathcrab_plot::{
-    AxisScale, AxisStyle, Color as PlotColor, LineStyle as PlotLineStyle, MarkerSpec, PlotDrawOp,
-    PlotKind, SymbolKind as PlotSymbolKind, TextAnchor, TraceStyle as PlotTraceStyle,
+    AxisScale, AxisStyle, Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
+    MarkerSpec, PlotDrawOp, PlotKind, Projection as PlotProjection, SymbolKind as PlotSymbolKind,
+    TextAnchor, TraceStyle as PlotTraceStyle,
 };
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextRole, TextShaper, TextStyle, Width,
@@ -144,8 +145,9 @@ use crate::render_bridge::{
 };
 use crate::ribbon_model::{
     CONSTANTS_PALETTE, GREEK_PALETTE, MATRIX_OPERATORS, MatrixOperatorKind, OPERATOR_PALETTE,
-    OperatorPaletteKind, PLOT_COLORS, PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES,
-    PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab, UNIT_PALETTE, UnitCategory,
+    OperatorPaletteKind, PLOT_COLORMAPS, PLOT_COLORS, PLOT_LINE_STYLES, PLOT_SYMBOLS,
+    PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab, UNIT_PALETTE,
+    UnitCategory,
 };
 use crate::session::{
     EditorSession, ParseState, linear_source_for_statement, materialize_worksheet_for_save,
@@ -290,6 +292,14 @@ struct ResizeDrag {
     start_bounds: crate::domain::Size,
 }
 
+/// Active camera-orbit drag inside a 3D plot region.
+#[derive(Debug, Clone)]
+struct Plot3DDrag {
+    region_id: u64,
+    before: DocumentSnapshot,
+    last_screen: Pos2,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct MarqueeDrag {
     start_doc: Point,
@@ -334,6 +344,15 @@ struct PlotRibbonInfo {
     legend_visible: bool,
     show_axis_expressions: bool,
     equal_scale: bool,
+    contour_filled: bool,
+    contour_labels: bool,
+    contour_colorbar: bool,
+    plot3d_wireframe: bool,
+    plot3d_surface_fill: bool,
+    plot3d_use_colormap: bool,
+    plot3d_colormap: PlotColorMap,
+    plot3d_perspective: bool,
+    plot3d_colorbar: bool,
 }
 
 /// Default egui animation duration when reduced motion is disabled.
@@ -421,6 +440,7 @@ pub struct MathcrabApp {
     current_page: usize,
     region_drag: Option<RegionDrag>,
     resize_drag: Option<ResizeDrag>,
+    plot3d_drag: Option<Plot3DDrag>,
     marquee: Option<MarqueeDrag>,
     workspace: WorkspaceTabs,
     header_footer_editor: Option<HeaderFooterEditor>,
@@ -534,6 +554,7 @@ impl MathcrabApp {
             current_page: 0,
             region_drag: None,
             resize_drag: None,
+            plot3d_drag: None,
             marquee: None,
             workspace: WorkspaceTabs::default(),
             header_footer_editor: None,
@@ -958,6 +979,8 @@ impl MathcrabApp {
                 .first()
                 .map_or(AxisStyle::Boxed, |axis| axis.axis_style)
                 == AxisStyle::Boxed;
+        let contour = plot.plot.contour.clone().unwrap_or_default();
+        let plot3d = plot.plot.plot3d.clone().unwrap_or_default();
         Some(PlotRibbonInfo {
             kind: plot.plot.kind,
             trace_count: plot.plot.traces.len(),
@@ -976,6 +999,15 @@ impl MathcrabApp {
             legend_visible: plot.plot.legend.visible,
             show_axis_expressions: plot.show_axis_expressions,
             equal_scale: plot.equal_scale,
+            contour_filled: contour.filled,
+            contour_labels: contour.show_labels,
+            contour_colorbar: contour.show_colorbar,
+            plot3d_wireframe: plot3d.wireframe,
+            plot3d_surface_fill: plot3d.surface_fill,
+            plot3d_use_colormap: plot3d.use_colormap,
+            plot3d_colormap: plot3d.colormap,
+            plot3d_perspective: plot3d.projection == PlotProjection::Perspective,
+            plot3d_colorbar: plot3d.show_colorbar,
         })
     }
 
@@ -1045,6 +1077,28 @@ impl MathcrabApp {
             y: doc_point.y - content_origin.y,
         };
         plot_ui::pick_field(render, local).map(|field| (region.id, field))
+    }
+
+    /// Active 3D plot region whose rendered scene area contains `doc_point`.
+    fn plot3d_hit_at_doc(&self, doc_point: Point) -> Option<u64> {
+        let hit = self.sheet.hit_test(doc_point)?;
+        let region = self.sheet.regions.iter().find(|region| region.id == hit)?;
+        let RegionDisplayKind::Plot { plot, render } = &region.kind else {
+            return None;
+        };
+        if plot.plot.kind != PlotKind::Plot3D {
+            return None;
+        }
+        let page_origin = self.sheet.page_origin(region.page);
+        let content_origin = Point {
+            x: page_origin.x + region.pos.x + REGION_PADDING,
+            y: page_origin.y + region.pos.y + REGION_PADDING,
+        };
+        let local = Point {
+            x: doc_point.x - content_origin.x,
+            y: doc_point.y - content_origin.y,
+        };
+        plot_ui::plot_scene_contains(render, local).then_some(region.id)
     }
 
     /// Current preferences.
@@ -1395,6 +1449,7 @@ impl MathcrabApp {
         self.drag_selection_anchor = None;
         self.region_drag = None;
         self.resize_drag = None;
+        self.plot3d_drag = None;
         self.marquee = None;
         self.header_footer_editor = None;
         self.header_footer_before = None;
@@ -1922,6 +1977,7 @@ impl MathcrabApp {
         self.drag_selection_anchor = None;
         self.region_drag = None;
         self.resize_drag = None;
+        self.plot3d_drag = None;
         self.marquee = None;
         self.placement = None;
         self.insertion = None;
@@ -3427,6 +3483,8 @@ impl MathcrabApp {
         let plot = match kind {
             PlotKind::Xy => PlotRegion::xy(),
             PlotKind::Polar => PlotRegion::polar(),
+            PlotKind::Contour => PlotRegion::contour(),
+            PlotKind::Plot3D => PlotRegion::plot3d(),
         };
         let id = self
             .document
@@ -3596,6 +3654,14 @@ impl MathcrabApp {
             RibbonAction::InsertPolarPlot => {
                 return self.create_plot_on_current_page(PlotKind::Polar).is_some();
             }
+            RibbonAction::InsertContourPlot => {
+                return self
+                    .create_plot_on_current_page(PlotKind::Contour)
+                    .is_some();
+            }
+            RibbonAction::InsertPlot3DPlot => {
+                return self.create_plot_on_current_page(PlotKind::Plot3D).is_some();
+            }
             RibbonAction::PlotToggleCrosshair => {
                 self.plot_crosshair = !self.plot_crosshair;
                 return true;
@@ -3722,6 +3788,84 @@ impl MathcrabApp {
                 }
                 RibbonAction::PlotToggleAxisExpressions => {
                     plot.show_axis_expressions = !plot.show_axis_expressions;
+                }
+                RibbonAction::PlotToggleContourFill => {
+                    if plot.plot.kind == PlotKind::Contour {
+                        let spec = plot.plot.contour.get_or_insert_with(Default::default);
+                        spec.filled = !spec.filled;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggleContourLabels => {
+                    if plot.plot.kind == PlotKind::Contour {
+                        let spec = plot.plot.contour.get_or_insert_with(Default::default);
+                        spec.show_labels = !spec.show_labels;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggleContourColorbar => {
+                    if plot.plot.kind == PlotKind::Contour {
+                        let spec = plot.plot.contour.get_or_insert_with(Default::default);
+                        spec.show_colorbar = !spec.show_colorbar;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DWireframe => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.wireframe = !spec.wireframe;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DSurfaceFill => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.surface_fill = !spec.surface_fill;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DColormap => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.use_colormap = !spec.use_colormap;
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotSet3DColormap(colormap) => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.colormap = colormap;
+                        if colormap != PlotColorMap::None {
+                            spec.use_colormap = true;
+                        }
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DProjection => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.projection = match spec.projection {
+                            PlotProjection::Perspective => PlotProjection::Orthographic,
+                            PlotProjection::Orthographic => PlotProjection::Perspective,
+                        };
+                    } else {
+                        handled = false;
+                    }
+                }
+                RibbonAction::PlotToggle3DColorbar => {
+                    if plot.plot.kind == PlotKind::Plot3D {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.show_colorbar = !spec.show_colorbar;
+                    } else {
+                        handled = false;
+                    }
                 }
                 _ => handled = false,
             }
@@ -4920,219 +5064,376 @@ impl MathcrabApp {
                 }
                 RibbonTab::Plots => {
                     let plot_enabled = active_plot.is_some() && !editing;
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.spacing_mut().button_padding.x = 4.0;
+                    let plot_info = active_plot;
+                    let active_kind = active_plot.map(|info| info.kind);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().button_padding = egui::vec2(2.0, 2.0);
                     if ui
-                        .add_enabled(
-                            !editing,
-                            icon_button(Icon::PlotXy, "XY Plot"),
-                        )
+                        .add_enabled(!editing, egui::Button::new("XY Plot"))
                         .on_hover_text("Insert an interactive XY plot at the insertion point (Ctrl+2)")
                         .clicked()
                     {
                         ribbon_actions.push(RibbonAction::InsertXyPlot);
                     }
                     if ui
-                        .add_enabled(
-                            !editing,
-                            icon_button(Icon::PlotXy, "Polar Plot"),
-                        )
+                        .add_enabled(!editing, egui::Button::new("Polar Plot"))
                         .on_hover_text("Insert an interactive polar plot at the insertion point (Ctrl+7)")
                         .clicked()
                     {
                         ribbon_actions.push(RibbonAction::InsertPolarPlot);
                     }
-                    ui.separator();
                     if ui
-                        .add_enabled(plot_enabled, egui::Button::new("Add Trace"))
-                        .on_hover_text("Add another trace expression row to the active plot")
+                        .add_enabled(!editing, egui::Button::new("Contour"))
+                        .on_hover_text("Insert a 2D contour plot at the insertion point (Ctrl+5)")
                         .clicked()
                     {
-                        ribbon_actions.push(RibbonAction::PlotAddTrace);
+                        ribbon_actions.push(RibbonAction::InsertContourPlot);
                     }
                     if ui
-                        .add_enabled(
-                            plot_enabled && active_plot.is_some_and(|info| info.trace_count > 0),
-                            egui::Button::new("Remove Trace"),
-                        )
-                        .on_hover_text("Remove the active trace from the plot")
+                        .add_enabled(!editing, egui::Button::new("3D Plot"))
+                        .on_hover_text("Insert an interactive 3D surface/mesh/scatter plot (Ctrl+3)")
                         .clicked()
                     {
-                        ribbon_actions.push(RibbonAction::PlotDeleteTrace);
+                        ribbon_actions.push(RibbonAction::InsertPlot3DPlot);
                     }
-                    let plot_info = active_plot;
-                    ui.add_enabled_ui(plot_enabled, |ui| {
-                        ui.menu_button("Trace Type", |ui| {
-                            if let Some(info) = plot_info {
-                                for &(style, label) in PLOT_TRACE_STYLES {
-                                    if ui
-                                        .selectable_label(info.trace_style == style, label)
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetTraceStyle(style));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace rendering style (Line, Bar, Scatter, …)");
-                        ui.menu_button("Line Style", |ui| {
-                            if let Some(info) = plot_info {
-                                for &(style, label) in PLOT_LINE_STYLES {
-                                    if ui
-                                        .selectable_label(info.line_style == style, label)
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetLineStyle(style));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace line dash style");
-                        ui.menu_button("Thickness", |ui| {
-                            if let Some(info) = plot_info {
-                                for &thickness in PLOT_THICKNESSES {
-                                    let label = format_thickness(thickness);
-                                    if ui
-                                        .selectable_label(
-                                            (info.thickness - thickness).abs() < 1e-6,
-                                            label,
-                                        )
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetThickness(thickness));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace line thickness in points");
-                        ui.menu_button("Symbol", |ui| {
-                            if let Some(info) = plot_info {
-                                for &(symbol, label) in PLOT_SYMBOLS {
-                                    if ui
-                                        .selectable_label(info.symbol == symbol, label)
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetSymbol(symbol));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace point symbol marker");
-                        ui.menu_button("Color", |ui| {
-                            if let Some(info) = plot_info {
-                                for &(label, color) in PLOT_COLORS {
-                                    let text = egui::RichText::new(format!("■ {label}"))
-                                        .color(Color32::from_rgb(color.r, color.g, color.b));
-                                    if ui
-                                        .selectable_label(info.color == color, text)
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::PlotSetColor(color));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Trace color");
-                        if ui
-                            .selectable_label(
-                                plot_info.is_some_and(|info| info.legend_visible),
-                                "Legend",
-                            )
-                            .on_hover_text("Toggle the plot legend")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleLegend);
-                        }
-                    });
                     ui.separator();
-                    ui.add_enabled_ui(plot_enabled, |ui| {
-                        if ui
-                            .selectable_label(
-                                plot_info.is_some_and(|info| info.log_x),
-                                "Log Scale X",
-                            )
-                            .on_hover_text("Toggle base-10 logarithmic X/θ axis scaling")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleLogX);
-                        }
-                        if ui
-                            .selectable_label(
-                                plot_info.is_some_and(|info| info.log_y),
-                                "Log Scale Y",
-                            )
-                            .on_hover_text("Toggle base-10 logarithmic Y/r axis scaling")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleLogY);
-                        }
-                        let boxed = plot_info.is_none_or(|info| info.boxed);
-                        if ui
-                            .selectable_label(false, if boxed { "Boxed" } else { "Crossed" })
-                            .on_hover_text("Toggle Crossed/Boxed axis style")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleBoxedCrossed);
-                        }
-                        let gridlines = plot_info
-                            .is_some_and(|info| info.gridlines_x || info.gridlines_y);
-                        if ui
-                            .selectable_label(gridlines, "Gridlines")
-                            .on_hover_text("Toggle plot gridlines")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotToggleGridlines);
-                        }
-                        ui.menu_button("Markers", |ui| {
-                            if ui.button("Vertical Marker").clicked() {
-                                ribbon_actions.push(RibbonAction::PlotAddVerticalMarker);
-                                ui.close();
+                    if active_kind == Some(PlotKind::Contour) {
+                        ui.add_enabled_ui(plot_enabled, |ui| {
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.contour_filled),
+                                    "Fill",
+                                )
+                                .on_hover_text("Toggle filled contour color bands")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleContourFill);
                             }
-                            if ui.button("Horizontal Marker").clicked() {
-                                ribbon_actions.push(RibbonAction::PlotAddHorizontalMarker);
-                                ui.close();
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.contour_labels),
+                                    "Labels",
+                                )
+                                .on_hover_text("Toggle contour value labels")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleContourLabels);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.contour_colorbar),
+                                    "Colorbar",
+                                )
+                                .on_hover_text("Toggle contour color bar legend")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleContourColorbar);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.show_axis_expressions),
+                                    "Axis Expr",
+                                )
+                                .on_hover_text("Toggle inline axis-expression placeholders")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                            }
+                        });
+                    } else if active_kind == Some(PlotKind::Plot3D) {
+                        ui.add_enabled_ui(plot_enabled, |ui| {
+                            if ui
+                                .button("Add Trace")
+                                .on_hover_text("Add another 3D trace expression row")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotAddTrace);
                             }
                             if ui
                                 .add_enabled(
-                                    plot_info.is_some_and(|info| info.marker_count > 0),
-                                    egui::Button::new("Clear Markers"),
+                                    plot_info.is_some_and(|info| info.trace_count > 0),
+                                    egui::Button::new("Remove Trace"),
                                 )
+                                .on_hover_text("Remove the active 3D trace")
                                 .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::PlotClearMarkers);
-                                ui.close();
+                                ribbon_actions.push(RibbonAction::PlotDeleteTrace);
                             }
-                        })
-                        .response
-                        .on_hover_text("Add or clear vertical/horizontal marker lines");
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.plot3d_wireframe),
+                                    "Wireframe",
+                                )
+                                .on_hover_text("Toggle 3D wireframe edges")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DWireframe);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.plot3d_surface_fill),
+                                    "Surface Fill",
+                                )
+                                .on_hover_text("Toggle shaded 3D surface fill")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DSurfaceFill);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.plot3d_use_colormap),
+                                    "Colormap",
+                                )
+                                .on_hover_text("Toggle colormap surface coloring")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DColormap);
+                            }
+                            ui.menu_button("Palette", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(colormap, label) in PLOT_COLORMAPS {
+                                        if ui
+                                            .selectable_label(info.plot3d_colormap == colormap, label)
+                                            .clicked()
+                                        {
+                                            ribbon_actions
+                                                .push(RibbonAction::PlotSet3DColormap(colormap));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Select the 3D colormap palette");
+                            let perspective = plot_info.is_some_and(|info| info.plot3d_perspective);
+                            if ui
+                                .selectable_label(
+                                    perspective,
+                                    if perspective {
+                                        "Perspective"
+                                    } else {
+                                        "Orthographic"
+                                    },
+                                )
+                                .on_hover_text("Toggle Perspective/Orthographic 3D projection")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DProjection);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.plot3d_colorbar),
+                                    "Colorbar",
+                                )
+                                .on_hover_text("Toggle 3D Z color bar legend")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggle3DColorbar);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.show_axis_expressions),
+                                    "Axis Expr",
+                                )
+                                .on_hover_text("Toggle inline axis-expression placeholders")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                            }
+                        });
+                    } else {
                         if ui
-                            .selectable_label(plot_crosshair, "Crosshair")
-                            .on_hover_text("Toggle live hover crosshair and coordinate readout")
+                            .add_enabled(plot_enabled, egui::Button::new("Add Trace"))
+                            .on_hover_text("Add another trace expression row to the active plot")
                             .clicked()
                         {
-                            ribbon_actions.push(RibbonAction::PlotToggleCrosshair);
+                            ribbon_actions.push(RibbonAction::PlotAddTrace);
                         }
                         if ui
-                            .selectable_label(
-                                plot_info.is_some_and(|info| info.show_axis_expressions),
-                                "Axis Expr",
+                            .add_enabled(
+                                plot_enabled
+                                    && active_plot.is_some_and(|info| info.trace_count > 0),
+                                egui::Button::new("Remove Trace"),
                             )
-                            .on_hover_text("Toggle inline axis-expression placeholders")
+                            .on_hover_text("Remove the active trace from the plot")
                             .clicked()
                         {
-                            ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                            ribbon_actions.push(RibbonAction::PlotDeleteTrace);
                         }
-                    });
+                        ui.add_enabled_ui(plot_enabled, |ui| {
+                            ui.menu_button("Trace Type", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(style, label) in PLOT_TRACE_STYLES {
+                                        if ui
+                                            .selectable_label(info.trace_style == style, label)
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetTraceStyle(style));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace rendering style (Line, Bar, Scatter, …)");
+                            ui.menu_button("Line Style", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(style, label) in PLOT_LINE_STYLES {
+                                        if ui
+                                            .selectable_label(info.line_style == style, label)
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetLineStyle(style));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace line dash style");
+                            ui.menu_button("Thickness", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &thickness in PLOT_THICKNESSES {
+                                        let label = format_thickness(thickness);
+                                        if ui
+                                            .selectable_label(
+                                                (info.thickness - thickness).abs() < 1e-6,
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetThickness(thickness));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace line thickness in points");
+                            ui.menu_button("Symbol", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(symbol, label) in PLOT_SYMBOLS {
+                                        if ui
+                                            .selectable_label(info.symbol == symbol, label)
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetSymbol(symbol));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace point symbol marker");
+                            ui.menu_button("Color", |ui| {
+                                if let Some(info) = plot_info {
+                                    for &(label, color) in PLOT_COLORS {
+                                        let text = egui::RichText::new(format!("■ {label}"))
+                                            .color(Color32::from_rgb(color.r, color.g, color.b));
+                                        if ui
+                                            .selectable_label(info.color == color, text)
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::PlotSetColor(color));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Trace color");
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.legend_visible),
+                                    "Legend",
+                                )
+                                .on_hover_text("Toggle the plot legend")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleLegend);
+                            }
+                        });
+                        ui.separator();
+                        ui.add_enabled_ui(plot_enabled, |ui| {
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.log_x),
+                                    "Log Scale X",
+                                )
+                                .on_hover_text("Toggle base-10 logarithmic X/θ axis scaling")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleLogX);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.log_y),
+                                    "Log Scale Y",
+                                )
+                                .on_hover_text("Toggle base-10 logarithmic Y/r axis scaling")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleLogY);
+                            }
+                            let boxed = plot_info.is_none_or(|info| info.boxed);
+                            if ui
+                                .selectable_label(false, if boxed { "Boxed" } else { "Crossed" })
+                                .on_hover_text("Toggle Crossed/Boxed axis style")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleBoxedCrossed);
+                            }
+                            let gridlines = plot_info
+                                .is_some_and(|info| info.gridlines_x || info.gridlines_y);
+                            if ui
+                                .selectable_label(gridlines, "Gridlines")
+                                .on_hover_text("Toggle plot gridlines")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleGridlines);
+                            }
+                            ui.menu_button("Markers", |ui| {
+                                if ui.button("Vertical Marker").clicked() {
+                                    ribbon_actions.push(RibbonAction::PlotAddVerticalMarker);
+                                    ui.close();
+                                }
+                                if ui.button("Horizontal Marker").clicked() {
+                                    ribbon_actions.push(RibbonAction::PlotAddHorizontalMarker);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        plot_info.is_some_and(|info| info.marker_count > 0),
+                                        egui::Button::new("Clear Markers"),
+                                    )
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::PlotClearMarkers);
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Add or clear vertical/horizontal marker lines");
+                            if ui
+                                .selectable_label(plot_crosshair, "Crosshair")
+                                .on_hover_text("Toggle live hover crosshair and coordinate readout")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleCrosshair);
+                            }
+                            if ui
+                                .selectable_label(
+                                    plot_info.is_some_and(|info| info.show_axis_expressions),
+                                    "Axis Expr",
+                                )
+                                .on_hover_text("Toggle inline axis-expression placeholders")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                            }
+                        });
+                    }
                 }
                 RibbonTab::Document => {
                     ui.vertical(|ui| {
@@ -5973,6 +6274,17 @@ impl MathcrabApp {
             }
             RibbonAction::InsertXyPlot
             | RibbonAction::InsertPolarPlot
+            | RibbonAction::InsertContourPlot
+            | RibbonAction::InsertPlot3DPlot
+            | RibbonAction::PlotToggleContourFill
+            | RibbonAction::PlotToggleContourLabels
+            | RibbonAction::PlotToggleContourColorbar
+            | RibbonAction::PlotToggle3DWireframe
+            | RibbonAction::PlotToggle3DSurfaceFill
+            | RibbonAction::PlotToggle3DColormap
+            | RibbonAction::PlotSet3DColormap(_)
+            | RibbonAction::PlotToggle3DProjection
+            | RibbonAction::PlotToggle3DColorbar
             | RibbonAction::PlotAddTrace
             | RibbonAction::PlotDeleteTrace
             | RibbonAction::PlotSetTraceStyle(_)
@@ -6426,6 +6738,8 @@ impl MathcrabApp {
             recalculate,
             create_xy_plot,
             create_polar_plot,
+            create_contour_plot,
+            create_plot3d,
         ) = ctx.input(|input| {
             let command = input.modifiers.command || input.modifiers.ctrl;
             let shift = input.modifiers.shift;
@@ -6447,6 +6761,8 @@ impl MathcrabApp {
                 !shift && input.key_pressed(egui::Key::F5),
                 command && !shift && input.key_pressed(egui::Key::Num2),
                 command && !shift && input.key_pressed(egui::Key::Num7),
+                command && !shift && input.key_pressed(egui::Key::Num5),
+                command && !shift && input.key_pressed(egui::Key::Num3),
             )
         });
         if open {
@@ -6499,6 +6815,12 @@ impl MathcrabApp {
         }
         if create_polar_plot {
             self.create_plot_on_current_page(PlotKind::Polar);
+        }
+        if create_contour_plot {
+            self.create_plot_on_current_page(PlotKind::Contour);
+        }
+        if create_plot3d {
+            self.create_plot_on_current_page(PlotKind::Plot3D);
         }
     }
 
@@ -7552,7 +7874,7 @@ impl MathcrabApp {
                 "Calculus: Ctrl+Shift+I integral · Ctrl+Shift+D derivative · Ctrl+Shift+P partial derivative · Ctrl+Shift+S sum · Ctrl+Shift+3 product",
                 "Programming: ] program block · Enter adds step · { local assign ← · if/for/while/try via Programming menu",
                 "Symbolics & operators: Ctrl+. symbolic → · Ctrl+Shift+T transpose · Ctrl+8 cross · Ctrl+Shift+G global define · Ctrl+= bold equal",
-                "Plots: Ctrl+2 insert XY plot · Ctrl+7 insert polar plot · click axis/trace placeholders to edit inline",
+                "Plots: Ctrl+2 XY · Ctrl+7 polar · Ctrl+5 contour · Ctrl+3 3D · drag 3D to orbit · scroll over 3D to zoom",
                 "Math nav: Space expand selection · Tab/Shift+Tab next/prev slot · Arrows 2D navigate · Enter commit & advance below",
                 "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Ctrl+D duplicate",
                 "Canvas: Tab/Shift+Tab focus · Enter/F2 edit · Esc leave edit/clear · Arrows move 10 pt · Shift+Arrows resize · Delete removes",
@@ -7932,7 +8254,29 @@ impl MathcrabApp {
                 x: pointer.x - canvas_min.x,
                 y: pointer.y - canvas_min.y,
             };
-            if (zoom_delta - 1.0).abs() > 1e-4 {
+            let plot3d_under_pointer = {
+                let doc_point = self.model.view.screen_to_doc(anchor);
+                self.plot3d_hit_at_doc(doc_point)
+            };
+            if let Some(region_id) = plot3d_under_pointer {
+                let factor = if (zoom_delta - 1.0).abs() > 1e-4 {
+                    f64::from(zoom_delta)
+                } else if scroll_delta != Vec2::ZERO {
+                    (f64::from(scroll_delta.y) * 0.0025).exp()
+                } else {
+                    1.0
+                };
+                if (factor - 1.0).abs() > 1.0e-6 {
+                    let before = self.capture_snapshot();
+                    if let Some(region) = self.document.worksheet.region_mut(region_id)
+                        && let mathcrab_document::RegionKind::Plot(plot) = &mut region.kind
+                    {
+                        let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                        spec.zoom_by(factor);
+                    }
+                    self.finish_structural("zoom 3D plot", before);
+                }
+            } else if (zoom_delta - 1.0).abs() > 1e-4 {
                 self.model.view.zoom_at(anchor, zoom_delta);
                 self.model
                     .view
@@ -8057,7 +8401,35 @@ impl MathcrabApp {
                 started = true;
             }
 
-            let hit_info = if press_on_plot_field || marquee_modifier {
+            let press_on_plot3d = if !started && !press_on_plot_field {
+                self.plot3d_hit_at_doc(press_doc)
+            } else {
+                None
+            };
+            if !started && let Some(region_id) = press_on_plot3d {
+                if self.plot_field_edit.is_some() {
+                    self.finish_plot_field_edit();
+                }
+                self.model.selected_region = Some(region_id);
+                if let Some(region) = self
+                    .sheet
+                    .regions
+                    .iter()
+                    .find(|region| region.id == region_id)
+                {
+                    self.current_page = region.page;
+                }
+                self.flush_editor_journal();
+                let before = self.capture_snapshot();
+                self.plot3d_drag = Some(Plot3DDrag {
+                    region_id,
+                    before,
+                    last_screen: press_screen,
+                });
+                started = true;
+            }
+
+            let hit_info = if press_on_plot_field || started || marquee_modifier {
                 None
             } else {
                 self.sheet.hit_test(press_doc).and_then(|hit| {
@@ -8101,6 +8473,39 @@ impl MathcrabApp {
             }
             if started {
                 handled_region_drag = true;
+            }
+        }
+
+        // Continue an active 3D camera-orbit drag.
+        if self.plot3d_drag.is_some() {
+            handled_region_drag = true;
+            if !primary_down {
+                let drag = self.plot3d_drag.take().expect("checked 3D drag");
+                self.finish_structural("orbit 3D plot", drag.before);
+            } else if response.dragged_by(egui::PointerButton::Primary) {
+                let position = response
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|input| input.pointer.interact_pos()));
+                if let Some(position) = position {
+                    let (region_id, last_screen) = {
+                        let drag = self.plot3d_drag.as_ref().expect("checked 3D drag");
+                        (drag.region_id, drag.last_screen)
+                    };
+                    let delta = Vec2::new(position.x - last_screen.x, position.y - last_screen.y);
+                    if delta != Vec2::ZERO {
+                        if let Some(region) = self.document.worksheet.region_mut(region_id)
+                            && let mathcrab_document::RegionKind::Plot(plot) = &mut region.kind
+                        {
+                            let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
+                            spec.orbit(-f64::from(delta.x) * 0.6, f64::from(delta.y) * 0.6);
+                        }
+                        self.structure_revision = self.structure_revision.wrapping_add(1);
+                        self.sync_sheet_if_needed();
+                    }
+                    if let Some(drag) = self.plot3d_drag.as_mut() {
+                        drag.last_screen = position;
+                    }
+                }
             }
         }
 
@@ -8942,6 +9347,10 @@ impl MathcrabApp {
                                     .filter(|expression| !expression.trim().is_empty()),
                                 PlotKind::Polar => trace
                                     .r_expr
+                                    .as_deref()
+                                    .filter(|expression| !expression.trim().is_empty()),
+                                PlotKind::Contour | PlotKind::Plot3D => trace
+                                    .data_expr
                                     .as_deref()
                                     .filter(|expression| !expression.trim().is_empty()),
                             })
@@ -9929,6 +10338,8 @@ fn region_accessibility_description(
         RegionDisplayKind::Plot { plot, .. } => match plot.plot.kind {
             PlotKind::Xy => "XY plot region",
             PlotKind::Polar => "Polar plot region",
+            PlotKind::Contour => "Contour plot region",
+            PlotKind::Plot3D => "3D plot region",
         },
     };
     let state = if editing {
@@ -11033,6 +11444,43 @@ fn paint_plot_scene(
                     stroke.thickness as f32,
                     zoom,
                 );
+            }
+            PlotDrawOp::Polygon {
+                points,
+                fill,
+                stroke,
+            } => {
+                let screen_points: Vec<Pos2> = points
+                    .iter()
+                    .map(|point| {
+                        doc_point_to_screen(
+                            view,
+                            Point {
+                                x: content_origin.x + point.x as f32,
+                                y: content_origin.y + point.y as f32,
+                            },
+                            canvas_min,
+                        )
+                    })
+                    .collect();
+                if screen_points.len() < 3 {
+                    continue;
+                }
+                let fill_color = plot_color32(*fill);
+                let mut mesh = egui::Mesh::default();
+                for &point in &screen_points {
+                    mesh.colored_vertex(point, fill_color);
+                }
+                for index in 1..screen_points.len() - 1 {
+                    mesh.add_triangle(0, index as u32, index as u32 + 1);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                if let Some(stroke) = stroke {
+                    painter.add(egui::Shape::closed_line(
+                        screen_points,
+                        plot_stroke_to_egui(*stroke, zoom),
+                    ));
+                }
             }
             PlotDrawOp::Rect { rect, fill, stroke } => {
                 let doc_rect = DocRect::new(
