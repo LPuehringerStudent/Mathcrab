@@ -1162,6 +1162,7 @@ pub struct InlineMathEdit {
     select_all: bool,
     initial_statement: Statement,
     last_valid_statement: Statement,
+    initial_incomplete_source: Option<String>,
 }
 
 impl InlineMathEdit {
@@ -1186,6 +1187,7 @@ impl InlineMathEdit {
 #[derive(Debug, Clone, PartialEq)]
 struct RichTextSnapshot {
     document: RichTextDocument,
+    incomplete_embedded: BTreeMap<u64, String>,
     selection: RichTextSelection,
     typing_style: TextRunStyle,
 }
@@ -1309,6 +1311,7 @@ fn replace_within_hyperlink(
 #[derive(Debug, Clone, PartialEq)]
 pub struct RichTextEditor {
     document: RichTextDocument,
+    incomplete_embedded: BTreeMap<u64, String>,
     selection: RichTextSelection,
     typing_style: TextRunStyle,
     embedded_edit: Option<InlineMathEdit>,
@@ -1326,6 +1329,7 @@ impl RichTextEditor {
         }
         Self {
             document,
+            incomplete_embedded: BTreeMap::new(),
             selection: RichTextSelection::caret(RichTextPosition::default()),
             typing_style: TextRunStyle::default(),
             embedded_edit: None,
@@ -1393,12 +1397,26 @@ impl RichTextEditor {
     fn snapshot(&self) -> RichTextSnapshot {
         RichTextSnapshot {
             document: self.document.clone(),
+            incomplete_embedded: self.incomplete_embedded.clone(),
             selection: self.selection,
             typing_style: self.typing_style.clone(),
         }
     }
 
+    fn prune_incomplete_embedded(&mut self) {
+        if self.incomplete_embedded.is_empty() {
+            return;
+        }
+        let ids: std::collections::BTreeSet<u64> = self
+            .document
+            .embedded_math()
+            .map(|embedded| embedded.id)
+            .collect();
+        self.incomplete_embedded.retain(|id, _| ids.contains(id));
+    }
+
     fn commit(&mut self, before: RichTextSnapshot, typing: bool) -> bool {
+        self.prune_incomplete_embedded();
         let after = self.snapshot();
         if before == after {
             return false;
@@ -1418,6 +1436,7 @@ impl RichTextEditor {
     fn commit_document(&mut self, before: RichTextDocument, typing: bool) -> bool {
         let snapshot = RichTextSnapshot {
             document: before,
+            incomplete_embedded: self.incomplete_embedded.clone(),
             selection: self.selection,
             typing_style: self.typing_style.clone(),
         };
@@ -1437,6 +1456,7 @@ impl RichTextEditor {
         let current = self.snapshot();
         self.redo_stack.push(current);
         self.document = snapshot.document;
+        self.incomplete_embedded = snapshot.incomplete_embedded;
         self.selection = snapshot.selection;
         self.typing_style = snapshot.typing_style;
         self.embedded_edit = None;
@@ -1452,6 +1472,7 @@ impl RichTextEditor {
         let current = self.snapshot();
         self.undo_stack.push(current);
         self.document = snapshot.document;
+        self.incomplete_embedded = snapshot.incomplete_embedded;
         self.selection = snapshot.selection;
         self.typing_style = snapshot.typing_style;
         self.embedded_edit = None;
@@ -2526,6 +2547,7 @@ impl RichTextEditor {
         if self.find_embedded_math(id).is_some() {
             return false;
         }
+        self.incomplete_embedded.remove(&id);
         let before = self.snapshot();
         self.delete_selection_raw();
         let caret = self.clamp_position(self.selection.focus);
@@ -2576,6 +2598,7 @@ impl RichTextEditor {
             select_all: false,
             initial_statement: fallback.clone(),
             last_valid_statement: fallback,
+            initial_incomplete_source: None,
         });
         true
     }
@@ -2599,7 +2622,11 @@ impl RichTextEditor {
         else {
             return false;
         };
-        let editor = StructEditor::from_statement(&statement);
+        let editor = self
+            .incomplete_embedded
+            .get(&id)
+            .and_then(|source| StructEditor::from_source(source).ok())
+            .unwrap_or_else(|| StructEditor::from_statement(&statement));
         self.begin_inline_math_edit(id, editor, select_all, statement, None)
     }
 
@@ -2638,6 +2665,7 @@ impl RichTextEditor {
         if self.find_embedded_math(id).is_none() {
             return false;
         }
+        let initial_incomplete_source = self.incomplete_embedded.get(&id).cloned();
         self.embedded_edit = Some(InlineMathEdit {
             id,
             editor,
@@ -2645,6 +2673,7 @@ impl RichTextEditor {
             select_all,
             initial_statement: statement.clone(),
             last_valid_statement: statement,
+            initial_incomplete_source,
         });
         true
     }
@@ -2666,14 +2695,21 @@ impl RichTextEditor {
         let Some(edit) = self.embedded_edit.take() else {
             return false;
         };
+        let committed = if let Some(statement) = edit.editor.to_statement() {
+            self.incomplete_embedded.remove(&edit.id);
+            Some(statement)
+        } else if let Some(statement) = edit.editor.to_statement_with_placeholders() {
+            self.incomplete_embedded
+                .insert(edit.id, edit.editor.to_canonical_source());
+            Some(statement)
+        } else {
+            None
+        };
         if let Some((paragraph, inline, start)) = self.find_embedded_math(edit.id) {
             if let InlineNode::EmbeddedMath { statement, .. } =
                 &mut self.document.paragraphs[paragraph].inlines[inline]
             {
-                *statement = edit
-                    .editor
-                    .to_statement()
-                    .unwrap_or(edit.last_valid_statement);
+                *statement = committed.unwrap_or(edit.last_valid_statement);
             }
             self.selection = self.clamp_selection(RichTextSelection::caret(RichTextPosition::new(
                 paragraph,
@@ -2690,6 +2726,14 @@ impl RichTextEditor {
         let Some(edit) = self.embedded_edit.take() else {
             return false;
         };
+        match edit.initial_incomplete_source {
+            Some(source) => {
+                self.incomplete_embedded.insert(edit.id, source);
+            }
+            None => {
+                self.incomplete_embedded.remove(&edit.id);
+            }
+        }
         if let Some((paragraph, inline, start)) = self.find_embedded_math(edit.id)
             && let InlineNode::EmbeddedMath { statement, .. } =
                 &mut self.document.paragraphs[paragraph].inlines[inline]
@@ -2716,9 +2760,16 @@ impl RichTextEditor {
                 return false;
             }
             *current = statement;
+            self.incomplete_embedded.remove(&id);
             return true;
         }
         false
+    }
+
+    /// Canonical source retained for an inline embedded math node whose
+    /// current structure still contains unfilled placeholder slots.
+    pub fn incomplete_embedded_source(&self, id: u64) -> Option<&str> {
+        self.incomplete_embedded.get(&id).map(String::as_str)
     }
 
     /// Apply a live 2-D structural math action to the inline embedded math
@@ -4287,6 +4338,69 @@ mod tests {
         );
         editor.decrease_indent();
         assert_eq!(editor.document().paragraphs[0].style.indent_level, 0);
+    }
+
+    #[test]
+    fn incomplete_embedded_math_survives_commit_and_reopen() {
+        let mut editor = RichTextEditor::default();
+        editor.insert_text("Value ");
+        let id = editor.next_embedded_math_id();
+        assert!(editor.insert_empty_embedded_math(id, parse("0")));
+        assert!(editor.apply_embedded_math_text("1+"));
+        let source_before = editor.embedded_edit().unwrap().source();
+        assert!(source_before.contains('▯'), "{source_before}");
+        assert!(editor.commit_embedded_edit());
+        assert!(editor.embedded_edit().is_none());
+
+        let statement = editor
+            .document()
+            .embedded_math()
+            .next()
+            .unwrap()
+            .statement
+            .clone();
+        assert!(
+            crate::struct_editor::statement_has_placeholders(&statement),
+            "incomplete inline statement lost placeholders: {statement:?}"
+        );
+        assert_eq!(
+            editor.incomplete_embedded_source(id),
+            Some(source_before.as_str())
+        );
+
+        // Re-entering restores the exact structural tree and source.
+        assert!(editor.enter_embedded_math_edit_from_statement(id, false));
+        let reopen = editor.embedded_edit().unwrap();
+        assert!(reopen.editor.has_placeholders());
+        assert_eq!(reopen.source(), source_before);
+        assert!(editor.commit_embedded_edit());
+        assert_eq!(
+            editor.incomplete_embedded_source(id),
+            Some(source_before.as_str())
+        );
+
+        // Completing the expression clears the incomplete source.
+        assert!(editor.enter_embedded_math_edit_from_statement(id, true));
+        assert!(editor.apply_embedded_math_text("2"));
+        assert!(editor.commit_embedded_edit());
+        assert_eq!(editor.incomplete_embedded_source(id), None);
+        assert_eq!(
+            editor.document().embedded_math().next().unwrap().statement,
+            &parse("2")
+        );
+
+        // Deleting the embedded node drops any retained incomplete source.
+        assert!(editor.enter_embedded_math_edit_from_statement(id, true));
+        assert!(editor.apply_embedded_math_text("3+"));
+        assert!(editor.commit_embedded_edit());
+        assert_eq!(editor.incomplete_embedded_source(id), Some("3 + ▯"));
+        editor.set_caret(RichTextPosition::new(
+            0,
+            "Value ".len() + EMBEDDED_MATH_MARKER_LEN,
+        ));
+        assert!(editor.backspace());
+        assert!(editor.document().has_no_embedded_math());
+        assert_eq!(editor.incomplete_embedded_source(id), None);
     }
 
     #[test]

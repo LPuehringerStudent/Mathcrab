@@ -780,8 +780,10 @@ fn color_swatch_picker(
     clear_tooltip: &str,
 ) -> Option<Option<String>> {
     let mut choice = None;
+    let palette = Palette::for_theme(ui.visuals().dark_mode);
+    let clear_selected = selected_hex.is_none_or(|hex| hex.trim().is_empty());
     if ui
-        .button(clear_label)
+        .selectable_label(clear_selected, clear_label)
         .on_hover_text(clear_tooltip)
         .clicked()
     {
@@ -791,6 +793,11 @@ fn color_swatch_picker(
         .iter()
         .filter(|swatch| swatch.name != skip_name)
         .collect();
+    let base_border = if ui.visuals().dark_mode {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 120)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 75)
+    };
     let mut hovered_name: Option<&'static str> = None;
     egui::Grid::new(grid_id)
         .num_columns(5)
@@ -810,11 +817,11 @@ fn color_swatch_picker(
                 let swatch_rect = rect.shrink(1.0);
                 painter.rect_filled(swatch_rect, 3.0, fill);
                 let border = if hovered {
-                    Stroke::new(2.0, Color32::from_rgb(0x1f, 0x4e, 0x9a))
+                    Stroke::new(2.0, palette.focus)
                 } else if selected {
-                    Stroke::new(2.0, Color32::from_rgb(0x05, 0x63, 0xc1))
+                    Stroke::new(2.0, palette.accent_text)
                 } else {
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 60))
+                    Stroke::new(1.0, base_border)
                 };
                 painter.rect_stroke(swatch_rect, 3.0, border, StrokeKind::Inside);
                 response.widget_info(|| {
@@ -4878,6 +4885,41 @@ impl MathcrabApp {
         edit(editor)
     }
 
+    /// Commit any active inline embedded math edit as a state-only transition
+    /// (mode change without a worksheet undo transaction), refreshing the
+    /// rendered sheet so incomplete placeholder trees remain visible.
+    fn commit_active_embedded_edit(&mut self) -> bool {
+        let Some(region_id) = self.editor.active_region() else {
+            return false;
+        };
+        if !self.editor.region_is_rich_text(region_id) {
+            return false;
+        }
+        let Some(editor) = self.editor.region_rich_text_editor_mut(region_id) else {
+            return false;
+        };
+        let Some(embedded_id) = editor.embedded_edit().map(|edit| edit.id) else {
+            return false;
+        };
+        let before = editor
+            .document()
+            .embedded_math()
+            .find(|item| item.id == embedded_id)
+            .map(|item| item.statement.clone());
+        let committed = editor.commit_embedded_edit();
+        let after = editor
+            .document()
+            .embedded_math()
+            .find(|item| item.id == embedded_id)
+            .map(|item| item.statement.clone());
+        if committed && before != after {
+            self.editor.touch_rich_text_region(region_id);
+            self.document.mark_dirty();
+            self.structure_revision = self.structure_revision.wrapping_add(1);
+        }
+        committed
+    }
+
     fn apply_embedded_math_edit_action(&mut self, action: MathEditAction) -> bool {
         self.apply_rich_edit("edit embedded math", |editor| {
             editor.apply_embedded_math_action(action.clone())
@@ -4932,7 +4974,7 @@ impl MathcrabApp {
         let Some(region_id) = self.editor.active_region() else {
             return false;
         };
-        self.mutate_active_rich_editor(|editor| editor.commit_embedded_edit());
+        self.commit_active_embedded_edit();
         let dialog = {
             let link_target = self
                 .editor
@@ -5420,6 +5462,9 @@ impl MathcrabApp {
         self.commit_control_undo();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
+        }
+        if self.active_rich_text_editing() {
+            self.commit_active_embedded_edit();
         }
         self.editor.close_region();
         self.struct_editor = None;
@@ -10054,13 +10099,15 @@ impl MathcrabApp {
             if embedded_editing {
                 match key {
                     egui::Key::Escape | egui::Key::Enter => {
-                        self.mutate_active_rich_editor(|editor| editor.commit_embedded_edit());
+                        self.commit_active_embedded_edit();
+                        self.history.break_coalescing();
                     }
                     egui::Key::Tab => {
                         ctx.input_mut(|input| {
                             input.consume_key(modifiers, egui::Key::Tab);
                         });
-                        self.mutate_active_rich_editor(|editor| editor.commit_embedded_edit());
+                        self.commit_active_embedded_edit();
+                        self.history.break_coalescing();
                     }
                     egui::Key::ArrowLeft => {
                         self.mutate_active_rich_editor(|editor| {
@@ -11405,14 +11452,14 @@ impl MathcrabApp {
             }
             let (fill, border, border_width) = if is_current {
                 (
-                    Color32::from_rgba_unmultiplied(255, 122, 0, 105),
-                    Color32::from_rgb(0xd9, 0x43, 0x00),
+                    Color32::from_rgba_unmultiplied(255, 110, 0, 130),
+                    Color32::from_rgb(0xa8, 0x24, 0x00),
                     2.5,
                 )
             } else {
                 (
-                    Color32::from_rgba_unmultiplied(255, 214, 40, 95),
-                    Color32::from_rgb(0xb8, 0x86, 0x00),
+                    Color32::from_rgba_unmultiplied(255, 210, 30, 85),
+                    Color32::from_rgb(0x9a, 0x6b, 0x00),
                     1.5,
                 )
             };
@@ -11794,10 +11841,8 @@ impl MathcrabApp {
                 && let Some(rich_pos) = self.pointer_rich_position_at(doc_point)
                 && let Some(region_id) = self.editor.active_region()
             {
+                self.commit_active_embedded_edit();
                 if let Some(editor) = self.editor.active_rich_text_editor_mut() {
-                    if editor.embedded_edit().is_some() {
-                        editor.commit_embedded_edit();
-                    }
                     editor.set_caret(rich_pos);
                 }
                 self.rich_drag_anchor = Some((region_id, rich_pos));
@@ -12625,13 +12670,11 @@ impl MathcrabApp {
                                         &shaper,
                                     );
                                 } else {
+                                    self.commit_active_embedded_edit();
                                     let entered = self
                                         .editor
                                         .active_rich_text_editor_mut()
                                         .is_some_and(|editor| {
-                                            if editor.embedded_edit().is_some() {
-                                                editor.commit_embedded_edit();
-                                            }
                                             editor.enter_embedded_math_edit_from_statement(
                                                 embedded_id,
                                                 false,
@@ -12651,10 +12694,8 @@ impl MathcrabApp {
                             {
                                 let double_clicked = response.double_clicked();
                                 let shift = ui.input(|input| input.modifiers.shift);
+                                self.commit_active_embedded_edit();
                                 if let Some(editor) = self.editor.active_rich_text_editor_mut() {
-                                    if editor.embedded_edit().is_some() {
-                                        editor.commit_embedded_edit();
-                                    }
                                     if double_clicked {
                                         editor.select_word_at(rich_pos);
                                     } else if shift {
@@ -17152,6 +17193,51 @@ mod tests {
                 .any(|(_, height)| *height < max_height * 0.9),
             "loop body should render nested bars: {vertical:?}"
         );
+    }
+
+    #[test]
+    fn inline_math_mode_changes_do_not_pollute_undo_history() {
+        let mut app = MathcrabApp::with_paths(StartupOptions::default(), None, None);
+        let rich_id = app
+            .create_region(RegionTool::RichText, 0, Position { x: 72.0, y: 72.0 })
+            .expect("rich text region");
+        assert_eq!(app.editor.active_region(), Some(rich_id));
+        assert!(app.insert_rich_embedded_math());
+        assert!(app.apply_embedded_math_edit_text("1+"));
+        let embedded_id = app
+            .editor
+            .active_rich_text_editor()
+            .and_then(|editor| editor.active_embedded_math_id())
+            .expect("embedded math active");
+
+        // Ignore the content-authoring transactions; only mode changes and
+        // word selection must be state-only.
+        app.history.clear();
+        assert!(app.commit_active_embedded_edit());
+        assert!(!app.can_undo(), "committing inline math must not add undo");
+        let editor = app.editor.active_rich_text_editor_mut().unwrap();
+        assert!(editor.enter_embedded_math_edit_from_statement(embedded_id, false));
+        assert!(editor.select_word_at(RichTextPosition::new(0, 1)));
+        assert!(!app.can_undo(), "selection must not add undo");
+        app.sync_sheet_if_needed();
+        let RegionDisplayKind::RichText { outcomes, .. } = &app
+            .sheet()
+            .regions
+            .iter()
+            .find(|region| region.id == rich_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("rich text display");
+        };
+        assert!(
+            outcomes
+                .get(&embedded_id)
+                .is_none_or(|outcome| outcome.is_none())
+        );
+        // Esc-style commit through finish_editing stays transaction-free.
+        app.finish_editing();
+        assert!(!app.can_undo(), "leaving inline math must not add undo");
     }
 
     #[test]

@@ -126,6 +126,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   double-clicking inside an already-editing region selects the clicked word,
   and rich-text edit/undo transactions no longer record transient caret or
   inline-edit mode changes.
+- Incomplete inline embedded math now preserves its full 2-D placeholder tree
+  across `Esc`, click-away, re-entry and save/reopen instead of collapsing to
+  the last valid AST; color swatches stay legible in light and dark UI themes
+  and Find highlights current matches clearly over yellow text highlights.
 - P0 container, placeholder and program-navigation blockers:
   - Incomplete structured math expressions now keep their full 2D tree and
     placeholder slots across commit/Esc/click-away/re-open and undo/redo
