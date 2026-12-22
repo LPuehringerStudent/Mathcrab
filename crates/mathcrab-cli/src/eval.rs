@@ -243,15 +243,21 @@ fn expr_to_symbolic_text(expr: &Expr) -> Result<String, String> {
 
 fn expr_to_symbolic_argument(expr: &Expr) -> Result<String, String> {
     match expr {
-        Expr::Compare {
-            op: CompareOp::Eq,
-            lhs,
-            rhs,
-        } => Ok(format!(
-            "{} = {}",
-            expr_to_symbolic_text(lhs)?,
-            expr_to_symbolic_text(rhs)?
-        )),
+        Expr::Compare { op, lhs, rhs } => {
+            let symbol = match op {
+                CompareOp::Eq => "=",
+                CompareOp::Ne => "!=",
+                CompareOp::Lt => "<",
+                CompareOp::Le => "<=",
+                CompareOp::Gt => ">",
+                CompareOp::Ge => ">=",
+            };
+            Ok(format!(
+                "{} {symbol} {}",
+                expr_to_symbolic_text(lhs)?,
+                expr_to_symbolic_text(rhs)?
+            ))
+        }
         other => expr_to_symbolic_text(other),
     }
 }

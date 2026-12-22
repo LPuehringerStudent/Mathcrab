@@ -1571,8 +1571,12 @@ fn format_statement(statement: &Statement) -> String {
         } => {
             let mut out = format_expr(expr);
             out.push_str(" ->");
-            for keyword in keywords {
-                out.push(' ');
+            for (index, keyword) in keywords.iter().enumerate() {
+                if index == 0 {
+                    out.push(' ');
+                } else {
+                    out.push_str(" -> ");
+                }
                 out.push_str(&keyword.name);
                 if !keyword.arguments.is_empty() {
                     let args = keyword
