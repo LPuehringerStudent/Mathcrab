@@ -1904,6 +1904,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathcrab-bench"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "mathcrab-app",
+ "mathcrab-core",
+ "mathcrab-document",
+ "mathcrab-parser",
+ "mathcrab-plot",
+ "mathcrab-render",
+ "mathcrab-symbolic",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "mathcrab-cli"
 version = "0.1.0"
 dependencies = [
