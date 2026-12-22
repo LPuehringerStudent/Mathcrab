@@ -108,6 +108,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- Mathcad-style plot regions: unselected plots now show borderless typeset trace
+  and X-axis expressions with no empty `min`/`tick`/`max` form boxes, custom
+  Y/r limit expressions outside the chart border, and a full
+  width chart canvas; selected plots expose compact inline axis-limit edit fields
+  near the axis ends; `Tab`/`Shift+Tab` cycle through plot fields instead of
+  leaving for app chrome; `Ctrl+G` converts Latin letters to Greek in plot fields
+  (and polar traces accept both `theta` and `θ`); the Legend toggle renders a
+  visible swatch legend for named and unnamed traces in screen and vector PDF
+  output; plot hover dots/readouts snap to the nearest trace sample; Add Trace
+  focuses the new expression; polar angular ticks use 30° steps with non-overlapping
+  labels; and 3D surfaces/meshes/scatter geometry clip to the plot canvas with
+  collision-free axis labels when zoomed.
 - `.mcrab` v0 now round-trips every math AST node, so worksheets containing
   global definitions (`≡`), symbolic evaluation with keyword/modifier stacks
   (`→`), calculus operators (`d/dx`, `∫`, `∑`, `∏`, `∇`, limits), and program

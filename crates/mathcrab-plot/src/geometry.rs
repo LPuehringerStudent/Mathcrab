@@ -284,3 +284,124 @@ pub fn clip_polyline(points: &[Point], rect: Rect) -> Vec<Vec<Point>> {
 fn points_close(a: Point, b: Point) -> bool {
     (a.x - b.x).abs() <= 1.0e-9 && (a.y - b.y).abs() <= 1.0e-9
 }
+
+/// True when two valid rectangles overlap with positive area.
+pub(crate) fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.is_valid()
+        && b.is_valid()
+        && a.x < b.right()
+        && b.x < a.right()
+        && a.y < b.bottom()
+        && b.y < a.bottom()
+}
+
+/// Clip a convex polygon to a rectangle using Sutherland–Hodgman clipping.
+///
+/// Returns an empty vector when the polygon has fewer than three vertices,
+/// the rectangle is invalid, any vertex is non-finite, or no area remains
+/// after clipping.
+pub fn clip_polygon(points: &[Point], rect: Rect) -> Vec<Point> {
+    if points.len() < 3
+        || !rect.is_valid()
+        || points
+            .iter()
+            .any(|point| !point.x.is_finite() || !point.y.is_finite())
+    {
+        return Vec::new();
+    }
+    let mut polygon: Vec<Point> = points.to_vec();
+    // Half-plane tests and intersections for each rectangle edge.
+    let edges: [fn(Point, Rect) -> bool; 4] = [
+        |point, rect| point.x >= rect.left(),
+        |point, rect| point.x <= rect.right(),
+        |point, rect| point.y >= rect.top(),
+        |point, rect| point.y <= rect.bottom(),
+    ];
+    let intersect = |a: Point, b: Point, edge_index: usize| -> Point {
+        match edge_index {
+            0 => {
+                let x = rect.left();
+                let t = if (b.x - a.x).abs() <= 1.0e-12 {
+                    0.0
+                } else {
+                    (x - a.x) / (b.x - a.x)
+                };
+                Point::new(x, a.y + (b.y - a.y) * t)
+            }
+            1 => {
+                let x = rect.right();
+                let t = if (b.x - a.x).abs() <= 1.0e-12 {
+                    0.0
+                } else {
+                    (x - a.x) / (b.x - a.x)
+                };
+                Point::new(x, a.y + (b.y - a.y) * t)
+            }
+            2 => {
+                let y = rect.top();
+                let t = if (b.y - a.y).abs() <= 1.0e-12 {
+                    0.0
+                } else {
+                    (y - a.y) / (b.y - a.y)
+                };
+                Point::new(a.x + (b.x - a.x) * t, y)
+            }
+            _ => {
+                let y = rect.bottom();
+                let t = if (b.y - a.y).abs() <= 1.0e-12 {
+                    0.0
+                } else {
+                    (y - a.y) / (b.y - a.y)
+                };
+                Point::new(a.x + (b.x - a.x) * t, y)
+            }
+        }
+    };
+    for (edge_index, inside) in edges.iter().enumerate() {
+        if polygon.is_empty() {
+            return Vec::new();
+        }
+        let input = std::mem::take(&mut polygon);
+        let mut output = Vec::with_capacity(input.len() + 2);
+        let mut previous = *input.last().expect("non-empty polygon");
+        let mut previous_inside = inside(previous, rect);
+        for current in input {
+            let current_inside = inside(current, rect);
+            if current_inside {
+                if !previous_inside {
+                    output.push(intersect(previous, current, edge_index));
+                }
+                output.push(current);
+            } else if previous_inside {
+                output.push(intersect(previous, current, edge_index));
+            }
+            previous = current;
+            previous_inside = current_inside;
+        }
+        // Remove consecutive duplicates created by clipping on a boundary.
+        let mut cleaned: Vec<Point> = Vec::with_capacity(output.len());
+        for point in output {
+            if !cleaned
+                .last()
+                .is_some_and(|last| points_close(*last, point))
+            {
+                cleaned.push(point);
+            }
+        }
+        if cleaned.len() >= 2
+            && let (Some(first), Some(last)) = (cleaned.first(), cleaned.last())
+            && points_close(*first, *last)
+        {
+            cleaned.pop();
+        }
+        polygon = cleaned;
+    }
+    if polygon.len() < 3
+        || polygon
+            .iter()
+            .any(|point| !point.x.is_finite() || !point.y.is_finite())
+    {
+        return Vec::new();
+    }
+    polygon
+}

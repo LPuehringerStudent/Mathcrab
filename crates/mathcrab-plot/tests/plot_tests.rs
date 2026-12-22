@@ -1331,6 +1331,163 @@ fn crossed_axes_draw_zero_lines_at_data_origin() {
 }
 
 #[test]
+fn polar_default_angular_ticks_use_30_degree_steps_and_legend_uses_expression_fallback() {
+    let mut plot = Plot::polar()
+        .with_x_axis(AxisSpec::new().with_unit("deg").with_range(0.0, 360.0))
+        .with_y_axis(AxisSpec::new().with_label("r").with_range(0.0, 2.5));
+    plot.add_trace(TraceSpec::polar("1 + cos(theta)"));
+    let evaluated = evaluate_plot_default(&plot).unwrap();
+    let values: Vec<f64> = evaluated.x_axes[0]
+        .ticks
+        .iter()
+        .map(|tick| tick.value)
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 210.0, 240.0, 270.0, 300.0, 330.0, 360.0
+        ]
+    );
+    let labels: Vec<&str> = evaluated.x_axes[0]
+        .ticks
+        .iter()
+        .map(|tick| tick.label.as_str())
+        .collect();
+    assert_eq!(labels[0], "0°");
+    assert_eq!(labels[1], "30°");
+    assert_eq!(labels[12], "360°");
+
+    let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).unwrap();
+    let measure_label = |position: Point, text: &str, font_size: f64, anchor: TextAnchor| -> Rect {
+        let metrics = measure_text(text, font_size);
+        let left = match anchor {
+            TextAnchor::Start => position.x,
+            TextAnchor::Middle => position.x - metrics.width * 0.5,
+            TextAnchor::End => position.x - metrics.width,
+        };
+        Rect::new(
+            left,
+            position.y - metrics.ascent,
+            metrics.width,
+            metrics.height,
+        )
+    };
+    let collect_texts = |predicate: &dyn Fn(&str) -> bool| -> Vec<(&str, Rect)> {
+        scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                PlotDrawOp::Text {
+                    position,
+                    text,
+                    font_size,
+                    anchor,
+                    ..
+                } if predicate(text) => Some((
+                    text.as_str(),
+                    measure_label(*position, text, *font_size, *anchor),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    let tick_texts = collect_texts(&|text| text.ends_with('°'));
+    assert_eq!(
+        tick_texts.len(),
+        12,
+        "12 distinct angular labels fit (0° and 360° coincide and deduplicate)"
+    );
+    for (index, (text_a, rect_a)) in tick_texts.iter().enumerate() {
+        for (text_b, rect_b) in tick_texts.iter().skip(index + 1) {
+            let overlap = rect_a.x < rect_b.right()
+                && rect_b.x < rect_a.right()
+                && rect_a.y < rect_b.bottom()
+                && rect_b.y < rect_a.bottom();
+            assert!(!overlap, "polar labels {text_a} and {text_b} overlap");
+        }
+    }
+
+    // The outermost radial tick label near 0° is nudged clear of the angular
+    // labels instead of being dropped or sitting on the circle border text.
+    let radial_tick_labels: Vec<&str> = evaluated.y_axes[0]
+        .ticks
+        .iter()
+        .filter(|tick| tick.value > 0.0)
+        .map(|tick| tick.label.as_str())
+        .collect();
+    let radial_texts = collect_texts(&|text| radial_tick_labels.contains(&text));
+    assert!(
+        radial_texts.iter().any(|(text, _)| *text == "2.5"),
+        "outermost radial tick label must render: {radial_texts:?}"
+    );
+    for (radial_text, radial_rect) in &radial_texts {
+        let padded = Rect::new(
+            radial_rect.x - 1.0,
+            radial_rect.y - 1.0,
+            radial_rect.width + 2.0,
+            radial_rect.height + 2.0,
+        );
+        for (angular_text, angular_rect) in &tick_texts {
+            let overlap = padded.x < angular_rect.right()
+                && angular_rect.x < padded.right()
+                && padded.y < angular_rect.bottom()
+                && angular_rect.y < padded.bottom();
+            assert!(
+                !overlap,
+                "radial label {radial_text} sits too close to angular label {angular_text}: {radial_rect:?} vs {angular_rect:?}"
+            );
+        }
+    }
+
+    let mut xy = Plot::xy()
+        .with_x_axis(AxisSpec::new().with_range(0.0, 1.0))
+        .with_y_axis(AxisSpec::new().with_range(0.0, 1.0));
+    xy.add_trace(TraceSpec::function("x^2"));
+    xy.legend.visible = true;
+    let evaluated = evaluate_plot_default(&xy).unwrap();
+    assert_eq!(evaluated.traces[0].name.as_deref(), Some("x^2"));
+    let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).unwrap();
+    assert!(scene.ops.iter().any(|op| matches!(
+        op,
+        PlotDrawOp::Text { text, .. } if text == "x^2"
+    )));
+    xy.legend.visible = false;
+    let evaluated = evaluate_plot_default(&xy).unwrap();
+    let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).unwrap();
+    assert!(!scene.ops.iter().any(|op| matches!(
+        op,
+        PlotDrawOp::Text { text, .. } if text == "x^2"
+    )));
+
+    // Explicit trace names win over the expression fallback, while blank
+    // names still fall back to the expression.
+    let mut named = Plot::xy()
+        .with_x_axis(AxisSpec::new().with_range(0.0, 1.0))
+        .with_y_axis(AxisSpec::new().with_range(0.0, 1.0));
+    named.add_trace(TraceSpec::function("sin(x)").with_name("f(x) m"));
+    named.legend.visible = true;
+    let evaluated = evaluate_plot_default(&named).unwrap();
+    assert_eq!(evaluated.traces[0].name.as_deref(), Some("f(x) m"));
+    let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).unwrap();
+    assert!(scene.ops.iter().any(|op| matches!(
+        op,
+        PlotDrawOp::Text { text, .. } if text == "f(x) m"
+    )));
+    assert!(!scene.ops.iter().any(|op| matches!(
+        op,
+        PlotDrawOp::Text { text, .. } if text == "sin(x)"
+    )));
+
+    let mut blank_name = Plot::xy()
+        .with_x_axis(AxisSpec::new().with_range(0.0, 1.0))
+        .with_y_axis(AxisSpec::new().with_range(0.0, 1.0));
+    blank_name.add_trace(TraceSpec::function("cos(x)").with_name("   "));
+    blank_name.legend.visible = true;
+    let evaluated = evaluate_plot_default(&blank_name).unwrap();
+    assert_eq!(evaluated.traces[0].name.as_deref(), Some("cos(x)"));
+}
+
+#[test]
 fn log_axis_skips_non_positive_samples_and_degree_function_round_trip() {
     let mut log_plot = Plot::xy().with_x_axis(
         AxisSpec::new()
