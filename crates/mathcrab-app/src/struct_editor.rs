@@ -2380,6 +2380,8 @@ pub enum MathEditAction {
     MatrixAddRow,
     /// Toggle the character immediately before the caret between Latin and Greek (`Ctrl+G`).
     ToggleGreek,
+    /// Toggle literal subscript (`_`) at the active token (`Ctrl+Minus`).
+    ToggleSubscript,
     /// Expand structural selection one level up the AST (`Space`).
     ExpandSelection,
     /// Shrink structural selection one level down toward the caret.
@@ -2591,6 +2593,10 @@ pub struct StructEditor {
     undo_stack: Vec<EditorSnapshot>,
     redo_stack: Vec<EditorSnapshot>,
     max_history: usize,
+    /// Set after a symbolic keyword is chosen from the palette/menu so the
+    /// next token typed becomes an argument (or next keyword) instead of
+    /// gluing onto the keyword name (`parfracx`).
+    symbolic_keyword_menu_open: bool,
 }
 
 impl Default for StructEditor {
@@ -2609,6 +2615,7 @@ impl StructEditor {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             max_history: DEFAULT_MAX_HISTORY,
+            symbolic_keyword_menu_open: false,
         }
     }
 
@@ -2668,6 +2675,7 @@ impl StructEditor {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             max_history: DEFAULT_MAX_HISTORY,
+            symbolic_keyword_menu_open: false,
         };
         if let Some(last_leaf) = editor.leaf_paths().pop() {
             let caret = editor
@@ -3109,6 +3117,12 @@ impl StructEditor {
 
     /// Apply an editing action to the structural editor.
     pub fn apply(&mut self, action: MathEditAction) -> MathEditOutcome {
+        if !matches!(
+            action,
+            MathEditAction::InsertChar(_) | MathEditAction::AddSymbolicKeyword(_)
+        ) {
+            self.symbolic_keyword_menu_open = false;
+        }
         match action {
             MathEditAction::Commit => {
                 if self.cursor_in_program() {
@@ -3142,6 +3156,7 @@ impl StructEditor {
                 }
             }
             MathEditAction::ToggleGreek => self.toggle_greek(),
+            MathEditAction::ToggleSubscript => self.toggle_subscript(),
             MathEditAction::NthRoot => self.insert_nth_root(),
             MathEditAction::InsertMatrix { rows, cols } => self.insert_matrix(rows, cols),
             MathEditAction::InsertVector => self.insert_matrix(2, 1),
@@ -3517,6 +3532,45 @@ impl StructEditor {
         MathEditOutcome::Changed
     }
 
+    fn toggle_subscript(&mut self) -> MathEditOutcome {
+        let path = self.cursor.selected_path();
+        let Some(MathEditNode::Token(text)) = self.node_at(&path).cloned() else {
+            return MathEditOutcome::NoOp;
+        };
+        if text.trim().is_empty() {
+            return MathEditOutcome::NoOp;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let caret = if self.cursor.path == path {
+            self.cursor.caret.min(chars.len())
+        } else {
+            chars.len()
+        };
+        let underscore = chars.iter().position(|ch| *ch == '_');
+        self.push_undo();
+        let new_text: String;
+        let new_caret: usize;
+        if let Some(index) = underscore
+            && caret > index
+        {
+            let mut next = chars;
+            next.remove(index);
+            new_text = next.into_iter().collect();
+            new_caret = caret.saturating_sub(1);
+        } else {
+            let mut next = chars;
+            let insert_at = caret.min(next.len());
+            next.insert(insert_at, '_');
+            new_caret = insert_at + 1;
+            new_text = next.into_iter().collect();
+        }
+        if let Some(MathEditNode::Token(slot)) = self.node_at_mut(&path) {
+            *slot = new_text;
+        }
+        self.cursor = EditCursor::new(path, new_caret);
+        MathEditOutcome::Changed
+    }
+
     fn insert_nth_root(&mut self) -> MathEditOutcome {
         let target_path = self.cursor.selected_path();
         if self.node_at(&target_path).is_none() {
@@ -3824,6 +3878,7 @@ impl StructEditor {
             let caret = name.chars().count();
             self.cursor = EditCursor::new(path, caret);
         }
+        self.symbolic_keyword_menu_open = true;
         MathEditOutcome::Changed
     }
 
@@ -4698,6 +4753,14 @@ impl StructEditor {
         if ch == '\n' || ch == '\r' || ch.is_control() {
             return MathEditOutcome::NoOp;
         }
+        if !(ch.is_alphanumeric()
+            || matches!(
+                ch,
+                '_' | '°' | '℃' | '℉' | 'π' | '∞' | 'α' | 'β' | 'γ' | 'δ'
+            ))
+        {
+            self.symbolic_keyword_menu_open = false;
+        }
 
         // Inside a string literal, insert literally (except closing quote).
         if self.cursor.selection_depth == 0
@@ -5200,6 +5263,37 @@ impl StructEditor {
     }
 
     fn insert_token_char(&mut self, ch: char) -> MathEditOutcome {
+        if self.symbolic_keyword_menu_open {
+            self.symbolic_keyword_menu_open = false;
+            let keyword_index = match self.cursor.path.0.first() {
+                Some(PathStep::StmtSymbolicKeyword(index)) => Some(*index),
+                _ => None,
+            };
+            if let Some(index) = keyword_index
+                && let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt
+                && let Some(keyword) = keywords.get_mut(index)
+                && let MathEditNode::Token(name) = &keyword.name
+            {
+                if symbolic_keyword_accepts_arguments(name) {
+                    let arg_index = keyword.args.len();
+                    keyword.args.push(MathEditNode::Placeholder);
+                    self.cursor = EditCursor::new(
+                        NodePath::single(PathStep::StmtSymbolicKeywordArg(index, arg_index)),
+                        0,
+                    );
+                } else {
+                    keywords.push(SymbolicKeywordEdit {
+                        name: MathEditNode::Placeholder,
+                        args: Vec::new(),
+                    });
+                    let next_index = keywords.len() - 1;
+                    self.cursor = EditCursor::new(
+                        NodePath::single(PathStep::StmtSymbolicKeyword(next_index)),
+                        0,
+                    );
+                }
+            }
+        }
         if self.cursor.selection_depth > 0 {
             let target_path = self.cursor.selected_path();
             self.push_undo();
@@ -6199,6 +6293,28 @@ fn make_row_annotated(
     }
 }
 
+fn symbolic_keyword_accepts_arguments(name: &str) -> bool {
+    matches!(
+        name.trim(),
+        "collect"
+            | "coeffs"
+            | "substitute"
+            | "parfrac"
+            | "combine"
+            | "float"
+            | "explicit"
+            | "assume"
+            | "solve"
+            | "series"
+            | "limit"
+            | "rewrite"
+            | "confrac"
+            | "laplace"
+            | "fourier"
+            | "ztrans"
+    )
+}
+
 fn script_style(style: &LayoutStyle) -> LayoutStyle {
     let mut s = style.clone();
     s.font_size = non_neg(style.font_size * style.script_scale);
@@ -7084,14 +7200,60 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
                 is_valid_identifier(trimmed) && !is_reserved_name(trimmed) && !is_unit_token;
             let explicit = ctx.label_for(path);
             let ts = resolved_label_style(text, is_ident, is_unit_token, explicit);
-            make_text_annotated(
-                text.clone(),
-                style.font_size,
-                ts,
-                shaper,
-                Some(path.clone()),
-                true,
-            )
+            if let Some((base, suffix)) = trimmed.split_once('_')
+                && is_ident
+                && !base.is_empty()
+                && !suffix.is_empty()
+            {
+                let script = script_style(style);
+                let base_box =
+                    make_text_annotated(base.to_string(), style.font_size, ts, shaper, None, false);
+                let script_box = make_text_annotated(
+                    suffix.to_string(),
+                    script.font_size,
+                    ts,
+                    shaper,
+                    None,
+                    false,
+                );
+                let sub_layout =
+                    layout_subscript(base_box.layout.clone(), script_box.layout.clone(), style);
+                let LayoutBox::Subscript(ref sub) = sub_layout else {
+                    unreachable!();
+                };
+                let base_m = base_box.layout.metrics();
+                let script_m = script_box.layout.metrics();
+                let composite_baseline = non_neg(sub.metrics.baseline.0);
+                let base_y = composite_baseline - non_neg(base_m.baseline.0);
+                let script_y =
+                    (composite_baseline + non_neg(sub.shift.0)) - non_neg(script_m.baseline.0);
+                let script_x = non_neg(base_m.width.0);
+                AnnotatedBox {
+                    layout: sub_layout,
+                    path: Some(path.clone()),
+                    font_size: style.font_size,
+                    is_leaf: true,
+                    children: vec![
+                        (Point { x: 0.0, y: base_y }, base_box),
+                        (
+                            Point {
+                                x: script_x,
+                                y: script_y,
+                            },
+                            script_box,
+                        ),
+                    ],
+                }
+            } else {
+                make_text_annotated(
+                    text.clone(),
+                    style.font_size,
+                    ts,
+                    shaper,
+                    Some(path.clone()),
+                    true,
+                )
+            }
         }
         MathEditNode::StringLit(text) => make_text_annotated(
             format!("{text:?}"),

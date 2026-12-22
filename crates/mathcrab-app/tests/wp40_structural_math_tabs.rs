@@ -524,6 +524,7 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     // Open the Matrices/Tables tab and verify all controls.
     harness.get_by_label("Matrices/Tables").click();
     harness.run();
+    // The fixed-height Ribbon and Matrix Operators controls are present.
     for label in [
         "Insert Above",
         "Insert Below",
@@ -538,12 +539,16 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
             "missing Matrices/Tables control: {label}"
         );
     }
-    // The visual M×N grid picker shows six rows of eight cells.
+    // The visual M×N grid picker lives inside the Insert Matrix dropdown.
+    harness.get_by_label("Insert Matrix ▾").click();
+    harness.run();
     assert!(
         harness.query_all_by_label("■").count() == 4,
         "2×2 picker selection highlighted"
     );
     assert_eq!(harness.query_all_by_label("□").count(), 44);
+    harness.key_press(egui::Key::Escape);
+    harness.run();
 
     // Edit the defined matrix via the row/column buttons.
     harness.get_by_label_contains("Math region 0:").click();
@@ -636,6 +641,8 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.run();
     // The 14th unselected cell is row 3, column 2 of the 6×8 picker.
+    harness.get_by_label("Insert Matrix ▾").click();
+    harness.run();
     harness.query_all_by_label("□").nth(13).unwrap().click();
     harness.run();
     let struct_editor = harness.state().struct_editor().unwrap();
@@ -956,8 +963,8 @@ fn math_tab_exposes_calculus_programming_symbolics_constants_labels_and_unit_sys
     for item in [
         "∫  Integral (Ctrl+Shift+I)",
         "d/dx  Derivative (Ctrl+Shift+D)",
-        "∂/∂x  Partial Derivative (Ctrl+Shift+P)",
-        "∑  Summation (Ctrl+Shift+S)",
+        "∂/∂x  Partial Derivative",
+        "∑  Summation (Ctrl+Shift+4)",
         "∏  Product (Ctrl+Shift+3)",
         "lim  Limit",
         "∇  Gradient",

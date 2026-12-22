@@ -313,7 +313,7 @@ fn text_region_edit_and_save_button_and_shortcut_write_canonical_mcrab() {
     // Edit again and click the toolbar Save button.
     harness.get_by_label_contains("Text region 5:").click();
     harness.run();
-    harness.key_press(egui::Key::F2);
+    harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(5));
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);

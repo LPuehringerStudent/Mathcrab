@@ -242,6 +242,7 @@ fn math_region_with_style(
             eval_state: RegionState::Empty,
             result_matrix: None,
             result_embedded: false,
+            evaluating: false,
         },
     }
 }
@@ -1332,6 +1333,22 @@ fn wp41_pdf_export_renders_headers_footers_areas_images_tables_and_solve_blocks(
         assert!(
             text.contains(needle),
             "missing {needle:?} in PDF text: {text:?}"
+        );
+    }
+    // Solve Block chrome labels and child math equations must each be drawn
+    // exactly once (no second child-render pass after the container bands).
+    for needle in [
+        "Guess Values",
+        "Constraints",
+        "Solver",
+        "Find",
+        "x := ",
+        "= 2",
+    ] {
+        assert_eq!(
+            text.matches(needle).count(),
+            1,
+            "Solve Block text {needle:?} should appear once in PDF text: {text:?}"
         );
     }
     let image_xobject = pdf::find(&pdf.raw, b"/Subtype /Image", 0).is_some()
@@ -2860,7 +2877,7 @@ fn shortcuts_and_about_dialogs_close_with_buttons_and_escape() {
     assert!(harness.state().shortcuts_dialog_open());
     for shortcut in [
         "Ctrl/Cmd+S save",
-        "Shift+Ctrl/Cmd+E export all pages",
+        "Ctrl/Cmd+Alt+E export all pages",
         "PDF menu: current page, print/open",
         "Ctrl/Cmd+Shift+P page setup",
         "Ctrl/Cmd+Z undo",

@@ -2163,103 +2163,83 @@ fn draw_document_region(
                 }
             }
         }
-        DocumentRegionKind::SolveBlock { sections, result } => {
+        DocumentRegionKind::SolveBlock { result, .. } => {
+            // Container chrome only: child math regions are rendered from the
+            // worksheet display regions at their own positions, so drawing the
+            // collected section source text here as well would double-render
+            // every guess, constraint and solver expression over the children.
             fill_rect_with(surface, Rect::new(x, y, width, height), 250);
             stroke_rect_with(surface, Rect::new(x, y, width, height), 1.0);
-            let mut cursor_y = y + crate::document_regions::SOLVE_BLOCK_PADDING_PT;
-            let section = |surface: &mut Surface<'_>,
-                           fonts: &PdfFonts,
-                           budget: &mut ExportBudget,
-                           cursor_y: &mut f32,
-                           label: &str,
-                           lines: &[String],
-                           extra: Option<String>|
-             -> Result<(), ExportError> {
-                if lines.is_empty() {
-                    return Ok(());
+            if matches!(result, Some(Err(_))) {
+                // Keep a red error accent on the outer right edge without
+                // changing the vector text content.
+                fill_rect_with(surface, Rect::new(x + width - 2.0, y, 2.0, height), 178);
+            }
+            let label_width = crate::document_regions::SOLVE_BLOCK_LABEL_WIDTH_PT
+                .min(width * 0.3)
+                .max(1.0);
+            fill_rect_with(surface, Rect::new(x, y, label_width, height), 236);
+            draw_polyline(
+                surface,
+                &[
+                    Point {
+                        x: x + label_width,
+                        y,
+                    },
+                    Point {
+                        x: x + label_width,
+                        y: y + height,
+                    },
+                ],
+                false,
+                0.8,
+            );
+            let min_heights = [
+                crate::document_regions::SOLVE_BLOCK_BAND_MIN_HEIGHT_PT,
+                crate::document_regions::SOLVE_BLOCK_BAND_MIN_HEIGHT_PT,
+                crate::document_regions::SOLVE_BLOCK_SOLVER_MIN_HEIGHT_PT,
+            ];
+            let min_total: f32 = min_heights.iter().sum();
+            let scale = if min_total > 0.0 {
+                height / min_total
+            } else {
+                1.0
+            };
+            let labels = ["Guess Values", "Constraints", "Solver"];
+            let mut band_y = y;
+            for (index, label) in labels.iter().enumerate() {
+                if index > 0 {
+                    draw_polyline(
+                        surface,
+                        &[
+                            Point { x, y: band_y },
+                            Point {
+                                x: x + width,
+                                y: band_y,
+                            },
+                        ],
+                        false,
+                        0.5,
+                    );
                 }
-                fill_rect_with(
-                    surface,
-                    Rect::new(
-                        x + 2.0,
-                        *cursor_y - 12.0,
-                        width - 4.0,
-                        crate::document_regions::SOLVE_BLOCK_SECTION_HEADER_PT,
-                    ),
-                    228,
-                );
-                draw_text_line(
+                let band_height = min_heights[index] * scale;
+                let center_y = band_y + band_height * 0.5;
+                draw_text_run(
                     surface,
                     fonts,
+                    TextRunSpec {
+                        x: x + label_width * 0.5,
+                        baseline: center_y,
+                        text: label,
+                        font_size: 8.5,
+                        italic: false,
+                        bold: true,
+                        muted: false,
+                        rotation_deg: -90.0,
+                    },
                     budget,
-                    x + crate::document_regions::SOLVE_BLOCK_PADDING_PT,
-                    *cursor_y,
-                    label,
-                    8.5,
-                    true,
                 )?;
-                *cursor_y += crate::document_regions::SOLVE_BLOCK_SECTION_HEADER_PT;
-                for line in lines {
-                    draw_text_line(
-                        surface,
-                        fonts,
-                        budget,
-                        x + crate::document_regions::SOLVE_BLOCK_PADDING_PT + 6.0,
-                        *cursor_y,
-                        line,
-                        9.5,
-                        false,
-                    )?;
-                    *cursor_y += crate::document_regions::SOLVE_BLOCK_LINE_PT;
-                }
-                if let Some(extra) = extra {
-                    draw_text_line(
-                        surface,
-                        fonts,
-                        budget,
-                        x + crate::document_regions::SOLVE_BLOCK_PADDING_PT + 6.0,
-                        *cursor_y,
-                        &extra,
-                        9.5,
-                        false,
-                    )?;
-                    *cursor_y += crate::document_regions::SOLVE_BLOCK_LINE_PT;
-                }
-                Ok(())
-            };
-            section(
-                surface,
-                fonts,
-                budget,
-                &mut cursor_y,
-                "Guess Values",
-                &sections.guesses,
-                None,
-            )?;
-            section(
-                surface,
-                fonts,
-                budget,
-                &mut cursor_y,
-                "Constraints",
-                &sections.constraints,
-                None,
-            )?;
-            let solver_extra = match result {
-                Some(Ok(eval)) => Some(format!("= {}", eval.result_text)),
-                Some(Err(error)) => Some(format!("error: {error}")),
-                None => None,
-            };
-            if let Some(solver) = &sections.solver {
-                section(
-                    surface,
-                    fonts,
-                    budget,
-                    &mut cursor_y,
-                    "Solver",
-                    std::slice::from_ref(solver),
-                    solver_extra,
-                )?;
+                band_y += band_height;
             }
         }
         DocumentRegionKind::PageBreak => {}

@@ -558,7 +558,7 @@ fn every_expr_variant_maps_to_documented_box_type_and_satisfies_invariants() {
     }
 
     // Ident edge values (including empty and Unicode).
-    for name in ["", "x", "θ_1", "°C", "αβγ"] {
+    for name in ["", "x", "°C", "αβγ"] {
         let b = layout(&ident(name), &style);
         assert_invariants(&b);
         match b {
@@ -569,6 +569,16 @@ fn every_expr_variant_maps_to_documented_box_type_and_satisfies_invariants() {
             }
             other => panic!("expected Text for Ident({name:?}), got {other:?}"),
         }
+    }
+    // An identifier with an underscore suffix renders as a true subscript.
+    let subscript = layout(&ident("θ_1"), &style);
+    assert_invariants(&subscript);
+    match subscript {
+        LayoutBox::Subscript(sub) => {
+            assert!(matches!(sub.base.as_ref(), LayoutBox::Text(t) if t.text == "θ"));
+            assert!(matches!(sub.script.as_ref(), LayoutBox::Text(t) if t.text == "1"));
+        }
+        other => panic!("expected Subscript for Ident(\"θ_1\"), got {other:?}"),
     }
 
     // Neg -> Row(["−", operand]) with zero gap.
