@@ -1978,10 +1978,11 @@ impl MathcrabApp {
                     if let Some(stmt) = stmt {
                         match stmt {
                             Statement::Define { name, .. }
+                            | Statement::GlobalDefine { name, .. }
                             | Statement::DefineFunction { name, .. } => {
                                 defined.insert(name.clone());
                             }
-                            Statement::Evaluate(_) => {}
+                            Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
                         }
                     }
                 }
@@ -10273,6 +10274,7 @@ fn paint_draw_ops(
                 text,
                 font_size,
                 italic,
+                bold,
                 ..
             } => {
                 if text.is_empty() {
@@ -10339,11 +10341,19 @@ fn paint_draw_ops(
                 job.append(text, 0.0, format);
                 let galley = painter.layout_job(job);
                 let baseline_offset = galley.size().y * 0.8;
-                painter.galley(
-                    Pos2::new(screen_origin.x, baseline_y - baseline_offset),
-                    galley,
-                    run_color,
-                );
+                let pos = Pos2::new(screen_origin.x, baseline_y - baseline_offset);
+                if *bold {
+                    // egui's default proportional family has no separate bold
+                    // face; a sub-pixel horizontal overprint gives keyword
+                    // runs and boolean `=` visibly heavier strokes while
+                    // retaining exact metrics.
+                    painter.galley(
+                        Pos2::new(pos.x + (size * 0.045).max(0.45), pos.y),
+                        galley.clone(),
+                        run_color,
+                    );
+                }
+                painter.galley(pos, galley, run_color);
             }
             DrawOp::Rule { rect } => {
                 let screen = doc_rect_to_screen(view, *rect, canvas_min);

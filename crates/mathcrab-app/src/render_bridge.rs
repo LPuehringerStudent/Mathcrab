@@ -229,12 +229,18 @@ fn emit_layout(node: &LayoutBox, origin: Point, depth: usize, out: &mut Vec<Draw
                 return;
             }
             let metrics = text.metrics;
+            let height = non_negative(metrics.height.0);
+            let font_size = non_negative(text.font_size);
+            if is_stretched_delimiter(&text.text, height, font_size) {
+                emit_stretched_delimiter(&text.text, origin, metrics, out);
+                return;
+            }
             let baseline = oy + non_negative(metrics.baseline.0);
             out.push(DrawOp::TextRun {
                 origin,
                 baseline,
                 text: text.text.clone(),
-                font_size: non_negative(text.font_size),
+                font_size,
                 italic: text.style.italic,
                 bold: text.style.bold,
                 source: text.source.clone(),
@@ -460,6 +466,595 @@ fn emit_layout(node: &LayoutBox, origin: Point, depth: usize, out: &mut Vec<Draw
                 row_y += row_height + row_gap;
             }
         }
+        LayoutBox::Accent(accent) => emit_accent(accent, origin, depth, out),
+        LayoutBox::Derivative(derivative) => emit_derivative(derivative, origin, depth, out),
+        LayoutBox::Integral(integral) => emit_integral(integral, origin, depth, out),
+        LayoutBox::BigOperator(operator) => emit_big_operator(operator, origin, depth, out),
+        LayoutBox::Limit(limit) => emit_limit(limit, origin, depth, out),
+        LayoutBox::Program(program) => emit_program(program, origin, depth, out),
+        LayoutBox::Symbolic(symbolic) => emit_symbolic(symbolic, origin, depth, out),
+    }
+}
+
+fn emit_accent(
+    accent: &mathcrab_render::Accent,
+    origin: Point,
+    depth: usize,
+    out: &mut Vec<DrawOp>,
+) {
+    let ox = finite_or_zero(origin.x);
+    let oy = finite_or_zero(origin.y);
+    let clearance = non_negative(accent.clearance.0);
+    let thickness = non_negative(accent.rule_thickness.0);
+    let child_metrics = accent.child.metrics();
+    let accent_height = clearance + thickness;
+    emit_layout(
+        &accent.child,
+        Point {
+            x: ox,
+            y: oy + accent_height,
+        },
+        depth + 1,
+        out,
+    );
+    let width = non_negative(child_metrics.width.0).max(non_negative(accent.metrics.width.0));
+    let accent_y = oy + clearance + thickness * 0.5;
+    match accent.kind {
+        mathcrab_render::AccentKind::Conjugate => {
+            out.push(DrawOp::Rule {
+                rect: Rect::new(ox, accent_y - thickness * 0.5, width, thickness.max(0.6)),
+            });
+        }
+        mathcrab_render::AccentKind::Vectorize => {
+            let start_x = ox + width * 0.04;
+            let end_x = ox + width * 0.96;
+            out.push(DrawOp::Line {
+                from: Point {
+                    x: start_x,
+                    y: accent_y,
+                },
+                to: Point {
+                    x: end_x,
+                    y: accent_y,
+                },
+                width: thickness.max(0.7),
+            });
+            let head = (end_x - start_x).abs().max(4.0) * 0.22;
+            out.push(DrawOp::Polyline {
+                points: vec![
+                    Point {
+                        x: end_x - head,
+                        y: accent_y - head * 0.75,
+                    },
+                    Point {
+                        x: end_x,
+                        y: accent_y,
+                    },
+                    Point {
+                        x: end_x - head,
+                        y: accent_y + head * 0.75,
+                    },
+                ],
+                closed: false,
+                width: thickness.max(0.7),
+            });
+        }
+    }
+}
+
+fn emit_derivative(
+    derivative: &mathcrab_render::DerivativeBox,
+    origin: Point,
+    depth: usize,
+    out: &mut Vec<DrawOp>,
+) {
+    let ox = finite_or_zero(origin.x);
+    let oy = finite_or_zero(origin.y);
+    let padding = non_negative(derivative.padding.0);
+    let gap = non_negative(derivative.gap.0);
+    let thickness = non_negative(derivative.rule_thickness.0);
+    let body_gap = non_negative(derivative.body_gap.0);
+    let num_m = derivative.numerator.metrics();
+    let den_m = derivative.denominator.metrics();
+    let body_m = derivative.body.metrics();
+    let content_width = non_negative(num_m.width.0).max(non_negative(den_m.width.0));
+    let operator_width = content_width + 2.0 * padding;
+    let operator_height =
+        non_negative(num_m.height.0) + gap + thickness + gap + non_negative(den_m.height.0);
+    let total_height = non_negative(derivative.metrics.height.0);
+    let operator_top = oy + (total_height - operator_height).max(0.0) / 2.0;
+    let num_x = ox + padding + (content_width - non_negative(num_m.width.0)).max(0.0) / 2.0;
+    emit_layout(
+        &derivative.numerator,
+        Point {
+            x: num_x,
+            y: operator_top,
+        },
+        depth + 1,
+        out,
+    );
+    let rule_y = operator_top + non_negative(num_m.height.0) + gap;
+    out.push(DrawOp::Rule {
+        rect: Rect::new(ox + padding, rule_y, content_width, thickness),
+    });
+    let den_y = rule_y + thickness + gap;
+    let den_x = ox + padding + (content_width - non_negative(den_m.width.0)).max(0.0) / 2.0;
+    emit_layout(
+        &derivative.denominator,
+        Point { x: den_x, y: den_y },
+        depth + 1,
+        out,
+    );
+    let body_y = oy + (total_height - non_negative(body_m.height.0)).max(0.0) / 2.0;
+    emit_layout(
+        &derivative.body,
+        Point {
+            x: ox + operator_width + body_gap,
+            y: body_y,
+        },
+        depth + 1,
+        out,
+    );
+}
+
+fn emit_integral(
+    integral: &mathcrab_render::IntegralBox,
+    origin: Point,
+    depth: usize,
+    out: &mut Vec<DrawOp>,
+) {
+    let ox = finite_or_zero(origin.x);
+    let oy = finite_or_zero(origin.y);
+    let gap = non_negative(integral.gap.0);
+    let diff_gap = non_negative(integral.differential_gap.0);
+    let limit_gap = non_negative(integral.limit_gap.0);
+    let sym_m = integral.symbol.metrics();
+    let upper_m = integral.upper.as_ref().map(|boxed| boxed.metrics());
+    let lower_m = integral.lower.as_ref().map(|boxed| boxed.metrics());
+    let integrand_m = integral.integrand.metrics();
+    let diff_m = integral.differential.metrics();
+    let stack_width = non_negative(sym_m.width.0)
+        .max(upper_m.map_or(0.0, |m| non_negative(m.width.0)))
+        .max(lower_m.map_or(0.0, |m| non_negative(m.width.0)));
+    let mut stack_height = non_negative(sym_m.height.0);
+    if let Some(m) = upper_m {
+        stack_height += limit_gap + non_negative(m.height.0);
+    }
+    if let Some(m) = lower_m {
+        stack_height += limit_gap + non_negative(m.height.0);
+    }
+    let total_height = non_negative(integral.metrics.height.0);
+    let mut stack_y = oy + (total_height - stack_height).max(0.0) / 2.0;
+    if let Some(upper) = &integral.upper {
+        let m = upper.metrics();
+        let x = ox + (stack_width - non_negative(m.width.0)).max(0.0) / 2.0;
+        emit_layout(upper, Point { x, y: stack_y }, depth + 1, out);
+        stack_y += non_negative(m.height.0) + limit_gap;
+    }
+    let sym_x = ox + (stack_width - non_negative(sym_m.width.0)).max(0.0) / 2.0;
+    emit_layout(
+        &integral.symbol,
+        Point {
+            x: sym_x,
+            y: stack_y,
+        },
+        depth + 1,
+        out,
+    );
+    stack_y += non_negative(sym_m.height.0);
+    if let Some(lower) = &integral.lower {
+        stack_y += limit_gap;
+        let m = lower.metrics();
+        let x = ox + (stack_width - non_negative(m.width.0)).max(0.0) / 2.0;
+        emit_layout(lower, Point { x, y: stack_y }, depth + 1, out);
+    }
+    let body_height = non_negative(integrand_m.height.0).max(non_negative(diff_m.height.0));
+    let body_top = oy + (total_height - body_height).max(0.0) / 2.0;
+    let body_baseline = non_negative(integrand_m.baseline.0).max(non_negative(diff_m.baseline.0));
+    let body_x = ox + stack_width + gap;
+    emit_layout(
+        &integral.integrand,
+        Point {
+            x: body_x,
+            y: body_top + body_baseline - non_negative(integrand_m.baseline.0),
+        },
+        depth + 1,
+        out,
+    );
+    emit_layout(
+        &integral.differential,
+        Point {
+            x: body_x + non_negative(integrand_m.width.0) + diff_gap,
+            y: body_top + body_baseline - non_negative(diff_m.baseline.0),
+        },
+        depth + 1,
+        out,
+    );
+}
+
+fn emit_big_operator(
+    operator: &mathcrab_render::BigOperatorBox,
+    origin: Point,
+    depth: usize,
+    out: &mut Vec<DrawOp>,
+) {
+    let ox = finite_or_zero(origin.x);
+    let oy = finite_or_zero(origin.y);
+    let gap = non_negative(operator.gap.0);
+    let limit_gap = non_negative(operator.limit_gap.0);
+    let sym_m = operator.symbol.metrics();
+    let upper_m = operator.upper.as_ref().map(|boxed| boxed.metrics());
+    let lower_m = operator.lower.as_ref().map(|boxed| boxed.metrics());
+    let body_m = operator.body.metrics();
+    let stack_width = non_negative(sym_m.width.0)
+        .max(upper_m.map_or(0.0, |m| non_negative(m.width.0)))
+        .max(lower_m.map_or(0.0, |m| non_negative(m.width.0)));
+    let mut stack_height = non_negative(sym_m.height.0);
+    if let Some(m) = upper_m {
+        stack_height += limit_gap + non_negative(m.height.0);
+    }
+    if let Some(m) = lower_m {
+        stack_height += limit_gap + non_negative(m.height.0);
+    }
+    let total_height = non_negative(operator.metrics.height.0);
+    let mut stack_y = oy + (total_height - stack_height).max(0.0) / 2.0;
+    if let Some(upper) = &operator.upper {
+        let m = upper.metrics();
+        let x = ox + (stack_width - non_negative(m.width.0)).max(0.0) / 2.0;
+        emit_layout(upper, Point { x, y: stack_y }, depth + 1, out);
+        stack_y += non_negative(m.height.0) + limit_gap;
+    }
+    let sym_x = ox + (stack_width - non_negative(sym_m.width.0)).max(0.0) / 2.0;
+    emit_layout(
+        &operator.symbol,
+        Point {
+            x: sym_x,
+            y: stack_y,
+        },
+        depth + 1,
+        out,
+    );
+    stack_y += non_negative(sym_m.height.0);
+    if let Some(lower) = &operator.lower {
+        stack_y += limit_gap;
+        let m = lower.metrics();
+        let x = ox + (stack_width - non_negative(m.width.0)).max(0.0) / 2.0;
+        emit_layout(lower, Point { x, y: stack_y }, depth + 1, out);
+    }
+    let body_y = oy + (total_height - non_negative(body_m.height.0)).max(0.0) / 2.0;
+    emit_layout(
+        &operator.body,
+        Point {
+            x: ox + stack_width + gap,
+            y: body_y,
+        },
+        depth + 1,
+        out,
+    );
+}
+
+fn emit_limit(
+    limit: &mathcrab_render::LimitBox,
+    origin: Point,
+    depth: usize,
+    out: &mut Vec<DrawOp>,
+) {
+    let ox = finite_or_zero(origin.x);
+    let oy = finite_or_zero(origin.y);
+    let gap = non_negative(limit.gap.0);
+    let under_gap = non_negative(limit.under_gap.0);
+    let label_m = limit.label.metrics();
+    let cond_m = limit.condition.metrics();
+    let body_m = limit.body.metrics();
+    let stack_width = non_negative(label_m.width.0).max(non_negative(cond_m.width.0));
+    let stack_height = non_negative(label_m.height.0) + under_gap + non_negative(cond_m.height.0);
+    let total_height = non_negative(limit.metrics.height.0);
+    let stack_top = oy + (total_height - stack_height).max(0.0) / 2.0;
+    let label_x = ox + (stack_width - non_negative(label_m.width.0)).max(0.0) / 2.0;
+    emit_layout(
+        &limit.label,
+        Point {
+            x: label_x,
+            y: stack_top,
+        },
+        depth + 1,
+        out,
+    );
+    let cond_y = stack_top + non_negative(label_m.height.0) + under_gap;
+    let cond_x = ox + (stack_width - non_negative(cond_m.width.0)).max(0.0) / 2.0;
+    emit_layout(
+        &limit.condition,
+        Point {
+            x: cond_x,
+            y: cond_y,
+        },
+        depth + 1,
+        out,
+    );
+    let body_y = oy + (total_height - non_negative(body_m.height.0)).max(0.0) / 2.0;
+    emit_layout(
+        &limit.body,
+        Point {
+            x: ox + stack_width + gap,
+            y: body_y,
+        },
+        depth + 1,
+        out,
+    );
+}
+
+fn emit_program(
+    program: &mathcrab_render::ProgramBox,
+    origin: Point,
+    depth: usize,
+    out: &mut Vec<DrawOp>,
+) {
+    let ox = finite_or_zero(origin.x);
+    let oy = finite_or_zero(origin.y);
+    let padding = non_negative(program.padding.0);
+    let line_gap = non_negative(program.line_gap.0);
+    let indent_width = non_negative(program.indent_width.0);
+    let bar_width = non_negative(program.bar_width.0);
+    let bar_gap = non_negative(program.bar_gap.0);
+    let height = non_negative(program.metrics.height.0);
+    let bar_x = ox + bar_width * 0.5;
+    let top = oy + padding;
+    let bottom = (oy + height - padding).max(top);
+    out.push(DrawOp::Line {
+        from: Point { x: bar_x, y: top },
+        to: Point {
+            x: bar_x,
+            y: bottom,
+        },
+        width: bar_width.max(1.0),
+    });
+    let mut y = top;
+    for line in &program.lines {
+        if out.len() >= MAX_DRAW_OPS {
+            break;
+        }
+        let m = line.content.metrics();
+        let x = ox + bar_width + bar_gap + line.indent as f32 * indent_width;
+        emit_layout(&line.content, Point { x, y }, depth + 1, out);
+        y += non_negative(m.height.0) + line_gap;
+    }
+}
+
+fn emit_symbolic(
+    symbolic: &mathcrab_render::SymbolicBox,
+    origin: Point,
+    depth: usize,
+    out: &mut Vec<DrawOp>,
+) {
+    let ox = finite_or_zero(origin.x);
+    let oy = finite_or_zero(origin.y);
+    let gap = non_negative(symbolic.gap.0);
+    let keyword_gap = non_negative(symbolic.keyword_gap.0);
+    let arrow_m = symbolic.arrow.metrics();
+    let mut stack_width = 0.0_f32;
+    let mut stack_height = 0.0_f32;
+    for (index, keyword) in symbolic.keywords.iter().enumerate() {
+        let m = keyword.metrics();
+        stack_width = stack_width.max(non_negative(m.width.0));
+        if index > 0 {
+            stack_height += keyword_gap;
+        }
+        stack_height += non_negative(m.height.0);
+    }
+    let has_keywords = !symbolic.keywords.is_empty();
+    let column_width = stack_width.max(non_negative(arrow_m.width.0));
+    let column_baseline = if has_keywords {
+        stack_height + keyword_gap + non_negative(arrow_m.baseline.0)
+    } else {
+        non_negative(arrow_m.baseline.0)
+    };
+    let baseline_y = oy + non_negative(symbolic.metrics.baseline.0);
+    let column_top = baseline_y - column_baseline;
+    let mut x = ox;
+    if let Some(lhs) = &symbolic.lhs {
+        let m = lhs.metrics();
+        emit_layout(
+            lhs,
+            Point {
+                x,
+                y: baseline_y - non_negative(m.baseline.0),
+            },
+            depth + 1,
+            out,
+        );
+        x += non_negative(m.width.0) + gap;
+    }
+    let column_x = x;
+    let mut keyword_y = column_top;
+    for keyword in &symbolic.keywords {
+        let m = keyword.metrics();
+        let kw_x = column_x + (column_width - non_negative(m.width.0)).max(0.0) / 2.0;
+        emit_layout(
+            keyword,
+            Point {
+                x: kw_x,
+                y: keyword_y,
+            },
+            depth + 1,
+            out,
+        );
+        keyword_y += non_negative(m.height.0) + keyword_gap;
+    }
+    let arrow_y = if has_keywords {
+        column_top + stack_height + keyword_gap
+    } else {
+        column_top
+    };
+    let arrow_x = column_x + (column_width - non_negative(arrow_m.width.0)).max(0.0) / 2.0;
+    emit_layout(
+        &symbolic.arrow,
+        Point {
+            x: arrow_x,
+            y: arrow_y,
+        },
+        depth + 1,
+        out,
+    );
+    if let Some(result) = &symbolic.result {
+        let m = result.metrics();
+        emit_layout(
+            result,
+            Point {
+                x: column_x + column_width + gap,
+                y: baseline_y - non_negative(m.baseline.0),
+            },
+            depth + 1,
+            out,
+        );
+    }
+}
+
+fn is_stretched_delimiter(text: &str, height: f32, font_size: f32) -> bool {
+    matches!(text, "[" | "]" | "(" | ")" | "{" | "}" | "|" | "⟨" | "⟩")
+        && font_size > 0.0
+        && height > font_size * 1.6
+}
+
+fn emit_stretched_delimiter(
+    glyph: &str,
+    origin: Point,
+    metrics: mathcrab_render::Metrics,
+    out: &mut Vec<DrawOp>,
+) {
+    let x = finite_or_zero(origin.x);
+    let y = finite_or_zero(origin.y);
+    let width = non_negative(metrics.width.0);
+    let height = non_negative(metrics.height.0);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let stroke = (width * 0.12).clamp(0.7, 1.4);
+    let inset = (height * 0.04).min(width * 0.35);
+    let left = x + stroke * 0.5;
+    let right = x + width - stroke * 0.5;
+    let top = y + inset;
+    let bottom = y + height - inset;
+    match glyph {
+        "[" => {
+            out.push(DrawOp::Polyline {
+                points: vec![
+                    Point { x: right, y: top },
+                    Point { x: left, y: top },
+                    Point { x: left, y: bottom },
+                    Point {
+                        x: right,
+                        y: bottom,
+                    },
+                ],
+                closed: false,
+                width: stroke,
+            });
+        }
+        "]" => {
+            out.push(DrawOp::Polyline {
+                points: vec![
+                    Point { x: left, y: top },
+                    Point { x: right, y: top },
+                    Point {
+                        x: right,
+                        y: bottom,
+                    },
+                    Point { x: left, y: bottom },
+                ],
+                closed: false,
+                width: stroke,
+            });
+        }
+        "|" => {
+            let mid = x + width * 0.5;
+            out.push(DrawOp::Line {
+                from: Point { x: mid, y: top },
+                to: Point { x: mid, y: bottom },
+                width: stroke,
+            });
+        }
+        "(" | ")" => {
+            let bulge = width * 0.65;
+            let sign = if glyph == "(" { 1.0 } else { -1.0 };
+            let cx = if glyph == "(" { x + width } else { x };
+            let points = vec![
+                Point { x: cx, y: top },
+                Point {
+                    x: cx - sign * bulge * 0.5,
+                    y: y + height * 0.25,
+                },
+                Point {
+                    x: cx - sign * bulge,
+                    y: y + height * 0.5,
+                },
+                Point {
+                    x: cx - sign * bulge * 0.5,
+                    y: y + height * 0.75,
+                },
+                Point { x: cx, y: bottom },
+            ];
+            out.push(DrawOp::Polyline {
+                points,
+                closed: false,
+                width: stroke,
+            });
+        }
+        "{" | "}" => {
+            let mid = x + width * 0.5;
+            let outward = if glyph == "{" { left } else { right };
+            let points = vec![
+                Point {
+                    x: outward + (mid - outward) * 0.4,
+                    y: top,
+                },
+                Point {
+                    x: mid,
+                    y: top + height * 0.12,
+                },
+                Point {
+                    x: mid,
+                    y: y + height * 0.5 - height * 0.05,
+                },
+                Point {
+                    x: outward,
+                    y: y + height * 0.5,
+                },
+                Point {
+                    x: mid,
+                    y: y + height * 0.5 + height * 0.05,
+                },
+                Point {
+                    x: mid,
+                    y: bottom - height * 0.12,
+                },
+                Point {
+                    x: outward + (mid - outward) * 0.4,
+                    y: bottom,
+                },
+            ];
+            out.push(DrawOp::Polyline {
+                points,
+                closed: false,
+                width: stroke,
+            });
+        }
+        "⟨" | "⟩" => {
+            let apex = if glyph == "⟨" { left } else { right };
+            let base = if glyph == "⟨" { right } else { left };
+            out.push(DrawOp::Polyline {
+                points: vec![
+                    Point { x: base, y: top },
+                    Point {
+                        x: apex,
+                        y: y + height * 0.5,
+                    },
+                    Point { x: base, y: bottom },
+                ],
+                closed: false,
+                width: stroke,
+            });
+        }
+        _ => {}
     }
 }
 

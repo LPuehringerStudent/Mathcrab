@@ -169,6 +169,7 @@ pub struct Environment {
     tol: f64,
     ctol: f64,
     max_program_steps: usize,
+    rng_state: Cell<u64>,
 }
 
 impl Default for Environment {
@@ -179,6 +180,7 @@ impl Default for Environment {
             tol: DEFAULT_TOL,
             ctol: solvers::DEFAULT_CTOL,
             max_program_steps: MAX_PROGRAM_STEPS,
+            rng_state: Cell::new(1),
         }
     }
 }
@@ -294,10 +296,15 @@ impl Environment {
         self
     }
 
+    /// Shared deterministic PRNG state used by `rnd`, `Seed`, and samplers.
+    pub(crate) fn rng_state(&self) -> &Cell<u64> {
+        &self.rng_state
+    }
+
     /// Execute a statement. Definitions insert eagerly and return the value.
     pub fn exec(&mut self, stmt: &Statement) -> Result<Value, ValueError> {
         match stmt {
-            Statement::Define { name, expr } => {
+            Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
                 let value = self.eval(expr)?;
                 if name == "ORIGIN" {
                     let origin = origin_from_value(&value)?;
@@ -326,6 +333,10 @@ impl Environment {
                 self.vars.insert(name.clone(), value.clone());
                 Ok(value)
             }
+            // Symbolic evaluation is executed by callers with a symbolic engine
+            // (for example the CLI); the numeric core keeps it inert so worksheet
+            // layout and mixed numeric worksheets continue evaluating cleanly.
+            Statement::SymbolicEval { .. } => Ok(Value::Bool(true)),
             Statement::Evaluate(expr) => self.eval(expr),
         }
     }
@@ -1396,6 +1407,7 @@ impl Environment {
             "vector_product" | "vectorproduct" | "sigmaproduct" | "∏" | "op_sigmaproduct" => {
                 builtin_sigma_sum_product(name, args, true)
             }
+            "genfit" | "genfit2" | "linfit" => self.eval_callable_builtin(name, args, ctx),
             "deriv" | "pderiv" | "derivative" => self.eval_deriv_builtin(name, args, ctx),
             "integral" | "integrate" => {
                 self.eval_integral_builtin(name, args, IntegralAlgorithm::Auto, ctx)
@@ -1405,7 +1417,8 @@ impl Environment {
             "limitleft" => self.eval_limit_builtin(name, args, LimitDirection::Left, ctx),
             "limitright" => self.eval_limit_builtin(name, args, LimitDirection::Right, ctx),
             "gradient" | "grad" => self.eval_gradient_builtin(name, args, ctx),
-            _ => match crate::stdlib::dispatch(original, name, args, self.origin) {
+            _ => match crate::stdlib::dispatch(original, name, args, self.origin, self.rng_state())
+            {
                 Some(result) => result,
                 None => {
                     if let Some(kind) = constant_or_unit_kind(original) {
@@ -1418,6 +1431,35 @@ impl Environment {
                     }
                 }
             },
+        }
+    }
+
+    #[inline(never)]
+    fn eval_callable_builtin(
+        &self,
+        name: &str,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let scalar_ctx = ctx.scalar();
+        let call = |function: &Value, params: Vec<Value>| -> Result<Value, ValueError> {
+            match function {
+                Value::Function(function) => self.call_function(
+                    "function argument",
+                    Arc::clone(function),
+                    params,
+                    &scalar_ctx,
+                ),
+                other => Err(ValueError::TypeMismatch {
+                    expected: "a function",
+                    found: other.kind(),
+                }),
+            }
+        };
+        match name {
+            "genfit" | "genfit2" => crate::stdlib::fitting::genfit_builtin(args, &call),
+            "linfit" => crate::stdlib::fitting::linfit_builtin(args, &call),
+            _ => Err(ValueError::UnknownFunction(name.to_string())),
         }
     }
 
