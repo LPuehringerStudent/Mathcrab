@@ -67,7 +67,9 @@ pub use eval::{
     ResolvedAxis, evaluate_plot, evaluate_plot_default, evaluate_plot_with_env, parse_expression,
     polar_to_cartesian, resolve_axis_expressions,
 };
-pub use geometry::{Point, Rect, TextMetrics, clip_polyline, clip_segment, measure_text};
+pub use geometry::{
+    Point, Rect, TextMetrics, clip_polygon, clip_polyline, clip_segment, measure_text,
+};
 pub use layout::{
     PlotDrawOp, PlotLayoutOptions, PlotScene, Stroke, TextAnchor, layout_plot, render_plot,
     render_plot_default,
