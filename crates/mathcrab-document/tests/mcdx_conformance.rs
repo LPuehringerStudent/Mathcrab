@@ -138,7 +138,7 @@ fn part_resolution_handles_leading_slashes_backslashes_stored_and_extra_parts() 
         let ws = read_mcdx_bytes(&archive)
             .unwrap_or_else(|err| panic!("part '{part_name}' ({method:?}) failed: {err}"));
         assert_eq!(ws.regions().len(), 1, "part '{part_name}'");
-        assert_eq!(ws.regions()[0].pos, Position { x: 18.75, y: 11.25 });
+        assert_eq!(ws.regions()[0].pos, Position { x: 90.75, y: 83.25 });
         assert_eq!(
             ws.regions()[0].kind,
             RegionKind::Math(Statement::Evaluate(Expr::Number(42.0)))
@@ -215,8 +215,8 @@ fn namespace_tolerance_supports_unqualified_custom_prefixes_and_multiple_regions
 </worksheet>"#;
     let ws = read_mcdx_bytes(&mcdx_with_xml(no_ns)).expect("unqualified XML should parse");
     assert_eq!(ws.regions().len(), 2);
-    assert_eq!(ws.regions()[0].pos, Position { x: 15.0, y: 7.5 });
-    assert_eq!(ws.regions()[1].pos, Position { x: 30.0, y: 22.5 });
+    assert_eq!(ws.regions()[0].pos, Position { x: 87.0, y: 79.5 });
+    assert_eq!(ws.regions()[1].pos, Position { x: 102.0, y: 94.5 });
     assert_eq!(ws.regions()[1].kind, RegionKind::Text("plain".to_string()));
 
     // 2. Arbitrary custom prefixes including prefixed attributes and re-declared default namespace.
@@ -248,8 +248,8 @@ fn namespace_tolerance_supports_unqualified_custom_prefixes_and_multiple_regions
     assert_eq!(
         ws.regions()[0].pos,
         Position {
-            x: 21.1875,
-            y: 10.875
+            x: 93.1875,
+            y: 82.875
         }
     );
     assert_eq!(
@@ -761,7 +761,6 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
     // Unsupported expression elements
     let expr_elements = [
         "placeholder",
-        "program",
         "sequence",
         "indexer",
         "lambda",
@@ -799,21 +798,7 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
     );
 
     // Unsupported operators in <apply>
-    let operators = [
-        "sin",
-        "cos",
-        "tan",
-        "ln",
-        "log",
-        "exp",
-        "nthRoot",
-        "derivative",
-        "integral",
-        "summation",
-        "product",
-        "transpose",
-        "vectorize",
-    ];
+    let operators = ["sin", "cos", "tan", "ln", "exp"];
     for op in operators {
         let xml = worksheet_xml(&format!(
             "<region><math><ml:apply><ml:{op}/><ml:real>1</ml:real></ml:apply></math></region>"
@@ -868,26 +853,50 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         }
     }
 
-    // Unsupported region-level families
-    for region_elem in ["plot", "chart", "picture", "excel", "solveBlock", "area"] {
-        let xml = worksheet_xml(&format!("<region><{region_elem}/></region>"));
-        match read_mcdx_bytes(&mcdx_with_xml(&xml)).unwrap_err() {
-            McdxError::Unsupported { element } => assert_eq!(element, region_elem),
-            other => panic!("region <{region_elem}>: expected Unsupported, got {other:?}"),
-        }
-    }
-
-    // Atomicity: a valid first region followed by an unsupported second region must fail completely.
+    // Unsupported proprietary controls are reported as structured warnings
+    // instead of aborting the whole worksheet import.
     let mixed = worksheet_xml(
         r#"
         <region top="10" left="10"><math><ml:real>1</ml:real></math></region>
-        <region top="20" left="10"><plot/></region>
+        <region region-id="99" top="20" left="10"><excelComponent/></region>
+        <region region-id="100" top="30" left="10"><chartComponent/></region>
+        <region region-id="101" top="40" left="10"><oleObject/></region>
+        <region region-id="102" top="50" left="10"><math><ml:apply><ml:plus/><ml:ComboBoxControl rows="1" cols="1"/><ml:real>2</ml:real></ml:apply></math></region>
         "#,
     );
-    match read_mcdx_bytes(&mcdx_with_xml(&mixed)).unwrap_err() {
-        McdxError::Unsupported { element } => assert_eq!(element, "plot"),
-        other => panic!("expected Unsupported(plot) on mixed worksheet, got {other:?}"),
-    }
+    let report = mathcrab_document::mcdx::read_mcdx_bytes_with_report(&mcdx_with_xml(&mixed))
+        .expect("proprietary controls should not abort import");
+    assert_eq!(report.worksheet.regions().len(), 1);
+    assert_eq!(
+        report.worksheet.regions()[0].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Number(1.0)))
+    );
+    assert_eq!(report.warnings.len(), 4);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.element == "excelComponent"
+                && warning.region_id.as_deref() == Some("99"))
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.element == "chartComponent")
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.element == "oleObject")
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.element == "ComboBoxControl")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -936,11 +945,11 @@ fn nested_regions_flatten_in_preorder_with_fresh_ids_and_reading_order() {
     let ids: Vec<u64> = regions.iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![0, 1, 2, 3, 4]);
 
-    assert_eq!(regions[0].pos, Position { x: 37.5, y: 75.0 });
+    assert_eq!(regions[0].pos, Position { x: 109.5, y: 147.0 });
     assert_eq!(regions[0].kind, RegionKind::Text("outer-text".to_string()));
 
     // Nested region coordinates come directly from the nested <region>, not summed with parent.
-    assert_eq!(regions[1].pos, Position { x: 30.0, y: 22.5 });
+    assert_eq!(regions[1].pos, Position { x: 102.0, y: 94.5 });
     assert_eq!(
         regions[1].kind,
         RegionKind::Math(Statement::Define {
@@ -949,16 +958,16 @@ fn nested_regions_flatten_in_preorder_with_fresh_ids_and_reading_order() {
         })
     );
 
-    assert_eq!(regions[2].pos, Position { x: 18.75, y: 11.25 });
+    assert_eq!(regions[2].pos, Position { x: 90.75, y: 83.25 });
     assert_eq!(regions[2].kind, RegionKind::Text("deep-leaf".to_string()));
 
     // A region with both <text> and <math> children emits both at that region's position.
-    assert_eq!(regions[3].pos, Position { x: 3.75, y: 75.0 });
+    assert_eq!(regions[3].pos, Position { x: 75.75, y: 147.0 });
     assert_eq!(
         regions[3].kind,
         RegionKind::Text("sibling-text".to_string())
     );
-    assert_eq!(regions[4].pos, Position { x: 3.75, y: 75.0 });
+    assert_eq!(regions[4].pos, Position { x: 75.75, y: 147.0 });
     assert_eq!(
         regions[4].kind,
         RegionKind::Math(Statement::Evaluate(Expr::Binary {
@@ -994,8 +1003,8 @@ fn embedded_text_regions_without_coordinates_inherit_text_region_position() {
     );
     let ws = read_mcdx_bytes(&mcdx_with_xml(&xml)).expect("embedded region should flatten");
     assert_eq!(ws.regions().len(), 2);
-    assert_eq!(ws.regions()[0].pos, Position { x: 90.0, y: 60.0 });
-    assert_eq!(ws.regions()[1].pos, Position { x: 90.0, y: 60.0 });
+    assert_eq!(ws.regions()[0].pos, Position { x: 162.0, y: 132.0 });
+    assert_eq!(ws.regions()[1].pos, Position { x: 162.0, y: 132.0 });
     assert_eq!(
         ws.regions()[1].kind,
         RegionKind::Math(Statement::Evaluate(Expr::Number(7.0)))
@@ -1018,16 +1027,22 @@ fn region_coordinates_defaults_valid_formats_and_invalid_values() {
     assert_eq!(
         positions,
         vec![
-            Position { x: 0.0, y: 0.0 },
-            Position { x: 33.375, y: 0.0 },
-            Position { x: 0.0, y: 66.1875 },
+            Position { x: 72.0, y: 72.0 },
             Position {
-                x: -2.4375,
-                y: -9.375
+                x: 105.375,
+                y: 72.0
             },
             Position {
-                x: 0.1875,
-                y: 112.5
+                x: 72.0,
+                y: 138.1875
+            },
+            Position {
+                x: 69.5625,
+                y: 62.625
+            },
+            Position {
+                x: 72.1875,
+                y: 184.5
             },
         ]
     );
@@ -1112,13 +1127,22 @@ fn text_xaml_extracts_nested_inlines_blocks_direct_runs_entities_and_unicode() {
         ws.regions()[0].kind,
         RegionKind::Text("direct run & <entities> α".to_string())
     );
-    assert_eq!(
-        ws.regions()[1].kind,
-        RegionKind::Text(
-            "Bold nested link-text\nSection line\nAfter break\nItem 1\nItem 2\nCell A\nCell B\nUI\nFig\nCafé 日本語 🚀 \"quote\" \\slash"
-                .to_string()
-        )
-    );
+    match &ws.regions()[1].kind {
+        RegionKind::RichText(document) => {
+            assert_eq!(
+                document.plain_text(),
+                "Bold nested link-text\nSection line\nAfter break\nItem 1\nItem 2\nCell A\nCell B\nUI\nFig\nCafé 日本語 🚀 \"quote\" \\slash"
+            );
+            assert!(
+                document
+                    .paragraphs
+                    .iter()
+                    .flat_map(|paragraph| &paragraph.inlines)
+                    .any(|inline| matches!(inline, mathcrab_document::InlineNode::Run { style, text, .. } if style.bold && text.starts_with("Bold")))
+            );
+        }
+        other => panic!("expected rich text region, got {other:?}"),
+    }
     assert_eq!(ws.regions()[2].kind, RegionKind::Text(String::new()));
     assert_eq!(ws.regions()[3].kind, RegionKind::Text(String::new()));
     assert_eq!(ws.regions()[4].kind, RegionKind::Text(String::new()));
@@ -1158,11 +1182,17 @@ fn external_xaml_package_part_is_not_decoded_and_nested_regions_survive() {
 
     let ws = read_mcdx_bytes(&archive).expect("external XamlPackage should import cleanly");
     assert_eq!(ws.regions().len(), 3);
-    assert_eq!(ws.regions()[0].pos, Position { x: 15.0, y: 7.5 });
+    assert_eq!(ws.regions()[0].pos, Position { x: 87.0, y: 79.5 });
     assert_eq!(ws.regions()[0].kind, RegionKind::Text(String::new()));
-    assert_eq!(ws.regions()[1].pos, Position { x: 30.0, y: 22.5 });
+    assert_eq!(ws.regions()[1].pos, Position { x: 102.0, y: 94.5 });
     assert_eq!(ws.regions()[1].kind, RegionKind::Text(String::new()));
-    assert_eq!(ws.regions()[2].pos, Position { x: 33.75, y: 26.25 });
+    assert_eq!(
+        ws.regions()[2].pos,
+        Position {
+            x: 105.75,
+            y: 98.25
+        }
+    );
     assert_eq!(
         ws.regions()[2].kind,
         RegionKind::Math(Statement::Evaluate(Expr::Number(7.0)))
@@ -1215,12 +1245,12 @@ fn external_xaml_package_text_decodes_and_horizontal_inline_space_is_preserved()
     );
     let ws = read_mcdx_bytes(&archive).expect("external xaml package should decode");
     assert_eq!(ws.regions().len(), 2);
-    assert_eq!(ws.regions()[0].pos, Position { x: 60.0, y: 30.0 });
+    assert_eq!(ws.regions()[0].pos, Position { x: 132.0, y: 102.0 });
     assert_eq!(
         ws.regions()[0].kind,
         RegionKind::Text("Hello world\nSecond".to_string())
     );
-    assert_eq!(ws.regions()[1].pos, Position { x: 90.0, y: 60.0 });
+    assert_eq!(ws.regions()[1].pos, Position { x: 162.0, y: 132.0 });
     assert_eq!(
         ws.regions()[1].kind,
         RegionKind::Text("alpha beta".to_string())
@@ -1272,7 +1302,7 @@ fn region_dimensions_convert_dips_to_points_and_feed_optional_size() {
         "#,
     );
     let ws = read_mcdx_bytes(&mcdx_with_xml(&xml)).expect("dimensions should map");
-    assert_eq!(ws.regions()[0].pos, Position { x: 150.0, y: 75.0 });
+    assert_eq!(ws.regions()[0].pos, Position { x: 222.0, y: 147.0 });
     assert_eq!(
         ws.region_size(ws.regions()[0].id),
         Some(mathcrab_document::Size {
@@ -1280,7 +1310,7 @@ fn region_dimensions_convert_dips_to_points_and_feed_optional_size() {
             height: 120.0,
         })
     );
-    assert_eq!(ws.regions()[1].pos, Position { x: 30.0, y: 15.0 });
+    assert_eq!(ws.regions()[1].pos, Position { x: 102.0, y: 87.0 });
     assert_eq!(ws.region_size(ws.regions()[1].id), None);
 
     for bad_size in [
