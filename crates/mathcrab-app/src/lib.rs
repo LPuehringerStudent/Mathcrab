@@ -36,6 +36,7 @@ pub mod layout_map;
 pub mod page_presentation;
 pub mod page_setup;
 pub mod platform;
+pub mod plot_ui;
 pub mod prefs;
 pub mod recalc;
 pub mod region_arrange;

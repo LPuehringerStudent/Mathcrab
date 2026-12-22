@@ -132,6 +132,10 @@ pub fn default_bounds_map(worksheet: &Worksheet) -> BTreeMap<u64, DisplaySize> {
                 width: 160.0,
                 height: 24.0,
             },
+            RegionKind::Plot(plot) => {
+                let (width, height) = crate::plot_ui::default_plot_size(plot.plot.kind);
+                DisplaySize { width, height }
+            }
         };
         bounds.insert(region.id, size);
     }

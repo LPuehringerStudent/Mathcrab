@@ -1894,6 +1894,7 @@ dependencies = [
  "mathcrab-core",
  "mathcrab-document",
  "mathcrab-parser",
+ "mathcrab-plot",
  "mathcrab-render",
  "resvg",
  "rfd",
@@ -1921,6 +1922,7 @@ name = "mathcrab-document"
 version = "0.1.0"
 dependencies = [
  "mathcrab-core",
+ "mathcrab-plot",
  "roxmltree",
  "serde",
  "serde_json",
