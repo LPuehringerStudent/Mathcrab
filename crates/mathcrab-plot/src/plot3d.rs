@@ -22,8 +22,13 @@ use mathcrab_core::{
 use crate::contour::{ColorMap, draw_continuous_colorbar};
 use crate::error::PlotError;
 use crate::eval::{EvaluatedPlot, ResolvedAxis, parse_expression, resolve_axis};
-use crate::geometry::{Point, Rect, measure_text};
-use crate::layout::{PlotDrawOp, PlotLayoutOptions, PlotScene, Stroke, TextAnchor};
+use crate::geometry::{
+    Point, Rect, clip_polygon, clip_polyline, clip_segment, measure_text, rects_overlap,
+};
+use crate::layout::{
+    PlotDrawOp, PlotLayoutOptions, PlotScene, Stroke, TextAnchor, inflate_rect, rect_inside,
+    text_label_rect,
+};
 use crate::model::{AxisScale, AxisSpec, Color, Plot, PlotLimits};
 
 /// Default 3D grid resolution per parameter axis (Mathcad `m_gridNDefault`).
@@ -1798,8 +1803,18 @@ pub(crate) fn layout_plot3d(
         fill: Some(plot.background.color),
         stroke: None,
     });
+    let label_bounds = Rect::new(
+        0.0,
+        0.0,
+        if reserve_colorbar {
+            area.right() + 4.0
+        } else {
+            options.width
+        },
+        options.height,
+    );
     if spec.show_axes {
-        draw_box_and_axes(evaluated, camera, area, options, &mut ops);
+        draw_box_and_axes(evaluated, camera, area, label_bounds, options, &mut ops);
     }
     let mut primitives: Vec<Primitive3D> = Vec::new();
     for trace in &evaluated.traces {
@@ -1826,12 +1841,12 @@ pub(crate) fn layout_plot3d(
                         if p.visible {
                             projected.push((p.point, p.depth));
                         } else if !projected.is_empty() {
-                            push_curve_segment(trace, &projected, &mut primitives);
+                            push_curve_segment(trace, &projected, area, &mut primitives);
                             projected.clear();
                         }
                     }
                     if !projected.is_empty() {
-                        push_curve_segment(trace, &projected, &mut primitives);
+                        push_curve_segment(trace, &projected, area, &mut primitives);
                     }
                 }
             }
@@ -1841,7 +1856,7 @@ pub(crate) fn layout_plot3d(
                         continue;
                     }
                     let p = camera.project_normalized(bounds.normalize(point), area);
-                    if !p.visible {
+                    if !p.visible || !area.contains(p.point) {
                         continue;
                     }
                     let t = normalize_z(point.z, &evaluated.z_axis);
@@ -1922,11 +1937,15 @@ fn normalize_z(z: f64, z_axis: &ResolvedAxis) -> f64 {
 fn push_curve_segment(
     trace: &EvaluatedTrace3D,
     projected: &[(Point, f64)],
+    area: Rect,
     primitives: &mut Vec<Primitive3D>,
 ) {
     if projected.len() < 2 {
         if projected.len() == 1 {
             let (point, depth) = projected[0];
+            if !area.contains(point) {
+                return;
+            }
             primitives.push(Primitive3D {
                 depth,
                 ops: vec![PlotDrawOp::Point {
@@ -1941,13 +1960,16 @@ fn push_curve_segment(
     }
     let depth = projected.iter().map(|(_, d)| *d).sum::<f64>() / projected.len() as f64;
     let points: Vec<Point> = projected.iter().map(|(p, _)| *p).collect();
-    primitives.push(Primitive3D {
-        depth,
-        ops: vec![PlotDrawOp::Polyline {
-            points,
-            stroke: Stroke::new(trace.color, trace.thickness, crate::model::LineStyle::Solid),
-        }],
-    });
+    let stroke = Stroke::new(trace.color, trace.thickness, crate::model::LineStyle::Solid);
+    for clipped in clip_polyline(&points, area) {
+        primitives.push(Primitive3D {
+            depth,
+            ops: vec![PlotDrawOp::Polyline {
+                points: clipped,
+                stroke,
+            }],
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2026,41 +2048,28 @@ fn render_surface(
                 let diffuse = dot(n_view, light).abs().clamp(0.0, 1.0);
                 let shade = 0.32 + 0.68 * diffuse;
                 let shaded = shade_color(base, shade);
-                cell_ops.push(PlotDrawOp::Polygon {
-                    points: vec![pa.point, pb.point, pc.point],
-                    fill: shaded,
-                    stroke: None,
-                });
-                cell_ops.push(PlotDrawOp::Polygon {
-                    points: vec![pa.point, pc.point, pd.point],
-                    fill: shaded,
-                    stroke: None,
-                });
+                for triangle in [
+                    [pa.point, pb.point, pc.point],
+                    [pa.point, pc.point, pd.point],
+                ] {
+                    let clipped = clip_polygon(&triangle, area);
+                    if clipped.len() >= 3 {
+                        cell_ops.push(PlotDrawOp::Polygon {
+                            points: clipped,
+                            fill: shaded,
+                            stroke: None,
+                        });
+                    }
+                }
             }
             if spec.wireframe {
-                cell_ops.push(PlotDrawOp::Line {
-                    from: pa.point,
-                    to: pb.point,
-                    stroke: wire_stroke,
-                });
-                cell_ops.push(PlotDrawOp::Line {
-                    from: pa.point,
-                    to: pd.point,
-                    stroke: wire_stroke,
-                });
+                push_clipped_line(&mut cell_ops, pa.point, pb.point, wire_stroke, area);
+                push_clipped_line(&mut cell_ops, pa.point, pd.point, wire_stroke, area);
                 if ix == nx - 2 {
-                    cell_ops.push(PlotDrawOp::Line {
-                        from: pb.point,
-                        to: pc.point,
-                        stroke: wire_stroke,
-                    });
+                    push_clipped_line(&mut cell_ops, pb.point, pc.point, wire_stroke, area);
                 }
                 if iy == ny - 2 {
-                    cell_ops.push(PlotDrawOp::Line {
-                        from: pd.point,
-                        to: pc.point,
-                        stroke: wire_stroke,
-                    });
+                    push_clipped_line(&mut cell_ops, pd.point, pc.point, wire_stroke, area);
                 }
             }
             if !cell_ops.is_empty() {
@@ -2070,6 +2079,20 @@ fn render_surface(
                 });
             }
         }
+    }
+}
+
+fn push_clipped_line(
+    ops: &mut Vec<PlotDrawOp>,
+    from: Point,
+    to: Point,
+    stroke: Stroke,
+    area: Rect,
+) {
+    if let Some((from, to)) = clip_segment(from, to, area)
+        && ((from.x - to.x).abs() > 1.0e-9 || (from.y - to.y).abs() > 1.0e-9)
+    {
+        ops.push(PlotDrawOp::Line { from, to, stroke });
     }
 }
 
@@ -2095,6 +2118,7 @@ fn draw_box_and_axes(
     evaluated: &EvaluatedPlot3D,
     camera: Camera3D,
     area: Rect,
+    label_bounds: Rect,
     options: &PlotLayoutOptions,
     ops: &mut Vec<PlotDrawOp>,
 ) {
@@ -2135,11 +2159,7 @@ fn draw_box_and_axes(
         let pa = projected_corners[a];
         let pb = projected_corners[b];
         if pa.visible && pb.visible {
-            ops.push(PlotDrawOp::Line {
-                from: pa.point,
-                to: pb.point,
-                stroke: box_stroke,
-            });
+            push_clipped_line(ops, pa.point, pb.point, box_stroke, area);
         }
     }
     let (_, _, _, cam_dir) = camera_basis(camera);
@@ -2147,12 +2167,13 @@ fn draw_box_and_axes(
     let front_y = if cam_dir.y >= 0.0 { 1.0 } else { -1.0 };
     let tick_stroke = Stroke::new(Color::BLACK, 0.75, crate::model::LineStyle::Solid);
     let font_size = (options.font_size * 0.9).max(5.0);
+    let mut placed_labels: Vec<Rect> = Vec::new();
 
-    let draw_ticks = |axis: &ResolvedAxis,
-                      axis_name: &str,
-                      point_for: &dyn Fn(f64) -> Point3,
-                      outward: Point3,
-                      ops: &mut Vec<PlotDrawOp>| {
+    let mut draw_ticks = |axis: &ResolvedAxis,
+                          axis_name: &str,
+                          point_for: &dyn Fn(f64) -> Point3,
+                          outward: Point3,
+                          ops: &mut Vec<PlotDrawOp>| {
         let screen_dir = |p: Point3| -> (f64, f64) {
             let base = project(p);
             let tip = project(Point3::new(
@@ -2172,6 +2193,31 @@ fn draw_box_and_axes(
             }
             (dx, dy)
         };
+        let try_push_label = |ops: &mut Vec<PlotDrawOp>,
+                              placed: &mut Vec<Rect>,
+                              text: &str,
+                              position: Point,
+                              size: f64,
+                              anchor: TextAnchor| {
+            let rect = text_label_rect(position, text, size, anchor);
+            let inflated = inflate_rect(rect, 1.0);
+            if !rect_inside(rect, label_bounds)
+                || placed
+                    .iter()
+                    .any(|existing| rects_overlap(inflated, *existing))
+            {
+                return;
+            }
+            placed.push(inflated);
+            ops.push(PlotDrawOp::Text {
+                position,
+                text: text.to_string(),
+                color: Color::BLACK,
+                font_size: size,
+                anchor,
+                rotation_deg: 0.0,
+            });
+        };
         for tick in &axis.ticks {
             let t = if (axis.max - axis.min).abs() <= f64::EPSILON {
                 0.0
@@ -2180,16 +2226,20 @@ fn draw_box_and_axes(
             };
             let world = point_for(t);
             let p = project(world);
-            if !p.visible {
+            if !p.visible || !area.contains(p.point) {
                 continue;
             }
             let (dir_x, dir_y) = screen_dir(world);
             let tick_end = Point::new(p.point.x + dir_x * 4.5, p.point.y + dir_y * 4.5);
-            ops.push(PlotDrawOp::Line {
-                from: p.point,
-                to: tick_end,
-                stroke: tick_stroke,
-            });
+            if let Some((from, to)) = clip_segment(p.point, tick_end, area)
+                && ((from.x - to.x).abs() > 1.0e-9 || (from.y - to.y).abs() > 1.0e-9)
+            {
+                ops.push(PlotDrawOp::Line {
+                    from,
+                    to,
+                    stroke: tick_stroke,
+                });
+            }
             let metrics = measure_text(&tick.label, font_size);
             let anchor = if dir_x > 0.35 {
                 TextAnchor::Start
@@ -2198,17 +2248,18 @@ fn draw_box_and_axes(
             } else {
                 TextAnchor::Middle
             };
-            ops.push(PlotDrawOp::Text {
-                position: Point::new(
-                    p.point.x + dir_x * 8.5,
-                    p.point.y + dir_y * 8.5 + metrics.ascent * 0.35,
-                ),
-                text: tick.label.clone(),
-                color: Color::BLACK,
+            let position = Point::new(
+                p.point.x + dir_x * 8.5,
+                p.point.y + dir_y * 8.5 + metrics.ascent * 0.35,
+            );
+            try_push_label(
+                ops,
+                &mut placed_labels,
+                &tick.label,
+                position,
                 font_size,
                 anchor,
-                rotation_deg: 0.0,
-            });
+            );
         }
         let label = axis
             .spec
@@ -2218,7 +2269,7 @@ fn draw_box_and_axes(
             .unwrap_or_else(|| axis_name.to_string());
         let world_mid = point_for(0.0);
         let mid = project(world_mid);
-        if mid.visible {
+        if mid.visible && area.contains(mid.point) {
             let (dir_x, dir_y) = screen_dir(world_mid);
             let metrics = measure_text(&label, font_size * 1.05);
             let anchor = if dir_x > 0.35 {
@@ -2228,17 +2279,18 @@ fn draw_box_and_axes(
             } else {
                 TextAnchor::Middle
             };
-            ops.push(PlotDrawOp::Text {
-                position: Point::new(
-                    mid.point.x + dir_x * 21.0,
-                    mid.point.y + dir_y * 21.0 + metrics.ascent * 0.35,
-                ),
-                text: label,
-                color: Color::BLACK,
-                font_size: font_size * 1.05,
+            let position = Point::new(
+                mid.point.x + dir_x * 21.0,
+                mid.point.y + dir_y * 21.0 + metrics.ascent * 0.35,
+            );
+            try_push_label(
+                ops,
+                &mut placed_labels,
+                &label,
+                position,
+                font_size * 1.05,
                 anchor,
-                rotation_deg: 0.0,
-            });
+            );
         }
     };
 

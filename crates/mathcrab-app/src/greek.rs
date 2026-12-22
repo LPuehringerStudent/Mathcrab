@@ -105,6 +105,40 @@ pub fn toggle_greek_at_end(s: &str) -> Option<String> {
     Some(out)
 }
 
+/// Toggle the mapped Latin/Greek letter nearest before `caret_byte` in `s`,
+/// skipping trailing closing delimiters (`)`, `]`, `}`) so `sin(q)` with the
+/// caret after the parenthesis converts its argument to `sin(θ)`.
+///
+/// Returns the updated text together with the adjusted caret byte offset, or
+/// `None` when `caret_byte` is not a char boundary or the nearest token
+/// character before it has no mapping (operators, whitespace, digits, and
+/// unmapped letters stop the search).
+pub fn toggle_greek_before_caret(s: &str, caret_byte: usize) -> Option<(String, usize)> {
+    if caret_byte > s.len() || !s.is_char_boundary(caret_byte) {
+        return None;
+    }
+    let mut target: Option<(usize, char, char)> = None;
+    for (start, ch) in s[..caret_byte].char_indices().rev() {
+        if matches!(ch, ')' | ']' | '}') {
+            continue;
+        }
+        if let Some(toggled) = toggle_greek_char(ch) {
+            target = Some((start, ch, toggled));
+        }
+        break;
+    }
+    let (start, ch, toggled) = target?;
+    let mut encoded = [0u8; 4];
+    let replacement = toggled.encode_utf8(&mut encoded);
+    let mut out = String::with_capacity(s.len() - ch.len_utf8() + replacement.len());
+    out.push_str(&s[..start]);
+    out.push_str(replacement);
+    out.push_str(&s[start + ch.len_utf8()..]);
+    let delta = replacement.len() as isize - ch.len_utf8() as isize;
+    let caret = ((caret_byte as isize) + delta).max(0) as usize;
+    Some((out, caret))
+}
+
 /// Toggle the character immediately preceding `char_offset` in `s` between
 /// Latin and Greek.
 ///
@@ -225,5 +259,37 @@ mod tests {
         assert_eq!(toggle_greek_before_offset("abc", 0), None);
         assert_eq!(toggle_greek_before_offset("abc", 4), None);
         assert_eq!(toggle_greek_before_offset("v0", 1), None);
+    }
+
+    #[test]
+    fn toggle_greek_before_caret_skips_closing_delimiters_and_stops_at_operators() {
+        assert_eq!(
+            toggle_greek_before_caret("sin(q)", 6),
+            Some(("sin(θ)".to_string(), 7))
+        );
+        assert_eq!(
+            toggle_greek_before_caret("sin(θ)", 7),
+            Some(("sin(q)".to_string(), 6))
+        );
+        assert_eq!(
+            toggle_greek_before_caret("[q]", 3),
+            Some(("[θ]".to_string(), 4))
+        );
+        assert_eq!(
+            toggle_greek_before_caret("[θ]", 4),
+            Some(("[q]".to_string(), 3))
+        );
+        assert_eq!(toggle_greek_before_caret("q + ", 4), None);
+        assert_eq!(toggle_greek_before_caret("cos(q)^2", 8), None);
+        assert_eq!(
+            toggle_greek_before_caret("q", 1),
+            Some(("θ".to_string(), 2))
+        );
+        assert_eq!(
+            toggle_greek_before_caret("θ", 2),
+            Some(("q".to_string(), 1))
+        );
+        assert_eq!(toggle_greek_before_caret("q", 2), None);
+        assert_eq!(toggle_greek_before_caret("", 0), None);
     }
 }

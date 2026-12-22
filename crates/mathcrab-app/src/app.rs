@@ -93,7 +93,7 @@ use mathcrab_plot::{
 };
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextRole, TextShaper, TextStyle, Width,
-    layout_statement_with_options,
+    layout_statement_with_options, layout_with_shaper,
 };
 
 use crate::branding::{self, SPLASH_PNG, SPLASH_TEXT_STRIP};
@@ -1654,7 +1654,17 @@ impl MathcrabApp {
             x: doc_point.x - content_origin.x,
             y: doc_point.y - content_origin.y,
         };
-        plot_ui::pick_field(render, local).map(|field| (region.id, field))
+        let selected = self.model.selected_region == Some(region.id)
+            || self
+                .plot_field_edit
+                .as_ref()
+                .is_some_and(|edit| edit.region_id == region.id);
+        let picked = plot_ui::pick_field(render, local)?;
+        render
+            .fields
+            .iter()
+            .find(|field| field.id == picked && plot_ui::field_is_visible(field, selected))
+            .map(|field| (region.id, field.id))
     }
 
     /// Active 3D plot region whose rendered scene area contains `doc_point`.
@@ -6008,6 +6018,11 @@ impl MathcrabApp {
             return false;
         }
         self.finish_structural("edit plot", before);
+        if matches!(action, RibbonAction::PlotAddTrace)
+            && let Some(index) = new_active_trace
+        {
+            let _ = self.begin_plot_field_edit(plot_id, PlotFieldId::TraceY(index));
+        }
         true
     }
 
@@ -9481,6 +9496,25 @@ impl MathcrabApp {
                         self.sync_plot_field_edit();
                     }
                 }
+                egui::Key::G => {
+                    let mut toggled_changed = false;
+                    if let Some(edit) = self.plot_field_edit.as_mut() {
+                        let text = edit.buffer.text().to_string();
+                        let caret = edit.buffer.caret();
+                        if let Some((updated, new_caret)) =
+                            crate::greek::toggle_greek_before_caret(&text, caret)
+                            && edit.buffer.replace_range(0..text.len(), &updated)
+                        {
+                            let clamped = new_caret.min(edit.buffer.text().len());
+                            edit.buffer.set_caret(clamped);
+                            toggled_changed = true;
+                        }
+                    }
+                    if toggled_changed {
+                        self.history.break_coalescing();
+                        self.sync_plot_field_edit();
+                    }
+                }
                 egui::Key::Z => {
                     self.finish_plot_field_edit();
                     if modifiers.shift {
@@ -9499,6 +9533,7 @@ impl MathcrabApp {
         }
         let mut mutated = false;
         let mut finish = false;
+        let mut cycle: Option<bool> = None;
         if let Some(edit) = self.plot_field_edit.as_mut() {
             match key {
                 egui::Key::Escape | egui::Key::Enter => {
@@ -9508,7 +9543,7 @@ impl MathcrabApp {
                     ctx.input_mut(|input| {
                         input.consume_key(modifiers, key);
                     });
-                    finish = true;
+                    cycle = Some(modifiers.shift);
                 }
                 egui::Key::Backspace => mutated = edit.buffer.delete_backward(),
                 egui::Key::Delete => mutated = edit.buffer.delete_forward(),
@@ -9522,6 +9557,39 @@ impl MathcrabApp {
         if mutated {
             self.history.break_coalescing();
             self.sync_plot_field_edit();
+        }
+        if let Some(backwards) = cycle {
+            let Some(edit) = self.plot_field_edit.as_ref() else {
+                return;
+            };
+            let region_id = edit.region_id;
+            let current = edit.field;
+            self.finish_plot_field_edit();
+            let order = self
+                .document
+                .worksheet
+                .region(region_id)
+                .and_then(|region| match &region.kind {
+                    mathcrab_document::RegionKind::Plot(plot) => {
+                        Some(plot_ui::plot_field_order(plot))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if order.is_empty() {
+                return;
+            }
+            let index = order
+                .iter()
+                .position(|field| *field == current)
+                .unwrap_or(0);
+            let next_index = if backwards {
+                (index + order.len() - 1) % order.len()
+            } else {
+                (index + 1) % order.len()
+            };
+            let _ = self.begin_plot_field_edit(region_id, order[next_index]);
+            return;
         }
         if finish {
             self.finish_plot_field_edit();
@@ -10105,6 +10173,28 @@ impl MathcrabApp {
         // canvas and region nodes (or no focus) drive region navigation.
         if !self.focus_is_canvas {
             return;
+        }
+        if key == egui::Key::Tab
+            && !modifiers.command
+            && !modifiers.ctrl
+            && !modifiers.alt
+            && let Some(region_id) = self.model.selected_region
+            && let Some(region) = self.document.worksheet.region(region_id)
+            && let mathcrab_document::RegionKind::Plot(plot) = &region.kind
+        {
+            let order = plot_ui::plot_field_order(plot);
+            if !order.is_empty() {
+                ctx.input_mut(|input| {
+                    input.consume_key(modifiers, egui::Key::Tab);
+                });
+                let field = if modifiers.shift {
+                    order[order.len() - 1]
+                } else {
+                    order[0]
+                };
+                let _ = self.begin_plot_field_edit(region_id, field);
+                return;
+            }
         }
         if modifiers.shift {
             match key {
@@ -12694,6 +12784,7 @@ impl MathcrabApp {
                         &paint_shaper,
                         disabled,
                         region_hover,
+                        selected,
                     );
                 }
 
@@ -13200,6 +13291,7 @@ impl MathcrabApp {
         shaper: &EguiShaper<'_>,
         disabled: bool,
         hover: Option<&PlotHover>,
+        selected: bool,
     ) {
         let zoom = self.model.view.zoom();
         match &region.kind {
@@ -14063,12 +14155,10 @@ impl MathcrabApp {
                     content_origin,
                 );
                 if let Some(error) = &render.error {
-                    let content_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
-                    let content_height = (region.bounds.height - 2.0 * REGION_PADDING).max(1.0);
-                    let inner = plot_ui::plot_scene_inner_rect(content_width, content_height);
+                    let area = render.scene.plot_area;
                     let error_doc = Point {
-                        x: content_origin.x + inner.x + 8.0,
-                        y: content_origin.y + inner.y + 15.0,
+                        x: content_origin.x + area.x as f32 + 8.0,
+                        y: content_origin.y + area.y as f32 + 15.0,
                     };
                     let error_screen = doc_point_to_screen(&self.model.view, error_doc, canvas_min);
                     let font_size = (9.5 * zoom).max(1.0);
@@ -14076,7 +14166,7 @@ impl MathcrabApp {
                         format!("Plot error: {error}"),
                         FontId::proportional(font_size),
                         palette.error,
-                        (inner.width * zoom - 16.0).max(20.0),
+                        ((area.width as f32).max(40.0) * zoom - 16.0).max(20.0),
                     );
                     job.wrap.max_rows = 3;
                     let galley = painter.layout_job(job);
@@ -14088,6 +14178,10 @@ impl MathcrabApp {
                         .as_ref()
                         .filter(|edit| edit.region_id == region.id);
                     for field in &render.fields {
+                        let is_active = active_edit.is_some_and(|edit| edit.field == field.id);
+                        if !plot_ui::field_is_visible(field, selected) && !is_active {
+                            continue;
+                        }
                         let field_doc = DocRect::new(
                             content_origin.x + field.rect.x,
                             content_origin.y + field.rect.y,
@@ -14099,68 +14193,101 @@ impl MathcrabApp {
                         if !field_screen.intersects(painter.clip_rect()) {
                             continue;
                         }
-                        let is_active = active_edit.is_some_and(|edit| edit.field == field.id);
-                        let background = if is_active {
-                            palette.accent_fill
-                        } else {
-                            palette.page
-                        };
-                        painter.rect_filled(field_screen, 2.0, background);
-                        painter.rect_stroke(
-                            field_screen,
-                            2.0,
-                            Stroke::new(
-                                if is_active { 1.5 } else { 1.0 },
-                                if is_active {
-                                    palette.selection_border
-                                } else {
-                                    palette.region_border
-                                },
-                            ),
-                            StrokeKind::Inside,
-                        );
-                        let mut text_x = field_screen.min.x + 4.0;
-                        if let Some(color) = field.swatch {
-                            let swatch = egui::Rect::from_min_size(
-                                Pos2::new(field_screen.min.x + 3.0, field_screen.min.y + 3.0),
-                                Vec2::new(3.0, (field_screen.height() - 6.0).max(1.0)),
+                        if is_active {
+                            painter.rect_filled(field_screen, 2.0, palette.accent_fill);
+                            painter.rect_stroke(
+                                field_screen,
+                                2.0,
+                                Stroke::new(1.5, palette.selection_border),
+                                StrokeKind::Inside,
                             );
-                            painter.rect_filled(swatch, 1.0, plot_color32(color));
-                            text_x += 6.0;
+                        } else if selected {
+                            painter.rect_filled(
+                                field_screen,
+                                2.0,
+                                palette.page.gamma_multiply(0.94),
+                            );
+                            painter.rect_stroke(
+                                field_screen,
+                                2.0,
+                                Stroke::new(1.0, palette.region_border),
+                                StrokeKind::Inside,
+                            );
                         }
                         let editing_this = if is_active { active_edit } else { None };
                         let raw_value =
                             editing_this.map_or(field.value.as_str(), |edit| edit.buffer.text());
-                        let display = if raw_value.is_empty() {
+                        let is_placeholder = raw_value.is_empty();
+                        let display = if is_placeholder {
                             field.placeholder.as_str()
                         } else {
                             raw_value
                         };
-                        let mut text_format = TextFormat::simple(
-                            FontId::proportional((8.5 * zoom).max(1.0)),
-                            if raw_value.is_empty() && editing_this.is_none() {
-                                palette.ink.gamma_multiply(0.45)
+                        let text_color = if is_placeholder {
+                            if is_active || selected {
+                                palette.ink.gamma_multiply(0.58)
                             } else {
-                                palette.ink
-                            },
-                        );
-                        let _ = &mut text_format;
-                        let full_text = format!("{}{}", field.prefix, display);
-                        let color = text_format.color;
-                        let job = LayoutJob::simple_singleline(
-                            full_text,
-                            text_format.font_id.clone(),
-                            color,
-                        );
-                        let galley = painter.layout_job(job);
-                        let text_y = field_screen.center().y - galley.size().y * 0.5;
-                        let clip_painter = painter.with_clip_rect(field_screen.shrink(1.0));
-                        clip_painter.galley(Pos2::new(text_x, text_y), galley, color);
+                                palette.ink.gamma_multiply(0.48)
+                            }
+                        } else {
+                            palette.ink
+                        };
+                        let field_font_pt = (field.rect.height * 0.72).clamp(6.0, 9.5);
+                        let field_top_left_doc = Point {
+                            x: content_origin.x + field.rect.x,
+                            y: content_origin.y + field.rect.y,
+                        };
+                        let mut text_offset_doc = 5.0_f32;
+                        if let Some(color) = field.swatch {
+                            let swatch_x0 = field_screen.min.x + 4.0 * zoom;
+                            let swatch_x1 = swatch_x0 + 8.0 * zoom;
+                            let swatch_y = field_screen.center().y;
+                            painter.line_segment(
+                                [
+                                    Pos2::new(swatch_x0, swatch_y),
+                                    Pos2::new(swatch_x1, swatch_y),
+                                ],
+                                Stroke::new((1.8 * zoom).max(1.4), plot_color32(color)),
+                            );
+                            text_offset_doc += 13.0;
+                        }
+                        let text_offset_screen = text_offset_doc * zoom;
+                        let mut drew_typeset = false;
+                        if editing_this.is_none() && !is_placeholder {
+                            drew_typeset = paint_plot_field_typeset(
+                                painter,
+                                canvas_min,
+                                &self.model.view,
+                                palette,
+                                shaper,
+                                field_screen.shrink(0.5),
+                                field_top_left_doc,
+                                (field.rect.width, field.rect.height),
+                                text_offset_doc,
+                                display,
+                                field_font_pt,
+                                text_color,
+                            );
+                        }
+                        if !drew_typeset {
+                            let full_text = format!("{}{}", field.prefix, display);
+                            let job = LayoutJob::simple_singleline(
+                                full_text,
+                                FontId::proportional((field_font_pt * zoom).max(1.0)),
+                                text_color,
+                            );
+                            let galley = painter.layout_job(job);
+                            let text_x = field_screen.min.x + text_offset_screen;
+                            let text_y = field_screen.center().y - galley.size().y * 0.5;
+                            let clip_painter = painter.with_clip_rect(field_screen.shrink(1.0));
+                            clip_painter.galley(Pos2::new(text_x, text_y), galley, text_color);
+                        }
                         if let Some(edit) = editing_this {
                             let caret_byte = edit.buffer.caret().min(raw_value.len());
                             let before = format!("{}{}", field.prefix, &raw_value[..caret_byte]);
-                            let caret_dx = shaper.measure_width(&before, 8.5) * zoom;
-                            let caret_x = (text_x + caret_dx).min(field_screen.max.x - 2.0);
+                            let caret_dx = shaper.measure_width(&before, field_font_pt) * zoom;
+                            let caret_x = (field_screen.min.x + text_offset_screen + caret_dx)
+                                .min(field_screen.max.x - 2.0);
                             painter.line_segment(
                                 [
                                     Pos2::new(caret_x, field_screen.min.y + 2.0),
@@ -15925,6 +16052,59 @@ fn paint_plot_symbol(
             );
         }
     }
+}
+
+/// Paint a committed plot field expression with the math typesetter, scaling
+/// it down to fit the available width. Returns `false` when the field is not
+/// parseable as a single expression so the caller can fall back to plain text.
+#[allow(clippy::too_many_arguments)]
+fn paint_plot_field_typeset(
+    painter: &egui::Painter,
+    canvas_min: Pos2,
+    view: &ViewState,
+    palette: Palette,
+    shaper: &EguiShaper<'_>,
+    screen_rect: egui::Rect,
+    field_top_left_doc: Point,
+    field_size: (f32, f32),
+    text_offset: f32,
+    text: &str,
+    font_size: f32,
+    color: Color32,
+) -> bool {
+    let Ok(expr) = mathcrab_plot::parse_expression(text) else {
+        return false;
+    };
+    let mut style = LayoutStyle::new(font_size);
+    let mut layout = layout_with_shaper(&expr, &style, shaper);
+    let available_width = (field_size.0 - text_offset - 3.0).max(4.0);
+    if layout.width().0 > available_width && layout.width().0 > 0.0 {
+        let scale = (available_width / layout.width().0).clamp(0.45, 1.0);
+        let scaled_size = (font_size * scale).max(5.0);
+        style = LayoutStyle::new(scaled_size);
+        layout = layout_with_shaper(&expr, &style, shaper);
+    }
+    let layout_height = layout.height().0.max(font_size * 0.8);
+    let origin = Point {
+        x: field_top_left_doc.x + text_offset,
+        y: field_top_left_doc.y + (field_size.1 - layout_height) * 0.5,
+    };
+    let ops = layout_to_draw_ops(&layout, origin);
+    let is_unit = |name: &str| mathcrab_core::lookup_unit_info(name).is_some();
+    let clipped = painter.with_clip_rect(screen_rect);
+    paint_draw_ops(
+        &clipped,
+        canvas_min,
+        view,
+        &ops,
+        palette,
+        DrawOpPaintStyle {
+            override_color: Some(color),
+            is_unit: &is_unit,
+            embedded_eval: None,
+        },
+    );
+    true
 }
 
 fn paint_plot_scene(
