@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Redesigned the top chrome in Mathcrab's own style: a tab strip with folder
+  tabs and an amber unsaved-changes dot, a command bar with a coral underline on
+  the active Ribbon tab and a primary Calculate button, and a Ribbon with flat
+  tools, segmented toggles and small-caps group labels, in light and dark.
+- All chrome icons are now vector line icons painted directly by egui. The
+  Ribbon drops optional labels (tooltips keep them) before anything clips, and
+  scrolls sideways in very narrow windows.
+
+### Removed
+- The startup splash screen. The worksheet is interactive from the first frame,
+  and the About dialog shows the app icon instead of the splash artwork.
+
 ### Added
 - Round-2 Mathcad Prime 12 parity pass on editing: `Space` selects from the
   leaf under the caret outwards, `Tab` in the last matrix cell appends a row, a

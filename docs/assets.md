@@ -18,24 +18,26 @@ Related: [RFC 0003](rfcs/0003-gui-toolkit.md) (toolkit, fonts, theming requireme
    `crates/mathcrab-app/assets/fonts/LICENSE.txt`). Record the source and licence of every
    third-party asset in the table under [Provenance](#provenance).
 3. **Source files are committed.** Icons and logos are authored as SVG (or code-drawn in
-   egui); rendered art (the splash) keeps its `.blend` scene next to the render. Raster
+   egui); rendered art keeps its `.blend` scene next to the render. Raster
    files (PNG/ICO/ICNS) are build outputs of those sources.
 4. **Only the logo is baked into images.** The "Mathcrab" wordmark may be part of the
    art, but version, copyright and status messages are drawn at runtime, so they stay
    translatable and never go stale. One language-neutral image instead of one per locale.
 5. **Light and dark.** Every asset must read well on both themes (RFC 0003 requires
    following the system theme). Prefer single-colour icons tinted from the active theme.
-6. **Respect reduce-motion.** Any animation (e.g. the splash) must have a static
+6. **Respect reduce-motion.** Any animation must have a static
    fallback when `reduce_motion` is set in preferences.
 
 ## Current state (app)
 
-- Toolbar, menu and dialog buttons carry the own icon set next to their labels
-  (`src/icons.rs` rasterises the SVGs with the theme's text colour via `resvg`).
+- Toolbar and menu buttons use the vector icon set in `src/icons.rs`: line geometry
+  on a 16×16 grid, painted by `src/app/chrome.rs` with the theme's ink and accent.
+- The top chrome has three tiers (`Palette` tokens `strip`, `chrome`, `ribbon`): the
+  document tab strip, the command bar and the Ribbon.
 - Window icon and Wayland/X11 app id are set in `main.rs`; Linux `.desktop` + MIME
   files live in `packaging/linux/` (see `packaging/README.md`).
-- The desktop binary shows the splash over the first frames (click/key dismisses it);
-  Help → About shows the same art with runtime version and licence text.
+- There is no splash screen: the worksheet is interactive from the first frame.
+  File → About shows the app icon with runtime version and licence text.
 - Theme: warm neutral chrome, brand-orange accent for selection, focus, caret,
   links, placeholders, solve-block bands, hovered or open buttons and the hairline
   under the Ribbon tabs (units stay navy, errors red), 6 px widget corners (`apply_display_preferences` / `Palette` in `app.rs`).
@@ -58,8 +60,8 @@ which are just a placeholder sunburst or duplicates).
 | Asset | Mathcad ref. | Mathcrab plan | Status |
 |---|---|---|---|
 | Logo / wordmark | PTC + Mathcad logos, several sizes | Own mark + "Mathcrab" wordmark, SVG, mono and colour variants | ☐ |
-| Splash / loading screen | 720×450 PNG per locale (10×), version + copyright baked in; static, fades after 0.3 s | See [Splash concept](#splash-concept). Art done (`branding/splash/splash.png`); shown at startup over the first frames (`branding.rs`, `show_splash`) | ☑ |
-| About dialog art | `mathcad_about_*`, PTC logo | Splash art + runtime version/licence text (Help → About Mathcrab…) | ☑ |
+| Splash / loading screen | 720×450 PNG per locale (10×), version + copyright baked in; static, fades after 0.3 s | None: Mathcrab starts fast enough without one | — |
+| About dialog art | `mathcad_about_*`, PTC logo | App icon + runtime version/licence text (File → About Mathcrab…) | ☑ |
 | App-menu button | 3-state round "Prime" button | Not needed (egui menu bar) unless the shell design calls for it | — |
 
 ### Platform icons
@@ -72,23 +74,19 @@ which are just a placeholder sunburst or duplicates).
 
 ### UI icons
 
-All icons are **drawn for Mathcrab** (no third-party set) in
-`crates/mathcrab-app/assets/icons/<name>.svg`. Style rules, so new icons match:
+All icons are **drawn for Mathcrab** (no third-party set) as geometry in
+`crates/mathcrab-app/src/icons.rs`. Style rules, so new icons match:
 
-- 24×24 viewBox, content inside 2–22; 1.75 stroke, round caps and joins, no fills
-  except accents.
-- Base strokes use `currentColor` (the app substitutes the theme's text colour).
-- **One accent element per icon** in brand orange `#F26B1D`, via classes:
-  `.a` accent stroke, `.f` accent fill (small dots), `.t` 18 % orange tint for areas.
-  The accent marks the action or object (the plus on "new", the arrow on "save").
-- Drawn from geometry only, no `<text>`, so rendering never depends on fonts.
+- 16×16 grid, content inside 0.5–15.5; 1.25 stroke. Put straight strokes on `.5`
+  coordinates so they stay crisp at 100 % scale.
+- Base marks (`i(…)`) use the theme's icon ink.
+- **One accent element per icon** (`a(…)`) in brand coral. The accent marks the action
+  or object (the plus on "new", the guide on "align").
+- No text, so rendering never depends on fonts.
 - Must read at 16 px and look right on light and dark backgrounds.
 
-First batch (32): file-new, file-open, save, save-as, export-pdf, print, undo, redo,
-duplicate, delete, zoom-in/out, page-setup/add/remove/prev/next, math-region,
-text-region, define, evaluate, calculate, matrix, integral, sum, units, plot-xy, help,
-keyboard, preferences, history, theme. Status below is ◐ where that batch covers part of
-the group.
+The earlier 24×24 SVG drawings in `assets/icons/` and the splash artwork in
+`assets/branding/splash/` are kept as source art; the app no longer loads them.
 
 | Group | Mathcad ref. (concepts) | Source | Status |
 |---|---|---|---|
@@ -123,34 +121,16 @@ markers, docking-library hint images.
 | Item | Mathcrab plan | Status |
 |---|---|---|
 | Colour tokens | Named semantic palette (surface, text, accent, error/warning/ok, selection, region outline) for light + dark, applied through `egui::Visuals` instead of scattered `Color32` literals | ◐ (`Palette` gained chrome/accent, page-shadow and grid tokens; literals still live in `app.rs`) |
-| Accent colour | Brand orange `#F26B1D`; UI uses a darker `#B04408` (light) / lighter `#FF8C46` (dark) for text-level contrast | ☑ |
-| Shape & spacing | Rounded corners, consistent spacing scale, subtle shadows | ◐ (6 px widget, 8 px menu, 12 px window corners; splash shadow) |
+| Accent colour | Brand orange `#F26B1D`; UI uses a darker `#B04408` (light) / lighter `#FF8C46` (dark) for text, and coral `#D85A2A` / `#FF8A57` for icon accents | ☑ |
+| Shape & spacing | Rounded corners, consistent spacing scale, subtle shadows | ◐ (6 px widget, 8 px menu, 12 px window corners) |
 | Worksheet page | Paper colour/shadow in light and dark; dark-mode worksheet that still prints light | ◐ (light paper with soft shadow in both themes; layout grid tokens `grid_minor`/`grid_major`, never printed) |
-
-## Splash concept
-
-The name comes from Rust (Ferris the crab), so the splash leans into that.
-
-- **Look:** 3D render made in Blender: a stylised, toy-like Ferris-style crab (glossy shell,
-  crown spikes, eye stalks, raised claws) next to a chrome ∑ on a clean, modern orange background, with the written
-  "Mathcrab" logo. Orange is the brand accent and clearly different from Mathcad's
-  green/black.
-- **Pipeline:** `assets/branding/splash/splash.blend` (source) → Cycles render →
-  `splash.png` at 2× (1440×900) for HiDPI, shown at 720×450 logical.
-- **Runtime overlay:** version, copyright line and a thin progress/status line are drawn
-  by egui on top of a reserved calm area of the image (e.g. bottom strip).
-- **Models:** our own, CC0 (Poly Haven), or CC-BY with credit in the provenance table.
-  No models of unclear licence; no use of the official Ferris artwork beyond its CC0
-  terms.
-- **Dark mode:** the splash is the same in both themes; it's a self-contained image.
-- **Reduce motion:** static image, no fade (startup splash disappears without the 0.3 s fade).
 
 ## Proposed layout
 
 ```
 crates/mathcrab-app/assets/
   branding/   icon/ (mathcrab.svg + generated PNG/ICO/ICNS), splash/ (splash.blend, splash.png)
-  icons/      <name>.svg (one per concept, kebab-case)
+  icons/      <name>.svg (earlier drawings; the live set is src/icons.rs)
   fonts/      *.ttf / *.otf + LICENSE.txt
   LICENSES.md provenance table for third-party assets
 ```
@@ -164,7 +144,7 @@ script rather than hand-exported.
 |---|---|---|
 | Liberation Sans | liberationfonts | OFL-1.1 |
 | Splash crab, ∑, backdrop (`branding/splash/splash.blend`) | Modelled for Mathcrab (Ferris-inspired, not the official artwork) | Project licence (MIT OR Apache-2.0) |
-| UI icons (`assets/icons/*.svg`) | Drawn for Mathcrab | Project licence (MIT OR Apache-2.0) |
+| UI icons (`src/icons.rs`, `assets/icons/*.svg`) | Drawn for Mathcrab | Project licence (MIT OR Apache-2.0) |
 | Splash wordmark font: Inter Bold (packed in `splash.blend`) | rsms/inter | OFL-1.1 |
 | App icon (`branding/icon/mathcrab.svg`, drawn by `draw_icon.py`) | Drawn for Mathcrab | Project licence (MIT OR Apache-2.0) |
 | UI font: Inter Regular (`fonts/Inter-Regular.ttf`, static subset of Inter 4.1) | rsms/inter, licence in `fonts/Inter-OFL.txt` | OFL-1.1 |

@@ -32,7 +32,7 @@ shipped together in the first usable release, **v0.1.0**; see
 - [x] Math editing: linear text input with live typeset display, templates, undo/redo
 - [x] Text regions, pages, page setup, printing / PDF export
 - [x] Mathcad-style worksheet layout: grid page, borderless regions, inline results
-- [x] Own visual identity: logo, splash, app/file icons, UI icon set, theme (see [`assets.md`](assets.md))
+- [x] Own visual identity: logo, app/file icons, UI icon set, theme (see [`assets.md`](assets.md))
 - [x] Release workflow: tagged builds for Linux, Windows and macOS (see [`release.md`](release.md))
 
 ## 0.4 – Mathcad-grade UX & core parity (in progress / `WP-23` – `WP-44`)
