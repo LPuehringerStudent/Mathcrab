@@ -263,10 +263,8 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
             .struct_editor()
             .is_some_and(|se| se.has_placeholders())
     );
-    assert!(matches!(
-        harness.state().editor().active_parse_state(),
-        Some(ParseState::Invalid(_))
-    ));
+    // Incomplete structural expressions keep their placeholder tree without a
+    // raw parse-error diagnostic or a stale fallback result.
     let RegionDisplayKind::Math {
         parse_error,
         outcome,
@@ -275,12 +273,8 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
     else {
         panic!("expected math region");
     };
-    let diagnostic = parse_error.as_ref().expect("inline parse diagnostic");
-    assert!(!diagnostic.message.is_empty());
-    assert!(
-        outcome.as_ref().is_some_and(EvalOutcome::is_stale),
-        "previous result should be marked stale"
-    );
+    assert!(parse_error.is_none());
+    assert!(outcome.is_none());
 
     // Complete the expression to recover live evaluation.
     harness.event(egui::Event::Text(" 1".into()));

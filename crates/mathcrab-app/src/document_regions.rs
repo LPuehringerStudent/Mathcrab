@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use mathcrab_core::{BinOp, CompareOp, Expr, Statement, is_valid_identifier, lookup_unit_info};
+use mathcrab_core::{BinOp, Expr, Statement, is_valid_identifier, lookup_unit_info};
 use mathcrab_document::{
     Area, ControlRegion, ImageContent, ImageFormat, ImageSource, Position, Region, RegionKind,
     Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData, Worksheet,
@@ -78,10 +78,56 @@ pub const SOLVE_BLOCK_SECTION_HEADER_PT: f32 = 18.0;
 pub const SOLVE_BLOCK_PADDING_PT: f32 = 10.0;
 
 /// Minimum solve-block container width in points.
-pub const SOLVE_BLOCK_MIN_WIDTH_PT: f32 = 240.0;
+pub const SOLVE_BLOCK_MIN_WIDTH_PT: f32 = 300.0;
 
 /// Height of one solve-block equation line in points.
 pub const SOLVE_BLOCK_LINE_PT: f32 = 18.0;
+
+/// Width of the vertical label gutter for solve-block bands in points.
+pub const SOLVE_BLOCK_LABEL_WIDTH_PT: f32 = 24.0;
+
+/// Inner padding of one solve-block band in points.
+pub const SOLVE_BLOCK_BAND_PADDING_PT: f32 = 6.0;
+
+/// Vertical gap between child regions inside one solve-block band in points.
+pub const SOLVE_BLOCK_BAND_GAP_PT: f32 = 4.0;
+
+/// Minimum height of the Guess Values and Constraints bands in points.
+pub const SOLVE_BLOCK_BAND_MIN_HEIGHT_PT: f32 = 52.0;
+
+/// Minimum height of the Solver band in points.
+pub const SOLVE_BLOCK_SOLVER_MIN_HEIGHT_PT: f32 = 42.0;
+
+/// Visual geometry of one solve-block band (`Guess Values`, `Constraints`,
+/// `Solver`) in coordinates relative to the solve block's top-left corner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolveBlockBandVisual {
+    /// Band role.
+    pub role: SolveBlockRole,
+    /// Human-readable Prime 12 band label.
+    pub label: &'static str,
+    /// Full band rectangle in solve-block-local points.
+    pub rect: Rect,
+    /// Editable content rectangle in solve-block-local points.
+    pub content_rect: Rect,
+    /// Child region ids rendered inside this band.
+    pub child_ids: Vec<u64>,
+}
+
+/// Visual layout of a solve-block container and its child regions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolveBlockVisual {
+    /// Solve block region id.
+    pub id: u64,
+    /// Three bands in reference order (Guess, Constraints, Solver).
+    pub bands: Vec<SolveBlockBandVisual>,
+    /// Width of the vertical label gutter in points.
+    pub label_width: f32,
+    /// Child region offsets and sizes relative to the block top-left corner.
+    pub child_offsets: BTreeMap<u64, (Position, DisplaySize)>,
+    /// Total bounding size in points.
+    pub size: DisplaySize,
+}
 
 /// Visual placement of one top-level or nested region after container layout.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +184,8 @@ pub struct DocumentLayout {
     pub placements: BTreeMap<u64, RegionPlacement>,
     /// Visual metadata for each collapsible area.
     pub areas: BTreeMap<u64, AreaVisual>,
+    /// Visual band geometry for each solve block by region id.
+    pub solve_blocks: BTreeMap<u64, SolveBlockVisual>,
     /// Region ids disabled from calculation (including descendants).
     pub disabled: BTreeSet<u64>,
 }
@@ -186,6 +234,56 @@ impl DocumentLayout {
                     })
             })
             .map(|area| area.id)
+    }
+
+    /// Expanded area id whose editable body (below the header band) contains
+    /// a page-local point.
+    pub fn area_body_at(&self, page: usize, point: Position) -> Option<u64> {
+        self.areas
+            .values()
+            .find(|area| {
+                if area.page != page || area.collapsed {
+                    return false;
+                }
+                let local = crate::render_bridge::Point {
+                    x: point.x,
+                    y: point.y,
+                };
+                local.x >= area.pos.x
+                    && local.x <= area.pos.x + area.width
+                    && local.y >= area.pos.y + area.collapsed_height
+                    && local.y <= area.pos.y + area.height
+            })
+            .map(|area| area.id)
+    }
+
+    /// Solve-block visual metadata for a region id.
+    pub fn solve_block(&self, id: u64) -> Option<&SolveBlockVisual> {
+        self.solve_blocks.get(&id)
+    }
+
+    /// Solve block id and band role whose band contains a page-local point.
+    pub fn solve_block_band_at(
+        &self,
+        page: usize,
+        point: Position,
+    ) -> Option<(u64, SolveBlockRole)> {
+        for visual in self.solve_blocks.values() {
+            let Some(placement) = self.placements.get(&visual.id) else {
+                continue;
+            };
+            if placement.page != page || placement.hidden {
+                continue;
+            }
+            let local = crate::render_bridge::Point {
+                x: point.x - placement.pos.x,
+                y: point.y - placement.pos.y,
+            };
+            if let Some(band) = visual.bands.iter().find(|band| band.rect.contains(local)) {
+                return Some((visual.id, band.role));
+            }
+        }
+        None
     }
 }
 
@@ -392,6 +490,7 @@ pub fn compute_layout(
                         1,
                         &mut child_placements,
                         &mut layout.areas,
+                        &mut layout.solve_blocks,
                         page_index,
                         page_width,
                         margins,
@@ -453,7 +552,8 @@ pub fn compute_layout(
                     shift += visible_height - expanded_height;
                 }
                 RegionKind::SolveBlock(block) => {
-                    let bounds = solve_block_size(block, measured);
+                    let visual = solve_block_visual_layout(region.id, block, measured);
+                    let bounds = visual.size;
                     layout.placements.insert(
                         region.id,
                         RegionPlacement {
@@ -466,6 +566,24 @@ pub fn compute_layout(
                             depth: 0,
                         },
                     );
+                    for (child_id, (offset, size)) in &visual.child_offsets {
+                        layout.placements.insert(
+                            *child_id,
+                            RegionPlacement {
+                                id: *child_id,
+                                parent: Some(region.id),
+                                page: page_index,
+                                pos: Position {
+                                    x: visual_pos.x + offset.x,
+                                    y: visual_pos.y + offset.y,
+                                },
+                                bounds: *size,
+                                hidden: false,
+                                depth: 1,
+                            },
+                        );
+                    }
+                    layout.solve_blocks.insert(region.id, visual);
                 }
                 RegionKind::Image(content) => {
                     let bounds = worksheet
@@ -610,6 +728,7 @@ fn layout_area_children(
     depth: usize,
     placements: &mut Vec<RegionPlacement>,
     areas: &mut BTreeMap<u64, AreaVisual>,
+    solve_blocks: &mut BTreeMap<u64, SolveBlockVisual>,
     page: usize,
     page_width: f32,
     margins: Margins,
@@ -651,6 +770,7 @@ fn layout_area_children(
                     depth + 1,
                     &mut nested_placements,
                     areas,
+                    solve_blocks,
                     page,
                     page_width,
                     margins,
@@ -737,7 +857,8 @@ fn layout_area_children(
                 *max_bottom = max_bottom.max(local_pos.y + bounds.height);
             }
             RegionKind::SolveBlock(block) => {
-                let bounds = solve_block_size(block, measured);
+                let visual = solve_block_visual_layout(child.id, block, measured);
+                let bounds = visual.size;
                 placements.push(RegionPlacement {
                     id: child.id,
                     parent: Some(parent_id),
@@ -747,6 +868,21 @@ fn layout_area_children(
                     hidden,
                     depth,
                 });
+                for (child_id, (offset, size)) in &visual.child_offsets {
+                    placements.push(RegionPlacement {
+                        id: *child_id,
+                        parent: Some(child.id),
+                        page,
+                        pos: Position {
+                            x: visual_pos.x + offset.x,
+                            y: visual_pos.y + offset.y,
+                        },
+                        bounds: *size,
+                        hidden,
+                        depth: depth + 1,
+                    });
+                }
+                solve_blocks.insert(child.id, visual);
                 *max_bottom = max_bottom.max(local_pos.y + bounds.height);
             }
             RegionKind::PageBreak => {
@@ -894,37 +1030,124 @@ pub fn table_size(table: &TableData) -> DisplaySize {
     }
 }
 
+/// Compute the three-band visual layout of a solve block and its child
+/// region offsets relative to the block's top-left corner.
+pub fn solve_block_visual_layout(
+    id: u64,
+    block: &SolveBlock,
+    measured: &BTreeMap<u64, DisplaySize>,
+) -> SolveBlockVisual {
+    const ROLES: [SolveBlockRole; 3] = [
+        SolveBlockRole::Guess,
+        SolveBlockRole::Constraint,
+        SolveBlockRole::Solver,
+    ];
+    let child_size = |child_id: u64| -> DisplaySize {
+        measured.get(&child_id).copied().unwrap_or(DisplaySize {
+            width: 120.0,
+            height: 24.0,
+        })
+    };
+
+    let mut role_children: Vec<Vec<&Region>> = Vec::with_capacity(3);
+    for role in ROLES {
+        let mut children: Vec<&Region> = block
+            .children
+            .iter()
+            .filter(|child| child.role == role)
+            .map(|child| &child.region)
+            .collect();
+        children.sort_by(|a, b| {
+            a.pos
+                .y
+                .total_cmp(&b.pos.y)
+                .then(a.pos.x.total_cmp(&b.pos.x))
+                .then(a.id.cmp(&b.id))
+        });
+        role_children.push(children);
+    }
+
+    let mut content_width = 170.0_f32;
+    for children in &role_children {
+        for child in children {
+            content_width = content_width.max(child_size(child.id).width);
+        }
+    }
+    let label_width = SOLVE_BLOCK_LABEL_WIDTH_PT;
+    let total_width = SOLVE_BLOCK_MIN_WIDTH_PT
+        .max(label_width + 2.0 * SOLVE_BLOCK_BAND_PADDING_PT + content_width + 12.0);
+
+    let mut bands = Vec::with_capacity(3);
+    let mut child_offsets = BTreeMap::new();
+    let mut cursor_y = 0.0_f32;
+    for (role, children) in ROLES.into_iter().zip(role_children.iter()) {
+        let label = crate::solve_block_ui::role_label(role);
+        let label_height = crate::render_bridge::text_width_estimate(label, 8.5) + 12.0;
+        let mut children_height = 0.0_f32;
+        for (index, child) in children.iter().enumerate() {
+            if index > 0 {
+                children_height += SOLVE_BLOCK_BAND_GAP_PT;
+            }
+            children_height += child_size(child.id).height.max(12.0);
+        }
+        let min_height = if role == SolveBlockRole::Solver {
+            SOLVE_BLOCK_SOLVER_MIN_HEIGHT_PT
+        } else {
+            SOLVE_BLOCK_BAND_MIN_HEIGHT_PT
+        };
+        let band_height = min_height
+            .max(label_height)
+            .max(children_height + 2.0 * SOLVE_BLOCK_BAND_PADDING_PT);
+        let rect = Rect::new(0.0, cursor_y, total_width, band_height);
+        let content_rect = Rect::new(
+            label_width + SOLVE_BLOCK_BAND_PADDING_PT,
+            cursor_y + SOLVE_BLOCK_BAND_PADDING_PT,
+            (total_width - label_width - 2.0 * SOLVE_BLOCK_BAND_PADDING_PT).max(20.0),
+            (band_height - 2.0 * SOLVE_BLOCK_BAND_PADDING_PT).max(12.0),
+        );
+        let mut flow_y = content_rect.y;
+        let mut child_ids = Vec::with_capacity(children.len());
+        for child in children {
+            let size = child_size(child.id);
+            child_ids.push(child.id);
+            child_offsets.insert(
+                child.id,
+                (
+                    Position {
+                        x: content_rect.x,
+                        y: flow_y,
+                    },
+                    size,
+                ),
+            );
+            flow_y += size.height.max(12.0) + SOLVE_BLOCK_BAND_GAP_PT;
+        }
+        bands.push(SolveBlockBandVisual {
+            role,
+            label,
+            rect,
+            content_rect,
+            child_ids,
+        });
+        cursor_y += band_height;
+    }
+    let size = DisplaySize {
+        width: total_width,
+        height: cursor_y
+            .max(SOLVE_BLOCK_SOLVER_MIN_HEIGHT_PT + 2.0 * SOLVE_BLOCK_BAND_MIN_HEIGHT_PT),
+    };
+    SolveBlockVisual {
+        id,
+        bands,
+        label_width,
+        child_offsets,
+        size,
+    }
+}
+
 /// Visual size of a solve-block container.
 pub fn solve_block_size(block: &SolveBlock, measured: &BTreeMap<u64, DisplaySize>) -> DisplaySize {
-    let sections = collect_sections(block);
-    let mut width = SOLVE_BLOCK_MIN_WIDTH_PT;
-    let mut height = SOLVE_BLOCK_PADDING_PT * 2.0;
-    let mut add_section = |label: &str, lines: &[String]| {
-        if lines.is_empty() {
-            return;
-        }
-        height += SOLVE_BLOCK_SECTION_HEADER_PT;
-        width = width.max(crate::render_bridge::text_width_estimate(label, 10.0) + 40.0);
-        for line in lines {
-            height += SOLVE_BLOCK_LINE_PT;
-            let estimated = crate::render_bridge::text_width_estimate(line, 11.0) + 90.0;
-            width = width.max(estimated);
-        }
-    };
-    add_section("Guess Values", &sections.guesses);
-    add_section("Constraints", &sections.constraints);
-    if let Some(solver) = &sections.solver {
-        add_section("Solver", std::slice::from_ref(solver));
-    }
-    for child in &block.children {
-        if let Some(size) = measured.get(&child.region.id) {
-            width = width.max(size.width + 40.0);
-        }
-    }
-    DisplaySize {
-        width,
-        height: height.max(72.0),
-    }
+    solve_block_visual_layout(0, block, measured).size
 }
 
 /// Build display records for all non-math/text document regions.
@@ -1121,15 +1344,132 @@ pub fn append_area_child(
         result_format: None,
     };
     area.children.push(child);
+    recompute_area_height(area);
+    // Keep evaluation/reading order consistent by storing children in the
+    // area model; `Worksheet::evaluation_order` sorts children by geometry.
+    Some(child_id)
+}
+
+fn recompute_area_height(area: &mut Area) {
     let bottom = area
         .children
         .iter()
         .map(|child| child.pos.y + 28.0)
         .fold(AREA_HEADER_HEIGHT_PT, f32::max);
-    area.height = area.height.max((bottom + AREA_CONTENT_PADDING_PT).ceil());
-    // Keep evaluation/reading order consistent by storing children in the
-    // area model; `Worksheet::evaluation_order` sorts children by geometry.
-    Some(child_id)
+    area.height = (bottom + AREA_CONTENT_PADDING_PT)
+        .ceil()
+        .max(AREA_HEADER_HEIGHT_PT + AREA_CONTENT_PADDING_PT);
+}
+
+/// Move an existing top-level region into an area at `local_pos`, preserving
+/// the region id and editor association.
+pub fn adopt_region_into_area(
+    worksheet: &mut Worksheet,
+    area_id: u64,
+    region_id: u64,
+    local_pos: Position,
+) -> bool {
+    let is_area = worksheet
+        .region(area_id)
+        .is_some_and(|region| matches!(region.kind, RegionKind::Area(_)));
+    if !is_area || worksheet.region(region_id).is_none() {
+        return false;
+    }
+    let Some(mut child) = worksheet.remove_region(region_id) else {
+        return false;
+    };
+    child.pos = Position {
+        x: local_pos.x.max(0.0),
+        y: local_pos.y.max(0.0),
+    };
+    let Some(area_region) = worksheet.region_mut(area_id) else {
+        return false;
+    };
+    let RegionKind::Area(area) = &mut area_region.kind else {
+        return false;
+    };
+    area.children.push(child);
+    recompute_area_height(area);
+    true
+}
+
+/// Update a nested area child's area-local position.
+pub fn set_area_child_position(
+    worksheet: &mut Worksheet,
+    child_id: u64,
+    local_pos: Position,
+) -> bool {
+    if !local_pos.x.is_finite() || !local_pos.y.is_finite() {
+        return false;
+    }
+    let Some(region) = find_region_mut(worksheet, child_id) else {
+        return false;
+    };
+    let clamped = Position {
+        x: local_pos.x.max(0.0),
+        y: local_pos.y.max(0.0),
+    };
+    if region.pos == clamped {
+        return false;
+    }
+    region.pos = clamped;
+    if let Some(area_id) = parent_area_of(worksheet, child_id)
+        && let Some(area_region) = worksheet.region_mut(area_id)
+        && let RegionKind::Area(area) = &mut area_region.kind
+    {
+        recompute_area_height(area);
+    }
+    true
+}
+
+/// Detach an area child back to a top-level region on `page` at `pos`,
+/// returning the new top-level region id.
+pub fn detach_area_child(
+    worksheet: &mut Worksheet,
+    child_id: u64,
+    page: usize,
+    pos: Position,
+    size: Option<Size>,
+) -> Option<u64> {
+    if page >= worksheet.pages.len() {
+        return None;
+    }
+    let parent_area = parent_area_of(worksheet, child_id);
+    let child = remove_region_anywhere(worksheet, child_id)?;
+    if let Some(area_id) = parent_area
+        && let Some(area_region) = worksheet.region_mut(area_id)
+        && let RegionKind::Area(area) = &mut area_region.kind
+    {
+        recompute_area_height(area);
+    }
+    let page_info = worksheet.pages[page];
+    let clamped = Position {
+        x: if pos.x.is_finite() {
+            pos.x.clamp(0.0, page_info.width)
+        } else {
+            0.0
+        },
+        y: if pos.y.is_finite() {
+            pos.y.clamp(0.0, page_info.height)
+        } else {
+            0.0
+        },
+    };
+    let new_id = worksheet.add(clamped, child.kind);
+    if let Some(region) = worksheet.region_mut(new_id) {
+        region.disable_calc = child.disable_calc;
+        region.show_border = child.show_border;
+        region.optimize = child.optimize;
+        region.display_unit = child.display_unit;
+        region.result_format = child.result_format;
+    }
+    if page > 0 {
+        worksheet.set_region_page(new_id, page);
+    }
+    if let Some(size) = size {
+        worksheet.set_region_size(new_id, Some(size));
+    }
+    Some(new_id)
 }
 
 /// Toggle an area's collapsed flag, returning the new state.
@@ -1303,11 +1643,28 @@ pub fn insert_input_table(worksheet: &mut Worksheet, page: usize, pos: Position)
     Some(id)
 }
 
-/// Insert a default solve block (`x := 2`, `x² = 4`, `Find(x)`).
+/// Insert a clean, empty three-band Solve Block container.
+///
+/// The container starts with no hardcoded demo equations; each band
+/// (`Guess Values`, `Constraints`, `Solver`) accepts ordinary editable math
+/// regions created by clicking/typing in the band.
 pub fn insert_solve_block(worksheet: &mut Worksheet, page: usize, pos: Position) -> Option<u64> {
     if page >= worksheet.pages.len() {
         return None;
     }
+    let page_info = worksheet.pages[page];
+    let pos = Position {
+        x: if pos.x.is_finite() {
+            pos.x.clamp(0.0, page_info.width)
+        } else {
+            0.0
+        },
+        y: if pos.y.is_finite() {
+            pos.y.clamp(0.0, page_info.height)
+        } else {
+            0.0
+        },
+    };
     let block = default_solve_block(worksheet);
     let id = worksheet.add(pos, RegionKind::SolveBlock(block));
     if page > 0 {
@@ -1316,60 +1673,113 @@ pub fn insert_solve_block(worksheet: &mut Worksheet, page: usize, pos: Position)
     Some(id)
 }
 
-/// Build a default three-section solve block allocating nested region ids.
-pub fn default_solve_block(worksheet: &mut Worksheet) -> SolveBlock {
-    let guess_id = worksheet.allocate_region_id().unwrap_or(0);
-    let constraint_id = worksheet.allocate_region_id().unwrap_or(1);
-    let solver_id = worksheet.allocate_region_id().unwrap_or(2);
-    let child = |id: u64, role: SolveBlockRole, y: f32, statement: Statement| SolveBlockChild {
+/// Build an empty three-section solve block.
+pub fn default_solve_block(_worksheet: &mut Worksheet) -> SolveBlock {
+    SolveBlock {
+        children: Vec::new(),
+    }
+}
+
+/// Append a new child math region to a solve block band, preserving insertion
+/// order and allocating a fresh worksheet region id.
+pub fn append_solve_block_child(
+    worksheet: &mut Worksheet,
+    block_id: u64,
+    role: SolveBlockRole,
+    kind: RegionKind,
+) -> Option<u64> {
+    let child_id = worksheet.allocate_region_id()?;
+    let region = find_region_mut(worksheet, block_id)?;
+    let RegionKind::SolveBlock(block) = &mut region.kind else {
+        return None;
+    };
+    if block.children.len() >= 1024 {
+        return None;
+    }
+    let next_y = block
+        .children
+        .iter()
+        .filter(|child| child.role == role)
+        .map(|child| child.region.pos.y + 28.0)
+        .fold(0.0_f32, f32::max);
+    block.children.push(SolveBlockChild {
         role,
         region: Region {
-            id,
-            pos: Position { x: 8.0, y },
-            kind: RegionKind::Math(statement),
+            id: child_id,
+            pos: Position { x: 0.0, y: next_y },
+            kind,
             disable_calc: false,
             show_border: false,
             optimize: false,
             display_unit: None,
             result_format: None,
         },
-    };
-    SolveBlock {
-        children: vec![
-            child(
-                guess_id,
-                SolveBlockRole::Guess,
-                0.0,
-                Statement::Define {
-                    name: "x".into(),
-                    expr: Expr::Number(2.0),
-                },
-            ),
-            child(
-                constraint_id,
-                SolveBlockRole::Constraint,
-                20.0,
-                Statement::Evaluate(Expr::Compare {
-                    op: CompareOp::Eq,
-                    lhs: Box::new(Expr::Binary {
-                        op: BinOp::Pow,
-                        lhs: Box::new(Expr::Ident("x".into())),
-                        rhs: Box::new(Expr::Number(2.0)),
-                    }),
-                    rhs: Box::new(Expr::Number(4.0)),
-                }),
-            ),
-            child(
-                solver_id,
-                SolveBlockRole::Solver,
-                40.0,
-                Statement::Evaluate(Expr::Call {
-                    name: "Find".into(),
-                    args: vec![Expr::Ident("x".into())],
-                }),
-            ),
-        ],
+    });
+    Some(child_id)
+}
+
+/// Return the solve block id and band role containing `region_id`.
+pub fn solve_block_role_of(worksheet: &Worksheet, region_id: u64) -> Option<(u64, SolveBlockRole)> {
+    fn search(regions: &[Region], region_id: u64) -> Option<(u64, SolveBlockRole)> {
+        for region in regions {
+            match &region.kind {
+                RegionKind::Area(area) => {
+                    if let Some(found) = search(&area.children, region_id) {
+                        return Some(found);
+                    }
+                }
+                RegionKind::SolveBlock(block) => {
+                    for child in &block.children {
+                        if child.region.id == region_id {
+                            return Some((region.id, child.role));
+                        }
+                        if let Some(found) = search(std::slice::from_ref(&child.region), region_id)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
+    search(worksheet.regions(), region_id)
+}
+
+/// Direct parent collapsible area of `region_id`, if any.
+pub fn parent_area_of(worksheet: &Worksheet, region_id: u64) -> Option<u64> {
+    fn search(regions: &[Region], region_id: u64, current_area: Option<u64>) -> Option<u64> {
+        for region in regions {
+            if region.id == region_id {
+                return current_area;
+            }
+            match &region.kind {
+                RegionKind::Area(area) => {
+                    if let Some(found) = search(&area.children, region_id, Some(region.id)) {
+                        return Some(found);
+                    }
+                }
+                RegionKind::SolveBlock(block) => {
+                    for child in &block.children {
+                        if let Some(found) =
+                            search(std::slice::from_ref(&child.region), region_id, current_area)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    search(worksheet.regions(), region_id, None)
+}
+
+/// True when `region_id` is a direct child of a solve block.
+pub fn is_solve_block_child(worksheet: &Worksheet, region_id: u64) -> bool {
+    solve_block_role_of(worksheet, region_id).is_some()
 }
 
 /// Resize an image region, preserving aspect ratio when its content requests
@@ -2243,20 +2653,117 @@ mod tests {
     }
 
     #[test]
-    fn solve_block_insertion_and_layout_use_three_sections() {
+    fn solve_block_insertion_and_layout_use_three_editable_bands() {
         let mut ws = sample_sheet();
         let id = insert_solve_block(&mut ws, 0, Position { x: 72.0, y: 400.0 }).unwrap();
         let RegionKind::SolveBlock(block) = &ws.region(id).unwrap().kind else {
             panic!("solve block");
         };
+        assert!(
+            block.children.is_empty(),
+            "a new solve block must not contain a hardcoded demo"
+        );
+        let layout = compute_layout(&ws, &BTreeMap::new(), Margins::uniform(72.0));
+        let placement = layout.placement(id).unwrap();
+        assert!(placement.bounds.width >= SOLVE_BLOCK_MIN_WIDTH_PT);
+        assert!(placement.bounds.height >= 120.0);
+        let visual = layout.solve_block(id).unwrap();
+        assert_eq!(visual.bands.len(), 3);
+        assert_eq!(visual.bands[0].role, SolveBlockRole::Guess);
+        assert_eq!(visual.bands[1].role, SolveBlockRole::Constraint);
+        assert_eq!(visual.bands[2].role, SolveBlockRole::Solver);
+        assert_eq!(visual.bands[0].label, "Guess Values");
+        assert_eq!(visual.bands[1].label, "Constraints");
+        assert_eq!(visual.bands[2].label, "Solver");
+
+        let guess = append_solve_block_child(
+            &mut ws,
+            id,
+            SolveBlockRole::Guess,
+            RegionKind::Math(Statement::Define {
+                name: "x".into(),
+                expr: Expr::Number(2.0),
+            }),
+        )
+        .unwrap();
+        let constraint = append_solve_block_child(
+            &mut ws,
+            id,
+            SolveBlockRole::Constraint,
+            RegionKind::Math(Statement::Evaluate(Expr::Compare {
+                op: mathcrab_core::CompareOp::Eq,
+                lhs: Box::new(Expr::Binary {
+                    op: BinOp::Pow,
+                    lhs: Box::new(Expr::Ident("x".into())),
+                    rhs: Box::new(Expr::Number(2.0)),
+                }),
+                rhs: Box::new(Expr::Number(4.0)),
+            })),
+        )
+        .unwrap();
+        let solver = append_solve_block_child(
+            &mut ws,
+            id,
+            SolveBlockRole::Solver,
+            RegionKind::Math(Statement::Evaluate(Expr::Call {
+                name: "Find".into(),
+                args: vec![Expr::Ident("x".into())],
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            solve_block_role_of(&ws, guess),
+            Some((id, SolveBlockRole::Guess))
+        );
+        assert_eq!(
+            solve_block_role_of(&ws, constraint),
+            Some((id, SolveBlockRole::Constraint))
+        );
+        assert_eq!(
+            solve_block_role_of(&ws, solver),
+            Some((id, SolveBlockRole::Solver))
+        );
+        let measured = BTreeMap::from([
+            (
+                guess,
+                DisplaySize {
+                    width: 90.0,
+                    height: 24.0,
+                },
+            ),
+            (
+                constraint,
+                DisplaySize {
+                    width: 110.0,
+                    height: 24.0,
+                },
+            ),
+            (
+                solver,
+                DisplaySize {
+                    width: 80.0,
+                    height: 24.0,
+                },
+            ),
+        ]);
+        let layout = compute_layout(&ws, &measured, Margins::uniform(72.0));
+        let visual = layout.solve_block(id).unwrap();
+        assert_eq!(visual.child_offsets.len(), 3);
+        for child in [guess, constraint, solver] {
+            assert_eq!(
+                layout.placement(child).unwrap().parent,
+                Some(id),
+                "solve child must be laid out inside its block"
+            );
+        }
+        let block = match &ws.region(id).unwrap().kind {
+            RegionKind::SolveBlock(block) => block,
+            _ => panic!("solve block"),
+        };
         let sections = collect_sections(block);
         assert_eq!(sections.guesses.len(), 1);
         assert_eq!(sections.constraints.len(), 1);
         assert!(sections.solver.is_some());
-        let layout = compute_layout(&ws, &BTreeMap::new(), Margins::uniform(72.0));
-        let placement = layout.placement(id).unwrap();
-        assert!(placement.bounds.width >= SOLVE_BLOCK_MIN_WIDTH_PT);
-        assert!(placement.bounds.height >= 72.0);
     }
 
     #[test]
