@@ -5,6 +5,7 @@
 //! interaction math share this single model.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use mathcrab_core::FormatOptions;
 use mathcrab_document::Worksheet;
@@ -13,6 +14,7 @@ use crate::document_regions::{DocumentLayout, DocumentRegionDisplay};
 use crate::domain::{
     PageLayout, RegionDisplay, default_format_options, page_layouts_for_mode, worksheet_displays,
     worksheet_displays_with_editor, worksheet_displays_with_engine_config,
+    worksheet_displays_with_engine_config_and_base,
 };
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use crate::recalc::{IncrementalEngine, RegionState};
@@ -149,6 +151,32 @@ impl WorksheetView {
             display_units,
             margins,
             evaluate,
+        );
+        Self::from_displays(worksheet, displays)
+    }
+
+    /// Build a display model from a persistent incremental engine with an
+    /// explicit worksheet folder for include resolution and sandboxed I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_worksheet_with_engine_config_and_base(
+        worksheet: &Worksheet,
+        editor: &EditorSession,
+        engine: &mut IncrementalEngine,
+        opts: &FormatOptions,
+        display_units: &HashMap<u64, String>,
+        margins: Margins,
+        evaluate: bool,
+        base_dir: Option<&Path>,
+    ) -> Self {
+        let displays = worksheet_displays_with_engine_config_and_base(
+            worksheet,
+            editor,
+            engine,
+            opts,
+            display_units,
+            margins,
+            evaluate,
+            base_dir,
         );
         Self::from_displays(worksheet, displays)
     }

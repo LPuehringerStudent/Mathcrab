@@ -22,19 +22,21 @@ use mathcrab_render::{
 use crate::calculation::{
     UnitSystemSetting, environment_for_settings, format_result_for_unit_system,
 };
+use crate::controls::{control_definition, io_policy_for_base_dir};
 use crate::dependency::RegionId;
 use crate::document_regions::{
-    DocumentLayout, DocumentRegionDisplay, build_document_region_displays, compute_layout,
-    disabled_region_ids, solve_block_child_ids, table_column_statements,
+    DocumentLayout, DocumentRegionDisplay, build_document_region_displays_with_statuses,
+    compute_layout, disabled_region_ids, solve_block_child_ids, table_column_statements,
 };
 use crate::formatting::{
     FormattedMatrix, combine_with_result, effective_result_format,
     format_value_in_unit_with_result_format, format_value_with_result_format,
     region_has_custom_format, result_format_from_legacy_options, symbolic_result_expr,
 };
+use crate::include_sheets::{self, IncludeStatus};
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use crate::plot_ui::{
-    PlotRenderData, default_plot_size, environment_for_region, evaluate_plot_region,
+    PlotRenderData, default_plot_size, environment_for_region_with_base, evaluate_plot_region,
     plot_region_expressions,
 };
 use crate::recalc::{
@@ -1017,6 +1019,20 @@ fn effective_statement(region: &Region, editor: Option<&EditorSession>) -> Optio
 /// at its exact paragraph/inline position. Skips disabled regions/subtrees and
 /// solve-block children (evaluated separately by [`crate::solve_block_ui`]).
 pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Vec<RegionSpec> {
+    region_specs_with_base(worksheet, editor, None)
+}
+
+/// Build normalized engine specs from a worksheet in evaluation order with an
+/// explicit worksheet folder for include resolution.
+///
+/// Enabled Include Worksheet regions expand into synthetic definition specs at
+/// the include's point in reading order (recursively, with cycle detection),
+/// and interactive input controls emit their variable-binding definitions.
+pub fn region_specs_with_base(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+    base_dir: Option<&Path>,
+) -> Vec<RegionSpec> {
     let disabled = disabled_region_ids(worksheet);
     let solve_children = solve_block_child_ids(worksheet);
     let evaluation_order = worksheet.evaluation_order();
@@ -1103,6 +1119,32 @@ pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Ve
                     table.clone(),
                 ));
             }
+            RegionKind::Control(control) => {
+                used_ids.insert(region.id);
+                match control_definition(control) {
+                    Ok((source, statement)) => {
+                        specs.push(RegionSpec::math(region.id, source, statement));
+                    }
+                    Err(error) => {
+                        specs.push(RegionSpec::invalid_math(
+                            region.id,
+                            format!("{} := <invalid: {error}>", control.variable),
+                            None,
+                        ));
+                    }
+                }
+            }
+            RegionKind::Include(include) => {
+                let resolution = include_sheets::resolve_include(
+                    base_dir,
+                    &include.path,
+                    disabled.contains(&region.id),
+                );
+                for (source, statement) in resolution.definitions {
+                    let synthetic_id = unique_spec_id(&mut used_ids, &mut next_synthetic);
+                    specs.push(RegionSpec::math(synthetic_id, source, statement));
+                }
+            }
             _ => {}
         }
     }
@@ -1161,10 +1203,12 @@ fn evaluate_solve_blocks(
     worksheet: &Worksheet,
     editor: Option<&EditorSession>,
     opts: &FormatOptions,
+    base_dir: Option<&Path>,
 ) -> BTreeMap<u64, Result<SolveBlockEvaluation, String>> {
     let disabled = disabled_region_ids(worksheet);
     let solve_children = solve_block_child_ids(worksheet);
     let mut env = environment_for_settings(&worksheet.calculation);
+    env.set_io_policy(io_policy_for_base_dir(base_dir));
     let mut results = BTreeMap::new();
     for region in worksheet.evaluation_order() {
         if disabled.contains(&region.id) || solve_children.contains(&region.id) {
@@ -1178,6 +1222,21 @@ fn evaluate_solve_blocks(
             }
             RegionKind::Table(table) => {
                 for statement in table_column_statements(table) {
+                    let _ = env.exec(&statement);
+                }
+            }
+            RegionKind::Control(control) => {
+                if let Ok((_, statement)) = control_definition(control) {
+                    let _ = env.exec(&statement);
+                }
+            }
+            RegionKind::Include(include) => {
+                let resolution = include_sheets::resolve_include(
+                    base_dir,
+                    &include.path,
+                    disabled.contains(&region.id),
+                );
+                for (_, statement) in resolution.definitions {
                     let _ = env.exec(&statement);
                 }
             }
@@ -1218,6 +1277,7 @@ fn build_region_display(
     unit_system: UnitSystemSetting,
     disabled: &BTreeSet<u64>,
     style: &LayoutStyle,
+    base_dir: Option<&Path>,
 ) -> Option<(RegionDisplay, Size)> {
     let is_disabled = disabled.contains(&region.id);
     match &region.kind {
@@ -1405,7 +1465,13 @@ fn build_region_display(
                 let height = finite_positive(size.height);
                 if height > 0.0 { height } else { default_height }
             });
-            let env = environment_for_region(worksheet, region.id, evaluations, editor);
+            let env = environment_for_region_with_base(
+                worksheet,
+                region.id,
+                evaluations,
+                editor,
+                base_dir,
+            );
             let render = evaluate_plot_region(plot, &env, content_width, content_height);
             let bounds = Size {
                 width: (content_width + 2.0 * REGION_PADDING).max(24.0),
@@ -1516,6 +1582,29 @@ pub fn build_worksheet_displays_with_margins(
     display_units: &HashMap<u64, String>,
     margins: Margins,
 ) -> WorksheetDisplays {
+    build_worksheet_displays_with_margins_and_base(
+        worksheet,
+        editor,
+        evaluations,
+        opts,
+        display_units,
+        margins,
+        None,
+    )
+}
+
+/// Build complete display models with explicit page margins and a worksheet
+/// folder for include status resolution.
+#[allow(clippy::too_many_arguments)]
+pub fn build_worksheet_displays_with_margins_and_base(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+    margins: Margins,
+    base_dir: Option<&Path>,
+) -> WorksheetDisplays {
     let style = layout_style();
     let disabled = disabled_region_ids(worksheet);
     let unit_system = UnitSystemSetting::from_worksheet(worksheet);
@@ -1533,6 +1622,7 @@ pub fn build_worksheet_displays_with_margins(
             unit_system,
             &disabled,
             &style,
+            base_dir,
         ) {
             measured.insert(region.id, bounds);
             base_displays.push(display);
@@ -1563,12 +1653,14 @@ pub fn build_worksheet_displays_with_margins(
             error_ids.insert(display.id);
         }
     }
-    let solve_results = evaluate_solve_blocks(worksheet, editor, opts);
+    let solve_results = evaluate_solve_blocks(worksheet, editor, opts, base_dir);
     for (id, result) in &solve_results {
         if result.is_err() {
             error_ids.insert(*id);
         }
     }
+    let include_statuses: BTreeMap<u64, IncludeStatus> =
+        include_sheets::include_statuses(worksheet, base_dir);
     let mut regions = Vec::with_capacity(base_displays.len());
     for mut display in base_displays {
         if let Some(placement) = layout.placement(display.id) {
@@ -1580,8 +1672,13 @@ pub fn build_worksheet_displays_with_margins(
         }
         regions.push(display);
     }
-    let document_regions =
-        build_document_region_displays(worksheet, &layout, &solve_results, &error_ids);
+    let document_regions = build_document_region_displays_with_statuses(
+        worksheet,
+        &layout,
+        &solve_results,
+        &error_ids,
+        &include_statuses,
+    );
     WorksheetDisplays {
         regions,
         document_regions,
@@ -1662,21 +1759,48 @@ pub fn evaluate_worksheet_with_engine_config(
     margins: Margins,
     evaluate: bool,
 ) -> WorksheetDisplays {
+    evaluate_worksheet_with_engine_config_and_base(
+        worksheet,
+        editor,
+        engine,
+        opts,
+        display_units,
+        margins,
+        evaluate,
+        None,
+    )
+}
+
+/// Build full worksheet displays using a persistent incremental engine, an
+/// explicit worksheet folder for includes/IO, and optional deferred evaluation.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_worksheet_with_engine_config_and_base(
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+    engine: &mut IncrementalEngine,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+    margins: Margins,
+    evaluate: bool,
+    base_dir: Option<&Path>,
+) -> WorksheetDisplays {
     engine.set_calculation_settings(worksheet.calculation);
-    let specs = region_specs(worksheet, Some(editor));
+    engine.set_io_policy(io_policy_for_base_dir(base_dir));
+    let specs = region_specs_with_base(worksheet, Some(editor), base_dir);
     if evaluate {
         engine.sync(&specs);
     } else {
         engine.prepare_snapshot(&specs);
     }
     let evaluations = engine.evaluations_snapshot();
-    build_worksheet_displays_with_margins(
+    build_worksheet_displays_with_margins_and_base(
         worksheet,
         Some(editor),
         &evaluations,
         opts,
         display_units,
         margins,
+        base_dir,
     )
 }
 
@@ -1796,7 +1920,7 @@ pub fn worksheet_displays_with_engine_config(
     margins: Margins,
     evaluate: bool,
 ) -> WorksheetDisplays {
-    evaluate_worksheet_with_engine_config(
+    worksheet_displays_with_engine_config_and_base(
         worksheet,
         editor,
         engine,
@@ -1804,6 +1928,32 @@ pub fn worksheet_displays_with_engine_config(
         display_units,
         margins,
         evaluate,
+        None,
+    )
+}
+
+/// Build complete display models from a persistent engine with an explicit
+/// worksheet folder for include resolution and sandboxed file I/O.
+#[allow(clippy::too_many_arguments)]
+pub fn worksheet_displays_with_engine_config_and_base(
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+    engine: &mut IncrementalEngine,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+    margins: Margins,
+    evaluate: bool,
+    base_dir: Option<&Path>,
+) -> WorksheetDisplays {
+    evaluate_worksheet_with_engine_config_and_base(
+        worksheet,
+        editor,
+        engine,
+        opts,
+        display_units,
+        margins,
+        evaluate,
+        base_dir,
     )
 }
 

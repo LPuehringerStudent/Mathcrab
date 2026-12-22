@@ -2207,7 +2207,7 @@ fn draw_document_region(
             }
         }
         DocumentRegionKind::PageBreak => {}
-        DocumentRegionKind::Include { path } => {
+        DocumentRegionKind::Include { path, status } => {
             fill_rect_with(surface, Rect::new(x, y, width, height), 248);
             stroke_rect_with(surface, Rect::new(x, y, width, height), 0.5);
             draw_text_line(
@@ -2216,7 +2216,30 @@ fn draw_document_region(
                 budget,
                 x + 4.0,
                 y + height * 0.7,
-                &format!("Included worksheet: {path}"),
+                &format!("Included worksheet: {path} — {}", status.summary()),
+                8.0,
+                false,
+            )?;
+        }
+        DocumentRegionKind::Control { control, error } => {
+            fill_rect_with(surface, Rect::new(x, y, width, height), 250);
+            stroke_rect_with(surface, Rect::new(x, y, width, height), 0.5);
+            let text = match error {
+                Some(error) => format!("{}: {error}", control.label),
+                None => format!(
+                    "{} ({}): {}",
+                    control.label,
+                    control.variable,
+                    control.value_readout()
+                ),
+            };
+            draw_text_line(
+                surface,
+                fonts,
+                budget,
+                x + 4.0,
+                y + (height * 0.5 + 3.0).min(height - 2.0),
+                &text,
                 8.5,
                 false,
             )?;
@@ -2442,7 +2465,18 @@ pub fn export_pdf_with_presentation(
                     }
                 }
             }
-            DocumentRegionKind::Include { path } => add_text(path.len())?,
+            DocumentRegionKind::Include { path, status } => {
+                add_text(path.len())?;
+                add_text(status.summary().len())?;
+            }
+            DocumentRegionKind::Control { control, error } => {
+                add_text(control.label.len())?;
+                add_text(control.variable.len())?;
+                add_text(control.value_readout().len())?;
+                if let Some(error) = error {
+                    add_text(error.len())?;
+                }
+            }
             DocumentRegionKind::Area { .. }
             | DocumentRegionKind::Image { .. }
             | DocumentRegionKind::PageBreak => {}
