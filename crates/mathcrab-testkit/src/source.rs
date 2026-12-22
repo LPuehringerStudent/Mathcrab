@@ -184,6 +184,9 @@ pub fn statement_to_source(statement: &Statement) -> String {
             format!("{name}({}) := {}", params.join(", "), expr_to_source(body))
         }
         Statement::Evaluate(expr) => expr_to_source(expr),
+        Statement::GlobalDefine { .. } | Statement::SymbolicEval { .. } => {
+            mathcrab_render::to_text(statement)
+        }
     }
 }
 
