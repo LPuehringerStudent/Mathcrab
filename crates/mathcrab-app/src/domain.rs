@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use mathcrab_core::{EvalError, Expr, FormatOptions, Statement, Value};
 use mathcrab_document::{
     McrabError, Page, PageViewMode, PlotRegion, Position, Region, RegionKind, ResultFormat,
-    RichTextDocument, Worksheet, read_mcrab_path,
+    RichTextDocument, SolveBlock, SolveBlockRole, Worksheet, read_mcrab_path,
 };
 use mathcrab_plot::PlotKind;
 use mathcrab_render::{
@@ -26,7 +26,8 @@ use crate::controls::{control_definition, io_policy_for_base_dir};
 use crate::dependency::RegionId;
 use crate::document_regions::{
     DocumentLayout, DocumentRegionDisplay, build_document_region_displays_with_statuses,
-    compute_layout, disabled_region_ids, solve_block_child_ids, table_column_statements,
+    compute_layout, disabled_region_ids, solve_block_child_ids, solve_block_role_of,
+    table_column_statements,
 };
 use crate::formatting::{
     FormattedMatrix, combine_with_result, effective_result_format,
@@ -45,6 +46,7 @@ use crate::recalc::{
 use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
 use crate::solve_block_ui::{self, SolveBlockEvaluation};
+use crate::struct_editor::StructEditor;
 use crate::symbolic_bridge::evaluate_symbolic_statement;
 
 /// Base font size for laid-out math regions, in points.
@@ -1000,7 +1002,14 @@ fn effective_statement(region: &Region, editor: Option<&EditorSession>) -> Optio
         return match parse_state {
             ParseState::Empty => None,
             ParseState::Valid(parsed) => Some(parsed.clone()),
-            ParseState::Invalid(_) => editor.region_last_valid_statement(region.id).cloned(),
+            ParseState::Invalid(_) => {
+                let source = editor.region_source(region.id).unwrap_or_default();
+                if StructEditor::from_incomplete_source(source).is_some() {
+                    None
+                } else {
+                    editor.region_last_valid_statement(region.id).cloned()
+                }
+            }
         };
     }
     Some(statement.clone())
@@ -1063,11 +1072,17 @@ pub fn region_specs_with_base(
                         ParseState::Valid(parsed) => {
                             RegionSpec::math(region.id, source, parsed.clone())
                         }
-                        ParseState::Invalid(_) => RegionSpec::invalid_math(
-                            region.id,
-                            source,
-                            editor.region_last_valid_statement(region.id).cloned(),
-                        ),
+                        ParseState::Invalid(_) => {
+                            if StructEditor::from_incomplete_source(source).is_some() {
+                                RegionSpec::empty_math(region.id, source)
+                            } else {
+                                RegionSpec::invalid_math(
+                                    region.id,
+                                    source,
+                                    editor.region_last_valid_statement(region.id).cloned(),
+                                )
+                            }
+                        }
                     }
                 } else {
                     RegionSpec::math(region.id, to_text(statement), statement.clone())
@@ -1177,6 +1192,11 @@ fn collect_math_text_regions(worksheet: &Worksheet) -> Vec<(&Region, usize)> {
                     out.push((region, page));
                 }
                 RegionKind::Area(area) => visit(&area.children, page, out),
+                RegionKind::SolveBlock(block) => {
+                    for child in &block.children {
+                        visit(std::slice::from_ref(&child.region), page, out);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1192,10 +1212,53 @@ fn collect_math_text_regions(worksheet: &Worksheet) -> Vec<(&Region, usize)> {
                 out.push((region, page));
             }
             RegionKind::Area(area) => visit(&area.children, page, &mut out),
+            RegionKind::SolveBlock(block) => {
+                for child in &block.children {
+                    visit(std::slice::from_ref(&child.region), page, &mut out);
+                }
+            }
             _ => {}
         }
     }
     out
+}
+
+fn solve_block_with_live_children(
+    block: &SolveBlock,
+    editor: Option<&EditorSession>,
+) -> SolveBlock {
+    let mut live = block.clone();
+    let Some(editor) = editor else {
+        return live;
+    };
+    live.children.retain_mut(|child| {
+        if !matches!(child.region.kind, RegionKind::Math(_)) {
+            return true;
+        }
+        match editor.region_parse_state(child.region.id) {
+            Some(ParseState::Empty) => false,
+            Some(ParseState::Valid(parsed)) => {
+                child.region.kind = RegionKind::Math(parsed.clone());
+                true
+            }
+            Some(ParseState::Invalid(_)) => {
+                let source = editor.region_source(child.region.id).unwrap_or_default();
+                // Placeholder-bearing incomplete regions are not evaluated;
+                // completed-but-invalid regions also skip until fixed.
+                let _ = StructEditor::from_incomplete_source(source);
+                false
+            }
+            None => true,
+        }
+    });
+    live
+}
+
+fn solve_block_has_solver(block: &SolveBlock) -> bool {
+    block.children.iter().any(|child| {
+        child.role == SolveBlockRole::Solver
+            && matches!(&child.region.kind, RegionKind::Math(Statement::Evaluate(_)))
+    })
 }
 
 /// Evaluate solve blocks encountered in reading order using the core solver.
@@ -1249,7 +1312,13 @@ fn evaluate_solve_blocks(
                 }
             }
             RegionKind::SolveBlock(block) => {
-                match solve_block_ui::evaluate_solve_block(block, &env, opts) {
+                let live = solve_block_with_live_children(block, editor);
+                if !solve_block_has_solver(&live) {
+                    // A clean/empty or partially authored solve block has no
+                    // result yet and must not render a scary error.
+                    continue;
+                }
+                match solve_block_ui::evaluate_solve_block(&live, &env, opts) {
                     Ok(evaluation) => {
                         solve_block_ui::bind_solution(&mut env, &evaluation);
                         results.insert(region.id, Ok(evaluation));
@@ -1288,37 +1357,58 @@ fn build_region_display(
             } else {
                 evaluation.map_or(RegionState::NotRun, |item| item.state)
             };
-            let (source, effective_statement, parse_error, editing, empty_source) =
-                if let Some(editor) = editor {
-                    let source = editor
-                        .region_source(region.id)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| to_text(statement));
-                    let parse_state = editor.region_parse_state(region.id);
-                    let parse_error = parse_state.and_then(ParseState::diagnostic).cloned();
-                    let editing = editor.active_region() == Some(region.id);
-                    let (effective, empty) = match parse_state {
-                        Some(ParseState::Empty) => (None, true),
-                        Some(ParseState::Valid(parsed)) => (Some(parsed.clone()), false),
-                        Some(ParseState::Invalid(_)) => {
+            let (
+                source,
+                effective_statement,
+                parse_error,
+                editing,
+                empty_source,
+                incomplete_editor,
+            ) = if let Some(editor) = editor {
+                let source = editor
+                    .region_source(region.id)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| to_text(statement));
+                let parse_state = editor.region_parse_state(region.id);
+                let editing = editor.active_region() == Some(region.id);
+                match parse_state {
+                    Some(ParseState::Empty) => (source, None, None, editing, true, None),
+                    Some(ParseState::Valid(parsed)) => {
+                        (source, Some(parsed.clone()), None, editing, false, None)
+                    }
+                    Some(ParseState::Invalid(diagnostic)) => {
+                        if let Some(incomplete) = StructEditor::from_incomplete_source(&source) {
+                            (source, None, None, editing, false, Some(incomplete))
+                        } else {
                             let last = editor
                                 .region_last_valid_statement(region.id)
                                 .cloned()
                                 .unwrap_or_else(|| statement.clone());
-                            (Some(last), false)
+                            (
+                                source,
+                                Some(last),
+                                Some(diagnostic.clone()),
+                                editing,
+                                false,
+                                None,
+                            )
                         }
-                        None => (Some(statement.clone()), false),
-                    };
-                    (source, effective, parse_error, editing, empty)
-                } else {
-                    (
-                        to_text(statement),
-                        Some(statement.clone()),
-                        None,
-                        false,
-                        false,
-                    )
-                };
+                    }
+                    None => (source, Some(statement.clone()), None, editing, false, None),
+                }
+            } else {
+                (
+                    to_text(statement),
+                    Some(statement.clone()),
+                    None,
+                    false,
+                    false,
+                    None,
+                )
+            };
+            if incomplete_editor.is_some() {
+                eval_state = RegionState::Empty;
+            }
             let display_unit = display_units.get(&region.id).map(String::as_str);
             let custom_format = region_has_custom_format(worksheet, region.id);
             let effective_format = effective_result_format(worksheet, Some(region.id));
@@ -1378,7 +1468,15 @@ fn build_region_display(
                     None => {}
                 }
             }
-            let layout = if empty_source || effective_statement.is_none() {
+            let layout = if let Some(incomplete) = &incomplete_editor {
+                let shaper = DeterministicShaper::default();
+                let (layout_box, _) =
+                    incomplete.to_layout_box_with_eval_and_units(style, &shaper, None, None);
+                MathLayout {
+                    head: None,
+                    body: layout_box,
+                }
+            } else if empty_source || effective_statement.is_none() {
                 placeholder_math_layout()
             } else {
                 math_layout(
@@ -1629,6 +1727,37 @@ pub fn build_worksheet_displays_with_margins_and_base(
         }
     }
     let layout = compute_layout(worksheet, &measured, margins);
+    let solve_results = evaluate_solve_blocks(worksheet, editor, opts, base_dir);
+    // Render each solve block's solver result inline beside its solver child
+    // region (`Find(x) = 3`), matching the ordinary evaluated-region look.
+    for display in &mut base_displays {
+        let Some((block_id, role)) = solve_block_role_of(worksheet, display.id) else {
+            continue;
+        };
+        if role != SolveBlockRole::Solver {
+            continue;
+        }
+        let Some(result) = solve_results.get(&block_id) else {
+            continue;
+        };
+        if let RegionDisplayKind::Math {
+            outcome,
+            eval_state,
+            ..
+        } = &mut display.kind
+        {
+            match result {
+                Ok(evaluation) => {
+                    *outcome = Some(EvalOutcome::Value(evaluation.result_text.clone()));
+                    *eval_state = RegionState::Ok;
+                }
+                Err(error) => {
+                    *outcome = Some(EvalOutcome::Error(format!("error: {error}")));
+                    *eval_state = RegionState::Error;
+                }
+            }
+        }
+    }
     let mut error_ids: BTreeSet<u64> = BTreeSet::new();
     for display in &base_displays {
         let has_error = match &display.kind {
@@ -1653,7 +1782,6 @@ pub fn build_worksheet_displays_with_margins_and_base(
             error_ids.insert(display.id);
         }
     }
-    let solve_results = evaluate_solve_blocks(worksheet, editor, opts, base_dir);
     for (id, result) in &solve_results {
         if result.is_err() {
             error_ids.insert(*id);
@@ -1703,6 +1831,54 @@ pub fn build_worksheet_displays(
         display_units,
         Margins::uniform(DEFAULT_MARGIN_PT),
     )
+}
+
+/// Sync live solve-block child math sources into `worksheet` before saving.
+///
+/// `materialize_worksheet_for_save` handles top-level and area-nested math
+/// regions; solve-block children need the same live editor treatment. Empty
+/// placeholder children are dropped from the saved copy and their ids are
+/// returned so callers can clean their editor entries after a successful save.
+pub fn materialize_solve_block_sources(
+    worksheet: &mut Worksheet,
+    editor: &EditorSession,
+) -> Vec<u64> {
+    fn visit_region(region: &mut Region, editor: &EditorSession, removed: &mut Vec<u64>) {
+        match &mut region.kind {
+            RegionKind::Area(area) => {
+                for child in &mut area.children {
+                    visit_region(child, editor, removed);
+                }
+            }
+            RegionKind::SolveBlock(block) => {
+                block.children.retain_mut(|child| {
+                    visit_region(&mut child.region, editor, removed);
+                    if let RegionKind::Math(statement) = &mut child.region.kind {
+                        match editor.region_parse_state(child.region.id) {
+                            Some(ParseState::Empty) => {
+                                removed.push(child.region.id);
+                                return false;
+                            }
+                            Some(ParseState::Valid(parsed)) => {
+                                *statement = parsed.clone();
+                            }
+                            Some(ParseState::Invalid(_)) | None => {}
+                        }
+                    }
+                    true
+                });
+            }
+            _ => {}
+        }
+    }
+    let top_ids: Vec<u64> = worksheet.regions().iter().map(|region| region.id).collect();
+    let mut removed = Vec::new();
+    for id in top_ids {
+        if let Some(region) = worksheet.region_mut(id) {
+            visit_region(region, editor, &mut removed);
+        }
+    }
+    removed
 }
 
 fn unique_spec_id(used_ids: &mut BTreeSet<u64>, next_synthetic: &mut u64) -> u64 {

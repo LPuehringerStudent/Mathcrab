@@ -100,6 +100,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- P0 container, placeholder and program-navigation blockers:
+  - Incomplete structured math expressions now keep their full 2D tree and
+    placeholder slots across commit/Esc/click-away/re-open and undo/redo
+    (integrals, derivatives, roots, matrices and unfinished program blocks no
+    longer collapse to a stale last-valid AST or show `unexpected character ▯`);
+    empty slots render as clean Mathcad-style dashed placeholder boxes.
+  - Solve Blocks are real editable containers with unclipped vertical
+    `Guess Values` / `Constraints` / `Solver` bands. Users can click a band to
+    type real 2D math regions (`x := 1`, `x^2 = 9`, `Find(x) =`, `Minerr`,
+    `Minimize`, `Maximize`, `Odesolve`), add/delete/edit child regions, evaluate
+    live with `mathcrab-core`, and save/reopen the block and its children.
+  - Collapsible Areas are real containers: insertion avoids overlapping existing
+    regions or wraps the selection, typing inside an expanded area creates child
+    regions, dragging regions into/out of an area adopts/detaches them, the
+    header shows a real child count and `−`/`+` collapse toggle, collapsing hides
+    children and shifts downstream regions cleanly while children keep evaluating
+    in reading order, and children persist in `.mcrab`.
+  - Programs can be continued after `for`/`while`/`if`/`try` bodies from the
+    keyboard (`Right`/`Down`, `Shift+Enter`, Space+Enter, Enter on an empty inner
+    line, and Backspace deleting empty placeholder lines), and program rendering
+    now uses Prime 12's double/nested vertical bars, `for i ∈ 1..n`, and
+    variable-styled local program variables such as `s`.
 - WP-40 math formatting and 2D result polish: Math Formatting results now use
   Mathcad Prime's shortest-decimal half-away-from-zero rounding and Unicode
   superscript scientific/engineering exponents (`12.35 × 10³`, `1.235 × 10⁴`);
