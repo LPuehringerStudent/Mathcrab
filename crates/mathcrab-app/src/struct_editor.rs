@@ -1833,51 +1833,39 @@ fn program_delete_empty_step(
     }
     let mut remove_path = step_path.clone();
     loop {
-        if remove_path.0.len() == 1 {
-            let Some((block, index)) = program_block_mut(steps, &remove_path.0) else {
-                return ProgramDeleteOutcome::UnwrapRoot;
-            };
-            if block.len() <= 1 {
-                block.clear();
-                return ProgramDeleteOutcome::UnwrapRoot;
-            }
+        let Some(last_position) = remove_path
+            .0
+            .iter()
+            .rposition(|segment| matches!(segment, ProgramSegment::Step(_)))
+        else {
+            return ProgramDeleteOutcome::NoOp;
+        };
+        let ProgramSegment::Step(index) = remove_path.0[last_position] else {
+            return ProgramDeleteOutcome::NoOp;
+        };
+        let block_prefix = ProgramPath(remove_path.0[..last_position].to_vec());
+        let Some((block, _)) = program_block_mut(steps, &remove_path.0) else {
+            return ProgramDeleteOutcome::NoOp;
+        };
+        if block.len() > 1 {
             block.remove(index);
             let new_index = if index == 0 { 0 } else { index - 1 };
             return ProgramDeleteOutcome::Removed {
-                target: ProgramPath::new().with(ProgramSegment::Step(new_index)),
+                target: block_prefix.with(ProgramSegment::Step(new_index)),
                 prefer_last: index > 0,
             };
+        }
+        // The containing block only held this empty line. Clear the block and
+        // ascend to remove the control-flow step that owns it, until either a
+        // sibling exists or the root program itself unwraps to a placeholder.
+        block.clear();
+        if last_position == 0 {
+            return ProgramDeleteOutcome::UnwrapRoot;
         }
         let Some((owner_block_prefix, owner_index)) = program_enclosing_owner(&remove_path) else {
             return ProgramDeleteOutcome::NoOp;
         };
-        let owner_step_path = owner_block_prefix.with(ProgramSegment::Step(owner_index));
-        let Some(parent_len) =
-            program_block_mut(steps, &owner_step_path.0).map(|(block, _)| block.len())
-        else {
-            return ProgramDeleteOutcome::NoOp;
-        };
-        if parent_len <= 1 {
-            let Some((parent_block, _)) = program_block_mut(steps, &owner_step_path.0) else {
-                return ProgramDeleteOutcome::NoOp;
-            };
-            parent_block.remove(owner_index);
-            remove_path = owner_step_path;
-            continue;
-        }
-        let Some((parent_block, _)) = program_block_mut(steps, &owner_step_path.0) else {
-            return ProgramDeleteOutcome::NoOp;
-        };
-        parent_block.remove(owner_index);
-        let new_index = if owner_index == 0 {
-            0
-        } else {
-            (owner_index - 1).min(parent_block.len().saturating_sub(1))
-        };
-        return ProgramDeleteOutcome::Removed {
-            target: owner_block_prefix.with(ProgramSegment::Step(new_index)),
-            prefer_last: owner_index > 0,
-        };
+        remove_path = owner_block_prefix.with(ProgramSegment::Step(owner_index));
     }
 }
 
@@ -4694,6 +4682,17 @@ impl StructEditor {
         MathEditOutcome::Changed
     }
 
+    /// True when the caret sits in the empty right-hand placeholder of a
+    /// comparison operator (for example right after typing `=`, `<`, or `>`).
+    pub fn cursor_at_compare_rhs_placeholder(&self) -> bool {
+        self.cursor.selection_depth == 0
+            && matches!(self.cursor.path.0.last(), Some(PathStep::CompareRhs))
+            && matches!(
+                self.node_at(&self.cursor.path),
+                Some(MathEditNode::Placeholder)
+            )
+    }
+
     fn insert_char(&mut self, ch: char) -> MathEditOutcome {
         // Ignore control / newline characters.
         if ch == '\n' || ch == '\r' || ch.is_control() {
@@ -4728,6 +4727,9 @@ impl StructEditor {
             ')' => self.handle_close_paren(),
             ',' => self.handle_comma(),
             '|' => self.insert_abs(),
+            '<' | '≤' => self.insert_compare(CompareOp::Le),
+            '>' | '≥' => self.insert_compare(CompareOp::Ge),
+            '≠' => self.insert_compare(CompareOp::Ne),
             '+' => self.insert_binary(BinaryOp::Add),
             '-' => self.handle_minus(),
             '*' => self.insert_binary(BinaryOp::Mul),
@@ -4787,6 +4789,11 @@ impl StructEditor {
     }
 
     fn handle_equals(&mut self) -> MathEditOutcome {
+        // The `=` following a typed `<`, `>`, or `≤`/`≥` is part of the
+        // two-character inequality operator and must not start an evaluation.
+        if self.cursor_at_compare_rhs_placeholder() {
+            return MathEditOutcome::NoOp;
+        }
         match &self.stmt {
             MathEditStmt::Bare(_) => {
                 self.push_undo();
@@ -9662,6 +9669,170 @@ mod tests {
             s_vars.iter().all(|italic| *italic),
             "local program variable s must be italic/variable, not a unit: {texts:?}"
         );
+    }
+
+    fn focus_program_step_leaf(ed: &mut StructEditor, program_path: ProgramPath) {
+        let program_position = ed
+            .cursor()
+            .path
+            .0
+            .iter()
+            .position(|step| matches!(step, PathStep::Program(_)))
+            .unwrap();
+        let base_steps = ed.cursor().path.0[..program_position].to_vec();
+        let field = program_path_to_node(&base_steps, program_position, &program_path);
+        let leaf = ed.last_leaf_under(&field).expect("program step leaf");
+        ed.set_cursor(EditCursor::new(leaf, 99));
+    }
+
+    #[test]
+    fn program_navigation_exits_while_if_else_try_and_nested_loops() {
+        // Right at the end of an inner body exits to a line after the control block.
+        for (source, body_step) in [
+            (
+                "f(n) := { while n > 0 { n ← n - 1 } }",
+                ProgramPath::new()
+                    .with(ProgramSegment::Step(0))
+                    .with(ProgramSegment::Body)
+                    .with(ProgramSegment::Step(0))
+                    .with(ProgramSegment::Expr),
+            ),
+            (
+                "f(x) := { if x > 0 { x ← 1 } }",
+                ProgramPath::new()
+                    .with(ProgramSegment::Step(0))
+                    .with(ProgramSegment::Then)
+                    .with(ProgramSegment::Step(0))
+                    .with(ProgramSegment::Expr),
+            ),
+            (
+                "f(x) := { if x > 0 { x ← 1 } else { x ← 0 } }",
+                ProgramPath::new()
+                    .with(ProgramSegment::Step(0))
+                    .with(ProgramSegment::Else)
+                    .with(ProgramSegment::Step(0))
+                    .with(ProgramSegment::Expr),
+            ),
+            (
+                "f() := { try { x ← 1 } on error { x ← 2 } }",
+                ProgramPath::new()
+                    .with(ProgramSegment::Step(0))
+                    .with(ProgramSegment::OnError)
+                    .with(ProgramSegment::Step(0))
+                    .with(ProgramSegment::Expr),
+            ),
+        ] {
+            let mut ed = StructEditor::from_source(source).unwrap();
+            focus_program_step_leaf(&mut ed, body_step);
+            assert_eq!(ed.move_right(), MathEditOutcome::Changed, "{source}");
+            let canonical = ed.to_canonical_source();
+            assert!(canonical.ends_with("; ▯ }"), "{source} -> {canonical}");
+            assert!(
+                !canonical.contains("{ ▯ }"),
+                "empty inner line should not remain: {canonical}"
+            );
+        }
+
+        // Shift+Enter (ProgramExitBody) from a nested loop body inserts a line
+        // in the outer loop's body, not inside the inner loop.
+        let mut nested = StructEditor::from_source(
+            "f(n) := { for i in 1..n { for j in 1..i { s ← s + j } }; s }",
+        )
+        .unwrap();
+        focus_program_step_leaf(
+            &mut nested,
+            ProgramPath::new()
+                .with(ProgramSegment::Step(0))
+                .with(ProgramSegment::Body)
+                .with(ProgramSegment::Step(0))
+                .with(ProgramSegment::Body)
+                .with(ProgramSegment::Step(0))
+                .with(ProgramSegment::Expr),
+        );
+        assert_eq!(
+            nested.apply(MathEditAction::ProgramExitBody),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            nested.to_canonical_source(),
+            "f(n) := { for i in 1..n { for j in 1..i { s ← s + j }; ▯ }; s }"
+        );
+
+        // Enter on an empty inner line removes it and exits the body.
+        let mut empty_inner =
+            StructEditor::from_source("f(n) := { for i in 1..n { s ← s + i; ▯ } }").unwrap();
+        focus_program_step_leaf(
+            &mut empty_inner,
+            ProgramPath::new()
+                .with(ProgramSegment::Step(0))
+                .with(ProgramSegment::Body)
+                .with(ProgramSegment::Step(1)),
+        );
+        assert_eq!(
+            empty_inner.apply(MathEditAction::Commit),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            empty_inner.to_canonical_source(),
+            "f(n) := { for i in 1..n { s ← s + i }; ▯ }"
+        );
+    }
+
+    #[test]
+    fn program_backspace_deletes_empty_inner_lines_without_dropping_loop() {
+        let mut ed =
+            StructEditor::from_source("f(n) := { for i in 1..n { s ← s + i; ▯ } }").unwrap();
+        focus_program_step_leaf(
+            &mut ed,
+            ProgramPath::new()
+                .with(ProgramSegment::Step(0))
+                .with(ProgramSegment::Body)
+                .with(ProgramSegment::Step(1)),
+        );
+        assert_eq!(
+            ed.apply(MathEditAction::Backspace),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            ed.to_canonical_source(),
+            "f(n) := { for i in 1..n { s ← s + i } }"
+        );
+
+        let mut only_inner =
+            StructEditor::from_source("f(n) := { for i in 1..n { ▯ }; s }").unwrap();
+        focus_program_step_leaf(
+            &mut only_inner,
+            ProgramPath::new()
+                .with(ProgramSegment::Step(0))
+                .with(ProgramSegment::Body)
+                .with(ProgramSegment::Step(0)),
+        );
+        assert_eq!(
+            only_inner.apply(MathEditAction::Backspace),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(only_inner.to_canonical_source(), "f(n) := { s }");
+
+        let mut sole = StructEditor::from_source("f() := { ▯ }").unwrap();
+        focus_program_step_leaf(&mut sole, ProgramPath::new().with(ProgramSegment::Step(0)));
+        assert_eq!(
+            sole.apply(MathEditAction::Backspace),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(sole.to_canonical_source(), "f() := ▯");
+    }
+
+    #[test]
+    fn typed_inequality_operators_create_comparisons() {
+        for (source, expected) in [("x<=2", "x <= 2"), ("x>=2", "x >= 2")] {
+            let mut ed = StructEditor::new_empty();
+            type_chars(&mut ed, source);
+            assert_eq!(ed.to_canonical_source(), expected, "{source}");
+            assert!(matches!(
+                ed.to_statement(),
+                Some(Statement::Evaluate(Expr::Compare { .. }))
+            ));
+        }
     }
 
     #[test]

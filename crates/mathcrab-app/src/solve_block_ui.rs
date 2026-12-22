@@ -256,6 +256,7 @@ pub fn evaluate_solve_block(
     let mut guess_functions: Vec<Statement> = Vec::new();
     let mut constraints: Vec<ParsedConstraint> = Vec::new();
     let mut solver_expr: Option<Expr> = None;
+    let mut ode_solution_name: Option<String> = None;
 
     for child in &block.children {
         if child.region.disable_calc {
@@ -298,13 +299,37 @@ pub fn evaluate_solve_block(
                 constraints.push(parse_constraint(&child.region)?);
             }
             SolveBlockRole::Solver => {
-                let RegionKind::Math(Statement::Evaluate(expr)) = &child.region.kind else {
+                let RegionKind::Math(statement) = &child.region.kind else {
                     return Err(format!(
-                        "solver region {} must be an evaluated call such as Find(x)",
+                        "solver region {} must be a math statement such as Find(x) =",
                         child.region.id
                     ));
                 };
-                solver_expr = Some(expr.clone());
+                match statement {
+                    Statement::Evaluate(expr) => {
+                        solver_expr = Some(expr.clone());
+                        ode_solution_name = None;
+                    }
+                    Statement::Define { name, expr }
+                        if matches!(
+                            expr,
+                            Expr::Call { name, .. } if name.eq_ignore_ascii_case("odesolve")
+                        ) =>
+                    {
+                        solver_expr = Some(expr.clone());
+                        ode_solution_name = Some(name.clone());
+                    }
+                    Statement::Define { expr, .. } if matches!(expr, Expr::Call { .. }) => {
+                        solver_expr = Some(expr.clone());
+                        ode_solution_name = None;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "solver region {} must be an evaluated call such as Find(x) =",
+                            child.region.id
+                        ));
+                    }
+                }
             }
         }
     }
@@ -332,9 +357,13 @@ pub fn evaluate_solve_block(
             }
             other => format_value(other, opts),
         };
+        let solution: Vec<(String, Value)> = ode_solution_name
+            .into_iter()
+            .map(|name| (name, value.clone()))
+            .collect();
         return Ok(SolveBlockEvaluation {
             sections,
-            solution: Vec::new(),
+            solution,
             result_text,
             converged: true,
             iterations: 0,
@@ -639,6 +668,156 @@ mod tests {
         };
         let error = evaluate_solve_block(&no_guess, &env, &FormatOptions::default()).unwrap_err();
         assert!(error.contains("no guess value"), "{error}");
+    }
+
+    #[test]
+    fn maximize_minerr_and_odesolve_solvers_work() {
+        let env = environment_for_solve_tests(0);
+        let opts = FormatOptions::default();
+
+        let maximize = SolveBlock {
+            children: vec![
+                math_child(
+                    0,
+                    SolveBlockRole::Guess,
+                    Statement::Define {
+                        name: "x".into(),
+                        expr: Expr::Number(0.0),
+                    },
+                ),
+                math_child(
+                    1,
+                    SolveBlockRole::Solver,
+                    Statement::Evaluate(Expr::Call {
+                        name: "Maximize".into(),
+                        args: vec![
+                            Expr::Binary {
+                                op: BinOp::Sub,
+                                lhs: Box::new(Expr::Number(1.0)),
+                                rhs: Box::new(Expr::Binary {
+                                    op: BinOp::Pow,
+                                    lhs: Box::new(Expr::Binary {
+                                        op: BinOp::Sub,
+                                        lhs: Box::new(Expr::Ident("x".into())),
+                                        rhs: Box::new(Expr::Number(2.0)),
+                                    }),
+                                    rhs: Box::new(Expr::Number(2.0)),
+                                }),
+                            },
+                            Expr::Ident("x".into()),
+                        ],
+                    }),
+                ),
+            ],
+        };
+        let eval = evaluate_solve_block(&maximize, &env, &opts).expect("maximize solves");
+        let x = format_value(&eval.solution[0].1, &opts)
+            .parse::<f64>()
+            .unwrap();
+        assert!((x - 2.0).abs() < 1e-3, "{x}");
+
+        let minerr = SolveBlock {
+            children: vec![
+                math_child(
+                    0,
+                    SolveBlockRole::Guess,
+                    Statement::Define {
+                        name: "x".into(),
+                        expr: Expr::Number(0.0),
+                    },
+                ),
+                math_child(
+                    1,
+                    SolveBlockRole::Constraint,
+                    Statement::Evaluate(Expr::Compare {
+                        op: CompareOp::Eq,
+                        lhs: Box::new(Expr::Ident("x".into())),
+                        rhs: Box::new(Expr::Number(1.0)),
+                    }),
+                ),
+                math_child(
+                    2,
+                    SolveBlockRole::Constraint,
+                    Statement::Evaluate(Expr::Compare {
+                        op: CompareOp::Eq,
+                        lhs: Box::new(Expr::Ident("x".into())),
+                        rhs: Box::new(Expr::Number(2.0)),
+                    }),
+                ),
+                math_child(
+                    3,
+                    SolveBlockRole::Solver,
+                    Statement::Evaluate(Expr::Call {
+                        name: "Minerr".into(),
+                        args: vec![Expr::Ident("x".into())],
+                    }),
+                ),
+            ],
+        };
+        let eval = evaluate_solve_block(&minerr, &env, &opts).expect("minerr solves");
+        assert!(eval.converged);
+        let x = format_value(&eval.solution[0].1, &opts)
+            .parse::<f64>()
+            .unwrap();
+        assert!((x - 1.5).abs() < 1e-2, "{x}");
+
+        let ode_guess = math_child(
+            0,
+            SolveBlockRole::Guess,
+            Statement::DefineFunction {
+                name: "D".into(),
+                params: vec!["x".into(), "y".into()],
+                body: Expr::Neg(Box::new(Expr::Ident("y".into()))),
+            },
+        );
+        let ode_call = Expr::Call {
+            name: "Odesolve".into(),
+            args: vec![
+                Expr::Number(1.0),
+                Expr::Number(0.0),
+                Expr::Number(1.0),
+                Expr::Number(10.0),
+                Expr::Ident("D".into()),
+            ],
+        };
+        let ode_eval = SolveBlock {
+            children: vec![
+                ode_guess.clone(),
+                math_child(
+                    1,
+                    SolveBlockRole::Solver,
+                    Statement::Evaluate(ode_call.clone()),
+                ),
+            ],
+        };
+        let eval = evaluate_solve_block(&ode_eval, &env, &opts).expect("odesolve evaluates");
+        assert_eq!(eval.result_text, "solution(t)");
+        assert!(eval.solution.is_empty());
+
+        let ode_define = SolveBlock {
+            children: vec![
+                ode_guess,
+                math_child(
+                    1,
+                    SolveBlockRole::Solver,
+                    Statement::Define {
+                        name: "y".into(),
+                        expr: ode_call,
+                    },
+                ),
+            ],
+        };
+        let eval = evaluate_solve_block(&ode_define, &env, &opts).expect("odesolve define");
+        let mut downstream = env.clone();
+        bind_solution(&mut downstream, &eval);
+        let value = downstream
+            .eval(&Expr::Call {
+                name: "y".into(),
+                args: vec![Expr::Number(0.5)],
+            })
+            .expect("bound Odesolve function");
+        let numeric = format_value(&value, &opts).parse::<f64>().unwrap();
+        assert!((numeric - (-0.5_f64).exp()).abs() < 1e-3, "{numeric}");
     }
 
     #[test]

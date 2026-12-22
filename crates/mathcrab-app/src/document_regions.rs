@@ -490,6 +490,7 @@ pub fn compute_layout(
                         1,
                         &mut child_placements,
                         &mut layout.areas,
+                        &mut layout.solve_blocks,
                         page_index,
                         page_width,
                         margins,
@@ -727,6 +728,7 @@ fn layout_area_children(
     depth: usize,
     placements: &mut Vec<RegionPlacement>,
     areas: &mut BTreeMap<u64, AreaVisual>,
+    solve_blocks: &mut BTreeMap<u64, SolveBlockVisual>,
     page: usize,
     page_width: f32,
     margins: Margins,
@@ -768,6 +770,7 @@ fn layout_area_children(
                     depth + 1,
                     &mut nested_placements,
                     areas,
+                    solve_blocks,
                     page,
                     page_width,
                     margins,
@@ -854,7 +857,8 @@ fn layout_area_children(
                 *max_bottom = max_bottom.max(local_pos.y + bounds.height);
             }
             RegionKind::SolveBlock(block) => {
-                let bounds = solve_block_size(block, measured);
+                let visual = solve_block_visual_layout(child.id, block, measured);
+                let bounds = visual.size;
                 placements.push(RegionPlacement {
                     id: child.id,
                     parent: Some(parent_id),
@@ -864,6 +868,21 @@ fn layout_area_children(
                     hidden,
                     depth,
                 });
+                for (child_id, (offset, size)) in &visual.child_offsets {
+                    placements.push(RegionPlacement {
+                        id: *child_id,
+                        parent: Some(child.id),
+                        page,
+                        pos: Position {
+                            x: visual_pos.x + offset.x,
+                            y: visual_pos.y + offset.y,
+                        },
+                        bounds: *size,
+                        hidden,
+                        depth: depth + 1,
+                    });
+                }
+                solve_blocks.insert(child.id, visual);
                 *max_bottom = max_bottom.max(local_pos.y + bounds.height);
             }
             RegionKind::PageBreak => {
