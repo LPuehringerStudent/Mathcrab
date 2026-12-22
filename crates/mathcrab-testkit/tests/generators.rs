@@ -610,6 +610,7 @@ impl SourceFeatures {
                     Expr::Call { name, .. } if name == "dot" => self.dot_calls += 1,
                     _ => {}
                 },
+                Statement::GlobalDefine { .. } | Statement::SymbolicEval { .. } => {}
             }
         }
     }
