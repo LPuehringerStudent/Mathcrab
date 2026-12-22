@@ -37,6 +37,9 @@
 //!   pressing `Enter`; `Enter` or `F2` edits
 //!   math or plain text regions; double-click also starts editing. Text
 //!   regions are plain multiline wrapped text (no inline math yet).
+//! - `Ctrl/Cmd+2` inserts an interactive XY plot and `Ctrl/Cmd+7` a polar
+//!   plot at the insertion point (or on the active page); inline plot
+//!   placeholders edit axis limits, trace expressions and sampling variables.
 //! - In edit mode: `Esc` leaves edit mode keeping the edited source and
 //!   returns focus to the region, arrows/`Home`/`End`, `Ctrl/Cmd+Home`/`End`,
 //!   `Shift`+movement selection, `Backspace`/`Delete`, `Enter` inserts newline,
@@ -1951,6 +1954,9 @@ impl MathcrabApp {
     }
 
     fn perform_undo(&mut self) -> bool {
+        if self.plot_field_edit.is_some() {
+            self.finish_plot_field_edit();
+        }
         self.flush_editor_journal();
         let Some(entry) = self.history.undo() else {
             return false;
@@ -1982,6 +1988,9 @@ impl MathcrabApp {
     }
 
     fn perform_redo(&mut self) -> bool {
+        if self.plot_field_edit.is_some() {
+            self.finish_plot_field_edit();
+        }
         self.flush_editor_journal();
         let Some(entry) = self.history.redo() else {
             return false;
@@ -3165,6 +3174,8 @@ impl MathcrabApp {
                 }
                 RibbonTab::Plots => {
                     let plot_enabled = active_plot.is_some() && !editing;
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().button_padding.x = 4.0;
                     if ui
                         .add_enabled(
                             !editing,
@@ -3192,6 +3203,16 @@ impl MathcrabApp {
                         .clicked()
                     {
                         ribbon_actions.push(RibbonAction::PlotAddTrace);
+                    }
+                    if ui
+                        .add_enabled(
+                            plot_enabled && active_plot.is_some_and(|info| info.trace_count > 0),
+                            egui::Button::new("Remove Trace"),
+                        )
+                        .on_hover_text("Remove the active trace from the plot")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::PlotDeleteTrace);
                     }
                     let plot_info = active_plot;
                     ui.add_enabled_ui(plot_enabled, |ui| {
@@ -4227,6 +4248,18 @@ impl MathcrabApp {
                         self.sync_plot_field_edit();
                     }
                 }
+                egui::Key::Z => {
+                    self.finish_plot_field_edit();
+                    if modifiers.shift {
+                        self.perform_redo();
+                    } else {
+                        self.perform_undo();
+                    }
+                }
+                egui::Key::Y => {
+                    self.finish_plot_field_edit();
+                    self.perform_redo();
+                }
                 _ => {}
             }
             return;
@@ -4816,6 +4849,7 @@ impl MathcrabApp {
                 "Create: click page and type (\" for text) · Ctrl+Shift+M math · Ctrl+T text box · Ctrl+Shift+T text block",
                 "Math edit: : define (:=) · = evaluate · / fraction · ^ power · \\ sqrt · Ctrl+\\ nth root · [ subscript · | abs · ( parens",
                 "Math advanced: Ctrl+G Latin↔Greek · Ctrl+M 2×2 matrix · Shift+Space add col / shrink sel · Shift+Enter add row",
+                "Plots: Ctrl+2 insert XY plot · Ctrl+7 insert polar plot · click axis/trace placeholders to edit inline",
                 "Math nav: Space expand selection · Tab/Shift+Tab next/prev slot · Arrows 2D navigate · Enter commit & advance below",
                 "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Ctrl+D duplicate",
                 "Canvas: Tab/Shift+Tab focus · Enter/F2 edit · Esc leave edit/clear · Arrows move 10 pt · Shift+Arrows resize · Delete removes",
@@ -5354,10 +5388,21 @@ impl MathcrabApp {
                     let doc_point = self.model.view.screen_to_doc(canvas_point);
                     let delta_x = doc_point.x - start_doc.x;
                     let delta_y = doc_point.y - start_doc.y;
-                    let width = (start_bounds.width + delta_x - 2.0 * REGION_PADDING)
-                        .max(MIN_CONTENT_WIDTH);
-                    let height = (start_bounds.height + delta_y - 2.0 * REGION_PADDING)
-                        .max(MIN_CONTENT_HEIGHT);
+                    let (min_width, min_height) = match self
+                        .document
+                        .worksheet
+                        .region(region_id)
+                        .map(|region| &region.kind)
+                    {
+                        Some(mathcrab_document::RegionKind::Plot(_)) => {
+                            (plot_ui::MIN_PLOT_WIDTH_PT, plot_ui::MIN_PLOT_HEIGHT_PT)
+                        }
+                        _ => (MIN_CONTENT_WIDTH, MIN_CONTENT_HEIGHT),
+                    };
+                    let width =
+                        (start_bounds.width + delta_x - 2.0 * REGION_PADDING).max(min_width);
+                    let height =
+                        (start_bounds.height + delta_y - 2.0 * REGION_PADDING).max(min_height);
                     let new_size = DocSize { width, height };
                     let old_size = self.document.worksheet.region_size(region_id);
                     if old_size != Some(new_size)
@@ -5597,30 +5642,34 @@ impl MathcrabApp {
                 self.sheet
                     .hit_test(self.model.view.screen_to_doc(canvas_point))
             });
-        let plot_hover_now: Option<(u64, PlotHover)> = pointer
-            .filter(|pointer| canvas_rect.contains(*pointer) && !dragging)
-            .and_then(|pointer| {
-                let canvas_point = Point {
-                    x: pointer.x - canvas_min.x,
-                    y: pointer.y - canvas_min.y,
-                };
-                let doc_point = self.model.view.screen_to_doc(canvas_point);
-                let hit = self.sheet.hit_test(doc_point)?;
-                let region = self.sheet.regions.iter().find(|r| r.id == hit)?;
-                let RegionDisplayKind::Plot { render, .. } = &region.kind else {
-                    return None;
-                };
-                let page_origin = self.sheet.page_origin(region.page);
-                let content_origin = Point {
-                    x: page_origin.x + region.pos.x + REGION_PADDING,
-                    y: page_origin.y + region.pos.y + REGION_PADDING,
-                };
-                let local = Point {
-                    x: doc_point.x - content_origin.x,
-                    y: doc_point.y - content_origin.y,
-                };
-                plot_ui::hover_plot(render, local).map(|hover| (region.id, hover))
-            });
+        let plot_hover_now: Option<(u64, PlotHover)> = if self.plot_crosshair {
+            pointer
+                .filter(|pointer| canvas_rect.contains(*pointer) && !dragging)
+                .and_then(|pointer| {
+                    let canvas_point = Point {
+                        x: pointer.x - canvas_min.x,
+                        y: pointer.y - canvas_min.y,
+                    };
+                    let doc_point = self.model.view.screen_to_doc(canvas_point);
+                    let hit = self.sheet.hit_test(doc_point)?;
+                    let region = self.sheet.regions.iter().find(|r| r.id == hit)?;
+                    let RegionDisplayKind::Plot { render, .. } = &region.kind else {
+                        return None;
+                    };
+                    let page_origin = self.sheet.page_origin(region.page);
+                    let content_origin = Point {
+                        x: page_origin.x + region.pos.x + REGION_PADDING,
+                        y: page_origin.y + region.pos.y + REGION_PADDING,
+                    };
+                    let local = Point {
+                        x: doc_point.x - content_origin.x,
+                        y: doc_point.y - content_origin.y,
+                    };
+                    plot_ui::hover_plot(render, local).map(|hover| (region.id, hover))
+                })
+        } else {
+            None
+        };
         for region in &self.sheet.regions {
             let doc_rect = if matches!(region.kind, RegionDisplayKind::Math { .. }) {
                 self.math_region_live_doc_rect(region, &paint_shaper)
@@ -5798,11 +5847,7 @@ impl MathcrabApp {
                 region_response.request_focus();
             }
         }
-        self.plot_hover = if self.plot_crosshair {
-            plot_hover_now
-        } else {
-            None
-        };
+        self.plot_hover = plot_hover_now;
         if let Some(point) = self.insertion_point() {
             let origin = self.sheet.page_origin(point.page);
             let rect = DocRect::new(
@@ -7141,6 +7186,7 @@ fn paint_plot_polyline(
     points: &[Pos2],
     stroke: Stroke,
     dash: Option<&[f64]>,
+    thickness: f32,
     zoom: f32,
 ) {
     if points.len() < 2 {
@@ -7150,9 +7196,10 @@ fn paint_plot_polyline(
         painter.add(egui::Shape::line(points.to_vec(), stroke));
         return;
     };
+    let thickness = thickness.max(0.25);
     let screen_pattern: Vec<f32> = pattern
         .iter()
-        .map(|value| (*value as f32 * zoom).max(0.5))
+        .map(|value| (*value as f32 * thickness * zoom).max(0.5))
         .collect();
     if screen_pattern.is_empty() || !screen_pattern.len().is_multiple_of(2) {
         painter.add(egui::Shape::line(points.to_vec(), stroke));
@@ -7287,6 +7334,7 @@ fn paint_plot_scene(
                     &screen_points,
                     plot_stroke_to_egui(*stroke, zoom),
                     (!pattern.is_empty()).then_some(pattern),
+                    stroke.thickness as f32,
                     zoom,
                 );
             }
@@ -7346,6 +7394,7 @@ fn paint_plot_scene(
                     &[a, b],
                     plot_stroke_to_egui(*stroke, zoom),
                     (!pattern.is_empty()).then_some(pattern),
+                    stroke.thickness as f32,
                     zoom,
                 );
             }

@@ -19,7 +19,9 @@ use mathcrab_app::domain::{
     load_document,
 };
 use mathcrab_app::export::{PageSelection, export_pdf_from_regions, export_worksheet_pdf};
-use mathcrab_app::plot_ui::{PlotFieldId, PlotHover, PlotRenderData};
+use mathcrab_app::plot_ui::{
+    MIN_PLOT_HEIGHT_PT, MIN_PLOT_WIDTH_PT, PlotFieldId, PlotHover, PlotRenderData,
+};
 use mathcrab_app::recalc::IncrementalEngine;
 use mathcrab_app::ribbon_model::RibbonAction;
 use mathcrab_app::session::EditorSession;
@@ -463,6 +465,7 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
         "XY Plot",
         "Polar Plot",
         "Add Trace",
+        "Remove Trace",
         "Trace Type",
         "Line Style",
         "Thickness",
@@ -475,12 +478,23 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
         "Gridlines",
         "Markers",
         "Crosshair",
+        "Axis Expr",
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
             "missing Plots ribbon control: {label}"
         );
     }
+    let rightmost = harness
+        .get_by_label("Axis Expr")
+        .rect()
+        .max
+        .x
+        .max(harness.get_by_label("Remove Trace").rect().max.x);
+    assert!(
+        rightmost <= 1280.0,
+        "Plots ribbon controls must fit the 1280px test window, rightmost={rightmost}"
+    );
 
     // Select the XY plot via its accessible region node.
     harness.get_by_label_contains("XY plot region").click();
@@ -500,12 +514,8 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.traces.len(), trace_count_before + 1);
     assert_eq!(harness.state().active_plot_trace(), trace_count_before);
-    // Remove the extra trace again using the programmatic action path.
-    assert!(
-        harness
-            .state_mut()
-            .apply_plot_ribbon_action(RibbonAction::PlotDeleteTrace)
-    );
+    // Remove the extra trace through the Remove Trace ribbon control.
+    harness.get_by_label("Remove Trace").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.traces.len(), trace_count_before);
@@ -753,6 +763,28 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
     let x_max = saved_render.evaluated.as_ref().unwrap().x_axes[0].max;
     assert!((x_max - 3.0 * std::f64::consts::PI).abs() < 1e-4, "{x_max}");
 
+    // Inline placeholder edits participate in undo/redo as one transaction.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(
+        plot_display(harness.state(), plot_id)
+            .0
+            .axis_expressions
+            .x_max
+            .as_deref(),
+        Some("2*pi")
+    );
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Y);
+    harness.run();
+    assert_eq!(
+        plot_display(harness.state(), plot_id)
+            .0
+            .axis_expressions
+            .x_max
+            .as_deref(),
+        Some("3*pi")
+    );
+
     // Edit X expression placeholder to change the sampling parameter name.
     harness
         .state_mut()
@@ -896,6 +928,28 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
         resized.width,
         resized.height
     );
+    // Shrinking below the plot minimum clamps to the documented floor.
+    let region_rect = harness.get_by_label_contains("XY plot region").rect();
+    let handle = egui::pos2(region_rect.max.x - 5.0, region_rect.max.y - 5.0);
+    drag_at(&mut harness, handle, handle - egui::vec2(600.0, 500.0));
+    let floored = harness
+        .state()
+        .document()
+        .worksheet
+        .region_size(plot_id)
+        .unwrap();
+    assert!(
+        floored.width >= MIN_PLOT_WIDTH_PT - 1e-3 && floored.height >= MIN_PLOT_HEIGHT_PT - 1e-3,
+        "plot resize floor: {}x{}",
+        floored.width,
+        floored.height
+    );
+    let (_, floored_render) = plot_display(harness.state(), plot_id);
+    assert!(
+        floored_render.is_ok(),
+        "minimum-size plot still renders: {:?}",
+        floored_render.error
+    );
 
     // Save -> reload preserves live plot region and inline values.
     assert!(harness.state_mut().save_to_path(&path));
@@ -959,6 +1013,14 @@ fn vector_pdf_export_contains_plot_paths_and_text_for_xy_and_polar() {
             || content_text.lines().any(|line| line.trim() == "B"),
         "vector fill operators expected"
     );
+    assert!(
+        content_text.contains(" d"),
+        "dashed vector stroke operator expected for styled trace/marker"
+    );
+    assert!(
+        content_text.contains("Tj") || content_text.contains("TJ"),
+        "tick/unit labels exported as PDF text"
+    );
 
     // Deterministic export and no plot error placeholder text leaks.
     let second = export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap();
@@ -998,6 +1060,82 @@ fn invalid_plot_expression_surfaces_inline_error_and_recovers_when_fixed() {
     let (_, render) = plot_display(&app, plot_id);
     assert!(render.is_ok(), "{:?}", render.error);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fresh_plot_add_and_remove_trace_controls_preserve_remaining_traces() {
+    let dir = temp_dir("fresh-traces");
+    let mut app = MathcrabApp::with_paths(
+        StartupOptions::default(),
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    let id = app
+        .create_plot_on_current_page(mathcrab_plot::PlotKind::Xy)
+        .expect("create blank XY plot");
+    assert!(app.finish_plot_field_edit());
+    let (initial, _) = plot_display(&app, id);
+    assert_eq!(initial.plot.traces.len(), 1);
+    assert!(initial.plot.traces[0].y_expr.is_none());
+
+    // Add Trace appends a second editable slot to the placeholder row.
+    assert!(app.apply_plot_ribbon_action(RibbonAction::PlotAddTrace));
+    let (plot, render) = plot_display(&app, id);
+    assert_eq!(plot.plot.traces.len(), 2);
+    assert_eq!(app.active_plot_trace(), 1);
+    assert_eq!(
+        render
+            .fields
+            .iter()
+            .filter(|field| matches!(field.id, PlotFieldId::TraceY(_)))
+            .count(),
+        2
+    );
+
+    app.set_plot_field_value(id, PlotFieldId::TraceY(0), "sin(x)");
+    app.select_plot_trace(0);
+    assert!(app.apply_plot_ribbon_action(RibbonAction::PlotSetColor(Color::RED)));
+    assert_eq!(plot_display(&app, id).0.plot.traces[0].color, Color::RED);
+
+    app.select_plot_trace(1);
+    assert!(app.apply_plot_ribbon_action(RibbonAction::PlotDeleteTrace));
+    let (plot, render) = plot_display(&app, id);
+    assert_eq!(plot.plot.traces.len(), 1);
+    assert_eq!(
+        plot.plot.traces[0].y_expr.as_deref(),
+        Some("sin(x)"),
+        "deleting another trace keeps the remaining expression"
+    );
+    assert_eq!(
+        plot.plot.traces[0].color,
+        Color::RED,
+        "deleting a trace preserves remaining custom colors"
+    );
+    assert!(render.is_ok(), "{:?}", render.error);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn committed_plots_fixture_is_canonical_and_renders_without_errors() {
+    let fixture = include_str!("fixtures/plots.mcrab");
+    let worksheet = from_mcrab_str(fixture).expect("fixture parses strictly");
+    assert_eq!(
+        to_mcrab_string(&worksheet).expect("re-serialize fixture"),
+        fixture,
+        "committed plots fixture must stay canonical"
+    );
+    let displays = evaluate_worksheet(&worksheet);
+    let plots: Vec<_> = displays
+        .iter()
+        .filter(|region| matches!(region.kind, RegionDisplayKind::Plot { .. }))
+        .collect();
+    assert_eq!(plots.len(), 2);
+    for region in plots {
+        let RegionDisplayKind::Plot { render, .. } = &region.kind else {
+            unreachable!()
+        };
+        assert!(render.is_ok(), "fixture plot error: {:?}", render.error);
+    }
 }
 
 #[test]

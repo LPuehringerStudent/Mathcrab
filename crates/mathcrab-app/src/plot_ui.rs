@@ -11,7 +11,7 @@
 //! layout, live upstream recalculation, trace splitting and hover math are
 //! fully unit-testable without a display.
 
-use mathcrab_core::{Environment, is_valid_identifier};
+use mathcrab_core::{Environment, Number, Value, is_valid_identifier, lookup_unit_info};
 use mathcrab_document::{PlotRegion, RegionKind};
 use mathcrab_plot::{
     AxisOverrideExpressions, AxisScale, AxisSpec, Color, EvaluatedPlot, Plot, PlotDrawOp, PlotKind,
@@ -30,10 +30,10 @@ pub const DEFAULT_POLAR_WIDTH_PT: f32 = 250.0;
 /// Default polar plot content height in points (excluding region padding).
 pub const DEFAULT_POLAR_HEIGHT_PT: f32 = 250.0;
 
-/// Minimum plot content width accepted for layout.
-pub const MIN_PLOT_WIDTH_PT: f32 = 120.0;
-/// Minimum plot content height accepted for layout.
-pub const MIN_PLOT_HEIGHT_PT: f32 = 100.0;
+/// Minimum plot content width accepted for interactive resizing.
+pub const MIN_PLOT_WIDTH_PT: f32 = 180.0;
+/// Minimum plot content height accepted for interactive resizing.
+pub const MIN_PLOT_HEIGHT_PT: f32 = 140.0;
 
 /// Inline placeholder height in document points.
 const FIELD_HEIGHT: f32 = 16.0;
@@ -260,12 +260,16 @@ fn finite_non_negative(value: f32) -> f32 {
 
 fn left_strip_width(content_width: f32) -> f32 {
     let desired = (content_width * 0.34).clamp(88.0, 112.0);
-    desired.min((content_width - 48.0).max(40.0))
+    desired
+        .min((content_width - 48.0).max(40.0))
+        .min((content_width * 0.5).max(20.0))
 }
 
 fn bottom_strip_height(content_height: f32) -> f32 {
     let desired = (content_height * 0.18).clamp(32.0, 44.0);
-    desired.min((content_height - 48.0).max(26.0))
+    desired
+        .min((content_height - 48.0).max(26.0))
+        .min((content_height * 0.5).max(8.0))
 }
 
 /// Compute editable inline placeholder boxes for `region` and content size.
@@ -289,18 +293,28 @@ pub fn layout_plot_fields(
 
     let mut fields = Vec::new();
 
+    let base_field_height = (height * 0.08).clamp(9.0, FIELD_HEIGHT);
+    let base_gap = (base_field_height * 0.2).clamp(1.0, FIELD_GAP);
+
     // Left strip: trace Y/r expressions on top, Y/r limit expressions below.
-    let limit_block_height = 3.0 * FIELD_HEIGHT + 2.0 * FIELD_GAP;
-    let limit_top = (height - bottom_strip - FIELD_PAD - limit_block_height).max(FIELD_PAD);
-    let trace_bottom = (limit_top - FIELD_GAP - FIELD_PAD).max(FIELD_PAD + FIELD_HEIGHT);
+    // Shrink row height and gaps together for small plots or many traces so
+    // placeholders never overlap one another or extend past the content box.
     let trace_count = region.plot.traces.len().max(1);
-    let available_trace_height = (trace_bottom - FIELD_PAD).max(8.0);
-    let trace_gap = if trace_count <= 4 { FIELD_GAP } else { 1.0 };
-    let trace_rect_height = ((available_trace_height
-        - trace_gap * (trace_count.saturating_sub(1)) as f32)
-        / trace_count as f32)
-        .clamp(6.0, FIELD_HEIGHT);
-    let trace_stride = trace_rect_height + trace_gap;
+    let rows = trace_count + 3;
+    let available_height = (height - bottom_strip - 2.0 * FIELD_PAD).max(8.0);
+    let mut row_gap = base_gap;
+    let mut row_height = (available_height - row_gap * rows.saturating_sub(1) as f32) / rows as f32;
+    if row_height < 6.0 {
+        row_gap = 1.0_f32.min(base_gap);
+        row_height = (available_height - row_gap * rows.saturating_sub(1) as f32) / rows as f32;
+    }
+    if row_height < 4.0 {
+        row_gap = 0.0;
+        row_height = available_height / rows as f32;
+    }
+    let row_height = row_height.clamp(0.05, base_field_height);
+    let row_gap = row_gap.min(base_gap);
+    let row_stride = row_height + row_gap;
     let field_width = (left_strip - 2.0 * FIELD_PAD).max(24.0);
     for index in 0..trace_count {
         let color = region
@@ -314,7 +328,7 @@ pub fn layout_plot_fields(
             .get(index)
             .map(|trace| trace_value_text(kind, trace))
             .unwrap_or_default();
-        let y = FIELD_PAD + trace_stride * index as f32;
+        let y = FIELD_PAD + row_stride * index as f32;
         fields.push(PlotFieldBox {
             id: PlotFieldId::TraceY(index),
             label: format!(
@@ -329,11 +343,13 @@ pub fn layout_plot_fields(
             } else {
                 "y(x)".to_string()
             },
-            rect: Rect::new(FIELD_PAD, y, field_width, trace_rect_height),
+            rect: Rect::new(FIELD_PAD, y, field_width, row_height),
             swatch: Some(color),
         });
     }
 
+    let limit_block_height = 3.0 * row_height + 2.0 * row_gap;
+    let limit_top = (height - bottom_strip - FIELD_PAD - limit_block_height).max(FIELD_PAD);
     let y_limit_specs = [
         (
             PlotFieldId::YMax,
@@ -359,14 +375,14 @@ pub fn layout_plot_fields(
         ),
     ];
     for (row, (id, value, placeholder, _short)) in y_limit_specs.iter().enumerate() {
-        let y = limit_top + row as f32 * (FIELD_HEIGHT + FIELD_GAP);
+        let y = limit_top + row as f32 * row_stride;
         fields.push(PlotFieldBox {
             id: *id,
             label: id.category(kind).to_string(),
             prefix: String::new(),
             value: value.clone(),
             placeholder: (*placeholder).to_string(),
-            rect: Rect::new(FIELD_PAD, y, field_width, FIELD_HEIGHT),
+            rect: Rect::new(FIELD_PAD, y, field_width, row_height),
             swatch: None,
         });
     }
@@ -385,13 +401,13 @@ pub fn layout_plot_fields(
             FIELD_PAD,
             bottom_top + FIELD_PAD,
             x_expr_width,
-            FIELD_HEIGHT,
+            base_field_height,
         ),
         swatch: None,
     });
 
-    let limit_y = bottom_top + FIELD_PAD + FIELD_HEIGHT + FIELD_GAP;
-    let limit_height = (height - limit_y - FIELD_PAD).clamp(10.0, FIELD_HEIGHT);
+    let limit_y = bottom_top + FIELD_PAD + base_field_height + base_gap;
+    let limit_height = (height - limit_y - FIELD_PAD).clamp(4.0, base_field_height);
     let usable_width = (width - 2.0 * FIELD_PAD - 2.0 * FIELD_COLUMN_GAP).max(3.0);
     let limit_width = usable_width / 3.0;
     let x_limit_specs = [
@@ -576,7 +592,18 @@ fn set_trace_expression(trace: &mut TraceSpec, kind: PlotKind, expression: &str)
 }
 
 /// Append a fresh empty trace slot with the next palette color.
+///
+/// A newly created plot stores no traces yet but still shows one editable
+/// inline trace row. Adding a trace to such a plot materialises that row as
+/// trace 0 and appends the new trace 1 so the action always adds a visible
+/// slot.
 pub fn add_trace(region: &mut PlotRegion) {
+    if region.plot.traces.is_empty() {
+        region.plot.traces.push(TraceSpec {
+            color: Color::palette(0),
+            ..TraceSpec::default()
+        });
+    }
     let index = region.plot.traces.len();
     region.plot.traces.push(TraceSpec {
         color: Color::palette(index),
@@ -598,9 +625,6 @@ pub fn remove_trace(region: &mut PlotRegion, index: usize) -> bool {
         return true;
     }
     region.plot.traces.remove(index);
-    for (position, trace) in region.plot.traces.iter_mut().enumerate() {
-        trace.color = Color::palette(position);
-    }
     true
 }
 
@@ -678,7 +702,8 @@ fn ensure_unit_aware_label(axis: &mut AxisSpec, base: &str) {
         axis.label = Some(base_label.to_string());
         return;
     };
-    if base_label.contains(unit) {
+    let suffix = format!("({unit})");
+    if base_label == unit || base_label.ends_with(&suffix) {
         axis.label = Some(base_label.to_string());
     } else {
         axis.label = Some(format!("{base_label} ({unit})"));
@@ -698,32 +723,85 @@ fn filtered_trace(region: &PlotRegion, trace: &TraceSpec) -> bool {
     }
 }
 
+/// True when the source text mentions a known unit symbol as a standalone
+/// identifier (for example `m`, `deg`, `rad`, or `°`).
+fn source_has_unit_identifier(source: &str) -> bool {
+    let chars: Vec<char> = source.chars().collect();
+    let mut identifier = String::new();
+    let mut index = 0usize;
+    loop {
+        let ch = chars.get(index).copied();
+        if let Some(ch) = ch
+            && (ch.is_alphabetic() || ch == '_' || ch == '°' || ch == 'µ' || ch == 'Ω')
+        {
+            identifier.push(ch);
+            index += 1;
+            continue;
+        }
+        if !identifier.is_empty() {
+            let next_non_ws = chars[index..]
+                .iter()
+                .copied()
+                .find(|candidate| !candidate.is_whitespace());
+            let is_call = next_non_ws == Some('(');
+            if !is_call && lookup_unit_info(&identifier).is_some() {
+                return true;
+            }
+            identifier.clear();
+        }
+        if ch.is_none() {
+            break;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Rewrite a bare dimensionless override expression (for example `360` on a
+/// degree axis or `2` on a metre axis) so it is evaluated in the axis display
+/// unit rather than SI. Explicitly unit-tagged expressions keep their units.
+fn display_unit_override(env: &Environment, source: &str, unit: Option<&str>) -> Option<String> {
+    let unit = unit?.trim();
+    if unit.is_empty() {
+        return None;
+    }
+    let info = lookup_unit_info(unit)?;
+    if info.scale.is_affine() || source_has_unit_identifier(source) {
+        return None;
+    }
+    let expr = mathcrab_plot::parse_expression(source).ok()?;
+    match env.eval(&expr) {
+        Ok(Value::Number(Number::Real(value))) if value.is_finite() => {
+            Some(format!("({source}) {unit}"))
+        }
+        _ => None,
+    }
+}
+
 fn resolve_axis_overrides_for_axis(
     env: &Environment,
     axis: &mut AxisSpec,
     overrides: AxisOverrideExpressions<'_>,
 ) -> Result<(), String> {
-    match resolve_axis_expressions(env, axis, overrides) {
+    let unit = axis.unit.as_deref();
+    let min_override = overrides
+        .min
+        .and_then(|source| display_unit_override(env, source, unit));
+    let max_override = overrides
+        .max
+        .and_then(|source| display_unit_override(env, source, unit));
+    let tick_override = overrides
+        .tick_step
+        .and_then(|source| display_unit_override(env, source, unit));
+    let prepared = AxisOverrideExpressions {
+        min: min_override.as_deref().or(overrides.min),
+        max: max_override.as_deref().or(overrides.max),
+        tick_step: tick_override.as_deref().or(overrides.tick_step),
+    };
+    match resolve_axis_expressions(env, axis, prepared) {
         Ok(resolved) => {
             *axis = resolved;
             Ok(())
-        }
-        Err(error) if axis.unit.is_some() => {
-            // Mathcad users commonly type bare numbers into dimensioned axis
-            // placeholders (for example `360` on a degree axis or `2` on a
-            // metre axis). Retry treating dimensionless values as axis display
-            // units while still honoring explicit units when supplied.
-            let unit = axis.unit.clone();
-            let mut unitless = axis.clone();
-            unitless.unit = None;
-            match resolve_axis_expressions(env, &unitless, overrides) {
-                Ok(mut resolved) => {
-                    resolved.unit = unit;
-                    *axis = resolved;
-                    Ok(())
-                }
-                Err(_) => Err(error.to_string()),
-            }
         }
         Err(error) => Err(error.to_string()),
     }
@@ -993,6 +1071,29 @@ fn with_unit(value: f64, unit: Option<&str>) -> String {
     }
 }
 
+fn wrap_angle_to_axis(mut angle: f64, axis: &mathcrab_plot::ResolvedAxis) -> f64 {
+    let full_turn = match axis.unit.as_deref().and_then(lookup_unit_info) {
+        Some(info) => info.scale.from_si(std::f64::consts::TAU),
+        None => std::f64::consts::TAU,
+    };
+    let span = axis.max - axis.min;
+    if full_turn.is_finite()
+        && full_turn > 0.0
+        && span.is_finite()
+        && span > 0.0
+        && (span - full_turn).abs() <= full_turn * 1.0e-6
+    {
+        let wrapped = axis.min + (angle - axis.min).rem_euclid(span);
+        let boundary_epsilon = span.abs() * 1.0e-6;
+        angle = if wrapped >= axis.max - boundary_epsilon {
+            axis.min
+        } else {
+            wrapped
+        };
+    }
+    angle
+}
+
 /// Convert a content-local pointer point to a live axis-unit coordinate readout.
 ///
 /// Returns `None` when the plot has no valid evaluation or the pointer lies
@@ -1057,6 +1158,7 @@ pub fn hover_plot(data: &PlotRenderData, content_point: Point) -> Option<PlotHov
                 Some(info) => info.scale.from_si(theta_rad),
                 None => theta_rad,
             };
+            let theta_display = wrap_angle_to_axis(theta_display, x_axis);
             let readout = format!(
                 "r = {}, θ = {}",
                 with_unit(radius, y_unit.as_deref()),
@@ -1180,6 +1282,100 @@ mod tests {
     }
 
     #[test]
+    fn add_trace_on_empty_plot_materialises_placeholder_and_remove_preserves_styles() {
+        let mut region = PlotRegion::xy();
+        assert!(region.plot.traces.is_empty());
+        add_trace(&mut region);
+        assert_eq!(region.plot.traces.len(), 2);
+        assert_eq!(region.plot.traces[0].color, Color::palette(0));
+        assert_eq!(region.plot.traces[1].color, Color::palette(1));
+
+        region.plot.traces[0].y_expr = Some("sin(x)".into());
+        region.plot.traces[0].color = Color::RED;
+        region.plot.traces[0].thickness = 4.0;
+        region.plot.traces[0].line_style = mathcrab_plot::LineStyle::Dashed;
+        region.plot.traces[1].y_expr = Some("cos(x)".into());
+        region.plot.traces[1].color = Color::GREEN;
+        region.plot.traces[1].style = TraceStyle::Points;
+        assert!(remove_trace(&mut region, 1));
+        assert_eq!(region.plot.traces.len(), 1);
+        assert_eq!(region.plot.traces[0].y_expr.as_deref(), Some("sin(x)"));
+        assert_eq!(region.plot.traces[0].color, Color::RED);
+        assert_eq!(region.plot.traces[0].thickness, 4.0);
+        assert_eq!(
+            region.plot.traces[0].line_style,
+            mathcrab_plot::LineStyle::Dashed
+        );
+    }
+
+    #[test]
+    fn plot_fields_never_overlap_and_stay_inside_content_at_small_sizes() {
+        let mut region = xy_region_with(&["sin(x)", "cos(x)", "tan(x)"]);
+        for (width, height) in [
+            (MIN_PLOT_WIDTH_PT, MIN_PLOT_HEIGHT_PT),
+            (120.0, 100.0),
+            (300.0, 230.0),
+        ] {
+            let fields = layout_plot_fields(&region, width, height);
+            assert!(!fields.is_empty());
+            for (index, field) in fields.iter().enumerate() {
+                assert!(
+                    field.rect.x >= 0.0
+                        && field.rect.y >= 0.0
+                        && field.rect.right() <= width + 1e-4
+                        && field.rect.bottom() <= height + 1e-4,
+                    "field {:?} out of bounds at {width}x{height}: {:?}",
+                    field.id,
+                    field.rect
+                );
+                for other in fields.iter().skip(index + 1) {
+                    let overlap = field.rect.x < other.rect.right() - 1e-4
+                        && other.rect.x < field.rect.right() - 1e-4
+                        && field.rect.y < other.rect.bottom() - 1e-4
+                        && other.rect.y < field.rect.bottom() - 1e-4;
+                    assert!(
+                        !overlap,
+                        "fields {:?} and {:?} overlap at {width}x{height}",
+                        field.id, other.id
+                    );
+                }
+            }
+        }
+        let mut polar = PlotRegion::polar();
+        polar.plot.traces.push(TraceSpec::polar("1 + cos(theta)"));
+        let data = evaluate_plot_region(
+            &polar,
+            &env_with(&[]),
+            MIN_PLOT_WIDTH_PT,
+            MIN_PLOT_HEIGHT_PT,
+        );
+        assert!(data.is_ok(), "polar min-size render: {:?}", data.error);
+
+        region.plot.traces.clear();
+        for count in [0usize, 1, 12, 40] {
+            if count > region.plot.traces.len() {
+                while region.plot.traces.len() < count {
+                    add_trace(&mut region);
+                    if region.plot.traces.len() == 1 && count > 0 {
+                        // add_trace on an empty plot adds two slots; keep the
+                        // requested count below.
+                    }
+                }
+            }
+            let fields = layout_plot_fields(&region, 300.0, 230.0);
+            for (index, field) in fields.iter().enumerate() {
+                for other in fields.iter().skip(index + 1) {
+                    let overlap = field.rect.y < other.rect.bottom() - 1e-4
+                        && other.rect.y < field.rect.bottom() - 1e-4
+                        && field.rect.x < other.rect.right() - 1e-4
+                        && other.rect.x < field.rect.right() - 1e-4;
+                    assert!(!overlap, "trace fields overlap for count {count}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn upward_environment_definitions_and_axis_expressions_evaluate_live() {
         let mut region = xy_region_with(&["a*sin(x)"]);
         region.plot.x_axes[0] = AxisSpec::new().with_label("x");
@@ -1264,6 +1460,12 @@ mod tests {
         assert!(data.is_ok(), "error: {:?}", data.error);
         let evaluated = data.evaluated.as_ref().unwrap();
         assert_eq!(evaluated.y_axes[0].spec.label.as_deref(), Some("y (cm)"));
+        let mut label_axis = AxisSpec::new().with_unit("s").with_label("time");
+        ensure_unit_aware_label(&mut label_axis, "x");
+        assert_eq!(label_axis.label.as_deref(), Some("time (s)"));
+        let mut prefixed_axis = AxisSpec::new().with_unit("cm").with_label("y (cm)");
+        ensure_unit_aware_label(&mut prefixed_axis, "y");
+        assert_eq!(prefixed_axis.label.as_deref(), Some("y (cm)"));
         assert!(
             data.scene.ops.iter().any(|op| matches!(
                 op,
@@ -1289,6 +1491,47 @@ mod tests {
             _ => None,
         });
         assert_eq!(polyline.unwrap().thickness, 2.0);
+    }
+
+    #[test]
+    fn polar_axis_overrides_use_display_degrees_for_bare_values() {
+        let mut polar = PlotRegion::polar();
+        polar.plot.traces.push(TraceSpec::polar("1 + cos(theta)"));
+        polar.axis_expressions.x_min = Some("0".into());
+        polar.axis_expressions.x_max = Some("360".into());
+        polar.axis_expressions.x_tick_step = Some("90".into());
+        polar.axis_expressions.y_max = Some("2".into());
+        let env = env_with(&[]);
+        let data = expect_plot(evaluate_plot_region(&polar, &env, 320.0, 300.0));
+        let evaluated = data.evaluated.as_ref().unwrap();
+        assert_eq!(evaluated.x_axes[0].min, 0.0);
+        assert!((evaluated.x_axes[0].max - 360.0).abs() < 1e-6);
+        assert_eq!(evaluated.x_axes[0].spec.tick_step, Some(90.0));
+        assert_eq!(evaluated.y_axes[0].max, 2.0);
+
+        // Explicit unit expressions keep their SI meaning (2*pi rad = 360 deg).
+        polar.axis_expressions.x_max = Some("2*pi rad".into());
+        polar.axis_expressions.x_tick_step = None;
+        let data = expect_plot(evaluate_plot_region(&polar, &env, 320.0, 300.0));
+        let evaluated = data.evaluated.as_ref().unwrap();
+        assert!((evaluated.x_axes[0].max - 360.0).abs() < 1e-6);
+
+        // Dimensioned XY axis placeholders accept bare display-unit numbers.
+        let mut xy = xy_region_with(&["x * 1 m"]);
+        xy.plot.y_axes[0] = AxisSpec::new().with_unit("cm").with_label("y");
+        xy.plot.traces[0].x_expr = Some("[0, 1]".into());
+        xy.plot.traces[0].y_expr = Some("[0 m, 1 m]".into());
+        xy.axis_expressions.y_min = Some("-2".into());
+        xy.axis_expressions.y_max = Some("200".into());
+        let data = expect_plot(evaluate_plot_region(&xy, &env, 360.0, 260.0));
+        let evaluated = data.evaluated.as_ref().unwrap();
+        assert_eq!(evaluated.y_axes[0].min, -2.0);
+        assert_eq!(evaluated.y_axes[0].max, 200.0);
+
+        // A wrong explicit unit is reported instead of silently retried.
+        xy.axis_expressions.y_max = Some("2 s".into());
+        let data = evaluate_plot_region(&xy, &env, 360.0, 260.0);
+        assert!(!data.is_ok());
     }
 
     #[test]
@@ -1332,6 +1575,15 @@ mod tests {
         assert!(hover.readout.contains("θ = 0 deg"), "{hover:?}");
         assert!(hover.x_value > 0.0);
         assert!(hover_plot(&data, center).is_some());
+
+        // Angles wrap into the displayed 0..360 deg axis range.
+        let bottom = Point {
+            x: center.x,
+            y: (area.y + area.height * 0.75) as f32,
+        };
+        let hover = hover_plot(&data, bottom).expect("inside lower polar area");
+        assert!(hover.readout.contains("θ = 270 deg"), "{hover:?}");
+        assert!((hover.y_value - 270.0).abs() < 1e-3, "{hover:?}");
     }
 
     #[test]
