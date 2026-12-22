@@ -327,7 +327,7 @@ fn emit_layout(node: &LayoutBox, origin: Point, depth: usize, out: &mut Vec<Draw
             let shift = non_negative(script.shift.0);
             let script_baseline = composite_baseline - shift;
             let script_y = script_baseline - non_negative(script_metrics.baseline.0);
-            let script_x = ox + non_negative(base_metrics.width.0);
+            let script_x = ox + non_negative(base_metrics.width.0) + non_negative(script.gap.0);
             emit_layout(
                 &script.script,
                 Point {
@@ -347,7 +347,7 @@ fn emit_layout(node: &LayoutBox, origin: Point, depth: usize, out: &mut Vec<Draw
             let shift = non_negative(script.shift.0);
             let script_baseline = composite_baseline + shift;
             let script_y = script_baseline - non_negative(script_metrics.baseline.0);
-            let script_x = ox + non_negative(base_metrics.width.0);
+            let script_x = ox + non_negative(base_metrics.width.0) + non_negative(script.gap.0);
             emit_layout(
                 &script.script,
                 Point {
@@ -1010,12 +1010,12 @@ fn emit_stretched_delimiter(
     if width <= 0.0 || height <= 0.0 {
         return;
     }
-    let stroke = (width * 0.12).clamp(0.7, 1.4);
-    let inset = (height * 0.04).min(width * 0.35);
+    let stroke = (width * 0.14).clamp(0.75, 1.35);
     let left = x + stroke * 0.5;
     let right = x + width - stroke * 0.5;
-    let top = y + inset;
-    let bottom = y + height - inset;
+    let mid = (left + right) * 0.5;
+    let top = y + (stroke * 0.35).min(height * 0.02);
+    let bottom = y + height - (stroke * 0.35).min(height * 0.02);
     match glyph {
         "[" => {
             out.push(DrawOp::Polyline {
@@ -1048,7 +1048,6 @@ fn emit_stretched_delimiter(
             });
         }
         "|" => {
-            let mid = x + width * 0.5;
             out.push(DrawOp::Line {
                 from: Point { x: mid, y: top },
                 to: Point { x: mid, y: bottom },
@@ -1056,25 +1055,31 @@ fn emit_stretched_delimiter(
             });
         }
         "(" | ")" => {
-            let bulge = width * 0.65;
+            // Smooth cubic-bezier parenthesis that grows vertically without
+            // getting fat horizontally, matching Mathcad Prime's vector
+            // delimiters around fractions, radicals and matrices.
             let sign = if glyph == "(" { 1.0 } else { -1.0 };
-            let cx = if glyph == "(" { x + width } else { x };
-            let points = vec![
-                Point { x: cx, y: top },
-                Point {
-                    x: cx - sign * bulge * 0.5,
-                    y: y + height * 0.25,
-                },
-                Point {
-                    x: cx - sign * bulge,
-                    y: y + height * 0.5,
-                },
-                Point {
-                    x: cx - sign * bulge * 0.5,
-                    y: y + height * 0.75,
-                },
-                Point { x: cx, y: bottom },
-            ];
+            let tip_x = mid + sign * (width - stroke) * 0.42;
+            let belly_x = mid - sign * (width - stroke) * 0.42;
+            let handle_y = height * 0.18;
+            let p0 = (tip_x, top);
+            let p1 = (belly_x, top + handle_y);
+            let p2 = (belly_x, bottom - handle_y);
+            let p3 = (tip_x, bottom);
+            let mut points = Vec::with_capacity(19);
+            for step in 0..=18 {
+                let t = step as f32 / 18.0;
+                let u = 1.0 - t;
+                let bx = u * u * u * p0.0
+                    + 3.0 * u * u * t * p1.0
+                    + 3.0 * u * t * t * p2.0
+                    + t * t * t * p3.0;
+                let by = u * u * u * p0.1
+                    + 3.0 * u * u * t * p1.1
+                    + 3.0 * u * t * t * p2.1
+                    + t * t * t * p3.1;
+                points.push(Point { x: bx, y: by });
+            }
             out.push(DrawOp::Polyline {
                 points,
                 closed: false,
@@ -1082,13 +1087,10 @@ fn emit_stretched_delimiter(
             });
         }
         "{" | "}" => {
-            let mid = x + width * 0.5;
             let outward = if glyph == "{" { left } else { right };
+            let inward = if glyph == "{" { right } else { left };
             let points = vec![
-                Point {
-                    x: outward + (mid - outward) * 0.4,
-                    y: top,
-                },
+                Point { x: inward, y: top },
                 Point {
                     x: mid,
                     y: top + height * 0.12,
@@ -1110,7 +1112,7 @@ fn emit_stretched_delimiter(
                     y: bottom - height * 0.12,
                 },
                 Point {
-                    x: outward + (mid - outward) * 0.4,
+                    x: inward,
                     y: bottom,
                 },
             ];

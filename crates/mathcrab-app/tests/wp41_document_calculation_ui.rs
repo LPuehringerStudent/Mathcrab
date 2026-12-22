@@ -792,7 +792,7 @@ fn origin_disable_region_auto_calculation_and_unit_systems_drive_live_eval() {
     assert!(app.select_region(use_id));
     assert!(app.edit_selected());
     assert!(app.editor_mut().select_all());
-    assert!(app.editor_mut().insert_text("base * 3"));
+    assert!(app.editor_mut().insert_text("base * 3 ="));
     app.refresh_sheet();
     assert!(!app.document().worksheet.calculation.auto_recalculate);
     assert!(
