@@ -283,6 +283,32 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
     references
 }
 
+/// Merge symbol summaries from multiple statements attached to one region.
+fn merge_statement_symbols(region: RegionId, statements: &[Statement]) -> StatementSymbols {
+    let mut merged = StatementSymbols::default();
+    let mut free: BTreeSet<SymbolRef> = BTreeSet::new();
+    let mut captured: BTreeSet<SymbolRef> = BTreeSet::new();
+    let mut self_refs: BTreeSet<SymbolRef> = BTreeSet::new();
+    for statement in statements {
+        let symbols = extract_statement_symbols(region, statement);
+        merged.defines.extend(symbols.defines);
+        merged.references.extend(symbols.references);
+        if merged.params.is_empty() {
+            merged.params = symbols.params;
+        }
+        merged.duplicate_params.extend(symbols.duplicate_params);
+        merged.truncated |= symbols.truncated;
+        merged.uses_self |= symbols.uses_self;
+        free.extend(symbols.free_references);
+        captured.extend(symbols.captured);
+        self_refs.extend(symbols.self_references);
+    }
+    merged.free_references = free.into_iter().collect();
+    merged.captured = captured.into_iter().collect();
+    merged.self_references = self_refs.into_iter().collect();
+    merged
+}
+
 /// True for names treated as constants or units when unbound.
 pub fn is_builtin_constant_or_unit(name: &str) -> bool {
     matches!(
@@ -384,20 +410,30 @@ impl DependencyIndex {
     /// math regions; those still appear in [`Self::order`] so callers can keep
     /// deterministic plans and reading-order positions.
     pub fn build(regions: &[(RegionId, Option<Statement>)]) -> Self {
+        let multi: Vec<(RegionId, Vec<Statement>)> = regions
+            .iter()
+            .map(|(id, statement)| (*id, statement.iter().cloned().collect::<Vec<Statement>>()))
+            .collect();
+        Self::build_multi(&multi)
+    }
+
+    /// Build the dependency index when one region (such as an input table)
+    /// contributes multiple synthetic definition statements.
+    pub fn build_multi(regions: &[(RegionId, Vec<Statement>)]) -> Self {
         let mut index = Self::default();
         let mut current: BTreeMap<String, RegionId> = BTreeMap::new();
 
-        for (region_id, statement) in regions {
+        for (region_id, statements) in regions {
             if index.order.contains(region_id) {
                 continue;
             }
             index.order.push(*region_id);
             index.dependencies.entry(*region_id).or_default();
             index.dependents.entry(*region_id).or_default();
-            let Some(statement) = statement else {
+            if statements.is_empty() {
                 continue;
-            };
-            let symbols = extract_statement_symbols(*region_id, statement);
+            }
+            let symbols = merge_statement_symbols(*region_id, statements);
             let mut resolved_for_region: BTreeMap<String, RegionId> = BTreeMap::new();
             let mut unresolved_for_region: BTreeSet<SymbolRef> = BTreeSet::new();
 

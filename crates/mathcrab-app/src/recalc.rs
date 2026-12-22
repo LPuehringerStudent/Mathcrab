@@ -14,9 +14,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mathcrab_core::{Environment, EvalError, Statement, Value};
+use mathcrab_core::{EvalError, Statement, Value};
+use mathcrab_document::{CalculationSettings, TableData};
 
+use crate::calculation::environment_for_settings;
 use crate::dependency::{DependencyIndex, RegionId};
+use crate::document_regions::table_column_statements;
 
 /// Lifecycle state of one region's evaluation result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,6 +92,8 @@ pub struct RegionSpec {
     pub parse_invalid: bool,
     /// True for plain text regions (never evaluated).
     pub is_text: bool,
+    /// Input-table data defining column vectors when present.
+    pub table: Option<TableData>,
 }
 
 impl RegionSpec {
@@ -100,6 +105,7 @@ impl RegionSpec {
             statement: Some(statement),
             parse_invalid: false,
             is_text: false,
+            table: None,
         }
     }
 
@@ -115,6 +121,7 @@ impl RegionSpec {
             statement: last_valid,
             parse_invalid: true,
             is_text: false,
+            table: None,
         }
     }
 
@@ -126,6 +133,7 @@ impl RegionSpec {
             statement: None,
             parse_invalid: false,
             is_text: false,
+            table: None,
         }
     }
 
@@ -137,7 +145,25 @@ impl RegionSpec {
             statement: None,
             parse_invalid: false,
             is_text: true,
+            table: None,
         }
+    }
+
+    /// Input-table region defining one vector per column in reading order.
+    pub fn table(id: RegionId, source: impl Into<String>, table: TableData) -> Self {
+        Self {
+            id,
+            source: source.into(),
+            statement: None,
+            parse_invalid: false,
+            is_text: false,
+            table: Some(table),
+        }
+    }
+
+    /// True when this spec carries evaluable content (math statement or table).
+    pub fn has_content(&self) -> bool {
+        !self.is_text && (self.statement.is_some() || self.table.is_some())
     }
 }
 
@@ -289,12 +315,54 @@ pub struct IncrementalEngine {
     generation: u64,
     eval_counts: BTreeMap<RegionId, u64>,
     last_report: SyncReport,
+    calculation: CalculationSettings,
 }
 
 impl IncrementalEngine {
     /// Create an empty engine.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Worksheet calculation settings currently applied by the evaluator.
+    pub fn calculation_settings(&self) -> &CalculationSettings {
+        &self.calculation
+    }
+
+    /// Configure `ORIGIN`, `TOL`, `CTOL`, and related calculation settings.
+    ///
+    /// Returns `true` when the settings changed; all tracked evaluable regions
+    /// are then marked pending so the next snapshot pass recomputes them.
+    pub fn set_calculation_settings(&mut self, settings: CalculationSettings) -> bool {
+        let settings = settings.clamped();
+        if self.calculation == settings {
+            return false;
+        }
+        self.calculation = settings;
+        let ids: Vec<RegionId> = self.order.clone();
+        for id in ids {
+            let has_content = self
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.spec.has_content());
+            if !has_content {
+                continue;
+            }
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.state = if entry.result.is_some() {
+                    RegionState::Stale
+                } else {
+                    RegionState::Pending
+                };
+            }
+            self.pending_dirty.insert(id);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generation = 1;
+        }
+        self.refresh_stale_states();
+        true
     }
 
     /// Sync an ordered reading-order snapshot and evaluate dirty regions now.
@@ -348,6 +416,7 @@ impl IncrementalEngine {
                     let changed = old_spec != &spec;
                     if changed {
                         let effective = old_spec.statement != spec.statement
+                            || old_spec.table != spec.table
                             || old_spec.is_text != spec.is_text;
                         let parse = old_spec.parse_invalid != spec.parse_invalid;
                         if effective {
@@ -379,19 +448,29 @@ impl IncrementalEngine {
         }
         self.order = new_order;
 
-        let graph_inputs: Vec<(RegionId, Option<Statement>)> = self
+        let graph_inputs: Vec<(RegionId, Vec<Statement>)> = self
             .order
             .iter()
             .filter_map(|id| {
                 let entry = self.entries.get(id)?;
                 if entry.spec.is_text {
-                    Some((*id, None))
+                    Some((*id, Vec::new()))
+                } else if let Some(table) = &entry.spec.table {
+                    Some((*id, table_column_statements(table)))
                 } else {
-                    Some((*id, entry.spec.statement.clone()))
+                    Some((
+                        *id,
+                        entry
+                            .spec
+                            .statement
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<Statement>>(),
+                    ))
                 }
             })
             .collect();
-        let new_graph = DependencyIndex::build(&graph_inputs);
+        let new_graph = DependencyIndex::build_multi(&graph_inputs);
 
         for id in &self.order {
             let Some(entry) = self.entries.get_mut(id) else {
@@ -438,8 +517,7 @@ impl IncrementalEngine {
         // must be scheduled even if content equality looked unchanged.
         for id in &self.order {
             if let Some(entry) = self.entries.get(id)
-                && !entry.spec.is_text
-                && entry.spec.statement.is_some()
+                && entry.spec.has_content()
                 && entry.result.is_none()
             {
                 dirty_roots.insert(*id);
@@ -502,7 +580,7 @@ impl IncrementalEngine {
             let Some(entry) = self.entries.get(id) else {
                 continue;
             };
-            if !entry.spec.is_text && entry.spec.statement.is_some() {
+            if entry.spec.has_content() {
                 pending_dirty.insert(*id);
                 if entry.result.is_some() {
                     if let Some(entry) = self.entries.get_mut(id) {
@@ -512,7 +590,9 @@ impl IncrementalEngine {
                     entry.state = RegionState::Pending;
                 }
             } else if let Some(entry) = self.entries.get_mut(id) {
-                if entry.spec.is_text || entry.spec.statement.is_none() {
+                if entry.spec.is_text
+                    || (entry.spec.statement.is_none() && entry.spec.table.is_none())
+                {
                     // Text and empty/parse-invalid-without-last-valid regions
                     // cannot retain an older expression's raw value.
                     entry.result = None;
@@ -569,7 +649,7 @@ impl IncrementalEngine {
         let pending = std::mem::take(&mut self.pending_dirty);
         let cycle_ids: BTreeSet<RegionId> = self.graph.cycles.iter().flatten().copied().collect();
         let order = self.order.clone();
-        let mut env = Environment::new();
+        let mut env = environment_for_settings(&self.calculation);
         let mut evaluated = Vec::new();
 
         for id in order {
@@ -577,6 +657,36 @@ impl IncrementalEngine {
                 continue;
             };
             if entry.spec.is_text {
+                continue;
+            }
+            if let Some(table) = entry.spec.table.clone() {
+                let mut table_error: Option<EvalError> = None;
+                for statement in table_column_statements(&table) {
+                    if let Err(error) = env.exec(&statement)
+                        && table_error.is_none()
+                    {
+                        table_error = Some(error);
+                    }
+                }
+                if pending.contains(&id) {
+                    let result = if cycle_ids.contains(&id) {
+                        Err(EvalError::InvalidArgument(format!(
+                            "dependency cycle involving region {id}"
+                        )))
+                    } else if let Some(error) = table_error {
+                        Err(error)
+                    } else {
+                        Ok(Value::Undefined)
+                    };
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        entry.result = Some(result);
+                    }
+                    let count = self.eval_counts.entry(id).or_insert(0);
+                    *count = count.saturating_add(1);
+                    evaluated.push(id);
+                } else if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.result = Some(Ok(Value::Undefined));
+                }
                 continue;
             }
             let Some(statement) = entry.spec.statement.clone() else {
@@ -898,7 +1008,7 @@ impl IncrementalEngine {
                 };
                 continue;
             }
-            if entry.spec.statement.is_none() {
+            if entry.spec.statement.is_none() && entry.spec.table.is_none() {
                 entry.state = RegionState::Empty;
                 continue;
             }
@@ -922,11 +1032,21 @@ fn normalize_specs(specs: &[RegionSpec]) -> Vec<RegionSpec> {
     normalized
 }
 
+/// Evaluate a complete snapshot with a fresh engine using explicit worksheet
+/// calculation settings (`ORIGIN`, `TOL`, `CTOL`, seed).
+pub fn full_recompute_with_settings(
+    specs: &[RegionSpec],
+    settings: CalculationSettings,
+) -> BTreeMap<RegionId, RegionEvaluation> {
+    let mut engine = IncrementalEngine::new();
+    engine.set_calculation_settings(settings);
+    engine.sync(specs);
+    engine.evaluations_snapshot()
+}
+
 /// Evaluate a complete snapshot with a fresh engine.
 ///
 /// Used by tests and as the correctness fallback for incremental results.
 pub fn full_recompute(specs: &[RegionSpec]) -> BTreeMap<RegionId, RegionEvaluation> {
-    let mut engine = IncrementalEngine::new();
-    engine.sync(specs);
-    engine.evaluations_snapshot()
+    full_recompute_with_settings(specs, CalculationSettings::default())
 }

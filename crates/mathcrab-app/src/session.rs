@@ -232,22 +232,26 @@ impl EditorSession {
     /// their exact plain text. Each buffer starts with its caret at the end of
     /// the source.
     pub fn from_worksheet(worksheet: &Worksheet) -> Self {
-        let mut session = Self::default();
-        for region in worksheet.regions() {
-            match &region.kind {
-                RegionKind::Math(statement) => {
-                    session
-                        .regions
-                        .insert(region.id, RegionEdit::from_statement(statement));
+        fn register(session: &mut EditorSession, regions: &[mathcrab_document::Region]) {
+            for region in regions {
+                match &region.kind {
+                    RegionKind::Math(statement) => {
+                        session
+                            .regions
+                            .insert(region.id, RegionEdit::from_statement(statement));
+                    }
+                    RegionKind::Text(text) => {
+                        session
+                            .regions
+                            .insert(region.id, RegionEdit::from_text(text));
+                    }
+                    RegionKind::Area(area) => register(session, &area.children),
+                    _ => {}
                 }
-                RegionKind::Text(text) => {
-                    session
-                        .regions
-                        .insert(region.id, RegionEdit::from_text(text));
-                }
-                _ => {}
             }
         }
+        let mut session = Self::default();
+        register(&mut session, worksheet.regions());
         session
     }
 
@@ -515,11 +519,7 @@ impl EditorSession {
     /// worksheet when it is not already tracked (for example after redo of a
     /// structural creation).
     pub fn ensure_region_from_worksheet(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
-        let Some(region) = worksheet
-            .regions()
-            .iter()
-            .find(|region| region.id == region_id)
-        else {
+        let Some(region) = crate::document_regions::find_region(worksheet, region_id) else {
             return false;
         };
         if self.regions.contains_key(&region_id) {
