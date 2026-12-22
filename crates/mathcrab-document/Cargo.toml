@@ -12,6 +12,7 @@ authors.workspace = true
 
 [dependencies]
 mathcrab-core.workspace = true
+mathcrab-plot = { path = "../mathcrab-plot" }
 roxmltree = "0.21.3"
 # `deflate-flate2-zlib-rs` reads OPC deflate entries without pulling zip's
 # default encryption or extra codec features.

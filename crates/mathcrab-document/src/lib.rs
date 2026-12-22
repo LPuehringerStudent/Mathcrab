@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use mathcrab_core::Statement;
+use mathcrab_plot::{AxisSpec, Plot, PlotKind};
 
 pub mod mcdx;
 pub mod mcrab;
@@ -20,8 +21,9 @@ pub use mcrab::{
     FORMAT_NAME, FORMAT_VERSION, MAX_AST_DEPTH, MAX_CONTAINER_CHILDREN, MAX_CONTAINER_DEPTH,
     MAX_FILE_BYTES, MAX_HEADER_FOOTER_ITEMS, MAX_HEADER_FOOTER_TEXT_BYTES, MAX_IMAGE_BYTES,
     MAX_IMAGE_DISPLAY_PT, MAX_IMAGE_ENCODED_BYTES, MAX_INCLUDE_DEPTH, MAX_JSON_DEPTH,
-    MAX_METADATA_BYTES, MAX_PAGE_DIMENSION_PT, MAX_PAGE_NUMBER, MAX_PROTECTION_HASH_LEN,
-    MAX_REGIONS, MAX_RELATIVE_PATH_LEN, MAX_SUPPORTED_VERSION, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
+    MAX_METADATA_BYTES, MAX_PAGE_DIMENSION_PT, MAX_PAGE_NUMBER, MAX_PLOT_AXES, MAX_PLOT_MARKERS,
+    MAX_PLOT_STRING_BYTES, MAX_PLOT_TRACES, MAX_PROTECTION_HASH_LEN, MAX_REGIONS,
+    MAX_RELATIVE_PATH_LEN, MAX_SUPPORTED_VERSION, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
     MAX_TABLE_ROWS, MAX_TOTAL_PAGES_OFFSET, McrabError, ResolvedRegion, from_mcrab_bytes,
     from_mcrab_str, read_mcrab_path, read_mcrab_reader, resolve_includes, resolve_includes_path,
     to_mcrab_bytes, to_mcrab_string, write_mcrab_path,
@@ -467,8 +469,133 @@ pub struct IncludeWorksheet {
 /// Values are any valid JSON value; keys are sorted in canonical output.
 pub type Metadata = serde_json::Map<String, serde_json::Value>;
 
+/// Default X/Y axis span for a newly inserted XY plot, matching Mathcad
+/// Prime's linear axis defaults (`-10..10`).
+pub const DEFAULT_XY_AXIS_RANGE: (f64, f64) = (-10.0, 10.0);
+
+/// Default angular span for a newly inserted polar plot, in degrees.
+pub const DEFAULT_POLAR_ANGLE_RANGE: (f64, f64) = (0.0, 360.0);
+
+/// Inline axis limit expressions displayed as editable placeholders on a plot
+/// region. Each field stores an expression (not a number); the plot bridge
+/// resolves it against the worksheet environment at evaluation time.
+///
+/// For XY plots `x_*` addresses the primary X axis and `y_*` the primary Y
+/// axis. For polar plots `x_*` addresses the angular axis and `y_*` the radial
+/// axis, mirroring the plot engine's primary axis layout.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlotAxisExpressions {
+    /// Expression overriding the primary X (or angular) minimum.
+    pub x_min: Option<String>,
+    /// Expression overriding the primary X (or angular) maximum.
+    pub x_max: Option<String>,
+    /// Expression overriding the primary X (or angular) second-tick step.
+    pub x_tick_step: Option<String>,
+    /// Expression overriding the primary Y (or radial) minimum.
+    pub y_min: Option<String>,
+    /// Expression overriding the primary Y (or radial) maximum.
+    pub y_max: Option<String>,
+    /// Expression overriding the primary Y (or radial) second-tick step.
+    pub y_tick_step: Option<String>,
+}
+
+impl PlotAxisExpressions {
+    /// True when no axis limit expression override is set.
+    pub fn is_empty(&self) -> bool {
+        self.x_min.is_none()
+            && self.x_max.is_none()
+            && self.x_tick_step.is_none()
+            && self.y_min.is_none()
+            && self.y_max.is_none()
+            && self.y_tick_step.is_none()
+    }
+}
+
+/// Persisted 2D XY or polar plot region payload.
+///
+/// The embedded [`Plot`] owns the plot kind, title, axes, traces, markers,
+/// gridline, background and legend settings from `mathcrab-plot`. The
+/// surrounding fields carry Mathcad plot-region presentation state and the
+/// inline axis placeholders edited directly on the worksheet canvas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotRegion {
+    /// Plot model evaluated by `mathcrab-plot`.
+    pub plot: Plot,
+    /// Shared inline X-axis (or polar θ-axis) expression placeholder.
+    ///
+    /// Empty or `None` means the default independent variable (`x` for XY,
+    /// `theta` for polar). Simple identifiers become the sampling parameter
+    /// for function traces.
+    pub x_expression: Option<String>,
+    /// Whether inline axis-expression placeholders are shown on the canvas
+    /// (Mathcad `show-axis-expressions`), default `true`.
+    pub show_axis_expressions: bool,
+    /// Whether the XY plot uses equal axis scales (Mathcad `equal-scale`),
+    /// default `false`.
+    pub equal_scale: bool,
+    /// Inline axis min/max/second-tick expression placeholders.
+    pub axis_expressions: PlotAxisExpressions,
+}
+
+impl PlotRegion {
+    /// Wrap a plot model as a worksheet plot region with default presentation.
+    pub fn new(plot: Plot) -> Self {
+        Self {
+            plot,
+            x_expression: None,
+            show_axis_expressions: true,
+            equal_scale: false,
+            axis_expressions: PlotAxisExpressions::default(),
+        }
+    }
+
+    /// Create an empty XY plot with Mathcad Prime defaults: linear X range
+    /// `-10..10`, auto-ranged Y, a single empty trace slot and axis labels.
+    pub fn xy() -> Self {
+        let mut plot = Plot::xy();
+        plot.x_axes = vec![
+            AxisSpec::new()
+                .with_range(DEFAULT_XY_AXIS_RANGE.0, DEFAULT_XY_AXIS_RANGE.1)
+                .with_label("x"),
+        ];
+        plot.y_axes = vec![AxisSpec::new().with_label("y")];
+        Self::new(plot)
+    }
+
+    /// Create an empty polar plot with Mathcad Prime defaults: angular range
+    /// `0..360 deg`, auto-ranged radial axis, and axis labels.
+    pub fn polar() -> Self {
+        let mut plot = Plot::polar();
+        plot.x_axes = vec![
+            AxisSpec::new()
+                .with_range(DEFAULT_POLAR_ANGLE_RANGE.0, DEFAULT_POLAR_ANGLE_RANGE.1)
+                .with_scale(mathcrab_plot::AxisScale::Linear)
+                .with_unit("deg")
+                .with_label("θ"),
+        ];
+        plot.y_axes = vec![AxisSpec::new().with_label("r")];
+        Self::new(plot)
+    }
+
+    /// Plot kind (`Xy` or `Polar`).
+    pub fn kind(&self) -> PlotKind {
+        self.plot.kind
+    }
+
+    /// Mutable access to the primary X (or angular) axis specification.
+    pub fn primary_x_axis_mut(&mut self) -> Option<&mut AxisSpec> {
+        self.plot.x_axes.first_mut()
+    }
+
+    /// Mutable access to the primary Y (or radial) axis specification.
+    pub fn primary_y_axis_mut(&mut self) -> Option<&mut AxisSpec> {
+        self.plot.y_axes.first_mut()
+    }
+}
+
 /// Content of a worksheet region.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum RegionKind {
     /// A math statement evaluated in reading order.
     Math(Statement),
@@ -488,6 +615,8 @@ pub enum RegionKind {
     SolveBlock(SolveBlock),
     /// Include another `.mcrab` worksheet at this point in reading order.
     Include(IncludeWorksheet),
+    /// Interactive 2D XY or polar plot region.
+    Plot(PlotRegion),
 }
 
 /// A positioned worksheet region with a stable unique identifier.
