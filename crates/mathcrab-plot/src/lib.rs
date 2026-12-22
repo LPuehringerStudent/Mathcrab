@@ -1,4 +1,5 @@
-//! Toolkit-independent 2D XY and polar plot engine for Mathcrab.
+//! Toolkit-independent 2D XY, polar, contour, and software-rendered 3D plot
+//! engine for Mathcrab.
 //!
 //! The crate owns three deterministic stages:
 //!
@@ -45,13 +46,21 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod contour;
 pub mod error;
 pub mod eval;
 pub mod geometry;
 pub mod layout;
 pub mod model;
+pub mod plot3d;
 pub mod ticks;
 
+pub use contour::{
+    ColorMap, ContourBandPolygon, ContourGrid, ContourIsoline, ContourLevels, ContourNode,
+    ContourSpec, DEFAULT_CONTOUR_GRID_RESOLUTION, EvaluatedContour, MAX_CONTOUR_GRID_RESOLUTION,
+    MAX_CONTOUR_LEVELS, MIN_CONTOUR_GRID_RESOLUTION, evaluate_contour_plot, extract_filled_bands,
+    extract_isolines,
+};
 pub use error::PlotError;
 pub use eval::{
     AxisOverrideExpressions, AxisTick, EvaluatedMarker, EvaluatedPlot, EvaluatedTrace, PlotPoint,
@@ -67,6 +76,13 @@ pub use model::{
     AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, GridSpec, LegendPosition, LegendSpec,
     LineStyle, MarkerOrientation, MarkerSpec, Plot, PlotKind, PlotLimits, SamplingConfig,
     SymbolKind, TraceDomain, TraceSpec, TraceStyle,
+};
+pub use plot3d::{
+    Bounds3, Camera3D, DEFAULT_PITCH_DEG, DEFAULT_PLOT3D_GRID_RESOLUTION, DEFAULT_YAW_DEG,
+    DEFAULT_ZOOM, EvaluatedPlot3D, EvaluatedTrace3D, MAX_PITCH_DEG, MAX_PLOT3D_GRID_RESOLUTION,
+    MAX_ZOOM, MIN_PITCH_DEG, MIN_PLOT3D_GRID_RESOLUTION, MIN_ZOOM, Plot3DSpec, Point3,
+    ProjectedPoint, Projection, Trace3DGeometry, Trace3DKind, depth_order_back_to_front,
+    evaluate_plot3d,
 };
 pub use ticks::{
     auto_range, format_tick, format_tick_with_step, linear_ticks_with_step, log10_ticks,

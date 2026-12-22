@@ -191,7 +191,7 @@ impl Matrix {
     }
 }
 
-fn is_scalar_element(value: &Value) -> bool {
+pub(crate) fn is_scalar_element(value: &Value) -> bool {
     match value {
         Value::Number(number) => number_components_finite(*number),
         Value::Quantity(quantity) => {
