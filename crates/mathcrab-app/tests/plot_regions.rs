@@ -1,0 +1,1150 @@
+//! WP-36 integration tests for interactive 2D XY & polar plot regions.
+//!
+//! Covers `.mcrab` persistence, dependency tracking and live recalculation
+//! after upstream edits, the Plots Ribbon tab, inline placeholder editing,
+//! comma-separated multi-trace entry, hover coordinates, drag-move/resize,
+//! and vector PDF export paths.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use flate2::read::ZlibDecoder;
+use mathcrab_app::app::MathcrabApp;
+use mathcrab_app::domain::{
+    REGION_PADDING, RegionDisplayKind, evaluate_worksheet, evaluate_worksheet_with_editor,
+    load_document,
+};
+use mathcrab_app::export::{PageSelection, export_pdf_from_regions, export_worksheet_pdf};
+use mathcrab_app::plot_ui::{
+    MIN_PLOT_HEIGHT_PT, MIN_PLOT_WIDTH_PT, PlotFieldId, PlotHover, PlotRenderData,
+};
+use mathcrab_app::recalc::IncrementalEngine;
+use mathcrab_app::ribbon_model::RibbonAction;
+use mathcrab_app::session::EditorSession;
+use mathcrab_app::startup::StartupOptions;
+use mathcrab_core::Statement;
+use mathcrab_document::{
+    Page, PlotRegion, Position, RegionKind, Size, Worksheet, from_mcrab_str, to_mcrab_string,
+};
+use mathcrab_parser::parse_statement;
+use mathcrab_plot::{
+    AxisSpec, AxisStyle, Color, LineStyle, MarkerSpec, SymbolKind, TraceSpec, TraceStyle,
+};
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("mathcrab-wp36-{}-{label}-{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn math(source: &str) -> RegionKind {
+    RegionKind::Math(parse_statement(source).expect("parse math fixture"))
+}
+
+fn live_plots_worksheet() -> Worksheet {
+    let mut ws = Worksheet::new("Interactive plots");
+    ws.pages = vec![Page {
+        width: 792.0,
+        height: 612.0,
+    }];
+    ws.add(Position { x: 72.0, y: 36.0 }, math("a := 2"));
+    ws.add(Position { x: 72.0, y: 64.0 }, math("f(x) := a*sin(x)"));
+    ws.add(
+        Position { x: 72.0, y: 92.0 },
+        math("g(x) := 0.6*a*cos(2*x)"),
+    );
+
+    let mut xy = PlotRegion::xy();
+    xy.plot.title = "Live XY plot".into();
+    xy.plot.x_axes = vec![
+        AxisSpec::new()
+            .with_range(-std::f64::consts::TAU, std::f64::consts::TAU)
+            .with_label("x"),
+    ];
+    xy.plot.y_axes = vec![AxisSpec::new().with_unit("m").with_label("y")];
+    xy.plot.traces = vec![
+        TraceSpec::function("f(x) * 1 m")
+            .with_name("f(x) m")
+            .with_color(Color::BLUE)
+            .with_thickness(2.0),
+        TraceSpec::function("g(x) * 1 m")
+            .with_name("g(x) m")
+            .with_color(Color::ORANGE)
+            .with_line_style(LineStyle::Dashed)
+            .with_style(TraceStyle::LinesAndPoints)
+            .with_symbol(SymbolKind::Diamond),
+    ];
+    xy.x_expression = Some("x".into());
+    xy.axis_expressions.x_max = Some("2*pi".into());
+    xy.axis_expressions.y_tick_step = Some("1 m".into());
+    xy.plot.gridlines.x = true;
+    xy.plot.gridlines.y = true;
+    xy.plot.legend.visible = true;
+    xy.plot
+        .markers
+        .push(MarkerSpec::horizontal(100.0).with_unit("cm"));
+    xy.plot.markers.push(MarkerSpec::vertical(1.0));
+    let xy_id = ws.add(Position { x: 72.0, y: 140.0 }, RegionKind::Plot(xy));
+    ws.set_region_size(
+        xy_id,
+        Some(Size {
+            width: 336.0,
+            height: 260.0,
+        }),
+    );
+
+    let mut polar = PlotRegion::polar();
+    polar.plot.title = "Polar rose".into();
+    polar.plot.y_axes[0] = polar.plot.y_axes[0].clone().with_range(0.0, 2.5);
+    polar.plot.traces = vec![
+        TraceSpec::polar("2*cos(3*theta)")
+            .with_name("2 cos(3θ)")
+            .with_color(Color::GREEN)
+            .with_thickness(1.5)
+            .with_style(TraceStyle::LinesAndPoints)
+            .with_symbol(SymbolKind::Circle),
+    ];
+    polar.plot.legend.visible = false;
+    let polar_id = ws.add(Position { x: 424.0, y: 140.0 }, RegionKind::Plot(polar));
+    ws.set_region_size(
+        polar_id,
+        Some(Size {
+            width: 288.0,
+            height: 280.0,
+        }),
+    );
+    ws
+}
+
+fn build_harness(app: MathcrabApp) -> Harness<'static, MathcrabApp> {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1280.0, 950.0))
+        .with_pixels_per_point(2.0)
+        .with_max_steps(16)
+        .allow_missing_glyphs()
+        .build_ui_state(
+            |ui, app: &mut MathcrabApp| {
+                app.show(ui);
+            },
+            app,
+        );
+    harness.run();
+    harness
+}
+
+fn app_for_worksheet(dir: &Path, label: &str, worksheet: &Worksheet) -> (MathcrabApp, PathBuf) {
+    let path = dir.join(format!("{label}.mcrab"));
+    fs::write(&path, to_mcrab_string(worksheet).unwrap()).unwrap();
+    let app = MathcrabApp::with_paths(
+        StartupOptions {
+            open: Some(path.clone()),
+        },
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    assert!(
+        app.status_error().is_none(),
+        "load error: {:?}",
+        app.status_error()
+    );
+    (app, path)
+}
+
+fn plot_display(app: &MathcrabApp, region_id: u64) -> (PlotRegion, PlotRenderData) {
+    let region = app
+        .sheet()
+        .regions
+        .iter()
+        .find(|region| region.id == region_id)
+        .expect("plot region display");
+    match &region.kind {
+        RegionDisplayKind::Plot { plot, render } => (plot.clone(), render.clone()),
+        other => panic!("expected plot display, got {other:?}"),
+    }
+}
+
+fn click_at(harness: &mut Harness<'static, MathcrabApp>, pos: egui::Pos2) {
+    harness.hover_at(pos);
+    harness.step();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+    }
+    harness.run();
+}
+
+fn drag_at(harness: &mut Harness<'static, MathcrabApp>, start: egui::Pos2, end: egui::Pos2) {
+    harness.hover_at(start);
+    harness.step();
+    harness.drag_at(start);
+    harness.step();
+    harness.hover_at(end);
+    harness.step();
+    harness.drop_at(end);
+    harness.step();
+    harness.run();
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start >= haystack.len() {
+        return None;
+    }
+    haystack[start..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|offset| offset + start)
+}
+
+fn decompress_pdf_streams(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(stream_pos) = find_bytes(raw, b"stream", cursor) {
+        let mut start = stream_pos + b"stream".len();
+        if raw.get(start) == Some(&b'\r') {
+            start += 1;
+        }
+        if raw.get(start) == Some(&b'\n') {
+            start += 1;
+        }
+        let Some(end_pos) = find_bytes(raw, b"endstream", start) else {
+            break;
+        };
+        let mut compressed = &raw[start..end_pos];
+        while compressed
+            .last()
+            .is_some_and(|byte| *byte == b'\r' || *byte == b'\n')
+        {
+            compressed = &compressed[..compressed.len() - 1];
+        }
+        let mut decoded = Vec::new();
+        if ZlibDecoder::new(compressed)
+            .read_to_end(&mut decoded)
+            .is_ok()
+        {
+            out.extend_from_slice(&decoded);
+            out.push(b'\n');
+        }
+        cursor = end_pos + b"endstream".len();
+    }
+    out
+}
+
+#[test]
+fn plot_regions_round_trip_mcrab_and_evaluate_against_worksheet_definitions() {
+    let ws = live_plots_worksheet();
+    let encoded = to_mcrab_string(&ws).expect("serialize plots worksheet");
+    let decoded = from_mcrab_str(&encoded).expect("strict parse plots worksheet");
+    assert_eq!(decoded, ws);
+    // Canonical second pass is byte-identical.
+    assert_eq!(to_mcrab_string(&decoded).unwrap(), encoded);
+
+    let displays = evaluate_worksheet(&decoded);
+    let plot_regions: Vec<_> = displays
+        .iter()
+        .filter(|region| matches!(region.kind, RegionDisplayKind::Plot { .. }))
+        .collect();
+    assert_eq!(plot_regions.len(), 2);
+    let xy_id = plot_regions[0].id;
+    assert!(matches!(
+        &decoded.region(xy_id).unwrap().kind,
+        RegionKind::Plot(plot) if plot.plot.traces.len() == 2
+    ));
+    let RegionDisplayKind::Plot { plot, render } = &plot_regions[0].kind else {
+        unreachable!()
+    };
+    assert!(render.is_ok(), "XY render error: {:?}", render.error);
+    assert_eq!(plot.x_expression.as_deref(), Some("x"));
+    assert_eq!(plot.axis_expressions.x_max.as_deref(), Some("2*pi"));
+    assert_eq!(plot.plot.traces[0].y_expr.as_deref(), Some("f(x) * 1 m"));
+    let evaluated = render.evaluated.as_ref().unwrap();
+    assert_eq!(evaluated.kind, mathcrab_plot::PlotKind::Xy);
+    assert_eq!(evaluated.y_axes[0].spec.label.as_deref(), Some("y (m)"));
+    assert_eq!(evaluated.traces.len(), 2);
+    assert!(evaluated.traces[0].point_count > 32);
+    assert_eq!(evaluated.markers.len(), 2);
+    assert_eq!(evaluated.x_axes[0].spec.axis_style, AxisStyle::Boxed);
+
+    let polar_region = &plot_regions[1];
+    let RegionDisplayKind::Plot { render, .. } = &polar_region.kind else {
+        unreachable!()
+    };
+    assert!(render.is_ok(), "polar render error: {:?}", render.error);
+    let evaluated = render.evaluated.as_ref().unwrap();
+    assert_eq!(evaluated.kind, mathcrab_plot::PlotKind::Polar);
+    assert_eq!(evaluated.traces.len(), 1);
+    assert!(evaluated.traces[0].point_count > 64);
+    assert!(
+        render
+            .scene
+            .ops
+            .iter()
+            .any(|op| matches!(op, mathcrab_plot::PlotDrawOp::Polyline { .. })),
+        "polar trace emits vector polylines"
+    );
+    assert!(
+        render.scene.ops.iter().any(|op| matches!(
+            op,
+            mathcrab_plot::PlotDrawOp::Text { text, .. } if text == "Polar rose"
+        )),
+        "plot title rendered"
+    );
+    assert!(
+        render
+            .fields
+            .iter()
+            .any(|field| field.id == PlotFieldId::TraceY(0) && field.value == "2*cos(3*theta)"),
+        "polar inline r placeholder exists"
+    );
+
+    // Persistence through a real file and load_document matches exactly.
+    let dir = temp_dir("roundtrip");
+    let path = dir.join("plots.mcrab");
+    fs::write(&path, &encoded).unwrap();
+    let document = load_document(&path).unwrap();
+    assert_eq!(document.worksheet, ws);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dependency_graph_tracks_plot_expressions_and_upstream_edits_update_plots_live() {
+    let dir = temp_dir("live-update");
+    let ws = live_plots_worksheet();
+    let (mut app, _path) = app_for_worksheet(&dir, "live", &ws);
+    let summary = app.accessible_summary();
+    assert!(summary.contains("evaluation"), "{summary}");
+
+    let plot_id = app
+        .document()
+        .worksheet
+        .regions()
+        .iter()
+        .find_map(|region| match region.kind {
+            RegionKind::Plot(_) => Some(region.id),
+            _ => None,
+        })
+        .unwrap();
+    let def_a = app
+        .document()
+        .worksheet
+        .regions()
+        .iter()
+        .find_map(|region| match &region.kind {
+            RegionKind::Math(Statement::Define { name, .. }) if name == "a" => Some(region.id),
+            _ => None,
+        })
+        .unwrap();
+    let def_f = app
+        .document()
+        .worksheet
+        .regions()
+        .iter()
+        .find_map(|region| match &region.kind {
+            RegionKind::Math(Statement::DefineFunction { name, .. }) if name == "f" => {
+                Some(region.id)
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    // The incremental dependency graph records plot -> trace/axis expressions.
+    {
+        let graph = app.evaluator().graph();
+        let deps = graph.dependencies.get(&plot_id).expect("plot deps");
+        assert!(deps.contains(&def_f), "plot depends on f: {deps:?}");
+        assert!(
+            graph.transitive_dependents([def_a], false).contains(&def_f),
+            "upstream a reach f"
+        );
+        assert!(
+            graph
+                .transitive_dependents([def_a], false)
+                .contains(&plot_id),
+            "upstream a transitively reaches plot"
+        );
+        let plot_spec = app
+            .evaluator()
+            .specs()
+            .into_iter()
+            .find(|spec| spec.id == plot_id)
+            .unwrap();
+        assert!(plot_spec.is_plot);
+        assert!(
+            plot_spec
+                .plot_expressions
+                .iter()
+                .any(|expression| expression.contains("f(x)"))
+        );
+    }
+    assert!(app.evaluator().last_report().dirty.contains(&plot_id));
+
+    // Measure plotted amplitude before changing upstream `a`.
+    let (_, render_before) = plot_display(&app, plot_id);
+    let evaluated_before = render_before.evaluated.as_ref().unwrap();
+    let max_y_before = evaluated_before.y_axes[0].max;
+    assert!(
+        (1.9..=2.6).contains(&max_y_before),
+        "expected amplitude around 2 m, got axis max {max_y_before}"
+    );
+
+    // Edit upstream definition in the live editor: plot updates automatically.
+    let ws_clone = app.document().worksheet.clone();
+    assert!(app.editor_mut().open_region(&ws_clone, def_a));
+    assert!(app.editor_mut().select_all());
+    assert!(app.editor_mut().insert_text("a := 4"));
+    app.refresh_sheet();
+    let (_, render_after) = plot_display(&app, plot_id);
+    let evaluated_after = render_after.evaluated.as_ref().unwrap();
+    let max_y_after = evaluated_after.y_axes[0].max;
+    assert!(
+        max_y_after > max_y_before * 1.5,
+        "upstream edit must live-update plot: {max_y_before} -> {max_y_after}"
+    );
+    let trace_points_before = evaluated_before.traces[0]
+        .segments
+        .iter()
+        .flatten()
+        .map(|point| point.y)
+        .fold(0.0_f64, f64::max);
+    let trace_points_after = evaluated_after.traces[0]
+        .segments
+        .iter()
+        .flatten()
+        .map(|point| point.y)
+        .fold(0.0_f64, f64::max);
+    assert!(trace_points_after > trace_points_before * 1.5);
+
+    // Direct full recompute + editor evaluation agree on live values too.
+    let editor = EditorSession::from_worksheet(&ws);
+    let displays = evaluate_worksheet_with_editor(&ws, &editor);
+    assert!(
+        displays
+            .iter()
+            .any(|region| matches!(region.kind, RegionDisplayKind::Plot { .. }))
+    );
+
+    // Engine report marks the plot dirty when its own expression changes.
+    let specs = app.evaluator().specs();
+    let mut engine = IncrementalEngine::new();
+    engine.sync(&specs);
+    let mut changed_specs = specs.clone();
+    let plot_spec = changed_specs
+        .iter_mut()
+        .find(|spec| spec.id == plot_id)
+        .unwrap();
+    plot_spec.plot_expressions.push("sin(x)".to_string());
+    let report = engine.sync(&changed_specs);
+    assert!(report.dirty.contains(&plot_id), "{report:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
+    let dir = temp_dir("ribbon");
+    let ws = live_plots_worksheet();
+    let (app, _path) = app_for_worksheet(&dir, "ribbon", &ws);
+    let mut harness = build_harness(app);
+
+    // The Plots tab and all required control labels are present.
+    harness.get_by_label("Plots").click();
+    harness.run();
+    for label in [
+        "XY Plot",
+        "Polar Plot",
+        "Add Trace",
+        "Remove Trace",
+        "Trace Type",
+        "Line Style",
+        "Thickness",
+        "Symbol",
+        "Color",
+        "Legend",
+        "Log Scale X",
+        "Log Scale Y",
+        "Boxed",
+        "Gridlines",
+        "Markers",
+        "Crosshair",
+        "Axis Expr",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "missing Plots ribbon control: {label}"
+        );
+    }
+    let rightmost = harness
+        .get_by_label("Axis Expr")
+        .rect()
+        .max
+        .x
+        .max(harness.get_by_label("Remove Trace").rect().max.x);
+    assert!(
+        rightmost <= 1280.0,
+        "Plots ribbon controls must fit the 1280px test window, rightmost={rightmost}"
+    );
+
+    // Select the XY plot via its accessible region node.
+    harness.get_by_label_contains("XY plot region").click();
+    harness.run();
+    let xy_id = harness
+        .state()
+        .active_plot_region_id()
+        .expect("active XY plot");
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.traces.len(), 2);
+    let trace_count_before = plot.plot.traces.len();
+
+    // Add Trace then edit the new trace placeholder inline via the expression
+    // field editor API and Events, mirroring direct placeholder typing.
+    harness.get_by_label("Add Trace").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.traces.len(), trace_count_before + 1);
+    assert_eq!(harness.state().active_plot_trace(), trace_count_before);
+    // Remove the extra trace through the Remove Trace ribbon control.
+    harness.get_by_label("Remove Trace").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.traces.len(), trace_count_before);
+    harness.state_mut().select_plot_trace(0);
+    harness.run();
+
+    // Trace Type -> Scatter (Points).
+    harness.get_by_label("Trace Type").click();
+    harness.run();
+    harness.get_by_label("Scatter").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.traces[0].style, TraceStyle::Points);
+
+    // Line Style -> Dashed.
+    harness.get_by_label("Line Style").click();
+    harness.run();
+    harness.get_by_label("Dashed").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.traces[0].line_style, LineStyle::Dashed);
+
+    // Thickness -> 4 pt.
+    harness.get_by_label("Thickness").click();
+    harness.run();
+    harness.get_by_label("4 pt").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert!((plot.plot.traces[0].thickness - 4.0).abs() < 1e-9);
+
+    // Symbol -> Triangle (switches Lines/Bar/Step to visible symbols).
+    harness.get_by_label("Symbol").click();
+    harness.run();
+    harness.get_by_label("Triangle").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.traces[0].symbol, SymbolKind::Triangle);
+    assert_eq!(plot.plot.traces[0].style, TraceStyle::Points);
+
+    // Color -> Red.
+    harness.get_by_label("Color").click();
+    harness.run();
+    harness.get_by_label("■ Red").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.traces[0].color, Color::rgb(255, 0, 0));
+
+    // Axes controls: log scale, crossed style, gridlines, markers, crosshair.
+    harness.get_by_label("Log Scale X").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.x_axes[0].scale, mathcrab_plot::AxisScale::Log10);
+    harness.get_by_label("Log Scale X").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.x_axes[0].scale, mathcrab_plot::AxisScale::Linear);
+
+    harness.get_by_label("Boxed").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.x_axes[0].axis_style, AxisStyle::Crossed);
+    assert_eq!(plot.plot.y_axes[0].axis_style, AxisStyle::Crossed);
+    harness.get_by_label("Crossed").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.x_axes[0].axis_style, AxisStyle::Boxed);
+
+    let grid_before = {
+        let (plot, _) = plot_display(harness.state(), xy_id);
+        plot.plot.gridlines.x
+    };
+    harness.get_by_label("Gridlines").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.gridlines.x, !grid_before);
+    assert_eq!(plot.plot.gridlines.y, !grid_before);
+
+    let markers_before = plot_display(harness.state(), xy_id).0.plot.markers.len();
+    harness.get_by_label("Markers").click();
+    harness.run();
+    harness.get_by_label("Vertical Marker").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.markers.len(), markers_before + 1);
+    harness.get_by_label("Markers").click();
+    harness.run();
+    harness.get_by_label("Horizontal Marker").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.markers.len(), markers_before + 2);
+
+    // Crosshair toggle.
+    assert!(harness.state().plot_crosshair_enabled());
+    harness.get_by_label("Crosshair").click();
+    harness.run();
+    assert!(!harness.state().plot_crosshair_enabled());
+    harness.get_by_label("Crosshair").click();
+    harness.run();
+    assert!(harness.state().plot_crosshair_enabled());
+
+    // Every Ribbon mutation is undoable through the unified document history.
+    let before_undo = plot_display(harness.state(), xy_id).0;
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    let after_undo = plot_display(harness.state(), xy_id).0;
+    assert_ne!(before_undo, after_undo);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Y);
+    harness.run();
+    assert_eq!(plot_display(harness.state(), xy_id).0, before_undo);
+
+    // Keyboard shortcuts create plots at the insertion point on a blank page.
+    let blank_dir = temp_dir("shortcuts");
+    let blank = MathcrabApp::with_paths(
+        StartupOptions::default(),
+        Some(blank_dir.join("preferences.conf")),
+        Some(blank_dir.join("recovery")),
+    );
+    let mut blank_harness = build_harness(blank);
+    blank_harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num2);
+    blank_harness.run();
+    assert_eq!(blank_harness.state().sheet().regions.len(), 1);
+    assert!(matches!(
+        blank_harness.state().sheet().regions[0].kind,
+        RegionDisplayKind::Plot { ref plot, .. } if plot.plot.kind == mathcrab_plot::PlotKind::Xy
+    ));
+    // New plot focuses the first inline Y placeholder: type sin(x) and commit.
+    assert_eq!(
+        blank_harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(0)))
+    );
+    blank_harness.event(egui::Event::Text("sin(x)".into()));
+    blank_harness.run();
+    blank_harness.key_press(egui::Key::Enter);
+    blank_harness.run();
+    let (xy_plot, xy_render) = plot_display(blank_harness.state(), 0);
+    assert_eq!(xy_plot.plot.traces[0].y_expr.as_deref(), Some("sin(x)"));
+    assert!(xy_render.is_ok(), "{:?}", xy_render.error);
+    assert!(xy_render.evaluated.unwrap().traces[0].point_count > 32);
+
+    // Ctrl+7 creates a polar plot and accepts an r(theta) expression.
+    blank_harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num7);
+    blank_harness.run();
+    assert_eq!(blank_harness.state().sheet().regions.len(), 2);
+    let polar_id = 1;
+    let (polar_plot, _) = plot_display(blank_harness.state(), polar_id);
+    assert_eq!(polar_plot.plot.kind, mathcrab_plot::PlotKind::Polar);
+    blank_harness.event(egui::Event::Text("1 + cos(theta)".into()));
+    blank_harness.run();
+    blank_harness.key_press(egui::Key::Enter);
+    blank_harness.run();
+    let (polar_plot, polar_render) = plot_display(blank_harness.state(), polar_id);
+    assert_eq!(
+        polar_plot.plot.traces[0].r_expr.as_deref(),
+        Some("1 + cos(theta)")
+    );
+    assert!(polar_render.is_ok(), "{:?}", polar_render.error);
+    assert!(polar_render.evaluated.unwrap().traces[0].point_count > 32);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&blank_dir);
+}
+
+#[test]
+fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headless() {
+    let dir = temp_dir("inline");
+    let ws = live_plots_worksheet();
+    let (app, path) = app_for_worksheet(&dir, "inline", &ws);
+    let mut harness = build_harness(app);
+    let plot_id = 3;
+
+    let region_rect = harness.get_by_label_contains("XY plot region").rect();
+    let zoom = harness.state().view_model().view.zoom();
+    let (plot, render) = plot_display(harness.state(), plot_id);
+
+    // Click the first inline Y expression placeholder directly on the canvas.
+    let field = render
+        .fields
+        .iter()
+        .find(|field| field.id == PlotFieldId::TraceY(0))
+        .unwrap();
+    let field_point = egui::pos2(
+        region_rect.min.x + (REGION_PADDING + field.rect.x + field.rect.width * 0.5) * zoom,
+        region_rect.min.y + (REGION_PADDING + field.rect.y + field.rect.height * 0.5) * zoom,
+    );
+    click_at(&mut harness, field_point);
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((plot_id, PlotFieldId::TraceY(0)))
+    );
+    assert_eq!(harness.state().active_plot_trace(), 0);
+    // Select all, replace with a comma-separated pair -> two traces live.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.event(egui::Event::Text("f(x) * 1 m, g(x) * 1 m".into()));
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().plot_field_editing(), None);
+    let (saved_plot, saved_render) = plot_display(harness.state(), plot_id);
+    assert_eq!(saved_plot.plot.traces.len(), 2);
+    assert_eq!(
+        saved_plot.plot.traces[0].y_expr.as_deref(),
+        Some("f(x) * 1 m")
+    );
+    assert_eq!(
+        saved_plot.plot.traces[1].y_expr.as_deref(),
+        Some("g(x) * 1 m")
+    );
+    assert!(saved_render.is_ok(), "{:?}", saved_render.error);
+    assert_eq!(saved_render.evaluated.as_ref().unwrap().traces.len(), 2);
+    assert_eq!(
+        saved_plot.plot.traces[1].color,
+        Color::palette(1),
+        "split traces receive deterministic palette colors"
+    );
+    let _ = plot;
+
+    // Click the X max axis-limit placeholder and set an expression.
+    let region_rect = harness.get_by_label_contains("XY plot region").rect();
+    let x_max_field = saved_render
+        .fields
+        .iter()
+        .find(|field| field.id == PlotFieldId::XMax)
+        .unwrap()
+        .clone();
+    let x_max_point = egui::pos2(
+        region_rect.min.x
+            + (REGION_PADDING + x_max_field.rect.x + x_max_field.rect.width * 0.5) * zoom,
+        region_rect.min.y
+            + (REGION_PADDING + x_max_field.rect.y + x_max_field.rect.height * 0.5) * zoom,
+    );
+    click_at(&mut harness, x_max_point);
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((plot_id, PlotFieldId::XMax))
+    );
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.event(egui::Event::Text("3*pi".into()));
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    let (saved_plot, saved_render) = plot_display(harness.state(), plot_id);
+    assert_eq!(saved_plot.axis_expressions.x_max.as_deref(), Some("3*pi"));
+    let x_max = saved_render.evaluated.as_ref().unwrap().x_axes[0].max;
+    assert!((x_max - 3.0 * std::f64::consts::PI).abs() < 1e-4, "{x_max}");
+
+    // Inline placeholder edits participate in undo/redo as one transaction.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(
+        plot_display(harness.state(), plot_id)
+            .0
+            .axis_expressions
+            .x_max
+            .as_deref(),
+        Some("2*pi")
+    );
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Y);
+    harness.run();
+    assert_eq!(
+        plot_display(harness.state(), plot_id)
+            .0
+            .axis_expressions
+            .x_max
+            .as_deref(),
+        Some("3*pi")
+    );
+
+    // Edit X expression placeholder to change the sampling parameter name.
+    harness
+        .state_mut()
+        .set_plot_field_value(plot_id, PlotFieldId::XExpression, "t");
+    harness
+        .state_mut()
+        .set_plot_field_value(plot_id, PlotFieldId::TraceY(0), "f(t) * 1 m");
+    harness
+        .state_mut()
+        .set_plot_field_value(plot_id, PlotFieldId::TraceY(1), "g(t) * 1 m");
+    harness.run();
+    let (saved_plot, saved_render) = plot_display(harness.state(), plot_id);
+    assert_eq!(saved_plot.x_expression.as_deref(), Some("t"));
+    assert_eq!(
+        saved_plot.plot.traces[0].y_expr.as_deref(),
+        Some("f(t) * 1 m")
+    );
+    assert!(saved_render.is_ok(), "{:?}", saved_render.error);
+    // Restore default x parameter for hover coordinate checks.
+    harness
+        .state_mut()
+        .set_plot_field_value(plot_id, PlotFieldId::XExpression, "x");
+    harness
+        .state_mut()
+        .set_plot_field_value(plot_id, PlotFieldId::TraceY(0), "f(x) * 1 m");
+    harness
+        .state_mut()
+        .set_plot_field_value(plot_id, PlotFieldId::TraceY(1), "g(x) * 1 m");
+    harness.run();
+
+    // Hover over the plot area: crosshair coordinate readout in axis units.
+    let (_, render) = plot_display(harness.state(), plot_id);
+    let area = render.scene.plot_area;
+    let pointer = egui::pos2(
+        region_rect.min.x + (REGION_PADDING + area.x as f32 + area.width as f32 * 0.5) * zoom,
+        region_rect.min.y + (REGION_PADDING + area.y as f32 + area.height as f32 * 0.5) * zoom,
+    );
+    harness.hover_at(pointer);
+    harness.step();
+    harness.run();
+    let (hover_id, hover) = harness
+        .state()
+        .plot_hover()
+        .expect("hover coordinate readout over plot area");
+    assert_eq!(hover_id, plot_id);
+    let readout = hover.readout.clone();
+    let x_value = hover.x_value;
+    let y_value = hover.y_value;
+    assert!(readout.contains("x ="), "{readout}");
+    assert!(readout.contains("y ="), "{readout}");
+    assert!(readout.contains(" m"), "y axis unit appears: {readout}");
+    let (_, render_at_hover) = plot_display(harness.state(), plot_id);
+    let evaluated_hover = render_at_hover.evaluated.as_ref().unwrap();
+    let expected_x = (evaluated_hover.x_axes[0].min + evaluated_hover.x_axes[0].max) * 0.5;
+    let expected_y = (evaluated_hover.y_axes[0].min + evaluated_hover.y_axes[0].max) * 0.5;
+    assert!(
+        (x_value - expected_x).abs() < 0.05,
+        "midpoint x {x_value} vs {expected_x}"
+    );
+    assert!(
+        (y_value - expected_y).abs() < 0.05,
+        "midpoint y {y_value} vs {expected_y}"
+    );
+    assert!(matches!(
+        harness.state().plot_hover(),
+        Some((_, PlotHover { .. }))
+    ));
+
+    // Toggle crosshair off -> no hover readout.
+    harness.get_by_label("Plots").click();
+    harness.run();
+    harness.get_by_label("Crosshair").click();
+    harness.run();
+    harness.hover_at(pointer);
+    harness.step();
+    harness.run();
+    assert!(harness.state().plot_hover().is_none());
+    harness.get_by_label("Crosshair").click();
+    harness.run();
+
+    // Drag the plot body to move the plot box, then drag resize handle.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    let region_rect = harness.get_by_label_contains("XY plot region").rect();
+    // Use the right side of the plot region away from inline fields.
+    let body_start = egui::pos2(
+        region_rect.min.x + region_rect.width() * 0.65,
+        region_rect.min.y + region_rect.height() * 0.35,
+    );
+    let pos_before = harness
+        .state()
+        .document()
+        .worksheet
+        .region(plot_id)
+        .unwrap()
+        .pos;
+    drag_at(
+        &mut harness,
+        body_start,
+        body_start + egui::vec2(40.0, 24.0),
+    );
+    let pos_after = harness
+        .state()
+        .document()
+        .worksheet
+        .region(plot_id)
+        .unwrap()
+        .pos;
+    assert!(
+        (pos_after.x - pos_before.x) > 15.0 && (pos_after.y - pos_before.y) > 8.0,
+        "drag moves plot box: {pos_before:?} -> {pos_after:?}"
+    );
+    assert_eq!(harness.state().view_model().selected_region, Some(plot_id));
+
+    let region_rect = harness.get_by_label_contains("XY plot region").rect();
+    let width_before = harness
+        .state()
+        .document()
+        .worksheet
+        .region_size(plot_id)
+        .unwrap()
+        .width;
+    let height_before = harness
+        .state()
+        .document()
+        .worksheet
+        .region_size(plot_id)
+        .unwrap()
+        .height;
+    let handle = egui::pos2(region_rect.max.x - 5.0, region_rect.max.y - 5.0);
+    drag_at(&mut harness, handle, handle + egui::vec2(48.0, 32.0));
+    let resized = harness
+        .state()
+        .document()
+        .worksheet
+        .region_size(plot_id)
+        .unwrap();
+    assert!(
+        resized.width > width_before + 20.0 && resized.height > height_before + 12.0,
+        "resize handle grows plot: {width_before}x{height_before} -> {}x{}",
+        resized.width,
+        resized.height
+    );
+    // Shrinking below the plot minimum clamps to the documented floor.
+    let region_rect = harness.get_by_label_contains("XY plot region").rect();
+    let handle = egui::pos2(region_rect.max.x - 5.0, region_rect.max.y - 5.0);
+    drag_at(&mut harness, handle, handle - egui::vec2(600.0, 500.0));
+    let floored = harness
+        .state()
+        .document()
+        .worksheet
+        .region_size(plot_id)
+        .unwrap();
+    assert!(
+        floored.width >= MIN_PLOT_WIDTH_PT - 1e-3 && floored.height >= MIN_PLOT_HEIGHT_PT - 1e-3,
+        "plot resize floor: {}x{}",
+        floored.width,
+        floored.height
+    );
+    let (_, floored_render) = plot_display(harness.state(), plot_id);
+    assert!(
+        floored_render.is_ok(),
+        "minimum-size plot still renders: {:?}",
+        floored_render.error
+    );
+
+    // Save -> reload preserves live plot region and inline values.
+    assert!(harness.state_mut().save_to_path(&path));
+    harness.run();
+    let reloaded = MathcrabApp::with_paths(
+        StartupOptions {
+            open: Some(path.clone()),
+        },
+        Some(dir.join("preferences2.conf")),
+        Some(dir.join("recovery2")),
+    );
+    assert!(reloaded.status_error().is_none());
+    let (reloaded_plot, reloaded_render) = plot_display(&reloaded, plot_id);
+    assert_eq!(
+        reloaded_plot.axis_expressions.x_max.as_deref(),
+        Some("3*pi")
+    );
+    assert_eq!(
+        reloaded_plot.plot.traces[1].y_expr.as_deref(),
+        Some("g(x) * 1 m")
+    );
+    assert!(reloaded_render.is_ok(), "{:?}", reloaded_render.error);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vector_pdf_export_contains_plot_paths_and_text_for_xy_and_polar() {
+    let ws = live_plots_worksheet();
+    let displays = evaluate_worksheet(&ws);
+    let bytes = export_pdf_from_regions(&ws.title, &ws.pages, &displays, PageSelection::AllPages)
+        .expect("export plots PDF");
+    assert!(bytes.starts_with(b"%PDF-"), "PDF header missing");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("/FontFile2"), "embedded font expected");
+    assert!(text.contains("%%EOF"));
+
+    if let Ok(evidence_path) = std::env::var("MATHCRAB_PDF_EVIDENCE") {
+        let path = PathBuf::from(evidence_path);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(path, &bytes).expect("write PDF evidence proof");
+    }
+    let content = decompress_pdf_streams(&bytes);
+    let content_text = String::from_utf8_lossy(&content);
+    let move_ops = content_text.matches(" m ").count();
+    let line_ops = content_text.matches(" l ").count();
+    assert!(
+        move_ops > 30 && line_ops > 30,
+        "expected many vector path move/line operators for plot traces and axes, got m={move_ops} l={line_ops}"
+    );
+    assert!(
+        content_text.lines().any(|line| line.trim() == "S")
+            || content_text.lines().any(|line| line.trim() == "s")
+            || content_text.lines().any(|line| line.trim() == "B"),
+        "vector stroke operators expected"
+    );
+    assert!(
+        content_text.lines().any(|line| line.trim() == "f")
+            || content_text.lines().any(|line| line.trim() == "f*")
+            || content_text.lines().any(|line| line.trim() == "B"),
+        "vector fill operators expected"
+    );
+    assert!(
+        content_text.contains(" d"),
+        "dashed vector stroke operator expected for styled trace/marker"
+    );
+    assert!(
+        content_text.contains("Tj") || content_text.contains("TJ"),
+        "tick/unit labels exported as PDF text"
+    );
+
+    // Deterministic export and no plot error placeholder text leaks.
+    let second = export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap();
+    assert!(second.starts_with(b"%PDF-"));
+    assert!(second.len() > 1000);
+    assert!(
+        !displays.iter().any(|region| match &region.kind {
+            RegionDisplayKind::Plot { render, .. } => render.error.is_some(),
+            _ => false,
+        }),
+        "fixture plots render without errors"
+    );
+}
+
+#[test]
+fn invalid_plot_expression_surfaces_inline_error_and_recovers_when_fixed() {
+    let dir = temp_dir("errors");
+    let ws = live_plots_worksheet();
+    let (mut app, _path) = app_for_worksheet(&dir, "errors", &ws);
+    let plot_id = 3;
+    assert!(app.set_plot_field_value(plot_id, PlotFieldId::TraceY(0), "missing_symbol(x)"));
+    let (_, render) = plot_display(&app, plot_id);
+    assert!(!render.is_ok());
+    assert!(render.error.is_some());
+    let error_text = render.error.as_deref().unwrap().to_string();
+    assert!(
+        error_text.contains("missing_symbol") || error_text.contains("undefined"),
+        "unexpected error text: {error_text}"
+    );
+    assert!(
+        !render.fields.is_empty(),
+        "inline placeholders stay editable"
+    );
+    let summary = app.accessible_summary();
+    assert!(summary.contains("1 error"), "{summary}");
+    assert!(app.set_plot_field_value(plot_id, PlotFieldId::TraceY(0), "f(x) * 1 m"));
+    let (_, render) = plot_display(&app, plot_id);
+    assert!(render.is_ok(), "{:?}", render.error);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fresh_plot_add_and_remove_trace_controls_preserve_remaining_traces() {
+    let dir = temp_dir("fresh-traces");
+    let mut app = MathcrabApp::with_paths(
+        StartupOptions::default(),
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    let id = app
+        .create_plot_on_current_page(mathcrab_plot::PlotKind::Xy)
+        .expect("create blank XY plot");
+    assert!(app.finish_plot_field_edit());
+    let (initial, _) = plot_display(&app, id);
+    assert_eq!(initial.plot.traces.len(), 1);
+    assert!(initial.plot.traces[0].y_expr.is_none());
+
+    // Add Trace appends a second editable slot to the placeholder row.
+    assert!(app.apply_plot_ribbon_action(RibbonAction::PlotAddTrace));
+    let (plot, render) = plot_display(&app, id);
+    assert_eq!(plot.plot.traces.len(), 2);
+    assert_eq!(app.active_plot_trace(), 1);
+    assert_eq!(
+        render
+            .fields
+            .iter()
+            .filter(|field| matches!(field.id, PlotFieldId::TraceY(_)))
+            .count(),
+        2
+    );
+
+    app.set_plot_field_value(id, PlotFieldId::TraceY(0), "sin(x)");
+    app.select_plot_trace(0);
+    assert!(app.apply_plot_ribbon_action(RibbonAction::PlotSetColor(Color::RED)));
+    assert_eq!(plot_display(&app, id).0.plot.traces[0].color, Color::RED);
+
+    app.select_plot_trace(1);
+    assert!(app.apply_plot_ribbon_action(RibbonAction::PlotDeleteTrace));
+    let (plot, render) = plot_display(&app, id);
+    assert_eq!(plot.plot.traces.len(), 1);
+    assert_eq!(
+        plot.plot.traces[0].y_expr.as_deref(),
+        Some("sin(x)"),
+        "deleting another trace keeps the remaining expression"
+    );
+    assert_eq!(
+        plot.plot.traces[0].color,
+        Color::RED,
+        "deleting a trace preserves remaining custom colors"
+    );
+    assert!(render.is_ok(), "{:?}", render.error);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn committed_plots_fixture_is_canonical_and_renders_without_errors() {
+    let fixture = include_str!("fixtures/plots.mcrab");
+    let worksheet = from_mcrab_str(fixture).expect("fixture parses strictly");
+    assert_eq!(
+        to_mcrab_string(&worksheet).expect("re-serialize fixture"),
+        fixture,
+        "committed plots fixture must stay canonical"
+    );
+    let displays = evaluate_worksheet(&worksheet);
+    let plots: Vec<_> = displays
+        .iter()
+        .filter(|region| matches!(region.kind, RegionDisplayKind::Plot { .. }))
+        .collect();
+    assert_eq!(plots.len(), 2);
+    for region in plots {
+        let RegionDisplayKind::Plot { render, .. } = &region.kind else {
+            unreachable!()
+        };
+        assert!(render.is_ok(), "fixture plot error: {:?}", render.error);
+    }
+}
+
+#[test]
+#[ignore = "fixture generator; run with --ignored to refresh tests/fixtures/plots.mcrab"]
+fn generate_plots_fixture() {
+    let ws = live_plots_worksheet();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("plots.mcrab");
+    fs::write(&path, to_mcrab_string(&ws).unwrap()).unwrap();
+}
