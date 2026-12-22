@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use mathcrab_app::app::MathcrabApp;
-use mathcrab_app::domain::{EvalOutcome, RegionDisplayKind};
+use mathcrab_app::domain::{EvalOutcome, REGION_PADDING, RegionDisplayKind};
 use mathcrab_app::export::{PageSelection, export_worksheet_pdf};
+use mathcrab_app::prefs::{Preferences, ThemePreference, save_preferences};
 use mathcrab_app::startup::StartupOptions;
 use mathcrab_app::worksheet_authoring::RegionTool;
 use mathcrab_core::Statement;
@@ -46,6 +47,7 @@ fn build_harness(app: MathcrabApp) -> Harness<'static, MathcrabApp> {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1280.0, 900.0))
         .with_pixels_per_point(2.0)
+        .with_step_dt(0.05)
         .with_max_steps(20)
         .allow_missing_glyphs()
         .build_ui_state(
@@ -69,6 +71,50 @@ fn click_canvas_at(harness: &mut Harness<'static, MathcrabApp>, pos: egui::Pos2)
             modifiers: egui::Modifiers::NONE,
         });
         harness.step();
+    }
+    harness.run();
+}
+
+fn click_rich_text_point(
+    harness: &mut Harness<'static, MathcrabApp>,
+    region_id: u64,
+    local_x: f32,
+    double_click: bool,
+) {
+    let display = harness
+        .state()
+        .sheet()
+        .regions
+        .iter()
+        .find(|region| region.id == region_id)
+        .expect("region display");
+    let page_origin = harness.state().sheet().page_origin(display.page);
+    let doc_point = mathcrab_app::render_bridge::Point {
+        x: page_origin.x + display.pos.x + REGION_PADDING + local_x,
+        y: page_origin.y + display.pos.y + REGION_PADDING + 7.0,
+    };
+    let transformed = harness.state().view_model().view.doc_to_screen(doc_point);
+    let canvas_min = harness.get_by_label("Worksheet canvas").rect().min;
+    let pos = egui::pos2(canvas_min.x + transformed.x, canvas_min.y + transformed.y);
+    if double_click {
+        // Separate successive double-clicks past egui's multi-click window.
+        for _ in 0..7 {
+            harness.step();
+        }
+    }
+    harness.hover_at(pos);
+    harness.step();
+    let clicks = if double_click { 2 } else { 1 };
+    for _ in 0..clicks {
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.step();
+        }
     }
     harness.run();
 }
@@ -616,7 +662,8 @@ fn hyperlink_dialog_find_replace_panel_and_replace_all_undo() {
         dialog_inputs[0].type_text("https://mathcrab.example/start");
     }
     harness.run();
-    harness.get_by_label("Insert").click();
+    // Enter in the address field submits the Hyperlink dialog.
+    harness.key_press(egui::Key::Enter);
     harness.run();
     let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
         panic!("rich text display");
@@ -633,6 +680,40 @@ fn hyperlink_dialog_find_replace_panel_and_replace_all_undo() {
 
     // Ctrl+K with the caret at the link edge edits the existing link in place
     // instead of inserting a duplicate hyperlink.
+    harness.key_press_modifiers(command_mods, egui::Key::K);
+    harness.run();
+    {
+        let dialog_inputs: Vec<_> = harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .collect();
+        assert_eq!(dialog_inputs.len(), 2, "hyperlink address and text fields");
+        dialog_inputs[0].click();
+    }
+    harness.run();
+    {
+        let dialog_inputs: Vec<_> = harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .collect();
+        dialog_inputs[0].type_text("/cancelled");
+    }
+    harness.run();
+    // Escape cancels the dialog and leaves the existing link untouched.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Hyperlink").is_none());
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    let InlineNode::Hyperlink { url, runs } = &document.paragraphs[0].inlines[0] else {
+        panic!("hyperlink expected: {:?}", document.paragraphs[0].inlines);
+    };
+    assert_eq!(url, "https://mathcrab.example/start");
+    assert_eq!(
+        runs.iter().map(|run| run.text.as_str()).collect::<String>(),
+        "alpha"
+    );
+
+    // Ctrl+K again edits in place; Update keeps the link.
     harness.key_press_modifiers(command_mods, egui::Key::K);
     harness.run();
     harness.get_by_label("Update").click();
@@ -665,6 +746,470 @@ fn hyperlink_dialog_find_replace_panel_and_replace_all_undo() {
     assert!(raw.contains("https://mathcrab.example/start"));
     assert!(raw.contains("https://example.com/docs"));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incomplete_inline_math_preserves_placeholders_on_escape_and_reopen() {
+    let dir = temp_dir("inline-placeholder");
+    let mut harness = build_harness(app_with_paths(&dir));
+    let rich_id = harness
+        .state_mut()
+        .create_region(RegionTool::RichText, 0, Position { x: 72.0, y: 72.0 })
+        .expect("rich text region");
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(rich_id));
+    harness.event(egui::Event::Text("Value ".into()));
+    harness.run();
+
+    // Insert live inline math and leave an unfinished binary expression.
+    harness.key_press_modifiers(
+        egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..egui::Modifiers::NONE
+        },
+        egui::Key::M,
+    );
+    harness.run();
+    harness.event(egui::Event::Text("1+".into()));
+    harness.run();
+    let editor = harness
+        .state()
+        .editor()
+        .region_rich_text_editor(rich_id)
+        .expect("live rich editor");
+    let embedded_id = editor
+        .active_embedded_math_id()
+        .expect("inline math active");
+    let source_before = editor.embedded_edit().expect("inline edit").source();
+    assert!(source_before.contains('▯'), "{source_before}");
+
+    // Escape commits the incomplete tree instead of collapsing to the stale
+    // last-valid fallback.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    let editor = harness
+        .state()
+        .editor()
+        .region_rich_text_editor(rich_id)
+        .expect("live rich editor");
+    assert!(editor.embedded_edit().is_none());
+    let document = editor.document().clone();
+    let embedded = document
+        .embedded_math()
+        .find(|item| item.id == embedded_id)
+        .expect("embedded math");
+    assert!(
+        mathcrab_app::struct_editor::statement_has_placeholders(embedded.statement),
+        "incomplete inline math lost its placeholder tree: {:?}",
+        embedded.statement
+    );
+    assert_eq!(
+        editor.incomplete_embedded_source(embedded_id),
+        Some(source_before.as_str())
+    );
+    let RegionDisplayKind::RichText { outcomes, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    assert!(
+        outcomes
+            .get(&embedded_id)
+            .is_none_or(|outcome| outcome.is_none()),
+        "incomplete inline math must not show a stale result: {:?}",
+        outcomes.get(&embedded_id)
+    );
+
+    // Enter at the caret after the box re-enters the exact structural tree.
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    let editor = harness
+        .state()
+        .editor()
+        .region_rich_text_editor(rich_id)
+        .expect("live rich editor");
+    let reopened = editor.embedded_edit().expect("re-entered inline math");
+    assert!(reopened.editor.has_placeholders());
+    assert_eq!(reopened.source(), source_before);
+
+    // Clicking away finishes editing state-only and keeps the placeholder tree.
+    click_canvas_at(&mut harness, egui::pos2(1100.0, 820.0));
+    assert_eq!(harness.state().editing_region(), None);
+    let editor = harness
+        .state()
+        .editor()
+        .region_rich_text_editor(rich_id)
+        .expect("live rich editor");
+    assert!(editor.embedded_edit().is_none());
+    let document = editor.document().clone();
+    let embedded = document
+        .embedded_math()
+        .find(|item| item.id == embedded_id)
+        .expect("embedded math after click away");
+    assert!(mathcrab_app::struct_editor::statement_has_placeholders(
+        embedded.statement
+    ));
+    assert_eq!(
+        editor.incomplete_embedded_source(embedded_id),
+        Some(source_before.as_str())
+    );
+
+    // Saving and reopening keeps the placeholder statement parse-clean and
+    // does not surface an unknown-identifier evaluation error.
+    let path = dir.join("inline-incomplete.mcrab");
+    assert!(harness.state_mut().save_to_path(&path));
+    assert!(harness.state().status_error().is_none());
+    let reopened_app = MathcrabApp::with_paths(
+        StartupOptions { open: Some(path) },
+        Some(dir.join("preferences-reopen.conf")),
+        Some(dir.join("recovery-reopen")),
+    );
+    assert!(reopened_app.status_error().is_none());
+    let sheet = reopened_app.sheet();
+    let region = sheet
+        .regions
+        .iter()
+        .find(|region| region.id == rich_id)
+        .expect("reopened rich region");
+    let RegionDisplayKind::RichText {
+        document, outcomes, ..
+    } = &region.kind
+    else {
+        panic!("reopened rich text display");
+    };
+    let embedded = document
+        .embedded_math()
+        .find(|item| item.id == embedded_id)
+        .expect("reopened embedded math");
+    assert!(
+        mathcrab_app::struct_editor::statement_has_placeholders(embedded.statement),
+        "reopened inline math lost placeholders: {:?}",
+        embedded.statement
+    );
+    assert!(
+        outcomes
+            .get(&embedded_id)
+            .is_none_or(|outcome| outcome.is_none()),
+        "reopened incomplete inline math must not error: {:?}",
+        outcomes.get(&embedded_id)
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hyperlink_dialog_enter_in_display_field_and_escape_cancel() {
+    let dir = temp_dir("hyperlink-enter");
+    let mut harness = build_harness(app_with_paths(&dir));
+    let rich_id = harness
+        .state_mut()
+        .create_region(RegionTool::RichText, 0, Position { x: 72.0, y: 72.0 })
+        .expect("rich text region");
+    harness.run();
+    harness.event(egui::Event::Text("visit site".into()));
+    harness.run();
+    for _ in 0..4 {
+        harness.key_press_modifiers(
+            egui::Modifiers {
+                shift: true,
+                ..egui::Modifiers::NONE
+            },
+            egui::Key::ArrowLeft,
+        );
+        harness.run();
+    }
+    assert_eq!(
+        harness
+            .state()
+            .editor()
+            .active_rich_text_editor()
+            .expect("rich text editor")
+            .selected_text(),
+        "site"
+    );
+
+    let command_mods = egui::Modifiers {
+        ctrl: true,
+        ..egui::Modifiers::NONE
+    };
+    harness.key_press_modifiers(command_mods, egui::Key::K);
+    harness.run();
+    {
+        let inputs: Vec<_> = harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .collect();
+        assert_eq!(inputs.len(), 2, "hyperlink dialog inputs");
+        inputs[0].click();
+    }
+    harness.run();
+    {
+        let inputs: Vec<_> = harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .collect();
+        inputs[0].type_text("https://mathcrab.example/enter");
+    }
+    harness.run();
+    // Focus the display-text field and submit with Enter.
+    {
+        let inputs: Vec<_> = harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .collect();
+        inputs[1].click();
+    }
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("Hyperlink").is_none());
+
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    assert_eq!(document.paragraphs[0].plain_text(), "visit site");
+    let link = document.paragraphs[0]
+        .inlines
+        .iter()
+        .find_map(|inline| match inline {
+            InlineNode::Hyperlink { url, runs } => Some((url.clone(), runs.clone())),
+            _ => None,
+        })
+        .expect("hyperlink inserted via display-field Enter");
+    assert_eq!(link.0, "https://mathcrab.example/enter");
+    assert_eq!(
+        link.1
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect::<String>(),
+        "site"
+    );
+
+    // Escape cancels an in-progress edit without changing the link.
+    harness.key_press_modifiers(command_mods, egui::Key::K);
+    harness.run();
+    {
+        let inputs: Vec<_> = harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .collect();
+        assert_eq!(inputs.len(), 2, "edit hyperlink dialog inputs");
+        inputs[0].click();
+    }
+    harness.run();
+    {
+        let inputs: Vec<_> = harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .collect();
+        inputs[0].type_text("/cancelled");
+    }
+    harness.run();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Hyperlink").is_none());
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    let url = document.paragraphs[0]
+        .inlines
+        .iter()
+        .find_map(|inline| match inline {
+            InlineNode::Hyperlink { url, .. } => Some(url.as_str()),
+            _ => None,
+        });
+    assert_eq!(url, Some("https://mathcrab.example/enter"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn color_swatch_grids_work_in_dark_and_light_themes() {
+    for theme in [ThemePreference::Dark, ThemePreference::Light] {
+        let dir = temp_dir(&format!("swatches-{}", theme));
+        save_preferences(
+            &dir.join("preferences.conf"),
+            &Preferences {
+                theme,
+                ..Preferences::default()
+            },
+        )
+        .unwrap();
+        let mut harness = build_harness(app_with_paths(&dir));
+        let expected_theme = match theme {
+            ThemePreference::Dark => egui::Theme::Dark,
+            ThemePreference::Light => egui::Theme::Light,
+            ThemePreference::System => unreachable!(),
+        };
+        assert_eq!(harness.ctx.theme(), expected_theme);
+        let rich_id = harness
+            .state_mut()
+            .create_region(RegionTool::RichText, 0, Position { x: 72.0, y: 72.0 })
+            .expect("rich text region");
+        harness.run();
+        harness.event(egui::Event::Text("Theme swatch".into()));
+        harness.run();
+        harness.key_press_modifiers(
+            egui::Modifiers {
+                ctrl: true,
+                ..egui::Modifiers::NONE
+            },
+            egui::Key::A,
+        );
+        harness.run();
+        harness.get_by_label("Text Formatting").click();
+        harness.run();
+
+        harness.get_by_label("A Color").click();
+        harness.run();
+        assert!(harness.query_by_label("Automatic").is_some());
+        let color_name = match theme {
+            ThemePreference::Dark => "White",
+            ThemePreference::Light => "Dark Red",
+            ThemePreference::System => unreachable!(),
+        };
+        harness.get_by_label(color_name).click();
+        harness.run();
+        let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+            panic!("rich text display");
+        };
+        let InlineNode::Run { style, .. } = &document.paragraphs[0].inlines[0] else {
+            panic!("run expected");
+        };
+        assert!(
+            style.color.is_some(),
+            "color was not applied in {theme}: style={style:?} status={:?} doc={document:?}",
+            harness.state().status_error()
+        );
+
+        harness.get_by_label("Highlight").click();
+        harness.run();
+        assert!(harness.query_by_label("No Highlight").is_some());
+        harness.get_by_label("Yellow").click();
+        harness.run();
+        let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+            panic!("rich text display");
+        };
+        let InlineNode::Run { style, .. } = &document.paragraphs[0].inlines[0] else {
+            panic!("run expected");
+        };
+        assert_eq!(style.highlight.as_deref(), Some("#ffff00"));
+
+        harness.get_by_label("Highlight").click();
+        harness.run();
+        harness.get_by_label("No Highlight").click();
+        harness.run();
+        let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+            panic!("rich text display");
+        };
+        let InlineNode::Run { style, .. } = &document.paragraphs[0].inlines[0] else {
+            panic!("run expected");
+        };
+        assert!(style.highlight.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn double_click_caret_word_selection_and_undo_cleanliness() {
+    let dir = temp_dir("double-click");
+    let mut worksheet = Worksheet::new("Double Click");
+    let rich_id = worksheet.add(
+        Position { x: 72.0, y: 72.0 },
+        mathcrab_document::RegionKind::RichText(RichTextDocument::from_plain_text("alpha beta")),
+    );
+    let text_id = worksheet.add(
+        Position { x: 72.0, y: 130.0 },
+        mathcrab_document::RegionKind::Text("gamma delta".into()),
+    );
+    let path = dir.join("double.mcrab");
+    fs::write(&path, to_mcrab_string(&worksheet).unwrap()).unwrap();
+    let app = MathcrabApp::with_paths(
+        StartupOptions { open: Some(path) },
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    assert!(app.status_error().is_none());
+    let mut harness = build_harness(app);
+    assert_eq!(harness.state().editing_region(), None);
+    assert!(!harness.state().can_undo());
+
+    // Double-clicking a non-editing rich text region enters editing and puts
+    // the caret at the clicked character, not at the region start.
+    click_rich_text_point(&mut harness, rich_id, 8.0, true);
+    assert_eq!(harness.state().editing_region(), Some(rich_id));
+    let selection = harness
+        .state()
+        .editor()
+        .active_rich_text_editor()
+        .expect("rich text editor")
+        .selection();
+    assert!(selection.focus.offset > 0, "{selection:?}");
+    assert!(
+        !harness.state().can_undo(),
+        "entering edit must not push undo"
+    );
+
+    // Double-clicking inside the already-editing region selects the word.
+    click_rich_text_point(&mut harness, rich_id, 8.0, true);
+    let selected = harness
+        .state()
+        .editor()
+        .active_rich_text_editor()
+        .expect("rich text editor")
+        .selected_text();
+    assert_eq!(selected, "alpha");
+    assert!(
+        !harness.state().can_undo(),
+        "word selection must not push undo"
+    );
+
+    // Typing replaces the selected word as one undo transaction; undo
+    // restores the original text and leaves no transient history entries.
+    harness.event(egui::Event::Text("Z".into()));
+    harness.run();
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    assert_eq!(document.paragraphs[0].plain_text(), "Z beta");
+    assert!(harness.state().can_undo());
+    let undo_mods = egui::Modifiers {
+        ctrl: true,
+        ..egui::Modifiers::NONE
+    };
+    harness.key_press_modifiers(undo_mods, egui::Key::Z);
+    harness.run();
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+        panic!("rich text display");
+    };
+    assert_eq!(document.paragraphs[0].plain_text(), "alpha beta");
+    assert!(!harness.state().can_undo());
+
+    // Plain text regions use the same double-click caret and word selection.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), None);
+    click_rich_text_point(&mut harness, text_id, 8.0, true);
+    assert_eq!(harness.state().editing_region(), Some(text_id));
+    let caret = harness
+        .state()
+        .editor()
+        .active_selection()
+        .expect("text selection");
+    assert!(caret.focus > 0, "{caret:?}");
+    assert!(
+        !harness.state().can_undo(),
+        "entering text edit must not push undo"
+    );
+    click_rich_text_point(&mut harness, text_id, 8.0, true);
+    assert_eq!(
+        harness.state().editor().active_source(),
+        Some("gamma delta")
+    );
+    let selection = harness
+        .state()
+        .editor()
+        .active_selection()
+        .expect("word selection");
+    assert!(!selection.is_empty(), "{selection:?}");
+    assert_eq!(&"gamma delta"[selection.start()..selection.end()], "gamma");
+    assert!(
+        !harness.state().can_undo(),
+        "word selection must not push undo"
+    );
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
