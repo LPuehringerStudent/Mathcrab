@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 
 use mathcrab_core::{
-    BinOp, Environment, Expr, FunctionCategory, Number, Statement, Value, ValueError,
+    BinOp, Dimension, Environment, Expr, FunctionCategory, Number, Statement, Value, ValueError,
     all_function_docs, function_doc,
 };
 
@@ -122,6 +122,13 @@ fn descriptive_statistics_known_values() {
         2.0,
         1e-14,
         "mode",
+    );
+    // A single-element data set is its own mode.
+    assert_close(
+        eval_real(call("mode", vec![vector([7.0])])),
+        7.0,
+        1e-14,
+        "mode single",
     );
     assert!(eval(call("mode", vec![vector([1.0, 2.0, 3.0])])).is_err());
     assert!(eval(call("mode", vec![vector([1.0, 1.0, 2.0, 2.0])])).is_err());
@@ -626,8 +633,10 @@ fn interpolation_splines_and_regression() {
         );
         assert_close(value, cubic(x), 1e-9, "cspline cubic recovery");
     }
-    // Cubic spline output length is length(vx) + 2.
-    assert_eq!(vector_reals(&cs).len(), xs.len() + 2);
+    // Mathcad spline descriptor layout: [0, 3, endpoint-kind, second derivatives...].
+    let cs_desc = vector_reals(&cs);
+    assert_eq!(cs_desc.len(), xs.len() + 3);
+    assert_eq!(&cs_desc[..3], &[0.0, 3.0, 2.0]);
 
     let xs_q = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
     let quad = |x: f64| 3.0 + 2.0 * x - x * x;
@@ -649,6 +658,10 @@ fn interpolation_splines_and_regression() {
             expr: call(spline, vec![ident("vxq"), ident("vyq")]),
         })
         .unwrap();
+        let sp_desc = vector_reals(&env.eval(&ident("sp")).unwrap());
+        assert_eq!(sp_desc.len(), xs_q.len() + 3);
+        let expected_kind = if spline == "pspline" { 1.0 } else { 0.0 };
+        assert_eq!(&sp_desc[..3], &[0.0, 3.0, expected_kind]);
         if spline == "pspline" {
             for x in [-1.5, -0.3, 0.6, 2.4] {
                 let value = real_value(
@@ -697,6 +710,9 @@ fn interpolation_splines_and_regression() {
         expr: call("bspline", vec![ident("vxb"), ident("vyb"), knots, num(p)]),
     })
     .unwrap();
+    let bs_desc = vector_reals(&env.eval(&ident("bs")).unwrap());
+    assert_eq!(bs_desc[0], 4.0);
+    assert_eq!(bs_desc[1], 2.0);
     for x in [0.0, 0.5, 1.0, 2.2, 2.9, 3.0] {
         let value = real_value(
             &env.eval(&call(
@@ -747,11 +763,13 @@ fn interpolation_splines_and_regression() {
     })
     .unwrap();
     let coeffs = vector_reals(&env.eval(&ident("vsr")).unwrap());
-    assert_eq!(coeffs.len(), 4);
-    assert_close(coeffs[0], 1.0, 1e-9, "regress c0");
-    assert_close(coeffs[1], 2.0, 1e-9, "regress c1");
-    assert_close(coeffs[2], -3.0, 1e-9, "regress c2");
-    assert_close(coeffs[3], 0.5, 1e-9, "regress c3");
+    // Mathcad regress descriptor: [3, 3, degree, c0, c1, ..., c_degree].
+    assert_eq!(coeffs.len(), 7);
+    assert_eq!(&coeffs[..3], &[3.0, 3.0, 3.0]);
+    assert_close(coeffs[3], 1.0, 1e-9, "regress c0");
+    assert_close(coeffs[4], 2.0, 1e-9, "regress c1");
+    assert_close(coeffs[5], -3.0, 1e-9, "regress c2");
+    assert_close(coeffs[6], 0.5, 1e-9, "regress c3");
     for x in [0.5, 1.5, 3.25, 4.75] {
         let value = real_value(
             &env.eval(&call(
@@ -979,7 +997,9 @@ fn interpolation_splines_and_regression() {
         ))
         .unwrap(),
     );
-    assert_eq!(med, vec![1.0, 1.0, 1.0, 1.0, 1.0]);
+    // The window contracts at the ends; the two-element boundary window
+    // averages its middle pair: median([1, 100]) = 50.5.
+    assert_eq!(med, vec![50.5, 1.0, 1.0, 1.0, 1.0]);
 
     // Loess descriptor evaluated through interp on linear data.
     env.exec(&Statement::Define {
@@ -1123,7 +1143,8 @@ fn fourier_transforms_and_signal_processing() {
     assert_eq!(shifted, vec![4.0, 5.0, 1.0, 2.0, 3.0]);
     let shifted4 =
         vector_reals(&eval(call("fftshift", vec![vector([1.0, 2.0, 3.0, 4.0])])).unwrap());
-    assert_eq!(shifted4, vec![3.0, 4.0, 1.0, 2.0]);
+    // Mathcad shifts by floor((n - 1) / 2), so even lengths shift by one fewer.
+    assert_eq!(shifted4, vec![4.0, 1.0, 2.0, 3.0]);
 
     // Windows exact symmetric formulas.
     let hanning = vector_reals(&eval(call("hanning", vec![num(4.0)])).unwrap());
@@ -1251,6 +1272,330 @@ fn fourier_transforms_and_signal_processing() {
         .unwrap(),
     );
     assert!(snr.iter().all(|value| *value > 0.0));
+}
+
+#[test]
+fn audited_part2_reference_edge_cases() {
+    // linterp and ksmooth require ascending x values.
+    assert!(
+        eval(call(
+            "linterp",
+            vec![vector([0.0, 1.0, 0.5]), vector([0.0, 1.0, 2.0]), num(0.25),],
+        ))
+        .is_err()
+    );
+    assert!(
+        eval(call(
+            "ksmooth",
+            vec![vector([2.0, 1.0, 0.0]), vector([0.0, 1.0, 2.0]), num(0.5),],
+        ))
+        .is_err()
+    );
+
+    // expfit rejects negative x values.
+    assert!(
+        eval(call(
+            "expfit",
+            vec![vector([-1.0, 0.0, 1.0]), vector([1.0, 2.0, 3.0])],
+        ))
+        .is_err()
+    );
+
+    // combin and permut raise a domain error when k > n, while k = 0 is one.
+    assert!(eval(call("combin", vec![num(3.0), num(4.0)])).is_err());
+    assert!(eval(call("permut", vec![num(3.0), num(4.0)])).is_err());
+    assert_close(
+        eval_real(call("combin", vec![num(3.0), num(0.0)])),
+        1.0,
+        1e-14,
+        "combin k=0",
+    );
+    assert_close(
+        eval_real(call("permut", vec![num(3.0), num(0.0)])),
+        1.0,
+        1e-14,
+        "permut k=0",
+    );
+
+    // Univariate CDFs map over vectors, matrices, and ranges.
+    let cnorm_scalar = |x: f64| eval_real(call("cnorm", vec![num(x)]));
+    let cnorm_vector = vector_reals(&eval(call("cnorm", vec![vector([-1.0, 0.0, 1.0])])).unwrap());
+    assert_eq!(cnorm_vector.len(), 3);
+    for (i, x) in [-1.0, 0.0, 1.0].into_iter().enumerate() {
+        assert_close(
+            cnorm_vector[i],
+            cnorm_scalar(x),
+            1e-14,
+            "cnorm vector mapping",
+        );
+    }
+    let cnorm_matrix = eval(call(
+        "cnorm",
+        vec![Expr::Matrix {
+            rows: 2,
+            cols: 2,
+            data: vec![num(-1.0), num(0.0), num(0.0), num(1.0)],
+        }],
+    ))
+    .unwrap();
+    let Value::Matrix(cnorm_matrix) = cnorm_matrix else {
+        panic!("expected matrix from cnorm");
+    };
+    assert_eq!((cnorm_matrix.rows, cnorm_matrix.cols), (2, 2));
+    assert_close(
+        real_value(&cnorm_matrix.data[0]),
+        cnorm_scalar(-1.0),
+        1e-14,
+        "cnorm matrix mapping",
+    );
+    assert_close(
+        real_value(&cnorm_matrix.data[3]),
+        cnorm_scalar(1.0),
+        1e-14,
+        "cnorm matrix mapping 3",
+    );
+    let cnorm_range = vector_reals(
+        &eval(call(
+            "cnorm",
+            vec![Expr::Range {
+                start: Box::new(num(0.0)),
+                next: None,
+                end: Box::new(num(1.0)),
+            }],
+        ))
+        .unwrap(),
+    );
+    assert_eq!(cnorm_range.len(), 2);
+    assert_close(cnorm_range[0], 0.5, 1e-14, "cnorm range 0");
+    assert_close(cnorm_range[1], cnorm_scalar(1.0), 1e-14, "cnorm range 1");
+
+    // rnd maps vectors and matrices element-wise and is seed-deterministic.
+    let rng_env = Environment::new();
+    let _ = rng_env.eval(&call("Seed", vec![num(424242.0)])).unwrap();
+    let rnd_vector = vector_reals(
+        &rng_env
+            .eval(&call("rnd", vec![vector([1.0, 2.0, 0.0])]))
+            .unwrap(),
+    );
+    assert_eq!(rnd_vector.len(), 3);
+    assert!((0.0..=1.0).contains(&rnd_vector[0]));
+    assert!((0.0..=2.0).contains(&rnd_vector[1]));
+    assert_eq!(rnd_vector[2], 0.0);
+    let _ = rng_env.eval(&call("Seed", vec![num(424242.0)])).unwrap();
+    let rnd_vector_again = vector_reals(
+        &rng_env
+            .eval(&call("rnd", vec![vector([1.0, 2.0, 0.0])]))
+            .unwrap(),
+    );
+    assert_eq!(rnd_vector, rnd_vector_again);
+    let _ = rng_env.eval(&call("Seed", vec![num(555.0)])).unwrap();
+    let rnd_matrix = rng_env
+        .eval(&call(
+            "rnd",
+            vec![Expr::Matrix {
+                rows: 2,
+                cols: 2,
+                data: vec![num(2.0), num(3.0), num(4.0), num(2.0)],
+            }],
+        ))
+        .unwrap();
+    let Value::Matrix(rnd_matrix) = rnd_matrix else {
+        panic!("expected matrix from rnd");
+    };
+    assert_eq!((rnd_matrix.rows, rnd_matrix.cols), (2, 2));
+    for (i, upper) in [2.0, 3.0, 4.0, 2.0].into_iter().enumerate() {
+        let value = real_value(&rnd_matrix.data[i]);
+        assert!((0.0..=upper).contains(&value), "rnd matrix {i}: {value}");
+    }
+
+    // Complex skewness and excess kurtosis follow Mathcad's formulas.
+    let cnum =
+        |re: f64, im: f64| binary(BinOp::Add, num(re), binary(BinOp::Mul, num(im), ident("i")));
+    let real_skew = eval_real(call("skew", vec![vector([1.0, 2.0, 3.0, 4.0])]));
+    let real_kurt = eval_real(call("kurt", vec![vector([1.0, 2.0, 3.0, 4.0])]));
+    let shifted_complex = Expr::Vector(vec![
+        cnum(1.0, 1.0),
+        cnum(2.0, 1.0),
+        cnum(3.0, 1.0),
+        cnum(4.0, 1.0),
+    ]);
+    assert_close(
+        eval_real(call("skew", vec![shifted_complex.clone()])),
+        real_skew,
+        1e-12,
+        "complex skew translation invariant",
+    );
+    assert_close(
+        eval_real(call("kurt", vec![shifted_complex])),
+        real_kurt,
+        1e-12,
+        "complex kurt translation invariant",
+    );
+    let unit_circle = Expr::Vector(vec![
+        cnum(1.0, 0.0),
+        cnum(0.0, 1.0),
+        cnum(-1.0, 0.0),
+        cnum(0.0, -1.0),
+    ]);
+    assert_close(
+        eval_real(call("skew", vec![unit_circle.clone()])),
+        0.0,
+        1e-12,
+        "complex skew unit circle",
+    );
+    assert_close(
+        eval_real(call("kurt", vec![unit_circle])),
+        -6.0,
+        1e-12,
+        "complex kurt unit circle",
+    );
+
+    // Median smoothing validates odd window widths, contracts at the ends, and
+    // clips rectangular matrix windows.
+    assert!(
+        eval(call(
+            "medsmooth",
+            vec![vector([1.0, 2.0, 3.0, 4.0]), num(4.0)],
+        ))
+        .is_err()
+    );
+    assert!(eval(call("medsmooth", vec![vector([1.0, 2.0, 3.0]), num(5.0)],)).is_err());
+    let med_matrix = eval(call(
+        "medsmooth",
+        vec![
+            Expr::Matrix {
+                rows: 3,
+                cols: 3,
+                data: [1.0, 2.0, 3.0, 4.0, 100.0, 6.0, 7.0, 8.0, 9.0]
+                    .into_iter()
+                    .map(num)
+                    .collect(),
+            },
+            num(3.0),
+            num(3.0),
+        ],
+    ))
+    .unwrap();
+    let Value::Matrix(med_matrix) = med_matrix else {
+        panic!("expected matrix from medsmooth");
+    };
+    let med_matrix_values: Vec<f64> = med_matrix.data.iter().map(real_value).collect();
+    assert_eq!(
+        med_matrix_values,
+        vec![3.0, 3.5, 4.5, 5.5, 6.0, 7.0, 7.5, 7.5, 8.5]
+    );
+    let med_column = eval(call(
+        "medsmooth",
+        vec![
+            Expr::Matrix {
+                rows: 3,
+                cols: 1,
+                data: vec![num(1.0), num(100.0), num(1.0)],
+            },
+            num(3.0),
+        ],
+    ))
+    .unwrap();
+    let Value::Matrix(med_column) = med_column else {
+        panic!("expected matrix from medsmooth column");
+    };
+    assert_eq!((med_column.rows, med_column.cols), (3, 1));
+    let med_column_values: Vec<f64> = med_column.data.iter().map(real_value).collect();
+    assert_eq!(med_column_values, vec![50.5, 1.0, 50.5]);
+
+    // loess needs more than three observations and cannot extrapolate.
+    assert!(
+        eval(call(
+            "loess",
+            vec![vector([0.0, 1.0, 2.0]), vector([1.0, 3.0, 5.0]), num(0.75),],
+        ))
+        .is_err()
+    );
+    let mut loess_env = Environment::new();
+    loess_env
+        .exec(&Statement::Define {
+            name: "vx".into(),
+            expr: vector([0.0, 1.0, 2.0, 3.0]),
+        })
+        .unwrap();
+    loess_env
+        .exec(&Statement::Define {
+            name: "vy".into(),
+            expr: vector([1.0, 3.0, 5.0, 7.0]),
+        })
+        .unwrap();
+    loess_env
+        .exec(&Statement::Define {
+            name: "lo".into(),
+            expr: call("loess", vec![ident("vx"), ident("vy"), num(0.75)]),
+        })
+        .unwrap();
+    let lo_desc = vector_reals(&loess_env.eval(&ident("lo")).unwrap());
+    assert_eq!(lo_desc[0], 1.0);
+    assert_eq!(lo_desc[1], 0.75);
+    assert!(
+        loess_env
+            .eval(&call(
+                "interp",
+                vec![ident("lo"), ident("vx"), ident("vy"), num(-0.1)],
+            ))
+            .is_err()
+    );
+    assert!(
+        loess_env
+            .eval(&call(
+                "interp",
+                vec![ident("lo"), ident("vx"), ident("vy"), num(3.1)],
+            ))
+            .is_err()
+    );
+    assert_close(
+        real_value(
+            &loess_env
+                .eval(&call(
+                    "interp",
+                    vec![ident("lo"), ident("vx"), ident("vy"), num(1.5)],
+                ))
+                .unwrap(),
+        ),
+        4.0,
+        1e-9,
+        "loess interior",
+    );
+
+    // regress rejects degree 0 and uses the Mathcad descriptor layout.
+    let reg_env = Environment::new();
+    assert!(
+        reg_env
+            .eval(&call(
+                "regress",
+                vec![vector([0.0, 1.0, 2.0]), vector([1.0, 3.0, 5.0]), num(0.0),],
+            ))
+            .is_err()
+    );
+
+    // stderr / std_err keep the dependent variable's dimension and display.
+    let vx_err = vector([0.0, 1.0, 2.0, 3.0]);
+    let vy_values = [1.0, 2.0, 4.0, 9.0];
+    let dimensionless_stderr = eval_real(call("stderr", vec![vx_err.clone(), vector(vy_values)]));
+    let vy_units = Expr::Vector(
+        vy_values
+            .iter()
+            .map(|value| binary(BinOp::Mul, num(*value), ident("m")))
+            .collect(),
+    );
+    for name in ["stderr", "std_err"] {
+        let result = eval(call(name, vec![vx_err.clone(), vy_units.clone()])).unwrap();
+        let Value::Quantity(quantity) = result else {
+            panic!("expected quantity from {name}");
+        };
+        assert_eq!(quantity.dim, Dimension::LENGTH);
+        assert_eq!(quantity.display.as_deref(), Some("m"));
+        let Number::Real(value) = quantity.value else {
+            panic!("expected real quantity from {name}");
+        };
+        assert_close(value, dimensionless_stderr, 1e-12, name);
+    }
 }
 
 #[test]

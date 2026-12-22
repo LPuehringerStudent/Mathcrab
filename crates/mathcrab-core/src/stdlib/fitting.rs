@@ -136,6 +136,9 @@ fn builtin_linterp(args: &[Value]) -> Result<Value, ValueError> {
             "vector must not be empty".into(),
         ));
     }
+    if vx.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(ValueError::InvalidArgument("must be increasing".into()));
+    }
     map_complex_x(x_arg, |xv| interpolate_linear(&vx, &vy, xv))
 }
 
@@ -193,14 +196,16 @@ fn builtin_spline(args: &[Value], kind: SplineKind, name: &str) -> Result<Value,
     }
     let n = vx.len();
     let second = spline_second_derivatives(&vx, &vy, kind)?;
-    let mut vs = vec![0.0; n + 2];
-    vs[0] = 1.0; // spline marker
-    vs[1] = match kind {
-        SplineKind::Cubic => 3.0,
-        SplineKind::Linear => 1.0,
-        SplineKind::Parabolic => 2.0,
+    // Mathcad layout: [0.0, 3.0, endpoint-condition code, second derivatives...]
+    let mut vs = vec![0.0; n + 3];
+    vs[0] = 0.0;
+    vs[1] = 3.0;
+    vs[2] = match kind {
+        SplineKind::Linear => 0.0,
+        SplineKind::Parabolic => 1.0,
+        SplineKind::Cubic => 2.0,
     };
-    vs[2..2 + n].copy_from_slice(&second);
+    vs[3..3 + n].copy_from_slice(&second);
     real_vector_value(vs)
 }
 
@@ -394,8 +399,10 @@ fn builtin_bspline(args: &[Value]) -> Result<Value, ValueError> {
         }
     }
     let coeffs = solve_dense(&matrix, &vy)?;
+    // Flat adaptation of Mathcad's nested B-spline descriptor, distinguished by
+    // the leading tag 4.0 used by the reference wrapper.
     let mut vs = Vec::with_capacity(4 + knots.len() + coeffs.len());
-    vs.push(3.0);
+    vs.push(4.0);
     vs.push(p as f64);
     vs.push(knots.len() as f64);
     vs.push(n as f64);
@@ -423,23 +430,37 @@ fn builtin_interp(args: &[Value]) -> Result<Value, ValueError> {
         ));
     }
     let n = vx.len();
-    if vs.len() == n + 2 && vs[0] == 1.0 {
-        let second = &vs[2..2 + n];
+    // Mathcad spline descriptor: [0.0, 3.0, endpoint code, second derivatives...]
+    if vs.len() == n + 3 && vs[0] == 0.0 && vs[1] == 3.0 {
+        let kind = vs[2];
+        if !(0.0..=2.0).contains(&kind) || kind.fract() != 0.0 {
+            return Err(ValueError::InvalidArgument(
+                "invalid spline interpolation vector".into(),
+            ));
+        }
+        let second = &vs[3..3 + n];
         return map_real_x(x_arg, |x| eval_cubic_spline(&vx, &vy, second, x));
     }
-    if vs.len() == n + 3 && vs[0] == 2.0 {
+    // Loess descriptor: [1.0, span, ...padding to length(vx) + 3].
+    if vs.len() == n + 3 && vs[0] == 1.0 {
         let span = vs[1];
+        if span <= 0.0 {
+            return Err(ValueError::InvalidArgument("span must be positive".into()));
+        }
         return map_real_x(x_arg, |x| loess_eval(&vx, &vy, span, x));
     }
-    if vs.len() > n + 2 && vs[0] == 3.0 && vs.len() >= 4 {
+    // Flat adaptation of the nested B-spline descriptor: [4.0, degree, knot_len,
+    // coeff_count, knots..., coeffs...].
+    if vs.len() >= 4 && vs[0] == 4.0 {
         let degree = vs[1];
         let knot_len = vs[2];
         let coeff_count = vs[3];
         if degree.fract() != 0.0
             || knot_len.fract() != 0.0
             || coeff_count.fract() != 0.0
-            || degree < 1.0
-            || degree > 3.0
+            || !(1.0..=3.0).contains(&degree)
+            || knot_len <= 0.0
+            || coeff_count <= 0.0
         {
             return Err(ValueError::InvalidArgument(
                 "invalid B-spline interpolation vector".into(),
@@ -457,8 +478,34 @@ fn builtin_interp(args: &[Value]) -> Result<Value, ValueError> {
         let coeffs = &vs[4 + knot_len..4 + knot_len + coeff_count];
         return map_real_x(x_arg, |x| eval_bspline(knots, coeffs, p, x));
     }
+    // Polynomial regression descriptor from regress(): [3.0, 3.0, degree, c0..ck].
+    if vs.len() >= 4 && vs[0] == 3.0 && vs[1] == 3.0 {
+        let degree = vs[2];
+        if degree.fract() != 0.0 || degree < 1.0 || degree > 1_000_000.0 {
+            return Err(ValueError::InvalidArgument(
+                "invalid regression interpolation vector".into(),
+            ));
+        }
+        if vs.len() != 4 + degree as usize {
+            return Err(ValueError::InvalidArgument(
+                "invalid regression interpolation vector".into(),
+            ));
+        }
+        let coeffs = &vs[3..];
+        return map_real_x(x_arg, |x| {
+            let mut value = 0.0;
+            for coeff in coeffs.iter().rev() {
+                value = value * x + *coeff;
+            }
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(ValueError::NonFiniteResult)
+            }
+        });
+    }
     if vs.len() <= n && !vs.is_empty() {
-        // Polynomial regression coefficient vector from regress().
+        // Raw polynomial coefficient vector fallback.
         let coeffs = vs;
         return map_real_x(x_arg, |x| {
             let mut value = 0.0;
@@ -543,9 +590,9 @@ fn builtin_regress(args: &[Value]) -> Result<Value, ValueError> {
     let vy = real_vector(vy_arg, "a real vector")?;
     same_length(&vx, &vy)?;
     let degree = real_integer(degree_arg)?;
-    if degree < 0 {
+    if degree < 1 {
         return Err(ValueError::InvalidArgument(
-            "polynomial degree must be non-negative".into(),
+            "must be positive integer".into(),
         ));
     }
     let terms = degree as usize + 1;
@@ -563,7 +610,12 @@ fn builtin_regress(args: &[Value]) -> Result<Value, ValueError> {
         }
     }
     let coeffs = least_squares(&matrix, &vy)?;
-    real_vector_value(coeffs)
+    let mut vs = Vec::with_capacity(coeffs.len() + 3);
+    vs.push(3.0);
+    vs.push(3.0);
+    vs.push(degree as f64);
+    vs.extend_from_slice(&coeffs);
+    real_vector_value(vs)
 }
 
 fn builtin_medfit(args: &[Value]) -> Result<Value, ValueError> {
@@ -1043,7 +1095,7 @@ fn builtin_curve_fit(args: &[Value], model_kind: CurveModel) -> Result<Value, Va
             "at least three data points are required".into(),
         ));
     }
-    if matches!(model_kind, CurveModel::Power) && vx.iter().any(|x| *x < 0.0) {
+    if matches!(model_kind, CurveModel::Exp | CurveModel::Power) && vx.iter().any(|x| *x < 0.0) {
         return Err(ValueError::InvalidArgument(
             "x values must be non-negative".into(),
         ));
@@ -1299,6 +1351,11 @@ fn builtin_ksmooth(args: &[Value]) -> Result<Value, ValueError> {
     let vx = real_vector(vx_arg, "a real vector")?;
     let vy = real_vector(vy_arg, "a real vector")?;
     same_length(&vx, &vy)?;
+    if vx.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(ValueError::InvalidArgument(
+            "x values must be in ascending order".into(),
+        ));
+    }
     let bw = real_scalar(bw_arg, "a real number")?;
     if bw <= 0.0 {
         return Err(ValueError::InvalidArgument(
@@ -1335,20 +1392,42 @@ fn median_of(values: &mut [f64]) -> f64 {
     }
 }
 
+fn medsmooth_window(value: &Value) -> Result<usize, ValueError> {
+    let width = real_integer(value)?;
+    if width <= 0 {
+        return Err(ValueError::InvalidArgument(
+            "must be positive integer".into(),
+        ));
+    }
+    if width % 2 == 0 {
+        return Err(ValueError::InvalidArgument("must be odd integer".into()));
+    }
+    Ok(width as usize)
+}
+
+fn medsmooth_1d(values: &[f64], width: usize) -> Result<Vec<f64>, ValueError> {
+    if width > values.len() {
+        return Err(ValueError::InvalidArgument(
+            "window width must be less than the length of the vector".into(),
+        ));
+    }
+    let radius = width / 2;
+    let mut out = Vec::with_capacity(values.len());
+    for i in 0..values.len() {
+        let start = i.saturating_sub(radius);
+        let end = i.saturating_add(radius).saturating_add(1).min(values.len());
+        let mut window = values[start..end].to_vec();
+        out.push(median_of(&mut window));
+    }
+    Ok(out)
+}
+
 fn builtin_medsmooth(args: &[Value]) -> Result<Value, ValueError> {
     if args.is_empty() || args.len() > 3 {
         return Err(wrong_arity("medsmooth", "1, 2 or 3", args.len()));
     }
     let n = match args.get(1) {
-        Some(value) => {
-            let value = real_integer(value)?;
-            if value <= 0 {
-                return Err(ValueError::InvalidArgument(
-                    "window width must be positive integer".into(),
-                ));
-            }
-            value as usize
-        }
+        Some(value) => medsmooth_window(value)?,
         None => 3,
     };
     match &args[0] {
@@ -1362,30 +1441,29 @@ fn builtin_medsmooth(args: &[Value]) -> Result<Value, ValueError> {
                     "vector must not be empty".into(),
                 ));
             }
-            let radius = n / 2;
-            let mut out = Vec::with_capacity(values.len());
-            for i in 0..values.len() {
-                let local_radius = radius.min(i).min(values.len() - 1 - i);
-                let start = i - local_radius;
-                let end = i + local_radius + 1;
-                let mut window = values[start..end].to_vec();
-                out.push(median_of(&mut window));
-            }
+            let out = medsmooth_1d(&values, n)?;
             real_vector_value(out)
         }
         Value::Matrix(matrix) => {
+            let values: Result<Vec<f64>, ValueError> = matrix
+                .data
+                .iter()
+                .map(|item| real_scalar(item, "a real number"))
+                .collect();
+            let values = values?;
             let m = match args.get(2) {
-                Some(value) => {
-                    let value = real_integer(value)?;
-                    if value <= 0 {
-                        return Err(ValueError::InvalidArgument(
-                            "window width must be positive integer".into(),
-                        ));
-                    }
-                    value as usize
-                }
+                Some(value) => medsmooth_window(value)?,
                 None => n,
             };
+            if matrix.cols == 1 {
+                // A one-column matrix is treated as a vector by Mathcad.
+                let out = medsmooth_1d(&values, n)?;
+                let data: Result<Vec<Value>, ValueError> = out
+                    .into_iter()
+                    .map(|value| Number::real(value).map(Value::Number))
+                    .collect();
+                return Value::matrix(matrix.rows, matrix.cols, data?);
+            }
             if n > matrix.rows {
                 return Err(ValueError::InvalidArgument(
                     "window hight must be less than the rows of the matrix".into(),
@@ -1396,26 +1474,22 @@ fn builtin_medsmooth(args: &[Value]) -> Result<Value, ValueError> {
                     "window width must be less than the cols of the matrix".into(),
                 ));
             }
-            let values: Result<Vec<f64>, ValueError> = matrix
-                .data
-                .iter()
-                .map(|item| real_scalar(item, "a real number"))
-                .collect();
-            let values = values?;
             let row_radius = n / 2;
             let col_radius = m / 2;
             let mut out = vec![0.0; matrix.rows * matrix.cols];
             for r in 0..matrix.rows {
-                let rr_radius = row_radius.min(r).min(matrix.rows - 1 - r);
-                let r0 = r - rr_radius;
-                let r1 = r + rr_radius + 1;
+                let r0 = r.saturating_sub(row_radius);
+                let r1 = r
+                    .saturating_add(row_radius)
+                    .min(matrix.rows.saturating_sub(1));
                 for c in 0..matrix.cols {
-                    let cc_radius = col_radius.min(c).min(matrix.cols - 1 - c);
-                    let c0 = c - cc_radius;
-                    let c1 = c + cc_radius + 1;
+                    let c0 = c.saturating_sub(col_radius);
+                    let c1 = c
+                        .saturating_add(col_radius)
+                        .min(matrix.cols.saturating_sub(1));
                     let mut window = Vec::new();
-                    for rr in r0..r1 {
-                        for cc in c0..c1 {
+                    for rr in r0..=r1 {
+                        for cc in c0..=c1 {
                             window.push(values[rr * matrix.cols + cc]);
                         }
                     }
@@ -1543,21 +1617,28 @@ fn builtin_loess(args: &[Value]) -> Result<Value, ValueError> {
     same_length(&vx, &vy)?;
     let span = real_scalar(span_arg, "a real number")?;
     if span <= 0.0 {
-        return Err(ValueError::InvalidArgument("span must be positive".into()));
+        return Err(ValueError::InvalidArgument("must be positive".into()));
     }
-    if vx.len() < 3 {
+    if vx.len() < 4 {
         return Err(ValueError::InvalidArgument(
-            "at least three data points are required".into(),
+            "must have more than three observations".into(),
         ));
     }
     let mut vs = vec![0.0; vx.len() + 3];
-    vs[0] = 2.0; // loess marker
+    vs[0] = 1.0; // loess descriptor tag
     vs[1] = span;
     real_vector_value(vs)
 }
 
 fn loess_eval(vx: &[f64], vy: &[f64], span: f64, x: f64) -> Result<f64, ValueError> {
     let n = vx.len();
+    let min_x = vx.iter().cloned().fold(f64::INFINITY, f64::min);
+    let max_x = vx.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    if x < min_x || x > max_x {
+        return Err(ValueError::InvalidArgument(
+            "loess cannot extrapolate".into(),
+        ));
+    }
     if n == 1 {
         return Ok(vy[0]);
     }
