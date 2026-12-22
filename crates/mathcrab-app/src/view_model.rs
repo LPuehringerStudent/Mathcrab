@@ -4,15 +4,17 @@
 //! window's `pixels_per_point` only when painting, so high-DPI behaviour and
 //! interaction math share this single model.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mathcrab_core::FormatOptions;
 use mathcrab_document::Worksheet;
 
+use crate::document_regions::{DocumentLayout, DocumentRegionDisplay};
 use crate::domain::{
-    PageLayout, RegionDisplay, evaluate_worksheet, evaluate_worksheet_with_editor,
-    evaluate_worksheet_with_engine, evaluate_worksheet_with_engine_and_options, page_layouts,
+    PageLayout, RegionDisplay, default_format_options, page_layouts, worksheet_displays,
+    worksheet_displays_with_editor, worksheet_displays_with_engine_config,
 };
+use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use crate::recalc::{IncrementalEngine, RegionState};
 use crate::render_bridge::{Point, Rect};
 use crate::session::EditorSession;
@@ -34,8 +36,15 @@ pub const DEFAULT_PAN: Point = Point { x: 40.0, y: 40.0 };
 pub struct WorksheetView {
     /// Pages in vertical stacked order.
     pub pages: Vec<PageLayout>,
-    /// Regions in document insertion (draw) order.
+    /// Math and text regions in visible drawing order.
     pub regions: Vec<RegionDisplay>,
+    /// Non-math/text document region displays (areas, images, tables, solve
+    /// blocks, page breaks).
+    pub document_regions: Vec<DocumentRegionDisplay>,
+    /// Disabled region ids (including disabled subtree descendants).
+    pub disabled: BTreeSet<u64>,
+    /// Pure document layout placements and area metadata.
+    pub layout: DocumentLayout,
 }
 
 /// Counts of math-region evaluation states for status bars and tests.
@@ -54,20 +63,27 @@ pub struct EvalStateSummary {
 }
 
 impl WorksheetView {
-    /// Build a display model from a worksheet.
-    pub fn from_worksheet(worksheet: &Worksheet) -> Self {
+    fn from_displays(worksheet: &Worksheet, displays: crate::domain::WorksheetDisplays) -> Self {
         Self {
             pages: page_layouts(&worksheet.pages),
-            regions: evaluate_worksheet(worksheet),
+            regions: displays.regions,
+            document_regions: displays.document_regions,
+            disabled: displays.disabled,
+            layout: displays.layout,
         }
+    }
+
+    /// Build a display model from a worksheet.
+    pub fn from_worksheet(worksheet: &Worksheet) -> Self {
+        let displays = worksheet_displays(worksheet, Margins::uniform(DEFAULT_MARGIN_PT));
+        Self::from_displays(worksheet, displays)
     }
 
     /// Build a display model using an editing session's live math sources.
     pub fn from_worksheet_with_editor(worksheet: &Worksheet, editor: &EditorSession) -> Self {
-        Self {
-            pages: page_layouts(&worksheet.pages),
-            regions: evaluate_worksheet_with_editor(worksheet, editor),
-        }
+        let displays =
+            worksheet_displays_with_editor(worksheet, editor, Margins::uniform(DEFAULT_MARGIN_PT));
+        Self::from_displays(worksheet, displays)
     }
 
     /// Build a display model from a persistent incremental evaluation engine.
@@ -79,10 +95,17 @@ impl WorksheetView {
         editor: &EditorSession,
         engine: &mut IncrementalEngine,
     ) -> Self {
-        Self {
-            pages: page_layouts(&worksheet.pages),
-            regions: evaluate_worksheet_with_engine(worksheet, editor, engine),
-        }
+        let opts = default_format_options(worksheet);
+        let empty_units = HashMap::new();
+        Self::from_worksheet_with_engine_config(
+            worksheet,
+            editor,
+            engine,
+            &opts,
+            &empty_units,
+            Margins::uniform(DEFAULT_MARGIN_PT),
+            true,
+        )
     }
 
     /// Build a display model from a persistent incremental evaluation engine
@@ -94,23 +117,49 @@ impl WorksheetView {
         opts: &FormatOptions,
         display_units: &HashMap<u64, String>,
     ) -> Self {
-        Self {
-            pages: page_layouts(&worksheet.pages),
-            regions: evaluate_worksheet_with_engine_and_options(
-                worksheet,
-                editor,
-                engine,
-                opts,
-                display_units,
-            ),
-        }
+        Self::from_worksheet_with_engine_config(
+            worksheet,
+            editor,
+            engine,
+            opts,
+            display_units,
+            Margins::uniform(DEFAULT_MARGIN_PT),
+            true,
+        )
+    }
+
+    /// Build a display model from a persistent incremental engine with explicit
+    /// margins and optional deferred evaluation (`evaluate = false` supports
+    /// Auto Calculation off).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_worksheet_with_engine_config(
+        worksheet: &Worksheet,
+        editor: &EditorSession,
+        engine: &mut IncrementalEngine,
+        opts: &FormatOptions,
+        display_units: &HashMap<u64, String>,
+        margins: Margins,
+        evaluate: bool,
+    ) -> Self {
+        let displays = worksheet_displays_with_engine_config(
+            worksheet,
+            editor,
+            engine,
+            opts,
+            display_units,
+            margins,
+            evaluate,
+        );
+        Self::from_displays(worksheet, displays)
     }
 
     /// Count region evaluation states for status/accessibility summaries.
     pub fn state_summary(&self) -> EvalStateSummary {
         let mut summary = EvalStateSummary::default();
         for region in &self.regions {
-            if matches!(region.kind, crate::domain::RegionDisplayKind::Text { .. }) {
+            if self.disabled.contains(&region.id)
+                || matches!(region.kind, crate::domain::RegionDisplayKind::Text { .. })
+            {
                 continue;
             }
             match region.eval_state() {
@@ -144,7 +193,8 @@ impl WorksheetView {
 
     /// Topmost region containing a worksheet-space point, if any.
     pub fn hit_test(&self, doc_point: Point) -> Option<u64> {
-        self.regions
+        if let Some(id) = self
+            .regions
             .iter()
             .rev()
             .find(|region| {
@@ -152,6 +202,56 @@ impl WorksheetView {
                 rect.contains(doc_point)
             })
             .map(|region| region.id)
+        {
+            return Some(id);
+        }
+        self.document_regions
+            .iter()
+            .rev()
+            .find(|region| self.document_region_rect(region).contains(doc_point))
+            .map(|region| region.id)
+    }
+
+    /// Document-space rectangle of a document region display.
+    pub fn document_region_rect(&self, region: &DocumentRegionDisplay) -> Rect {
+        let origin = self.page_origin(region.page);
+        Rect::new(
+            origin.x + region.pos.x,
+            origin.y + region.pos.y,
+            region.bounds.width,
+            region.bounds.height,
+        )
+    }
+
+    /// Look up a document region display by id.
+    pub fn document_region(&self, id: u64) -> Option<&DocumentRegionDisplay> {
+        self.document_regions.iter().find(|region| region.id == id)
+    }
+
+    /// Bounding size of any displayed region (math/text or document region).
+    pub fn bounds_for_id(&self, id: u64) -> Option<crate::domain::Size> {
+        self.regions
+            .iter()
+            .find(|region| region.id == id)
+            .map(|region| region.bounds)
+            .or_else(|| {
+                self.document_regions
+                    .iter()
+                    .find(|region| region.id == id)
+                    .map(|region| region.bounds)
+            })
+    }
+
+    /// Bounds map for every displayed region, keyed by region id.
+    pub fn bounds_map(&self) -> BTreeMap<u64, crate::domain::Size> {
+        let mut map = BTreeMap::new();
+        for region in &self.regions {
+            map.insert(region.id, region.bounds);
+        }
+        for region in &self.document_regions {
+            map.insert(region.id, region.bounds);
+        }
+        map
     }
 
     /// Page index containing a worksheet-space point, if it is over a page.
@@ -304,19 +404,60 @@ impl ViewState {
     }
 }
 
-/// Canvas interaction state: zoom/pan plus the selected region id.
+/// Canvas interaction state: zoom/pan plus the selected region ids.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ViewportModel {
     /// Zoom and pan state.
     pub view: ViewState,
-    /// Currently selected region id, if any.
+    /// Primary selected region id (last clicked/added), if any.
     pub selected_region: Option<u64>,
+    /// Full multi-region selection ordered deterministically by id.
+    pub selected_regions: BTreeSet<u64>,
 }
 
 impl ViewportModel {
     /// Construct a viewport model with the default view and no selection.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Replace the whole selection with one region (`None` clears it).
+    pub fn set_selection(&mut self, region: Option<u64>) {
+        self.selected_region = region;
+        self.selected_regions.clear();
+        if let Some(id) = region {
+            self.selected_regions.insert(id);
+        }
+    }
+
+    /// Replace the selection with multiple region ids; the primary becomes the
+    /// last id in reading/order input.
+    pub fn set_selection_many(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.selected_regions = ids.into_iter().collect();
+        self.selected_region = self.selected_regions.iter().next_back().copied();
+    }
+
+    /// Toggle one region in the multi-selection (`Ctrl+Click`).
+    pub fn toggle_selection(&mut self, region: u64) {
+        if self.selected_regions.remove(&region) {
+            if self.selected_region == Some(region) {
+                self.selected_region = self.selected_regions.iter().next_back().copied();
+            }
+        } else {
+            self.selected_regions.insert(region);
+            self.selected_region = Some(region);
+        }
+    }
+
+    /// Clear all selected regions.
+    pub fn clear_selection(&mut self) {
+        self.selected_region = None;
+        self.selected_regions.clear();
+    }
+
+    /// Selected region ids in ascending order.
+    pub fn selection_ids(&self) -> Vec<u64> {
+        self.selected_regions.iter().copied().collect()
     }
 
     /// Select the topmost region under a canvas-relative screen point.
@@ -329,7 +470,7 @@ impl ViewportModel {
     ) -> Option<u64> {
         let doc_point = self.view.screen_to_doc(canvas_point);
         let hit = sheet.hit_test(doc_point);
-        self.selected_region = hit;
+        self.set_selection(hit);
         hit
     }
 

@@ -12,10 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in math regions, with Mathcad-style keyboard shortcuts (`:` define, `=` evaluate, `/`
   stacked fraction, `^` superscript power, `\` square root, `Ctrl+\` nth root, `Ctrl+G`
   Latin-to-Greek toggle, `Ctrl+M` matrix, `Space` structural selection expansion).
-- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Document`) with Operators, Greek
-  Symbols, and Engineering Units palettes plus live number formatting controls (General,
-  Decimal, Scientific, Engineering with multiples-of-3 exponents, precision, derived SI
-  unit simplification, and Unicode superscript exponents).
+- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Document`, `Calculation`) with
+  Operators, Greek Symbols, and Engineering Units palettes plus live number formatting
+  controls (General, Decimal, Scientific, Engineering with multiples-of-3 exponents,
+  precision, derived SI unit simplification, and Unicode superscript exponents).
+- Document and Calculation Ribbon workflows: multi-document tabs
+  (`Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`), headers and footers in the canvas and PDF export,
+  Page and Draft views with page-boundary scratch gutter, collapsible areas, region
+  align/separate arrangement, input tables, images, page breaks and solve blocks,
+  calculation settings (`ORIGIN`, `TOL`, `CTOL`, random seed, unit systems,
+  auto-calculation), and first/previous/next/last error tracing.
 - Derived SI unit simplification (e.g. `m·kg·s^-2` → `N`) and inline display-unit
   conversion slot after `=` in evaluation regions.
 - Centered worksheet page canvas with Mathcad-style upright blue unit styling and

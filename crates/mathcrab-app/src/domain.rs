@@ -4,20 +4,31 @@
 //! [`Document`] wraps `mathcrab_document::Worksheet` and derived region
 //! presentation data is rebuilt by [`evaluate_worksheet`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use mathcrab_core::{
-    EvalError, Expr, FormatOptions, Statement, Value, format_value, format_value_in_unit,
+use mathcrab_core::{EvalError, Expr, FormatOptions, Statement, Value};
+use mathcrab_document::{
+    McrabError, Page, PageViewMode, Position, Region, RegionKind, Worksheet, read_mcrab_path,
 };
-use mathcrab_document::{McrabError, Page, Position, RegionKind, Worksheet, read_mcrab_path};
 use mathcrab_render::{LayoutBox, LayoutStyle, layout, to_text};
 
+use crate::calculation::{
+    UnitSystemSetting, environment_for_settings, format_result_for_unit_system,
+};
 use crate::dependency::RegionId;
-use crate::recalc::{IncrementalEngine, RegionEvaluation, RegionSpec, RegionState, full_recompute};
+use crate::document_regions::{
+    DocumentLayout, DocumentRegionDisplay, build_document_region_displays, compute_layout,
+    disabled_region_ids, solve_block_child_ids, table_column_statements,
+};
+use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
+use crate::recalc::{
+    IncrementalEngine, RegionEvaluation, RegionSpec, RegionState, full_recompute_with_settings,
+};
 use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
+use crate::solve_block_ui::{self, SolveBlockEvaluation};
 
 /// Base font size for laid-out math regions, in points.
 pub const MATH_FONT_SIZE: f32 = 12.0;
@@ -607,7 +618,8 @@ fn math_layout(statement: &Statement) -> MathLayout {
     MathLayout { head, body }
 }
 
-fn format_options(worksheet: &Worksheet) -> FormatOptions {
+/// Default formatting options derived from worksheet settings.
+pub fn default_format_options(worksheet: &Worksheet) -> FormatOptions {
     FormatOptions {
         significant_digits: worksheet.settings.precision.clamp(1, 15),
         show_units: worksheet.settings.show_units,
@@ -622,19 +634,16 @@ fn base_outcome(
     result: &Result<Value, EvalError>,
     opts: &FormatOptions,
     display_unit: Option<&str>,
+    unit_system: UnitSystemSetting,
 ) -> Option<EvalOutcome> {
     match result {
         Ok(value) => match value {
             Value::Error(error) => Some(EvalOutcome::Error(format!("error: {error}"))),
             Value::Undefined => Some(EvalOutcome::Value("undefined".to_string())),
             _ if shows_result => {
-                if let Some(unit) = display_unit.map(str::trim).filter(|u| !u.is_empty()) {
-                    match format_value_in_unit(value, unit, opts) {
-                        Ok(formatted) => Some(EvalOutcome::Value(formatted)),
-                        Err(err) => Some(EvalOutcome::Error(format!("error: {err}"))),
-                    }
-                } else {
-                    Some(EvalOutcome::Value(format_value(value, opts)))
+                match format_result_for_unit_system(value, opts, display_unit, unit_system) {
+                    Ok(formatted) => Some(EvalOutcome::Value(formatted)),
+                    Err(err) => Some(EvalOutcome::Error(format!("error: {err}"))),
                 }
             }
             _ => None,
@@ -648,29 +657,29 @@ fn outcome_from_evaluation(
     evaluation: Option<&RegionEvaluation>,
     opts: &FormatOptions,
     display_unit: Option<&str>,
+    unit_system: UnitSystemSetting,
 ) -> Option<EvalOutcome> {
     let evaluation = evaluation?;
     match evaluation.state {
         RegionState::Empty | RegionState::NotRun => None,
         RegionState::Pending => match &evaluation.result {
-            Some(result) => {
-                base_outcome(shows_result, result, opts, display_unit).map(EvalOutcome::into_stale)
-            }
+            Some(result) => base_outcome(shows_result, result, opts, display_unit, unit_system)
+                .map(EvalOutcome::into_stale),
             None => Some(EvalOutcome::Pending),
         },
         RegionState::Stale => evaluation
             .result
             .as_ref()
-            .and_then(|result| base_outcome(shows_result, result, opts, display_unit))
+            .and_then(|result| base_outcome(shows_result, result, opts, display_unit, unit_system))
             .map(EvalOutcome::into_stale),
         RegionState::Ok => evaluation
             .result
             .as_ref()
-            .and_then(|result| base_outcome(shows_result, result, opts, display_unit)),
+            .and_then(|result| base_outcome(shows_result, result, opts, display_unit, unit_system)),
         RegionState::Error => evaluation
             .result
             .as_ref()
-            .and_then(|result| base_outcome(shows_result, result, opts, display_unit)),
+            .and_then(|result| base_outcome(shows_result, result, opts, display_unit, unit_system)),
     }
 }
 
@@ -739,15 +748,37 @@ fn math_region_size(
     }
 }
 
-/// Build normalized engine specs from a worksheet in reading order.
+/// Effective statement for a math region, preferring live editor content.
+fn effective_statement(region: &Region, editor: Option<&EditorSession>) -> Option<Statement> {
+    let RegionKind::Math(statement) = &region.kind else {
+        return None;
+    };
+    if let Some(editor) = editor
+        && let Some(parse_state) = editor.region_parse_state(region.id)
+    {
+        return match parse_state {
+            ParseState::Empty => None,
+            ParseState::Valid(parsed) => Some(parsed.clone()),
+            ParseState::Invalid(_) => editor.region_last_valid_statement(region.id).cloned(),
+        };
+    }
+    Some(statement.clone())
+}
+
+/// Build normalized engine specs from a worksheet in evaluation order.
 ///
-/// When an [`EditorSession`] is supplied, its live linear sources and parse
-/// states take precedence over the persisted worksheet AST. Parse-invalid
-/// sources retain the session's last valid statement as effective AST while
-/// marking the spec stale; empty math sources produce no statement.
+/// Includes nested math/text regions of collapsible areas (even when
+/// collapsed), input tables as vector definitions, and skips disabled
+/// regions/subtrees and solve-block children (evaluated separately by
+/// [`crate::solve_block_ui`]).
 pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Vec<RegionSpec> {
+    let disabled = disabled_region_ids(worksheet);
+    let solve_children = solve_block_child_ids(worksheet);
     let mut specs = Vec::with_capacity(worksheet.regions().len());
-    for region in worksheet.in_reading_order() {
+    for region in worksheet.evaluation_order() {
+        if disabled.contains(&region.id) || solve_children.contains(&region.id) {
+            continue;
+        }
         match &region.kind {
             RegionKind::Math(statement) => {
                 let spec = if let Some(editor) = editor
@@ -777,10 +808,331 @@ pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Ve
                     .to_string();
                 specs.push(RegionSpec::text(region.id, source));
             }
+            RegionKind::Table(table) => {
+                specs.push(RegionSpec::table(
+                    region.id,
+                    format!("{table:?}"),
+                    table.clone(),
+                ));
+            }
             _ => {}
         }
     }
     specs
+}
+
+/// Complete display data built for one worksheet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorksheetDisplays {
+    /// Math and text region displays in visible drawing order.
+    pub regions: Vec<RegionDisplay>,
+    /// Non-math/text document region displays.
+    pub document_regions: Vec<DocumentRegionDisplay>,
+    /// Disabled region ids (including disabled subtree descendants).
+    pub disabled: BTreeSet<u64>,
+    /// Pure document layout placements and area metadata.
+    pub layout: DocumentLayout,
+}
+
+/// Collect math and text regions recursively in insertion order with inherited
+/// page indices (area children inherit their container's page).
+fn collect_math_text_regions(worksheet: &Worksheet) -> Vec<(&Region, usize)> {
+    fn visit<'a>(regions: &'a [Region], page: usize, out: &mut Vec<(&'a Region, usize)>) {
+        for region in regions {
+            match &region.kind {
+                RegionKind::Math(_) | RegionKind::Text(_) => out.push((region, page)),
+                RegionKind::Area(area) => visit(&area.children, page, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for region in worksheet.regions() {
+        let page = worksheet.region_page(region.id).unwrap_or(0);
+        match &region.kind {
+            RegionKind::Math(_) | RegionKind::Text(_) => out.push((region, page)),
+            RegionKind::Area(area) => visit(&area.children, page, &mut out),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Evaluate solve blocks encountered in reading order using the core solver.
+fn evaluate_solve_blocks(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+    opts: &FormatOptions,
+) -> BTreeMap<u64, Result<SolveBlockEvaluation, String>> {
+    let disabled = disabled_region_ids(worksheet);
+    let solve_children = solve_block_child_ids(worksheet);
+    let mut env = environment_for_settings(&worksheet.calculation);
+    let mut results = BTreeMap::new();
+    for region in worksheet.evaluation_order() {
+        if disabled.contains(&region.id) || solve_children.contains(&region.id) {
+            continue;
+        }
+        match &region.kind {
+            RegionKind::Math(_) => {
+                if let Some(statement) = effective_statement(region, editor) {
+                    let _ = env.exec(&statement);
+                }
+            }
+            RegionKind::Table(table) => {
+                for statement in table_column_statements(table) {
+                    let _ = env.exec(&statement);
+                }
+            }
+            RegionKind::SolveBlock(block) => {
+                match solve_block_ui::evaluate_solve_block(block, &env, opts) {
+                    Ok(evaluation) => {
+                        solve_block_ui::bind_solution(&mut env, &evaluation);
+                        results.insert(region.id, Ok(evaluation));
+                    }
+                    Err(error) => {
+                        results.insert(region.id, Err(error));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    results
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_region_display(
+    worksheet: &Worksheet,
+    region: &Region,
+    page: usize,
+    editor: Option<&EditorSession>,
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+    unit_system: UnitSystemSetting,
+    disabled: &BTreeSet<u64>,
+    style: &LayoutStyle,
+) -> Option<(RegionDisplay, Size)> {
+    let is_disabled = disabled.contains(&region.id);
+    match &region.kind {
+        RegionKind::Math(statement) => {
+            let evaluation = evaluations.get(&region.id);
+            let eval_state = if is_disabled {
+                RegionState::Empty
+            } else {
+                evaluation.map_or(RegionState::NotRun, |item| item.state)
+            };
+            let (source, layout, parse_error, editing, shows_result) = if let Some(editor) = editor
+            {
+                let source = editor
+                    .region_source(region.id)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| to_text(statement));
+                let parse_state = editor.region_parse_state(region.id);
+                let parse_error = parse_state.and_then(ParseState::diagnostic).cloned();
+                let editing = editor.active_region() == Some(region.id);
+                let shows_result = match parse_state {
+                    Some(ParseState::Empty) => false,
+                    Some(ParseState::Valid(parsed)) => {
+                        matches!(parsed, Statement::Evaluate(_))
+                    }
+                    Some(ParseState::Invalid(_)) => matches!(
+                        editor.region_last_valid_statement(region.id),
+                        Some(Statement::Evaluate(_))
+                    ),
+                    None => matches!(statement, Statement::Evaluate(_)),
+                };
+                let layout = match parse_state {
+                    Some(ParseState::Empty) => placeholder_math_layout(),
+                    Some(ParseState::Valid(parsed)) => math_layout(parsed),
+                    Some(ParseState::Invalid(_)) => {
+                        let last = editor
+                            .region_last_valid_statement(region.id)
+                            .unwrap_or(statement);
+                        math_layout(last)
+                    }
+                    None => math_layout(statement),
+                };
+                (source, layout, parse_error, editing, shows_result)
+            } else {
+                let source = to_text(statement);
+                let layout = math_layout(statement);
+                (
+                    source,
+                    layout,
+                    None,
+                    false,
+                    matches!(statement, Statement::Evaluate(_)),
+                )
+            };
+            let display_unit = display_units.get(&region.id).map(String::as_str);
+            let outcome = if is_disabled {
+                None
+            } else {
+                outcome_from_evaluation(shows_result, evaluation, opts, display_unit, unit_system)
+            };
+            let bounds = math_region_size(
+                &layout,
+                &source,
+                outcome.as_ref(),
+                parse_error.as_ref(),
+                editing,
+                style,
+                worksheet.region_size(region.id),
+            );
+            Some((
+                RegionDisplay {
+                    id: region.id,
+                    page,
+                    pos: region.pos,
+                    bounds,
+                    kind: RegionDisplayKind::Math {
+                        source,
+                        layout,
+                        outcome,
+                        parse_error,
+                        editing,
+                        eval_state,
+                    },
+                },
+                bounds,
+            ))
+        }
+        RegionKind::Text(text) => {
+            let display_text = editor
+                .and_then(|editor| editor.region_text_source(region.id))
+                .unwrap_or(text)
+                .to_string();
+            let editing = editor.is_some_and(|editor| editor.active_region() == Some(region.id));
+            let width = text_region_width(worksheet, region.id, page, region.pos);
+            let explicit = worksheet.region_size(region.id);
+            let content_width = explicit.map_or(width, |size| {
+                let explicit_width = finite_positive(size.width);
+                if explicit_width > 0.0 {
+                    explicit_width
+                } else {
+                    width
+                }
+            });
+            let lines = wrapped_line_count(&display_text, content_width, TEXT_FONT_SIZE);
+            let content_height = lines as f32 * TEXT_LINE_HEIGHT;
+            let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
+            let bounds = Size {
+                width: (width + 2.0 * REGION_PADDING).max(24.0),
+                height: (content_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
+            };
+            Some((
+                RegionDisplay {
+                    id: region.id,
+                    page,
+                    pos: region.pos,
+                    bounds,
+                    kind: RegionDisplayKind::Text {
+                        text: display_text,
+                        editing,
+                    },
+                },
+                bounds,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Build complete display models with explicit page margins.
+pub fn build_worksheet_displays_with_margins(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+    margins: Margins,
+) -> WorksheetDisplays {
+    let style = layout_style();
+    let disabled = disabled_region_ids(worksheet);
+    let unit_system = UnitSystemSetting::from_worksheet(worksheet);
+    let mut base_displays = Vec::new();
+    let mut measured = BTreeMap::new();
+    for (region, page) in collect_math_text_regions(worksheet) {
+        if let Some((display, bounds)) = build_region_display(
+            worksheet,
+            region,
+            page,
+            editor,
+            evaluations,
+            opts,
+            display_units,
+            unit_system,
+            &disabled,
+            &style,
+        ) {
+            measured.insert(region.id, bounds);
+            base_displays.push(display);
+        }
+    }
+    let layout = compute_layout(worksheet, &measured, margins);
+    let mut error_ids: BTreeSet<u64> = BTreeSet::new();
+    for display in &base_displays {
+        let RegionDisplayKind::Math {
+            outcome,
+            parse_error,
+            eval_state,
+            ..
+        } = &display.kind
+        else {
+            continue;
+        };
+        let has_error = parse_error.is_some()
+            || *eval_state == RegionState::Error
+            || outcome.as_ref().is_some_and(EvalOutcome::is_error)
+            || outcome.as_ref().is_some_and(EvalOutcome::stale_was_error);
+        if has_error {
+            error_ids.insert(display.id);
+        }
+    }
+    let solve_results = evaluate_solve_blocks(worksheet, editor, opts);
+    for (id, result) in &solve_results {
+        if result.is_err() {
+            error_ids.insert(*id);
+        }
+    }
+    let mut regions = Vec::with_capacity(base_displays.len());
+    for mut display in base_displays {
+        if let Some(placement) = layout.placement(display.id) {
+            if placement.hidden {
+                continue;
+            }
+            display.pos = placement.pos;
+            display.bounds = placement.bounds;
+        }
+        regions.push(display);
+    }
+    let document_regions =
+        build_document_region_displays(worksheet, &layout, &solve_results, &error_ids);
+    WorksheetDisplays {
+        regions,
+        document_regions,
+        disabled: layout.disabled.clone(),
+        layout,
+    }
+}
+
+/// Build complete display models with the default one-inch page margins.
+pub fn build_worksheet_displays(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+) -> WorksheetDisplays {
+    build_worksheet_displays_with_margins(
+        worksheet,
+        editor,
+        evaluations,
+        opts,
+        display_units,
+        Margins::uniform(DEFAULT_MARGIN_PT),
+    )
 }
 
 /// Evaluate all regions of a worksheet in reading order and build display data.
@@ -791,8 +1143,10 @@ pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Ve
 /// region only and never abort the pass.
 pub fn evaluate_worksheet(worksheet: &Worksheet) -> Vec<RegionDisplay> {
     let specs = region_specs(worksheet, None);
-    let evaluations = full_recompute(&specs);
-    evaluate_worksheet_with_evaluations(worksheet, None, &evaluations)
+    let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
+    let opts = default_format_options(worksheet);
+    let empty_units = HashMap::new();
+    build_worksheet_displays(worksheet, None, &evaluations, &opts, &empty_units).regions
 }
 
 /// Evaluate a worksheet using an [`EditorSession`]'s live math sources.
@@ -806,8 +1160,40 @@ pub fn evaluate_worksheet_with_editor(
     editor: &EditorSession,
 ) -> Vec<RegionDisplay> {
     let specs = region_specs(worksheet, Some(editor));
-    let evaluations = full_recompute(&specs);
-    evaluate_worksheet_with_evaluations(worksheet, Some(editor), &evaluations)
+    let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
+    let opts = default_format_options(worksheet);
+    let empty_units = HashMap::new();
+    build_worksheet_displays(worksheet, Some(editor), &evaluations, &opts, &empty_units).regions
+}
+
+/// Build full worksheet displays using a persistent incremental engine and
+/// explicit margins/settings, optionally deferring evaluation for Auto
+/// Calculation off.
+pub fn evaluate_worksheet_with_engine_config(
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+    engine: &mut IncrementalEngine,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+    margins: Margins,
+    evaluate: bool,
+) -> WorksheetDisplays {
+    engine.set_calculation_settings(worksheet.calculation);
+    let specs = region_specs(worksheet, Some(editor));
+    if evaluate {
+        engine.sync(&specs);
+    } else {
+        engine.prepare_snapshot(&specs);
+    }
+    let evaluations = engine.evaluations_snapshot();
+    build_worksheet_displays_with_margins(
+        worksheet,
+        Some(editor),
+        &evaluations,
+        opts,
+        display_units,
+        margins,
+    )
 }
 
 /// Sync a persistent [`IncrementalEngine`] against the worksheet/editor and
@@ -817,10 +1203,18 @@ pub fn evaluate_worksheet_with_engine(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
 ) -> Vec<RegionDisplay> {
-    let specs = region_specs(worksheet, Some(editor));
-    engine.sync(&specs);
-    let evaluations = engine.evaluations_snapshot();
-    evaluate_worksheet_with_evaluations(worksheet, Some(editor), &evaluations)
+    let opts = default_format_options(worksheet);
+    let empty_units = HashMap::new();
+    evaluate_worksheet_with_engine_config(
+        worksheet,
+        editor,
+        engine,
+        &opts,
+        &empty_units,
+        Margins::uniform(DEFAULT_MARGIN_PT),
+        true,
+    )
+    .regions
 }
 
 /// Sync a persistent [`IncrementalEngine`] against the worksheet/editor and
@@ -833,10 +1227,16 @@ pub fn evaluate_worksheet_with_engine_and_options(
     opts: &FormatOptions,
     display_units: &HashMap<u64, String>,
 ) -> Vec<RegionDisplay> {
-    let specs = region_specs(worksheet, Some(editor));
-    engine.sync(&specs);
-    let evaluations = engine.evaluations_snapshot();
-    evaluate_worksheet_with_options(worksheet, Some(editor), &evaluations, opts, display_units)
+    evaluate_worksheet_with_engine_config(
+        worksheet,
+        editor,
+        engine,
+        opts,
+        display_units,
+        Margins::uniform(DEFAULT_MARGIN_PT),
+        true,
+    )
+    .regions
 }
 
 /// Build display data from precomputed engine evaluations.
@@ -848,9 +1248,9 @@ pub fn evaluate_worksheet_with_evaluations(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
 ) -> Vec<RegionDisplay> {
-    let opts = format_options(worksheet);
+    let opts = default_format_options(worksheet);
     let empty_units = HashMap::new();
-    evaluate_worksheet_with_options(worksheet, editor, evaluations, &opts, &empty_units)
+    build_worksheet_displays(worksheet, editor, evaluations, &opts, &empty_units).regions
 }
 
 /// Build display data from precomputed engine evaluations with explicit
@@ -862,123 +1262,90 @@ pub fn evaluate_worksheet_with_options(
     opts: &FormatOptions,
     display_units: &HashMap<u64, String>,
 ) -> Vec<RegionDisplay> {
-    let style = layout_style();
+    build_worksheet_displays(worksheet, editor, evaluations, opts, display_units).regions
+}
 
-    let mut displays = Vec::with_capacity(worksheet.regions().len());
-    for region in worksheet.regions() {
-        let page = worksheet.region_page(region.id).unwrap_or(0);
-        match &region.kind {
-            RegionKind::Math(statement) => {
-                let evaluation = evaluations.get(&region.id);
-                let eval_state = evaluation.map_or(RegionState::NotRun, |item| item.state);
-                let (source, layout, parse_error, editing, shows_result) =
-                    if let Some(editor) = editor {
-                        let source = editor
-                            .region_source(region.id)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| to_text(statement));
-                        let parse_state = editor.region_parse_state(region.id);
-                        let parse_error = parse_state.and_then(ParseState::diagnostic).cloned();
-                        let editing = editor.active_region() == Some(region.id);
-                        let shows_result = match parse_state {
-                            Some(ParseState::Empty) => false,
-                            Some(ParseState::Valid(parsed)) => {
-                                matches!(parsed, Statement::Evaluate(_))
-                            }
-                            Some(ParseState::Invalid(_)) => matches!(
-                                editor.region_last_valid_statement(region.id),
-                                Some(Statement::Evaluate(_))
-                            ),
-                            None => matches!(statement, Statement::Evaluate(_)),
-                        };
-                        let layout = match parse_state {
-                            Some(ParseState::Empty) => placeholder_math_layout(),
-                            Some(ParseState::Valid(parsed)) => math_layout(parsed),
-                            Some(ParseState::Invalid(_)) => {
-                                let last = editor
-                                    .region_last_valid_statement(region.id)
-                                    .unwrap_or(statement);
-                                math_layout(last)
-                            }
-                            None => math_layout(statement),
-                        };
-                        (source, layout, parse_error, editing, shows_result)
-                    } else {
-                        let source = to_text(statement);
-                        let layout = math_layout(statement);
-                        (
-                            source,
-                            layout,
-                            None,
-                            false,
-                            matches!(statement, Statement::Evaluate(_)),
-                        )
-                    };
-                let display_unit = display_units.get(&region.id).map(String::as_str);
-                let outcome = outcome_from_evaluation(shows_result, evaluation, opts, display_unit);
-                let bounds = math_region_size(
-                    &layout,
-                    &source,
-                    outcome.as_ref(),
-                    parse_error.as_ref(),
-                    editing,
-                    &style,
-                    worksheet.region_size(region.id),
-                );
-                displays.push(RegionDisplay {
-                    id: region.id,
-                    page,
-                    pos: region.pos,
-                    bounds,
-                    kind: RegionDisplayKind::Math {
-                        source,
-                        layout,
-                        outcome,
-                        parse_error,
-                        editing,
-                        eval_state,
-                    },
-                });
-            }
-            RegionKind::Text(text) => {
-                let display_text = editor
-                    .and_then(|editor| editor.region_text_source(region.id))
-                    .unwrap_or(text)
-                    .to_string();
-                let editing =
-                    editor.is_some_and(|editor| editor.active_region() == Some(region.id));
-                let width = text_region_width(worksheet, region.id, page, region.pos);
-                let explicit = worksheet.region_size(region.id);
-                let content_width = explicit.map_or(width, |size| {
-                    let explicit_width = finite_positive(size.width);
-                    if explicit_width > 0.0 {
-                        explicit_width
-                    } else {
-                        width
-                    }
-                });
-                let lines = wrapped_line_count(&display_text, content_width, TEXT_FONT_SIZE);
-                let content_height = lines as f32 * TEXT_LINE_HEIGHT;
-                let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
-                let bounds = Size {
-                    width: (width + 2.0 * REGION_PADDING).max(24.0),
-                    height: (content_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
-                };
-                displays.push(RegionDisplay {
-                    id: region.id,
-                    page,
-                    pos: region.pos,
-                    bounds,
-                    kind: RegionDisplayKind::Text {
-                        text: display_text,
-                        editing,
-                    },
-                });
-            }
-            _ => {}
-        }
+/// Build complete display models for a worksheet without live editor state.
+pub fn worksheet_displays(worksheet: &Worksheet, margins: Margins) -> WorksheetDisplays {
+    let specs = region_specs(worksheet, None);
+    let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
+    let opts = default_format_options(worksheet);
+    let empty_units = HashMap::new();
+    build_worksheet_displays_with_margins(
+        worksheet,
+        None,
+        &evaluations,
+        &opts,
+        &empty_units,
+        margins,
+    )
+}
+
+/// Build complete display models for a worksheet with an editor session.
+pub fn worksheet_displays_with_editor(
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+    margins: Margins,
+) -> WorksheetDisplays {
+    let specs = region_specs(worksheet, Some(editor));
+    let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
+    let opts = default_format_options(worksheet);
+    let empty_units = HashMap::new();
+    build_worksheet_displays_with_margins(
+        worksheet,
+        Some(editor),
+        &evaluations,
+        &opts,
+        &empty_units,
+        margins,
+    )
+}
+
+/// Build complete display models from a persistent engine, honoring automatic
+/// calculation on/off.
+pub fn worksheet_displays_with_engine_config(
+    worksheet: &Worksheet,
+    editor: &EditorSession,
+    engine: &mut IncrementalEngine,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+    margins: Margins,
+    evaluate: bool,
+) -> WorksheetDisplays {
+    evaluate_worksheet_with_engine_config(
+        worksheet,
+        editor,
+        engine,
+        opts,
+        display_units,
+        margins,
+        evaluate,
+    )
+}
+
+/// Page layout helper honoring the worksheet's page/draft view mode.
+///
+/// Both modes keep page-local region coordinates unchanged; draft mode removes
+/// the inter-page gap so pages read as a continuous sheet.
+pub fn page_layouts_for_mode(pages: &[Page], mode: PageViewMode) -> Vec<PageLayout> {
+    let mut layouts = Vec::with_capacity(pages.len());
+    let mut y = 0.0_f32;
+    for (index, page) in pages.iter().enumerate() {
+        let width = finite_positive(page.width);
+        let height = finite_positive(page.height);
+        layouts.push(PageLayout {
+            index,
+            origin: Point { x: 0.0, y },
+            width,
+            height,
+        });
+        y += height
+            + match mode {
+                PageViewMode::Page => PAGE_GAP,
+                PageViewMode::Draft => 0.0,
+            };
     }
-    displays
+    layouts
 }
 
 #[cfg(test)]
@@ -1298,8 +1665,8 @@ mod tests {
             })),
         );
         let specs = region_specs(&ws, None);
-        let evals = full_recompute(&specs);
-        let opts = format_options(&ws);
+        let evals = crate::recalc::full_recompute(&specs);
+        let opts = default_format_options(&ws);
 
         let mut units = HashMap::new();
         units.insert(id, "cm".to_string());

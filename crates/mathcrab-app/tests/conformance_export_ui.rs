@@ -1192,6 +1192,112 @@ fn assert_ink_matches(content: &pdf::Content, regions: &[RegionDisplay], offset:
 // ---------------------------------------------------------------------------
 
 #[test]
+fn wp41_pdf_export_renders_headers_footers_areas_images_tables_and_solve_blocks() {
+    use mathcrab_app::document_regions;
+    use mathcrab_document::{
+        HeaderFooterField, HeaderFooterItem, HeaderFooterSet, ImageContent, ImageFormat,
+        ImageSource, Position, RegionKind, TableColumn, TableData, Worksheet,
+    };
+
+    let mut ws = Worksheet::new("Beam PDF");
+    ws.header_footer = HeaderFooterSet {
+        header: vec![
+            HeaderFooterItem::Text("BeamHeader".into()),
+            HeaderFooterItem::Field(HeaderFooterField::FileName),
+            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
+        ],
+        footer: vec![
+            HeaderFooterItem::Text("BeamFooter".into()),
+            HeaderFooterItem::Field(HeaderFooterField::TotalPages),
+        ],
+        ..HeaderFooterSet::default()
+    };
+    let area = document_regions::insert_collapsible_area(&mut ws, 0, Position { x: 72.0, y: 72.0 })
+        .unwrap();
+    assert!(
+        document_regions::append_area_child(
+            &mut ws,
+            area,
+            Position { x: 16.0, y: 28.0 },
+            RegionKind::Math(Statement::Evaluate(Expr::Number(5.0))),
+        )
+        .is_some()
+    );
+    assert!(
+        document_regions::insert_image(
+            &mut ws,
+            0,
+            Position { x: 350.0, y: 90.0 },
+            ImageContent {
+                source: ImageSource::Embedded {
+                    format: ImageFormat::Png,
+                    base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
+                },
+                display_width: 40.0,
+                display_height: 40.0,
+                preserve_aspect_ratio: true,
+            },
+        )
+        .is_some()
+    );
+    let table =
+        document_regions::insert_input_table(&mut ws, 0, Position { x: 72.0, y: 190.0 }).unwrap();
+    assert!(document_regions::set_table_column_name(
+        &mut ws, table, 0, "load"
+    ));
+    assert!(document_regions::set_table_column_name(
+        &mut ws, table, 1, "span"
+    ));
+    assert!(document_regions::replace_table_data(
+        &mut ws,
+        table,
+        TableData {
+            columns: vec![
+                TableColumn {
+                    name: "load".into(),
+                    unit: Some("N".into())
+                },
+                TableColumn {
+                    name: "span".into(),
+                    unit: Some("m".into())
+                },
+            ],
+            rows: vec![vec![1.0, 2.0], vec![3.0, 4.0]],
+        },
+    ));
+    assert!(
+        document_regions::insert_solve_block(&mut ws, 0, Position { x: 72.0, y: 340.0 }).is_some()
+    );
+
+    let pdf = parse_pdf(export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap());
+    assert_eq!(pdf.pages().len(), 1);
+    let text = pdf.pages()[0].content.joined_text();
+    for needle in [
+        "BeamHeader",
+        "Beam PDF",
+        "BeamFooter",
+        "Collapsible Area",
+        "load",
+        "span",
+        "Guess Values",
+        "Constraints",
+        "Solver",
+    ] {
+        assert!(
+            text.contains(needle),
+            "missing {needle:?} in PDF text: {text:?}"
+        );
+    }
+    let image_xobject = pdf::find(&pdf.raw, b"/Subtype /Image", 0).is_some()
+        || pdf::find(&pdf.raw, b"/Subtype/Image", 0).is_some()
+        || pdf::find(&pdf.raw, b"/Image", 0).is_some();
+    assert!(
+        image_xobject,
+        "embedded image XObject must be present in the exported PDF"
+    );
+}
+
+#[test]
 fn pdf_xref_trailer_and_page_tree_are_consistent_for_mixed_page_sizes() {
     let ws = paged_worksheet(
         &["alpha", "beta", "gamma"],
