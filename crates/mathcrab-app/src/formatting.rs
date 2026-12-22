@@ -2625,4 +2625,82 @@ mod tests {
         let grid = FormattedMatrix::from_value(&matrix, &override_fmt).unwrap();
         assert_eq!(grid.flat_text(), "[0.3, 2207; 735.8, 2]");
     }
+
+    #[test]
+    fn formatted_result_layout_typesets_scientific_fractions_and_units() {
+        let style = LayoutStyle::default();
+        let shaper = mathcrab_render::DeterministicShaper::default();
+        fn has(node: &LayoutBox, pred: &dyn Fn(&LayoutBox) -> bool) -> bool {
+            if pred(node) {
+                return true;
+            }
+            match node {
+                LayoutBox::Row(row) => row.children.iter().any(|child| has(child, pred)),
+                LayoutBox::Fraction(fraction) => {
+                    has(&fraction.numerator, pred) || has(&fraction.denominator, pred)
+                }
+                LayoutBox::Superscript(script) => {
+                    has(&script.base, pred) || has(&script.script, pred)
+                }
+                LayoutBox::Subscript(script) => {
+                    has(&script.base, pred) || has(&script.script, pred)
+                }
+                LayoutBox::Radical(radical) => {
+                    radical
+                        .index
+                        .as_deref()
+                        .is_some_and(|index| has(index, pred))
+                        || has(&radical.radicand, pred)
+                }
+                LayoutBox::Matrix(matrix) => {
+                    matrix.rows.iter().flatten().any(|cell| has(cell, pred))
+                }
+                LayoutBox::Text(_)
+                | LayoutBox::Accent(_)
+                | LayoutBox::Derivative(_)
+                | LayoutBox::Integral(_)
+                | LayoutBox::BigOperator(_)
+                | LayoutBox::Limit(_)
+                | LayoutBox::Program(_)
+                | LayoutBox::Symbolic(_) => false,
+            }
+        }
+
+        let sci = formatted_result_layout("(2.207 · 10³) J", &style, &shaper);
+        assert!(has(&sci, &|node| matches!(node, LayoutBox::Superscript(_))));
+        assert!(has(&sci, &|node| matches!(
+            node,
+            LayoutBox::Text(text)
+                if text.text == "J" && text.style == TextStyle::BOLD_ITALIC
+        )));
+        assert!(has(&sci, &|node| matches!(
+            node,
+            LayoutBox::Text(text) if text.text == "("
+        )));
+
+        let fraction = formatted_result_layout("3/8", &style, &shaper);
+        assert!(matches!(fraction, LayoutBox::Fraction(_)));
+
+        let mixed = formatted_result_layout("1 1/4", &style, &shaper);
+        assert!(has(&mixed, &|node| matches!(node, LayoutBox::Fraction(_))));
+        assert!(has(&mixed, &|node| matches!(
+            node,
+            LayoutBox::Text(text) if text.text == "1"
+        )));
+
+        let negative = formatted_result_layout("-2/3", &style, &shaper);
+        assert!(has(&negative, &|node| matches!(
+            node,
+            LayoutBox::Fraction(_)
+        )));
+        assert!(has(&negative, &|node| matches!(
+            node,
+            LayoutBox::Text(text) if text.text == "−"
+        )));
+
+        assert!(source_has_explicit_eval("3/4 ="));
+        assert!(!source_has_explicit_eval("3/4"));
+        assert!(!source_has_explicit_eval("x := 4"));
+        assert!(!source_has_explicit_eval("x == 4"));
+    }
 }

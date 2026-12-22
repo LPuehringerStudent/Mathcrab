@@ -19,15 +19,15 @@ use mathcrab_document::{
     InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, NamedTextStyle, Paragraph,
     ParagraphStyle, RichTextDocument, TextAlignment, TextRun, TextRunStyle, TextScript,
 };
-use mathcrab_parser::parse_statement;
 use mathcrab_render::{LayoutStyle, layout_statement};
 
 use crate::editor::{
-    Selection, grapheme_boundaries, next_grapheme_boundary, prev_grapheme_boundary,
-    snap_grapheme_boundary,
+    grapheme_boundaries, next_grapheme_boundary, prev_grapheme_boundary, snap_grapheme_boundary,
 };
 use crate::render_bridge::{Point, Rect};
-use crate::session::linear_source_for_statement;
+use crate::struct_editor::{
+    MathEditAction, MathEditNode, MathEditOutcome, MathEditStmt, StructEditor,
+};
 
 /// Virtual replacement character used for embedded math markers in flattened
 /// paragraph text. Real persisted text never contains markers; positions are
@@ -556,13 +556,23 @@ impl RichTextMeasurer for DeterministicRichTextMeasurer {
     }
 }
 
+/// Live metrics override for the inline embedded math box currently being
+/// edited with the 2-D structural editor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveEmbeddedMath {
+    /// Stable id of the embedded math node being edited.
+    pub id: u64,
+    /// Measured 2-D layout box metrics (width, height and baseline).
+    pub metrics: EmbeddedMathMetrics,
+}
+
 /// Rich text layout options controlling embedded math measurements.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RichTextLayoutOptions {
     /// Live `= result` strings keyed by embedded math id.
     pub embedded_results: BTreeMap<u64, String>,
-    /// Active embedded math edit `(id, source)` when editing inline math.
-    pub active_embedded: Option<(u64, String)>,
+    /// Active embedded math edit metrics when editing inline math in 2-D.
+    pub active_embedded: Option<ActiveEmbeddedMath>,
 }
 
 /// A list marker placed before a paragraph's first visual line.
@@ -1138,25 +1148,38 @@ fn style_at_paragraph_offset(paragraph: &Paragraph, offset: usize) -> Option<Tex
     after_style
 }
 
-/// Inline embedded math edit state.
+/// Inline embedded math edit state backed by the live 2-D structural editor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InlineMathEdit {
     /// Stable id of the embedded math node being edited.
     pub id: u64,
-    /// Linear source text.
-    pub source: String,
-    /// Caret/selection into `source`.
-    pub selection: Selection,
-    /// Parse diagnostic when the current source is invalid.
+    /// Live 2-D structural math editor for this inline expression.
+    pub editor: StructEditor,
+    /// Parse diagnostic when a source string could not be entered into the
+    /// structural editor (retained for API compatibility/diagnostics).
     pub parse_error: Option<String>,
+    /// Whether Ctrl+A / select-all is active over the whole expression.
+    select_all: bool,
     initial_statement: Statement,
     last_valid_statement: Statement,
+    initial_incomplete_source: Option<String>,
 }
 
 impl InlineMathEdit {
-    /// Last successfully parsed statement (retained while source is invalid).
+    /// Canonical linear source of the current structural expression.
+    pub fn source(&self) -> String {
+        self.editor.to_canonical_source()
+    }
+
+    /// Last successfully completed statement (retained while the structural
+    /// expression still has unfilled placeholders).
     pub fn last_valid_statement(&self) -> &Statement {
         &self.last_valid_statement
+    }
+
+    /// Whether the whole expression is currently selected.
+    pub fn select_all(&self) -> bool {
+        self.select_all
     }
 }
 
@@ -1164,6 +1187,7 @@ impl InlineMathEdit {
 #[derive(Debug, Clone, PartialEq)]
 struct RichTextSnapshot {
     document: RichTextDocument,
+    incomplete_embedded: BTreeMap<u64, String>,
     selection: RichTextSelection,
     typing_style: TextRunStyle,
 }
@@ -1287,6 +1311,7 @@ fn replace_within_hyperlink(
 #[derive(Debug, Clone, PartialEq)]
 pub struct RichTextEditor {
     document: RichTextDocument,
+    incomplete_embedded: BTreeMap<u64, String>,
     selection: RichTextSelection,
     typing_style: TextRunStyle,
     embedded_edit: Option<InlineMathEdit>,
@@ -1304,6 +1329,7 @@ impl RichTextEditor {
         }
         Self {
             document,
+            incomplete_embedded: BTreeMap::new(),
             selection: RichTextSelection::caret(RichTextPosition::default()),
             typing_style: TextRunStyle::default(),
             embedded_edit: None,
@@ -1371,12 +1397,26 @@ impl RichTextEditor {
     fn snapshot(&self) -> RichTextSnapshot {
         RichTextSnapshot {
             document: self.document.clone(),
+            incomplete_embedded: self.incomplete_embedded.clone(),
             selection: self.selection,
             typing_style: self.typing_style.clone(),
         }
     }
 
+    fn prune_incomplete_embedded(&mut self) {
+        if self.incomplete_embedded.is_empty() {
+            return;
+        }
+        let ids: std::collections::BTreeSet<u64> = self
+            .document
+            .embedded_math()
+            .map(|embedded| embedded.id)
+            .collect();
+        self.incomplete_embedded.retain(|id, _| ids.contains(id));
+    }
+
     fn commit(&mut self, before: RichTextSnapshot, typing: bool) -> bool {
+        self.prune_incomplete_embedded();
         let after = self.snapshot();
         if before == after {
             return false;
@@ -1396,6 +1436,7 @@ impl RichTextEditor {
     fn commit_document(&mut self, before: RichTextDocument, typing: bool) -> bool {
         let snapshot = RichTextSnapshot {
             document: before,
+            incomplete_embedded: self.incomplete_embedded.clone(),
             selection: self.selection,
             typing_style: self.typing_style.clone(),
         };
@@ -1415,6 +1456,7 @@ impl RichTextEditor {
         let current = self.snapshot();
         self.redo_stack.push(current);
         self.document = snapshot.document;
+        self.incomplete_embedded = snapshot.incomplete_embedded;
         self.selection = snapshot.selection;
         self.typing_style = snapshot.typing_style;
         self.embedded_edit = None;
@@ -1430,6 +1472,7 @@ impl RichTextEditor {
         let current = self.snapshot();
         self.undo_stack.push(current);
         self.document = snapshot.document;
+        self.incomplete_embedded = snapshot.incomplete_embedded;
         self.selection = snapshot.selection;
         self.typing_style = snapshot.typing_style;
         self.embedded_edit = None;
@@ -2504,6 +2547,7 @@ impl RichTextEditor {
         if self.find_embedded_math(id).is_some() {
             return false;
         }
+        self.incomplete_embedded.remove(&id);
         let before = self.snapshot();
         self.delete_selection_raw();
         let caret = self.clamp_position(self.selection.focus);
@@ -2541,25 +2585,35 @@ impl RichTextEditor {
         self.enter_embedded_math_edit(id, source, true)
     }
 
+    /// Insert an empty inline embedded math node and immediately activate the
+    /// live 2-D structural editor on its placeholder slot.
+    pub fn insert_empty_embedded_math(&mut self, id: u64, fallback: Statement) -> bool {
+        if !self.insert_embedded_math(id, fallback.clone()) {
+            return false;
+        }
+        self.embedded_edit = Some(InlineMathEdit {
+            id,
+            editor: StructEditor::new_empty(),
+            parse_error: None,
+            select_all: false,
+            initial_statement: fallback.clone(),
+            last_valid_statement: fallback,
+            initial_incomplete_source: None,
+        });
+        true
+    }
+
     /// Enter source editing for an embedded math node.
     pub fn enter_embedded_math_at_caret(&mut self) -> bool {
         let Some(id) = self.embedded_math_id_at(self.selection.focus) else {
             return false;
         };
-        let source = self
-            .document
-            .embedded_math()
-            .find(|item| item.id == id)
-            .map(|item| linear_source_for_statement(item.statement))
-            .unwrap_or_default();
-        self.enter_embedded_math_edit(id, &source, true)
+        self.enter_embedded_math_edit_from_statement(id, true)
     }
 
-    /// Enter editing for a specific embedded math node.
-    pub fn enter_embedded_math_edit(&mut self, id: u64, source: &str, select_all: bool) -> bool {
-        let Some((_paragraph, _inline, _start)) = self.find_embedded_math(id) else {
-            return false;
-        };
+    /// Enter editing for a specific embedded math node from its current
+    /// statement, preserving its full 2-D structure.
+    pub fn enter_embedded_math_edit_from_statement(&mut self, id: u64, select_all: bool) -> bool {
         let Some(statement) = self
             .document
             .embedded_math()
@@ -2568,33 +2622,94 @@ impl RichTextEditor {
         else {
             return false;
         };
-        let selection = if select_all {
-            Selection::range(0, source.len())
-        } else {
-            Selection::caret(source.len())
+        let editor = self
+            .incomplete_embedded
+            .get(&id)
+            .and_then(|source| StructEditor::from_source(source).ok())
+            .unwrap_or_else(|| StructEditor::from_statement(&statement));
+        self.begin_inline_math_edit(id, editor, select_all, statement, None)
+    }
+
+    /// Enter editing for a specific embedded math node.
+    pub fn enter_embedded_math_edit(&mut self, id: u64, source: &str, select_all: bool) -> bool {
+        let Some(statement) = self
+            .document
+            .embedded_math()
+            .find(|item| item.id == id)
+            .map(|item| item.statement.clone())
+        else {
+            return false;
         };
+        let (editor, parse_error) = if source.trim().is_empty() {
+            (StructEditor::new_empty(), None)
+        } else {
+            match StructEditor::from_source(source) {
+                Ok(editor) => (editor, None),
+                Err(error) => (
+                    StructEditor::from_statement(&statement),
+                    Some(format!("parse error at {}: {}", error.pos, error.message)),
+                ),
+            }
+        };
+        self.begin_inline_math_edit(id, editor, select_all, statement, parse_error)
+    }
+
+    fn begin_inline_math_edit(
+        &mut self,
+        id: u64,
+        editor: StructEditor,
+        select_all: bool,
+        statement: Statement,
+        parse_error: Option<String>,
+    ) -> bool {
+        if self.find_embedded_math(id).is_none() {
+            return false;
+        }
+        let initial_incomplete_source = self.incomplete_embedded.get(&id).cloned();
         self.embedded_edit = Some(InlineMathEdit {
             id,
-            source: source.to_string(),
-            selection,
-            parse_error: None,
+            editor,
+            parse_error,
+            select_all,
             initial_statement: statement.clone(),
             last_valid_statement: statement,
+            initial_incomplete_source,
         });
         true
     }
 
-    /// Exit embedded math editing, committing the last valid parsed statement
-    /// and moving the text caret after the embedded box.
+    /// Borrow the live structural editor for the active inline embedded math.
+    pub fn embedded_struct_editor(&self) -> Option<&StructEditor> {
+        self.embedded_edit.as_ref().map(|edit| &edit.editor)
+    }
+
+    /// Mutably borrow the live structural editor for the active inline
+    /// embedded math.
+    pub fn embedded_struct_editor_mut(&mut self) -> Option<&mut StructEditor> {
+        self.embedded_edit.as_mut().map(|edit| &mut edit.editor)
+    }
+
+    /// Exit embedded math editing, committing the last valid structural
+    /// statement and moving the text caret after the embedded box.
     pub fn commit_embedded_edit(&mut self) -> bool {
         let Some(edit) = self.embedded_edit.take() else {
             return false;
+        };
+        let committed = if let Some(statement) = edit.editor.to_statement() {
+            self.incomplete_embedded.remove(&edit.id);
+            Some(statement)
+        } else if let Some(statement) = edit.editor.to_statement_with_placeholders() {
+            self.incomplete_embedded
+                .insert(edit.id, edit.editor.to_canonical_source());
+            Some(statement)
+        } else {
+            None
         };
         if let Some((paragraph, inline, start)) = self.find_embedded_math(edit.id) {
             if let InlineNode::EmbeddedMath { statement, .. } =
                 &mut self.document.paragraphs[paragraph].inlines[inline]
             {
-                *statement = edit.last_valid_statement;
+                *statement = committed.unwrap_or(edit.last_valid_statement);
             }
             self.selection = self.clamp_selection(RichTextSelection::caret(RichTextPosition::new(
                 paragraph,
@@ -2611,6 +2726,14 @@ impl RichTextEditor {
         let Some(edit) = self.embedded_edit.take() else {
             return false;
         };
+        match edit.initial_incomplete_source {
+            Some(source) => {
+                self.incomplete_embedded.insert(edit.id, source);
+            }
+            None => {
+                self.incomplete_embedded.remove(&edit.id);
+            }
+        }
         if let Some((paragraph, inline, start)) = self.find_embedded_math(edit.id)
             && let InlineNode::EmbeddedMath { statement, .. } =
                 &mut self.document.paragraphs[paragraph].inlines[inline]
@@ -2637,137 +2760,137 @@ impl RichTextEditor {
                 return false;
             }
             *current = statement;
+            self.incomplete_embedded.remove(&id);
             return true;
         }
         false
     }
 
-    fn update_embedded_source(&mut self) {
-        let Some(edit) = self.embedded_edit.as_ref() else {
-            return;
-        };
-        let id = edit.id;
-        let source = edit.source.clone();
-        let parsed = if source.trim().is_empty() {
-            Ok(None)
-        } else {
-            parse_statement(&source).map(Some)
-        };
-        match parsed {
-            Ok(statement) => {
-                if let Some(edit) = self.embedded_edit.as_mut() {
-                    edit.parse_error = None;
-                    if let Some(statement) = statement.clone() {
-                        edit.last_valid_statement = statement.clone();
-                    }
-                }
-                if let Some(statement) = statement {
-                    self.set_embedded_math_statement(id, statement);
-                }
-            }
-            Err(error) => {
-                if let Some(edit) = self.embedded_edit.as_mut() {
-                    edit.parse_error =
-                        Some(format!("parse error at {}: {}", error.pos, error.message));
-                }
-            }
-        }
+    /// Canonical source retained for an inline embedded math node whose
+    /// current structure still contains unfilled placeholder slots.
+    pub fn incomplete_embedded_source(&self, id: u64) -> Option<&str> {
+        self.incomplete_embedded.get(&id).map(String::as_str)
     }
 
-    /// Insert text into the inline embedded math source being edited.
-    pub fn insert_embedded_edit_text(&mut self, text: &str) -> bool {
+    /// Apply a live 2-D structural math action to the inline embedded math
+    /// being edited. Returns `true` when the embedded edit state changed (so
+    /// callers record one undo step and refresh the live result).
+    pub fn apply_embedded_math_action(&mut self, action: MathEditAction) -> bool {
+        let (id, new_statement) = {
+            let Some(edit) = self.embedded_edit.as_mut() else {
+                return false;
+            };
+            let replacing_all = edit.select_all;
+            edit.select_all = false;
+            let outcome = if replacing_all
+                && matches!(action, MathEditAction::Backspace | MathEditAction::Delete)
+            {
+                edit.editor = StructEditor::new_empty();
+                MathEditOutcome::Changed
+            } else {
+                if replacing_all && matches!(action, MathEditAction::InsertChar(_)) {
+                    edit.editor = StructEditor::new_empty();
+                }
+                edit.editor.apply(action)
+            };
+            if outcome == MathEditOutcome::NoOp && !replacing_all {
+                return false;
+            }
+            let id = edit.id;
+            match edit.editor.to_statement() {
+                Some(statement) => {
+                    edit.last_valid_statement = statement.clone();
+                    edit.parse_error = None;
+                    (id, Some(statement))
+                }
+                None => (id, None),
+            }
+        };
+        if let Some(statement) = new_statement {
+            self.set_embedded_math_statement(id, statement);
+        }
+        true
+    }
+
+    /// Insert text into the inline embedded math being edited using the 2-D
+    /// structural editor's character triggers (`x^2=`, `/`, Ctrl+G, etc.).
+    pub fn apply_embedded_math_text(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;
         }
-        let Some(edit) = self.embedded_edit.as_mut() else {
-            return false;
-        };
-        let selection = edit.selection.clamped(&edit.source);
-        let start = selection.start().min(edit.source.len());
-        let end = selection.end().min(edit.source.len());
-        let mut next = String::with_capacity(edit.source.len() + text.len());
-        next.push_str(&edit.source[..start]);
-        next.push_str(text);
-        next.push_str(&edit.source[end..]);
-        let caret = start + text.len();
-        edit.source = next;
-        edit.selection = Selection::caret(caret);
-        self.update_embedded_source();
-        true
+        let multi = text.chars().count() > 1;
+        if multi {
+            let can_replace = self.embedded_edit.as_ref().is_some_and(|edit| {
+                edit.select_all
+                    || matches!(
+                        edit.editor.stmt(),
+                        MathEditStmt::Bare(MathEditNode::Placeholder)
+                    )
+            });
+            if can_replace && let Ok(parsed) = StructEditor::from_source(text) {
+                let (id, new_statement) = {
+                    let Some(edit) = self.embedded_edit.as_mut() else {
+                        return false;
+                    };
+                    edit.select_all = false;
+                    edit.editor = parsed;
+                    let statement = edit.editor.to_statement();
+                    if let Some(statement) = &statement {
+                        edit.last_valid_statement = statement.clone();
+                        edit.parse_error = None;
+                    }
+                    (edit.id, statement)
+                };
+                if let Some(statement) = new_statement {
+                    self.set_embedded_math_statement(id, statement);
+                }
+                return true;
+            }
+        }
+        let mut changed = false;
+        for ch in text.chars() {
+            if ch == '\n' || ch == '\r' || (multi && ch.is_whitespace()) {
+                continue;
+            }
+            if self.apply_embedded_math_action(MathEditAction::InsertChar(ch)) {
+                changed = true;
+            }
+        }
+        changed
     }
 
-    /// Delete backward inside the active embedded math source editor.
+    /// Compatibility alias for inserting text into the active inline embedded
+    /// math editor.
+    pub fn insert_embedded_edit_text(&mut self, text: &str) -> bool {
+        self.apply_embedded_math_text(text)
+    }
+
+    /// Delete backward inside the active embedded math structural editor.
     pub fn backspace_embedded_edit(&mut self) -> bool {
-        let Some(edit) = self.embedded_edit.as_mut() else {
-            return false;
-        };
-        let selection = edit.selection.clamped(&edit.source);
-        if !selection.is_empty() {
-            let start = selection.start();
-            let end = selection.end();
-            edit.source.replace_range(start..end, "");
-            edit.selection = Selection::caret(start);
-        } else if selection.focus > 0 {
-            let previous = prev_grapheme_boundary(&edit.source, selection.focus);
-            edit.source.replace_range(previous..selection.focus, "");
-            edit.selection = Selection::caret(previous);
-        } else {
-            return false;
-        }
-        self.update_embedded_source();
-        true
+        self.apply_embedded_math_action(MathEditAction::Backspace)
     }
 
-    /// Delete forward inside the active embedded math source editor.
+    /// Delete forward inside the active embedded math structural editor.
     pub fn delete_embedded_edit(&mut self) -> bool {
-        let Some(edit) = self.embedded_edit.as_mut() else {
-            return false;
-        };
-        let selection = edit.selection.clamped(&edit.source);
-        if !selection.is_empty() {
-            let start = selection.start();
-            let end = selection.end();
-            edit.source.replace_range(start..end, "");
-            edit.selection = Selection::caret(start);
-        } else if selection.focus < edit.source.len() {
-            let next = next_grapheme_boundary(&edit.source, selection.focus);
-            edit.source.replace_range(selection.focus..next, "");
-            edit.selection = Selection::caret(selection.focus);
-        } else {
-            return false;
-        }
-        self.update_embedded_source();
-        true
+        self.apply_embedded_math_action(MathEditAction::Delete)
     }
 
-    /// Move the embedded math source caret left.
-    pub fn move_embedded_edit_left(&mut self, extend: bool) -> bool {
+    /// Move the embedded math caret left.
+    pub fn move_embedded_edit_left(&mut self, _extend: bool) -> bool {
         let Some(edit) = self.embedded_edit.as_mut() else {
             return false;
         };
-        let selection = edit.selection.clamped(&edit.source);
-        let next = prev_grapheme_boundary(&edit.source, selection.focus);
-        edit.selection = if extend {
-            Selection::range(selection.anchor, next)
-        } else {
-            Selection::caret(next)
-        };
-        true
+        edit.select_all = false;
+        edit.editor.apply(MathEditAction::MoveLeft) != MathEditOutcome::NoOp
     }
 
-    /// Move the embedded math source caret right.
-    pub fn move_embedded_edit_right(&mut self, extend: bool) -> bool {
+    /// Move the embedded math caret right.
+    pub fn move_embedded_edit_right(&mut self, _extend: bool) -> bool {
         let Some(edit) = self.embedded_edit.as_mut() else {
             return false;
         };
-        let selection = edit.selection.clamped(&edit.source);
-        let next = next_grapheme_boundary(&edit.source, selection.focus);
-        edit.selection = if extend {
-            Selection::range(selection.anchor, next)
-        } else {
-            Selection::caret(next)
-        };
-        true
+        edit.select_all = false;
+        edit.editor.apply(MathEditAction::MoveRight) != MathEditOutcome::NoOp
     }
 
     /// Select all source inside the active embedded math editor.
@@ -2775,46 +2898,77 @@ impl RichTextEditor {
         let Some(edit) = self.embedded_edit.as_mut() else {
             return false;
         };
-        edit.selection = Selection::range(0, edit.source.len());
+        edit.editor.apply(MathEditAction::ShrinkSelection);
+        edit.select_all = true;
         true
     }
 
-    /// Selected text inside the active embedded math source editor.
+    /// Selected text inside the active embedded math editor.
     pub fn embedded_selected_source(&self) -> Option<String> {
         let edit = self.embedded_edit.as_ref()?;
-        let selection = edit.selection.clamped(&edit.source);
-        if selection.is_empty() {
+        if edit.select_all {
+            return Some(edit.editor.to_canonical_source());
+        }
+        if edit.editor.cursor().selection_depth == 0 {
             return None;
         }
-        let start = selection.start().min(edit.source.len());
-        let end = selection.end().min(edit.source.len());
-        if !edit.source.is_char_boundary(start) || !edit.source.is_char_boundary(end) {
-            return None;
-        }
-        Some(edit.source[start..end].to_string())
+        let path = edit.editor.selected_path();
+        edit.editor
+            .node_at(&path)
+            .map(|node| node.to_canonical_source())
     }
 
-    /// Cut the selected text from the active embedded math source editor.
+    /// Cut the selected text from the active embedded math editor.
     pub fn cut_embedded_selection(&mut self) -> Option<String> {
         let copied = self.embedded_selected_source()?;
-        let edit = self.embedded_edit.as_mut()?;
-        let selection = edit.selection.clamped(&edit.source);
-        let start = selection.start().min(edit.source.len());
-        let end = selection.end().min(edit.source.len());
-        edit.source.replace_range(start..end, "");
-        edit.selection = Selection::caret(start);
-        self.update_embedded_source();
+        let select_all = self
+            .embedded_edit
+            .as_ref()
+            .is_some_and(|edit| edit.select_all);
+        if select_all {
+            let Some(edit) = self.embedded_edit.as_mut() else {
+                return Some(copied);
+            };
+            edit.select_all = false;
+            edit.editor = StructEditor::new_empty();
+            return Some(copied);
+        }
+        self.apply_embedded_math_action(MathEditAction::Backspace);
         Some(copied)
     }
 
-    /// Set the caret in the active embedded math editor.
+    /// Set the caret in the active embedded math editor (`0` = start, any
+    /// other value = end).
     pub fn set_embedded_edit_caret(&mut self, offset: usize) -> bool {
         let Some(edit) = self.embedded_edit.as_mut() else {
             return false;
         };
-        let offset = snap_grapheme_boundary(&edit.source, offset.min(edit.source.len()));
-        edit.selection = Selection::caret(offset);
-        true
+        edit.select_all = false;
+        let action = if offset == 0 {
+            MathEditAction::MoveLeft
+        } else {
+            MathEditAction::MoveRight
+        };
+        let mut changed = false;
+        while edit.editor.apply(action.clone()) != MathEditOutcome::NoOp {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Move the caret in the active embedded math editor to a clicked layout
+    /// point (in the embedded box's local layout coordinates).
+    pub fn place_embedded_cursor_at_point(
+        &mut self,
+        point: Point,
+        slot_map: &crate::struct_editor::SlotMap,
+        shaper: &dyn mathcrab_render::TextShaper,
+    ) -> bool {
+        let Some(edit) = self.embedded_edit.as_mut() else {
+            return false;
+        };
+        edit.select_all = false;
+        edit.editor.place_cursor_at_point(point, slot_map, shaper)
     }
 
     fn hyperlink_at_offset(paragraph: &Paragraph, offset: usize) -> Option<String> {
@@ -3444,27 +3598,10 @@ pub fn layout_rich_text(
                         result_text.as_deref(),
                         base_font_size,
                     );
-                    if let Some((active_id, source)) = &options.active_embedded
-                        && active_id == id
+                    if let Some(active) = &options.active_embedded
+                        && active.id == *id
                     {
-                        let source_width = measure_text_chunk(
-                            measurer,
-                            source,
-                            &TextRunStyle::default(),
-                            base_font_size,
-                        );
-                        let result_width = result_text.as_deref().map_or(0.0, |result| {
-                            EMBEDDED_MATH_RESULT_GAP
-                                + measure_text_chunk(
-                                    measurer,
-                                    result,
-                                    &TextRunStyle::default(),
-                                    base_font_size,
-                                )
-                        });
-                        metrics.width = metrics
-                            .width
-                            .max(EMBEDDED_MATH_PAD_X * 2.0 + source_width + result_width);
+                        metrics = active.metrics;
                     }
                     pieces.push(Piece::Embedded {
                         inline: inline_index,
@@ -4204,32 +4341,110 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_embedded_math_survives_commit_and_reopen() {
+        let mut editor = RichTextEditor::default();
+        editor.insert_text("Value ");
+        let id = editor.next_embedded_math_id();
+        assert!(editor.insert_empty_embedded_math(id, parse("0")));
+        assert!(editor.apply_embedded_math_text("1+"));
+        let source_before = editor.embedded_edit().unwrap().source();
+        assert!(source_before.contains('▯'), "{source_before}");
+        assert!(editor.commit_embedded_edit());
+        assert!(editor.embedded_edit().is_none());
+
+        let statement = editor
+            .document()
+            .embedded_math()
+            .next()
+            .unwrap()
+            .statement
+            .clone();
+        assert!(
+            crate::struct_editor::statement_has_placeholders(&statement),
+            "incomplete inline statement lost placeholders: {statement:?}"
+        );
+        assert_eq!(
+            editor.incomplete_embedded_source(id),
+            Some(source_before.as_str())
+        );
+
+        // Re-entering restores the exact structural tree and source.
+        assert!(editor.enter_embedded_math_edit_from_statement(id, false));
+        let reopen = editor.embedded_edit().unwrap();
+        assert!(reopen.editor.has_placeholders());
+        assert_eq!(reopen.source(), source_before);
+        assert!(editor.commit_embedded_edit());
+        assert_eq!(
+            editor.incomplete_embedded_source(id),
+            Some(source_before.as_str())
+        );
+
+        // Completing the expression clears the incomplete source.
+        assert!(editor.enter_embedded_math_edit_from_statement(id, true));
+        assert!(editor.apply_embedded_math_text("2"));
+        assert!(editor.commit_embedded_edit());
+        assert_eq!(editor.incomplete_embedded_source(id), None);
+        assert_eq!(
+            editor.document().embedded_math().next().unwrap().statement,
+            &parse("2")
+        );
+
+        // Deleting the embedded node drops any retained incomplete source.
+        assert!(editor.enter_embedded_math_edit_from_statement(id, true));
+        assert!(editor.apply_embedded_math_text("3+"));
+        assert!(editor.commit_embedded_edit());
+        assert_eq!(editor.incomplete_embedded_source(id), Some("3 + ▯"));
+        editor.set_caret(RichTextPosition::new(
+            0,
+            "Value ".len() + EMBEDDED_MATH_MARKER_LEN,
+        ));
+        assert!(editor.backspace());
+        assert!(editor.document().has_no_embedded_math());
+        assert_eq!(editor.incomplete_embedded_source(id), None);
+    }
+
+    #[test]
     fn embedded_math_inserts_edits_live_and_deletes() {
         let mut editor = RichTextEditor::default();
         editor.insert_text("The value is ");
         let id = editor.next_embedded_math_id();
         assert_eq!(id, 1);
-        assert!(editor.insert_embedded_math_with_source(id, parse("0"), "x * 2"));
-        // Selected source starts selected-all; replace it with a new expression.
-        assert!(editor.insert_embedded_edit_text("x * 2"));
-        editor.set_embedded_edit_caret("x * 2".len());
-        assert!(editor.insert_embedded_edit_text(" + 1"));
+        assert!(editor.insert_empty_embedded_math(id, parse("0")));
+        // Starting from the empty structural placeholder, typing `x^2=`
+        // builds live 2-D power and evaluation structures.
+        assert!(editor.apply_embedded_math_text("x^2="));
         assert!(editor.embedded_edit().is_some());
-        assert_eq!(editor.embedded_edit().unwrap().source, "x * 2 + 1");
+        assert_eq!(editor.embedded_edit().unwrap().source(), "x^2 =");
         assert_eq!(
             editor.embedded_edit().unwrap().last_valid_statement(),
-            &parse("x * 2 + 1")
+            &parse("x^2")
         );
-        // Invalid source keeps the last valid statement and reports diagnostic.
-        editor.select_all_embedded_edit();
-        editor.insert_embedded_edit_text("1 +");
-        assert!(editor.embedded_edit().unwrap().parse_error.is_some());
         assert_eq!(
             editor.document().embedded_math().next().unwrap().statement,
-            &parse("x * 2 + 1")
+            &parse("x^2")
         );
-        // Cancel restores initial statement.
-        editor.cancel_embedded_edit();
+
+        // Ctrl+G Greek conversion works inside inline embedded math.
+        editor.select_all_embedded_edit();
+        assert!(editor.apply_embedded_math_text("w"));
+        assert_eq!(editor.embedded_edit().unwrap().source(), "w");
+        assert!(editor.apply_embedded_math_action(MathEditAction::ToggleGreek));
+        assert_eq!(editor.embedded_edit().unwrap().source(), "ω");
+        assert_eq!(
+            editor.document().embedded_math().next().unwrap().statement,
+            &parse("ω")
+        );
+
+        // Incomplete structures retain the last completed statement.
+        editor.select_all_embedded_edit();
+        assert!(editor.apply_embedded_math_text("1+"));
+        assert_eq!(
+            editor.document().embedded_math().next().unwrap().statement,
+            &parse("1")
+        );
+
+        // Cancel restores the initial statement.
+        assert!(editor.cancel_embedded_edit());
         assert_eq!(
             editor.document().embedded_math().next().unwrap().statement,
             &parse("0")
@@ -4237,9 +4452,9 @@ mod tests {
         assert_eq!(editor.document().plain_text(), "The value is ");
 
         // Re-enter, type valid, commit.
-        assert!(editor.enter_embedded_math_edit(id, "x * 2", true));
-        editor.insert_embedded_edit_text("x * 3");
-        editor.commit_embedded_edit();
+        assert!(editor.enter_embedded_math_edit_from_statement(id, true));
+        assert!(editor.apply_embedded_math_text("x*3"));
+        assert!(editor.commit_embedded_edit());
         assert!(editor.embedded_edit().is_none());
         assert_eq!(
             editor.document().embedded_math().next().unwrap().statement,
@@ -4256,14 +4471,14 @@ mod tests {
 
         // Insert at caret and enter via adjacent marker.
         editor.set_caret(RichTextPosition::new(0, 4));
-        assert!(editor.insert_embedded_math(7, parse("2 + 2")));
+        assert!(editor.insert_embedded_math(id, parse("2 + 2")));
         editor.set_caret(RichTextPosition::new(0, 4));
         assert_eq!(
             editor.embedded_math_id_at(RichTextPosition::new(0, 4)),
-            Some(7)
+            Some(id)
         );
         assert!(editor.enter_embedded_math_at_caret());
-        assert_eq!(editor.active_embedded_math_id(), Some(7));
+        assert_eq!(editor.active_embedded_math_id(), Some(id));
     }
 
     #[test]
@@ -4617,6 +4832,54 @@ mod tests {
     }
 
     #[test]
+    fn active_embedded_metrics_override_layout_box() {
+        let document = RichTextDocument::new(vec![Paragraph::new(
+            ParagraphStyle::default(),
+            vec![
+                InlineNode::plain_run("x "),
+                InlineNode::embedded_math(1, parse("x^2")),
+                InlineNode::plain_run(" y"),
+            ],
+        )]);
+        let options = RichTextLayoutOptions {
+            embedded_results: BTreeMap::new(),
+            active_embedded: Some(ActiveEmbeddedMath {
+                id: 1,
+                metrics: EmbeddedMathMetrics {
+                    width: 123.0,
+                    height: 30.0,
+                    baseline: 22.0,
+                },
+            }),
+        };
+        let layout = layout_rich_text(&document, 1000.0, 12.0, &MockMeasurer, &options);
+        let segment = layout
+            .lines
+            .iter()
+            .flat_map(|line| line.segments.iter())
+            .find_map(|segment| match &segment.kind {
+                RichTextSegmentKind::EmbeddedMath { id: 1, metrics, .. } => {
+                    Some((segment, *metrics))
+                }
+                _ => None,
+            })
+            .expect("active embedded segment");
+        assert_eq!(segment.0.width, 123.0);
+        assert_eq!(segment.1.width, 123.0);
+        assert_eq!(segment.1.height, 30.0);
+        assert_eq!(segment.1.baseline, 22.0);
+    }
+
+    #[test]
+    fn select_word_at_selects_clicked_word() {
+        let mut editor = RichTextEditor::new(RichTextDocument::from_plain_text("alpha beta"));
+        assert!(editor.select_word_at(RichTextPosition::new(0, 8)));
+        assert_eq!(editor.selected_text(), "beta");
+        assert_eq!(editor.selection().start(), RichTextPosition::new(0, 6));
+        assert_eq!(editor.selection().end(), RichTextPosition::new(0, 10));
+    }
+
+    #[test]
     fn find_replace_style_replacement_and_action_dispatch() {
         let mut editor = RichTextEditor::new(RichTextDocument::from_plain_text("red red"));
         editor.set_selection(RichTextPosition::new(0, 0), RichTextPosition::new(0, 3));
@@ -4812,18 +5075,25 @@ mod tests {
     fn embedded_math_source_copy_and_cut_preserve_document_state() {
         let mut editor = RichTextEditor::new(RichTextDocument::from_plain_text("value "));
         assert!(editor.insert_embedded_math(5, parse("2 + 2")));
-        assert!(editor.enter_embedded_math_edit(5, "2 + 2", true));
-        assert_eq!(editor.embedded_selected_source().as_deref(), Some("2 + 2"));
-        assert_eq!(editor.cut_embedded_selection().as_deref(), Some("2 + 2"));
-        assert_eq!(editor.embedded_edit().unwrap().source, "");
+        assert!(editor.enter_embedded_math_edit_from_statement(5, true));
+        assert_eq!(
+            editor.embedded_selected_source().as_deref(),
+            Some("2 + 2 =")
+        );
+        assert_eq!(editor.cut_embedded_selection().as_deref(), Some("2 + 2 ="));
         assert_eq!(
             editor.document().embedded_math().next().unwrap().statement,
             &parse("2 + 2")
         );
-        assert!(editor.insert_embedded_edit_text("3 * 3"));
+        assert!(editor.apply_embedded_math_text("3*3"));
         assert_eq!(
             editor.document().embedded_math().next().unwrap().statement,
             &parse("3 * 3")
         );
+
+        // Structural option editing renders/edits fractions and powers in 2-D.
+        editor.select_all_embedded_edit();
+        assert!(editor.apply_embedded_math_text("a/b="));
+        assert_eq!(editor.embedded_edit().unwrap().source(), "a / b =");
     }
 }
