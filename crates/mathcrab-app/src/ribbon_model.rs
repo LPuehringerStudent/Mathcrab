@@ -13,6 +13,7 @@ use mathcrab_plot::{
 };
 
 use crate::calculation::UnitSystemSetting;
+use crate::controls::DataImportKind;
 use crate::error_tracing::ErrorNavigation;
 use crate::region_arrange::{AlignmentEdge, SeparationAxis};
 
@@ -43,6 +44,12 @@ pub enum RibbonTab {
     /// Plot authoring: insert plots, traces, styles, axes, markers and
     /// crosshair controls.
     Plots,
+    /// Functions: searchable All Functions panel and categorized function
+    /// dropdowns backed by the core function metadata registry.
+    Functions,
+    /// Input/Output: file access, Dataset Import helpers, Include Worksheet,
+    /// and interactive input controls.
+    InputOutput,
 }
 
 impl RibbonTab {
@@ -53,6 +60,8 @@ impl RibbonTab {
         Self::Plots,
         Self::Document,
         Self::Calculation,
+        Self::Functions,
+        Self::InputOutput,
     ];
 
     /// Human-readable tab title.
@@ -63,6 +72,8 @@ impl RibbonTab {
             Self::Document => "Document",
             Self::Calculation => "Calculation",
             Self::Plots => "Plots",
+            Self::Functions => "Functions",
+            Self::InputOutput => "Input/Output",
         }
     }
 
@@ -74,6 +85,45 @@ impl RibbonTab {
             Self::Plots => 2,
             Self::Document => 3,
             Self::Calculation => 4,
+            Self::Functions => 5,
+            Self::InputOutput => 6,
+        }
+    }
+}
+
+/// Interactive input-control tool offered by the Input/Output Ribbon tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputControlTool {
+    /// Numeric slider control.
+    Slider,
+    /// Boolean/numeric checkbox control.
+    CheckBox,
+    /// Named-rows dropdown control.
+    ComboBox,
+    /// Numeric text-box control.
+    TextBox,
+    /// Mutually exclusive radio-button group.
+    RadioButton,
+}
+
+impl InputControlTool {
+    /// All input-control tools in Ribbon display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Slider,
+        Self::CheckBox,
+        Self::ComboBox,
+        Self::TextBox,
+        Self::RadioButton,
+    ];
+
+    /// Ribbon button label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Slider => "Slider",
+            Self::CheckBox => "CheckBox",
+            Self::ComboBox => "ComboBox",
+            Self::TextBox => "TextBox",
+            Self::RadioButton => "RadioButton",
         }
     }
 }
@@ -456,6 +506,19 @@ pub enum RibbonAction {
     PlotToggleLegend,
     /// Toggle inline axis-expression placeholders.
     PlotToggleAxisExpressions,
+    /// Toggle the searchable All Functions side panel.
+    ToggleFunctionsBrowser,
+    /// Insert a built-in function call template (`name(▯, …)`) at the active
+    /// math region.
+    InsertFunction(&'static str),
+    /// Insert a quick Data Import definition (`READCSV` / `READEXCEL`).
+    InsertDataImport(DataImportKind),
+    /// Pick and insert an Include Worksheet `.mcrab` region.
+    InsertIncludeWorksheet,
+    /// Reload included worksheet definitions and recalculate now.
+    ReloadIncludes,
+    /// Insert an interactive input control bound to a worksheet variable.
+    InsertInputControl(InputControlTool),
 }
 
 /// Pure UI state owned by the Ribbon controller.
@@ -1096,7 +1159,7 @@ mod tests {
 
     #[test]
     fn ribbon_tabs_all_and_indices_are_consistent() {
-        assert_eq!(RibbonTab::ALL.len(), 5);
+        assert_eq!(RibbonTab::ALL.len(), 7);
         assert_eq!(
             RibbonTab::ALL,
             &[
@@ -1104,16 +1167,24 @@ mod tests {
                 RibbonTab::Formatting,
                 RibbonTab::Plots,
                 RibbonTab::Document,
-                RibbonTab::Calculation
+                RibbonTab::Calculation,
+                RibbonTab::Functions,
+                RibbonTab::InputOutput
             ]
         );
         assert_eq!(RibbonTab::Calculation.label(), "Calculation");
         assert_eq!(RibbonTab::Plots.label(), "Plots");
+        assert_eq!(RibbonTab::Functions.label(), "Functions");
+        assert_eq!(RibbonTab::InputOutput.label(), "Input/Output");
         for (expected_idx, &tab) in RibbonTab::ALL.iter().enumerate() {
             assert_eq!(tab.index(), expected_idx);
             assert!(!tab.label().is_empty());
         }
         assert_eq!(RibbonTab::default(), RibbonTab::Math);
+        assert_eq!(InputControlTool::ALL.len(), 5);
+        for &tool in InputControlTool::ALL {
+            assert!(!tool.label().is_empty());
+        }
     }
 
     #[test]
