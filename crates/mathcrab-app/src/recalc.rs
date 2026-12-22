@@ -650,10 +650,12 @@ impl IncrementalEngine {
                 evaluated.push(id);
             } else if let Some(Ok(value)) = &entry.result {
                 match &statement {
-                    Statement::Define { name, .. } | Statement::DefineFunction { name, .. } => {
+                    Statement::Define { name, .. }
+                    | Statement::GlobalDefine { name, .. }
+                    | Statement::DefineFunction { name, .. } => {
                         env.define(name.clone(), value.clone());
                     }
-                    Statement::Evaluate(_) => {}
+                    Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
                 }
             }
         }

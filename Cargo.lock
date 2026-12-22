@@ -1868,6 +1868,7 @@ dependencies = [
  "mathcrab-core",
  "mathcrab-document",
  "mathcrab-parser",
+ "mathcrab-symbolic",
 ]
 
 [[package]]
