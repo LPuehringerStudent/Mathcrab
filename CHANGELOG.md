@@ -109,7 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Mathcad-style plot regions: unselected plots now show borderless typeset trace
-  and X-axis expressions with no empty `min`/`tick`/`max` form boxes and a full
+  and X-axis expressions with no empty `min`/`tick`/`max` form boxes, custom
+  Y/r limit expressions outside the chart border, and a full
   width chart canvas; selected plots expose compact inline axis-limit edit fields
   near the axis ends; `Tab`/`Shift+Tab` cycle through plot fields instead of
   leaving for app chrome; `Ctrl+G` converts Latin letters to Greek in plot fields

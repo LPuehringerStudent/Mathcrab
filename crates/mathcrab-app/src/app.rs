@@ -8798,33 +8798,14 @@ impl MathcrabApp {
                     let mut toggled_changed = false;
                     if let Some(edit) = self.plot_field_edit.as_mut() {
                         let text = edit.buffer.text().to_string();
-                        let caret = edit.buffer.caret().min(text.len());
-                        // Toggle the character before the caret, skipping
-                        // trailing closing delimiters so typing `cos(q)` and
-                        // pressing Ctrl+G converts the `q` to `θ`.
-                        let mut target: Option<(usize, char, char)> = None;
-                        for (start, ch) in text[..caret].char_indices().rev() {
-                            if let Some(toggled) = crate::greek::toggle_greek_char(ch) {
-                                target = Some((start, ch, toggled));
-                                break;
-                            }
-                            if ch.is_alphanumeric() || ch == '_' {
-                                break;
-                            }
-                        }
-                        if let Some((start, ch, toggled)) = target {
-                            let mut encoded = [0u8; 4];
-                            let replacement = toggled.encode_utf8(&mut encoded);
-                            let delta = replacement.len() as isize - ch.len_utf8() as isize;
-                            if edit
-                                .buffer
-                                .replace_range(start..start + ch.len_utf8(), replacement)
-                            {
-                                let new_caret = ((caret as isize) + delta).max(0) as usize;
-                                let clamped = new_caret.min(edit.buffer.text().len());
-                                edit.buffer.set_caret(clamped);
-                                toggled_changed = true;
-                            }
+                        let caret = edit.buffer.caret();
+                        if let Some((updated, new_caret)) =
+                            crate::greek::toggle_greek_before_caret(&text, caret)
+                            && edit.buffer.replace_range(0..text.len(), &updated)
+                        {
+                            let clamped = new_caret.min(edit.buffer.text().len());
+                            edit.buffer.set_caret(clamped);
+                            toggled_changed = true;
                         }
                     }
                     if toggled_changed {

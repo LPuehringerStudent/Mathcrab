@@ -1230,6 +1230,18 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
     harness.run();
     assert_eq!(harness.state().plot_field_editing(), None);
 
+    // Escaping editing leaves the plot selected; Shift+Tab starts at the last
+    // field so keyboard traversal can enter from either direction.
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::YMax))
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().plot_field_editing(), None);
+
     // Clicking Add Trace focuses the newly added trace expression.
     harness.get_by_label("Plots").click();
     harness.run();
