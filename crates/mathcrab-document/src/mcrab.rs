@@ -133,10 +133,12 @@ use crate::settings::{
     UnitFormatOverride, ZeroOverZeroPolicy,
 };
 use crate::{
-    Area, GridSize, HeaderFooterField, HeaderFooterItem, HeaderFooterSet, ImageContent,
-    ImageFormat, ImageSource, IncludeWorksheet, Metadata, Page, PagePresentation, PageViewMode,
-    PlotAxisExpressions, PlotRegion, Position, Region, RegionKind, Settings, Size, SolveBlock,
-    SolveBlockChild, SolveBlockRole, TableColumn, TableData, UnitSystem, Worksheet,
+    Area, ComboRow, ControlKind, ControlRegion, GridSize, HeaderFooterField, HeaderFooterItem,
+    HeaderFooterSet, ImageContent, ImageFormat, ImageSource, IncludeWorksheet,
+    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, Metadata, Page,
+    PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position, RadioOption, Region,
+    RegionKind, Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole,
+    TableColumn, TableData, UnitSystem, Worksheet,
 };
 
 /// Literal value of the top-level `format` field.
@@ -1177,6 +1179,319 @@ fn validate_solve_block_data(block: &SolveBlock, path: &str) -> Result<(), Mcrab
 
 fn validate_include_data(path_value: &str, path: &str) -> Result<(), McrabError> {
     validate_relative_path(path_value, path, Some("mcrab"))
+}
+
+fn parse_control_optional_unit(
+    object: &Map<String, Value>,
+    path: &str,
+) -> Result<Option<String>, McrabError> {
+    match object.get("unit") {
+        None => Ok(None),
+        Some(Value::String(unit)) => {
+            if unit.trim().is_empty() {
+                return Err(validation(
+                    child_path(path, "unit"),
+                    "expected a non-empty unit symbol",
+                ));
+            }
+            Ok(Some(unit.clone()))
+        }
+        Some(_) => Err(validation(child_path(path, "unit"), "expected a string")),
+    }
+}
+
+fn parse_control_index(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<usize, McrabError> {
+    let field_path = child_path(path, key);
+    let value = require_field(object, key, path)?;
+    let raw = value
+        .as_u64()
+        .ok_or_else(|| validation(&field_path, "expected a non-negative integer"))?;
+    usize::try_from(raw)
+        .map_err(|_| validation(&field_path, "index is too large for this platform"))
+}
+
+fn parse_control_named_rows(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Vec<(String, f64, Option<String>)>, McrabError> {
+    let list_path = child_path(path, key);
+    let value = require_field(object, key, path)?;
+    let array = value
+        .as_array()
+        .ok_or_else(|| validation(&list_path, "expected an array of named rows"))?;
+    if array.is_empty() {
+        return Err(validation(&list_path, "expected at least one row"));
+    }
+    if array.len() > MAX_CONTROL_ROWS {
+        return Err(validation(
+            &list_path,
+            format!(
+                "row count {} exceeds maximum {MAX_CONTROL_ROWS}",
+                array.len()
+            ),
+        ));
+    }
+    let mut rows = Vec::with_capacity(array.len());
+    for (index, entry) in array.iter().enumerate() {
+        let row_path = index_path(&list_path, index);
+        let row = expect_object(entry, &row_path)?;
+        check_unknown_fields(row, &["label", "value", "unit"], &row_path)?;
+        let label = require_string(row, "label", &row_path)?.to_string();
+        let value = require_f64(row, "value", &row_path)?;
+        let unit = parse_control_optional_unit(row, &row_path)?;
+        rows.push((label, value, unit));
+    }
+    Ok(rows)
+}
+
+fn parse_control_region(value: &Value, path: &str) -> Result<ControlRegion, McrabError> {
+    let object = expect_object(value, path)?;
+    let variable = require_string(object, "variable", path)?.to_string();
+    let label = require_string(object, "label", path)?.to_string();
+    let kind = require_string(object, "kind", path)?;
+    match kind {
+        "slider" => {
+            check_unknown_fields(
+                object,
+                &[
+                    "variable",
+                    "label",
+                    "kind",
+                    "min",
+                    "max",
+                    "step",
+                    "orientation",
+                    "value",
+                    "unit",
+                ],
+                path,
+            )?;
+            let min = require_f64(object, "min", path)?;
+            let max = require_f64(object, "max", path)?;
+            let step = require_f64(object, "step", path)?;
+            let value = require_f64(object, "value", path)?;
+            let orientation_token = require_string(object, "orientation", path)?;
+            let orientation = SliderOrientation::parse(orientation_token).ok_or_else(|| {
+                validation(
+                    child_path(path, "orientation"),
+                    format!("unknown slider orientation {orientation_token:?}"),
+                )
+            })?;
+            let unit = parse_control_optional_unit(object, path)?;
+            Ok(ControlRegion {
+                variable,
+                label,
+                kind: ControlKind::Slider {
+                    min,
+                    max,
+                    step,
+                    orientation,
+                    value,
+                    unit,
+                },
+            })
+        }
+        "checkbox" => {
+            check_unknown_fields(
+                object,
+                &["variable", "label", "kind", "checked", "as_number"],
+                path,
+            )?;
+            let checked = require_bool(object, "checked", path)?;
+            let as_number = optional_bool(object, "as_number", path)?.unwrap_or(false);
+            Ok(ControlRegion {
+                variable,
+                label,
+                kind: ControlKind::CheckBox { checked, as_number },
+            })
+        }
+        "combobox" => {
+            check_unknown_fields(
+                object,
+                &["variable", "label", "kind", "selected", "rows"],
+                path,
+            )?;
+            let selected = parse_control_index(object, "selected", path)?;
+            let rows = parse_control_named_rows(object, "rows", path)?
+                .into_iter()
+                .map(|(label, value, unit)| ComboRow { label, value, unit })
+                .collect();
+            Ok(ControlRegion {
+                variable,
+                label,
+                kind: ControlKind::ComboBox { rows, selected },
+            })
+        }
+        "textbox" => {
+            check_unknown_fields(object, &["variable", "label", "kind", "text", "unit"], path)?;
+            let text = require_string(object, "text", path)?.to_string();
+            let unit = parse_control_optional_unit(object, path)?;
+            Ok(ControlRegion {
+                variable,
+                label,
+                kind: ControlKind::TextBox { text, unit },
+            })
+        }
+        "radiobutton" => {
+            check_unknown_fields(
+                object,
+                &["variable", "label", "kind", "selected", "options"],
+                path,
+            )?;
+            let selected = parse_control_index(object, "selected", path)?;
+            let options = parse_control_named_rows(object, "options", path)?
+                .into_iter()
+                .map(|(label, value, unit)| RadioOption { label, value, unit })
+                .collect();
+            Ok(ControlRegion {
+                variable,
+                label,
+                kind: ControlKind::RadioButton { options, selected },
+            })
+        }
+        other => Err(validation(
+            child_path(path, "kind"),
+            format!("unknown control kind {other:?}"),
+        )),
+    }
+}
+
+fn validate_control_label(label: &str, path: &str) -> Result<(), McrabError> {
+    if label.trim().is_empty() {
+        return Err(validation(path, "expected a non-empty label"));
+    }
+    if label.len() > MAX_CONTROL_LABEL_LEN {
+        return Err(validation(
+            path,
+            format!("label exceeds maximum {MAX_CONTROL_LABEL_LEN} bytes"),
+        ));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(validation(
+            path,
+            "label must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_control_unit(unit: &Option<String>, path: &str) -> Result<(), McrabError> {
+    let Some(symbol) = unit else {
+        return Ok(());
+    };
+    let trimmed = symbol.trim();
+    if trimmed.is_empty() {
+        return Err(validation(path, "expected a non-empty unit symbol"));
+    }
+    if let Err(message) = crate::validate_control_unit_symbol(trimmed) {
+        return Err(validation(path, message));
+    }
+    Ok(())
+}
+
+fn validate_control_region(control: &ControlRegion, path: &str) -> Result<(), McrabError> {
+    validate_identifier(&control.variable, &child_path(path, "variable"))?;
+    validate_control_label(&control.label, &child_path(path, "label"))?;
+    match &control.kind {
+        ControlKind::Slider {
+            min,
+            max,
+            step,
+            value,
+            unit,
+            ..
+        } => {
+            if !min.is_finite() || !max.is_finite() || *min >= *max {
+                return Err(validation(
+                    path,
+                    "slider bounds must be finite with min < max",
+                ));
+            }
+            if !step.is_finite() || *step <= 0.0 {
+                return Err(validation(path, "slider step must be finite and positive"));
+            }
+            if !value.is_finite() || *value < *min || *value > *max {
+                return Err(validation(path, "slider value must lie within [min, max]"));
+            }
+            validate_control_unit(unit, &child_path(path, "unit"))?;
+        }
+        ControlKind::CheckBox { .. } => {}
+        ControlKind::ComboBox { rows, selected } => {
+            if rows.is_empty() || rows.len() > MAX_CONTROL_ROWS {
+                return Err(validation(
+                    child_path(path, "rows"),
+                    format!("expected 1 to {MAX_CONTROL_ROWS} rows"),
+                ));
+            }
+            if *selected >= rows.len() {
+                return Err(validation(
+                    child_path(path, "selected"),
+                    "selected row index is out of range",
+                ));
+            }
+            for (index, row) in rows.iter().enumerate() {
+                let row_path = index_path(&child_path(path, "rows"), index);
+                validate_control_label(&row.label, &child_path(&row_path, "label"))?;
+                if !row.value.is_finite() {
+                    return Err(validation(
+                        child_path(&row_path, "value"),
+                        "expected a finite number",
+                    ));
+                }
+                validate_control_unit(&row.unit, &child_path(&row_path, "unit"))?;
+            }
+        }
+        ControlKind::TextBox { text, unit } => {
+            if text.len() > MAX_CONTROL_TEXT_LEN {
+                return Err(validation(
+                    child_path(path, "text"),
+                    format!("text exceeds maximum {MAX_CONTROL_TEXT_LEN} bytes"),
+                ));
+            }
+            let trimmed = text.trim();
+            let value: f64 = trimmed.parse().map_err(|_| {
+                validation(child_path(path, "text"), "expected a finite numeric value")
+            })?;
+            if !value.is_finite() {
+                return Err(validation(
+                    child_path(path, "text"),
+                    "expected a finite numeric value",
+                ));
+            }
+            validate_control_unit(unit, &child_path(path, "unit"))?;
+        }
+        ControlKind::RadioButton { options, selected } => {
+            if options.is_empty() || options.len() > MAX_CONTROL_ROWS {
+                return Err(validation(
+                    child_path(path, "options"),
+                    format!("expected 1 to {MAX_CONTROL_ROWS} options"),
+                ));
+            }
+            if *selected >= options.len() {
+                return Err(validation(
+                    child_path(path, "selected"),
+                    "selected option index is out of range",
+                ));
+            }
+            for (index, option) in options.iter().enumerate() {
+                let option_path = index_path(&child_path(path, "options"), index);
+                validate_control_label(&option.label, &child_path(&option_path, "label"))?;
+                if !option.value.is_finite() {
+                    return Err(validation(
+                        child_path(&option_path, "value"),
+                        "expected a finite number",
+                    ));
+                }
+                validate_control_unit(&option.unit, &child_path(&option_path, "unit"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_header_footer_item(
@@ -2659,6 +2974,13 @@ fn parse_region_body(
                 &["path"][..],
                 RegionKind::Include(IncludeWorksheet { path: reference }),
             )
+        }
+        "control" => {
+            let control_path = child_path(path, "control");
+            let control =
+                parse_control_region(require_field(object, "control", path)?, &control_path)?;
+            validate_control_region(&control, &control_path)?;
+            (&["control"][..], RegionKind::Control(control))
         }
         "plot" => {
             let plot = parse_plot_region(object, path)?;
@@ -5040,6 +5362,9 @@ fn validate_region_model(
         RegionKind::Include(include) => {
             validate_include_data(&include.path, &child_path(path, "path"))?;
         }
+        RegionKind::Control(control) => {
+            validate_control_region(control, &child_path(path, "control"))?;
+        }
         RegionKind::Plot(plot) => validate_plot_region(plot, path)?,
     }
     Ok(())
@@ -5742,6 +6067,18 @@ impl CanonicalWriter {
                 self.push_json_string(&include.path, &child_path(path, "path"))?;
                 self.out.push('\n');
             }
+            RegionKind::Control(control) => {
+                self.out.push_str("\"control\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"control\": ");
+                self.write_control_region(
+                    control,
+                    field_indent,
+                    json_depth + 1,
+                    &child_path(path, "control"),
+                )?;
+                self.out.push('\n');
+            }
             RegionKind::Plot(plot) => {
                 self.out.push_str("\"plot\",\n");
                 self.write_plot_region_fields(plot, field_indent, json_depth + 1, path)?;
@@ -6165,6 +6502,166 @@ impl CanonicalWriter {
         self.out.push_str(", ");
         self.out.push_str(&color.a.to_string());
         self.out.push(']');
+    }
+
+    fn write_control_region(
+        &mut self,
+        control: &ControlRegion,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        let mut first = true;
+        self.out.push_str("{\n");
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"variable\": ");
+        self.push_json_string(&control.variable, &child_path(path, "variable"))?;
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"label\": ");
+        self.push_json_string(&control.label, &child_path(path, "label"))?;
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"kind\": ");
+        self.push_json_string(control.control_kind_name(), &child_path(path, "kind"))?;
+        match &control.kind {
+            ControlKind::Slider {
+                min,
+                max,
+                step,
+                orientation,
+                value,
+                unit,
+            } => {
+                for (key, number) in [("min", *min), ("max", *max), ("step", *step)] {
+                    self.separate_field(&mut first, field_indent);
+                    self.push_json_string(key, &child_path(path, key))?;
+                    self.out.push_str(": ");
+                    self.push_f64(number, &child_path(path, key))?;
+                }
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"orientation\": ");
+                self.push_json_string(orientation.as_str(), &child_path(path, "orientation"))?;
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"value\": ");
+                self.push_f64(*value, &child_path(path, "value"))?;
+                if let Some(unit) = unit {
+                    self.separate_field(&mut first, field_indent);
+                    self.out.push_str("\"unit\": ");
+                    self.push_json_string(unit, &child_path(path, "unit"))?;
+                }
+            }
+            ControlKind::CheckBox { checked, as_number } => {
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"checked\": ");
+                self.push_bool(*checked);
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"as_number\": ");
+                self.push_bool(*as_number);
+            }
+            ControlKind::ComboBox { rows, selected } => {
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"selected\": ");
+                self.out.push_str(&selected.to_string());
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"rows\": ");
+                let rows_path = child_path(path, "rows");
+                if rows.is_empty() {
+                    self.out.push_str("[]");
+                } else {
+                    self.out.push_str("[\n");
+                    for (index, row) in rows.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        let row_path = index_path(&rows_path, index);
+                        self.push_indent(field_indent + 1);
+                        self.write_control_named_row(
+                            &row.label,
+                            row.value,
+                            row.unit.as_deref(),
+                            field_indent + 1,
+                            &row_path,
+                        )?;
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push(']');
+                }
+            }
+            ControlKind::TextBox { text, unit } => {
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"text\": ");
+                self.push_json_string(text, &child_path(path, "text"))?;
+                if let Some(unit) = unit {
+                    self.separate_field(&mut first, field_indent);
+                    self.out.push_str("\"unit\": ");
+                    self.push_json_string(unit, &child_path(path, "unit"))?;
+                }
+            }
+            ControlKind::RadioButton { options, selected } => {
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"selected\": ");
+                self.out.push_str(&selected.to_string());
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"options\": ");
+                let options_path = child_path(path, "options");
+                if options.is_empty() {
+                    self.out.push_str("[]");
+                } else {
+                    self.out.push_str("[\n");
+                    for (index, option) in options.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        let option_path = index_path(&options_path, index);
+                        self.push_indent(field_indent + 1);
+                        self.write_control_named_row(
+                            &option.label,
+                            option.value,
+                            option.unit.as_deref(),
+                            field_indent + 1,
+                            &option_path,
+                        )?;
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push(']');
+                }
+            }
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_control_named_row(
+        &mut self,
+        label: &str,
+        value: f64,
+        unit: Option<&str>,
+        indent: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        let field_indent = indent + 1;
+        let mut first = true;
+        self.out.push_str("{\n");
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"label\": ");
+        self.push_json_string(label, &child_path(path, "label"))?;
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"value\": ");
+        self.push_f64(value, &child_path(path, "value"))?;
+        if let Some(unit) = unit {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"unit\": ");
+            self.push_json_string(unit, &child_path(path, "unit"))?;
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
     }
 
     fn write_plot_region_fields(
@@ -8118,6 +8615,208 @@ impl CanonicalWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_regions_round_trip_canonically_without_changing_version_zero() {
+        use crate::{ComboRow, ControlKind, ControlRegion, RadioOption, SliderOrientation};
+        let mut worksheet = Worksheet::new("Controls round trip");
+        worksheet.add(
+            Position { x: 72.0, y: 72.0 },
+            RegionKind::Control(ControlRegion {
+                variable: "load".into(),
+                label: "Load".into(),
+                kind: ControlKind::Slider {
+                    min: 0.0,
+                    max: 100.0,
+                    step: 5.0,
+                    orientation: SliderOrientation::Horizontal,
+                    value: 25.0,
+                    unit: Some("kN".into()),
+                },
+            }),
+        );
+        worksheet.add(
+            Position { x: 72.0, y: 140.0 },
+            RegionKind::Control(ControlRegion {
+                variable: "enabled".into(),
+                label: "Enabled".into(),
+                kind: ControlKind::CheckBox {
+                    checked: true,
+                    as_number: false,
+                },
+            }),
+        );
+        worksheet.add(
+            Position { x: 72.0, y: 190.0 },
+            RegionKind::Control(ControlRegion {
+                variable: "profile".into(),
+                label: "Beam profile".into(),
+                kind: ControlKind::ComboBox {
+                    rows: vec![
+                        ComboRow::new("IPE 100", 10.3, Some("cm^2")),
+                        ComboRow::new("IPE 300", 53.8, Some("cm^2")),
+                    ],
+                    selected: 1,
+                },
+            }),
+        );
+        worksheet.add(
+            Position { x: 72.0, y: 270.0 },
+            RegionKind::Control(ControlRegion {
+                variable: "factor".into(),
+                label: "Factor".into(),
+                kind: ControlKind::TextBox {
+                    text: "2.5".into(),
+                    unit: None,
+                },
+            }),
+        );
+        worksheet.add(
+            Position { x: 72.0, y: 340.0 },
+            RegionKind::Control(ControlRegion {
+                variable: "material".into(),
+                label: "Material".into(),
+                kind: ControlKind::RadioButton {
+                    options: vec![
+                        RadioOption::new("Steel", 235.0, Some("MPa")),
+                        RadioOption::new("Titanium", 880.0, Some("MPa")),
+                    ],
+                    selected: 0,
+                },
+            }),
+        );
+        let bytes = to_mcrab_bytes(&worksheet).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains("\"version\": 0"));
+        assert!(text.contains("\"kind\": \"slider\""));
+        assert!(text.contains("\"kind\": \"combobox\""));
+        assert!(text.contains("\"unit\": \"cm^2\""));
+        let loaded = from_mcrab_bytes(&bytes).unwrap();
+        assert_eq!(loaded, worksheet);
+        assert_eq!(to_mcrab_bytes(&loaded).unwrap(), bytes);
+
+        // Reject unknown control units on both serialize and parse.
+        let mut bad = Worksheet::new("Bad unit");
+        bad.add(
+            Position::default(),
+            RegionKind::Control(ControlRegion {
+                variable: "bad".into(),
+                label: "Bad".into(),
+                kind: ControlKind::Slider {
+                    min: 0.0,
+                    max: 1.0,
+                    step: 0.1,
+                    orientation: SliderOrientation::Horizontal,
+                    value: 0.5,
+                    unit: Some("bogus".into()),
+                },
+            }),
+        );
+        assert!(matches!(
+            to_mcrab_bytes(&bad),
+            Err(McrabError::Validation { .. })
+        ));
+    }
+
+    #[test]
+    fn control_schema_rejects_invalid_payloads_strictly() {
+        use crate::{ComboRow, ControlKind, ControlRegion, SliderOrientation};
+
+        let mut worksheet = Worksheet::new("Strict controls");
+        worksheet.add(
+            Position { x: 72.0, y: 72.0 },
+            RegionKind::Control(ControlRegion {
+                variable: "load".into(),
+                label: "Load".into(),
+                kind: ControlKind::Slider {
+                    min: 0.0,
+                    max: 100.0,
+                    step: 5.0,
+                    orientation: SliderOrientation::Horizontal,
+                    value: 25.0,
+                    unit: Some("kN".into()),
+                },
+            }),
+        );
+        worksheet.add(
+            Position { x: 72.0, y: 140.0 },
+            RegionKind::Control(ControlRegion {
+                variable: "profile".into(),
+                label: "Profile".into(),
+                kind: ControlKind::ComboBox {
+                    rows: vec![
+                        ComboRow::new("IPE 100", 10.3, Some("cm^2")),
+                        ComboRow::new("IPE 300", 53.8, Some("cm^2")),
+                    ],
+                    selected: 1,
+                },
+            }),
+        );
+        let text = to_mcrab_string(&worksheet).unwrap();
+        assert!(text.contains("\"kind\": \"slider\""));
+        let assert_invalid = |candidate: String, label: &str| {
+            assert_ne!(candidate, text, "fixture replacement failed for {label}");
+            assert!(
+                matches!(
+                    from_mcrab_str(&candidate),
+                    Err(McrabError::Validation { .. })
+                ),
+                "expected validation error for {label}, got {:?}",
+                from_mcrab_str(&candidate)
+            );
+        };
+        assert_invalid(
+            text.replace("\"kind\": \"slider\"", "\"kind\": \"knob\""),
+            "unknown control kind",
+        );
+        assert_invalid(
+            text.replace(
+                "\"label\": \"Load\"",
+                "\"label\": \"Load\", \"extra\": true",
+            ),
+            "unknown control field",
+        );
+        assert_invalid(
+            text.replace("\"variable\": \"load\"", "\"variable\": \"not valid\""),
+            "invalid variable identifier",
+        );
+        assert_invalid(
+            text.replace("\"unit\": \"kN\"", "\"unit\": \"bogus\""),
+            "invalid control unit",
+        );
+        assert_invalid(
+            text.replace("\"step\": 5.0", "\"step\": 0.0"),
+            "non-positive slider step",
+        );
+        assert_invalid(
+            text.replace("\"value\": 25.0", "\"value\": 120.0"),
+            "slider value out of range",
+        );
+        assert_invalid(
+            text.replace("\"selected\": 1", "\"selected\": 9"),
+            "out-of-range combo selection",
+        );
+
+        let mut textbox = Worksheet::new("Strict textbox");
+        textbox.add(
+            Position::default(),
+            RegionKind::Control(ControlRegion {
+                variable: "factor".into(),
+                label: "Factor".into(),
+                kind: ControlKind::TextBox {
+                    text: "2.5".into(),
+                    unit: None,
+                },
+            }),
+        );
+        let textbox_text = to_mcrab_string(&textbox).unwrap();
+        let malformed_textbox = textbox_text.replace("\"text\": \"2.5\"", "\"text\": \"oops\"");
+        assert_ne!(malformed_textbox, textbox_text);
+        assert!(matches!(
+            from_mcrab_str(&malformed_textbox),
+            Err(McrabError::Validation { .. })
+        ));
+    }
 
     #[test]
     fn canonical_writer_rejects_duplicate_region_ids() {

@@ -56,9 +56,46 @@ pub enum FunctionCategory {
     Fitting,
     /// Fourier transforms, signal windows, and spectral analysis.
     Signal,
+    /// Root-finding and solver entry points.
+    Solving,
+    /// Ordinary and partial differential equation solvers.
+    DifferentialEquations,
+    /// Worksheet-relative file access and data import/export functions.
+    FileAccess,
 }
 
 impl FunctionCategory {
+    /// All function categories in metadata registry order.
+    pub const ALL: &'static [Self] = &[
+        Self::Trig,
+        Self::Hyperbolic,
+        Self::Complex,
+        Self::Calculus,
+        Self::Rounding,
+        Self::Logarithm,
+        Self::Exponential,
+        Self::Piecewise,
+        Self::Special,
+        Self::Bessel,
+        Self::String,
+        Self::Finance,
+        Self::Matrix,
+        Self::Vector,
+        Self::Lookup,
+        Self::Array,
+        Self::Logic,
+        Self::Arithmetic,
+        Self::Type,
+        Self::Operator,
+        Self::Statistics,
+        Self::Probability,
+        Self::Fitting,
+        Self::Signal,
+        Self::Solving,
+        Self::DifferentialEquations,
+        Self::FileAccess,
+    ];
+
     /// Human-readable category name.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -86,6 +123,9 @@ impl FunctionCategory {
             Self::Probability => "Probability",
             Self::Fitting => "Curve Fitting",
             Self::Signal => "Signal Processing",
+            Self::Solving => "Solving",
+            Self::DifferentialEquations => "Differential Equations",
+            Self::FileAccess => "File Access",
         }
     }
 }
@@ -143,9 +183,9 @@ pub fn function_doc(name: &str) -> Option<&'static FunctionDoc> {
 }
 
 use FunctionCategory::{
-    Arithmetic, Array, Bessel, Calculus, Complex, Exponential, Finance, Fitting, Hyperbolic,
-    Logarithm, Logic, Lookup, Matrix, Operator, Piecewise, Probability, Rounding, Signal, Special,
-    Statistics, String, Trig, Type, Vector,
+    Arithmetic, Array, Bessel, Calculus, Complex, DifferentialEquations, Exponential, FileAccess,
+    Finance, Fitting, Hyperbolic, Logarithm, Logic, Lookup, Matrix, Operator, Piecewise,
+    Probability, Rounding, Signal, Solving, Special, Statistics, String, Trig, Type, Vector,
 };
 
 const FUNCTION_DOCS: &[FunctionDoc] = &[
@@ -2042,5 +2082,152 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         Signal,
         "cspectrum(vx, vy, n, r, [w])",
         "Cross spectrum of two signals.",
+    ),
+    // Solving
+    FunctionDoc::new(
+        "root",
+        Solving,
+        "root(f, [x], [a, b])",
+        "Solve f(x) = 0 for one unknown.",
+    ),
+    FunctionDoc::new(
+        "polyroots",
+        Solving,
+        "polyroots(v)",
+        "All complex and real roots of a polynomial.",
+    ),
+    FunctionDoc::new(
+        "Find",
+        Solving,
+        "Find(x, y, ...)",
+        "Solve block unknown values satisfying constraints.",
+    ),
+    FunctionDoc::new(
+        "Minimize",
+        Solving,
+        "Minimize(f, x, y, ...)",
+        "Solve block minimum of an objective function.",
+    ),
+    FunctionDoc::new(
+        "Maximize",
+        Solving,
+        "Maximize(f, x, y, ...)",
+        "Solve block maximum of an objective function.",
+    ),
+    FunctionDoc::new(
+        "Minerr",
+        Solving,
+        "Minerr(x, y, ...)",
+        "Solve block least-error solution.",
+    ),
+    // Differential equations
+    FunctionDoc::new(
+        "rkfixed",
+        DifferentialEquations,
+        "rkfixed(y, x1, x2, n, f)",
+        "Fixed-step fourth-order Runge-Kutta ODE integrator.",
+    ),
+    FunctionDoc::new(
+        "rkadapt",
+        DifferentialEquations,
+        "rkadapt(y, x1, x2, n, f)",
+        "Adaptive Runge-Kutta ODE integrator.",
+    ),
+    FunctionDoc::new(
+        "adams",
+        DifferentialEquations,
+        "adams(y, x1, x2, n, f)",
+        "Adams multi-step ODE integrator.",
+    ),
+    FunctionDoc::new(
+        "radau",
+        DifferentialEquations,
+        "radau(y, x1, x2, n, f)",
+        "Radau implicit ODE integrator for stiff systems.",
+    ),
+    FunctionDoc::new(
+        "stiffb",
+        DifferentialEquations,
+        "stiffb(y, x1, x2, n, f)",
+        "Stiff-system boundary value ODE solver.",
+    ),
+    FunctionDoc::new(
+        "sbval",
+        DifferentialEquations,
+        "sbval(v, x1, x2, shoot, load)",
+        "Boundary value ODE shooting solver.",
+    ),
+    FunctionDoc::new(
+        "odesolve",
+        DifferentialEquations,
+        "odesolve(y, x1, x2, [n,] f)",
+        "ODE solve-block integrator returning an interpolating function.",
+    ),
+    FunctionDoc::new(
+        "numol",
+        DifferentialEquations,
+        "numol(M, n, m, x1, x2, t1, t2, pde)",
+        "Method-of-lines partial differential equation solver.",
+    ),
+    // File access
+    FunctionDoc::new(
+        "READCSV",
+        FileAccess,
+        "READCSV(file, [delimiter], [skip_header])",
+        "Read a delimited text file from the worksheet folder as a matrix.",
+    ),
+    FunctionDoc::new(
+        "WRITECSV",
+        FileAccess,
+        "WRITECSV(file, M)",
+        "Write a matrix to a CSV file and return the matrix.",
+    ),
+    FunctionDoc::new(
+        "READPRN",
+        FileAccess,
+        "READPRN(file)",
+        "Read a whitespace-delimited numeric matrix from the worksheet folder.",
+    ),
+    FunctionDoc::new(
+        "WRITEPRN",
+        FileAccess,
+        "WRITEPRN(file, M)",
+        "Write a numeric matrix to a PRN file and return the matrix.",
+    ),
+    FunctionDoc::new(
+        "APPENDPRN",
+        FileAccess,
+        "APPENDPRN(file, M)",
+        "Append matrix rows to a PRN file and return the matrix.",
+    ),
+    FunctionDoc::new(
+        "READTEXT",
+        FileAccess,
+        "READTEXT(file)",
+        "Read a UTF-8 text file from the worksheet folder.",
+    ),
+    FunctionDoc::new(
+        "WRITETEXT",
+        FileAccess,
+        "WRITETEXT(file, text)",
+        "Write a string to a UTF-8 text file and return the string.",
+    ),
+    FunctionDoc::new(
+        "READEXCEL",
+        FileAccess,
+        "READEXCEL(file, [sheet_or_range])",
+        "Read a worksheet or A1 range from an .xlsx workbook as a matrix.",
+    ),
+    FunctionDoc::new(
+        "WRITEEXCEL",
+        FileAccess,
+        "WRITEEXCEL(file, M, [sheet])",
+        "Write a matrix to a new .xlsx workbook and return the matrix.",
+    ),
+    FunctionDoc::new(
+        "READ_IMAGE",
+        FileAccess,
+        "READ_IMAGE(file)",
+        "Read a PNG or JPEG image as a grayscale 0..255 matrix.",
     ),
 ];

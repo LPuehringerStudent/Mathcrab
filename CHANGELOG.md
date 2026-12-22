@@ -69,6 +69,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   combinatorics, probability distributions with `rnd`/`Seed`, interpolation,
   regression and smoothing, Fourier transforms, windows, and signal analysis,
   with Functions-browser metadata and Mathcad Prime 12 descriptor layouts.
+- Functions Browser and Input/Output Ribbon workflows: the nine-tab Prime 12
+  Ribbon order (`Math`, `Input/Output`, `Functions`, `Matrices/Tables`, `Plots`,
+  `Math Formatting`, `Text Formatting`, `Calculation`, `Document`), categorized
+  function dropdowns and a searchable `All Functions` side panel backed by the
+  core `FunctionDoc` registry with one-click `name(▯, …)` template insertion,
+  sandboxed worksheet-relative `mathcrab-io` access (`READCSV`, `WRITECSV`,
+  `READPRN`, `WRITEPRN`, `APPENDPRN`, `READTEXT`, `WRITETEXT`, `READEXCEL`,
+  `WRITEEXCEL`, `READ_IMAGE`), Include Worksheet regions with status/warnings,
+  cycle detection and reload, and persistent interactive `Slider`, `CheckBox`,
+  `ComboBox`, `TextBox` and `RadioButton` input controls with live
+  recalculation, undo/redo and vector PDF control-card export.
 
 ### Changed
 - Numeric comparisons now follow Mathcad's default `5e-13` fuzzy equality and
