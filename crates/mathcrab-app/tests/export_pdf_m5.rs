@@ -275,7 +275,8 @@ fn complex_worksheet_exports_fractions_radicals_definitions_text_and_arrays() {
 
     let raw = pdf.text();
     assert!(raw.contains("LiberationSans"));
-    assert!(raw.contains("LiberationSans-Italic"));
+    assert!(raw.contains("LiberationSerif"));
+    assert!(raw.contains("LiberationSerif-Italic"));
     assert!(raw.contains("/Type/FontDescriptor"));
     assert!(raw.contains("/FontFile2"));
 
@@ -373,9 +374,9 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
     let pdf = PdfSummary::parse(bytes);
     assert_eq!(pdf.media_boxes, vec![(612.0, 792.0)]);
     let text = pdf.text();
-    assert!(text.contains("LiberationSans-Bold"));
-    assert!(text.contains("LiberationSans-Italic"));
-    assert!(text.contains("LiberationSans"));
+    assert!(text.contains("LiberationSerif-Bold"));
+    assert!(text.contains("LiberationSerif-Italic"));
+    assert!(text.contains("LiberationSerif"));
 }
 
 #[test]

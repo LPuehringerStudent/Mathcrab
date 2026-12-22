@@ -127,8 +127,9 @@ use crate::find_replace::{
     replace_all,
 };
 use crate::formatting::{
-    IdentifierLabel, ResultFormatEdit, apply_result_format_edit, effective_result_format,
-    layout_equals_result, region_has_custom_format,
+    FormattedMatrix, IdentifierLabel, ResultFormatEdit, apply_result_format_edit,
+    effective_result_format, formatted_result_layout, layout_equals_result,
+    region_has_custom_format,
 };
 use crate::functions_browser::{self, FunctionBrowser, FunctionBrowserGroup};
 use crate::icons::{Icon, IconRaster, rasterize};
@@ -154,17 +155,18 @@ use crate::render_bridge::{
     DrawOp, Point, Rect as DocRect, layout_to_draw_ops, math_layout_to_draw_ops,
 };
 use crate::ribbon_model::{
-    CONSTANTS_PALETTE, GREEK_PALETTE, InputControlTool, MATRIX_OPERATORS, MatrixOperatorKind,
-    OPERATOR_PALETTE, OperatorPaletteKind, PLOT_COLORMAPS, PLOT_COLORS, PLOT_LINE_STYLES,
-    PLOT_SYMBOLS, PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab,
-    TEXT_COLOR_PALETTE, TEXT_FONT_FAMILIES, TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE,
-    UnitCategory,
+    CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, MATRIX_OPERATORS,
+    MatrixOperatorKind, OPERATOR_PALETTE, OperatorPaletteKind, PLOT_COLORMAPS, PLOT_COLORS,
+    PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState,
+    RibbonTab, TEXT_COLOR_PALETTE, TEXT_FONT_FAMILIES, TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE,
+    UNIT_PALETTE, UnitCategory,
 };
 use crate::rich_text_editor::{
-    CurrentTextFormat, DEFAULT_RICH_TEXT_FONT_SIZE, EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_PAD_Y,
-    EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, HyperlinkDialog, HyperlinkOperation,
-    RichTextEditor, RichTextLayout, RichTextLayoutOptions, RichTextMeasurer, RichTextPosition,
-    RichTextSegmentKind, RunFont, TextFormatAction, layout_rich_text, parse_html_color,
+    ActiveEmbeddedMath, CurrentTextFormat, DEFAULT_RICH_TEXT_FONT_SIZE, EMBEDDED_MATH_PAD_X,
+    EMBEDDED_MATH_PAD_Y, EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, HyperlinkDialog,
+    HyperlinkOperation, RichTextEditor, RichTextLayout, RichTextLayoutOptions, RichTextMeasurer,
+    RichTextPosition, RichTextSegmentKind, RunFont, TextFormatAction, layout_rich_text,
+    parse_html_color,
 };
 use crate::session::{
     EditorSession, ParseState, linear_source_for_statement, materialize_worksheet_for_save,
@@ -221,14 +223,15 @@ impl TextShaper for EguiShaper<'_> {
         }
         let z = self.zoom.max(0.25);
         let scaled = (font_size * z).max(1.0);
-        let mut format = TextFormat::simple(FontId::proportional(scaled), Color32::WHITE);
-        format.italics = style.italic;
+        let font_id = FontId::new(scaled, math_font_family(style.bold, style.italic));
+        let mut format = TextFormat::simple(font_id, Color32::WHITE);
+        format.italics = false;
         let mut job = LayoutJob::default();
         job.append(text, 0.0, format);
         let galley = self.painter.layout_job(job);
         let width = (galley.size().x / z).max(0.0);
-        let height = (galley.size().y / z).max(font_size);
-        let baseline = height * 0.8;
+        let height = font_size * crate::export::MATH_FONT_HEIGHT_RATIO;
+        let baseline = (font_size * crate::export::MATH_FONT_ASCENT_RATIO).clamp(0.0, height);
         Metrics::new(Width(width), Height(height), Baseline(baseline))
     }
 }
@@ -247,6 +250,36 @@ impl TextMeasurer for EguiShaper<'_> {
         );
         (self.painter.layout_job(job).size().x / z).max(0.0)
     }
+}
+
+/// Build the 2D typeset layout of an inline evaluation outcome.
+///
+/// Handles 2D matrix results, scientific notation with superscript exponents,
+/// stacked fractions/mixed numbers and bold-italic unit suffixes. When
+/// `unit_slot` is present on an actively edited evaluation, the trailing unit
+/// suffix is stripped because the editable unit slot renders it separately.
+fn display_result_layout(
+    outcome: &crate::domain::EvalOutcome,
+    result_matrix: Option<&FormattedMatrix>,
+    unit_slot: Option<&str>,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> Option<mathcrab_render::LayoutBox> {
+    if outcome.placement() != ResultPlacement::Inline {
+        return None;
+    }
+    if let Some(grid) = result_matrix {
+        return Some(grid.to_layout(style, shaper));
+    }
+    let raw = outcome.sheet_text();
+    let mut text = raw.strip_prefix("= ").unwrap_or(&raw).trim().to_string();
+    if let Some(unit) = unit_slot.map(str::trim).filter(|unit| !unit.is_empty()) {
+        let suffix = format!(" {unit}");
+        if let Some(stripped) = text.strip_suffix(&suffix) {
+            text = stripped.trim_end().to_string();
+        }
+    }
+    Some(formatted_result_layout(&text, style, shaper))
 }
 
 fn is_unit_symbol_in_scope(name: &str, defined: &HashSet<String>) -> bool {
@@ -685,6 +718,24 @@ const TEXT_FONT_REGULAR_FAMILY: &str = "mathcrab-text-regular";
 const TEXT_FONT_BOLD_FAMILY: &str = "mathcrab-text-bold";
 const TEXT_FONT_ITALIC_FAMILY: &str = "mathcrab-text-italic";
 
+/// Serif math font families registered in `install_ui_font` (Mathcad-style
+/// Liberation Serif regular/italic/bold/bold-italic, with sans fallback for
+/// glyphs outside the serif face).
+const MATH_FONT_REGULAR_FAMILY: &str = "mathcrab-math-regular";
+const MATH_FONT_ITALIC_FAMILY: &str = "mathcrab-math-italic";
+const MATH_FONT_BOLD_FAMILY: &str = "mathcrab-math-bold";
+const MATH_FONT_BOLD_ITALIC_FAMILY: &str = "mathcrab-math-bold-italic";
+
+fn math_font_family(bold: bool, italic: bool) -> egui::FontFamily {
+    let name = match (bold, italic) {
+        (true, true) => MATH_FONT_BOLD_ITALIC_FAMILY,
+        (true, false) => MATH_FONT_BOLD_FAMILY,
+        (false, true) => MATH_FONT_ITALIC_FAMILY,
+        (false, false) => MATH_FONT_REGULAR_FAMILY,
+    };
+    egui::FontFamily::Name(name.into())
+}
+
 fn rich_text_font_family(bold: bool, italic: bool) -> egui::FontFamily {
     let name = if bold {
         TEXT_FONT_BOLD_FAMILY
@@ -765,13 +816,97 @@ fn color32_from_html(value: &str) -> Option<Color32> {
     parse_html_color(value).map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a))
 }
 
+/// Visual Mathcad-style color picker popup: a clear "Automatic" / "No
+/// Highlight" action plus a grid of real painted color swatches with hover
+/// names and hex tooltips. Returns `Some(None)` for the clear action,
+/// `Some(Some(hex))` for a chosen swatch, or `None` when nothing was clicked.
+fn color_swatch_picker(
+    ui: &mut egui::Ui,
+    grid_id: &str,
+    swatches: &[ColorSwatch],
+    skip_name: &str,
+    selected_hex: Option<&str>,
+    clear_label: &str,
+    clear_tooltip: &str,
+) -> Option<Option<String>> {
+    let mut choice = None;
+    let palette = Palette::for_theme(ui.visuals().dark_mode);
+    let clear_selected = selected_hex.is_none_or(|hex| hex.trim().is_empty());
+    if ui
+        .selectable_label(clear_selected, clear_label)
+        .on_hover_text(clear_tooltip)
+        .clicked()
+    {
+        choice = Some(None);
+    }
+    let colors: Vec<&ColorSwatch> = swatches
+        .iter()
+        .filter(|swatch| swatch.name != skip_name)
+        .collect();
+    let base_border = if ui.visuals().dark_mode {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 120)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 75)
+    };
+    let mut hovered_name: Option<&'static str> = None;
+    egui::Grid::new(grid_id)
+        .num_columns(5)
+        .spacing(Vec2::new(4.0, 4.0))
+        .show(ui, |ui| {
+            for (index, swatch) in colors.iter().enumerate() {
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+                let fill = color32_from_html(swatch.hex)
+                    .unwrap_or_else(|| Color32::from_rgb(0x80, 0x80, 0x80));
+                let selected = selected_hex.is_some_and(|hex| hex.eq_ignore_ascii_case(swatch.hex));
+                let hovered = response.hovered();
+                if hovered {
+                    hovered_name = Some(swatch.name);
+                }
+                let painter = ui.painter();
+                let swatch_rect = rect.shrink(1.0);
+                painter.rect_filled(swatch_rect, 3.0, fill);
+                let border = if hovered {
+                    Stroke::new(2.0, palette.focus)
+                } else if selected {
+                    Stroke::new(2.0, palette.accent_text)
+                } else {
+                    Stroke::new(1.0, base_border)
+                };
+                painter.rect_stroke(swatch_rect, 3.0, border, StrokeKind::Inside);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, swatch.name)
+                });
+                let response = response.on_hover_text(format!("{} ({})", swatch.name, swatch.hex));
+                if response.clicked() {
+                    choice = Some(Some(swatch.hex.to_string()));
+                }
+                if (index + 1) % 5 == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+    let info = hovered_name.or_else(|| {
+        colors
+            .iter()
+            .find(|swatch| selected_hex.is_some_and(|hex| hex.eq_ignore_ascii_case(swatch.hex)))
+            .map(|swatch| swatch.name)
+    });
+    if let Some(name) = info {
+        ui.label(egui::RichText::new(name).weak().small());
+    } else {
+        ui.label(egui::RichText::new("Choose a color").weak().small());
+    }
+    choice
+}
+
 fn layout_rich_region(
     document: &RichTextDocument,
     outcomes: &std::collections::BTreeMap<u64, Option<crate::domain::EvalOutcome>>,
     wrap_width: f32,
     painter: &egui::Painter,
     zoom: f32,
-    active_embedded: Option<(u64, String)>,
+    active_embedded: Option<(u64, &StructEditor)>,
 ) -> RichTextLayout {
     let mut embedded_results = std::collections::BTreeMap::new();
     for (id, outcome) in outcomes {
@@ -779,6 +914,24 @@ fn layout_rich_region(
             embedded_results.insert(*id, outcome.sheet_text());
         }
     }
+    let active_metrics = active_embedded.map(|(id, editor)| {
+        let shaper = EguiShaper::new(painter, zoom);
+        let style = LayoutStyle::new(TEXT_FONT_SIZE);
+        let eval_text = embedded_eval_text_for_struct(editor, outcomes.get(&id));
+        let (layout_box, _) =
+            editor.to_layout_box_with_eval_and_units(&style, &shaper, eval_text.as_deref(), None);
+        let math_width = layout_box.width().0.max(0.0);
+        let math_height = layout_box.height().0.max(TEXT_FONT_SIZE * 0.8);
+        let math_baseline = layout_box.baseline().0.max(TEXT_FONT_SIZE * 0.8);
+        ActiveEmbeddedMath {
+            id,
+            metrics: EmbeddedMathMetrics {
+                width: EMBEDDED_MATH_PAD_X * 2.0 + math_width,
+                height: (math_height + EMBEDDED_MATH_PAD_Y * 2.0).max(TEXT_FONT_SIZE * 1.2),
+                baseline: math_baseline + EMBEDDED_MATH_PAD_Y,
+            },
+        }
+    });
     let measurer = CanvasRichTextMeasurer { painter, zoom };
     layout_rich_text(
         document,
@@ -787,9 +940,24 @@ fn layout_rich_region(
         &measurer,
         &RichTextLayoutOptions {
             embedded_results,
-            active_embedded,
+            active_embedded: active_metrics,
         },
     )
+}
+
+/// Raw inline evaluation text (without the leading `= `) for an actively
+/// edited embedded math structural editor when its statement is an evaluation.
+fn embedded_eval_text_for_struct(
+    editor: &StructEditor,
+    outcome: Option<&Option<crate::domain::EvalOutcome>>,
+) -> Option<String> {
+    if !matches!(editor.stmt(), MathEditStmt::Evaluate { .. }) {
+        return None;
+    }
+    let outcome = outcome.and_then(|outcome| outcome.as_ref())?;
+    let raw = outcome.sheet_text();
+    let value = raw.strip_prefix("= ").unwrap_or(&raw);
+    (!value.trim().is_empty()).then(|| value.trim().to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -3089,7 +3257,17 @@ impl MathcrabApp {
 
     fn init_struct_editor_for(&mut self, region_id: u64) {
         let mut se = match self.editor.region_parse_state(region_id) {
-            Some(ParseState::Valid(stmt)) => StructEditor::from_statement(stmt),
+            Some(ParseState::Valid(stmt)) => {
+                if matches!(stmt, Statement::Evaluate(_))
+                    && self.editor.region_has_explicit_eval(region_id) == Some(false)
+                {
+                    let source = self.editor.region_source(region_id).unwrap_or_default();
+                    StructEditor::from_source(source)
+                        .unwrap_or_else(|_| StructEditor::from_statement(stmt))
+                } else {
+                    StructEditor::from_statement(stmt)
+                }
+            }
             Some(ParseState::Empty) => StructEditor::new_empty(),
             Some(ParseState::Invalid(_)) => {
                 let source = self
@@ -4798,6 +4976,68 @@ impl MathcrabApp {
         true
     }
 
+    /// Run a state-only rich text edit (caret movement, entering/leaving
+    /// inline math editing) without recording a worksheet undo transaction.
+    fn mutate_active_rich_editor(
+        &mut self,
+        edit: impl FnOnce(&mut RichTextEditor) -> bool,
+    ) -> bool {
+        if !self.active_rich_text_editing() {
+            return false;
+        }
+        let Some(editor) = self.editor.active_rich_text_editor_mut() else {
+            return false;
+        };
+        edit(editor)
+    }
+
+    /// Commit any active inline embedded math edit as a state-only transition
+    /// (mode change without a worksheet undo transaction), refreshing the
+    /// rendered sheet so incomplete placeholder trees remain visible.
+    fn commit_active_embedded_edit(&mut self) -> bool {
+        let Some(region_id) = self.editor.active_region() else {
+            return false;
+        };
+        if !self.editor.region_is_rich_text(region_id) {
+            return false;
+        }
+        let Some(editor) = self.editor.region_rich_text_editor_mut(region_id) else {
+            return false;
+        };
+        let Some(embedded_id) = editor.embedded_edit().map(|edit| edit.id) else {
+            return false;
+        };
+        let before = editor
+            .document()
+            .embedded_math()
+            .find(|item| item.id == embedded_id)
+            .map(|item| item.statement.clone());
+        let committed = editor.commit_embedded_edit();
+        let after = editor
+            .document()
+            .embedded_math()
+            .find(|item| item.id == embedded_id)
+            .map(|item| item.statement.clone());
+        if committed && before != after {
+            self.editor.touch_rich_text_region(region_id);
+            self.document.mark_dirty();
+            self.structure_revision = self.structure_revision.wrapping_add(1);
+        }
+        committed
+    }
+
+    fn apply_embedded_math_edit_action(&mut self, action: MathEditAction) -> bool {
+        self.apply_rich_edit("edit embedded math", |editor| {
+            editor.apply_embedded_math_action(action.clone())
+        })
+    }
+
+    fn apply_embedded_math_edit_text(&mut self, text: &str) -> bool {
+        self.apply_rich_edit("edit embedded math", |editor| {
+            editor.apply_embedded_math_text(text)
+        })
+    }
+
     fn apply_text_format_action(&mut self, action: TextFormatAction) -> bool {
         if !self.active_rich_text_editing() {
             self.status_error =
@@ -4827,7 +5067,7 @@ impl MathcrabApp {
         let id = self.next_region_or_embedded_id();
         self.document.worksheet.reserve_id_through(id);
         self.apply_rich_edit("insert embedded math", move |editor| {
-            editor.insert_embedded_math_with_source(id, Statement::Evaluate(Expr::Number(0.0)), "0")
+            editor.insert_empty_embedded_math(id, Statement::Evaluate(Expr::Number(0.0)))
         })
     }
 
@@ -4840,15 +5080,7 @@ impl MathcrabApp {
         let Some(region_id) = self.editor.active_region() else {
             return false;
         };
-        if self
-            .editor
-            .active_rich_text_editor()
-            .is_some_and(|editor| editor.embedded_edit().is_some())
-        {
-            self.apply_rich_edit("finish embedded math", |editor| {
-                editor.commit_embedded_edit()
-            });
-        }
+        self.commit_active_embedded_edit();
         let dialog = {
             let link_target = self
                 .editor
@@ -5195,6 +5427,8 @@ impl MathcrabApp {
         let mut remove = false;
         let mut cancel = false;
         let mut close = false;
+        let mut field_focused = false;
+        let mut field_submitted = false;
         egui::Window::new("Hyperlink")
             .collapsible(false)
             .resizable(false)
@@ -5212,6 +5446,12 @@ impl MathcrabApp {
                     address.request_focus();
                     state.focus_address = false;
                 }
+                if address.has_focus() {
+                    field_focused = true;
+                }
+                if address.lost_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    field_submitted = true;
+                }
                 if address.changed() {
                     state.dialog.error = None;
                 }
@@ -5223,7 +5463,12 @@ impl MathcrabApp {
                         .hint_text("Text to display")
                         .desired_width(340.0),
                 );
-                let _ = text;
+                if text.has_focus() {
+                    field_focused = true;
+                }
+                if text.lost_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    field_submitted = true;
+                }
                 if let Some(error) = &state.dialog.error {
                     ui.colored_label(egui::Color32::from_rgb(0xb0, 0x1e, 0x1e), error);
                 }
@@ -5243,6 +5488,10 @@ impl MathcrabApp {
                         cancel = true;
                     }
                 });
+                let enter_pressed = ctx.input(|input| input.key_pressed(egui::Key::Enter));
+                if field_submitted || (enter_pressed && field_focused) {
+                    apply = true;
+                }
                 if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
                     close = true;
                 }
@@ -5351,6 +5600,9 @@ impl MathcrabApp {
         self.commit_control_undo();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
+        }
+        if self.active_rich_text_editing() {
+            self.commit_active_embedded_edit();
         }
         self.editor.close_region();
         self.struct_editor = None;
@@ -10155,9 +10407,7 @@ impl MathcrabApp {
                             .active_rich_text_editor()
                             .is_some_and(|editor| editor.embedded_edit().is_some())
                         {
-                            self.apply_rich_edit("paste math", |editor| {
-                                editor.insert_embedded_edit_text(&text)
-                            });
+                            self.apply_embedded_math_edit_text(&text);
                         } else {
                             self.apply_rich_edit("paste", |editor| editor.paste(&text));
                         }
@@ -10176,9 +10426,7 @@ impl MathcrabApp {
                             .active_rich_text_editor()
                             .is_some_and(|editor| editor.embedded_edit().is_some())
                         {
-                            self.apply_rich_edit("edit embedded math", |editor| {
-                                editor.insert_embedded_edit_text(&text)
-                            });
+                            self.apply_embedded_math_edit_text(&text);
                         } else {
                             self.apply_rich_edit("type", |editor| editor.insert_text(&text));
                         }
@@ -10217,9 +10465,7 @@ impl MathcrabApp {
                                         .active_rich_text_editor()
                                         .is_some_and(|editor| editor.embedded_edit().is_some())
                                     {
-                                        self.apply_rich_edit("edit embedded math", |editor| {
-                                            editor.insert_embedded_edit_text(&text)
-                                        });
+                                        self.apply_embedded_math_edit_text(&text);
                                     } else {
                                         self.apply_rich_edit("type", |editor| {
                                             editor.insert_text(&text)
@@ -10676,25 +10922,28 @@ impl MathcrabApp {
                     egui::Key::M if modifiers.shift && !embedded_editing => {
                         self.insert_rich_embedded_math();
                     }
+                    egui::Key::G if embedded_editing => {
+                        self.apply_embedded_math_edit_action(MathEditAction::ToggleGreek);
+                    }
                     egui::Key::Home => {
-                        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
-                            if embedded_editing {
-                                editor.set_embedded_edit_caret(0);
-                            } else {
-                                editor.move_document_start(extend);
-                            }
+                        if embedded_editing {
+                            self.mutate_active_rich_editor(|editor| {
+                                editor.set_embedded_edit_caret(0)
+                            });
+                        } else if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                            editor.move_document_start(extend);
                         }
                         self.history.break_coalescing();
                     }
                     egui::Key::End => {
-                        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
-                            if embedded_editing {
+                        if embedded_editing {
+                            self.mutate_active_rich_editor(|editor| {
                                 let len =
-                                    editor.embedded_edit().map_or(0, |edit| edit.source.len());
-                                editor.set_embedded_edit_caret(len);
-                            } else {
-                                editor.move_document_end(extend);
-                            }
+                                    editor.embedded_edit().map_or(0, |edit| edit.source().len());
+                                editor.set_embedded_edit_caret(len)
+                            });
+                        } else if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                            editor.move_document_end(extend);
                         }
                         self.history.break_coalescing();
                     }
@@ -10708,37 +10957,31 @@ impl MathcrabApp {
             if embedded_editing {
                 match key {
                     egui::Key::Escape | egui::Key::Enter => {
-                        self.apply_rich_edit("finish embedded math", |editor| {
-                            editor.commit_embedded_edit()
-                        });
+                        self.commit_active_embedded_edit();
+                        self.history.break_coalescing();
                     }
                     egui::Key::Tab => {
                         ctx.input_mut(|input| {
                             input.consume_key(modifiers, egui::Key::Tab);
                         });
-                        self.apply_rich_edit("finish embedded math", |editor| {
-                            editor.commit_embedded_edit()
-                        });
+                        self.commit_active_embedded_edit();
+                        self.history.break_coalescing();
                     }
                     egui::Key::ArrowLeft => {
-                        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
-                            editor.move_embedded_edit_left(extend);
-                        }
+                        self.mutate_active_rich_editor(|editor| {
+                            editor.move_embedded_edit_left(extend)
+                        });
                     }
                     egui::Key::ArrowRight => {
-                        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
-                            editor.move_embedded_edit_right(extend);
-                        }
+                        self.mutate_active_rich_editor(|editor| {
+                            editor.move_embedded_edit_right(extend)
+                        });
                     }
                     egui::Key::Backspace => {
-                        self.apply_rich_edit("edit embedded math", |editor| {
-                            editor.backspace_embedded_edit()
-                        });
+                        self.apply_embedded_math_edit_action(MathEditAction::Backspace);
                     }
                     egui::Key::Delete => {
-                        self.apply_rich_edit("edit embedded math", |editor| {
-                            editor.delete_embedded_edit()
-                        });
+                        self.apply_embedded_math_edit_action(MathEditAction::Delete);
                     }
                     _ => {}
                 }
@@ -10746,19 +10989,9 @@ impl MathcrabApp {
             }
             match key {
                 egui::Key::Escape => {
-                    let embedded = self
-                        .editor
-                        .active_rich_text_editor()
-                        .is_some_and(|editor| editor.embedded_edit().is_some());
-                    if embedded {
-                        self.apply_rich_edit("finish embedded math", |editor| {
-                            editor.commit_embedded_edit()
-                        });
-                    } else {
-                        let region = self.editor.active_region();
-                        self.finish_editing();
-                        self.pending_region_focus = region;
-                    }
+                    let region = self.editor.active_region();
+                    self.finish_editing();
+                    self.pending_region_focus = region;
                 }
                 egui::Key::ArrowLeft => {
                     if let Some(editor) = self.editor.active_rich_text_editor_mut() {
@@ -11897,12 +12130,231 @@ impl MathcrabApp {
             .map(|(id, _)| id)
     }
 
+    /// Hit-test a rich text region directly (used when entering edit mode on a
+    /// double-click, before active geometry has been cached).
+    fn rich_region_hit_at(
+        &self,
+        region_id: u64,
+        doc_point: Point,
+        painter: &egui::Painter,
+    ) -> Option<(Option<u64>, Option<RichTextPosition>)> {
+        let region = self.sheet.regions.iter().find(|r| r.id == region_id)?;
+        let RegionDisplayKind::RichText {
+            document, outcomes, ..
+        } = &region.kind
+        else {
+            return None;
+        };
+        let page_origin = self.sheet.page_origin(region.page);
+        let content_origin = Point {
+            x: page_origin.x + region.pos.x + REGION_PADDING,
+            y: page_origin.y + region.pos.y + REGION_PADDING,
+        };
+        let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
+        let active_embedded = (self.editor.active_region() == Some(region_id))
+            .then(|| {
+                self.editor
+                    .active_rich_text_editor()
+                    .and_then(|editor| editor.embedded_edit().map(|edit| (edit.id, &edit.editor)))
+            })
+            .flatten();
+        let layout = layout_rich_region(
+            document,
+            outcomes,
+            wrap_width,
+            painter,
+            self.model.view.zoom(),
+            active_embedded,
+        );
+        let local = Point {
+            x: doc_point.x - content_origin.x,
+            y: doc_point.y - content_origin.y,
+        };
+        if let Some((id, _)) = layout.embedded_math_rect_at(local) {
+            return Some((Some(id), None));
+        }
+        Some((None, Some(layout.hit_test(document, local))))
+    }
+
+    /// Place the live structural caret at a clicked point inside the active
+    /// inline embedded math box.
+    fn place_embedded_math_cursor_at(
+        &mut self,
+        id: u64,
+        doc_point: Point,
+        painter: &egui::Painter,
+        shaper: &EguiShaper<'_>,
+    ) -> bool {
+        let Some(region_id) = self.editor.active_region() else {
+            return false;
+        };
+        let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id) else {
+            return false;
+        };
+        let RegionDisplayKind::RichText {
+            document, outcomes, ..
+        } = &region.kind
+        else {
+            return false;
+        };
+        let page_origin = self.sheet.page_origin(region.page);
+        let content_origin = Point {
+            x: page_origin.x + region.pos.x + REGION_PADDING,
+            y: page_origin.y + region.pos.y + REGION_PADDING,
+        };
+        let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
+        let layout = {
+            let active_embedded = self
+                .editor
+                .active_rich_text_editor()
+                .and_then(|editor| editor.embedded_edit().map(|edit| (edit.id, &edit.editor)));
+            layout_rich_region(
+                document,
+                outcomes,
+                wrap_width,
+                painter,
+                self.model.view.zoom(),
+                active_embedded,
+            )
+        };
+        let mut math_origin = None;
+        for line in &layout.lines {
+            for segment in &line.segments {
+                if let RichTextSegmentKind::EmbeddedMath {
+                    id: seg_id,
+                    metrics,
+                    ..
+                } = &segment.kind
+                    && *seg_id == id
+                {
+                    math_origin = Some(Point {
+                        x: content_origin.x + segment.x + EMBEDDED_MATH_PAD_X,
+                        y: content_origin.y + line.baseline - metrics.baseline
+                            + EMBEDDED_MATH_PAD_Y,
+                    });
+                }
+            }
+        }
+        let Some(math_origin) = math_origin else {
+            return false;
+        };
+        let local_math_point = Point {
+            x: doc_point.x - math_origin.x,
+            y: doc_point.y - math_origin.y,
+        };
+        let eval_text = self
+            .editor
+            .active_rich_text_editor()
+            .and_then(|editor| {
+                editor
+                    .embedded_edit()
+                    .map(|edit| embedded_eval_text_for_struct(&edit.editor, outcomes.get(&id)))
+            })
+            .flatten();
+        let defined_names = self.defined_names_up_to(region_id);
+        let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
+        let style = LayoutStyle::new(TEXT_FONT_SIZE);
+        let slot_map = {
+            let Some(editor) = self.editor.active_rich_text_editor() else {
+                return false;
+            };
+            let Some(edit) = editor.embedded_edit() else {
+                return false;
+            };
+            let (_, slot_map) = edit.editor.to_layout_box_with_eval_and_units(
+                &style,
+                shaper,
+                eval_text.as_deref(),
+                Some(&unit_pred),
+            );
+            slot_map
+        };
+        let Some(editor) = self.editor.active_rich_text_editor_mut() else {
+            return false;
+        };
+        editor.place_embedded_cursor_at_point(local_math_point, &slot_map, shaper)
+    }
+
+    /// Double-click entry into a text, rich-text, or table region: open the
+    /// editor and immediately place the caret at the clicked character (or
+    /// inside an embedded math box) instead of at the start of the region.
+    fn enter_region_from_double_click(
+        &mut self,
+        region_id: u64,
+        doc_point: Point,
+        painter: &egui::Painter,
+        shaper: &EguiShaper<'_>,
+    ) -> bool {
+        let is_table = self
+            .document
+            .worksheet
+            .region(region_id)
+            .is_some_and(|region| matches!(region.kind, RegionKind::Table(_)));
+        if is_table {
+            return self.open_table_editor(region_id);
+        }
+        if !self.start_editing_region(region_id) {
+            return false;
+        }
+        if self.editor.active_region() != Some(region_id) {
+            return true;
+        }
+        if self.active_rich_text_editing() {
+            if let Some((Some(embedded_id), _)) =
+                self.rich_region_hit_at(region_id, doc_point, painter)
+            {
+                let entered = self
+                    .editor
+                    .active_rich_text_editor_mut()
+                    .is_some_and(|editor| {
+                        editor.enter_embedded_math_edit_from_statement(embedded_id, false)
+                    });
+                if entered {
+                    self.place_embedded_math_cursor_at(embedded_id, doc_point, painter, shaper);
+                }
+            } else if let Some((None, Some(rich_pos))) =
+                self.rich_region_hit_at(region_id, doc_point, painter)
+                && let Some(editor) = self.editor.active_rich_text_editor_mut()
+            {
+                editor.set_caret(rich_pos);
+            }
+        } else if self.editor.region_is_text(region_id)
+            && let Some(region) = self
+                .sheet
+                .regions
+                .iter()
+                .find(|region| region.id == region_id)
+            && let RegionDisplayKind::Text { text, .. } = &region.kind
+        {
+            let page_origin = self.sheet.page_origin(region.page);
+            let content_origin = Point {
+                x: page_origin.x + region.pos.x + REGION_PADDING,
+                y: page_origin.y + region.pos.y + REGION_PADDING,
+            };
+            let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
+            let geometry = TextGeometry::new_with_measurer(
+                text,
+                wrap_width,
+                TEXT_FONT_SIZE,
+                TEXT_LINE_HEIGHT,
+                shaper,
+            );
+            let local = Point {
+                x: doc_point.x - content_origin.x,
+                y: doc_point.y - content_origin.y,
+            };
+            let offset = geometry.hit_test(text, local);
+            self.editor.set_caret(offset);
+        }
+        true
+    }
+
     fn paint_find_highlights(
         &self,
         painter: &egui::Painter,
         region: &RegionDisplay,
         canvas_min: Pos2,
-        palette: Palette,
+        _palette: Palette,
         shaper: &EguiShaper<'_>,
     ) {
         if !self.find_open || self.find_state.matches.is_empty() {
@@ -11923,11 +12375,26 @@ impl MathcrabApp {
             if !is_current && !highlight_all {
                 continue;
             }
-            let color = if is_current {
-                Color32::from_rgba_unmultiplied(242, 107, 29, 150)
+            let (fill, border, border_width) = if is_current {
+                (
+                    Color32::from_rgba_unmultiplied(255, 110, 0, 130),
+                    Color32::from_rgb(0xa8, 0x24, 0x00),
+                    2.5,
+                )
             } else {
-                Color32::from_rgba_unmultiplied(255, 220, 40, 120)
+                (
+                    Color32::from_rgba_unmultiplied(255, 210, 30, 85),
+                    Color32::from_rgb(0x9a, 0x6b, 0x00),
+                    1.5,
+                )
             };
+            let active_embedded = (self.editor.active_region() == Some(region.id))
+                .then(|| {
+                    self.editor.active_rich_text_editor().and_then(|editor| {
+                        editor.embedded_edit().map(|edit| (edit.id, &edit.editor))
+                    })
+                })
+                .flatten();
             let rects: Vec<DocRect> = match (&region.kind, matched.location) {
                 (RegionDisplayKind::Text { text, .. }, MatchLocation::Text { start, end, .. }) => {
                     let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
@@ -11953,12 +12420,6 @@ impl MathcrabApp {
                     },
                 ) => {
                     let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
-                    let active_embedded =
-                        self.editor.active_rich_text_editor().and_then(|editor| {
-                            editor
-                                .embedded_edit()
-                                .map(|edit| (edit.id, edit.source.clone()))
-                        });
                     let layout = layout_rich_region(
                         document,
                         outcomes,
@@ -11980,12 +12441,6 @@ impl MathcrabApp {
                     MatchLocation::EmbeddedMath { id, .. },
                 ) => {
                     let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
-                    let active_embedded =
-                        self.editor.active_rich_text_editor().and_then(|editor| {
-                            editor
-                                .embedded_edit()
-                                .map(|edit| (edit.id, edit.source.clone()))
-                        });
                     let layout = layout_rich_region(
                         document,
                         outcomes,
@@ -12030,15 +12485,13 @@ impl MathcrabApp {
                 let screen =
                     local_rect_to_screen(&self.model.view, rect, content_origin, canvas_min);
                 let expanded = screen.expand(1.0);
-                painter.rect_filled(expanded, 1.0, color);
-                if is_current {
-                    painter.rect_stroke(
-                        expanded,
-                        1.0,
-                        Stroke::new(1.5, palette.selection_border),
-                        StrokeKind::Inside,
-                    );
-                }
+                painter.rect_filled(expanded, 1.5, fill);
+                painter.rect_stroke(
+                    expanded,
+                    1.5,
+                    Stroke::new(border_width, border),
+                    StrokeKind::Inside,
+                );
             }
         }
     }
@@ -12226,11 +12679,10 @@ impl MathcrabApp {
                 y: page_origin.y + region.pos.y + REGION_PADDING,
             };
             let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
-            let active_embedded = self.editor.active_rich_text_editor().and_then(|editor| {
-                editor
-                    .embedded_edit()
-                    .map(|edit| (edit.id, edit.source.clone()))
-            });
+            let active_embedded = self
+                .editor
+                .active_rich_text_editor()
+                .and_then(|editor| editor.embedded_edit().map(|edit| (edit.id, &edit.editor)));
             let layout = layout_rich_region(
                 document,
                 outcomes,
@@ -12331,10 +12783,8 @@ impl MathcrabApp {
                 && let Some(rich_pos) = self.pointer_rich_position_at(doc_point)
                 && let Some(region_id) = self.editor.active_region()
             {
+                self.commit_active_embedded_edit();
                 if let Some(editor) = self.editor.active_rich_text_editor_mut() {
-                    if editor.embedded_edit().is_some() {
-                        editor.commit_embedded_edit();
-                    }
                     editor.set_caret(rich_pos);
                 }
                 self.rich_drag_anchor = Some((region_id, rich_pos));
@@ -13163,38 +13613,40 @@ impl MathcrabApp {
                                     self.editor.active_rich_text_editor().is_some_and(|editor| {
                                         editor.active_embedded_math_id() == Some(embedded_id)
                                     });
-                                if !already_editing {
-                                    let source =
-                                        self.editor.active_rich_text_editor().and_then(|editor| {
-                                            editor
-                                                .document()
-                                                .embedded_math()
-                                                .find(|item| item.id == embedded_id)
-                                                .map(|item| {
-                                                    linear_source_for_statement(item.statement)
-                                                })
-                                        });
-                                    if let Some(source) = source {
-                                        self.apply_rich_edit("edit embedded math", |editor| {
-                                            if editor.embedded_edit().is_some() {
-                                                editor.commit_embedded_edit();
-                                            }
-                                            editor.enter_embedded_math_edit(
+                                if already_editing {
+                                    self.place_embedded_math_cursor_at(
+                                        embedded_id,
+                                        doc_point,
+                                        &shaper_painter,
+                                        &shaper,
+                                    );
+                                } else {
+                                    self.commit_active_embedded_edit();
+                                    let entered = self
+                                        .editor
+                                        .active_rich_text_editor_mut()
+                                        .is_some_and(|editor| {
+                                            editor.enter_embedded_math_edit_from_statement(
                                                 embedded_id,
-                                                &source,
-                                                true,
+                                                false,
                                             )
                                         });
+                                    if entered {
+                                        self.place_embedded_math_cursor_at(
+                                            embedded_id,
+                                            doc_point,
+                                            &shaper_painter,
+                                            &shaper,
+                                        );
                                     }
                                 }
+                                self.history.break_coalescing();
                             } else if let Some(rich_pos) = self.pointer_rich_position_at(doc_point)
                             {
                                 let double_clicked = response.double_clicked();
                                 let shift = ui.input(|input| input.modifiers.shift);
+                                self.commit_active_embedded_edit();
                                 if let Some(editor) = self.editor.active_rich_text_editor_mut() {
-                                    if editor.embedded_edit().is_some() {
-                                        editor.commit_embedded_edit();
-                                    }
                                     if double_clicked {
                                         editor.select_word_at(rich_pos);
                                     } else if shift {
@@ -13231,15 +13683,12 @@ impl MathcrabApp {
                                 self.current_page = region.page;
                             }
                             if response.double_clicked() {
-                                let is_table =
-                                    self.document.worksheet.region(id).is_some_and(|region| {
-                                        matches!(region.kind, RegionKind::Table(_))
-                                    });
-                                if is_table {
-                                    let _ = self.open_table_editor(id);
-                                } else {
-                                    self.start_editing_region(id);
-                                }
+                                self.enter_region_from_double_click(
+                                    id,
+                                    doc_point,
+                                    &shaper_painter,
+                                    &shaper,
+                                );
                             }
                         } else {
                             self.model.clear_selection();
@@ -13260,15 +13709,12 @@ impl MathcrabApp {
                             self.current_page = region.page;
                         }
                         if response.double_clicked() {
-                            let is_table =
-                                self.document.worksheet.region(id).is_some_and(|region| {
-                                    matches!(region.kind, RegionKind::Table(_))
-                                });
-                            if is_table {
-                                let _ = self.open_table_editor(id);
-                            } else {
-                                self.start_editing_region(id);
-                            }
+                            self.enter_region_from_double_click(
+                                id,
+                                doc_point,
+                                &shaper_painter,
+                                &shaper,
+                            );
                         }
                     } else {
                         if !ctrl {
@@ -13696,13 +14142,6 @@ impl MathcrabApp {
                 let clip = screen.intersect(canvas_rect);
                 if clip.is_positive() {
                     let region_painter = painter.with_clip_rect(clip);
-                    self.paint_find_highlights(
-                        &region_painter,
-                        region,
-                        canvas_min,
-                        palette,
-                        &paint_shaper,
-                    );
                     let region_hover = plot_hover_now
                         .as_ref()
                         .filter(|(id, _)| *id == region.id)
@@ -13716,6 +14155,13 @@ impl MathcrabApp {
                         disabled,
                         region_hover,
                         selected,
+                    );
+                    self.paint_find_highlights(
+                        &region_painter,
+                        region,
+                        canvas_min,
+                        palette,
+                        &paint_shaper,
                     );
                 }
 
@@ -14050,68 +14496,138 @@ impl MathcrabApp {
             && *active_id == region.id
             && self.editor.active_region() == Some(region.id)
         {
-            let (eval_text, embedded) = match &region.kind {
+            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
+            let (eval_layout, eval_text, result_included) = match &region.kind {
                 RegionDisplayKind::Math {
                     outcome,
                     result_matrix,
                     ..
                 } => {
-                    let active_matrix = result_matrix.is_some()
-                        && matches!(se.stmt(), MathEditStmt::Evaluate { .. });
-                    if active_matrix {
-                        (None, false)
-                    } else {
+                    let is_evaluate = matches!(se.stmt(), MathEditStmt::Evaluate { .. });
+                    let is_symbolic = matches!(se.stmt(), MathEditStmt::SymbolicEval { .. });
+                    if is_evaluate {
+                        if result_matrix.is_some() {
+                            // Prime hides a matrix result while its region is
+                            // being edited; the expression keeps its spacing.
+                            (None, None, false)
+                        } else if let Some(outcome) = outcome.as_ref() {
+                            let unit_slot = se.unit_slot_source();
+                            let layout = display_result_layout(
+                                outcome,
+                                None,
+                                unit_slot.as_deref(),
+                                &style,
+                                shaper,
+                            );
+                            let included = layout.is_some();
+                            (layout, None, included)
+                        } else {
+                            (None, None, false)
+                        }
+                    } else if is_symbolic {
                         let text = self.active_eval_embedded_text(region.id, outcome.as_ref());
-                        let embedded = text.is_some();
-                        (text, embedded)
+                        let included = text.is_some();
+                        (None, text, included)
+                    } else {
+                        (None, None, false)
                     }
                 }
                 RegionDisplayKind::Text { .. }
                 | RegionDisplayKind::RichText { .. }
-                | RegionDisplayKind::Plot { .. } => (None, false),
+                | RegionDisplayKind::Plot { .. } => (None, None, false),
             };
-            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
-            let (layout_box, slot_map) = se.to_layout_box_with_eval_and_units(
+            let (layout_box, slot_map) = se.to_layout_box_with_eval_layout_and_units(
                 &style,
                 shaper,
+                eval_layout.as_ref(),
                 eval_text.as_deref(),
                 Some(&unit_pred),
             );
-            return Some((layout_box, Some(slot_map), embedded));
+            return Some((layout_box, Some(slot_map), result_included));
         }
-        if let RegionDisplayKind::Math {
-            result_embedded: true,
+        let RegionDisplayKind::Math {
+            source,
+            outcome,
+            result_matrix,
             ..
         } = &region.kind
+        else {
+            return None;
+        };
+        let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
+        let synthetic_source = self
+            .editor
+            .region_source_is_synthetic(region.id)
+            .unwrap_or(true);
+        if !synthetic_source && let Ok(se) = StructEditor::from_source(source) {
+            let mut eval_layout: Option<mathcrab_render::LayoutBox> = None;
+            let mut eval_text: Option<String> = None;
+            let mut included = false;
+            if matches!(se.stmt(), MathEditStmt::Evaluate { .. }) {
+                if let Some(outcome) = outcome.as_ref()
+                    && let Some(layout) =
+                        display_result_layout(outcome, result_matrix.as_ref(), None, &style, shaper)
+                {
+                    eval_layout = Some(layout);
+                    included = true;
+                }
+            } else if matches!(se.stmt(), MathEditStmt::SymbolicEval { .. })
+                && let Some(outcome) = outcome.as_ref()
+                && outcome.placement() == ResultPlacement::Inline
+            {
+                let raw = outcome.sheet_text();
+                let text = raw.strip_prefix("= ").unwrap_or(&raw).trim().to_string();
+                if !text.is_empty() {
+                    eval_text = Some(text);
+                    included = true;
+                }
+            }
+            let (layout_box, _) = se.to_layout_box_with_eval_layout_and_units(
+                &style,
+                shaper,
+                eval_layout.as_ref(),
+                eval_text.as_deref(),
+                Some(&unit_pred),
+            );
+            return Some((layout_box, None, included));
+        }
+        if synthetic_source
+            && matches!(
+                &region.kind,
+                RegionDisplayKind::Math {
+                    result_embedded: true,
+                    ..
+                }
+            )
         {
             return None;
         }
         if let Some(ParseState::Invalid(_)) = self.editor.region_parse_state(region.id)
-            && let RegionDisplayKind::Math { source, .. } = &region.kind
             && let Some(se) = StructEditor::from_incomplete_source(source)
         {
-            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
-            let (layout_box, _) =
-                se.to_layout_box_with_eval_and_units(&style, shaper, None, Some(&unit_pred));
+            let (layout_box, _) = se.to_layout_box_with_eval_layout_and_units(
+                &style,
+                shaper,
+                None,
+                None,
+                Some(&unit_pred),
+            );
             return Some((layout_box, None, false));
         }
         let stmt = match self.editor.region_parse_state(region.id) {
             Some(ParseState::Valid(stmt)) => Some(stmt),
             Some(ParseState::Empty) => None,
             Some(ParseState::Invalid(_)) => {
-                let source = self.editor.region_source(region.id).unwrap_or_default();
                 if let Some(se) = StructEditor::from_incomplete_source(source) {
-                    let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
-                    let (layout_box, _) = se.to_layout_box_with_eval_and_units(
+                    let (layout_box, _) = se.to_layout_box_with_eval_layout_and_units(
                         &style,
                         shaper,
+                        None,
                         None,
                         Some(&unit_pred),
                     );
                     return Some((layout_box, None, false));
                 }
-                // Genuinely malformed syntax keeps using the committed stale
-                // layout from the domain display (with its inline diagnostic).
                 None
             }
             None => self
@@ -14124,10 +14640,9 @@ impl MathcrabApp {
                     _ => None,
                 }),
         }?;
-        let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
         let opts = LayoutOptions::with_unit_predicate(&unit_pred);
-        let layout_box = layout_statement_with_options(stmt, &style, shaper, opts);
-        Some((layout_box, None, false))
+        let base_layout = layout_statement_with_options(stmt, &style, shaper, opts);
+        Some((base_layout, None, false))
     }
 
     fn inline_result_text(&self, region_id: u64, outcome: &crate::domain::EvalOutcome) -> String {
@@ -14294,22 +14809,6 @@ impl MathcrabApp {
                         } else {
                             None
                         };
-                        let embedded_eval_text = if eval_embedded {
-                            self.active_eval_embedded_text(region.id, outcome.as_ref())
-                        } else {
-                            None
-                        };
-                        let embedded_eval_color = outcome.as_ref().map_or(palette.result, |out| {
-                            if out.is_error() || out.stale_was_error() {
-                                palette.error
-                            } else if out.is_pending() {
-                                palette.pending
-                            } else if out.is_stale() {
-                                palette.stale
-                            } else {
-                                palette.result
-                            }
-                        });
                         paint_draw_ops(
                             painter,
                             canvas_min,
@@ -14319,9 +14818,7 @@ impl MathcrabApp {
                             DrawOpPaintStyle {
                                 override_color,
                                 is_unit: &unit_pred,
-                                embedded_eval: embedded_eval_text
-                                    .as_deref()
-                                    .map(|text| (text, embedded_eval_color)),
+                                embedded_eval: None,
                             },
                         );
                         (
@@ -14503,59 +15000,38 @@ impl MathcrabApp {
                     };
                     match outcome.placement() {
                         ResultPlacement::Inline => {
-                            if !eval_embedded && !*result_embedded {
-                                if let Some(grid) = result_matrix {
-                                    let grid_style = LayoutStyle::new(MATH_FONT_SIZE);
-                                    let grid_layout = grid.to_layout(&grid_style, shaper);
-                                    let combined =
-                                        layout_equals_result(grid_layout, &grid_style, shaper);
-                                    let origin = Point {
-                                        x: content_origin.x + expr_width + RESULT_GAP,
-                                        y: content_origin.y + expr_baseline - combined.baseline().0,
-                                    };
-                                    let ops = layout_to_draw_ops(&combined, origin);
-                                    paint_draw_ops(
-                                        painter,
-                                        canvas_min,
-                                        &self.model.view,
-                                        &ops,
-                                        palette,
-                                        DrawOpPaintStyle {
-                                            override_color: Some(color),
-                                            is_unit: &unit_pred,
-                                            embedded_eval: None,
+                            if !eval_embedded
+                                && !*result_embedded
+                                && let Some(result_layout) = display_result_layout(
+                                    outcome,
+                                    result_matrix.as_ref(),
+                                    None,
+                                    &style,
+                                    shaper,
+                                )
+                            {
+                                let combined = layout_equals_result(result_layout, &style, shaper);
+                                let origin = Point {
+                                    x: content_origin.x + expr_width + RESULT_GAP,
+                                    y: content_origin.y + expr_baseline - combined.baseline().0,
+                                };
+                                let ops = layout_to_draw_ops(&combined, origin);
+                                paint_draw_ops(
+                                    painter,
+                                    canvas_min,
+                                    &self.model.view,
+                                    &ops,
+                                    palette,
+                                    DrawOpPaintStyle {
+                                        override_color: if disabled {
+                                            Some(palette.disabled_ink)
+                                        } else {
+                                            None
                                         },
-                                    );
-                                } else {
-                                    let result_text = self.inline_result_text(region.id, outcome);
-                                    let run = DrawOp::TextRun {
-                                        origin: Point {
-                                            x: content_origin.x + expr_width + RESULT_GAP,
-                                            y: content_origin.y + expr_baseline
-                                                - MATH_FONT_SIZE * 0.8,
-                                        },
-                                        baseline: content_origin.y + expr_baseline,
-                                        text: result_text,
-                                        font_size: MATH_FONT_SIZE,
-                                        italic: false,
-                                        bold: false,
-                                        muted: false,
-                                        rotation_deg: 0.0,
-                                        source: None,
-                                    };
-                                    paint_draw_ops(
-                                        painter,
-                                        canvas_min,
-                                        &self.model.view,
-                                        &[run],
-                                        palette,
-                                        DrawOpPaintStyle {
-                                            override_color: Some(color),
-                                            is_unit: &unit_pred,
-                                            embedded_eval: None,
-                                        },
-                                    );
-                                }
+                                        is_unit: &unit_pred,
+                                        embedded_eval: None,
+                                    },
+                                );
                             }
                         }
                         ResultPlacement::Below => {
@@ -14577,31 +15053,30 @@ impl MathcrabApp {
                 };
                 let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
                 let active_editing = *editing && self.editor.active_region() == Some(region.id);
-                let embedded_state = if active_editing {
-                    self.editor.active_rich_text_editor().and_then(|editor| {
-                        editor.embedded_edit().map(|edit| {
-                            (
-                                edit.id,
-                                edit.source.clone(),
-                                edit.selection,
-                                edit.parse_error.clone(),
-                            )
-                        })
-                    })
+                let active_embedded_id = if active_editing {
+                    self.editor
+                        .active_rich_text_editor()
+                        .and_then(|editor| editor.embedded_edit().map(|edit| edit.id))
                 } else {
                     None
                 };
-                let active_embedded = embedded_state
-                    .as_ref()
-                    .map(|(id, source, ..)| (*id, source.clone()));
-                let layout = layout_rich_region(
-                    document,
-                    outcomes,
-                    wrap_width,
-                    painter,
-                    zoom,
-                    active_embedded,
-                );
+                let layout = {
+                    let active_embedded = if active_editing {
+                        self.editor.active_rich_text_editor().and_then(|editor| {
+                            editor.embedded_edit().map(|edit| (edit.id, &edit.editor))
+                        })
+                    } else {
+                        None
+                    };
+                    layout_rich_region(
+                        document,
+                        outcomes,
+                        wrap_width,
+                        painter,
+                        zoom,
+                        active_embedded,
+                    )
+                };
                 let selection = active_editing
                     .then(|| {
                         self.editor
@@ -14624,7 +15099,6 @@ impl MathcrabApp {
                     }
                 }
                 let link_color = Color32::from_rgb(0x05, 0x63, 0xC1);
-                let measurer = CanvasRichTextMeasurer { painter, zoom };
                 let defined_names = self.defined_names_up_to(region.id);
                 let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
                 for line in &layout.lines {
@@ -14769,27 +15243,22 @@ impl MathcrabApp {
                                 );
                                 let box_screen =
                                     doc_rect_to_screen(&self.model.view, box_rect, canvas_min);
+                                let is_active_embedded = active_embedded_id == Some(*id);
                                 painter.rect_filled(
                                     box_screen,
                                     2.0,
-                                    Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 12),
+                                    if is_active_embedded {
+                                        Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 18)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 12)
+                                    },
                                 );
                                 painter.rect_stroke(
                                     box_screen,
                                     2.0,
                                     Stroke::new(
-                                        if embedded_state
-                                            .as_ref()
-                                            .is_some_and(|(eid, ..)| eid == id)
-                                        {
-                                            1.5
-                                        } else {
-                                            0.75
-                                        },
-                                        if embedded_state
-                                            .as_ref()
-                                            .is_some_and(|(eid, ..)| eid == id)
-                                        {
+                                        if is_active_embedded { 1.5 } else { 0.75 },
+                                        if is_active_embedded {
                                             palette.active_math_border
                                         } else {
                                             Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 90)
@@ -14797,118 +15266,105 @@ impl MathcrabApp {
                                     ),
                                     StrokeKind::Inside,
                                 );
-                                let active_source =
-                                    embedded_state.as_ref().filter(|(eid, ..)| eid == id);
-                                if let Some((_, source, edit_selection, parse_error)) =
-                                    active_source
-                                {
-                                    let source_x_doc = x_doc + EMBEDDED_MATH_PAD_X;
-                                    let source_screen = doc_point_to_screen(
-                                        &self.model.view,
-                                        Point {
-                                            x: source_x_doc,
-                                            y: baseline_doc,
-                                        },
-                                        canvas_min,
+                                let active_edit = if is_active_embedded {
+                                    self.editor
+                                        .active_rich_text_editor()
+                                        .and_then(|editor| editor.embedded_edit())
+                                } else {
+                                    None
+                                };
+                                if let Some(edit) = active_edit {
+                                    let style = LayoutStyle::new(TEXT_FONT_SIZE);
+                                    let eval_text = embedded_eval_text_for_struct(
+                                        &edit.editor,
+                                        outcomes.get(id),
                                     );
-                                    let source_width = measurer.measure_text(
-                                        source,
-                                        &RunFont {
-                                            family: None,
-                                            size_pt: TEXT_FONT_SIZE,
-                                            bold: false,
-                                            italic: false,
-                                        },
-                                    );
-                                    painter.text(
-                                        Pos2::new(
-                                            source_screen.x,
-                                            source_screen.y - TEXT_FONT_SIZE * 0.8 * zoom,
-                                        ),
-                                        egui::Align2::LEFT_TOP,
-                                        source,
-                                        FontId::new(
-                                            (TEXT_FONT_SIZE * zoom).max(1.0),
-                                            rich_text_font_family(false, false),
-                                        ),
-                                        palette.active_math_border,
-                                    );
-                                    if let Some(result) = result_text {
-                                        let result_rect = doc_rect_to_screen(
+                                    let (layout_box, slot_map) =
+                                        edit.editor.to_layout_box_with_eval_and_units(
+                                            &style,
+                                            shaper,
+                                            eval_text.as_deref(),
+                                            Some(&unit_pred),
+                                        );
+                                    let math_origin = Point {
+                                        x: x_doc + EMBEDDED_MATH_PAD_X,
+                                        y: content_origin.y + segment.baseline - metrics.baseline
+                                            + EMBEDDED_MATH_PAD_Y,
+                                    };
+                                    let selection_rect = if edit.select_all() {
+                                        Some(
+                                            slot_map
+                                                .rect_for(&edit.editor.selected_path())
+                                                .unwrap_or(DocRect::new(
+                                                    0.0,
+                                                    0.0,
+                                                    layout_box.width().0.max(1.0),
+                                                    layout_box.height().0.max(1.0),
+                                                )),
+                                        )
+                                    } else if edit.editor.cursor().selection_depth > 0 {
+                                        slot_map.rect_for(&edit.editor.selected_path())
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(sel_rect) = selection_rect {
+                                        let screen = local_rect_to_screen(
                                             &self.model.view,
-                                            DocRect::new(
-                                                source_x_doc
-                                                    + source_width
-                                                    + EMBEDDED_MATH_RESULT_GAP,
-                                                baseline_doc - TEXT_FONT_SIZE * 0.95,
-                                                segment.width,
-                                                TEXT_FONT_SIZE * 1.25,
-                                            ),
+                                            sel_rect,
+                                            math_origin,
                                             canvas_min,
                                         );
-                                        let result_color = match outcomes.get(id) {
-                                            Some(Some(outcome)) if outcome.is_error() => {
-                                                palette.error
-                                            }
-                                            _ => palette.result,
-                                        };
-                                        painter.text(
-                                            Pos2::new(
-                                                result_rect.min.x,
-                                                result_rect.min.y + TEXT_FONT_SIZE * 0.15 * zoom,
-                                            ),
-                                            egui::Align2::LEFT_TOP,
-                                            result,
-                                            FontId::new(
-                                                (TEXT_FONT_SIZE * zoom).max(1.0),
-                                                rich_text_font_family(false, false),
-                                            ),
-                                            result_color,
+                                        painter.rect_filled(
+                                            screen,
+                                            2.0,
+                                            palette.struct_selection_fill,
                                         );
                                     }
-                                    let clamped = edit_selection.clamped(source);
-                                    let prefix = &source[..clamped.focus.min(source.len())];
-                                    let caret_dx = measurer.measure_text(
-                                        prefix,
-                                        &RunFont {
-                                            family: None,
-                                            size_pt: TEXT_FONT_SIZE,
-                                            bold: false,
-                                            italic: false,
+                                    let result_color = match outcomes.get(id) {
+                                        Some(Some(outcome)) if outcome.is_error() => palette.error,
+                                        Some(Some(outcome)) if outcome.is_stale() => palette.stale,
+                                        _ => palette.result,
+                                    };
+                                    let ops = layout_to_draw_ops(&layout_box, math_origin);
+                                    paint_draw_ops(
+                                        painter,
+                                        canvas_min,
+                                        &self.model.view,
+                                        &ops,
+                                        palette,
+                                        DrawOpPaintStyle {
+                                            override_color: None,
+                                            is_unit: &unit_pred,
+                                            embedded_eval: eval_text
+                                                .as_deref()
+                                                .map(|text| (text, result_color)),
                                         },
                                     );
-                                    let caret_x = source_screen.x + caret_dx * zoom;
-                                    painter.line_segment(
-                                        [
-                                            Pos2::new(
-                                                caret_x,
-                                                baseline_screen - TEXT_FONT_SIZE * 0.85 * zoom,
-                                            ),
-                                            Pos2::new(
-                                                caret_x,
-                                                baseline_screen + TEXT_FONT_SIZE * 0.2 * zoom,
-                                            ),
-                                        ],
-                                        Stroke::new((1.5 * zoom).max(1.0), palette.caret),
-                                    );
-                                    if let Some(error) = parse_error {
-                                        let error_screen = doc_point_to_screen(
+                                    if let Some(caret) =
+                                        edit.editor.caret_rect(&slot_map, shaper, 1.5)
+                                    {
+                                        let caret_top = doc_point_to_screen(
                                             &self.model.view,
                                             Point {
-                                                x: x_doc,
-                                                y: baseline_doc + metrics.height * 0.55,
+                                                x: math_origin.x + caret.x,
+                                                y: math_origin.y + caret.y,
                                             },
                                             canvas_min,
                                         );
-                                        painter.text(
-                                            error_screen,
-                                            egui::Align2::LEFT_TOP,
-                                            error,
-                                            FontId::new(
-                                                (9.0 * zoom).max(1.0),
-                                                rich_text_font_family(false, false),
+                                        let caret_bottom = doc_point_to_screen(
+                                            &self.model.view,
+                                            Point {
+                                                x: math_origin.x + caret.x,
+                                                y: math_origin.y + caret.bottom(),
+                                            },
+                                            canvas_min,
+                                        );
+                                        painter.line_segment(
+                                            [caret_top, caret_bottom],
+                                            Stroke::new(
+                                                (1.5 * zoom).max(1.0),
+                                                palette.active_math_border,
                                             ),
-                                            palette.error,
                                         );
                                     }
                                 } else {
@@ -14978,7 +15434,7 @@ impl MathcrabApp {
                     }
                 }
                 if active_editing
-                    && embedded_state.is_none()
+                    && active_embedded_id.is_none()
                     && let Some(selection) = selection
                 {
                     let caret = layout.caret_rect(document, selection.focus, TEXT_FONT_SIZE);
@@ -15830,48 +16286,38 @@ fn show_text_formatting_ribbon(
                     text_actions.push(TextFormatAction::ToggleSuperscript);
                 }
                 ui.menu_button("A Color", |ui| {
+                    ui.set_min_width(172.0);
                     ui.label(egui::RichText::new("Font Color").strong());
-                    egui::Grid::new("text_color_grid")
-                        .num_columns(4)
-                        .show(ui, |ui| {
-                            for (index, swatch) in TEXT_COLOR_PALETTE.iter().enumerate() {
-                                if ui.button(swatch.name).on_hover_text(swatch.hex).clicked() {
-                                    let color = if swatch.name == "Automatic" {
-                                        None
-                                    } else {
-                                        Some(swatch.hex.to_string())
-                                    };
-                                    text_actions.push(TextFormatAction::SetColor(color));
-                                    ui.close();
-                                }
-                                if (index + 1) % 4 == 0 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
+                    if let Some(choice) = color_swatch_picker(
+                        ui,
+                        "text_color_grid",
+                        TEXT_COLOR_PALETTE,
+                        "Automatic",
+                        fmt.and_then(|f| f.color.as_deref()),
+                        "Automatic",
+                        "Automatic (default text color)",
+                    ) {
+                        text_actions.push(TextFormatAction::SetColor(choice));
+                        ui.close();
+                    }
                 })
                 .response
                 .on_hover_text("Font color");
                 ui.menu_button("Highlight", |ui| {
+                    ui.set_min_width(172.0);
                     ui.label(egui::RichText::new("Highlight Color").strong());
-                    egui::Grid::new("text_highlight_grid")
-                        .num_columns(4)
-                        .show(ui, |ui| {
-                            for (index, swatch) in TEXT_HIGHLIGHT_PALETTE.iter().enumerate() {
-                                if ui.button(swatch.name).on_hover_text(swatch.hex).clicked() {
-                                    let color = if swatch.name == "No Highlight" {
-                                        None
-                                    } else {
-                                        Some(swatch.hex.to_string())
-                                    };
-                                    text_actions.push(TextFormatAction::SetHighlight(color));
-                                    ui.close();
-                                }
-                                if (index + 1) % 4 == 0 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
+                    if let Some(choice) = color_swatch_picker(
+                        ui,
+                        "text_highlight_grid",
+                        TEXT_HIGHLIGHT_PALETTE,
+                        "No Highlight",
+                        fmt.and_then(|f| f.highlight.as_deref()),
+                        "No Highlight",
+                        "Remove text highlight",
+                    ) {
+                        text_actions.push(TextFormatAction::SetHighlight(choice));
+                        ui.close();
+                    }
                 })
                 .response
                 .on_hover_text("Text highlight color");
@@ -16635,6 +17081,36 @@ fn install_ui_font(ctx: &egui::Context) {
             crate::export::FONT_ITALIC_BYTES,
         )),
     );
+    fonts.font_data.insert(
+        "LiberationSerif-Regular".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FONT_REGULAR_BYTES,
+        )),
+    );
+    fonts.font_data.insert(
+        "LiberationSerif-Bold".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FONT_BOLD_BYTES,
+        )),
+    );
+    fonts.font_data.insert(
+        "LiberationSerif-Italic".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FONT_ITALIC_BYTES,
+        )),
+    );
+    fonts.font_data.insert(
+        "LiberationSerif-BoldItalic".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FONT_BOLD_ITALIC_BYTES,
+        )),
+    );
+    fonts.font_data.insert(
+        "NotoSansMath-Regular".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FALLBACK_BYTES,
+        )),
+    );
     let mut regular_chain = vec!["LiberationSans-Regular".to_owned()];
     regular_chain.extend(default_proportional.iter().cloned());
     let mut bold_chain = vec!["LiberationSans-Bold".to_owned()];
@@ -16653,6 +17129,39 @@ fn install_ui_font(ctx: &egui::Context) {
         egui::FontFamily::Name(TEXT_FONT_ITALIC_FAMILY.into()),
         italic_chain,
     );
+    let fallback = default_proportional.clone();
+    for (family_name, primary, fallback_sans) in [
+        (
+            MATH_FONT_REGULAR_FAMILY,
+            "LiberationSerif-Regular",
+            "LiberationSans-Regular",
+        ),
+        (
+            MATH_FONT_ITALIC_FAMILY,
+            "LiberationSerif-Italic",
+            "LiberationSans-Italic",
+        ),
+        (
+            MATH_FONT_BOLD_FAMILY,
+            "LiberationSerif-Bold",
+            "LiberationSans-Bold",
+        ),
+        (
+            MATH_FONT_BOLD_ITALIC_FAMILY,
+            "LiberationSerif-BoldItalic",
+            "LiberationSans-Bold",
+        ),
+    ] {
+        let mut math_chain = vec![
+            primary.to_owned(),
+            fallback_sans.to_owned(),
+            "NotoSansMath-Regular".to_owned(),
+        ];
+        math_chain.extend(fallback.iter().cloned());
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(family_name.into()), math_chain);
+    }
     let mut chain = vec!["Inter".to_owned()];
     chain.extend(default_proportional);
     let family = egui::FontFamily::Name(UI_FONT_FAMILY.into());
@@ -16829,7 +17338,7 @@ impl Palette {
                 selection_border: Color32::from_rgb(242, 107, 29),
                 editor_selection: Color32::from_rgba_unmultiplied(242, 107, 29, 80),
                 caret: Color32::from_rgb(196, 78, 10),
-                result: Color32::from_rgb(30, 100, 180),
+                result: Color32::from_rgb(24, 26, 30),
                 stale: Color32::from_rgb(170, 110, 20),
                 pending: Color32::from_rgb(110, 90, 170),
                 error: Color32::from_rgb(190, 40, 40),
@@ -16843,7 +17352,7 @@ impl Palette {
                 page_shadow: Color32::from_black_alpha(110),
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 30),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 58),
-                unit_ink: Color32::from_rgb(0x1a, 0x5f, 0xb4),
+                unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
                 active_math_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 42),
                 placeholder_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
@@ -16870,7 +17379,7 @@ impl Palette {
                 selection_border: Color32::from_rgb(217, 86, 15),
                 editor_selection: Color32::from_rgba_unmultiplied(242, 107, 29, 70),
                 caret: Color32::from_rgb(196, 78, 10),
-                result: Color32::from_rgb(20, 90, 170),
+                result: Color32::from_rgb(20, 22, 26),
                 stale: Color32::from_rgb(160, 100, 20),
                 pending: Color32::from_rgb(100, 80, 160),
                 error: Color32::from_rgb(180, 30, 30),
@@ -16884,7 +17393,7 @@ impl Palette {
                 page_shadow: Color32::from_black_alpha(45),
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 26),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 50),
-                unit_ink: Color32::from_rgb(0x1a, 0x5f, 0xb4),
+                unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
                 active_math_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 42),
                 placeholder_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
@@ -17628,24 +18137,25 @@ fn paint_draw_ops(
                 if text == "=" && !*italic {
                     seen_eval_eq = true;
                 }
+                let bold_italic_unit = *italic && *bold;
                 let run_color = if is_embedded_eval_run {
                     embedded_eval.take().map_or(palette.result, |(_, c)| c)
                 } else if let Some(color) = override_color {
                     color
+                } else if role == TextRole::Unit || bold_italic_unit {
+                    palette.unit_ink
+                } else if matches!(text.as_str(), "π" | "∞" | "τ") {
+                    Color32::from_rgb(0x55, 0x6b, 0x2f)
                 } else {
-                    match role {
-                        TextRole::Unit => palette.unit_ink,
-                        _ => palette.ink,
-                    }
+                    palette.ink
                 };
-                let use_italic = *italic && role == TextRole::Variable;
-                let font = FontId::proportional(size);
+                let font = FontId::new(size, math_font_family(*bold, *italic));
                 let mut format = TextFormat::simple(font, run_color);
-                format.italics = use_italic;
+                format.italics = false;
                 let mut job = LayoutJob::default();
                 job.append(text, 0.0, format);
                 let galley = painter.layout_job(job);
-                let baseline_offset = galley.size().y * 0.8;
+                let baseline_offset = *font_size * crate::export::MATH_FONT_ASCENT_RATIO * zoom;
                 let pos = Pos2::new(screen_origin.x, baseline_y - baseline_offset);
                 if rotation_deg.abs() > 1.0e-6 {
                     // Rotated runs (matrix column indices) carry their box
@@ -17670,17 +18180,6 @@ fn paint_draw_ops(
                         .with_override_text_color(run_color);
                     painter.add(shape);
                 } else {
-                    if *bold {
-                        // egui's default proportional family has no separate bold
-                        // face; a sub-pixel horizontal overprint gives keyword
-                        // runs and boolean `=` visibly heavier strokes while
-                        // retaining exact metrics.
-                        painter.galley(
-                            Pos2::new(pos.x + (size * 0.045).max(0.45), pos.y),
-                            galley.clone(),
-                            run_color,
-                        );
-                    }
                     painter.galley(pos, galley, run_color);
                 }
             }
@@ -17990,7 +18489,7 @@ mod tests {
         app.sync_sheet_if_needed();
         assert_eq!(app.editing_region(), Some(1));
         assert!(app.editor_mut().select_all());
-        assert!(app.editor_mut().insert_text("F/4"));
+        assert!(app.editor_mut().insert_text("F/4 ="));
         app.sync_sheet_if_needed();
         let RegionDisplayKind::Math { outcome, .. } = &app.sheet().regions[1].kind else {
             panic!("expected math region");
@@ -18076,6 +18575,51 @@ mod tests {
                 .any(|(_, height)| *height < max_height * 0.9),
             "loop body should render nested bars: {vertical:?}"
         );
+    }
+
+    #[test]
+    fn inline_math_mode_changes_do_not_pollute_undo_history() {
+        let mut app = MathcrabApp::with_paths(StartupOptions::default(), None, None);
+        let rich_id = app
+            .create_region(RegionTool::RichText, 0, Position { x: 72.0, y: 72.0 })
+            .expect("rich text region");
+        assert_eq!(app.editor.active_region(), Some(rich_id));
+        assert!(app.insert_rich_embedded_math());
+        assert!(app.apply_embedded_math_edit_text("1+"));
+        let embedded_id = app
+            .editor
+            .active_rich_text_editor()
+            .and_then(|editor| editor.active_embedded_math_id())
+            .expect("embedded math active");
+
+        // Ignore the content-authoring transactions; only mode changes and
+        // word selection must be state-only.
+        app.history.clear();
+        assert!(app.commit_active_embedded_edit());
+        assert!(!app.can_undo(), "committing inline math must not add undo");
+        let editor = app.editor.active_rich_text_editor_mut().unwrap();
+        assert!(editor.enter_embedded_math_edit_from_statement(embedded_id, false));
+        assert!(editor.select_word_at(RichTextPosition::new(0, 1)));
+        assert!(!app.can_undo(), "selection must not add undo");
+        app.sync_sheet_if_needed();
+        let RegionDisplayKind::RichText { outcomes, .. } = &app
+            .sheet()
+            .regions
+            .iter()
+            .find(|region| region.id == rich_id)
+            .unwrap()
+            .kind
+        else {
+            panic!("rich text display");
+        };
+        assert!(
+            outcomes
+                .get(&embedded_id)
+                .is_none_or(|outcome| outcome.is_none())
+        );
+        // Esc-style commit through finish_editing stays transaction-free.
+        app.finish_editing();
+        assert!(!app.can_undo(), "leaving inline math must not add undo");
     }
 
     #[test]
