@@ -12,11 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in math regions, with Mathcad-style keyboard shortcuts (`:` define, `=` evaluate, `/`
   stacked fraction, `^` superscript power, `\` square root, `Ctrl+\` nth root, `Ctrl+G`
   Latin-to-Greek toggle, `Ctrl+M` matrix, `Space` structural selection expansion).
-- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Plots`, `Document`, `Calculation`)
-  with Operators, Greek Symbols, and Engineering Units palettes plus live number
-  formatting controls (General, Decimal, Scientific, Engineering with multiples-of-3
-  exponents, precision, derived SI unit simplification, and Unicode superscript
-  exponents).
+- Tabbed Mathcad-style Ribbon (`Math`, `Matrices/Tables`, `Math Formatting`,
+  `Text Formatting`, `Plots`, `Document`, `Calculation`) with Operators, Greek
+  Symbols, and Engineering Units palettes plus live number formatting controls
+  (General, Decimal, Scientific, Engineering with multiples-of-3 exponents,
+  precision, derived SI unit simplification, and Unicode superscript exponents).
+- `Matrices/Tables` and `Math Formatting` Ribbon tabs with a visual `M × N` matrix
+  picker, matrix row/column editing, matrix/vector operators, per-region result
+  formatting overrides (number style, fractions/mixed numbers/percent, radix,
+  complex/polar display, thresholds, matrix display options and identifier label
+  styling), plus expanded 2D structural editing for calculus, programming blocks,
+  symbolic `→` evaluation and live 2D matrix/vector result layouts.
+- Rich-text authoring workflow: the two-row `Text Formatting` Ribbon tab (font
+  family/size, Bold/Italic/Underline/Strikethrough/Subscript/Superscript, font and
+  highlight color pickers, Left/Center/Right/Justify alignment, Bullet/Numbered
+  lists, indent +/-, Normal/Title/Heading 1-3 presets and Clear Formatting),
+  multi-style run editing with proportional glyph metrics, `Ctrl+B`/`Ctrl+I`/`Ctrl+U`
+  shortcuts, hyperlinks (`Ctrl+K`) with a validation dialog, inline live evaluated
+  embedded math (`Ctrl+Shift+M`) editable on the paragraph baseline, Find & Replace
+  (`Ctrl+F`/`Ctrl+H`) across text regions, rich-text runs, embedded math and math
+  identifiers/strings with match highlighting and undoable Replace All, and vector
+  PDF export of styled rich text, lists, links and inline embedded math.
 - 2D Contour plots (`mathcrab-plot/src/contour.rs`): `z = f(x, y)` or `M×N` matrix grids, marching-squares isolines, filled color bands, automatic/custom levels, value labels, and color bar legend, with `Plots` Ribbon toggles (`Fill`, `Labels`, `Colorbar`) and `Ctrl+5`.
 - Interactive 3D surface/mesh/scatter plots (`mathcrab-plot/src/plot3d.rs`): `f(x, y)` surfaces, parametric surfaces/curves, `CreateMesh`/`CreateSpace` results, matrix heightfields, `M×3` scatter data, orthographic/perspective projection, yaw/pitch/zoom orbit (mouse drag) and scroll zoom, depth-sorted shaded/wireframe quads, 3D axes/ticks, colormap/colorbar controls, and `Ctrl+3`.
 - `CreateMesh` and `CreateSpace` built-ins for 3D plot data, plus vector PDF export of contour/3D polygons and `.mcrab` persistence (v0 backward compatible) for contour/3D options and camera state.
