@@ -741,7 +741,7 @@ fn keyboard_only_walkthrough_creates_edits_moves_resizes_pages_saves_and_exports
         .set_export_path_override(Some(output.clone()));
     harness.key_press_modifiers(
         egui::Modifiers {
-            shift: true,
+            alt: true,
             ..egui::Modifiers::COMMAND
         },
         egui::Key::E,

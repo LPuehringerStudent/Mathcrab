@@ -69,7 +69,7 @@
 //!   structural transaction); new blank documents, newly added pages and PDF
 //!   export always use the persisted setup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -991,6 +991,14 @@ struct MarqueeDrag {
     current_doc: Point,
 }
 
+/// One top-level region copied to the internal region clipboard.
+#[derive(Debug, Clone)]
+struct ClippedRegion {
+    region: mathcrab_document::Region,
+    size: Option<mathcrab_document::Size>,
+    nested_sizes: std::collections::BTreeMap<u64, Option<mathcrab_document::Size>>,
+}
+
 #[derive(Debug, Clone)]
 struct TableEditorState {
     region_id: u64,
@@ -1171,6 +1179,19 @@ pub struct MathcrabApp {
     active_label: IdentifierLabel,
     functions_browser: FunctionBrowser,
     control_edit_before: Option<(u64, DocumentSnapshot)>,
+    /// Canvas text events deferred until after same-frame pointer handling.
+    pending_canvas_text: String,
+    /// Last pointer position over a worksheet page (page, page-local point).
+    last_pointer_doc_point: Option<(usize, mathcrab_document::Position)>,
+    /// Region whose keyboard focus should be surrendered on the next paint
+    /// (used after Enter commits a region and clears selection).
+    surrender_region_focus: Option<u64>,
+    /// Newly-created empty math region that should be removed if abandoned.
+    prune_empty_region_on_exit: Option<u64>,
+    /// Internal structural clipboard for worksheet region Copy/Cut/Paste.
+    region_clipboard: Vec<ClippedRegion>,
+    /// Plain-text summary placed on the system clipboard with copied regions.
+    region_clipboard_summary: String,
 }
 
 /// Pending interactive input-control edit collected while rendering widgets.
@@ -1322,6 +1343,12 @@ impl MathcrabApp {
             active_label: IdentifierLabel::Auto,
             functions_browser: FunctionBrowser::new(),
             control_edit_before: None,
+            pending_canvas_text: String::new(),
+            last_pointer_doc_point: None,
+            surrender_region_focus: None,
+            prune_empty_region_on_exit: None,
+            region_clipboard: Vec::new(),
+            region_clipboard_summary: String::new(),
         };
         app.model.view = ViewState::new(app.preferences.zoom, DEFAULT_PAN);
         app.last_sheet_revision = app.editor.revision();
@@ -2241,6 +2268,10 @@ impl MathcrabApp {
         self.last_sheet_revision = self.editor.revision();
         self.last_sheet_active = None;
         self.control_edit_before = None;
+        self.pending_canvas_text.clear();
+        self.last_pointer_doc_point = None;
+        self.surrender_region_focus = None;
+        self.prune_empty_region_on_exit = None;
         self.last_title.clear();
         self.last_autosave_ms = 0;
         self.status_notice = None;
@@ -3361,7 +3392,15 @@ impl MathcrabApp {
         };
         match outcome {
             MathEditOutcome::CommitAndAdvance => {
-                let next_insertion = self.editor.active_region().and_then(|region_id| {
+                let active_region = self.editor.active_region();
+                let pruned = active_region.is_some_and(|region_id| {
+                    self.prune_empty_region_on_exit == Some(region_id)
+                        && self
+                            .editor
+                            .region_source(region_id)
+                            .is_none_or(|source| source.trim().is_empty())
+                });
+                let next_insertion = active_region.and_then(|region_id| {
                     let region = self.sheet.regions.iter().find(|r| r.id == region_id)?;
                     let below = mathcrab_document::Position {
                         x: region.pos.x,
@@ -3374,7 +3413,10 @@ impl MathcrabApp {
                     })
                 });
                 self.finish_editing();
-                self.model.selected_region = None;
+                if !pruned {
+                    self.model.clear_selection();
+                }
+                self.surrender_region_focus = active_region;
                 self.insertion = next_insertion;
             }
             MathEditOutcome::Changed | MathEditOutcome::RequestEval => {
@@ -4017,12 +4059,14 @@ impl MathcrabApp {
                 self.editor.open_region(&self.document.worksheet, id);
                 self.struct_editor = Some((id, StructEditor::new_empty()));
                 self.active_slot_map = None;
+                self.prune_empty_region_on_exit = Some(id);
             }
             RegionTool::Text => {
                 self.editor.register_text_region(id, "");
                 self.editor.open_text_region(&self.document.worksheet, id);
                 self.struct_editor = None;
                 self.active_slot_map = None;
+                self.prune_empty_region_on_exit = None;
             }
             RegionTool::RichText => {
                 let document = RichTextDocument::from_plain_text("");
@@ -4031,6 +4075,7 @@ impl MathcrabApp {
                     .open_rich_text_region(&self.document.worksheet, id);
                 self.struct_editor = None;
                 self.active_slot_map = None;
+                self.prune_empty_region_on_exit = None;
             }
         }
         self.model.set_selection(Some(id));
@@ -4059,6 +4104,7 @@ impl MathcrabApp {
         self.editor.open_region(&self.document.worksheet, id);
         self.struct_editor = Some((id, StructEditor::new_empty()));
         self.active_slot_map = None;
+        self.prune_empty_region_on_exit = Some(id);
         self.model.set_selection(Some(id));
         let top = document_regions::top_level_region_id(&self.document.worksheet, block_id)
             .unwrap_or(block_id);
@@ -4845,7 +4891,7 @@ impl MathcrabApp {
             .or_else(|| self.document.worksheet.region_page(top))
             .unwrap_or(self.current_page);
         self.pending_region_focus = Some(target);
-        self.status_notice = Some(format!("Error region {target}"));
+        self.status_notice = None;
         Some(target)
     }
 
@@ -5519,6 +5565,38 @@ impl MathcrabApp {
     }
 
     fn finish_editing(&mut self) {
+        if let Some(region_id) = self.prune_empty_region_on_exit.take() {
+            let is_active_empty_math = self.editor.active_region() == Some(region_id)
+                && self.editor.region_is_math(region_id)
+                && self
+                    .editor
+                    .region_source(region_id)
+                    .is_none_or(|source| source.trim().is_empty());
+            if is_active_empty_math
+                && document_regions::find_region(&self.document.worksheet, region_id).is_some()
+            {
+                let before = self.capture_snapshot();
+                if let Some(removed) = document_regions::remove_region_anywhere(
+                    &mut self.document.worksheet,
+                    region_id,
+                ) {
+                    let mut ids = vec![removed.id];
+                    collect_nested_region_ids(&removed.kind, &mut ids);
+                    for id in ids {
+                        self.editor.remove_region_source(id);
+                    }
+                    if self.is_region_selected(region_id) {
+                        self.model.clear_selection();
+                    }
+                    if self.pending_region_focus == Some(region_id) {
+                        self.pending_region_focus = None;
+                    }
+                    self.struct_editor = None;
+                    self.struct_select_all = false;
+                    let _ = self.finish_structural("remove empty region", before);
+                }
+            }
+        }
         self.commit_control_undo();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
@@ -5718,12 +5796,14 @@ impl MathcrabApp {
                 self.editor.open_region(&self.document.worksheet, id);
                 self.struct_editor = Some((id, StructEditor::new_empty()));
                 self.active_slot_map = None;
+                self.prune_empty_region_on_exit = Some(id);
             }
             RegionTool::Text => {
                 self.editor.register_text_region(id, "");
                 self.editor.open_text_region(&self.document.worksheet, id);
                 self.struct_editor = None;
                 self.active_slot_map = None;
+                self.prune_empty_region_on_exit = None;
             }
             RegionTool::RichText => {
                 let document = RichTextDocument::from_plain_text("");
@@ -5732,6 +5812,7 @@ impl MathcrabApp {
                     .open_rich_text_region(&self.document.worksheet, id);
                 self.struct_editor = None;
                 self.active_slot_map = None;
+                self.prune_empty_region_on_exit = None;
             }
         }
         self.model.set_selection(Some(id));
@@ -6279,6 +6360,262 @@ impl MathcrabApp {
     }
 
     /// Duplicate the selected region with a fresh id and select the copy.
+    /// Select every top-level worksheet region (`Ctrl+A` on the canvas).
+    pub fn select_all_regions(&mut self) -> bool {
+        self.finish_editing();
+        let ids: Vec<u64> = self
+            .document
+            .worksheet
+            .regions()
+            .iter()
+            .map(|region| region.id)
+            .collect();
+        if ids.is_empty() {
+            self.model.clear_selection();
+            return false;
+        }
+        self.model.set_selection_many(ids);
+        if let Some(id) = self.model.selected_region
+            && let Some(page) = self
+                .sheet
+                .regions
+                .iter()
+                .find(|region| region.id == id)
+                .map(|region| region.page)
+                .or_else(|| self.sheet.document_region(id).map(|region| region.page))
+        {
+            self.current_page = page;
+        }
+        true
+    }
+
+    /// Copy the selected worksheet regions to the internal region clipboard
+    /// and put a plain-text summary on the system clipboard.
+    pub fn copy_selected_regions(&mut self, ctx: Option<&egui::Context>) -> bool {
+        let ids = self.selected_ids();
+        if ids.is_empty() {
+            return false;
+        }
+        let mut live_ws = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
+        let _ = crate::domain::materialize_solve_block_sources(&mut live_ws, &self.editor);
+        let mut seen = BTreeSet::new();
+        let mut items = Vec::new();
+        for id in ids {
+            let top = document_regions::top_level_region_id(&live_ws, id).unwrap_or(id);
+            if !seen.insert(top) {
+                continue;
+            }
+            let Some(region) = document_regions::find_region(&live_ws, top).cloned() else {
+                continue;
+            };
+            let size = live_ws.region_size(top);
+            let mut nested_ids = Vec::new();
+            collect_nested_region_ids(&region.kind, &mut nested_ids);
+            let nested_sizes = nested_ids
+                .into_iter()
+                .map(|nested| (nested, live_ws.region_size(nested)))
+                .collect();
+            items.push(ClippedRegion {
+                region,
+                size,
+                nested_sizes,
+            });
+        }
+        if items.is_empty() {
+            return false;
+        }
+        let summary = items
+            .iter()
+            .map(|item| clipboard_region_summary(&item.region.kind))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.region_clipboard = items;
+        self.region_clipboard_summary = summary.clone();
+        if let Some(ctx) = ctx {
+            ctx.copy_text(summary);
+        }
+        true
+    }
+
+    /// Cut the selected worksheet regions as one undoable structural step.
+    pub fn cut_selected_regions(&mut self, ctx: Option<&egui::Context>) -> bool {
+        if self.selected_ids().is_empty() {
+            return false;
+        }
+        self.finish_editing();
+        self.flush_editor_journal();
+        if !self.copy_selected_regions(ctx) {
+            return false;
+        }
+        let before = self.capture_snapshot();
+        let ids = self.selected_ids();
+        let mut removed_any = false;
+        for id in ids {
+            if let Some(removed) =
+                document_regions::remove_region_anywhere(&mut self.document.worksheet, id)
+            {
+                let mut removed_ids = vec![removed.id];
+                collect_nested_region_ids(&removed.kind, &mut removed_ids);
+                for removed_id in removed_ids {
+                    self.editor.remove_region_source(removed_id);
+                }
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            return false;
+        }
+        self.model.clear_selection();
+        self.current_page = self
+            .current_page
+            .min(self.document.worksheet.pages.len().saturating_sub(1));
+        self.finish_structural("cut regions", before)
+    }
+
+    /// Paste the internal region clipboard near the cursor/insertion point
+    /// with fresh non-colliding ids and one undoable structural transaction.
+    pub fn paste_region_clipboard(&mut self) -> bool {
+        if self.region_clipboard.is_empty() {
+            return false;
+        }
+        let items = self.region_clipboard.clone();
+        self.finish_editing();
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        let page_count = self.document.worksheet.pages.len().max(1);
+        let (target_page, anchor_local) = self.clipboard_paste_target();
+        let target_page = target_page.min(page_count.saturating_sub(1));
+        let min_x = items
+            .iter()
+            .map(|item| item.region.pos.x)
+            .fold(f32::INFINITY, f32::min);
+        let min_y = items
+            .iter()
+            .map(|item| item.region.pos.y)
+            .fold(f32::INFINITY, f32::min);
+        let anchor = mathcrab_document::Position {
+            x: anchor_local.x + 12.0,
+            y: anchor_local.y + 12.0,
+        };
+        let offset_x = anchor.x - min_x;
+        let offset_y = anchor.y - min_y;
+        let page_width = self
+            .document
+            .worksheet
+            .pages
+            .get(target_page)
+            .map_or(612.0, |page| page.width);
+        let page_height = self
+            .document
+            .worksheet
+            .pages
+            .get(target_page)
+            .map_or(792.0, |page| page.height);
+        let mut new_ids = Vec::new();
+        for item in &items {
+            let raw_pos = mathcrab_document::Position {
+                x: item.region.pos.x + offset_x,
+                y: item.region.pos.y + offset_y,
+            };
+            let width = item.size.map_or(72.0, |size| size.width.max(24.0));
+            let height = item.size.map_or(24.0, |size| size.height.max(24.0));
+            let pos = mathcrab_document::Position {
+                x: raw_pos.x.clamp(0.0, (page_width - width).max(0.0)),
+                y: raw_pos.y.clamp(0.0, (page_height - height).max(0.0)),
+            };
+            if let Some(new_id) =
+                insert_clipped_region(&mut self.document.worksheet, item, target_page, pos)
+            {
+                self.editor
+                    .ensure_region_from_worksheet(&self.document.worksheet, new_id);
+                new_ids.push(new_id);
+            }
+        }
+        if new_ids.is_empty() {
+            return false;
+        }
+        self.model.set_selection_many(new_ids.iter().copied());
+        self.current_page = target_page;
+        self.insertion = None;
+        self.finish_structural("paste regions", before)
+    }
+
+    fn clipboard_paste_target(&self) -> (usize, mathcrab_document::Position) {
+        if let Some(point) = self.insertion_point() {
+            return (point.page, point.pos);
+        }
+        if let Some((page, pos)) = self.last_pointer_doc_point {
+            return (page, pos);
+        }
+        let page = self
+            .current_page
+            .min(self.document.worksheet.pages.len().saturating_sub(1));
+        let margins = self.effective_margins();
+        let count = self.document.worksheet.regions().len() as f32;
+        (
+            page,
+            mathcrab_document::Position {
+                x: margins.left.max(24.0) + (count % 5.0) * 16.0,
+                y: margins.top.max(24.0) + (count % 10.0) * 22.0,
+            },
+        )
+    }
+
+    fn flush_pending_canvas_text(&mut self) {
+        if self.any_dialog_open() || (self.find_open && self.find_field_focused) {
+            self.pending_canvas_text.clear();
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_canvas_text);
+        if text.is_empty() {
+            return;
+        }
+        if self.active_math_editing() {
+            self.apply_math_text(&text);
+            return;
+        }
+        if self.active_rich_text_editing() {
+            if self
+                .editor
+                .active_rich_text_editor()
+                .is_some_and(|editor| editor.embedded_edit().is_some())
+            {
+                self.apply_rich_edit("edit embedded math", |editor| {
+                    editor.insert_embedded_edit_text(&text)
+                });
+            } else {
+                self.apply_rich_edit("type", |editor| editor.insert_text(&text));
+            }
+            return;
+        }
+        if self.editor.is_editing() {
+            self.editor.insert_text(&text);
+            return;
+        }
+        if self.insertion_point().is_some() {
+            self.create_region_from_typing(&text);
+            return;
+        }
+        if let Some(region_id) = self.model.selected_region {
+            let editable = document_regions::find_region(&self.document.worksheet, region_id)
+                .is_some_and(|region| {
+                    matches!(
+                        region.kind,
+                        RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::RichText(_)
+                    )
+                });
+            if editable && self.start_editing_region(region_id) {
+                if self.active_math_editing() {
+                    self.apply_math_text(&text);
+                } else if self.active_rich_text_editing() {
+                    self.apply_rich_edit("type", |editor| editor.insert_text(&text));
+                } else {
+                    self.editor.insert_text(&text);
+                }
+            }
+        }
+    }
+
     pub fn duplicate_selected_region(&mut self) -> Option<u64> {
         let id = self.model.selected_region?;
         self.finish_editing();
@@ -6710,7 +7047,7 @@ impl MathcrabApp {
                     if ui
                         .add(icon_button(Icon::ExportPdf, "Export PDF…"))
                         .on_hover_text(
-                            "Export all pages to vector PDF using page setup (Shift+Ctrl/Cmd+E)",
+                            "Export all pages to vector PDF using page setup (Ctrl+Alt+E)",
                         )
                         .clicked()
                     {
@@ -6821,210 +7158,357 @@ impl MathcrabApp {
 
             ui.separator();
 
-            // Row 2: Compact grouped Ribbon band for the active tab (never wraps onto 3 rows).
-            if active_tab == RibbonTab::TextFormatting {
-                show_text_formatting_ribbon(
-                    ui,
-                    current_text_format.as_ref(),
-                    &mut text_actions,
-                    &mut ribbon_actions,
-                    &mut open_hyperlink,
-                    &mut insert_inline_math,
-                );
-            } else {
-                ui.horizontal(|ui| match self.ribbon_state.active_tab {
+            // Row 2: Fixed-height grouped Ribbon band shared by all nine tabs.
+            ribbon_body(ui, |ui| match active_tab {
+                RibbonTab::TextFormatting => {
+                    show_text_formatting_ribbon(
+                        ui,
+                        current_text_format.as_ref(),
+                        &mut text_actions,
+                        &mut ribbon_actions,
+                        &mut open_hyperlink,
+                        &mut insert_inline_math,
+                    );
+                }
                 RibbonTab::Math => {
-                    // Regions group
-                    let math_selected = placement == Some(RegionTool::Math);
-                    if ui
-                        .add_enabled(
-                            !editing,
-                            egui::Button::selectable(
-                                math_selected,
-                                (img(Icon::MathRegion), "Math region"),
-                            ),
-                        )
-                        .on_hover_text(
-                            "Click a page to place a math region · Ctrl/Cmd+Shift+M",
-                        )
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::InsertMath);
-                    }
-                    let text_selected = placement == Some(RegionTool::RichText);
-                    if ui
-                        .add_enabled(
-                            !editing,
-                            egui::Button::selectable(
-                                text_selected,
-                                (img(Icon::TextRegion), "Text box"),
-                            ),
-                        )
-                        .on_hover_text(
-                            "Insert a rich text box with formatting and inline math",
-                        )
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::InsertTextBox);
-                    }
-                    if ui
-                        .add_enabled(!editing, icon_button(Icon::TextRegion, "Text block"))
-                        .on_hover_text("Insert a full-width text block (Ctrl/Cmd+Shift+T)")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::InsertTextBlock);
-                    }
-                    if ui
-                        .add_enabled(
-                            selected.is_some() && !editing,
-                            icon_button(Icon::Duplicate, "Duplicate"),
-                        )
-                        .on_hover_text("Duplicate selected region (Ctrl/Cmd+D)")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::DuplicateRegion);
-                    }
-                    if ui
-                        .add_enabled(
-                            selected.is_some() && !editing,
-                            icon_button(Icon::Delete, "Delete"),
-                        )
-                        .on_hover_text("Delete selected region (Delete or Backspace)")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::DeleteRegion);
-                    }
-
-                    ui.separator();
-
-                    // Operators & Symbols group
-                    ui.menu_button("Operators", |ui| {
-                        ui.label(egui::RichText::new("Math Operators").strong());
-                        ui.separator();
-                        egui::Grid::new("ribbon_operators_grid")
-                            .num_columns(4)
-                            .spacing([6.0, 6.0])
-                            .show(ui, |ui| {
-                                for (idx, item) in OPERATOR_PALETTE.iter().enumerate() {
-                                    let btn = egui::Button::new(format!(
-                                        "{}  {}",
-                                        item.glyph, item.label
-                                    ))
-                                    .min_size(Vec2::new(108.0, 24.0));
-                                    if ui
-                                        .add(btn)
-                                        .on_hover_text(format!(
-                                            "{} (shortcut: {})",
-                                            item.label, item.shortcut
-                                        ))
-                                        .clicked()
-                                    {
-                                        ribbon_actions
-                                            .push(RibbonAction::InsertOperator(item.kind));
-                                        ui.close();
-                                    }
-                                    if (idx + 1) % 4 == 0 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
+                    ribbon_group(ui, "Regions", |ui| {
+                        ribbon_row(ui, |ui| {
+                            let math_selected = placement == Some(RegionTool::Math);
+                            if ui
+                                .add_enabled(
+                                    !editing,
+                                    egui::Button::selectable(
+                                        math_selected,
+                                        (img(Icon::MathRegion), "Math region"),
+                                    ),
+                                )
+                                .on_hover_text(
+                                    "Click a page to place a math region · Ctrl/Cmd+Shift+M",
+                                )
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::InsertMath);
+                            }
+                            let text_selected = placement == Some(RegionTool::RichText);
+                            if ui
+                                .add_enabled(
+                                    !editing,
+                                    egui::Button::selectable(
+                                        text_selected,
+                                        (img(Icon::TextRegion), "Text box"),
+                                    ),
+                                )
+                                .on_hover_text(
+                                    "Insert a rich text box with formatting and inline math",
+                                )
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::InsertTextBox);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !editing,
+                                    icon_button(Icon::TextRegion, "Text block"),
+                                )
+                                .on_hover_text(
+                                    "Insert a full-width text block (Ctrl/Cmd+Shift+T)",
+                                )
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::InsertTextBlock);
+                            }
+                        });
+                        ribbon_row(ui, |ui| {
+                            if ui
+                                .add_enabled(
+                                    selected.is_some() && !editing,
+                                    icon_button(Icon::Duplicate, "Duplicate"),
+                                )
+                                .on_hover_text("Duplicate selected region (Ctrl/Cmd+D)")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::DuplicateRegion);
+                            }
+                            if ui
+                                .add_enabled(
+                                    selected.is_some() && !editing,
+                                    icon_button(Icon::Delete, "Delete"),
+                                )
+                                .on_hover_text("Delete selected region (Delete or Backspace)")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::DeleteRegion);
+                            }
+                        });
                     });
-
-                    ui.menu_button("Symbols (α β π)", |ui| {
-                        ui.label(
-                            egui::RichText::new("Greek Letters (type Latin + Ctrl+G)").strong(),
-                        );
-                        ui.separator();
-                        egui::Grid::new("ribbon_greek_grid")
-                            .num_columns(8)
-                            .spacing([4.0, 4.0])
-                            .show(ui, |ui| {
-                                for (idx, item) in GREEK_PALETTE.iter().enumerate() {
-                                    let btn = egui::Button::new(item.glyph.to_string())
-                                        .min_size(Vec2::new(28.0, 24.0));
-                                    if ui
-                                        .add(btn)
-                                        .on_hover_text(format!(
-                                            "{} — type '{}' then Ctrl+G",
-                                            item.name, item.latin_key
-                                        ))
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::InsertGreek(item.glyph));
-                                        ui.close();
-                                    }
-                                    if (idx + 1) % 8 == 0 {
-                                        ui.end_row();
-                                    }
-                                }
+                    ribbon_group(ui, "Operators & Symbols", |ui| {
+                        ribbon_row(ui, |ui| {
+                            ui.menu_button("Operators", |ui| {
+                                ui.label(egui::RichText::new("Math Operators").strong());
+                                ui.separator();
+                                egui::Grid::new("ribbon_operators_grid")
+                                    .num_columns(4)
+                                    .spacing([6.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for (idx, item) in OPERATOR_PALETTE.iter().enumerate() {
+                                            let btn = egui::Button::new(format!(
+                                                "{}  {}",
+                                                item.glyph, item.label
+                                            ))
+                                            .min_size(Vec2::new(108.0, 24.0));
+                                            if ui
+                                                .add(btn)
+                                                .on_hover_text(format!(
+                                                    "{} (shortcut: {})",
+                                                    item.label, item.shortcut
+                                                ))
+                                                .clicked()
+                                            {
+                                                ribbon_actions
+                                                    .push(RibbonAction::InsertOperator(item.kind));
+                                                ui.close();
+                                            }
+                                            if (idx + 1) % 4 == 0 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
                             });
-                    });
-
-                    ui.menu_button("Calculus", |ui| {
-                        ui.label(egui::RichText::new("Calculus").strong());
-                        if ui.button("∫  Integral (Ctrl+Shift+I)").clicked() {
-                            ribbon_actions.push(RibbonAction::InsertIntegral);
-                            ui.close();
-                        }
-                        if ui.button("d/dx  Derivative (Ctrl+Shift+D)").clicked() {
-                            ribbon_actions.push(RibbonAction::InsertDerivative { partial: false });
-                            ui.close();
-                        }
-                        if ui.button("∂/∂x  Partial Derivative (Ctrl+Shift+P)").clicked() {
-                            ribbon_actions.push(RibbonAction::InsertDerivative { partial: true });
-                            ui.close();
-                        }
-                        if ui.button("∑  Summation (Ctrl+Shift+S)").clicked() {
-                            ribbon_actions.push(RibbonAction::InsertSummation);
-                            ui.close();
-                        }
-                        if ui.button("∏  Product (Ctrl+Shift+3)").clicked() {
-                            ribbon_actions.push(RibbonAction::InsertProduct);
-                            ui.close();
-                        }
-                        if ui.button("lim  Limit").clicked() {
-                            ribbon_actions.push(RibbonAction::InsertLimit);
-                            ui.close();
-                        }
-                        if ui.button("∇  Gradient").clicked() {
-                            ribbon_actions.push(RibbonAction::InsertGradient);
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Symbolic Evaluation").strong());
-                        if ui.button("→  Symbolic Evaluation (Ctrl+.)").clicked() {
-                            ribbon_actions.push(RibbonAction::InsertSymbolicEval);
-                            ui.close();
-                        }
-                        if ui.button("Hide LHS").clicked() {
-                            ribbon_actions.push(RibbonAction::ToggleHideSymbolicLhs);
-                            ui.close();
-                        }
-                        if ui.button("Hide Keywords").clicked() {
-                            ribbon_actions.push(RibbonAction::ToggleHideSymbolicKeywords);
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Extended Operators").strong());
-                        egui::Grid::new("ribbon_extended_ops_grid")
-                            .num_columns(3)
-                            .spacing([6.0, 4.0])
-                            .show(ui, |ui| {
+                            ui.menu_button("Symbols (α β π)", |ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Greek Letters (type Latin + Ctrl+G)",
+                                    )
+                                    .strong(),
+                                );
+                                ui.separator();
+                                egui::Grid::new("ribbon_greek_grid")
+                                    .num_columns(8)
+                                    .spacing([4.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for (idx, item) in GREEK_PALETTE.iter().enumerate() {
+                                            let btn = egui::Button::new(item.glyph.to_string())
+                                                .min_size(Vec2::new(28.0, 24.0));
+                                            if ui
+                                                .add(btn)
+                                                .on_hover_text(format!(
+                                                    "{} — type '{}' then Ctrl+G",
+                                                    item.name, item.latin_key
+                                                ))
+                                                .clicked()
+                                            {
+                                                ribbon_actions
+                                                    .push(RibbonAction::InsertGreek(item.glyph));
+                                                ui.close();
+                                            }
+                                            if (idx + 1) % 8 == 0 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.menu_button("Calculus", |ui| {
+                                ui.label(egui::RichText::new("Calculus").strong());
+                                if ui.button("∫  Integral (Ctrl+Shift+I)").clicked() {
+                                    ribbon_actions.push(RibbonAction::InsertIntegral);
+                                    ui.close();
+                                }
+                                if ui.button("d/dx  Derivative (Ctrl+Shift+D)").clicked() {
+                                    ribbon_actions.push(RibbonAction::InsertDerivative {
+                                        partial: false,
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button("∂/∂x  Partial Derivative").clicked() {
+                                    ribbon_actions.push(RibbonAction::InsertDerivative {
+                                        partial: true,
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button("∑  Summation (Ctrl+Shift+4)").clicked() {
+                                    ribbon_actions.push(RibbonAction::InsertSummation);
+                                    ui.close();
+                                }
+                                if ui.button("∏  Product (Ctrl+Shift+3)").clicked() {
+                                    ribbon_actions.push(RibbonAction::InsertProduct);
+                                    ui.close();
+                                }
+                                if ui.button("lim  Limit").clicked() {
+                                    ribbon_actions.push(RibbonAction::InsertLimit);
+                                    ui.close();
+                                }
+                                if ui.button("∇  Gradient").clicked() {
+                                    ribbon_actions.push(RibbonAction::InsertGradient);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                ui.label(egui::RichText::new("Symbolic Evaluation").strong());
+                                if ui.button("→  Symbolic Evaluation (Ctrl+.)").clicked() {
+                                    ribbon_actions.push(RibbonAction::InsertSymbolicEval);
+                                    ui.close();
+                                }
+                                if ui.button("Hide LHS").clicked() {
+                                    ribbon_actions.push(RibbonAction::ToggleHideSymbolicLhs);
+                                    ui.close();
+                                }
+                                if ui.button("Hide Keywords").clicked() {
+                                    ribbon_actions.push(RibbonAction::ToggleHideSymbolicKeywords);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                ui.label(egui::RichText::new("Extended Operators").strong());
+                                egui::Grid::new("ribbon_extended_ops_grid")
+                                    .num_columns(3)
+                                    .spacing([6.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for (label, action) in [
+                                            (
+                                                "n!",
+                                                RibbonAction::InsertPostfix(PostfixKind::Factorial),
+                                            ),
+                                            (
+                                                "%",
+                                                RibbonAction::InsertPostfix(PostfixKind::Percent),
+                                            ),
+                                            (
+                                                "Mᵀ (Ctrl+Shift+T)",
+                                                RibbonAction::InsertPostfix(
+                                                    PostfixKind::Transpose,
+                                                ),
+                                            ),
+                                            (
+                                                "M⁻¹",
+                                                RibbonAction::InsertPostfix(PostfixKind::Inverse),
+                                            ),
+                                            (
+                                                "x̄ Conjugate",
+                                                RibbonAction::InsertPostfix(
+                                                    PostfixKind::Conjugate,
+                                                ),
+                                            ),
+                                            (
+                                                "→v Vectorize",
+                                                RibbonAction::InsertPostfix(
+                                                    PostfixKind::Vectorize,
+                                                ),
+                                            ),
+                                            (
+                                                "u × v Cross (Ctrl+8)",
+                                                RibbonAction::InsertInfix(InfixKind::Cross),
+                                            ),
+                                            (
+                                                "|M| Determinant",
+                                                RibbonAction::InsertPostfix(
+                                                    PostfixKind::Determinant,
+                                                ),
+                                            ),
+                                            (
+                                                "∑v Vector Sum",
+                                                RibbonAction::InsertPostfix(
+                                                    PostfixKind::VectorSum,
+                                                ),
+                                            ),
+                                            (
+                                                "M⟨r⟩ Row",
+                                                RibbonAction::InsertInfix(InfixKind::MatrixRow),
+                                            ),
+                                            (
+                                                "M⟨c⟩ Column (Ctrl+Shift+6)",
+                                                RibbonAction::InsertInfix(
+                                                    InfixKind::MatrixColumn,
+                                                ),
+                                            ),
+                                            (
+                                                "≡ Global Define (Ctrl+Shift+~)",
+                                                RibbonAction::InsertGlobalDefine,
+                                            ),
+                                            (
+                                                "= Bold Equality (Ctrl+=)",
+                                                RibbonAction::InsertBoldEqual,
+                                            ),
+                                            (
+                                                "↵ Equation Break (Ctrl+Shift+Enter)",
+                                                RibbonAction::ToggleEquationBreak,
+                                            ),
+                                        ] {
+                                            if ui.button(label).clicked() {
+                                                ribbon_actions.push(action);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.menu_button("Programming", |ui| {
+                                ui.label(egui::RichText::new("Programming").strong());
+                                ui.separator();
                                 for (label, action) in [
-                                    ("n!", RibbonAction::InsertPostfix(PostfixKind::Factorial)),
-                                    ("%", RibbonAction::InsertPostfix(PostfixKind::Percent)),
-                                    ("Mᵀ (Ctrl+Shift+T)", RibbonAction::InsertPostfix(PostfixKind::Transpose)),
-                                    ("M⁻¹", RibbonAction::InsertPostfix(PostfixKind::Inverse)),
-                                    ("x̄ Conjugate", RibbonAction::InsertPostfix(PostfixKind::Conjugate)),
-                                    ("→v Vectorize", RibbonAction::InsertPostfix(PostfixKind::Vectorize)),
-                                    ("u × v Cross (Ctrl+8)", RibbonAction::InsertInfix(InfixKind::Cross)),
-                                    ("|M| Determinant", RibbonAction::InsertPostfix(PostfixKind::Determinant)),
-                                    ("∑v Vector Sum", RibbonAction::InsertPostfix(PostfixKind::VectorSum)),
-                                    ("M⟨r⟩ Row", RibbonAction::InsertInfix(InfixKind::MatrixRow)),
-                                    ("M⟨c⟩ Column (Ctrl+Shift+6)", RibbonAction::InsertInfix(InfixKind::MatrixColumn)),
-                                    ("≡ Global Define (Ctrl+Shift+~)", RibbonAction::InsertGlobalDefine),
-                                    ("= Bold Equality (Ctrl+=)", RibbonAction::InsertBoldEqual),
-                                    ("↵ Equation Break (Ctrl+Shift+Enter)", RibbonAction::ToggleEquationBreak),
+                                    ("Program block ]", RibbonAction::InsertProgram),
+                                    (
+                                        "Local assignment ←",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::LocalAssign,
+                                        ),
+                                    ),
+                                    (
+                                        "if",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::If,
+                                        ),
+                                    ),
+                                    (
+                                        "else if",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::ElseIf,
+                                        ),
+                                    ),
+                                    (
+                                        "also if",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::AlsoIf,
+                                        ),
+                                    ),
+                                    (
+                                        "else",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::Else,
+                                        ),
+                                    ),
+                                    (
+                                        "for",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::For,
+                                        ),
+                                    ),
+                                    (
+                                        "while",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::While,
+                                        ),
+                                    ),
+                                    (
+                                        "return",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::Return,
+                                        ),
+                                    ),
+                                    (
+                                        "break",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::Break,
+                                        ),
+                                    ),
+                                    (
+                                        "continue",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::Continue,
+                                        ),
+                                    ),
+                                    (
+                                        "try / on error",
+                                        RibbonAction::InsertProgramStatement(
+                                            ProgramStatementKind::Try,
+                                        ),
+                                    ),
                                 ] {
                                     if ui.button(label).clicked() {
                                         ribbon_actions.push(action);
@@ -7032,877 +7516,997 @@ impl MathcrabApp {
                                     }
                                 }
                             });
-                    });
-
-                    ui.menu_button("Programming", |ui| {
-                        ui.label(egui::RichText::new("Programming").strong());
-                        ui.separator();
-                        for (label, action) in [
-                            ("Program block ]", RibbonAction::InsertProgram),
-                            ("Local assignment ←", RibbonAction::InsertProgramStatement(ProgramStatementKind::LocalAssign)),
-                            ("if", RibbonAction::InsertProgramStatement(ProgramStatementKind::If)),
-                            ("else if", RibbonAction::InsertProgramStatement(ProgramStatementKind::ElseIf)),
-                            ("also if", RibbonAction::InsertProgramStatement(ProgramStatementKind::AlsoIf)),
-                            ("else", RibbonAction::InsertProgramStatement(ProgramStatementKind::Else)),
-                            ("for", RibbonAction::InsertProgramStatement(ProgramStatementKind::For)),
-                            ("while", RibbonAction::InsertProgramStatement(ProgramStatementKind::While)),
-                            ("return", RibbonAction::InsertProgramStatement(ProgramStatementKind::Return)),
-                            ("break", RibbonAction::InsertProgramStatement(ProgramStatementKind::Break)),
-                            ("continue", RibbonAction::InsertProgramStatement(ProgramStatementKind::Continue)),
-                            ("try / on error", RibbonAction::InsertProgramStatement(ProgramStatementKind::Try)),
-                        ] {
-                            if ui.button(label).clicked() {
-                                ribbon_actions.push(action);
-                                ui.close();
-                            }
-                        }
-                    });
-
-                    ui.menu_button("Symbolics", |ui| {
-                        ui.label(egui::RichText::new("Symbolic Keywords & Modifiers").strong());
-                        ui.separator();
-                        if ui.button("→ Insert Symbolic Evaluation (Ctrl+.)").clicked() {
-                            ribbon_actions.push(RibbonAction::InsertSymbolicEval);
-                            ui.close();
-                        }
-                        if ui.button("Remove Last Keyword").clicked() {
-                            ribbon_actions.push(RibbonAction::RemoveSymbolicKeyword);
-                            ui.close();
-                        }
-                        if ui.button("Hide LHS").clicked() {
-                            ribbon_actions.push(RibbonAction::ToggleHideSymbolicLhs);
-                            ui.close();
-                        }
-                        if ui.button("Hide Keywords").clicked() {
-                            ribbon_actions.push(RibbonAction::ToggleHideSymbolicKeywords);
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Keywords").small().strong());
-                        egui::Grid::new("ribbon_symbolic_keywords_grid")
-                            .num_columns(3)
-                            .spacing([4.0, 3.0])
-                            .show(ui, |ui| {
-                                for (idx, item) in SYMBOLIC_KEYWORDS.iter().enumerate() {
-                                    if ui
-                                        .button(item.name)
-                                        .on_hover_text(item.description)
-                                        .clicked()
-                                    {
-                                        ribbon_actions
-                                            .push(RibbonAction::AddSymbolicKeyword(item.name));
-                                        ui.close();
-                                    }
-                                    if (idx + 1) % 3 == 0 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
-                        ui.separator();
-                        ui.label(egui::RichText::new("Modifiers").small().strong());
-                        ui.horizontal_wrapped(|ui| {
-                            for item in SYMBOLIC_MODIFIERS {
-                                if ui
-                                    .button(item.name)
-                                    .on_hover_text(item.description)
-                                    .clicked()
-                                {
-                                    ribbon_actions
-                                        .push(RibbonAction::AddSymbolicKeyword(item.name));
+                        });
+                        ribbon_row(ui, |ui| {
+                            ui.menu_button("Symbolics", |ui| {
+                                ui.label(
+                                    egui::RichText::new("Symbolic Keywords & Modifiers").strong(),
+                                );
+                                ui.separator();
+                                if ui.button("→ Insert Symbolic Evaluation (Ctrl+.)").clicked() {
+                                    ribbon_actions.push(RibbonAction::InsertSymbolicEval);
                                     ui.close();
                                 }
-                            }
-                        });
-                    });
-
-                    ui.menu_button("Constants", |ui| {
-                        ui.label(egui::RichText::new("Math Constants").strong());
-                        ui.separator();
-                        egui::Grid::new("ribbon_constants_grid")
-                            .num_columns(2)
-                            .spacing([6.0, 4.0])
-                            .show(ui, |ui| {
-                                for (idx, item) in CONSTANTS_PALETTE.iter().enumerate() {
-                                    if ui
-                                        .button(format!("{}  {}", item.symbol, item.label))
-                                        .clicked()
-                                    {
-                                        ribbon_actions.push(RibbonAction::InsertConstant(item.symbol));
-                                        ui.close();
-                                    }
-                                    if (idx + 1) % 2 == 0 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
-                    });
-
-                    ui.menu_button("Labels", |ui| {
-                        ui.label(egui::RichText::new("Identifier Labels").strong());
-                        ui.separator();
-                        for &label in IdentifierLabel::ALL {
-                            if ui
-                                .selectable_label(active_label == label, label.label())
-                                .on_hover_text(format!("Assign '{}' label style to the active token", label.label()))
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::SetLabel(label));
-                                ui.close();
-                            }
-                        }
-                    });
-
-                    ui.menu_button("Units", |ui| {
-                        ui.label(egui::RichText::new("Unit System").strong());
-                        ui.horizontal_wrapped(|ui| {
-                            for &kind in UnitSystemSetting::ALL {
-                                if ui
-                                    .selectable_label(unit_system == kind, kind.label())
-                                    .clicked()
-                                {
-                                    ribbon_actions.push(RibbonAction::SetUnitSystem(kind));
+                                if ui.button("Remove Last Keyword").clicked() {
+                                    ribbon_actions.push(RibbonAction::RemoveSymbolicKeyword);
                                     ui.close();
                                 }
-                            }
-                        });
-                        ui.separator();
-                        ui.label(egui::RichText::new("Engineering Units").strong());
-                        ui.separator();
-                        egui::ScrollArea::vertical()
-                            .max_height(320.0)
-                            .show(ui, |ui| {
-                                for &category in UnitCategory::ALL {
-                                    ui.label(
-                                        egui::RichText::new(category.label())
-                                            .small()
-                                            .strong(),
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        for item in UNIT_PALETTE
-                                            .iter()
-                                            .filter(|u| u.category == category)
-                                        {
+                                if ui.button("Hide LHS").clicked() {
+                                    ribbon_actions.push(RibbonAction::ToggleHideSymbolicLhs);
+                                    ui.close();
+                                }
+                                if ui.button("Hide Keywords").clicked() {
+                                    ribbon_actions.push(RibbonAction::ToggleHideSymbolicKeywords);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                ui.label(egui::RichText::new("Keywords").small().strong());
+                                egui::Grid::new("ribbon_symbolic_keywords_grid")
+                                    .num_columns(3)
+                                    .spacing([4.0, 3.0])
+                                    .show(ui, |ui| {
+                                        for (idx, item) in SYMBOLIC_KEYWORDS.iter().enumerate() {
                                             if ui
-                                                .button(item.symbol)
-                                                .on_hover_text(format!(
-                                                    "{} ({})",
-                                                    item.label, item.symbol
-                                                ))
+                                                .button(item.name)
+                                                .on_hover_text(item.description)
                                                 .clicked()
                                             {
-                                                ribbon_actions
-                                                    .push(RibbonAction::InsertUnit(item.symbol));
+                                                ribbon_actions.push(
+                                                    RibbonAction::AddSymbolicKeyword(item.name),
+                                                );
                                                 ui.close();
+                                            }
+                                            if (idx + 1) % 3 == 0 {
+                                                ui.end_row();
                                             }
                                         }
                                     });
-                                    ui.add_space(2.0);
-                                }
-                            });
-                    });
-                }
-                RibbonTab::MatricesTables => {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().button_padding.x = 4.0;
-                    ui.vertical(|ui| {
-                        ui.label(format!("Insert Matrix: {picker_rows}×{picker_cols}"));
-                        egui::Grid::new("ribbon_matrix_size_picker")
-                            .spacing([1.0, 1.0])
-                            .show(ui, |ui| {
-                                for r in 1..=6usize {
-                                    for c in 1..=8usize {
-                                        let selected = r <= picker_rows && c <= picker_cols;
-                                        let text = if selected { "■" } else { "□" };
-                                        let btn = egui::Button::new(text)
-                                            .min_size(Vec2::splat(13.0));
+                                ui.separator();
+                                ui.label(egui::RichText::new("Modifiers").small().strong());
+                                ui.horizontal_wrapped(|ui| {
+                                    for item in SYMBOLIC_MODIFIERS {
                                         if ui
-                                            .add(btn)
-                                            .on_hover_text(format!("Insert {r}×{c} matrix"))
+                                            .button(item.name)
+                                            .on_hover_text(item.description)
                                             .clicked()
                                         {
-                                            ribbon_actions.push(RibbonAction::MatrixSetSize {
-                                                rows: r,
-                                                cols: c,
-                                            });
+                                            ribbon_actions.push(
+                                                RibbonAction::AddSymbolicKeyword(item.name),
+                                            );
+                                            ui.close();
                                         }
                                     }
-                                    ui.end_row();
-                                }
+                                });
                             });
-                    });
-                    ui.separator();
-                    if ui
-                        .button("Insert Above")
-                        .on_hover_text("Insert a row above the active matrix cell")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::MatrixInsertRowAbove);
-                    }
-                    if ui
-                        .button("Insert Below")
-                        .on_hover_text("Insert a row below the active matrix cell")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::MatrixInsertRowBelow);
-                    }
-                    if ui
-                        .button("Insert Left")
-                        .on_hover_text("Insert a column left of the active matrix cell")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::MatrixInsertColLeft);
-                    }
-                    if ui
-                        .button("Insert Right")
-                        .on_hover_text("Insert a column right of the active matrix cell")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::MatrixInsertColRight);
-                    }
-                    if ui
-                        .button("Delete Row")
-                        .on_hover_text("Delete the active matrix row")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::MatrixDeleteRow);
-                    }
-                    if ui
-                        .button("Delete Column")
-                        .on_hover_text("Delete the active matrix column")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::MatrixDeleteCol);
-                    }
-                    ui.separator();
-                    ui.menu_button("Matrix Operators", |ui| {
-                        ui.label(egui::RichText::new("Matrix & Vector Operators").strong());
-                        ui.separator();
-                        egui::Grid::new("ribbon_matrix_operators_grid")
-                            .num_columns(2)
-                            .spacing([6.0, 4.0])
-                            .show(ui, |ui| {
-                                for (idx, item) in MATRIX_OPERATORS.iter().enumerate() {
+                            ui.menu_button("Constants", |ui| {
+                                ui.label(egui::RichText::new("Math Constants").strong());
+                                ui.separator();
+                                egui::Grid::new("ribbon_constants_grid")
+                                    .num_columns(2)
+                                    .spacing([6.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for (idx, item) in CONSTANTS_PALETTE.iter().enumerate() {
+                                            if ui
+                                                .button(format!("{}  {}", item.symbol, item.label))
+                                                .clicked()
+                                            {
+                                                ribbon_actions.push(RibbonAction::InsertConstant(
+                                                    item.symbol,
+                                                ));
+                                                ui.close();
+                                            }
+                                            if (idx + 1) % 2 == 0 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.menu_button("Labels", |ui| {
+                                ui.label(egui::RichText::new("Identifier Labels").strong());
+                                ui.separator();
+                                for &label in IdentifierLabel::ALL {
                                     if ui
-                                        .button(format!("{}  {}", item.glyph, item.label))
+                                        .selectable_label(
+                                            active_label == label,
+                                            label.label(),
+                                        )
                                         .on_hover_text(format!(
-                                            "{} (shortcut: {})",
-                                            item.label, item.shortcut
+                                            "Assign '{}' label style to the active token",
+                                            label.label()
                                         ))
                                         .clicked()
                                     {
-                                        ribbon_actions
-                                            .push(RibbonAction::InsertMatrixOperator(item.kind));
+                                        ribbon_actions.push(RibbonAction::SetLabel(label));
                                         ui.close();
-                                    }
-                                    if (idx + 1) % 2 == 0 {
-                                        ui.end_row();
                                     }
                                 }
                             });
+                            ui.menu_button("Units", |ui| {
+                                ui.label(egui::RichText::new("Unit System").strong());
+                                ui.horizontal_wrapped(|ui| {
+                                    for &kind in UnitSystemSetting::ALL {
+                                        if ui
+                                            .selectable_label(
+                                                unit_system == kind,
+                                                kind.label(),
+                                            )
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::SetUnitSystem(kind));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                ui.label(egui::RichText::new("Engineering Units").strong());
+                                ui.separator();
+                                egui::ScrollArea::vertical()
+                                    .max_height(320.0)
+                                    .show(ui, |ui| {
+                                        for &category in UnitCategory::ALL {
+                                            ui.label(
+                                                egui::RichText::new(category.label())
+                                                    .small()
+                                                    .strong(),
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                for item in UNIT_PALETTE
+                                                    .iter()
+                                                    .filter(|u| u.category == category)
+                                                {
+                                                    if ui
+                                                        .button(item.symbol)
+                                                        .on_hover_text(format!(
+                                                            "{} ({})",
+                                                            item.label, item.symbol
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        ribbon_actions.push(
+                                                            RibbonAction::InsertUnit(item.symbol),
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(2.0);
+                                        }
+                                    });
+                            });
+                        });
+                    });
+                }
+                RibbonTab::MatricesTables => {
+                    ribbon_group(ui, "Matrix Size", |ui| {
+                        ribbon_row(ui, |ui| {
+                            ui.menu_button("Insert Matrix ▾", |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Insert Matrix ({}×{})",
+                                        picker_rows, picker_cols
+                                    ))
+                                    .strong(),
+                                );
+                                ui.separator();
+                                egui::Grid::new("ribbon_matrix_size_picker")
+                                    .spacing([1.0, 1.0])
+                                    .show(ui, |ui| {
+                                        for r in 1..=6usize {
+                                            for c in 1..=8usize {
+                                                let selected = r <= picker_rows && c <= picker_cols;
+                                                let text = if selected { "■" } else { "□" };
+                                                let btn = egui::Button::new(text)
+                                                    .min_size(Vec2::splat(13.0));
+                                                if ui
+                                                    .add(btn)
+                                                    .on_hover_text(format!(
+                                                        "Insert {r}×{c} matrix"
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    ribbon_actions.push(
+                                                        RibbonAction::MatrixSetSize {
+                                                            rows: r,
+                                                            cols: c,
+                                                        },
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                            ui.label(
+                                egui::RichText::new(format!("{}×{}", picker_rows, picker_cols))
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                        ribbon_row(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Pick rows × columns")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    });
+                    ribbon_group(ui, "Rows & Columns", |ui| {
+                        ribbon_row(ui, |ui| {
+                            if ui
+                                .button("Insert Above")
+                                .on_hover_text("Insert a row above the active matrix cell")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::MatrixInsertRowAbove);
+                            }
+                            if ui
+                                .button("Insert Below")
+                                .on_hover_text("Insert a row below the active matrix cell")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::MatrixInsertRowBelow);
+                            }
+                            if ui
+                                .button("Insert Left")
+                                .on_hover_text("Insert a column left of the active matrix cell")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::MatrixInsertColLeft);
+                            }
+                        });
+                        ribbon_row(ui, |ui| {
+                            if ui
+                                .button("Insert Right")
+                                .on_hover_text("Insert a column right of the active matrix cell")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::MatrixInsertColRight);
+                            }
+                            if ui
+                                .button("Delete Row")
+                                .on_hover_text("Delete the active matrix row")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::MatrixDeleteRow);
+                            }
+                            if ui
+                                .button("Delete Column")
+                                .on_hover_text("Delete the active matrix column")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::MatrixDeleteCol);
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Operators", |ui| {
+                        ribbon_row(ui, |ui| {
+                            ui.menu_button("Matrix Operators", |ui| {
+                                ui.label(
+                                    egui::RichText::new("Matrix & Vector Operators").strong(),
+                                );
+                                ui.separator();
+                                egui::Grid::new("ribbon_matrix_operators_grid")
+                                    .num_columns(2)
+                                    .spacing([6.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for (idx, item) in MATRIX_OPERATORS.iter().enumerate() {
+                                            if ui
+                                                .button(format!("{}  {}", item.glyph, item.label))
+                                                .on_hover_text(format!(
+                                                    "{} (shortcut: {})",
+                                                    item.label, item.shortcut
+                                                ))
+                                                .clicked()
+                                            {
+                                                ribbon_actions.push(
+                                                    RibbonAction::InsertMatrixOperator(item.kind),
+                                                );
+                                                ui.close();
+                                            }
+                                            if (idx + 1) % 2 == 0 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            });
+                        });
+                        ribbon_row(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Wrap active matrix")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        });
                     });
                 }
                 RibbonTab::Formatting => {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().button_padding.x = 4.0;
                     let target_name = if format_target.is_some() {
                         "Region"
                     } else {
                         "Worksheet"
                     };
-                    ui.label(format!("Apply to: {target_name}"));
-                    ui.separator();
-                    ui.menu_button(
-                        format!("Number: {}", number_style_label(active_result_format.number_style)),
-                        |ui| {
-                            for style in [
-                                NumberStyle::General,
-                                NumberStyle::Decimal,
-                                NumberStyle::Scientific,
-                                NumberStyle::Engineering,
-                                NumberStyle::Percent,
-                                NumberStyle::Fraction,
-                            ] {
-                                if ui
-                                    .selectable_label(
-                                        active_result_format.number_style == style,
-                                        number_style_label(style),
-                                    )
-                                    .clicked()
-                                {
-                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                                        ResultFormatEdit::SetNumberStyle(Some(style)),
-                                    ));
-                                    ui.close();
-                                }
-                            }
-                            if format_target.is_some() {
-                                ui.separator();
-                                if ui.button("Inherit Worksheet").clicked() {
-                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                                        ResultFormatEdit::SetNumberStyle(None),
-                                    ));
-                                    ui.close();
-                                }
-                            }
-                        },
-                    );
-                    ui.label("Precision:");
-                    if ui
-                        .add_enabled(
-                            active_result_format.precision > 0,
-                            egui::Button::new("−"),
-                        )
-                        .on_hover_text("Decrease decimal places")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                            ResultFormatEdit::SetPrecision(Some(
-                                active_result_format.precision.saturating_sub(1),
-                            )),
-                        ));
-                    }
-                    ui.label(egui::RichText::new(active_result_format.precision.to_string()).strong());
-                    if ui
-                        .add_enabled(
-                            active_result_format.precision < 15,
-                            egui::Button::new("+"),
-                        )
-                        .on_hover_text("Increase decimal places")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                            ResultFormatEdit::SetPrecision(Some(
-                                active_result_format.precision.saturating_add(1).min(15),
-                            )),
-                        ));
-                    }
-                    let mut trailing = active_result_format.show_trailing_zeros;
-                    if ui
-                        .checkbox(&mut trailing, "Trailing Zeros")
-                        .on_hover_text("Show trailing zeros after the decimal point")
-                        .changed()
-                    {
-                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                            ResultFormatEdit::SetTrailingZeros(Some(trailing)),
-                        ));
-                    }
-                    let mut mixed = active_result_format.use_mixed_numbers;
-                    if ui
-                        .checkbox(&mut mixed, "Mixed")
-                        .on_hover_text("Display improper fractions as mixed numbers")
-                        .changed()
-                    {
-                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                            ResultFormatEdit::SetMixedNumbers(Some(mixed)),
-                        ));
-                    }
-                    ui.menu_button(
-                        format!("Radix: {}", radix_label(active_result_format.radix)),
-                        |ui| {
-                            for radix in [Radix::Decimal, Radix::Binary, Radix::Octal, Radix::Hexadecimal] {
-                                if ui
-                                    .selectable_label(
-                                        active_result_format.radix == radix,
-                                        radix_label(radix),
-                                    )
-                                    .clicked()
-                                {
-                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                                        ResultFormatEdit::SetRadix(Some(radix)),
-                                    ));
-                                    ui.close();
-                                }
-                            }
-                        },
-                    );
-                    ui.menu_button(
-                        format!(
-                            "Complex: {}",
-                            complex_label(active_result_format.complex_display)
-                        ),
-                        |ui| {
-                            for display in [
-                                ComplexDisplay::CartesianI,
-                                ComplexDisplay::CartesianJ,
-                                ComplexDisplay::PolarRadians,
-                                ComplexDisplay::PolarPiRadians,
-                                ComplexDisplay::PolarDegrees,
-                            ] {
-                                if ui
-                                    .selectable_label(
-                                        active_result_format.complex_display == display,
-                                        complex_label(display),
-                                    )
-                                    .clicked()
-                                {
-                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                                        ResultFormatEdit::SetComplex(Some(display)),
-                                    ));
-                                    ui.close();
-                                }
-                            }
-                        },
-                    );
-                    ui.menu_button("Thresholds", |ui| {
-                        ui.label(egui::RichText::new("Display Thresholds").strong());
-                        ui.separator();
-                        let mut zero = active_result_format.zero_threshold;
-                        ui.label("Zero threshold:");
-                        if ui
-                            .add(egui::Slider::new(&mut zero, 0..=307))
-                            .changed()
-                        {
-                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                                ResultFormatEdit::SetZeroThreshold(Some(zero)),
-                            ));
-                        }
-                        let mut complex = active_result_format.complex_threshold;
-                        ui.label("Complex threshold:");
-                        if ui
-                            .add(egui::Slider::new(&mut complex, 0..=307))
-                            .changed()
-                        {
-                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                                ResultFormatEdit::SetComplexThreshold(Some(complex)),
-                            ));
-                        }
-                        let mut exp = active_result_format.exponential_threshold;
-                        ui.label("Exponential threshold:");
-                        if ui
-                            .add(egui::Slider::new(&mut exp, 0..=15))
-                            .changed()
-                        {
-                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                                ResultFormatEdit::SetExponentialThreshold(Some(exp)),
-                            ));
-                        }
-                    });
-                    ui.menu_button("Matrix", |ui| {
-                        ui.label(egui::RichText::new("Matrix Display").strong());
-                        ui.separator();
-                        let mut show_indices = active_result_format.matrix.show_indices;
-                        if ui
-                            .checkbox(&mut show_indices, "Show Indices")
-                            .on_hover_text("Show row and column indices on matrix results")
-                            .changed()
-                        {
-                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                                ResultFormatEdit::SetMatrixShowIndices(Some(show_indices)),
-                            ));
-                        }
-                        let mut expand_nested = active_result_format.matrix.expand_nested_arrays;
-                        if ui
-                            .checkbox(&mut expand_nested, "Expand Nested Arrays")
-                            .changed()
-                        {
-                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                                ResultFormatEdit::SetMatrixExpandNested(Some(expand_nested)),
-                            ));
-                        }
-                    });
-                    ui.menu_button(format!("Labels: {}", active_label.label()), |ui| {
-                        ui.label(egui::RichText::new("Identifier Label Styling").strong());
-                        ui.separator();
-                        for &label in IdentifierLabel::ALL {
+                    ribbon_group(ui, "Number & Radix", |ui| {
+                        ribbon_row(ui, |ui| {
+                            ui.label(format!("Apply to: {target_name}"));
+                            ui.menu_button(
+                                format!(
+                                    "Number: {}",
+                                    number_style_label(active_result_format.number_style)
+                                ),
+                                |ui| {
+                                    for style in [
+                                        NumberStyle::General,
+                                        NumberStyle::Decimal,
+                                        NumberStyle::Scientific,
+                                        NumberStyle::Engineering,
+                                        NumberStyle::Percent,
+                                        NumberStyle::Fraction,
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                active_result_format.number_style == style,
+                                                number_style_label(style),
+                                            )
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                                ResultFormatEdit::SetNumberStyle(Some(style)),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                    if format_target.is_some() {
+                                        ui.separator();
+                                        if ui.button("Inherit Worksheet").clicked() {
+                                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                                ResultFormatEdit::SetNumberStyle(None),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                },
+                            );
+                            ui.menu_button(
+                                format!("Radix: {}", radix_label(active_result_format.radix)),
+                                |ui| {
+                                    for radix in [
+                                        Radix::Decimal,
+                                        Radix::Binary,
+                                        Radix::Octal,
+                                        Radix::Hexadecimal,
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                active_result_format.radix == radix,
+                                                radix_label(radix),
+                                            )
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                                ResultFormatEdit::SetRadix(Some(radix)),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        ribbon_row(ui, |ui| {
+                            ui.menu_button(
+                                format!(
+                                    "Complex: {}",
+                                    complex_label(active_result_format.complex_display)
+                                ),
+                                |ui| {
+                                    for display in [
+                                        ComplexDisplay::CartesianI,
+                                        ComplexDisplay::CartesianJ,
+                                        ComplexDisplay::PolarRadians,
+                                        ComplexDisplay::PolarPiRadians,
+                                        ComplexDisplay::PolarDegrees,
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                active_result_format.complex_display == display,
+                                                complex_label(display),
+                                            )
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                                ResultFormatEdit::SetComplex(Some(display)),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                },
+                            );
+                            let mut trailing = active_result_format.show_trailing_zeros;
                             if ui
-                                .selectable_label(active_label == label, label.label())
+                                .checkbox(&mut trailing, "Trailing Zeros")
+                                .on_hover_text("Show trailing zeros after the decimal point")
+                                .changed()
+                            {
+                                ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                    ResultFormatEdit::SetTrailingZeros(Some(trailing)),
+                                ));
+                            }
+                            let mut mixed = active_result_format.use_mixed_numbers;
+                            if ui
+                                .checkbox(&mut mixed, "Mixed")
+                                .on_hover_text("Display improper fractions as mixed numbers")
+                                .changed()
+                            {
+                                ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                    ResultFormatEdit::SetMixedNumbers(Some(mixed)),
+                                ));
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Precision & Display", |ui| {
+                        ribbon_row(ui, |ui| {
+                            ui.label("Precision:");
+                            if ui
+                                .add_enabled(
+                                    active_result_format.precision > 0,
+                                    egui::Button::new("−"),
+                                )
+                                .on_hover_text("Decrease decimal places")
                                 .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::SetLabel(label));
-                                ui.close();
+                                ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                    ResultFormatEdit::SetPrecision(Some(
+                                        active_result_format.precision.saturating_sub(1),
+                                    )),
+                                ));
                             }
-                        }
+                            ui.label(
+                                egui::RichText::new(active_result_format.precision.to_string())
+                                    .strong(),
+                            );
+                            if ui
+                                .add_enabled(
+                                    active_result_format.precision < 15,
+                                    egui::Button::new("+"),
+                                )
+                                .on_hover_text("Increase decimal places")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                    ResultFormatEdit::SetPrecision(Some(
+                                        active_result_format
+                                            .precision
+                                            .saturating_add(1)
+                                            .min(15),
+                                    )),
+                                ));
+                            }
+                            ui.menu_button("Matrix", |ui| {
+                                ui.label(egui::RichText::new("Matrix Display").strong());
+                                ui.separator();
+                                let mut show_indices = active_result_format.matrix.show_indices;
+                                if ui
+                                    .checkbox(&mut show_indices, "Show Indices")
+                                    .on_hover_text("Show row and column indices on matrix results")
+                                    .changed()
+                                {
+                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                        ResultFormatEdit::SetMatrixShowIndices(Some(show_indices)),
+                                    ));
+                                }
+                                let mut expand_nested =
+                                    active_result_format.matrix.expand_nested_arrays;
+                                if ui
+                                    .checkbox(&mut expand_nested, "Expand Nested Arrays")
+                                    .changed()
+                                {
+                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                        ResultFormatEdit::SetMatrixExpandNested(Some(
+                                            expand_nested,
+                                        )),
+                                    ));
+                                }
+                            });
+                        });
+                        ribbon_row(ui, |ui| {
+                            ui.menu_button("Thresholds", |ui| {
+                                ui.label(egui::RichText::new("Display Thresholds").strong());
+                                ui.separator();
+                                let mut zero = active_result_format.zero_threshold;
+                                ui.label("Zero threshold:");
+                                if ui.add(egui::Slider::new(&mut zero, 0..=307)).changed() {
+                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                        ResultFormatEdit::SetZeroThreshold(Some(zero)),
+                                    ));
+                                }
+                                let mut complex = active_result_format.complex_threshold;
+                                ui.label("Complex threshold:");
+                                if ui.add(egui::Slider::new(&mut complex, 0..=307)).changed() {
+                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                        ResultFormatEdit::SetComplexThreshold(Some(complex)),
+                                    ));
+                                }
+                                let mut exp = active_result_format.exponential_threshold;
+                                ui.label("Exponential threshold:");
+                                if ui.add(egui::Slider::new(&mut exp, 0..=15)).changed() {
+                                    ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                        ResultFormatEdit::SetExponentialThreshold(Some(exp)),
+                                    ));
+                                }
+                            });
+                            ui.menu_button(
+                                format!("Labels: {}", active_label.label()),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Identifier Label Styling").strong(),
+                                    );
+                                    ui.separator();
+                                    for &label in IdentifierLabel::ALL {
+                                        if ui
+                                            .selectable_label(active_label == label, label.label())
+                                            .clicked()
+                                        {
+                                            ribbon_actions.push(RibbonAction::SetLabel(label));
+                                            ui.close();
+                                        }
+                                    }
+                                },
+                            );
+                            if ui
+                                .add_enabled(
+                                    custom_format_active || target_has_override,
+                                    egui::Button::new("Clear Override"),
+                                )
+                                .on_hover_text("Clear per-region result formatting overrides")
+                                .clicked()
+                            {
+                                ribbon_actions.push(RibbonAction::ResultFormatEdit(
+                                    ResultFormatEdit::ClearAll,
+                                ));
+                            }
+                        });
                     });
-                    if ui
-                        .add_enabled(
-                            custom_format_active || target_has_override,
-                            egui::Button::new("Clear Override"),
-                        )
-                        .on_hover_text("Clear per-region result formatting overrides")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::ResultFormatEdit(
-                            ResultFormatEdit::ClearAll,
-                        ));
-                    }
                 }
-                RibbonTab::TextFormatting => {}
                 RibbonTab::Plots => {
                     let plot_enabled = active_plot.is_some() && !editing;
                     let plot_info = active_plot;
                     let active_kind = active_plot.map(|info| info.kind);
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.spacing_mut().button_padding = egui::vec2(2.0, 2.0);
-                    if ui
-                        .add_enabled(!editing, egui::Button::new("XY Plot"))
-                        .on_hover_text("Insert an interactive XY plot at the insertion point (Ctrl+2)")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::InsertXyPlot);
-                    }
-                    if ui
-                        .add_enabled(!editing, egui::Button::new("Polar Plot"))
-                        .on_hover_text("Insert an interactive polar plot at the insertion point (Ctrl+7)")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::InsertPolarPlot);
-                    }
-                    if ui
-                        .add_enabled(!editing, egui::Button::new("Contour"))
-                        .on_hover_text("Insert a 2D contour plot at the insertion point (Ctrl+5)")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::InsertContourPlot);
-                    }
-                    if ui
-                        .add_enabled(!editing, egui::Button::new("3D Plot"))
-                        .on_hover_text("Insert an interactive 3D surface/mesh/scatter plot (Ctrl+3)")
-                        .clicked()
-                    {
-                        ribbon_actions.push(RibbonAction::InsertPlot3DPlot);
-                    }
-                    ui.separator();
-                    if active_kind == Some(PlotKind::Contour) {
-                        ui.add_enabled_ui(plot_enabled, |ui| {
+                    ribbon_group(ui, "Insert", |ui| {
+                        ribbon_row(ui, |ui| {
                             if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.contour_filled),
-                                    "Fill",
+                                .add_enabled(!editing, egui::Button::new("XY Plot"))
+                                .on_hover_text(
+                                    "Insert an interactive XY plot at the insertion point (Ctrl+2)",
                                 )
-                                .on_hover_text("Toggle filled contour color bands")
                                 .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::PlotToggleContourFill);
+                                ribbon_actions.push(RibbonAction::InsertXyPlot);
                             }
                             if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.contour_labels),
-                                    "Labels",
+                                .add_enabled(!editing, egui::Button::new("Polar Plot"))
+                                .on_hover_text(
+                                    "Insert an interactive polar plot at the insertion point (Ctrl+4)",
                                 )
-                                .on_hover_text("Toggle contour value labels")
                                 .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::PlotToggleContourLabels);
+                                ribbon_actions.push(RibbonAction::InsertPolarPlot);
                             }
                             if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.contour_colorbar),
-                                    "Colorbar",
+                                .add_enabled(!editing, egui::Button::new("Contour"))
+                                .on_hover_text(
+                                    "Insert a 2D contour plot at the insertion point (Ctrl+5)",
                                 )
-                                .on_hover_text("Toggle contour color bar legend")
                                 .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::PlotToggleContourColorbar);
+                                ribbon_actions.push(RibbonAction::InsertContourPlot);
                             }
                             if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.show_axis_expressions),
-                                    "Axis Expr",
+                                .add_enabled(!editing, egui::Button::new("3D Plot"))
+                                .on_hover_text(
+                                    "Insert an interactive 3D surface/mesh/scatter plot (Ctrl+3)",
                                 )
-                                .on_hover_text("Toggle inline axis-expression placeholders")
                                 .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                                ribbon_actions.push(RibbonAction::InsertPlot3DPlot);
                             }
                         });
-                    } else if active_kind == Some(PlotKind::Plot3D) {
-                        ui.add_enabled_ui(plot_enabled, |ui| {
+                        ribbon_row(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("At cursor / insertion")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    });
+                    ribbon_group(ui, "Trace", |ui| {
+                        ribbon_row(ui, |ui| {
                             if ui
-                                .button("Add Trace")
-                                .on_hover_text("Add another 3D trace expression row")
+                                .add_enabled(plot_enabled, egui::Button::new("Add Trace"))
+                                .on_hover_text("Add another trace expression row to the active plot")
                                 .clicked()
                             {
                                 ribbon_actions.push(RibbonAction::PlotAddTrace);
                             }
                             if ui
                                 .add_enabled(
-                                    plot_info.is_some_and(|info| info.trace_count > 0),
+                                    plot_enabled
+                                        && active_plot.is_some_and(|info| info.trace_count > 0),
                                     egui::Button::new("Remove Trace"),
                                 )
-                                .on_hover_text("Remove the active 3D trace")
+                                .on_hover_text("Remove the active trace from the plot")
                                 .clicked()
                             {
                                 ribbon_actions.push(RibbonAction::PlotDeleteTrace);
                             }
-                            ui.separator();
-                            if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.plot3d_wireframe),
-                                    "Wireframe",
-                                )
-                                .on_hover_text("Toggle 3D wireframe edges")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggle3DWireframe);
-                            }
-                            if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.plot3d_surface_fill),
-                                    "Surface Fill",
-                                )
-                                .on_hover_text("Toggle shaded 3D surface fill")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggle3DSurfaceFill);
-                            }
-                            if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.plot3d_use_colormap),
-                                    "Colormap",
-                                )
-                                .on_hover_text("Toggle colormap surface coloring")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggle3DColormap);
-                            }
-                            ui.menu_button("Palette", |ui| {
-                                if let Some(info) = plot_info {
-                                    for &(colormap, label) in PLOT_COLORMAPS {
-                                        if ui
-                                            .selectable_label(info.plot3d_colormap == colormap, label)
-                                            .clicked()
-                                        {
-                                            ribbon_actions
-                                                .push(RibbonAction::PlotSet3DColormap(colormap));
-                                            ui.close();
-                                        }
+                            if active_kind == Some(PlotKind::Plot3D) {
+                                ui.add_enabled_ui(plot_enabled, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            plot_info.is_some_and(|info| info.plot3d_wireframe),
+                                            "Wireframe",
+                                        )
+                                        .on_hover_text("Toggle 3D wireframe edges")
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotToggle3DWireframe);
                                     }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Select the 3D colormap palette");
-                            let perspective = plot_info.is_some_and(|info| info.plot3d_perspective);
-                            if ui
-                                .selectable_label(
-                                    perspective,
-                                    if perspective {
-                                        "Perspective"
-                                    } else {
-                                        "Orthographic"
-                                    },
-                                )
-                                .on_hover_text("Toggle Perspective/Orthographic 3D projection")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggle3DProjection);
-                            }
-                            if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.plot3d_colorbar),
-                                    "Colorbar",
-                                )
-                                .on_hover_text("Toggle 3D Z color bar legend")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggle3DColorbar);
-                            }
-                            if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.show_axis_expressions),
-                                    "Axis Expr",
-                                )
-                                .on_hover_text("Toggle inline axis-expression placeholders")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
+                                    if ui
+                                        .selectable_label(
+                                            plot_info
+                                                .is_some_and(|info| info.plot3d_surface_fill),
+                                            "Surface Fill",
+                                        )
+                                        .on_hover_text("Toggle shaded 3D surface fill")
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotToggle3DSurfaceFill);
+                                    }
+                                });
+                            } else if active_kind == Some(PlotKind::Contour) {
+                                ui.add_enabled_ui(plot_enabled, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            plot_info.is_some_and(|info| info.contour_filled),
+                                            "Fill",
+                                        )
+                                        .on_hover_text("Toggle filled contour color bands")
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotToggleContourFill);
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            plot_info.is_some_and(|info| info.contour_labels),
+                                            "Labels",
+                                        )
+                                        .on_hover_text("Toggle contour value labels")
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotToggleContourLabels);
+                                    }
+                                });
+                            } else {
+                                ui.add_enabled_ui(plot_enabled, |ui| {
+                                    ui.menu_button("Trace Type", |ui| {
+                                        if let Some(info) = plot_info {
+                                            for &(style, label) in PLOT_TRACE_STYLES {
+                                                if ui
+                                                    .selectable_label(
+                                                        info.trace_style == style,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ribbon_actions.push(
+                                                        RibbonAction::PlotSetTraceStyle(style),
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "Trace rendering style (Line, Bar, Scatter, …)",
+                                    );
+                                    ui.menu_button("Line Style", |ui| {
+                                        if let Some(info) = plot_info {
+                                            for &(style, label) in PLOT_LINE_STYLES {
+                                                if ui
+                                                    .selectable_label(
+                                                        info.line_style == style,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ribbon_actions.push(
+                                                        RibbonAction::PlotSetLineStyle(style),
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("Trace line dash style");
+                                });
                             }
                         });
-                    } else {
-                        if ui
-                            .add_enabled(plot_enabled, egui::Button::new("Add Trace"))
-                            .on_hover_text("Add another trace expression row to the active plot")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotAddTrace);
-                        }
-                        if ui
-                            .add_enabled(
-                                plot_enabled
-                                    && active_plot.is_some_and(|info| info.trace_count > 0),
-                                egui::Button::new("Remove Trace"),
-                            )
-                            .on_hover_text("Remove the active trace from the plot")
-                            .clicked()
-                        {
-                            ribbon_actions.push(RibbonAction::PlotDeleteTrace);
-                        }
-                        ui.add_enabled_ui(plot_enabled, |ui| {
-                            ui.menu_button("Trace Type", |ui| {
-                                if let Some(info) = plot_info {
-                                    for &(style, label) in PLOT_TRACE_STYLES {
-                                        if ui
-                                            .selectable_label(info.trace_style == style, label)
-                                            .clicked()
-                                        {
-                                            ribbon_actions.push(RibbonAction::PlotSetTraceStyle(style));
-                                            ui.close();
-                                        }
+                        ribbon_row(ui, |ui| {
+                            if active_kind == Some(PlotKind::Plot3D) {
+                                ui.add_enabled_ui(plot_enabled, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            plot_info
+                                                .is_some_and(|info| info.plot3d_use_colormap),
+                                            "Colormap",
+                                        )
+                                        .on_hover_text("Toggle colormap surface coloring")
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotToggle3DColormap);
                                     }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Trace rendering style (Line, Bar, Scatter, …)");
-                            ui.menu_button("Line Style", |ui| {
-                                if let Some(info) = plot_info {
-                                    for &(style, label) in PLOT_LINE_STYLES {
-                                        if ui
-                                            .selectable_label(info.line_style == style, label)
-                                            .clicked()
-                                        {
-                                            ribbon_actions.push(RibbonAction::PlotSetLineStyle(style));
-                                            ui.close();
+                                    ui.menu_button("Palette", |ui| {
+                                        if let Some(info) = plot_info {
+                                            for &(colormap, label) in PLOT_COLORMAPS {
+                                                if ui
+                                                    .selectable_label(
+                                                        info.plot3d_colormap == colormap,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ribbon_actions.push(
+                                                        RibbonAction::PlotSet3DColormap(colormap),
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
                                         }
+                                    })
+                                    .response
+                                    .on_hover_text("Select the 3D colormap palette");
+                                    let perspective =
+                                        plot_info.is_some_and(|info| info.plot3d_perspective);
+                                    if ui
+                                        .selectable_label(
+                                            perspective,
+                                            if perspective {
+                                                "Perspective"
+                                            } else {
+                                                "Orthographic"
+                                            },
+                                        )
+                                        .on_hover_text(
+                                            "Toggle Perspective/Orthographic 3D projection",
+                                        )
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotToggle3DProjection);
                                     }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Trace line dash style");
-                            ui.menu_button("Thickness", |ui| {
-                                if let Some(info) = plot_info {
-                                    for &thickness in PLOT_THICKNESSES {
-                                        let label = format_thickness(thickness);
-                                        if ui
-                                            .selectable_label(
-                                                (info.thickness - thickness).abs() < 1e-6,
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            ribbon_actions.push(RibbonAction::PlotSetThickness(thickness));
-                                            ui.close();
+                                    if ui
+                                        .selectable_label(
+                                            plot_info
+                                                .is_some_and(|info| info.plot3d_colorbar),
+                                            "Colorbar",
+                                        )
+                                        .on_hover_text("Toggle 3D Z color bar legend")
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotToggle3DColorbar);
+                                    }
+                                });
+                            } else if active_kind == Some(PlotKind::Contour) {
+                                ui.add_enabled_ui(plot_enabled, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            plot_info
+                                                .is_some_and(|info| info.contour_colorbar),
+                                            "Colorbar",
+                                        )
+                                        .on_hover_text("Toggle contour color bar legend")
+                                        .clicked()
+                                    {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotToggleContourColorbar);
+                                    }
+                                });
+                            } else {
+                                ui.add_enabled_ui(plot_enabled, |ui| {
+                                    ui.menu_button("Thickness", |ui| {
+                                        if let Some(info) = plot_info {
+                                            for &thickness in PLOT_THICKNESSES {
+                                                let label = format_thickness(thickness);
+                                                if ui
+                                                    .selectable_label(
+                                                        (info.thickness - thickness).abs()
+                                                            < 1e-6,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ribbon_actions.push(
+                                                        RibbonAction::PlotSetThickness(
+                                                            thickness,
+                                                        ),
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
                                         }
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Trace line thickness in points");
-                            ui.menu_button("Symbol", |ui| {
-                                if let Some(info) = plot_info {
-                                    for &(symbol, label) in PLOT_SYMBOLS {
-                                        if ui
-                                            .selectable_label(info.symbol == symbol, label)
-                                            .clicked()
-                                        {
-                                            ribbon_actions.push(RibbonAction::PlotSetSymbol(symbol));
-                                            ui.close();
+                                    })
+                                    .response
+                                    .on_hover_text("Trace line thickness in points");
+                                    ui.menu_button("Symbol", |ui| {
+                                        if let Some(info) = plot_info {
+                                            for &(symbol, label) in PLOT_SYMBOLS {
+                                                if ui
+                                                    .selectable_label(
+                                                        info.symbol == symbol,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ribbon_actions.push(
+                                                        RibbonAction::PlotSetSymbol(symbol),
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
                                         }
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Trace point symbol marker");
-                            ui.menu_button("Color", |ui| {
-                                if let Some(info) = plot_info {
-                                    for &(label, color) in PLOT_COLORS {
-                                        let text = egui::RichText::new(format!("■ {label}"))
-                                            .color(Color32::from_rgb(color.r, color.g, color.b));
-                                        if ui
-                                            .selectable_label(info.color == color, text)
-                                            .clicked()
-                                        {
-                                            ribbon_actions.push(RibbonAction::PlotSetColor(color));
-                                            ui.close();
+                                    })
+                                    .response
+                                    .on_hover_text("Trace point symbol marker");
+                                    ui.menu_button("Color", |ui| {
+                                        if let Some(info) = plot_info {
+                                            for &(label, color) in PLOT_COLORS {
+                                                let text = egui::RichText::new(format!(
+                                                    "■ {label}"
+                                                ))
+                                                .color(Color32::from_rgb(
+                                                    color.r, color.g, color.b,
+                                                ));
+                                                if ui
+                                                    .selectable_label(info.color == color, text)
+                                                    .clicked()
+                                                {
+                                                    ribbon_actions.push(
+                                                        RibbonAction::PlotSetColor(color),
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
                                         }
+                                    })
+                                    .response
+                                    .on_hover_text("Trace color");
+                                    if ui
+                                        .selectable_label(
+                                            plot_info.is_some_and(|info| info.legend_visible),
+                                            "Legend",
+                                        )
+                                        .on_hover_text("Toggle the plot legend")
+                                        .clicked()
+                                    {
+                                        ribbon_actions.push(RibbonAction::PlotToggleLegend);
                                     }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Trace color");
-                            if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.legend_visible),
-                                    "Legend",
-                                )
-                                .on_hover_text("Toggle the plot legend")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggleLegend);
+                                });
                             }
                         });
-                        ui.separator();
-                        ui.add_enabled_ui(plot_enabled, |ui| {
-                            if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.log_x),
-                                    "Log Scale X",
-                                )
-                                .on_hover_text("Toggle base-10 logarithmic X/θ axis scaling")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggleLogX);
-                            }
-                            if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.log_y),
-                                    "Log Scale Y",
-                                )
-                                .on_hover_text("Toggle base-10 logarithmic Y/r axis scaling")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggleLogY);
-                            }
-                            let boxed = plot_info.is_none_or(|info| info.boxed);
-                            if ui
-                                .selectable_label(false, if boxed { "Boxed" } else { "Crossed" })
-                                .on_hover_text("Toggle Crossed/Boxed axis style")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggleBoxedCrossed);
-                            }
-                            let gridlines = plot_info
-                                .is_some_and(|info| info.gridlines_x || info.gridlines_y);
-                            if ui
-                                .selectable_label(gridlines, "Gridlines")
-                                .on_hover_text("Toggle plot gridlines")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggleGridlines);
-                            }
-                            ui.menu_button("Markers", |ui| {
-                                if ui.button("Vertical Marker").clicked() {
-                                    ribbon_actions.push(RibbonAction::PlotAddVerticalMarker);
-                                    ui.close();
-                                }
-                                if ui.button("Horizontal Marker").clicked() {
-                                    ribbon_actions.push(RibbonAction::PlotAddHorizontalMarker);
-                                    ui.close();
-                                }
+                    });
+                    ribbon_group(ui, "Axes & Style", |ui| {
+                        ribbon_row(ui, |ui| {
+                            ui.add_enabled_ui(plot_enabled, |ui| {
                                 if ui
-                                    .add_enabled(
-                                        plot_info.is_some_and(|info| info.marker_count > 0),
-                                        egui::Button::new("Clear Markers"),
+                                    .selectable_label(
+                                        plot_info.is_some_and(|info| info.log_x),
+                                        "Log Scale X",
+                                    )
+                                    .on_hover_text(
+                                        "Toggle base-10 logarithmic X/θ axis scaling",
                                     )
                                     .clicked()
                                 {
-                                    ribbon_actions.push(RibbonAction::PlotClearMarkers);
-                                    ui.close();
+                                    ribbon_actions.push(RibbonAction::PlotToggleLogX);
                                 }
-                            })
-                            .response
-                            .on_hover_text("Add or clear vertical/horizontal marker lines");
-                            if ui
-                                .selectable_label(plot_crosshair, "Crosshair")
-                                .on_hover_text("Toggle live hover crosshair and coordinate readout")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggleCrosshair);
-                            }
-                            if ui
-                                .selectable_label(
-                                    plot_info.is_some_and(|info| info.show_axis_expressions),
-                                    "Axis Expr",
-                                )
-                                .on_hover_text("Toggle inline axis-expression placeholders")
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::PlotToggleAxisExpressions);
-                            }
+                                if ui
+                                    .selectable_label(
+                                        plot_info.is_some_and(|info| info.log_y),
+                                        "Log Scale Y",
+                                    )
+                                    .on_hover_text(
+                                        "Toggle base-10 logarithmic Y/r axis scaling",
+                                    )
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::PlotToggleLogY);
+                                }
+                                let boxed = plot_info.is_none_or(|info| info.boxed);
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        if boxed { "Boxed" } else { "Crossed" },
+                                    )
+                                    .on_hover_text("Toggle Crossed/Boxed axis style")
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::PlotToggleBoxedCrossed);
+                                }
+                                let gridlines = plot_info
+                                    .is_some_and(|info| info.gridlines_x || info.gridlines_y);
+                                if ui
+                                    .selectable_label(gridlines, "Gridlines")
+                                    .on_hover_text("Toggle plot gridlines")
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::PlotToggleGridlines);
+                                }
+                            });
                         });
-                    }
+                        ribbon_row(ui, |ui| {
+                            ui.add_enabled_ui(plot_enabled, |ui| {
+                                ui.menu_button("Markers", |ui| {
+                                    if ui.button("Vertical Marker").clicked() {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotAddVerticalMarker);
+                                        ui.close();
+                                    }
+                                    if ui.button("Horizontal Marker").clicked() {
+                                        ribbon_actions
+                                            .push(RibbonAction::PlotAddHorizontalMarker);
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            plot_info.is_some_and(|info| info.marker_count > 0),
+                                            egui::Button::new("Clear Markers"),
+                                        )
+                                        .clicked()
+                                    {
+                                        ribbon_actions.push(RibbonAction::PlotClearMarkers);
+                                        ui.close();
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Add or clear vertical/horizontal marker lines",
+                                );
+                                if ui
+                                    .selectable_label(plot_crosshair, "Crosshair")
+                                    .on_hover_text(
+                                        "Toggle live hover crosshair and coordinate readout",
+                                    )
+                                    .clicked()
+                                {
+                                    ribbon_actions.push(RibbonAction::PlotToggleCrosshair);
+                                }
+                                if ui
+                                    .selectable_label(
+                                        plot_info.is_some_and(|info| info.show_axis_expressions),
+                                        "Axis Expr",
+                                    )
+                                    .on_hover_text(
+                                        "Toggle inline axis-expression placeholders",
+                                    )
+                                    .clicked()
+                                {
+                                    ribbon_actions
+                                        .push(RibbonAction::PlotToggleAxisExpressions);
+                                }
+                            });
+                        });
+                    });
                 }
                 RibbonTab::Document => {
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
+                    ribbon_group(ui, "Pages", |ui| {
+                        ribbon_row(ui, |ui| {
                             if ui
                                 .add_enabled(
                                     current_page > 0,
@@ -7938,22 +8542,15 @@ impl MathcrabApp {
                                     page_count > 1,
                                     icon_button(Icon::PageRemove, "Remove page"),
                                 )
-                                .on_hover_text("Remove the active page, keeping at least one page")
+                                .on_hover_text(
+                                    "Remove the active page, keeping at least one page",
+                                )
                                 .clicked()
                             {
                                 ribbon_actions.push(RibbonAction::RemovePage);
                             }
-                            if ui
-                                .add(icon_button(Icon::PageSetup, "Page setup…"))
-                                .on_hover_text(format!(
-                                    "Page size, orientation and margins (Ctrl/Cmd+Shift+P) · current: {page_setup_summary}"
-                                ))
-                                .clicked()
-                            {
-                                ribbon_actions.push(RibbonAction::OpenPageSetup);
-                            }
-                            ui.separator();
-                            ui.label("View:");
+                        });
+                        ribbon_row(ui, |ui| {
                             if ui
                                 .selectable_label(
                                     page_presentation.view_mode == PageViewMode::Page,
@@ -7962,7 +8559,8 @@ impl MathcrabApp {
                                 .on_hover_text("Paginated paper sheets view")
                                 .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::SetPageViewMode(PageViewMode::Page));
+                                ribbon_actions
+                                    .push(RibbonAction::SetPageViewMode(PageViewMode::Page));
                             }
                             if ui
                                 .selectable_label(
@@ -7977,7 +8575,6 @@ impl MathcrabApp {
                                 ribbon_actions
                                     .push(RibbonAction::SetPageViewMode(PageViewMode::Draft));
                             }
-                            ui.label("Grid size:");
                             if ui
                                 .selectable_label(
                                     page_presentation.grid_size == GridSize::Standard,
@@ -7986,7 +8583,8 @@ impl MathcrabApp {
                                 .on_hover_text("Standard 0.2 in (14.4 pt) grid")
                                 .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::SetGridSize(GridSize::Standard));
+                                ribbon_actions
+                                    .push(RibbonAction::SetGridSize(GridSize::Standard));
                             }
                             if ui
                                 .selectable_label(
@@ -7998,24 +8596,19 @@ impl MathcrabApp {
                             {
                                 ribbon_actions.push(RibbonAction::SetGridSize(GridSize::Fine));
                             }
-                            let mut grid_on = show_grid;
+                        });
+                    });
+                    ribbon_group(ui, "Layout & Chrome", |ui| {
+                        ribbon_row(ui, |ui| {
                             if ui
-                                .checkbox(&mut grid_on, "Grid")
-                                .on_hover_text("Toggle worksheet layout grid")
-                                .changed()
+                                .add(icon_button(Icon::PageSetup, "Page setup…"))
+                                .on_hover_text(format!(
+                                    "Page size, orientation and margins (Ctrl/Cmd+Shift+P) · current: {page_setup_summary}"
+                                ))
+                                .clicked()
                             {
-                                ribbon_actions.push(RibbonAction::ToggleShowGrid);
+                                ribbon_actions.push(RibbonAction::OpenPageSetup);
                             }
-                            let mut page_frame = page_presentation.show_page_frame;
-                            if ui
-                                .checkbox(&mut page_frame, "Page Frame")
-                                .on_hover_text("Show the printable page frame overlay")
-                                .changed()
-                            {
-                                ribbon_actions.push(RibbonAction::TogglePageFrame);
-                            }
-                            ui.separator();
-                            ui.label("Header & Footer:");
                             if ui
                                 .button("Header")
                                 .on_hover_text(
@@ -8034,7 +8627,6 @@ impl MathcrabApp {
                             {
                                 ribbon_actions.push(RibbonAction::EditFooter);
                             }
-                            ui.separator();
                             if ui
                                 .add(icon_button(Icon::Theme, &theme_label))
                                 .on_hover_text("Cycle appearance theme: System, Light, Dark")
@@ -8044,14 +8636,35 @@ impl MathcrabApp {
                             }
                             if ui
                                 .add(icon_button(Icon::Preferences, "Display…"))
-                                .on_hover_text("Theme and reduce-motion preferences (Ctrl/Cmd+,)")
+                                .on_hover_text(
+                                    "Theme and reduce-motion preferences (Ctrl/Cmd+,)",
+                                )
                                 .clicked()
                             {
                                 ribbon_actions.push(RibbonAction::OpenDisplaySettings);
                             }
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Insert:");
+                        ribbon_row(ui, |ui| {
+                            let mut grid_on = show_grid;
+                            if ui
+                                .checkbox(&mut grid_on, "Grid")
+                                .on_hover_text("Toggle worksheet layout grid")
+                                .changed()
+                            {
+                                ribbon_actions.push(RibbonAction::ToggleShowGrid);
+                            }
+                            let mut page_frame = page_presentation.show_page_frame;
+                            if ui
+                                .checkbox(&mut page_frame, "Page Frame")
+                                .on_hover_text("Show the printable page frame overlay")
+                                .changed()
+                            {
+                                ribbon_actions.push(RibbonAction::TogglePageFrame);
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Insert & Area", |ui| {
+                        ribbon_row(ui, |ui| {
                             if ui
                                 .button("Collapsible Area")
                                 .on_hover_text(
@@ -8093,8 +8706,8 @@ impl MathcrabApp {
                             {
                                 ribbon_actions.push(RibbonAction::InsertSolveBlock);
                             }
-                            ui.separator();
-                            ui.label("Area:");
+                        });
+                        ribbon_row(ui, |ui| {
                             let collapse_label = if selected_area_collapsed {
                                 "Expand Area"
                             } else {
@@ -8135,7 +8748,6 @@ impl MathcrabApp {
                             {
                                 ribbon_actions.push(RibbonAction::ToggleAreaLock);
                             }
-                            ui.separator();
                             let mut show_border = selected_show_border;
                             if ui
                                 .add_enabled(
@@ -8147,8 +8759,10 @@ impl MathcrabApp {
                             {
                                 ribbon_actions.push(RibbonAction::ToggleShowBorder);
                             }
-                            ui.separator();
-                            ui.label("Arrange:");
+                        });
+                    });
+                    ribbon_group(ui, "Arrange", |ui| {
+                        ribbon_row(ui, |ui| {
                             for &edge in AlignmentEdge::ALL {
                                 if ui
                                     .add_enabled(
@@ -8164,6 +8778,8 @@ impl MathcrabApp {
                                     ribbon_actions.push(RibbonAction::AlignSelection(edge));
                                 }
                             }
+                        });
+                        ribbon_row(ui, |ui| {
                             for &axis in SeparationAxis::ALL {
                                 if ui
                                     .add_enabled(
@@ -8186,11 +8802,11 @@ impl MathcrabApp {
                     });
                 }
                 RibbonTab::Calculation => {
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
+                    ribbon_group(ui, "Calculate", |ui| {
+                        ribbon_row(ui, |ui| {
                             if ui
                                 .button("Calculate Now (F5)")
-                                .on_hover_text("Calculate pending/stale regions now (F5)")
+                                .on_hover_text("Calculate pending/stale regions now (F5/F9)")
                                 .clicked()
                             {
                                 ribbon_actions.push(RibbonAction::CalculateNow);
@@ -8216,6 +8832,8 @@ impl MathcrabApp {
                             {
                                 ribbon_actions.push(RibbonAction::ToggleDisableRegion);
                             }
+                        });
+                        ribbon_row(ui, |ui| {
                             if ui
                                 .button("Stop All Calculations")
                                 .on_hover_text("Cancel all pending calculations")
@@ -8223,7 +8841,28 @@ impl MathcrabApp {
                             {
                                 ribbon_actions.push(RibbonAction::StopAllCalculations);
                             }
-                            ui.separator();
+                            let mut strict = calculation.strict_singularity_check;
+                            if ui
+                                .checkbox(&mut strict, "Strict Singularity")
+                                .on_hover_text("Check matrix singularity strictly")
+                                .changed()
+                            {
+                                ribbon_actions.push(RibbonAction::ToggleStrictSingularity);
+                            }
+                            let mut symbolic =
+                                calculation.units_in_symbolics || calculation.constants_in_symbolics;
+                            if ui
+                                .checkbox(&mut symbolic, "Units/Constants in Symbolics")
+                                .on_hover_text("Bind unit and constant definitions in symbolics")
+                                .changed()
+                            {
+                                ribbon_actions
+                                    .push(RibbonAction::ToggleSymbolicUnitsConstants);
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Variables", |ui| {
+                        ribbon_row(ui, |ui| {
                             ui.label("ORIGIN");
                             for origin_value in [0_i32, 1_i32] {
                                 if ui
@@ -8269,6 +8908,8 @@ impl MathcrabApp {
                             {
                                 ribbon_actions.push(RibbonAction::SetCtol(ctol));
                             }
+                        });
+                        ribbon_row(ui, |ui| {
                             ui.label("Random Seed");
                             let mut seed = calculation.random_seed;
                             if ui
@@ -8278,26 +8919,15 @@ impl MathcrabApp {
                             {
                                 ribbon_actions.push(RibbonAction::SetRandomSeed(seed));
                             }
+                            ui.label(
+                                egui::RichText::new(settings_summary(&calculation))
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            let mut strict = calculation.strict_singularity_check;
-                            if ui
-                                .checkbox(&mut strict, "Strict Singularity")
-                                .on_hover_text("Check matrix singularity strictly")
-                                .changed()
-                            {
-                                ribbon_actions.push(RibbonAction::ToggleStrictSingularity);
-                            }
-                            let mut symbolic =
-                                calculation.units_in_symbolics || calculation.constants_in_symbolics;
-                            if ui
-                                .checkbox(&mut symbolic, "Units/Constants in Symbolics")
-                                .on_hover_text("Bind unit and constant definitions in symbolics")
-                                .changed()
-                            {
-                                ribbon_actions.push(RibbonAction::ToggleSymbolicUnitsConstants);
-                            }
-                            ui.separator();
+                    });
+                    ribbon_group(ui, "Units & Errors", |ui| {
+                        ribbon_row(ui, |ui| {
                             ui.label("Unit System");
                             for &setting in UnitSystemSetting::ALL {
                                 if ui
@@ -8311,7 +8941,8 @@ impl MathcrabApp {
                                     ribbon_actions.push(RibbonAction::SetUnitSystem(setting));
                                 }
                             }
-                            ui.separator();
+                        });
+                        ribbon_row(ui, |ui| {
                             ui.label("Error Tracing");
                             for &navigation in ErrorNavigation::ALL {
                                 if ui
@@ -8326,8 +8957,6 @@ impl MathcrabApp {
                                 }
                             }
                             ui.label(format!("{error_count} error(s)"));
-                            ui.separator();
-                            ui.label(settings_summary(&calculation));
                         });
                     });
                 }
@@ -8364,45 +8993,43 @@ impl MathcrabApp {
                                 });
                             });
                         };
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
+                    ribbon_group(ui, "Browser", |ui| {
+                        ribbon_row(ui, |ui| {
                             let browser_open = self.functions_browser.is_open();
                             if ui
                                 .selectable_label(browser_open, "All Functions")
                                 .on_hover_text(
-                                    "Toggle the searchable All Functions side panel with signatures and descriptions",
+                                    "Toggle the searchable All Functions side panel with signatures and descriptions (F2)",
                                 )
                                 .clicked()
                             {
                                 ribbon_actions.push(RibbonAction::ToggleFunctionsBrowser);
                             }
-                            ui.separator();
-                            ui.label("Categories:");
+                        });
+                        ribbon_row(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Search, signatures, descriptions")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    });
+                    ribbon_group(ui, "Categories", |ui| {
+                        ribbon_row(ui, |ui| {
                             for &group in &FunctionBrowserGroup::ALL[..8] {
                                 category_menu(ui, group, &mut ribbon_actions);
                             }
                         });
-                        ui.horizontal(|ui| {
-                            ui.add_space(42.0);
+                        ribbon_row(ui, |ui| {
                             for &group in &FunctionBrowserGroup::ALL[8..] {
                                 category_menu(ui, group, &mut ribbon_actions);
                             }
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new(
-                                    "Pick a category to insert a function template into the active math region",
-                                )
-                                .small()
-                                .color(ui.visuals().weak_text_color()),
-                            );
                         });
                     });
                 }
                 RibbonTab::InputOutput => {
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Data Import:");
+                    ribbon_group(ui, "Data & Include", |ui| {
+                        ribbon_row(ui, |ui| {
                             for kind in [DataImportKind::Csv, DataImportKind::Excel] {
                                 if ui
                                     .button(kind.label())
@@ -8415,8 +9042,6 @@ impl MathcrabApp {
                                     ribbon_actions.push(RibbonAction::InsertDataImport(kind));
                                 }
                             }
-                            ui.separator();
-                            ui.label("Include:");
                             if ui
                                 .button("Include Worksheet…")
                                 .on_hover_text(
@@ -8436,8 +9061,20 @@ impl MathcrabApp {
                                 ribbon_actions.push(RibbonAction::ReloadIncludes);
                             }
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Input Controls:");
+                        ribbon_row(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "IO sandbox: {}",
+                                    controls::worksheet_base_dir(self.document.path.as_deref())
+                                        .display()
+                                ))
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    });
+                    ribbon_group(ui, "Input Controls", |ui| {
+                        ribbon_row(ui, |ui| {
                             for &tool in InputControlTool::ALL {
                                 if ui
                                     .button(tool.label())
@@ -8447,19 +9084,21 @@ impl MathcrabApp {
                                     ))
                                     .clicked()
                                 {
-                                    ribbon_actions.push(RibbonAction::InsertInputControl(tool));
+                                    ribbon_actions
+                                        .push(RibbonAction::InsertInputControl(tool));
                                 }
                             }
-                            ui.separator();
-                            ui.label(format!(
-                                "IO sandbox: {}",
-                                controls::worksheet_base_dir(self.document.path.as_deref()).display()
-                            ));
+                        });
+                        ribbon_row(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Bound to worksheet variables")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
                         });
                     });
                 }
             });
-            }
 
             if let Some(snapshot) = &recovery_first {
                 ui.separator();
@@ -9153,6 +9792,54 @@ impl MathcrabApp {
             .is_some()
     }
 
+    /// Ensure a math region is being edited for a worksheet-level operator
+    /// shortcut, creating one at the crosshair/insertion point on a blank
+    /// canvas exactly like Mathcad Prime (`Ctrl+M`, `Ctrl+Shift+I`, `]`, `\`).
+    fn ensure_math_region_for_shortcut(&mut self) -> bool {
+        if self.active_math_editing() {
+            return true;
+        }
+        if self.editor.is_editing() {
+            return false;
+        }
+        if let Some(region_id) = self.model.selected_region
+            && self
+                .document
+                .worksheet
+                .region(region_id)
+                .is_some_and(|region| matches!(region.kind, mathcrab_document::RegionKind::Math(_)))
+        {
+            return self.start_editing_region(region_id);
+        }
+        if self.insertion_point().is_none()
+            && let Some((page, local_pos)) = self.last_pointer_doc_point
+            && page < self.document.worksheet.pages.len()
+        {
+            self.insertion = Some(InsertionPoint {
+                page,
+                pos: snap_to_grid(&self.document.worksheet, page, local_pos),
+                parent_area: None,
+            });
+        }
+        self.create_region_on_current_page(RegionTool::Math)
+            .is_some()
+    }
+
+    fn apply_math_shortcut_on_canvas(&mut self, action: MathEditAction) -> bool {
+        if !self.ensure_math_region_for_shortcut() {
+            return false;
+        }
+        self.apply_math_action(action) != MathEditOutcome::NoOp
+    }
+
+    fn insert_math_symbol_on_canvas(&mut self, symbol: &str) -> bool {
+        if !self.ensure_math_region_for_shortcut() {
+            return false;
+        }
+        self.apply_math_text(symbol);
+        true
+    }
+
     fn formatting_target_region(&self) -> Option<u64> {
         self.model.selected_region.filter(|region_id| {
             self.document
@@ -9383,117 +10070,211 @@ impl MathcrabApp {
 
         let rich_editing = self.active_rich_text_editing();
         let math_editing = self.active_math_editing();
-        let (
-            open,
-            new,
-            new_tab,
-            close_tab,
-            next_tab,
-            previous_tab,
-            save,
-            save_as,
-            export,
-            page_setup,
-            display,
-            shortcuts,
-            create_math,
-            create_text_block,
-            recalculate,
-            find,
-            replace,
-            create_xy_plot,
-            create_polar_plot,
-            create_contour_plot,
-            create_plot3d,
-        ) = ctx.input(|input| {
-            let command = input.modifiers.command || input.modifiers.ctrl;
-            let shift = input.modifiers.shift;
-            (
-                command && !shift && input.key_pressed(egui::Key::O),
-                command && !shift && input.key_pressed(egui::Key::N),
-                command && !shift && input.key_pressed(egui::Key::T),
-                command && !shift && input.key_pressed(egui::Key::W),
-                command && input.key_pressed(egui::Key::Tab) && !shift,
-                command && input.key_pressed(egui::Key::Tab) && shift,
-                command && !shift && input.key_pressed(egui::Key::S),
-                command && shift && input.key_pressed(egui::Key::S) && !math_editing,
-                command && shift && input.key_pressed(egui::Key::E),
-                command && shift && input.key_pressed(egui::Key::P) && !math_editing,
-                command && !shift && input.key_pressed(egui::Key::Comma),
-                !command && input.key_pressed(egui::Key::F1),
-                command && shift && input.key_pressed(egui::Key::M) && !rich_editing,
-                command && shift && input.key_pressed(egui::Key::T),
-                !shift && input.key_pressed(egui::Key::F5),
-                command && !shift && input.key_pressed(egui::Key::F),
-                command && !shift && input.key_pressed(egui::Key::H),
-                command && !shift && input.key_pressed(egui::Key::Num2),
-                command && !shift && input.key_pressed(egui::Key::Num7),
-                command && !shift && input.key_pressed(egui::Key::Num5),
-                command && !shift && input.key_pressed(egui::Key::Num3),
-            )
-        });
-        if open {
-            self.open_with_dialog();
-        }
-        if new {
-            self.new_blank();
-        }
-        if new_tab {
-            self.new_tab();
-        }
-        if close_tab {
-            self.request_close_active_tab();
-        }
-        if next_tab {
-            self.next_tab();
-        }
-        if previous_tab {
-            self.previous_tab();
-        }
-        if save {
-            self.save();
-        }
-        if save_as {
-            self.save_as_with_dialog();
-        }
-        if export {
-            self.export_pdf_with_dialog(PageSelection::AllPages);
-        }
-        if page_setup {
-            self.open_page_setup_dialog();
-        }
-        if display {
-            self.open_display_dialog();
-        }
-        if shortcuts {
-            self.open_shortcuts_dialog();
-        }
-        if create_math {
-            self.create_region_on_current_page(RegionTool::Math);
-        }
-        if create_text_block {
-            self.create_text_block_on_current_page();
-        }
-        if recalculate {
-            self.force_recalculate();
-        }
-        if find {
-            self.open_find_panel(false);
-        }
-        if replace {
-            self.open_find_panel(true);
-        }
-        if create_xy_plot {
-            self.create_plot_on_current_page(PlotKind::Xy);
-        }
-        if create_polar_plot {
-            self.create_plot_on_current_page(PlotKind::Polar);
-        }
-        if create_contour_plot {
-            self.create_plot_on_current_page(PlotKind::Contour);
-        }
-        if create_plot3d {
-            self.create_plot_on_current_page(PlotKind::Plot3D);
+        let editing_region = self.editor.is_editing();
+        let plot_field_editing = self.plot_field_edit.is_some();
+        let text_input_focused = ctx.text_edit_focused() && !editing_region;
+        let events = ctx.input(|input| input.events.clone());
+        for event in events {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let command = modifiers.command || modifiers.ctrl;
+            let shift = modifiers.shift;
+            let alt = modifiers.alt;
+            if !command && !alt && key == egui::Key::F1 {
+                self.open_shortcuts_dialog();
+                continue;
+            }
+            if !command && !alt && !shift && key == egui::Key::F2 {
+                self.functions_browser.toggle();
+                continue;
+            }
+            if !alt && !shift && key == egui::Key::F5 {
+                self.force_recalculate();
+                continue;
+            }
+            if !alt && !command && !shift && key == egui::Key::F9 {
+                self.force_recalculate();
+                continue;
+            }
+            if !command {
+                continue;
+            }
+            match key {
+                egui::Key::O if !shift && !alt => self.open_with_dialog(),
+                egui::Key::N if !alt => {
+                    if shift {
+                        self.new_tab();
+                    } else {
+                        self.new_blank();
+                    }
+                }
+                egui::Key::W if !alt => {
+                    if shift {
+                        if !math_editing
+                            && !editing_region
+                            && !plot_field_editing
+                            && !text_input_focused
+                        {
+                            self.insert_include_with_dialog();
+                        }
+                    } else if !shift {
+                        self.request_close_active_tab();
+                    }
+                }
+                egui::Key::Tab if !alt => {
+                    if shift {
+                        self.previous_tab();
+                    } else {
+                        self.next_tab();
+                    }
+                }
+                egui::Key::S if !alt => {
+                    if shift {
+                        if !math_editing {
+                            self.save_as_with_dialog();
+                        }
+                    } else {
+                        self.save();
+                    }
+                }
+                egui::Key::E if alt && !shift => {
+                    self.export_pdf_with_dialog(PageSelection::AllPages);
+                }
+                egui::Key::E
+                    if shift
+                        && !alt
+                        && !rich_editing
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.insert_data_import_with_dialog(DataImportKind::Excel);
+                }
+                egui::Key::P if shift && !alt && !math_editing => {
+                    // Inside math editing Prime uses Ctrl+Shift+P for π; on
+                    // the canvas with a live insertion point we let the editor
+                    // shortcut create a math region with π instead of hijacking
+                    // page setup. With no placement point it stays Page Setup.
+                    if !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused
+                        && self.insertion_point().is_none()
+                    {
+                        self.open_page_setup_dialog();
+                    }
+                }
+                egui::Key::Comma
+                    if !shift
+                        && !alt
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.open_display_dialog();
+                }
+                egui::Key::T
+                    if !shift
+                        && !alt
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.create_region_on_current_page(RegionTool::RichText);
+                }
+                egui::Key::T
+                    if shift
+                        && !alt
+                        && !math_editing
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.create_text_block_on_current_page();
+                }
+                egui::Key::M
+                    if shift
+                        && !alt
+                        && !rich_editing
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.create_region_on_current_page(RegionTool::Math);
+                }
+                egui::Key::F if !shift && !alt => self.open_find_panel(false),
+                egui::Key::H if !shift && !alt => self.open_find_panel(true),
+                egui::Key::Num2
+                    if !shift
+                        && !alt
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.create_plot_on_current_page(PlotKind::Xy);
+                }
+                egui::Key::Num3
+                    if !shift
+                        && !alt
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.create_plot_on_current_page(PlotKind::Plot3D);
+                }
+                egui::Key::Num4
+                    if !shift
+                        && !alt
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.create_plot_on_current_page(PlotKind::Polar);
+                }
+                egui::Key::Num5
+                    if !shift
+                        && !alt
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.create_plot_on_current_page(PlotKind::Contour);
+                }
+                egui::Key::Num6
+                    if !shift
+                        && !alt
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.insert_input_table();
+                }
+                egui::Key::Num7
+                    if !shift
+                        && !alt
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.insert_solve_block();
+                }
+                egui::Key::A
+                    if shift
+                        && !alt
+                        && !editing_region
+                        && !plot_field_editing
+                        && !text_input_focused =>
+                {
+                    self.insert_collapsible_area();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -9585,6 +10366,8 @@ impl MathcrabApp {
                         && let Some(text) = self.editor.copy_selection()
                     {
                         ctx.copy_text(text);
+                    } else if !self.editor.is_editing() {
+                        self.copy_selected_regions(Some(ctx));
                     }
                 }
                 egui::Event::Cut => {
@@ -9613,6 +10396,8 @@ impl MathcrabApp {
                         && let Some(text) = self.editor.cut_selection()
                     {
                         ctx.copy_text(text);
+                    } else if !self.editor.is_editing() {
+                        self.cut_selected_regions(Some(ctx));
                     }
                 }
                 egui::Event::Paste(text) => {
@@ -9630,6 +10415,8 @@ impl MathcrabApp {
                         self.paste_math_text(&text);
                     } else if self.editor.is_editing() {
                         self.editor.paste(&text);
+                    } else if !self.region_clipboard.is_empty() {
+                        self.paste_region_clipboard();
                     }
                 }
                 egui::Event::Text(text) => {
@@ -9650,8 +10437,18 @@ impl MathcrabApp {
                         self.apply_math_text(&text);
                     } else if self.editor.is_editing() {
                         self.editor.insert_text(&text);
-                    } else if self.focus_is_canvas && !text.trim().is_empty() {
-                        self.create_region_from_typing(&text);
+                    } else if !text.trim().is_empty() {
+                        let pointer_pressed_this_frame = ctx.input(|input| {
+                            input.events.iter().any(|event| {
+                                matches!(event, egui::Event::PointerButton { pressed: true, .. })
+                            })
+                        });
+                        if self.focus_is_canvas
+                            || self.insertion.is_some()
+                            || pointer_pressed_this_frame
+                        {
+                            self.pending_canvas_text.push_str(&text);
+                        }
                     }
                 }
                 egui::Event::Ime(ime) => {
@@ -9858,15 +10655,9 @@ impl MathcrabApp {
                 if modifiers.shift {
                     match key {
                         egui::Key::Z => {
-                            let can_struct_redo = self
-                                .struct_editor
-                                .as_ref()
-                                .is_some_and(|(_, se)| se.can_redo());
-                            if can_struct_redo {
-                                self.apply_math_action(MathEditAction::Redo);
-                            } else {
-                                self.perform_redo();
-                            }
+                            // Mathcad Prime: Ctrl+Shift+Z inserts ∞ in math
+                            // editing; redo is Ctrl+Y.
+                            self.apply_math_text("∞");
                         }
                         egui::Key::I => {
                             self.apply_math_action(MathEditAction::InsertIntegral);
@@ -9877,11 +10668,10 @@ impl MathcrabApp {
                             });
                         }
                         egui::Key::P => {
-                            self.apply_math_action(MathEditAction::InsertDerivative {
-                                partial: true,
-                            });
+                            // Prime 12 `EquationCommands.cs`: InsertPi = Ctrl+Shift+P.
+                            self.apply_math_text("π");
                         }
-                        egui::Key::S => {
+                        egui::Key::S | egui::Key::Num4 => {
                             self.apply_math_action(MathEditAction::InsertSummation);
                         }
                         egui::Key::Num3 => {
@@ -9954,7 +10744,9 @@ impl MathcrabApp {
                         self.apply_math_action(MathEditAction::ToggleGreek);
                     }
                     egui::Key::M => {
-                        self.apply_math_action(MathEditAction::InsertMatrix { rows: 2, cols: 2 });
+                        // Prime 12 Ctrl+M inserts a 1×1 matrix placeholder;
+                        // Shift+Space adds a column and Shift+Enter a row.
+                        self.apply_math_action(MathEditAction::InsertMatrix { rows: 1, cols: 1 });
                     }
                     egui::Key::Backslash => {
                         self.apply_math_action(MathEditAction::NthRoot);
@@ -9964,6 +10756,9 @@ impl MathcrabApp {
                     }
                     egui::Key::Equals => {
                         self.apply_math_action(MathEditAction::InsertBoldEqual);
+                    }
+                    egui::Key::Minus => {
+                        self.apply_math_action(MathEditAction::ToggleSubscript);
                     }
                     egui::Key::Num8 => {
                         self.apply_math_action(MathEditAction::InsertInfix(InfixKind::Cross));
@@ -10120,6 +10915,9 @@ impl MathcrabApp {
                     }
                     egui::Key::K if !modifiers.shift => {
                         self.open_hyperlink_dialog();
+                    }
+                    egui::Key::Minus if !modifiers.shift && !embedded_editing => {
+                        self.apply_text_format_action(TextFormatAction::ToggleSubscript);
                     }
                     egui::Key::M if modifiers.shift && !embedded_editing => {
                         self.insert_rich_embedded_math();
@@ -10355,19 +11153,86 @@ impl MathcrabApp {
         }
 
         if command {
+            if modifiers.shift {
+                match key {
+                    egui::Key::P if self.insertion_point().is_some() => {
+                        self.insert_math_symbol_on_canvas("π");
+                    }
+                    egui::Key::Z if self.insertion_point().is_some() => {
+                        self.insert_math_symbol_on_canvas("∞");
+                    }
+                    egui::Key::I => {
+                        self.apply_math_shortcut_on_canvas(MathEditAction::InsertIntegral);
+                    }
+                    egui::Key::D => {
+                        self.apply_math_shortcut_on_canvas(MathEditAction::InsertDerivative {
+                            partial: false,
+                        });
+                    }
+                    egui::Key::Num4 => {
+                        self.apply_math_shortcut_on_canvas(MathEditAction::InsertSummation);
+                    }
+                    egui::Key::Num3 => {
+                        self.apply_math_shortcut_on_canvas(MathEditAction::InsertProduct);
+                    }
+                    egui::Key::Backtick => {
+                        self.apply_math_shortcut_on_canvas(MathEditAction::InsertGlobalDefine);
+                    }
+                    egui::Key::Num6 => {
+                        self.apply_math_shortcut_on_canvas(MathEditAction::InsertInfix(
+                            InfixKind::MatrixColumn,
+                        ));
+                    }
+                    egui::Key::Z => {
+                        self.perform_redo();
+                    }
+                    _ => {}
+                }
+                return;
+            }
             match key {
                 egui::Key::Z => {
-                    if modifiers.shift {
-                        self.perform_redo();
-                    } else {
-                        self.perform_undo();
-                    }
+                    self.perform_undo();
                 }
                 egui::Key::Y => {
                     self.perform_redo();
                 }
                 egui::Key::D => {
                     self.duplicate_selected_region();
+                }
+                egui::Key::A => {
+                    self.select_all_regions();
+                }
+                egui::Key::C => {
+                    self.copy_selected_regions(Some(ctx));
+                }
+                egui::Key::X => {
+                    self.cut_selected_regions(Some(ctx));
+                }
+                egui::Key::V => {
+                    if !self.region_clipboard.is_empty() {
+                        self.paste_region_clipboard();
+                    }
+                }
+                egui::Key::M => {
+                    self.apply_math_shortcut_on_canvas(MathEditAction::InsertMatrix {
+                        rows: 1,
+                        cols: 1,
+                    });
+                }
+                egui::Key::Backslash => {
+                    self.apply_math_shortcut_on_canvas(MathEditAction::NthRoot);
+                }
+                egui::Key::Period => {
+                    self.apply_math_shortcut_on_canvas(MathEditAction::InsertSymbolicEval);
+                }
+                egui::Key::Equals => {
+                    self.apply_math_shortcut_on_canvas(MathEditAction::InsertBoldEqual);
+                }
+                egui::Key::Num8 => {
+                    self.apply_math_shortcut_on_canvas(MathEditAction::InsertInfix(
+                        InfixKind::Cross,
+                    ));
                 }
                 _ => {}
             }
@@ -10475,7 +11340,7 @@ impl MathcrabApp {
             egui::Key::Enter if self.insertion_point().is_some() => {
                 self.create_region_on_current_page(RegionTool::Math);
             }
-            egui::Key::Enter | egui::Key::F2 => {
+            egui::Key::Enter => {
                 self.start_editing_selected();
             }
             _ => {}
@@ -11011,21 +11876,21 @@ impl MathcrabApp {
             ui.label("Ctrl means Control on Linux/Windows and Cmd on macOS.");
             ui.separator();
             for line in [
-                "File: Ctrl/Cmd+N new · Ctrl/Cmd+O open · Ctrl/Cmd+S save · Shift+Ctrl/Cmd+S save as",
-                "Export: Shift+Ctrl/Cmd+E export all pages · PDF menu: current page, print/open",
-                "Settings: Ctrl/Cmd+Shift+P page setup · Ctrl/Cmd+, display preferences · F1 shortcuts · F5 recalculate",
-                "Create: click page and type (\" for text) · Ctrl+Shift+M math · Ctrl+Shift+T text block · Ctrl+T new tab · Ctrl+W close tab",
+                "File: Ctrl/Cmd+N new · Ctrl/Cmd+Shift+N new tab · Ctrl/Cmd+O open · Ctrl/Cmd+S save · Shift+Ctrl/Cmd+S save as",
+                "Export: Ctrl/Cmd+Alt+E export all pages · PDF menu: current page, print/open",
+                "Settings: Ctrl/Cmd+Shift+P page setup (outside math edit) · Ctrl/Cmd+, display preferences · F1 shortcuts · F5/F9 recalculate",
+                "Create: click page and type (\" for text) · Ctrl+Shift+M math · Ctrl+T text box · Ctrl+Shift+T text block · Ctrl+6 input table · Ctrl+7 solve block · Ctrl+Shift+A area · Ctrl+W close tab",
                 "Rich text: Ctrl+B bold · Ctrl+I italic · Ctrl+U underline · Ctrl+K hyperlink · Ctrl+Shift+M inline math · Ctrl+F find · Ctrl+H replace",
-                "Math edit: : define (:=) · = evaluate · / fraction · ^ power · \\ sqrt · Ctrl+\\ nth root · [ subscript · | abs · ( parens",
-                "Math advanced: Ctrl+G Latin↔Greek · Ctrl+M 2×2 matrix · Shift+Space add col / shrink sel · Shift+Enter add row",
-                "Calculus: Ctrl+Shift+I integral · Ctrl+Shift+D derivative · Ctrl+Shift+P partial derivative · Ctrl+Shift+S sum · Ctrl+Shift+3 product",
+                "Math edit: : define (:=) · = evaluate · / fraction · ^ power · \\ sqrt · Ctrl+\\ nth root · Ctrl+Minus subscript · [ index · | abs · ( parens",
+                "Math advanced: Ctrl+G Latin↔Greek · Ctrl+M 1×1 matrix · Shift+Space add col / shrink sel · Shift+Enter add row · Ctrl+Shift+P π · Ctrl+Shift+Z ∞",
+                "Calculus: Ctrl+Shift+I integral · Ctrl+Shift+D derivative · Ctrl+Shift+4 summation · Ctrl+Shift+3 product · Ctrl+Shift+P π · Ctrl+Shift+Z ∞",
                 "Programming: ] program block · Enter adds step · { local assign ← · if/for/while/try via Programming menu",
                 "Symbolics & operators: Ctrl+. symbolic → · Ctrl+Shift+T transpose · Ctrl+8 cross · Ctrl+Shift+~ global define · Ctrl+= bold equal · Ctrl+Shift+Enter equation break",
-                "Plots: Ctrl+2 XY · Ctrl+7 polar · Ctrl+5 contour · Ctrl+3 3D · drag 3D to orbit · scroll over 3D to zoom",
+                "Plots: Ctrl+2 XY · Ctrl+4 polar · Ctrl+5 contour · Ctrl+3 3D · drag 3D to orbit · scroll over 3D to zoom",
                 "Math nav: Space expand selection · Tab/Shift+Tab next/prev slot · Arrows 2D navigate · Enter commit & advance below",
-                "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Ctrl+D duplicate",
-                "Canvas: Tab/Shift+Tab focus · Enter/F2 edit · Esc leave edit/clear · Arrows move 10 pt · Shift+Arrows resize · Delete removes",
-                "Pages & View: PageUp/PageDown pages · Ctrl/Cmd+Plus/Minus/0 zoom · wheel or drag pans",
+                "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Ctrl+Y or Ctrl+Shift+Z redo (Shift+Z inserts ∞ in math edit) · Ctrl+D duplicate",
+                "Canvas: Tab/Shift+Tab focus · Enter edit · F2 functions browser · Esc leave edit/clear · Ctrl+A select all regions · Ctrl+C/X/V copy/cut/paste regions · plain drag marquee · middle/Space drag pan · Arrows move 10 pt · Shift+Arrows resize · Delete removes",
+                "Pages & View: PageUp/PageDown pages · Ctrl/Cmd+Plus/0 zoom · Ctrl+Minus subscript in math edit else zoom out · wheel or middle/Space drag pans",
             ] {
                 ui.label(line);
             }
@@ -11713,16 +12578,33 @@ impl MathcrabApp {
         });
 
         // Keyboard zoom shortcuts work even without the pointer over the canvas.
-        let math_editing_for_zoom = self.active_math_editing();
-        let (key_zoom_in, key_zoom_out, key_zoom_reset) = ui.input(|input| {
-            let command = input.modifiers.command;
-            (
-                command
-                    && !math_editing_for_zoom
-                    && (input.key_pressed(egui::Key::Plus) || input.key_pressed(egui::Key::Equals)),
-                command && !math_editing_for_zoom && input.key_pressed(egui::Key::Minus),
-                command && !math_editing_for_zoom && input.key_pressed(egui::Key::Num0),
-            )
+        // Ctrl+Minus is reserved for subscript inside an active editor.
+        let editing_for_zoom = self.active_math_editing();
+        let mut key_zoom_in = false;
+        let mut key_zoom_out = false;
+        let mut key_zoom_reset = false;
+        ui.input(|input| {
+            for event in &input.events {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                let command = modifiers.command || modifiers.ctrl;
+                if !command || modifiers.shift || modifiers.alt {
+                    continue;
+                }
+                match key {
+                    egui::Key::Plus | egui::Key::Equals if !editing_for_zoom => key_zoom_in = true,
+                    egui::Key::Minus if !self.editor.is_editing() => key_zoom_out = true,
+                    egui::Key::Num0 if !editing_for_zoom => key_zoom_reset = true,
+                    _ => {}
+                }
+            }
         });
         if key_zoom_in {
             self.zoom_from_center(1.1);
@@ -11982,11 +12864,9 @@ impl MathcrabApp {
                 self.finish_plot_field_edit();
             }
             let mut started = false;
-            let marquee_modifier = ui.input(|input| {
-                input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command
-            });
+            let space_pan = ui.input(|input| input.key_down(egui::Key::Space));
 
-            let selected_handle = if press_on_plot_field || marquee_modifier {
+            let selected_handle = if press_on_plot_field || space_pan {
                 None
             } else {
                 self.model.selected_region.and_then(|selected_id| {
@@ -12023,7 +12903,7 @@ impl MathcrabApp {
                 started = true;
             }
 
-            let press_on_plot3d = if !started && !press_on_plot_field {
+            let press_on_plot3d = if !started && !press_on_plot_field && !space_pan {
                 self.plot3d_hit_at_doc(press_doc)
             } else {
                 None
@@ -12051,7 +12931,7 @@ impl MathcrabApp {
                 started = true;
             }
 
-            let hit_info = if press_on_plot_field || started || marquee_modifier {
+            let hit_info = if press_on_plot_field || started || space_pan {
                 None
             } else {
                 self.sheet.hit_test(press_doc).and_then(|hit| {
@@ -12111,8 +12991,8 @@ impl MathcrabApp {
                 started = true;
             }
             if !started
+                && !space_pan
                 && self.placement.is_none()
-                && marquee_modifier
                 && page_at_doc_point(&self.document.worksheet, press_doc).is_some()
             {
                 self.marquee = Some(MarqueeDrag {
@@ -12513,12 +13393,13 @@ impl MathcrabApp {
             }
         }
 
+        let pan_with_space = ui.input(|input| input.key_down(egui::Key::Space));
         if !handled_region_drag
             && self.drag_selection_anchor.is_none()
             && self.rich_drag_anchor.is_none()
             && self.marquee.is_none()
-            && (response.dragged_by(egui::PointerButton::Primary)
-                || response.dragged_by(egui::PointerButton::Middle))
+            && (response.dragged_by(egui::PointerButton::Middle)
+                || (response.dragged_by(egui::PointerButton::Primary) && pan_with_space))
         {
             let delta = response.drag_delta();
             self.model.view.pan_by(delta.x, delta.y);
@@ -12532,7 +13413,17 @@ impl MathcrabApp {
                 y: position.y - canvas_min.y,
             };
             let doc_point = self.model.view.screen_to_doc(canvas_point);
-            let click_modifiers = ui.input(|input| input.modifiers);
+            let click_modifiers = ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+                        _ => None,
+                    })
+                    .unwrap_or(input.modifiers)
+            });
             let ctrl = click_modifiers.command || click_modifiers.ctrl;
             let mut handled = false;
             let clicked_plot_field = self.plot_field_at_doc(doc_point);
@@ -12834,6 +13725,29 @@ impl MathcrabApp {
                 }
             }
         }
+        self.flush_pending_canvas_text();
+        if let Some(pointer) = pointer
+            && canvas_rect.contains(pointer)
+        {
+            let canvas_point = Point {
+                x: pointer.x - canvas_min.x,
+                y: pointer.y - canvas_min.y,
+            };
+            let doc_point = self.model.view.screen_to_doc(canvas_point);
+            self.last_pointer_doc_point = page_at_doc_point(&self.document.worksheet, doc_point)
+                .map(|page| {
+                    let origin = self.sheet.page_origin(page);
+                    (
+                        page,
+                        mathcrab_document::Position {
+                            x: doc_point.x - origin.x,
+                            y: doc_point.y - origin.y,
+                        },
+                    )
+                });
+        } else {
+            self.last_pointer_doc_point = None;
+        }
         if self.editor.dirty() {
             self.document.mark_dirty();
         }
@@ -12846,6 +13760,14 @@ impl MathcrabApp {
         let zoom = self.model.view.zoom();
         painter.rect_filled(canvas_rect, 0.0, palette.canvas_bg);
 
+        if let Some(region_id) = self.surrender_region_focus.take() {
+            let region_focus = ui.make_persistent_id(("mathcrab-region", region_id));
+            let doc_focus = ui.make_persistent_id(("mathcrab-doc-region", region_id));
+            ui.memory_mut(|memory| {
+                memory.surrender_focus(region_focus);
+                memory.surrender_focus(doc_focus);
+            });
+        }
         let focused_at_start = ui.memory(|memory| memory.focused());
         let pending_focus_id = self.pending_region_focus;
         let mut focused_region_start: Option<u64> = None;
@@ -13176,6 +14098,7 @@ impl MathcrabApp {
                 .is_some_and(|region| region.show_border);
             let editing_region = self.editor.active_region() == Some(region.id);
             let is_math = matches!(region.kind, RegionDisplayKind::Math { .. });
+            let error_message = region_error_message(region);
             let accessibility_id = ui.make_persistent_id(("mathcrab-region", region.id));
             let region_has_focus = focused_at_start == Some(accessibility_id);
             if region_has_focus {
@@ -13198,6 +14121,14 @@ impl MathcrabApp {
                 };
                 if let Some((color, width)) = outline {
                     painter.rect_stroke(screen, 2.0, Stroke::new(width, color), StrokeKind::Inside);
+                }
+                if error_message.is_some() {
+                    painter.rect_stroke(
+                        screen,
+                        2.0,
+                        Stroke::new(1.5, palette.error),
+                        StrokeKind::Inside,
+                    );
                 }
                 if region_has_focus && !editing_region {
                     painter.rect_stroke(
@@ -13355,7 +14286,10 @@ impl MathcrabApp {
                 );
             }
             region_response.widget_info(|| info.clone());
-            let description = region_accessibility_description(region, selected, editing);
+            let mut description = region_accessibility_description(region, selected, editing);
+            if let Some(error) = &error_message {
+                description.push_str(&format!(" Error: {error}"));
+            }
             ui.ctx().accesskit_node_builder(accessibility_id, |node| {
                 node.set_description(description);
             });
@@ -13370,6 +14304,15 @@ impl MathcrabApp {
                     },
                 );
             });
+            let region_response = if let Some(error) = error_message {
+                region_response.on_hover_ui(|ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(egui::RichText::new("Region error").strong());
+                    ui.label(error);
+                })
+            } else {
+                region_response
+            };
             let dialog_or_find_focused =
                 self.any_dialog_open() || (self.find_open && self.find_field_focused);
             if !dialog_or_find_focused && (editing || pending_focus_id == Some(region.id)) {
@@ -13748,39 +14691,31 @@ impl MathcrabApp {
         let mut content_w = layout_box.width().0.max(0.0);
         let mut content_h = layout_box.height().0.max(MATH_FONT_SIZE);
         let baseline = layout_box.baseline().0.max(MATH_FONT_SIZE * 0.8);
+        let error_outcome = outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.is_error() || outcome.stale_was_error());
 
-        if let Some(outcome) = outcome {
-            match outcome.placement() {
-                ResultPlacement::Inline => {
-                    if !eval_embedded && !*result_embedded {
-                        if let Some(grid) = result_matrix {
-                            let grid_style = LayoutStyle::new(MATH_FONT_SIZE);
-                            let grid_layout = grid.to_layout(&grid_style, shaper);
-                            let combined = layout_equals_result(grid_layout, &grid_style, shaper);
-                            content_w = content_w
-                                .max(layout_box.width().0 + RESULT_GAP + combined.width().0);
-                            content_h = content_h
-                                .max(combined.height().0.max(baseline + MATH_FONT_SIZE * 0.25));
-                        } else {
-                            let result_text = self.inline_result_text(region.id, outcome);
-                            let result_w = shaper.measure_width(&result_text, MATH_FONT_SIZE);
-                            content_w = content_w.max(layout_box.width().0 + RESULT_GAP + result_w);
-                        }
-                    }
-                    content_h = content_h.max(baseline + MATH_FONT_SIZE * 0.25);
-                }
-                ResultPlacement::Below => {
-                    if !suppress_parse_error {
-                        let err_w = shaper.measure_width(&outcome.sheet_text(), RESULT_FONT_SIZE);
-                        content_w = content_w.max(err_w);
-                        content_h += 4.0 + crate::domain::RESULT_LINE_HEIGHT;
-                    }
+        if let Some(outcome) = outcome
+            && outcome.placement() == ResultPlacement::Inline
+        {
+            if !eval_embedded && !*result_embedded {
+                if let Some(grid) = result_matrix {
+                    let grid_style = LayoutStyle::new(MATH_FONT_SIZE);
+                    let grid_layout = grid.to_layout(&grid_style, shaper);
+                    let combined = layout_equals_result(grid_layout, &grid_style, shaper);
+                    content_w =
+                        content_w.max(layout_box.width().0 + RESULT_GAP + combined.width().0);
+                    content_h =
+                        content_h.max(combined.height().0.max(baseline + MATH_FONT_SIZE * 0.25));
+                } else {
+                    let result_text = self.inline_result_text(region.id, outcome);
+                    let result_w = shaper.measure_width(&result_text, MATH_FONT_SIZE);
+                    content_w = content_w.max(layout_box.width().0 + RESULT_GAP + result_w);
                 }
             }
+            content_h = content_h.max(baseline + MATH_FONT_SIZE * 0.25);
         }
-        if !suppress_parse_error && let Some(diag) = parse_error {
-            let diag_w = shaper.measure_width(&diag.to_string(), RESULT_FONT_SIZE);
-            content_w = content_w.max(diag_w);
+        if !suppress_parse_error && (parse_error.is_some() || error_outcome) {
             content_h += 4.0 + crate::domain::RESULT_LINE_HEIGHT;
         }
         let explicit = self.document.worksheet.region_size(region.id);
@@ -13957,10 +14892,30 @@ impl MathcrabApp {
                     }
                 }
 
-                // Inline result directly to the RIGHT on the exact same baseline,
-                // or error message cleanly below settled expressions.
-                let mut below_y = expr_height + 4.0;
-                if !suppress_parse_error && let Some(diagnostic) = parse_error {
+                // Compact single-line error indicator below the expression,
+                // clipped to the region width; the full explanation is shown
+                // on hover/focus and the region is outlined red.
+                let below_y = expr_height + 4.0;
+                let error_text = if suppress_parse_error {
+                    None
+                } else {
+                    parse_error
+                        .as_ref()
+                        .map(|diag| diag.to_string())
+                        .or_else(|| {
+                            outcome
+                                .as_ref()
+                                .filter(|outcome| {
+                                    outcome.placement() == ResultPlacement::Below
+                                        && (outcome.is_error() || outcome.stale_was_error())
+                                })
+                                .map(|outcome| outcome.sheet_text())
+                        })
+                };
+                if let Some(error_text) = error_text {
+                    let max_width = (region.bounds.width - 2.0 * REGION_PADDING).max(8.0);
+                    let display =
+                        truncate_error_line(shaper, &error_text, RESULT_FONT_SIZE, max_width);
                     let diagnostic_origin = Point {
                         x: content_origin.x,
                         y: content_origin.y + below_y,
@@ -13969,27 +14924,14 @@ impl MathcrabApp {
                         doc_point_to_screen(&self.model.view, diagnostic_origin, canvas_min);
                     let size = (RESULT_FONT_SIZE * zoom).max(1.0);
                     let job = LayoutJob::simple_singleline(
-                        diagnostic.to_string(),
+                        display,
                         FontId::proportional(size),
                         palette.error,
                     );
                     let galley = painter.layout_job(job);
                     painter.galley(screen, galley, palette.error);
-                    below_y += crate::domain::RESULT_LINE_HEIGHT + 2.0;
                 }
-
                 if let Some(outcome) = outcome {
-                    let color = if disabled {
-                        palette.disabled_ink
-                    } else if outcome.is_error() || outcome.stale_was_error() {
-                        palette.error
-                    } else if outcome.is_pending() {
-                        palette.pending
-                    } else if outcome.is_stale() {
-                        palette.stale
-                    } else {
-                        palette.result
-                    };
                     match outcome.placement() {
                         ResultPlacement::Inline => {
                             if !eval_embedded
@@ -14027,34 +14969,8 @@ impl MathcrabApp {
                             }
                         }
                         ResultPlacement::Below => {
-                            if !suppress_parse_error && !*result_embedded {
-                                let run = DrawOp::TextRun {
-                                    origin: Point {
-                                        x: content_origin.x,
-                                        y: content_origin.y + below_y,
-                                    },
-                                    baseline: content_origin.y + below_y + RESULT_FONT_SIZE * 0.8,
-                                    text: outcome.sheet_text(),
-                                    font_size: RESULT_FONT_SIZE,
-                                    italic: false,
-                                    bold: false,
-                                    muted: false,
-                                    rotation_deg: 0.0,
-                                    source: None,
-                                };
-                                paint_draw_ops(
-                                    painter,
-                                    canvas_min,
-                                    &self.model.view,
-                                    &[run],
-                                    palette,
-                                    DrawOpPaintStyle {
-                                        override_color: Some(color),
-                                        is_unit: &unit_pred,
-                                        embedded_eval: None,
-                                    },
-                                );
-                            }
+                            // Compact error line was drawn above; avoid a long
+                            // full-width red line that overlaps neighbours.
                         }
                     }
                 }
@@ -14884,6 +15800,77 @@ fn status_banner_hash_id() -> egui::Id {
     egui::Id::unique("mathcrab-status-banner-message")
 }
 
+fn region_error_message(region: &RegionDisplay) -> Option<String> {
+    match &region.kind {
+        RegionDisplayKind::Math {
+            outcome,
+            parse_error,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            if let Some(diagnostic) = parse_error {
+                parts.push(diagnostic.to_string());
+            }
+            if let Some(outcome) = outcome
+                && (outcome.is_error() || outcome.stale_was_error())
+            {
+                let text = outcome.sheet_text();
+                if !parts.iter().any(|part| part == &text) {
+                    parts.push(text);
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        RegionDisplayKind::Plot { render, .. } => render.error.clone(),
+        RegionDisplayKind::RichText { outcomes, .. } => {
+            let errors: Vec<String> = outcomes
+                .values()
+                .filter_map(|outcome| {
+                    outcome
+                        .as_ref()
+                        .filter(|outcome| outcome.is_error() || outcome.stale_was_error())
+                        .map(|outcome| outcome.sheet_text())
+                })
+                .collect();
+            if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("\n"))
+            }
+        }
+        RegionDisplayKind::Text { .. } => None,
+    }
+}
+
+fn truncate_error_line(
+    shaper: &EguiShaper<'_>,
+    text: &str,
+    font_size: f32,
+    max_width: f32,
+) -> String {
+    let max_width = max_width.max(1.0);
+    if shaper.measure_width(text, font_size) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push_str(ellipsis);
+        if shaper.measure_width(&candidate, font_size) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str(ellipsis);
+    out
+}
+
 fn region_accessibility_description(
     region: &RegionDisplay,
     selected: bool,
@@ -14909,13 +15896,194 @@ fn region_accessibility_description(
     let instructions = if editing {
         "Type to edit; Esc leaves edit mode."
     } else {
-        "Enter or F2 edits; arrows move; Shift+arrows resize; Delete removes."
+        "Enter edits; F2 opens All Functions; arrows move; Shift+arrows resize; Ctrl+A selects all; Ctrl+C/X/V copy, cut or paste regions; Delete removes."
     };
     format!(
         "{kind} {} on page {}. {state}. {instructions}",
         region.id,
         region.page + 1
     )
+}
+
+fn collect_nested_region_ids(kind: &RegionKind, out: &mut Vec<u64>) {
+    match kind {
+        RegionKind::RichText(document) => {
+            for paragraph in &document.paragraphs {
+                for inline in &paragraph.inlines {
+                    if let InlineNode::EmbeddedMath { id, .. } = inline {
+                        out.push(*id);
+                    }
+                }
+            }
+        }
+        RegionKind::Area(area) => {
+            for child in &area.children {
+                out.push(child.id);
+                collect_nested_region_ids(&child.kind, out);
+            }
+        }
+        RegionKind::SolveBlock(block) => {
+            for child in &block.children {
+                out.push(child.region.id);
+                collect_nested_region_ids(&child.region.kind, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reassign_nested_region_ids(
+    kind: &mut RegionKind,
+    worksheet: &mut mathcrab_document::Worksheet,
+    old_to_new: &mut BTreeMap<u64, u64>,
+) -> Option<()> {
+    match kind {
+        RegionKind::RichText(document) => {
+            for paragraph in &mut document.paragraphs {
+                for inline in &mut paragraph.inlines {
+                    if let InlineNode::EmbeddedMath { id, .. } = inline {
+                        let old = *id;
+                        let new = worksheet.allocate_region_id()?;
+                        *id = new;
+                        old_to_new.insert(old, new);
+                    }
+                }
+            }
+        }
+        RegionKind::Area(area) => {
+            for child in &mut area.children {
+                let old = child.id;
+                let new = worksheet.allocate_region_id()?;
+                child.id = new;
+                old_to_new.insert(old, new);
+                reassign_nested_region_ids(&mut child.kind, worksheet, old_to_new)?;
+            }
+        }
+        RegionKind::SolveBlock(block) => {
+            for child in &mut block.children {
+                let old = child.region.id;
+                let new = worksheet.allocate_region_id()?;
+                child.region.id = new;
+                old_to_new.insert(old, new);
+                reassign_nested_region_ids(&mut child.region.kind, worksheet, old_to_new)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+fn insert_clipped_region(
+    worksheet: &mut mathcrab_document::Worksheet,
+    item: &ClippedRegion,
+    page: usize,
+    pos: mathcrab_document::Position,
+) -> Option<u64> {
+    let mut kind = item.region.kind.clone();
+    let mut old_to_new = BTreeMap::new();
+    reassign_nested_region_ids(&mut kind, worksheet, &mut old_to_new)?;
+    let new_id = worksheet.add(pos, kind);
+    if let Some(region) = worksheet.region_mut(new_id) {
+        region.disable_calc = item.region.disable_calc;
+        region.show_border = item.region.show_border;
+        region.optimize = item.region.optimize;
+        region.display_unit = item.region.display_unit.clone();
+        region.result_format = item.region.result_format.clone();
+    }
+    if let Some(size) = item.size {
+        worksheet.set_region_size(new_id, Some(size));
+    }
+    if page > 0 {
+        worksheet.set_region_page(new_id, page);
+    }
+    for (old, new) in &old_to_new {
+        if let Some(Some(size)) = item.nested_sizes.get(old) {
+            worksheet.set_region_size(*new, Some(*size));
+        }
+        if page > 0 {
+            worksheet.set_region_page(*new, page);
+        }
+    }
+    Some(new_id)
+}
+
+fn clipboard_region_summary(kind: &RegionKind) -> String {
+    match kind {
+        RegionKind::Math(statement) => linear_source_for_statement(statement),
+        RegionKind::Text(text) => text.clone(),
+        RegionKind::RichText(document) => document.plain_text(),
+        RegionKind::Plot(plot) => format!("[{:?} plot]", plot.plot.kind),
+        RegionKind::Area(area) => format!("[Area with {} region(s)]", area.children.len()),
+        RegionKind::SolveBlock(block) => {
+            format!(
+                "[Solve Block with {} child region(s)]",
+                block.children.len()
+            )
+        }
+        RegionKind::Table(_) => "[Input Table]".to_string(),
+        RegionKind::Image(_) => "[Image]".to_string(),
+        RegionKind::PageBreak => "[Page Break]".to_string(),
+        RegionKind::Include(include) => format!("[Include {}]", include.path),
+        RegionKind::Control(control) => format!("[Control {}]", control.label),
+    }
+}
+
+/// Fixed height of the Ribbon body strip shared by all nine tabs.
+const RIBBON_BODY_HEIGHT: f32 = 68.0;
+/// Minimum height of one row inside a grouped Ribbon section.
+const RIBBON_ROW_HEIGHT: f32 = 22.0;
+
+/// Render the Ribbon body in a clipped, fixed-height strip so switching tabs
+/// never changes the toolbar height or moves the worksheet page.
+fn ribbon_body<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let width = ui.available_width();
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, RIBBON_BODY_HEIGHT), egui::Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(0.0, 1.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing = Vec2::new(1.0, 1.0);
+    child.spacing_mut().button_padding = Vec2::new(2.0, 1.0);
+    // Compact Prime-style ribbon typography so all nine tabs fit 1280px.
+    let mut style: egui::Style = (**child.style()).clone();
+    for text_style in [egui::TextStyle::Button, egui::TextStyle::Body] {
+        if let Some(font_id) = style.text_styles.get_mut(&text_style) {
+            font_id.size = 10.0;
+        }
+    }
+    child.set_style(style);
+    add(&mut child)
+}
+
+/// Lay out one consistent compact row inside a Ribbon group.
+fn ribbon_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        ui.set_min_height(RIBBON_ROW_HEIGHT);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        add(ui)
+    })
+    .inner
+}
+
+/// Render one grouped Ribbon section with a vertical divider and footer label.
+fn ribbon_group<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let result = ui
+        .vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 1.0);
+            let inner = add(ui);
+            ui.label(
+                egui::RichText::new(label)
+                    .size(9.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            inner
+        })
+        .inner;
+    ui.separator();
+    result
 }
 
 /// Render the two-row `Text Formatting` Ribbon tab so every Font, Paragraph,
@@ -14931,9 +16099,8 @@ fn show_text_formatting_ribbon(
 ) {
     let fmt = current_text_format;
     let enabled = fmt.is_some();
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.horizontal(|ui| {
+    ribbon_group(ui, "Font & Style", |ui| {
+        ribbon_row(ui, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 let style_name = fmt.map_or(NamedTextStyle::Normal, |f| f.style_name);
                 let style_label = match style_name {
@@ -14966,7 +16133,6 @@ fn show_text_formatting_ribbon(
                 {
                     text_actions.push(TextFormatAction::ClearFormatting);
                 }
-                ui.separator();
                 let family = fmt
                     .and_then(|f| f.font_family.clone())
                     .unwrap_or_else(|| "Liberation Sans".to_string());
@@ -15004,6 +16170,10 @@ fn show_text_formatting_ribbon(
                             }
                         }
                     });
+            });
+        });
+        ribbon_row(ui, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
                 if ui
                     .selectable_label(fmt.is_some_and(|f| f.bold), "B")
                     .on_hover_text("Bold (Ctrl+B)")
@@ -15087,7 +16257,9 @@ fn show_text_formatting_ribbon(
                 .on_hover_text("Text highlight color");
             });
         });
-        ui.horizontal(|ui| {
+    });
+    ribbon_group(ui, "Paragraph & Insert", |ui| {
+        ribbon_row(ui, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 let alignment = fmt.map_or(TextAlignment::Left, |f| f.alignment);
                 for (value, label, hint) in [
@@ -15104,7 +16276,6 @@ fn show_text_formatting_ribbon(
                         text_actions.push(TextFormatAction::SetAlignment(value));
                     }
                 }
-                ui.separator();
                 if ui
                     .selectable_label(
                         fmt.is_some_and(|f| f.list_kind == ListKind::Bullet),
@@ -15139,8 +16310,9 @@ fn show_text_formatting_ribbon(
                 {
                     text_actions.push(TextFormatAction::DecreaseIndent);
                 }
-                ui.separator();
             });
+        });
+        ribbon_row(ui, |ui| {
             if ui
                 .button("Link…")
                 .on_hover_text("Insert or edit a hyperlink (Ctrl+K)")
@@ -15172,6 +16344,7 @@ fn show_text_formatting_ribbon(
         });
     });
 }
+
 #[allow(clippy::too_many_arguments)]
 fn paint_header_footer_items(
     painter: &egui::Painter,
@@ -16036,7 +17209,6 @@ struct Palette {
     caret: Color32,
     result: Color32,
     stale: Color32,
-    pending: Color32,
     error: Color32,
     focus: Color32,
     status_error: Color32,
@@ -16101,7 +17273,6 @@ impl Palette {
                 caret: Color32::from_rgb(196, 78, 10),
                 result: Color32::from_rgb(24, 26, 30),
                 stale: Color32::from_rgb(170, 110, 20),
-                pending: Color32::from_rgb(110, 90, 170),
                 error: Color32::from_rgb(190, 40, 40),
                 focus: Color32::from_rgb(255, 140, 70),
                 status_error: Color32::from_rgb(255, 150, 150),
@@ -16142,7 +17313,6 @@ impl Palette {
                 caret: Color32::from_rgb(196, 78, 10),
                 result: Color32::from_rgb(20, 22, 26),
                 stale: Color32::from_rgb(160, 100, 20),
-                pending: Color32::from_rgb(100, 80, 160),
                 error: Color32::from_rgb(180, 30, 30),
                 focus: Color32::from_rgb(196, 78, 10),
                 status_error: Color32::from_rgb(175, 30, 30),

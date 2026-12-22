@@ -94,17 +94,28 @@ fn opens_fixture_renders_regions_and_interacts_headless() {
             < 1e-4
     );
 
-    // Primary-button drag on empty canvas pans the page.
+    // Middle-button drag (or Space + primary drag) pans the page; plain
+    // primary drag on page space is reserved for marquee selection.
     let pan_before = harness.state().view_model().view.pan();
     let start = egui::pos2(850.0, 650.0);
     let end = egui::pos2(900.0, 700.0);
     harness.hover_at(start);
     harness.step();
-    harness.drag_at(start);
+    harness.event(egui::Event::PointerButton {
+        pos: start,
+        button: egui::PointerButton::Middle,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
     harness.step();
     harness.hover_at(end);
     harness.step();
-    harness.drop_at(end);
+    harness.event(egui::Event::PointerButton {
+        pos: end,
+        button: egui::PointerButton::Middle,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
     harness.step();
     let pan_after = harness.state().view_model().view.pan();
     assert!(

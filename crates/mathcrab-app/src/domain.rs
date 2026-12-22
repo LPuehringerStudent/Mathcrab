@@ -46,7 +46,10 @@ use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
 use crate::solve_block_ui::{self, SolveBlockEvaluation};
 use crate::struct_editor::StructEditor;
-use crate::symbolic_bridge::evaluate_symbolic_statement;
+use crate::symbolic_bridge::{
+    SymbolicSeeds, evaluate_symbolic_statement_with_seeds, expr_to_symbolic_text,
+};
+use mathcrab_symbolic::{Symbol, parse_symbolic};
 
 /// Base font size for laid-out math regions, in points.
 pub const MATH_FONT_SIZE: f32 = 12.0;
@@ -510,6 +513,8 @@ pub enum RegionDisplayKind {
         /// True when the evaluation result is already embedded in `layout`
         /// (a symbolic result box or a 2D matrix grid).
         result_embedded: bool,
+        /// True when the region is an explicit evaluation (`expr =`).
+        evaluating: bool,
     },
     /// A plain text region (plain multiline text; no inline math yet).
     Text {
@@ -1214,26 +1219,72 @@ fn math_region_size(
     if editing {
         width = width.max(text_width_estimate(source, SOURCE_FONT_SIZE));
     }
-    if let Some(diagnostic) = parse_error {
-        width = width.max(text_width_estimate(
-            &diagnostic.to_string(),
-            RESULT_FONT_SIZE,
-        ));
-    }
-    let lines = math_lines_for(layout, editing, parse_error.is_some(), outcome);
-    if let Some(outcome) = outcome
+    let error_outcome =
+        outcome.is_some_and(|outcome| outcome.is_error() || outcome.stale_was_error());
+    let display_outcome = if error_outcome { None } else { outcome };
+    let lines = math_lines_for(layout, editing, false, display_outcome);
+    if let Some(outcome) = display_outcome
         && !result_embedded
         && let Some(origin) = lines.result_origin
     {
         width = width
             .max(origin.x + text_width_estimate(&outcome.sheet_text(), lines.result_font_size));
     }
+    // Errors get one compact, region-clipped line with the full explanation
+    // on hover/focus instead of widening the region across its neighbours.
+    let has_error = parse_error.is_some() || error_outcome;
+    let total_height = if has_error {
+        lines.total_height + 2.0 + RESULT_LINE_HEIGHT
+    } else {
+        lines.total_height
+    };
     let explicit_width = explicit_size.map_or(0.0, |size| finite_positive(size.width));
     let explicit_height = explicit_size.map_or(0.0, |size| finite_positive(size.height));
     Size {
         width: (width.max(explicit_width) + 2.0 * REGION_PADDING).max(24.0),
-        height: (lines.total_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
+        height: (total_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
     }
+}
+
+/// Collect symbolic scalar/function definitions from worksheet regions that
+/// precede `target_region_id` in evaluation order.
+fn symbolic_seeds_up_to(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+    target_region_id: u64,
+) -> SymbolicSeeds {
+    let mut seeds = SymbolicSeeds::default();
+    for region in worksheet.evaluation_order() {
+        if region.id == target_region_id {
+            break;
+        }
+        if !matches!(region.kind, RegionKind::Math(_)) {
+            continue;
+        }
+        let Some(statement) = effective_statement(region, editor) else {
+            continue;
+        };
+        match statement {
+            Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
+                let symbol = Symbol::new(&name);
+                let parsed = expr_to_symbolic_text(&expr)
+                    .ok()
+                    .and_then(|text| parse_symbolic(&text).ok());
+                if let Some(definition) = parsed {
+                    seeds.scalars.insert(symbol, definition);
+                    seeds.functions.remove(&name);
+                } else {
+                    seeds.scalars.remove(&symbol);
+                }
+            }
+            Statement::DefineFunction { name, params, body } => {
+                seeds.scalars.remove(&Symbol::new(&name));
+                seeds.functions.insert(name, (params, body));
+            }
+            Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
+        }
+    }
+    seeds
 }
 
 /// Effective statement for a math region, preferring live editor content.
@@ -1678,6 +1729,7 @@ fn build_region_display(
             if incomplete_editor.is_some() {
                 eval_state = RegionState::Empty;
             }
+            let evaluating = matches!(effective_statement, Some(Statement::Evaluate(_)));
             let display_unit = display_units.get(&region.id).map(String::as_str);
             let active_format = effective_region_result_format(worksheet, region.id, opts);
             let explicit_eval = editor
@@ -1690,7 +1742,8 @@ fn build_region_display(
             if !is_disabled {
                 match &effective_statement {
                     Some(Statement::SymbolicEval { expr, keywords, .. }) => {
-                        match evaluate_symbolic_statement(expr, keywords) {
+                        let seeds = symbolic_seeds_up_to(worksheet, editor, region.id);
+                        match evaluate_symbolic_statement_with_seeds(expr, keywords, &seeds) {
                             Ok(text) => {
                                 let parseable = symbolic_result_expr(&text).is_some();
                                 symbolic_result = Some(text.clone());
@@ -1778,6 +1831,7 @@ fn build_region_display(
                         eval_state,
                         result_matrix,
                         result_embedded,
+                        evaluating,
                     },
                 },
                 bounds,
