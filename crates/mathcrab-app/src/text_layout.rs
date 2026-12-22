@@ -143,36 +143,54 @@ pub fn wrap_text_with_measurer(
             let mut line_start = seg_start;
             let mut line_chars = 0usize;
             let mut line_width = 0.0_f32;
+            let mut last_space: Option<(usize, usize, f32)> = None;
+            let measure = |range: &str| -> f32 {
+                if font_size > 0.0 {
+                    finite_non_negative(measurer.measure_width(range, font_size))
+                } else {
+                    0.0
+                }
+            };
 
             for pair in boundaries.windows(2) {
                 let g_start = seg_start + pair[0];
                 let g_end = seg_start + pair[1];
-                let g_chars = text[g_start..g_end].chars().count();
-                let candidate_width = if font_size > 0.0 {
-                    finite_non_negative(measurer.measure_width(&text[line_start..g_end], font_size))
-                } else {
-                    0.0
-                };
+                let grapheme = &text[g_start..g_end];
+                let g_chars = grapheme.chars().count();
+                let candidate_width = measure(&text[line_start..g_end]);
 
                 if line_chars > 0 && candidate_width > width_limit {
-                    lines.push(TextLine {
-                        start: line_start,
-                        end: g_start,
-                        chars: line_chars,
-                        width: line_width,
-                    });
-                    line_start = g_start;
-                    line_chars = g_chars;
-                    line_width = if font_size > 0.0 {
-                        finite_non_negative(
-                            measurer.measure_width(&text[g_start..g_end], font_size),
-                        )
-                    } else {
-                        0.0
-                    };
-                } else {
-                    line_chars += g_chars;
-                    line_width = candidate_width;
+                    if let Some((break_at, break_chars, break_width)) = last_space
+                        .take()
+                        .filter(|(break_at, _, _)| *break_at > line_start)
+                    {
+                        lines.push(TextLine {
+                            start: line_start,
+                            end: break_at,
+                            chars: break_chars,
+                            width: break_width,
+                        });
+                        line_start = break_at;
+                        line_chars = text[line_start..g_start].chars().count();
+                        line_width = measure(&text[line_start..g_start]);
+                    }
+                    let candidate_after_break = measure(&text[line_start..g_end]);
+                    if line_chars > 0 && candidate_after_break > width_limit {
+                        lines.push(TextLine {
+                            start: line_start,
+                            end: g_start,
+                            chars: line_chars,
+                            width: line_width,
+                        });
+                        line_start = g_start;
+                        line_chars = 0;
+                        last_space = None;
+                    }
+                }
+                line_chars += g_chars;
+                line_width = measure(&text[line_start..g_end]);
+                if grapheme.chars().all(char::is_whitespace) {
+                    last_space = Some((g_end, line_chars, line_width));
                 }
             }
 
@@ -554,6 +572,28 @@ mod tests {
             let font_size = finite_non_negative(font_size);
             text.chars().map(Self::char_em).sum::<f32>() * font_size
         }
+    }
+
+    #[test]
+    fn wraps_at_word_boundaries_before_splitting_words() {
+        let text = "alpha beta gamma";
+        let lines = wrap_text(text, 65.0, 10.0);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(&text[lines[0].start..lines[0].end], "alpha beta ");
+        assert_eq!(&text[lines[1].start..lines[1].end], "gamma");
+        assert!(lines[0].width <= 65.0 + 1e-4);
+        assert!(lines[1].width <= 65.0 + 1e-4);
+
+        // A single word longer than the line still hard-wraps on grapheme
+        // boundaries and preserves every character.
+        let long = "supercalifragilistic";
+        let lines = wrap_text(long, 25.0, 10.0);
+        assert!(lines.len() > 1);
+        let mut rebuilt = String::new();
+        for line in &lines {
+            rebuilt.push_str(&long[line.start..line.end]);
+        }
+        assert_eq!(rebuilt, long);
     }
 
     #[test]

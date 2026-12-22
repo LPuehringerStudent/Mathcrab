@@ -6,7 +6,9 @@ use mathcrab_core::{
     BinOp, CompareOp, Environment, Expr, FormatOptions, Statement, SymbolicKeyword, Value,
     format_value,
 };
-use mathcrab_document::{McrabError, Worksheet, read_mcdx_bytes, read_mcrab_path};
+use mathcrab_document::{
+    ImportReport, McrabError, Worksheet, read_mcdx_bytes_with_report, read_mcrab_path,
+};
 use mathcrab_parser::parse_statement;
 use mathcrab_symbolic::{
     CommandResult, NoCancel, SymbolicCommand, SymbolicContext, parse_command, render_canonical,
@@ -120,11 +122,12 @@ pub(crate) fn read_text_worksheet(path: &Path) -> Result<String, LoadError> {
     })
 }
 
-/// Read an `.mcdx` archive and map it into the worksheet document model.
-pub(crate) fn read_mcdx_worksheet(path: &Path) -> Result<Worksheet, LoadError> {
+/// Read an `.mcdx` archive and map it into the worksheet document model along
+/// with any structured non-fatal conversion warnings.
+pub(crate) fn read_mcdx_worksheet_report(path: &Path) -> Result<ImportReport, LoadError> {
     let bytes = std::fs::read(path)
         .map_err(|error| LoadError::Io(format!("cannot read {}: {error}", path.display())))?;
-    read_mcdx_bytes(&bytes)
+    read_mcdx_bytes_with_report(&bytes)
         .map_err(|error| LoadError::Import(format!("cannot import {}: {error}", path.display())))
 }
 
