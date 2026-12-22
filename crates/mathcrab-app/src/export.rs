@@ -2541,6 +2541,8 @@ fn draw_document_region(
                         bold: true,
                         muted: false,
                         rotation_deg: -90.0,
+                        math: false,
+                        color: None,
                     },
                     budget,
                 )?;

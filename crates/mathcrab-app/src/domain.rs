@@ -1211,7 +1211,6 @@ fn math_region_size(
     outcome: Option<&EvalOutcome>,
     parse_error: Option<&ParseDiagnostic>,
     editing: bool,
-    evaluating: bool,
     style: &LayoutStyle,
     explicit_size: Option<mathcrab_document::Size>,
     result_embedded: bool,
@@ -1234,17 +1233,6 @@ fn math_region_size(
     // Errors get one compact, region-clipped line with the full explanation
     // on hover/focus instead of widening the region across its neighbours.
     let has_error = parse_error.is_some() || error_outcome;
-    if evaluating
-        && !editing
-        && outcome.is_some_and(|outcome| {
-            outcome.placement() == ResultPlacement::Below
-                && (outcome.is_error() || outcome.stale_was_error())
-        })
-    {
-        // Reserve room for the trailing `=` retained on a committed failing
-        // evaluation (clipped to the same compact region rectangle).
-        width += RESULT_GAP + text_width_estimate("=", MATH_FONT_SIZE);
-    }
     let total_height = if has_error {
         lines.total_height + 2.0 + RESULT_LINE_HEIGHT
     } else {
@@ -1824,7 +1812,6 @@ fn build_region_display(
                 outcome.as_ref(),
                 parse_error.as_ref(),
                 editing,
-                evaluating,
                 style,
                 worksheet.region_size(region.id),
                 result_embedded,

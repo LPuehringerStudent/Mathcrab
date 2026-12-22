@@ -14666,8 +14666,6 @@ impl MathcrabApp {
         let RegionDisplayKind::Math {
             outcome,
             parse_error,
-            editing,
-            evaluating,
             result_matrix,
             result_embedded,
             ..
@@ -14717,16 +14715,6 @@ impl MathcrabApp {
             }
             content_h = content_h.max(baseline + MATH_FONT_SIZE * 0.25);
         }
-        if *evaluating
-            && !*editing
-            && outcome.as_ref().is_some_and(|outcome| {
-                outcome.placement() == ResultPlacement::Below
-                    && (outcome.is_error() || outcome.stale_was_error())
-            })
-        {
-            content_w = content_w
-                .max(layout_box.width().0 + RESULT_GAP + shaper.measure_width("=", MATH_FONT_SIZE));
-        }
         if !suppress_parse_error && (parse_error.is_some() || error_outcome) {
             content_h += 4.0 + crate::domain::RESULT_LINE_HEIGHT;
         }
@@ -14764,7 +14752,6 @@ impl MathcrabApp {
                 editing,
                 result_matrix,
                 result_embedded,
-                evaluating,
                 ..
             } => {
                 let page_origin = self.sheet.page_origin(region.page);
@@ -14944,60 +14931,7 @@ impl MathcrabApp {
                     let galley = painter.layout_job(job);
                     painter.galley(screen, galley, palette.error);
                 }
-                // Keep the trailing `=` visible on a committed failing
-                // evaluation so fixing the undefined variable gives an answer
-                // immediately.
-                if *evaluating
-                    && !*editing
-                    && outcome.as_ref().is_some_and(|outcome| {
-                        outcome.placement() == ResultPlacement::Below
-                            && (outcome.is_error() || outcome.stale_was_error())
-                    })
-                {
-                    let equals = DrawOp::TextRun {
-                        origin: Point {
-                            x: content_origin.x + expr_width + RESULT_GAP,
-                            y: content_origin.y + expr_baseline - MATH_FONT_SIZE * 0.8,
-                        },
-                        baseline: content_origin.y + expr_baseline,
-                        text: "=".to_string(),
-                        font_size: MATH_FONT_SIZE,
-                        italic: false,
-                        bold: false,
-                        muted: false,
-                        rotation_deg: 0.0,
-                        source: None,
-                    };
-                    paint_draw_ops(
-                        painter,
-                        canvas_min,
-                        &self.model.view,
-                        &[equals],
-                        palette,
-                        DrawOpPaintStyle {
-                            override_color: Some(if disabled {
-                                palette.disabled_ink
-                            } else {
-                                palette.ink
-                            }),
-                            is_unit: &unit_pred,
-                            embedded_eval: None,
-                        },
-                    );
-                }
-
                 if let Some(outcome) = outcome {
-                    let color = if disabled {
-                        palette.disabled_ink
-                    } else if outcome.is_error() || outcome.stale_was_error() {
-                        palette.error
-                    } else if outcome.is_pending() {
-                        palette.pending
-                    } else if outcome.is_stale() {
-                        palette.stale
-                    } else {
-                        palette.result
-                    };
                     match outcome.placement() {
                         ResultPlacement::Inline => {
                             if !eval_embedded
@@ -17275,7 +17209,6 @@ struct Palette {
     caret: Color32,
     result: Color32,
     stale: Color32,
-    pending: Color32,
     error: Color32,
     focus: Color32,
     status_error: Color32,
@@ -17340,7 +17273,6 @@ impl Palette {
                 caret: Color32::from_rgb(196, 78, 10),
                 result: Color32::from_rgb(24, 26, 30),
                 stale: Color32::from_rgb(170, 110, 20),
-                pending: Color32::from_rgb(110, 90, 170),
                 error: Color32::from_rgb(190, 40, 40),
                 focus: Color32::from_rgb(255, 140, 70),
                 status_error: Color32::from_rgb(255, 150, 150),
@@ -17381,7 +17313,6 @@ impl Palette {
                 caret: Color32::from_rgb(196, 78, 10),
                 result: Color32::from_rgb(20, 22, 26),
                 stale: Color32::from_rgb(160, 100, 20),
-                pending: Color32::from_rgb(100, 80, 160),
                 error: Color32::from_rgb(180, 30, 30),
                 focus: Color32::from_rgb(196, 78, 10),
                 status_error: Color32::from_rgb(175, 30, 30),
