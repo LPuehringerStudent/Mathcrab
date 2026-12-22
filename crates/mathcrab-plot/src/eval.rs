@@ -125,6 +125,10 @@ pub struct EvaluatedPlot {
     pub background: BackgroundSpec,
     /// Legend settings.
     pub legend: LegendSpec,
+    /// Evaluated contour data when [`PlotKind::Contour`].
+    pub contour: Option<crate::contour::EvaluatedContour>,
+    /// Evaluated 3D scene when [`PlotKind::Plot3D`].
+    pub plot3d: Option<crate::plot3d::EvaluatedPlot3D>,
 }
 
 /// Optional expression overrides for an axis range or tick step.
@@ -257,6 +261,44 @@ pub fn evaluate_plot_with_env(
     limits: &PlotLimits,
 ) -> Result<EvaluatedPlot, PlotError> {
     validate_plot_config(plot, limits)?;
+    match plot.kind {
+        PlotKind::Contour => {
+            let (contour, x_axis, y_axis) =
+                crate::contour::evaluate_contour_plot(plot, env, limits)?;
+            return Ok(EvaluatedPlot {
+                kind: plot.kind,
+                title: plot.title.clone(),
+                x_axes: vec![x_axis],
+                y_axes: vec![y_axis],
+                traces: Vec::new(),
+                markers: Vec::new(),
+                gridlines: plot.gridlines.clone(),
+                background: plot.background.clone(),
+                legend: plot.legend.clone(),
+                contour: Some(contour),
+                plot3d: None,
+            });
+        }
+        PlotKind::Plot3D => {
+            let evaluated = crate::plot3d::evaluate_plot3d(plot, env, limits)?;
+            let x_axis = evaluated.x_axis.clone();
+            let y_axis = evaluated.y_axis.clone();
+            return Ok(EvaluatedPlot {
+                kind: plot.kind,
+                title: plot.title.clone(),
+                x_axes: vec![x_axis],
+                y_axes: vec![y_axis],
+                traces: Vec::new(),
+                markers: Vec::new(),
+                gridlines: plot.gridlines.clone(),
+                background: plot.background.clone(),
+                legend: plot.legend.clone(),
+                contour: None,
+                plot3d: Some(evaluated),
+            });
+        }
+        PlotKind::Xy | PlotKind::Polar => {}
+    }
     let mut budget = EvalBudget::new(limits.max_eval_calls);
 
     let mut x_units = Vec::with_capacity(plot.x_axes.len());
@@ -364,6 +406,11 @@ pub fn evaluate_plot_with_env(
                 }
                 check_coordinate_dimensions(segments, index, "r", trace.y_axis, &mut y_dims, 0)?;
             }
+            PlotKind::Contour | PlotKind::Plot3D => {
+                return Err(PlotError::InvalidConfiguration(
+                    "contour and 3D plots do not evaluate 2D traces".to_string(),
+                ));
+            }
         }
     }
 
@@ -419,6 +466,11 @@ pub fn evaluate_plot_with_env(
                     segments: out_segments,
                     point_count,
                 }
+            }
+            PlotKind::Contour | PlotKind::Plot3D => {
+                return Err(PlotError::InvalidConfiguration(
+                    "contour and 3D plots do not evaluate 2D traces".to_string(),
+                ));
             }
             PlotKind::Polar => {
                 let r_unit = y_units[trace.y_axis].as_ref();
@@ -531,6 +583,11 @@ pub fn evaluate_plot_with_env(
                 let dim = y_dims[0].unwrap_or(Dimension::DIMENSIONLESS);
                 (&plot.y_axes[0], dim, y_units[0].as_ref())
             }
+            PlotKind::Contour | PlotKind::Plot3D => {
+                return Err(PlotError::InvalidConfiguration(
+                    "markers are not supported on contour/3D plots".to_string(),
+                ));
+            }
         };
         let value = resolve_marker_value(index, marker, axis_spec, axis_dim, axis_unit)?;
         if axis_spec.scale == AxisScale::Log10 && value <= 0.0 {
@@ -614,6 +671,11 @@ pub fn evaluate_plot_with_env(
                 )?);
             }
         }
+        PlotKind::Contour | PlotKind::Plot3D => {
+            return Err(PlotError::InvalidConfiguration(
+                "contour and 3D plots are dispatched before 2D axis resolution".to_string(),
+            ));
+        }
     }
 
     Ok(EvaluatedPlot {
@@ -626,6 +688,8 @@ pub fn evaluate_plot_with_env(
         gridlines: plot.gridlines.clone(),
         background: plot.background.clone(),
         legend: plot.legend.clone(),
+        contour: None,
+        plot3d: None,
     })
 }
 
@@ -747,7 +811,7 @@ fn to_display(
     }
 }
 
-fn resolve_axis(
+pub(crate) fn resolve_axis(
     axis: &'static str,
     spec: &AxisSpec,
     dimension: Dimension,
@@ -1304,6 +1368,9 @@ fn evaluate_trace_raw(
     match plot.kind {
         PlotKind::Xy => evaluate_xy_trace_raw(plot, index, trace, env, limits, budget),
         PlotKind::Polar => evaluate_polar_trace_raw(plot, index, trace, env, limits, budget),
+        PlotKind::Contour | PlotKind::Plot3D => Err(PlotError::InvalidConfiguration(
+            "contour and 3D plots do not evaluate 2D traces".to_string(),
+        )),
     }
 }
 
