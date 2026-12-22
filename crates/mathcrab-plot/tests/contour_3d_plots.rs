@@ -1,6 +1,6 @@
 //! WP-37 tests for contour plots and software-rendered 3D plots.
 
-use mathcrab_core::Environment;
+use mathcrab_core::{Environment, Matrix, Number, Value};
 use mathcrab_parser::parse_statement;
 use mathcrab_plot::{
     AxisSpec, Camera3D, ColorMap, ContourGrid, ContourLevels, ContourNode, ContourSpec, Plot,
@@ -475,5 +475,92 @@ fn plot3d_accepts_dimensioned_axes_and_rejects_bad_input() {
     });
     assert!(
         evaluate_plot_with_env(&bad_pitch, &Environment::new(), &PlotLimits::default()).is_err()
+    );
+}
+
+#[test]
+fn contour_and_3d_configuration_edges_validate_without_overflow() {
+    let levels = ContourLevels::Auto { count: usize::MAX };
+    let spec = ContourSpec {
+        levels: levels.clone(),
+        ..ContourSpec::default()
+    };
+    assert!(spec.validate().is_err());
+    assert!(levels.validate().is_err());
+    let spec = ContourSpec {
+        grid_resolution: 1,
+        ..ContourSpec::default()
+    };
+    assert!(spec.validate().is_err());
+}
+
+#[test]
+fn plot3d_classifies_single_row_scatter_and_matrix_curves_with_origin() {
+    let mut env = env_with(&["M := [1, 2; 3, 4]", "helix(t) := [cos(t); sin(t); t]"]);
+    env.set_origin(1);
+    env.define(
+        "S1".to_string(),
+        Value::Matrix(
+            Matrix::new(
+                1,
+                3,
+                vec![
+                    Value::Number(Number::Real(1.0)),
+                    Value::Number(Number::Real(2.0)),
+                    Value::Number(Number::Real(3.0)),
+                ],
+            )
+            .unwrap(),
+        ),
+    );
+
+    let eval_source = |source: &str| {
+        let mut plot = Plot::plot3d();
+        plot.traces.push(TraceSpec::data(source));
+        plot.plot3d = Some(Plot3DSpec {
+            grid_resolution: 9,
+            ..Plot3DSpec::default()
+        });
+        evaluate_plot_with_env(&plot, &env, &PlotLimits::default()).expect(source)
+    };
+
+    // A single-row M×3 matrix is one scatter point, not a curve.
+    let scatter = eval_source("S1");
+    match &scatter.plot3d.as_ref().unwrap().traces[0].geometry {
+        Trace3DGeometry::Scatter { points } => {
+            assert_eq!(points.len(), 1);
+            assert_eq!((points[0].x, points[0].y, points[0].z), (1.0, 2.0, 3.0));
+        }
+        other => panic!("expected scatter point, got {other:?}"),
+    }
+
+    // Matrix heightfield coordinates honor the worksheet ORIGIN.
+    let height = eval_source("M");
+    match &height.plot3d.as_ref().unwrap().traces[0].geometry {
+        Trace3DGeometry::Surface { points, .. } => {
+            assert_eq!((points[0].x, points[0].y, points[0].z), (1.0, 1.0, 1.0));
+            assert_eq!((points[3].x, points[3].y, points[3].z), (2.0, 2.0, 4.0));
+        }
+        other => panic!("expected heightfield, got {other:?}"),
+    }
+
+    // A column-matrix-returning function of one parameter is a curve.
+    let curve = eval_source("helix(t)");
+    assert!(
+        matches!(
+            &curve.plot3d.as_ref().unwrap().traces[0].geometry,
+            Trace3DGeometry::Curve { segments } if !segments.is_empty()
+        ),
+        "expected parametric curve"
+    );
+
+    // A matrix vector expression depending only on x is also a curve.
+    let x_curve = eval_source("[cos(x); sin(x); x]");
+    assert!(
+        matches!(
+            &x_curve.plot3d.as_ref().unwrap().traces[0].geometry,
+            Trace3DGeometry::Curve { segments } if !segments.is_empty()
+        ),
+        "expected x-parameterized curve"
     );
 }

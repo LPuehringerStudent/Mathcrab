@@ -248,6 +248,8 @@ pub(crate) struct LayoutInfo {
     pub(crate) plot_area: Rect,
     pub(crate) title_metrics: Option<TextMetrics>,
     pub(crate) title_baseline: f64,
+    /// True when the contour color bar width was reserved on the right.
+    pub(crate) colorbar_reserved: bool,
 }
 
 fn validate_layout_options(options: &PlotLayoutOptions) -> Result<(), PlotError> {
@@ -285,12 +287,12 @@ pub(crate) fn compute_layout(
     let base_metrics = measure_text("0", options.font_size);
     let mut left = options.outer_margin + options.tick_length + options.label_gap;
     let mut right = options.outer_margin;
-    if plot.kind == PlotKind::Contour
+    let mut colorbar_reserved = plot.kind == PlotKind::Contour
         && plot
             .contour
             .as_ref()
-            .is_some_and(|contour| contour.spec.show_colorbar && !contour.levels.is_empty())
-    {
+            .is_some_and(|contour| contour.spec.show_colorbar && !contour.levels.is_empty());
+    if colorbar_reserved {
         right += crate::contour::CONTOUR_COLORBAR_WIDTH;
     }
     let mut top = options.outer_margin;
@@ -372,6 +374,12 @@ pub(crate) fn compute_layout(
     };
     let title_baseline = options.outer_margin + title_metrics.map_or(0.0, |m| m.ascent);
 
+    // On a narrow canvas, omit the color bar rather than failing to lay out
+    // the plot itself; the main plot area remains usable.
+    if colorbar_reserved && left + right >= options.width {
+        right -= crate::contour::CONTOUR_COLORBAR_WIDTH;
+        colorbar_reserved = false;
+    }
     if left + right >= options.width || top + bottom >= options.height {
         return Err(PlotError::InvalidLayout(format!(
             "canvas {}x{} is too small for plot margins",
@@ -404,6 +412,7 @@ pub(crate) fn compute_layout(
         plot_area,
         title_metrics,
         title_baseline,
+        colorbar_reserved,
     })
 }
 

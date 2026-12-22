@@ -538,6 +538,42 @@ fn mouse_drag_orbits_3d_camera_and_scroll_zooms() {
 }
 
 #[test]
+fn minimum_size_contour_and_3d_regions_render() {
+    let mut ws = plots_worksheet();
+    let ids: Vec<u64> = ws
+        .regions()
+        .iter()
+        .filter(|region| matches!(region.kind, RegionKind::Plot(_)))
+        .map(|region| region.id)
+        .collect();
+    for id in ids {
+        ws.set_region_size(
+            id,
+            Some(Size {
+                width: mathcrab_app::plot_ui::MIN_PLOT_WIDTH_PT,
+                height: mathcrab_app::plot_ui::MIN_PLOT_HEIGHT_PT,
+            }),
+        );
+    }
+    let displays = evaluate_worksheet(&ws);
+    let plot_count = displays
+        .iter()
+        .filter(|region| matches!(region.kind, RegionDisplayKind::Plot { .. }))
+        .count();
+    assert_eq!(plot_count, 2);
+    for region in &displays {
+        if let RegionDisplayKind::Plot { plot, render } = &region.kind {
+            assert!(
+                render.is_ok(),
+                "{:?} at minimum size: {:?}",
+                plot.plot.kind,
+                render.error
+            );
+        }
+    }
+}
+
+#[test]
 fn plot3d_supports_create_mesh_and_matrix_traces_through_app() {
     let dir = temp_dir("mesh");
     let mut ws = Worksheet::new("CreateMesh app");

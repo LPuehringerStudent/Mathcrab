@@ -14,7 +14,10 @@
 //!   lighting, and emits deterministic [`PlotDrawOp`] primitives that render
 //!   identically on egui and in vector PDF export.
 
-use mathcrab_core::{Dimension, Environment, Expr, Number, Value, lookup_unit_info};
+use mathcrab_core::{
+    ConditionalBranch, Dimension, Environment, Expr, IterationBounds, Number, ProgramStep, Value,
+    lookup_unit_info,
+};
 
 use crate::contour::{ColorMap, draw_continuous_colorbar};
 use crate::error::PlotError;
@@ -931,6 +934,7 @@ fn evaluate_trace3d(
             "y",
             x_dim,
             y_dim,
+            env.origin(),
         ),
         Err(mathcrab_core::ValueError::UndefinedVariable(first)) => {
             // Try one parameter (3D curve), then two parameters (parametric surface).
@@ -1059,13 +1063,140 @@ fn evaluate_trace3d(
     }
 }
 
-fn vector3_scalars(value: &Value) -> Option<[Scalar3; 3]> {
-    let Value::Vector(items) = value else {
-        return None;
-    };
-    if items.len() != 3 {
-        return None;
+fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::AffineQuantity { .. } => false,
+        Expr::Ident(ident) => ident == name,
+        Expr::Neg(inner) | Expr::Not(inner) => expr_mentions_ident(inner, name),
+        Expr::Call { args, .. } => args.iter().any(|arg| expr_mentions_ident(arg, name)),
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Compare { lhs, rhs, .. }
+        | Expr::Logical { lhs, rhs, .. } => {
+            expr_mentions_ident(lhs, name) || expr_mentions_ident(rhs, name)
+        }
+        Expr::Vector(items) => items.iter().any(|item| expr_mentions_ident(item, name)),
+        Expr::Matrix { data, .. } => data.iter().any(|item| expr_mentions_ident(item, name)),
+        Expr::Range { start, next, end } => {
+            expr_mentions_ident(start, name)
+                || next
+                    .as_deref()
+                    .is_some_and(|next| expr_mentions_ident(next, name))
+                || expr_mentions_ident(end, name)
+        }
+        Expr::Index { target, indices } => {
+            expr_mentions_ident(target, name)
+                || indices.iter().any(|index| expr_mentions_ident(index, name))
+        }
+        Expr::Derivative { var, order, body } | Expr::PartialDerivative { var, order, body } => {
+            var == name
+                || order
+                    .as_deref()
+                    .is_some_and(|order| expr_mentions_ident(order, name))
+                || expr_mentions_ident(body, name)
+        }
+        Expr::Integral {
+            var,
+            lower,
+            upper,
+            body,
+            ..
+        } => {
+            var == name
+                || expr_mentions_ident(lower, name)
+                || expr_mentions_ident(upper, name)
+                || expr_mentions_ident(body, name)
+        }
+        Expr::Summation { var, bounds, body } | Expr::Product { var, bounds, body } => {
+            var == name || iteration_mentions_ident(bounds, name) || expr_mentions_ident(body, name)
+        }
+        Expr::Gradient { vars, body } => {
+            vars.iter().any(|var| var == name) || expr_mentions_ident(body, name)
+        }
+        Expr::Limit {
+            var, target, body, ..
+        } => var == name || expr_mentions_ident(target, name) || expr_mentions_ident(body, name),
+        Expr::Program(steps) => steps
+            .iter()
+            .any(|step| program_step_mentions_ident(step, name)),
     }
+}
+
+fn iteration_mentions_ident(bounds: &IterationBounds, name: &str) -> bool {
+    match bounds {
+        IterationBounds::Bounds { lower, upper } => {
+            expr_mentions_ident(lower, name) || expr_mentions_ident(upper, name)
+        }
+        IterationBounds::Range(range) => expr_mentions_ident(range, name),
+    }
+}
+
+fn conditional_branch_mentions_ident(branch: &ConditionalBranch, name: &str) -> bool {
+    expr_mentions_ident(&branch.condition, name)
+        || branch
+            .body
+            .iter()
+            .any(|step| program_step_mentions_ident(step, name))
+}
+
+fn program_step_mentions_ident(step: &ProgramStep, name: &str) -> bool {
+    match step {
+        ProgramStep::LocalAssign { target, expr } => {
+            expr_mentions_ident(target, name) || expr_mentions_ident(expr, name)
+        }
+        ProgramStep::If {
+            condition,
+            then_body,
+            branches,
+            else_body,
+        } => {
+            expr_mentions_ident(condition, name)
+                || then_body
+                    .iter()
+                    .any(|step| program_step_mentions_ident(step, name))
+                || branches
+                    .iter()
+                    .any(|branch| conditional_branch_mentions_ident(branch, name))
+                || else_body.as_ref().is_some_and(|body| {
+                    body.iter()
+                        .any(|step| program_step_mentions_ident(step, name))
+                })
+        }
+        ProgramStep::For {
+            var,
+            iterable,
+            body,
+        } => {
+            var == name
+                || expr_mentions_ident(iterable, name)
+                || body
+                    .iter()
+                    .any(|step| program_step_mentions_ident(step, name))
+        }
+        ProgramStep::While { condition, body } => {
+            expr_mentions_ident(condition, name)
+                || body
+                    .iter()
+                    .any(|step| program_step_mentions_ident(step, name))
+        }
+        ProgramStep::Try { body, on_error } => body
+            .iter()
+            .chain(on_error.iter())
+            .any(|step| program_step_mentions_ident(step, name)),
+        ProgramStep::Break | ProgramStep::Continue => false,
+        ProgramStep::Return(expr) | ProgramStep::Expr(expr) => expr_mentions_ident(expr, name),
+    }
+}
+
+fn vector3_scalars(value: &Value) -> Option<[Scalar3; 3]> {
+    let items: &[Value] = match value {
+        Value::Vector(items) if items.len() == 3 => items.as_slice(),
+        Value::Matrix(matrix)
+            if (matrix.rows == 3 && matrix.cols == 1) || (matrix.rows == 1 && matrix.cols == 3) =>
+        {
+            matrix.data.as_slice()
+        }
+        _ => return None,
+    };
     let mut out = [Scalar3 {
         value: f64::NAN,
         dim: Dimension::DIMENSIONLESS,
@@ -1097,6 +1228,7 @@ fn classify_probe_value(
     param_y: &str,
     x_dim: Dimension,
     y_dim: Dimension,
+    origin: i64,
 ) -> Result<Trace3DGeometry, PlotError> {
     match value {
         Value::Number(_) | Value::Quantity(_) => evaluate_surface_xy3d(
@@ -1116,28 +1248,66 @@ fn classify_probe_value(
             x_dim,
             y_dim,
         ),
-        Value::Vector(_) => {
+        Value::Vector(_) | Value::Matrix(_) => {
             if vector3_scalars(&value).is_some() {
-                evaluate_parametric_surface3d(
-                    expr,
-                    env,
-                    param_x,
-                    param_y,
-                    trace,
-                    x_spec,
-                    y_spec,
-                    z_spec,
-                    x_range,
-                    y_range,
-                    resolution,
-                    trace_index,
-                    budget,
-                )
+                let uses_x = expr_mentions_ident(expr, param_x);
+                let uses_y = expr_mentions_ident(expr, param_y);
+                match (uses_x, uses_y) {
+                    (false, false) => classify_data_value(
+                        &value,
+                        trace,
+                        x_spec,
+                        y_spec,
+                        z_spec,
+                        trace_index,
+                        origin,
+                    ),
+                    (true, false) => evaluate_curve3d(
+                        expr,
+                        env,
+                        param_x,
+                        trace,
+                        x_spec,
+                        y_spec,
+                        z_spec,
+                        x_range,
+                        resolution,
+                        trace_index,
+                        budget,
+                    ),
+                    (false, true) => evaluate_curve3d(
+                        expr,
+                        env,
+                        param_y,
+                        trace,
+                        x_spec,
+                        y_spec,
+                        z_spec,
+                        y_range,
+                        resolution,
+                        trace_index,
+                        budget,
+                    ),
+                    (true, true) => evaluate_parametric_surface3d(
+                        expr,
+                        env,
+                        param_x,
+                        param_y,
+                        trace,
+                        x_spec,
+                        y_spec,
+                        z_spec,
+                        x_range,
+                        y_range,
+                        resolution,
+                        trace_index,
+                        budget,
+                    ),
+                }
             } else {
-                classify_data_value(&value, trace, x_spec, y_spec, z_spec, trace_index)
+                classify_data_value(&value, trace, x_spec, y_spec, z_spec, trace_index, origin)
             }
         }
-        Value::Matrix(_) => classify_data_value(&value, trace, x_spec, y_spec, z_spec, trace_index),
         Value::Function(_) => Err(PlotError::Evaluation {
             context: "3D trace".to_string(),
             message: "enter an expression in x and y, a vector/matrix, or CreateMesh/CreateSpace"
@@ -1160,9 +1330,12 @@ fn classify_data_value(
     y_spec: &AxisSpec,
     z_spec: &AxisSpec,
     trace_index: usize,
+    origin: i64,
 ) -> Result<Trace3DGeometry, PlotError> {
     match value {
-        Value::Matrix(matrix) => matrix_to_geometry(matrix, x_spec, y_spec, z_spec, trace_index),
+        Value::Matrix(matrix) => {
+            matrix_to_geometry(matrix, x_spec, y_spec, z_spec, trace_index, origin)
+        }
         Value::Vector(items) => {
             if let Some(geometry) =
                 vector_data_to_geometry(items, x_spec, y_spec, z_spec, trace_index)?
@@ -1233,10 +1406,11 @@ fn matrix_to_geometry(
     y_spec: &AxisSpec,
     z_spec: &AxisSpec,
     trace_index: usize,
+    origin: i64,
 ) -> Result<Trace3DGeometry, PlotError> {
-    // Mathcad `testMatrixData`: M×3 is scattered data, M×N is a heightfield
-    // whose row index is X and column index is Y.
-    if matrix.cols == 3 && matrix.rows >= 2 {
+    // Mathcad `testMatrixData`: M×3 is scattered data (even for a single
+    // row), M×N is a heightfield whose row index is X and column index is Y.
+    if matrix.cols == 3 {
         let mut points = Vec::with_capacity(matrix.rows);
         for row in 0..matrix.rows {
             let base = row * matrix.cols;
@@ -1250,11 +1424,12 @@ fn matrix_to_geometry(
     if matrix.rows == 1 || matrix.cols == 1 {
         let count = matrix.rows.max(matrix.cols);
         let mut points = Vec::with_capacity(count);
+        let base_coord = origin as f64;
         for index in 0..count {
             let (x_idx, y_idx) = if matrix.rows == 1 {
-                (0.0, index as f64)
+                (base_coord, base_coord + index as f64)
             } else {
-                (index as f64, 0.0)
+                (base_coord + index as f64, base_coord)
             };
             let value = &matrix.data[index];
             let z = matrix_value_display(value, z_spec, "z", trace_index)?;
@@ -1270,12 +1445,13 @@ fn matrix_to_geometry(
     let nx = matrix.rows;
     let ny = matrix.cols;
     let mut points = vec![Point3::default(); nx * ny];
+    let base_coord = origin as f64;
     for row in 0..nx {
         for col in 0..ny {
             let value = &matrix.data[row * ny + col];
             let z = matrix_value_display(value, z_spec, "z", trace_index)?;
-            let x = row as f64;
-            let y = col as f64;
+            let x = base_coord + row as f64;
+            let y = base_coord + col as f64;
             points[col * nx + row] = Point3::new(x, y, z);
         }
     }
@@ -1583,7 +1759,7 @@ pub(crate) fn layout_plot3d(
         .traces
         .iter()
         .any(|trace| matches!(trace.geometry, Trace3DGeometry::Surface { .. }));
-    let reserve_colorbar =
+    let wants_colorbar =
         spec.show_colorbar && has_surface && spec.use_colormap && spec.colormap != ColorMap::None;
     let title_metrics = if plot.title.is_empty() {
         None
@@ -1592,6 +1768,10 @@ pub(crate) fn layout_plot3d(
     };
     let margin = options.outer_margin.max(10.0) + 4.0;
     let top = margin + title_metrics.map_or(0.0, |m| m.height + options.label_gap);
+    // Omit the color bar on cramped canvases so the 3D scene stays usable.
+    let reserve_colorbar = wants_colorbar
+        && options.width > margin + margin + 60.0 + 20.0
+        && options.height > top + margin + 20.0;
     let right = margin + if reserve_colorbar { 60.0 } else { 0.0 };
     if options.width <= margin + right + 20.0 || options.height <= top + margin + 20.0 {
         return Err(PlotError::InvalidLayout(format!(

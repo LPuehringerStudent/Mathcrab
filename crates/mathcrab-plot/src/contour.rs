@@ -261,7 +261,7 @@ impl ContourLevels {
     pub fn validate(&self) -> Result<(), PlotError> {
         match self {
             Self::Auto { count } => {
-                if *count == 0 || *count + 1 > MAX_CONTOUR_LEVELS {
+                if *count == 0 || *count >= MAX_CONTOUR_LEVELS {
                     return Err(PlotError::InvalidConfiguration(format!(
                         "automatic contour band count must be in 1..={}, got {count}",
                         MAX_CONTOUR_LEVELS - 1
@@ -304,7 +304,7 @@ impl ContourLevels {
         };
         match self {
             Self::Auto { count } => {
-                let bands = (*count).max(1);
+                let bands = (*count).clamp(1, MAX_CONTOUR_LEVELS - 1);
                 let step = crate::ticks::nice_linear_step(hi - lo, bands);
                 if step.is_finite() && step > 0.0 {
                     let nice_lo = (lo / step).floor() * step;
@@ -1446,7 +1446,7 @@ pub(crate) fn layout_contour(
         }
     }
     draw_axes_xy(plot, &layout, options, &mut ops);
-    if contour.spec.show_colorbar && !contour.levels.is_empty() {
+    if contour.spec.show_colorbar && layout.colorbar_reserved && !contour.levels.is_empty() {
         draw_contour_colorbar(contour, &layout, options, &mut ops);
     }
     draw_title(plot, &layout, options, &mut ops);

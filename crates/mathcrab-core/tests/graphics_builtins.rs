@@ -410,3 +410,86 @@ fn create_mesh_and_space_validate_arguments() {
         .is_err()
     );
 }
+
+#[test]
+fn create_mesh_and_space_accept_column_matrix_vectors() {
+    let mut env = Environment::new();
+    define_fn(
+        &mut env,
+        "mesh_col",
+        &["u", "v"],
+        Expr::Matrix {
+            rows: 3,
+            cols: 1,
+            data: vec![
+                ident("v"),
+                ident("u"),
+                binary(BinOp::Add, ident("u"), ident("v")),
+            ],
+        },
+    );
+    define_fn(
+        &mut env,
+        "space_col",
+        &["t"],
+        Expr::Matrix {
+            rows: 3,
+            cols: 1,
+            data: vec![
+                call("cos", vec![ident("t")]),
+                call("sin", vec![ident("t")]),
+                ident("t"),
+            ],
+        },
+    );
+    define(
+        &mut env,
+        "mesh",
+        call(
+            "CreateMesh",
+            vec![
+                ident("mesh_col"),
+                num(0.0),
+                num(1.0),
+                num(0.0),
+                num(1.0),
+                num(2.0),
+                num(2.0),
+            ],
+        ),
+    )
+    .unwrap();
+    let mesh = nested(&env, "mesh");
+    let (_, _, xs) = matrix_values(&mesh[0]);
+    let (_, _, ys) = matrix_values(&mesh[1]);
+    let (_, _, zs) = matrix_values(&mesh[2]);
+    // Row-major (u, v): index 3 is (u=1, v=1) -> x=v=1, y=u=1, z=2.
+    assert_eq!(real(&xs[3]), 1.0);
+    assert_eq!(real(&ys[3]), 1.0);
+    assert_eq!(real(&zs[3]), 2.0);
+
+    define(
+        &mut env,
+        "space",
+        call(
+            "CreateSpace",
+            vec![ident("space_col"), num(0.0), num(1.0), num(3.0)],
+        ),
+    )
+    .unwrap();
+    let space = nested(&env, "space");
+    assert_eq!(space.len(), 3);
+    let Value::Vector(xs) = &space[0] else {
+        panic!("expected x coordinate vector");
+    };
+    let Value::Vector(ys) = &space[1] else {
+        panic!("expected y coordinate vector");
+    };
+    let Value::Vector(zs) = &space[2] else {
+        panic!("expected z coordinate vector");
+    };
+    assert_eq!((xs.len(), ys.len(), zs.len()), (3, 3, 3));
+    assert!((real(&xs[2]) - 1.0_f64.cos()).abs() < 1e-12);
+    assert!((real(&ys[2]) - 1.0_f64.sin()).abs() < 1e-12);
+    assert_eq!(real(&zs[2]), 1.0);
+}
