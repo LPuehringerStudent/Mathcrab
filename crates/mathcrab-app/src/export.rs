@@ -814,6 +814,32 @@ fn draw_plot_op(
             }
             Ok(())
         }
+        PlotDrawOp::Polygon {
+            points,
+            fill,
+            stroke,
+        } => {
+            budget.record_op()?;
+            if points.len() < 3 {
+                return Ok(());
+            }
+            let mut builder = PathBuilder::new();
+            builder.move_to(points[0].x as f32 + origin.x, points[0].y as f32 + origin.y);
+            for point in &points[1..] {
+                builder.line_to(point.x as f32 + origin.x, point.y as f32 + origin.y);
+            }
+            builder.close();
+            if let Some(path) = builder.finish() {
+                surface.set_fill(Some(plot_fill(*fill)));
+                surface.set_stroke(
+                    stroke.map(|stroke| {
+                        plot_stroke(stroke.color, stroke.thickness, stroke.line_style)
+                    }),
+                );
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
         PlotDrawOp::Rect { rect, fill, stroke } => {
             budget.record_op()?;
             let mut builder = PathBuilder::new();
