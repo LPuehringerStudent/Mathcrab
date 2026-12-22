@@ -188,6 +188,26 @@ fn functions_ribbon_tab_searchable_browser_and_template_insert_headless() {
         "expected atan2(▯, ▯) template, got {source:?}"
     );
 
+    // Fill both placeholders using Tab navigation between argument slots.
+    harness.event(egui::Event::Text("3".into()));
+    harness.run();
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    harness.event(egui::Event::Text("4".into()));
+    harness.run();
+    let filled = harness
+        .state()
+        .editor()
+        .region_source(editing)
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        filled.contains("atan2(3, 4)"),
+        "Tab should navigate from the first to the second function argument, got {filled:?}"
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
     // Category filter combines with search and the browser toggles closed.
     harness.state_mut().functions_browser_mut().set_group(Some(
         mathcrab_app::functions_browser::FunctionBrowserGroup::Probability,
@@ -538,6 +558,44 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
             && matches!(&region.kind, RegionDisplayKind::Plot { render, .. } if render.is_ok())
     });
     assert!(plot_ok, "plot should remain valid after slider change");
+
+    // Interactive control edits participate in document undo/redo.
+    assert!(harness.state_mut().undo());
+    harness.run();
+    let RegionKind::Control(slider) = &harness
+        .state()
+        .document()
+        .worksheet
+        .region(slider_id)
+        .unwrap()
+        .kind
+    else {
+        panic!("slider control region after undo");
+    };
+    assert!(matches!(
+        slider.kind,
+        mathcrab_document::ControlKind::Slider { value, .. } if (value - 25.0).abs() < 1e-9
+    ));
+    assert_eq!(real_number(harness.state(), load_n_id), 25.0);
+    assert_eq!(real_number(harness.state(), total_id), 50.0);
+    assert!(harness.state_mut().redo());
+    harness.run();
+    let RegionKind::Control(slider) = &harness
+        .state()
+        .document()
+        .worksheet
+        .region(slider_id)
+        .unwrap()
+        .kind
+    else {
+        panic!("slider control region after redo");
+    };
+    assert!(matches!(
+        slider.kind,
+        mathcrab_document::ControlKind::Slider { value, .. } if (value - 60.0).abs() < 1e-9
+    ));
+    assert_eq!(real_number(harness.state(), load_n_id), 60.0);
+    assert_eq!(real_number(harness.state(), total_id), 120.0);
 
     // CheckBox toggles boolean state and downstream conditional math.
     harness

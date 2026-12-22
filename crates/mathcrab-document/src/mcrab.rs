@@ -110,9 +110,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mathcrab_core::{BinOp, CompareOp, Expr, LogicalOp, Statement, is_valid_identifier};
 use mathcrab_plot::{
-    AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, GridSpec, LegendPosition, LegendSpec,
-    LineStyle, MarkerOrientation, MarkerSpec, Plot, PlotKind, SymbolKind, TraceDomain, TraceSpec,
-    TraceStyle,
+    AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, ColorMap, ContourLevels, ContourSpec,
+    GridSpec, LegendPosition, LegendSpec, LineStyle, MAX_CONTOUR_GRID_RESOLUTION,
+    MAX_CONTOUR_LEVELS, MAX_PITCH_DEG, MAX_PLOT3D_GRID_RESOLUTION, MAX_ZOOM,
+    MIN_CONTOUR_GRID_RESOLUTION, MIN_PITCH_DEG, MIN_PLOT3D_GRID_RESOLUTION, MIN_ZOOM,
+    MarkerOrientation, MarkerSpec, Plot, Plot3DSpec, PlotKind, Projection, SymbolKind, TraceDomain,
+    TraceSpec, TraceStyle,
 };
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
@@ -2997,6 +3000,8 @@ fn parse_region_body(
                     "gridlines",
                     "background",
                     "legend",
+                    "contour",
+                    "plot3d",
                 ][..],
                 RegionKind::Plot(plot),
             )
@@ -3025,6 +3030,8 @@ fn parse_plot_region(object: &Map<String, Value>, path: &str) -> Result<PlotRegi
     let plot_kind = match require_string(object, "plot_kind", path)? {
         "xy" => PlotKind::Xy,
         "polar" => PlotKind::Polar,
+        "contour" => PlotKind::Contour,
+        "plot3d" => PlotKind::Plot3D,
         other => {
             return Err(validation(
                 child_path(path, "plot_kind"),
@@ -3069,6 +3076,16 @@ fn parse_plot_region(object: &Map<String, Value>, path: &str) -> Result<PlotRegi
         Some(value) => parse_plot_legend(value, &child_path(path, "legend"))?,
         None => LegendSpec::default(),
     };
+    let contour = match object.get("contour") {
+        Some(value) => Some(parse_contour_spec(value, &child_path(path, "contour"))?),
+        None if plot_kind == PlotKind::Contour => Some(ContourSpec::default()),
+        None => None,
+    };
+    let plot3d = match object.get("plot3d") {
+        Some(value) => Some(parse_plot3d_spec(value, &child_path(path, "plot3d"))?),
+        None if plot_kind == PlotKind::Plot3D => Some(Plot3DSpec::default()),
+        None => None,
+    };
     Ok(PlotRegion {
         plot: Plot {
             kind: plot_kind,
@@ -3080,11 +3097,188 @@ fn parse_plot_region(object: &Map<String, Value>, path: &str) -> Result<PlotRegi
             gridlines,
             background,
             legend,
+            contour,
+            plot3d,
         },
         x_expression,
         show_axis_expressions,
         equal_scale,
         axis_expressions,
+    })
+}
+
+fn parse_plot_bool_field(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+    default: bool,
+) -> Result<bool, McrabError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(validation(child_path(path, key), "expected a boolean")),
+    }
+}
+
+fn parse_colormap_field(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+    default: ColorMap,
+) -> Result<ColorMap, McrabError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::String(token)) => ColorMap::from_key(token).ok_or_else(|| {
+            validation(child_path(path, key), format!("unknown colormap {token:?}"))
+        }),
+        Some(_) => Err(validation(child_path(path, key), "expected a string")),
+    }
+}
+
+fn parse_contour_spec(value: &Value, path: &str) -> Result<ContourSpec, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "filled",
+            "show_labels",
+            "show_colorbar",
+            "colormap",
+            "line_color",
+            "line_style",
+            "line_thickness",
+            "grid_resolution",
+            "levels",
+        ],
+        path,
+    )?;
+    let default = ContourSpec::default();
+    let levels = match object.get("levels") {
+        None | Some(Value::Null) => ContourLevels::default(),
+        Some(Value::String(token)) if token == "auto" => ContourLevels::default(),
+        Some(Value::Object(levels)) => {
+            let levels_path = child_path(path, "levels");
+            let mode = require_string(levels, "mode", &levels_path)?;
+            match mode {
+                "auto" => {
+                    check_unknown_fields(levels, &["mode", "count"], &levels_path)?;
+                    let count =
+                        parse_plot_optional_usize(levels, "count", &levels_path)?.unwrap_or(10);
+                    ContourLevels::Auto { count }
+                }
+                "explicit" => {
+                    check_unknown_fields(levels, &["mode", "values"], &levels_path)?;
+                    let values = require_field(levels, "values", &levels_path)?
+                        .as_array()
+                        .ok_or_else(|| {
+                            validation(child_path(&levels_path, "values"), "expected an array")
+                        })?;
+                    if values.len() > MAX_CONTOUR_LEVELS {
+                        return Err(validation(
+                            child_path(&levels_path, "values"),
+                            format!("level count exceeds maximum {MAX_CONTOUR_LEVELS}"),
+                        ));
+                    }
+                    let mut parsed = Vec::with_capacity(values.len());
+                    for (index, item) in values.iter().enumerate() {
+                        let number = item.as_f64().ok_or_else(|| {
+                            validation(
+                                index_path(&child_path(&levels_path, "values"), index),
+                                "expected a number",
+                            )
+                        })?;
+                        parsed.push(number);
+                    }
+                    ContourLevels::Explicit(parsed)
+                }
+                other => {
+                    return Err(validation(
+                        child_path(&levels_path, "mode"),
+                        format!("unknown contour level mode {other:?}"),
+                    ));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "levels"),
+                "expected \"auto\" or a contour levels object",
+            ));
+        }
+    };
+    let line_color = match object.get("line_color") {
+        None | Some(Value::Null) => default.line_color,
+        Some(value) => parse_plot_color(value, &child_path(path, "line_color"))?,
+    };
+    Ok(ContourSpec {
+        filled: parse_plot_bool_field(object, "filled", path, default.filled)?,
+        show_labels: parse_plot_bool_field(object, "show_labels", path, default.show_labels)?,
+        show_colorbar: parse_plot_bool_field(object, "show_colorbar", path, default.show_colorbar)?,
+        colormap: parse_colormap_field(object, "colormap", path, default.colormap)?,
+        line_color,
+        line_style: parse_plot_line_style(object, "line_style", path, default.line_style)?,
+        line_thickness: parse_plot_optional_f64(object, "line_thickness", path)?
+            .unwrap_or(default.line_thickness),
+        grid_resolution: parse_plot_optional_usize(object, "grid_resolution", path)?
+            .unwrap_or(default.grid_resolution),
+        levels,
+    })
+}
+
+fn parse_plot3d_spec(value: &Value, path: &str) -> Result<Plot3DSpec, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "wireframe",
+            "surface_fill",
+            "use_colormap",
+            "colormap",
+            "projection",
+            "yaw_deg",
+            "pitch_deg",
+            "zoom",
+            "show_axes",
+            "show_colorbar",
+            "grid_resolution",
+            "z_axis",
+        ],
+        path,
+    )?;
+    let default = Plot3DSpec::default();
+    let projection = match object.get("projection") {
+        None | Some(Value::Null) => default.projection,
+        Some(Value::String(token)) => Projection::from_key(token).ok_or_else(|| {
+            validation(
+                child_path(path, "projection"),
+                format!("unknown 3D projection {token:?}"),
+            )
+        })?,
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "projection"),
+                "expected a string",
+            ));
+        }
+    };
+    let z_axis = match object.get("z_axis") {
+        Some(value) => parse_plot_axis(value, &child_path(path, "z_axis"))?,
+        None => default.z_axis,
+    };
+    Ok(Plot3DSpec {
+        wireframe: parse_plot_bool_field(object, "wireframe", path, default.wireframe)?,
+        surface_fill: parse_plot_bool_field(object, "surface_fill", path, default.surface_fill)?,
+        use_colormap: parse_plot_bool_field(object, "use_colormap", path, default.use_colormap)?,
+        colormap: parse_colormap_field(object, "colormap", path, default.colormap)?,
+        projection,
+        yaw_deg: parse_plot_optional_f64(object, "yaw_deg", path)?.unwrap_or(default.yaw_deg),
+        pitch_deg: parse_plot_optional_f64(object, "pitch_deg", path)?.unwrap_or(default.pitch_deg),
+        zoom: parse_plot_optional_f64(object, "zoom", path)?.unwrap_or(default.zoom),
+        show_axes: parse_plot_bool_field(object, "show_axes", path, default.show_axes)?,
+        show_colorbar: parse_plot_bool_field(object, "show_colorbar", path, default.show_colorbar)?,
+        grid_resolution: parse_plot_optional_usize(object, "grid_resolution", path)?
+            .unwrap_or(default.grid_resolution),
+        z_axis,
     })
 }
 
@@ -3312,6 +3506,7 @@ fn parse_plot_trace(value: &Value, path: &str) -> Result<TraceSpec, McrabError> 
             "y_expr",
             "r_expr",
             "theta_expr",
+            "data_expr",
             "style",
             "line_style",
             "thickness",
@@ -3391,6 +3586,7 @@ fn parse_plot_trace(value: &Value, path: &str) -> Result<TraceSpec, McrabError> 
         y_axis,
         parameter: parse_plot_optional_string(object, "parameter", path)?,
         domain,
+        data_expr: parse_plot_optional_string(object, "data_expr", path)?,
     })
 }
 
@@ -3677,6 +3873,7 @@ fn validate_plot_region(region: &PlotRegion, path: &str) -> Result<(), McrabErro
             ("y_expr", &trace.y_expr),
             ("r_expr", &trace.r_expr),
             ("theta_expr", &trace.theta_expr),
+            ("data_expr", &trace.data_expr),
             ("parameter", &trace.parameter),
         ] {
             if let Some(value) = value {
@@ -3814,6 +4011,88 @@ fn validate_plot_region(region: &PlotRegion, path: &str) -> Result<(), McrabErro
             child_path(&child_path(path, "legend"), "font_size"),
             "expected a finite positive number",
         ));
+    }
+    if let Some(contour) = &region.plot.contour {
+        let contour_path = child_path(path, "contour");
+        if !(MIN_CONTOUR_GRID_RESOLUTION..=MAX_CONTOUR_GRID_RESOLUTION)
+            .contains(&contour.grid_resolution)
+        {
+            return Err(validation(
+                child_path(&contour_path, "grid_resolution"),
+                format!(
+                    "contour grid resolution must be in {MIN_CONTOUR_GRID_RESOLUTION}..={MAX_CONTOUR_GRID_RESOLUTION}"
+                ),
+            ));
+        }
+        if !contour.line_thickness.is_finite() || contour.line_thickness <= 0.0 {
+            return Err(validation(
+                child_path(&contour_path, "line_thickness"),
+                "expected a finite positive number",
+            ));
+        }
+        match &contour.levels {
+            ContourLevels::Auto { count } => {
+                if *count == 0 || *count >= MAX_CONTOUR_LEVELS {
+                    return Err(validation(
+                        child_path(&contour_path, "levels"),
+                        format!(
+                            "contour level count must be in 1..={}",
+                            MAX_CONTOUR_LEVELS - 1
+                        ),
+                    ));
+                }
+            }
+            ContourLevels::Explicit(levels) => {
+                if levels.len() < 2 || levels.len() > MAX_CONTOUR_LEVELS {
+                    return Err(validation(
+                        child_path(&contour_path, "levels"),
+                        format!(
+                            "explicit contour levels must contain 2..={MAX_CONTOUR_LEVELS} values"
+                        ),
+                    ));
+                }
+                if levels.iter().any(|level| !level.is_finite()) {
+                    return Err(validation(
+                        child_path(&contour_path, "levels"),
+                        "contour levels must be finite",
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(plot3d) = &region.plot.plot3d {
+        let plot3d_path = child_path(path, "plot3d");
+        if !(MIN_PLOT3D_GRID_RESOLUTION..=MAX_PLOT3D_GRID_RESOLUTION)
+            .contains(&plot3d.grid_resolution)
+        {
+            return Err(validation(
+                child_path(&plot3d_path, "grid_resolution"),
+                format!(
+                    "3D grid resolution must be in {MIN_PLOT3D_GRID_RESOLUTION}..={MAX_PLOT3D_GRID_RESOLUTION}"
+                ),
+            ));
+        }
+        if !plot3d.yaw_deg.is_finite() {
+            return Err(validation(
+                child_path(&plot3d_path, "yaw_deg"),
+                "expected a finite number",
+            ));
+        }
+        if !plot3d.pitch_deg.is_finite()
+            || !(MIN_PITCH_DEG..=MAX_PITCH_DEG).contains(&plot3d.pitch_deg)
+        {
+            return Err(validation(
+                child_path(&plot3d_path, "pitch_deg"),
+                format!("expected a number in {MIN_PITCH_DEG}..={MAX_PITCH_DEG}"),
+            ));
+        }
+        if !plot3d.zoom.is_finite() || !(MIN_ZOOM..=MAX_ZOOM).contains(&plot3d.zoom) {
+            return Err(validation(
+                child_path(&plot3d_path, "zoom"),
+                format!("expected a number in {MIN_ZOOM}..={MAX_ZOOM}"),
+            ));
+        }
+        validate_plot_axis(&plot3d.z_axis, &child_path(&plot3d_path, "z_axis"))?;
     }
     Ok(())
 }
@@ -6397,6 +6676,8 @@ impl CanonicalWriter {
         let plot_kind = match region.plot.kind {
             PlotKind::Xy => "xy",
             PlotKind::Polar => "polar",
+            PlotKind::Contour => "contour",
+            PlotKind::Plot3D => "plot3d",
         };
         self.write_plot_string_field(
             &mut first,
@@ -6610,6 +6891,212 @@ impl CanonicalWriter {
         self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
+        if let Some(contour) = &region.plot.contour {
+            self.write_contour_spec_field(
+                &mut first,
+                indent,
+                contour,
+                &child_path(path, "contour"),
+            )?;
+        }
+        if let Some(plot3d) = &region.plot.plot3d {
+            self.write_plot3d_spec_field(&mut first, indent, plot3d, &child_path(path, "plot3d"))?;
+        }
+        Ok(())
+    }
+
+    fn write_contour_spec_field(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        contour: &ContourSpec,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.out.push_str("\"contour\": {\n");
+        let field_indent = indent + 1;
+        let mut field_first = true;
+        self.write_plot_bool_field(
+            &mut field_first,
+            field_indent,
+            "filled",
+            contour.filled,
+            &child_path(path, "filled"),
+        )?;
+        self.write_plot_bool_field(
+            &mut field_first,
+            field_indent,
+            "show_labels",
+            contour.show_labels,
+            &child_path(path, "show_labels"),
+        )?;
+        self.write_plot_bool_field(
+            &mut field_first,
+            field_indent,
+            "show_colorbar",
+            contour.show_colorbar,
+            &child_path(path, "show_colorbar"),
+        )?;
+        self.write_plot_string_field(
+            &mut field_first,
+            field_indent,
+            "colormap",
+            contour.colormap.key(),
+            &child_path(path, "colormap"),
+        )?;
+        self.write_plot_color_field(
+            &mut field_first,
+            field_indent,
+            "line_color",
+            contour.line_color,
+            &child_path(path, "line_color"),
+        )?;
+        self.write_plot_string_field(
+            &mut field_first,
+            field_indent,
+            "line_style",
+            match contour.line_style {
+                LineStyle::Solid => "solid",
+                LineStyle::Dashed => "dashed",
+                LineStyle::Dotted => "dotted",
+                LineStyle::DashDot => "dash_dot",
+            },
+            &child_path(path, "line_style"),
+        )?;
+        self.write_plot_f64_field(
+            &mut field_first,
+            field_indent,
+            "line_thickness",
+            contour.line_thickness,
+            &child_path(path, "line_thickness"),
+        )?;
+        self.write_plot_usize_field(
+            &mut field_first,
+            field_indent,
+            "grid_resolution",
+            contour.grid_resolution,
+            &child_path(path, "grid_resolution"),
+        )?;
+        let levels_path = child_path(path, "levels");
+        self.separate_field(&mut field_first, field_indent);
+        self.out.push_str("\"levels\": ");
+        match &contour.levels {
+            ContourLevels::Auto { count } => {
+                self.out.push_str("{\"mode\": \"auto\", \"count\": ");
+                self.out.push_str(&count.to_string());
+                self.out.push('}');
+            }
+            ContourLevels::Explicit(levels) => {
+                self.out.push_str("{\"mode\": \"explicit\", \"values\": [");
+                for (index, value) in levels.iter().enumerate() {
+                    if index > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.push_f64(*value, &child_path(&levels_path, "values"))?;
+                }
+                self.out.push_str("]}");
+            }
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_plot3d_spec_field(
+        &mut self,
+        first: &mut bool,
+        indent: usize,
+        plot3d: &Plot3DSpec,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.separate_field(first, indent);
+        self.out.push_str("\"plot3d\": {\n");
+        let field_indent = indent + 1;
+        let mut field_first = true;
+        self.write_plot_bool_field(
+            &mut field_first,
+            field_indent,
+            "wireframe",
+            plot3d.wireframe,
+            &child_path(path, "wireframe"),
+        )?;
+        self.write_plot_bool_field(
+            &mut field_first,
+            field_indent,
+            "surface_fill",
+            plot3d.surface_fill,
+            &child_path(path, "surface_fill"),
+        )?;
+        self.write_plot_bool_field(
+            &mut field_first,
+            field_indent,
+            "use_colormap",
+            plot3d.use_colormap,
+            &child_path(path, "use_colormap"),
+        )?;
+        self.write_plot_string_field(
+            &mut field_first,
+            field_indent,
+            "colormap",
+            plot3d.colormap.key(),
+            &child_path(path, "colormap"),
+        )?;
+        self.write_plot_string_field(
+            &mut field_first,
+            field_indent,
+            "projection",
+            plot3d.projection.key(),
+            &child_path(path, "projection"),
+        )?;
+        self.write_plot_f64_field(
+            &mut field_first,
+            field_indent,
+            "yaw_deg",
+            plot3d.yaw_deg,
+            &child_path(path, "yaw_deg"),
+        )?;
+        self.write_plot_f64_field(
+            &mut field_first,
+            field_indent,
+            "pitch_deg",
+            plot3d.pitch_deg,
+            &child_path(path, "pitch_deg"),
+        )?;
+        self.write_plot_f64_field(
+            &mut field_first,
+            field_indent,
+            "zoom",
+            plot3d.zoom,
+            &child_path(path, "zoom"),
+        )?;
+        self.write_plot_bool_field(
+            &mut field_first,
+            field_indent,
+            "show_axes",
+            plot3d.show_axes,
+            &child_path(path, "show_axes"),
+        )?;
+        self.write_plot_bool_field(
+            &mut field_first,
+            field_indent,
+            "show_colorbar",
+            plot3d.show_colorbar,
+            &child_path(path, "show_colorbar"),
+        )?;
+        self.write_plot_usize_field(
+            &mut field_first,
+            field_indent,
+            "grid_resolution",
+            plot3d.grid_resolution,
+            &child_path(path, "grid_resolution"),
+        )?;
+        self.separate_field(&mut field_first, field_indent);
+        self.out.push_str("\"z_axis\": ");
+        self.write_plot_axis_object(&plot3d.z_axis, field_indent, &child_path(path, "z_axis"))?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
         Ok(())
     }
 
@@ -6780,6 +7267,15 @@ impl CanonicalWriter {
             trace.theta_expr.as_deref(),
             &child_path(path, "theta_expr"),
         )?;
+        if let Some(data_expr) = trace.data_expr.as_deref() {
+            self.write_plot_string_field(
+                &mut first,
+                field_indent,
+                "data_expr",
+                data_expr,
+                &child_path(path, "data_expr"),
+            )?;
+        }
         self.write_plot_string_field(
             &mut first,
             field_indent,
@@ -8218,6 +8714,106 @@ mod tests {
         );
         assert!(matches!(
             to_mcrab_bytes(&bad),
+            Err(McrabError::Validation { .. })
+        ));
+    }
+
+    #[test]
+    fn control_schema_rejects_invalid_payloads_strictly() {
+        use crate::{ComboRow, ControlKind, ControlRegion, SliderOrientation};
+
+        let mut worksheet = Worksheet::new("Strict controls");
+        worksheet.add(
+            Position { x: 72.0, y: 72.0 },
+            RegionKind::Control(ControlRegion {
+                variable: "load".into(),
+                label: "Load".into(),
+                kind: ControlKind::Slider {
+                    min: 0.0,
+                    max: 100.0,
+                    step: 5.0,
+                    orientation: SliderOrientation::Horizontal,
+                    value: 25.0,
+                    unit: Some("kN".into()),
+                },
+            }),
+        );
+        worksheet.add(
+            Position { x: 72.0, y: 140.0 },
+            RegionKind::Control(ControlRegion {
+                variable: "profile".into(),
+                label: "Profile".into(),
+                kind: ControlKind::ComboBox {
+                    rows: vec![
+                        ComboRow::new("IPE 100", 10.3, Some("cm^2")),
+                        ComboRow::new("IPE 300", 53.8, Some("cm^2")),
+                    ],
+                    selected: 1,
+                },
+            }),
+        );
+        let text = to_mcrab_string(&worksheet).unwrap();
+        assert!(text.contains("\"kind\": \"slider\""));
+        let assert_invalid = |candidate: String, label: &str| {
+            assert_ne!(candidate, text, "fixture replacement failed for {label}");
+            assert!(
+                matches!(
+                    from_mcrab_str(&candidate),
+                    Err(McrabError::Validation { .. })
+                ),
+                "expected validation error for {label}, got {:?}",
+                from_mcrab_str(&candidate)
+            );
+        };
+        assert_invalid(
+            text.replace("\"kind\": \"slider\"", "\"kind\": \"knob\""),
+            "unknown control kind",
+        );
+        assert_invalid(
+            text.replace(
+                "\"label\": \"Load\"",
+                "\"label\": \"Load\", \"extra\": true",
+            ),
+            "unknown control field",
+        );
+        assert_invalid(
+            text.replace("\"variable\": \"load\"", "\"variable\": \"not valid\""),
+            "invalid variable identifier",
+        );
+        assert_invalid(
+            text.replace("\"unit\": \"kN\"", "\"unit\": \"bogus\""),
+            "invalid control unit",
+        );
+        assert_invalid(
+            text.replace("\"step\": 5.0", "\"step\": 0.0"),
+            "non-positive slider step",
+        );
+        assert_invalid(
+            text.replace("\"value\": 25.0", "\"value\": 120.0"),
+            "slider value out of range",
+        );
+        assert_invalid(
+            text.replace("\"selected\": 1", "\"selected\": 9"),
+            "out-of-range combo selection",
+        );
+
+        let mut textbox = Worksheet::new("Strict textbox");
+        textbox.add(
+            Position::default(),
+            RegionKind::Control(ControlRegion {
+                variable: "factor".into(),
+                label: "Factor".into(),
+                kind: ControlKind::TextBox {
+                    text: "2.5".into(),
+                    unit: None,
+                },
+            }),
+        );
+        let textbox_text = to_mcrab_string(&textbox).unwrap();
+        let malformed_textbox = textbox_text.replace("\"text\": \"2.5\"", "\"text\": \"oops\"");
+        assert_ne!(malformed_textbox, textbox_text);
+        assert!(matches!(
+            from_mcrab_str(&malformed_textbox),
             Err(McrabError::Validation { .. })
         ));
     }

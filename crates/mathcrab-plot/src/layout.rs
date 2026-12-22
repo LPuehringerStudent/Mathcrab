@@ -103,6 +103,15 @@ pub enum PlotDrawOp {
         /// Optional stroke.
         stroke: Option<Stroke>,
     },
+    /// A filled and/or stroked polygon (contour band, 3D shaded triangle).
+    Polygon {
+        /// Polygon vertices in paint order.
+        points: Vec<Point>,
+        /// Interior fill color.
+        fill: Color,
+        /// Optional outline stroke.
+        stroke: Option<Stroke>,
+    },
     /// A text label anchored at its baseline.
     Text {
         /// Anchor point on the text baseline.
@@ -200,6 +209,11 @@ pub fn layout_plot(
     options: &PlotLayoutOptions,
 ) -> Result<PlotScene, PlotError> {
     validate_layout_options(options)?;
+    match plot.kind {
+        PlotKind::Contour => return crate::contour::layout_contour(plot, options),
+        PlotKind::Plot3D => return crate::plot3d::layout_plot3d(plot, options),
+        PlotKind::Xy | PlotKind::Polar => {}
+    }
     let layout = compute_layout(plot, options)?;
     let mut ops = Vec::new();
     ops.push(PlotDrawOp::Rect {
@@ -216,6 +230,7 @@ pub fn layout_plot(
             draw_grid_polar(plot, &layout, options, &mut ops);
             draw_axes_polar(plot, &layout, options, &mut ops);
         }
+        PlotKind::Contour | PlotKind::Plot3D => {}
     }
     draw_markers(plot, &layout, options, &mut ops);
     draw_traces(plot, &layout, options, &mut ops);
@@ -229,10 +244,12 @@ pub fn layout_plot(
     })
 }
 
-struct LayoutInfo {
-    plot_area: Rect,
-    title_metrics: Option<TextMetrics>,
-    title_baseline: f64,
+pub(crate) struct LayoutInfo {
+    pub(crate) plot_area: Rect,
+    pub(crate) title_metrics: Option<TextMetrics>,
+    pub(crate) title_baseline: f64,
+    /// True when the contour color bar width was reserved on the right.
+    pub(crate) colorbar_reserved: bool,
 }
 
 fn validate_layout_options(options: &PlotLayoutOptions) -> Result<(), PlotError> {
@@ -263,13 +280,21 @@ fn validate_layout_options(options: &PlotLayoutOptions) -> Result<(), PlotError>
     Ok(())
 }
 
-fn compute_layout(
+pub(crate) fn compute_layout(
     plot: &EvaluatedPlot,
     options: &PlotLayoutOptions,
 ) -> Result<LayoutInfo, PlotError> {
     let base_metrics = measure_text("0", options.font_size);
     let mut left = options.outer_margin + options.tick_length + options.label_gap;
     let mut right = options.outer_margin;
+    let mut colorbar_reserved = plot.kind == PlotKind::Contour
+        && plot
+            .contour
+            .as_ref()
+            .is_some_and(|contour| contour.spec.show_colorbar && !contour.levels.is_empty());
+    if colorbar_reserved {
+        right += crate::contour::CONTOUR_COLORBAR_WIDTH;
+    }
     let mut top = options.outer_margin;
     let mut bottom = options.outer_margin + options.tick_length + options.label_gap;
 
@@ -349,6 +374,12 @@ fn compute_layout(
     };
     let title_baseline = options.outer_margin + title_metrics.map_or(0.0, |m| m.ascent);
 
+    // On a narrow canvas, omit the color bar rather than failing to lay out
+    // the plot itself; the main plot area remains usable.
+    if colorbar_reserved && left + right >= options.width {
+        right -= crate::contour::CONTOUR_COLORBAR_WIDTH;
+        colorbar_reserved = false;
+    }
     if left + right >= options.width || top + bottom >= options.height {
         return Err(PlotError::InvalidLayout(format!(
             "canvas {}x{} is too small for plot margins",
@@ -381,6 +412,7 @@ fn compute_layout(
         plot_area,
         title_metrics,
         title_baseline,
+        colorbar_reserved,
     })
 }
 
@@ -391,7 +423,7 @@ fn max_tick_width(axis: &ResolvedAxis, font_size: f64) -> f64 {
         .fold(0.0, f64::max)
 }
 
-fn draw_title(
+pub(crate) fn draw_title(
     plot: &EvaluatedPlot,
     layout: &LayoutInfo,
     options: &PlotLayoutOptions,
@@ -411,7 +443,7 @@ fn draw_title(
     });
 }
 
-fn draw_grid_xy(plot: &EvaluatedPlot, layout: &LayoutInfo, ops: &mut Vec<PlotDrawOp>) {
+pub(crate) fn draw_grid_xy(plot: &EvaluatedPlot, layout: &LayoutInfo, ops: &mut Vec<PlotDrawOp>) {
     let area = layout.plot_area;
     let stroke = Stroke::new(
         plot.gridlines.color,
@@ -499,7 +531,7 @@ fn draw_grid_polar(
     }
 }
 
-fn draw_axes_xy(
+pub(crate) fn draw_axes_xy(
     plot: &EvaluatedPlot,
     layout: &LayoutInfo,
     options: &PlotLayoutOptions,
@@ -857,7 +889,7 @@ fn zero_line_position(axis: Option<&ResolvedAxis>, low_edge: f64, high_edge: f64
     }
 }
 
-fn draw_markers(
+pub(crate) fn draw_markers(
     plot: &EvaluatedPlot,
     layout: &LayoutInfo,
     options: &PlotLayoutOptions,
@@ -919,6 +951,7 @@ fn draw_markers(
                 }
             }
         }
+        PlotKind::Contour | PlotKind::Plot3D => {}
         PlotKind::Polar => {
             let center = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
             let half = area.width.min(area.height) * 0.5;
@@ -977,6 +1010,7 @@ fn draw_traces(
                 };
                 map_trace_xy(trace, x_axis, y_axis, area)
             }
+            PlotKind::Contour | PlotKind::Plot3D => Vec::new(),
             PlotKind::Polar => {
                 let center = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
                 let half = area.width.min(area.height) * 0.5;
@@ -1145,6 +1179,7 @@ fn baseline_y(plot: &EvaluatedPlot, layout: &LayoutInfo, trace: &EvaluatedTrace)
             map_axis_value(0.0, axis, area.bottom(), area.top()).unwrap_or(area.bottom())
         }
         PlotKind::Polar => area.y + area.height * 0.5,
+        PlotKind::Contour | PlotKind::Plot3D => area.bottom(),
     }
 }
 
@@ -1272,7 +1307,7 @@ fn draw_legend(
     }
 }
 
-fn map_axis_value(value: f64, axis: &ResolvedAxis, start: f64, end: f64) -> Option<f64> {
+pub(crate) fn map_axis_value(value: f64, axis: &ResolvedAxis, start: f64, end: f64) -> Option<f64> {
     if !value.is_finite() || !axis.min.is_finite() || !axis.max.is_finite() {
         return None;
     }

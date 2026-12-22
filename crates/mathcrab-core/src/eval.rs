@@ -30,7 +30,8 @@ use crate::ops::{
 use crate::program::{ConditionalBranch, ConditionalBranchKind, MAX_PROGRAM_STEPS, ProgramStep};
 use crate::solvers::{self, SolveBlockSpec, SolveResult};
 use crate::value::{
-    FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, QuantityValue, RangeValue, Value, ValueKind,
+    FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix, QuantityValue, RangeValue, Value,
+    ValueKind, is_scalar_element,
 };
 
 enum EvaluatedSequence {
@@ -1465,6 +1466,12 @@ impl Environment {
             | "writetext" | "readexcel" | "writeexcel" | "read_image" | "readimage" => {
                 self.eval_io_builtin(original, name, args)
             }
+            "createmesh" | "create_mesh" | "createmesh3" | "mc_createmesh" => {
+                self.eval_create_mesh_builtin(args, ctx)
+            }
+            "createspace" | "create_space" | "createspace3" | "mc_createspace" => {
+                self.eval_create_space_builtin(args, ctx)
+            }
             _ => match crate::stdlib::dispatch(original, name, args, self.origin, self.rng_state())
             {
                 Some(result) => result,
@@ -2533,6 +2540,289 @@ impl Environment {
             }
             _ => Err(ValueError::UnknownFunction(name.to_string())),
         }
+    }
+
+    #[inline(never)]
+    fn eval_create_mesh_builtin(
+        &self,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let func_count = args
+            .iter()
+            .take_while(|value| matches!(value, Value::Function(_)))
+            .count();
+        if func_count != 1 && func_count != 3 {
+            return Err(ValueError::InvalidArgument(
+                "CreateMesh expects one function or three coordinate functions".into(),
+            ));
+        }
+        let mut functions = Vec::with_capacity(func_count);
+        for value in &args[..func_count] {
+            functions.push(require_function_arg(value, "CreateMesh")?);
+        }
+        for function in &functions {
+            if function.params.len() != 2 {
+                return Err(ValueError::InvalidArgument(
+                    "CreateMesh functions must take exactly two parameters (u, v)".into(),
+                ));
+            }
+        }
+        let rest = &args[func_count..];
+        let (u0, u1, v0, v1, n, m) = match rest.len() {
+            0 => (-5.0, 5.0, -5.0, 5.0, 20usize, 20usize),
+            1 => {
+                let n = mesh_grid_count(&rest[0], "CreateMesh")?;
+                (-5.0, 5.0, -5.0, 5.0, n, n)
+            }
+            2 => {
+                let n = mesh_grid_count(&rest[0], "CreateMesh")?;
+                let m = mesh_grid_count(&rest[1], "CreateMesh")?;
+                (-5.0, 5.0, -5.0, 5.0, n, m)
+            }
+            4..=6 => {
+                let u0 = mesh_real_arg(&rest[0], "CreateMesh")?;
+                let u1 = mesh_real_arg(&rest[1], "CreateMesh")?;
+                let v0 = mesh_real_arg(&rest[2], "CreateMesh")?;
+                let v1 = mesh_real_arg(&rest[3], "CreateMesh")?;
+                let (n, m) = match rest.len() {
+                    4 => (20usize, 20usize),
+                    5 => {
+                        let n = mesh_grid_count(&rest[4], "CreateMesh")?;
+                        (n, n)
+                    }
+                    _ => (
+                        mesh_grid_count(&rest[4], "CreateMesh")?,
+                        mesh_grid_count(&rest[5], "CreateMesh")?,
+                    ),
+                };
+                (u0, u1, v0, v1, n, m)
+            }
+            _ => {
+                return Err(ValueError::InvalidArgument(
+                    "CreateMesh expects (F, n, m), (F, u0, u1, v0, v1[, n, m]) or three coordinate functions"
+                        .into(),
+                ));
+            }
+        };
+        if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+            return Err(ValueError::InvalidArgument(
+                "CreateMesh range bounds must be finite".into(),
+            ));
+        }
+        if (u1 - u0).abs() <= f64::EPSILON || (v1 - v0).abs() <= f64::EPSILON {
+            return Err(ValueError::InvalidArgument(
+                "CreateMesh range bounds must be distinct".into(),
+            ));
+        }
+        if n.saturating_mul(m) > MAX_CREATE_GRID_POINTS {
+            return Err(ValueError::RangeTooLong {
+                limit: MAX_CREATE_GRID_POINTS,
+            });
+        }
+        let mut xs = Vec::with_capacity(n * m);
+        let mut ys = Vec::with_capacity(n * m);
+        let mut zs = Vec::with_capacity(n * m);
+        let scalar_ctx = ctx.scalar();
+        for iu in 0..n {
+            let u = if iu + 1 == n {
+                u1
+            } else {
+                u0 + (u1 - u0) * iu as f64 / (n - 1) as f64
+            };
+            for iv in 0..m {
+                let v = if iv + 1 == m {
+                    v1
+                } else {
+                    v0 + (v1 - v0) * iv as f64 / (m - 1) as f64
+                };
+                if func_count == 3 {
+                    let uv = vec![
+                        Value::Number(Number::Real(u)),
+                        Value::Number(Number::Real(v)),
+                    ];
+                    let fx = self.call_function(
+                        "CreateMesh",
+                        Arc::clone(&functions[0]),
+                        uv.clone(),
+                        &scalar_ctx,
+                    )?;
+                    let fy = self.call_function(
+                        "CreateMesh",
+                        Arc::clone(&functions[1]),
+                        uv.clone(),
+                        &scalar_ctx,
+                    )?;
+                    let fz = self.call_function(
+                        "CreateMesh",
+                        Arc::clone(&functions[2]),
+                        uv,
+                        &scalar_ctx,
+                    )?;
+                    xs.push(mesh_real_value(&fx, "CreateMesh x")?);
+                    ys.push(mesh_real_value(&fy, "CreateMesh y")?);
+                    zs.push(mesh_real_value(&fz, "CreateMesh z")?);
+                } else {
+                    let result = self.call_function(
+                        "CreateMesh",
+                        Arc::clone(&functions[0]),
+                        vec![
+                            Value::Number(Number::Real(u)),
+                            Value::Number(Number::Real(v)),
+                        ],
+                        &scalar_ctx,
+                    )?;
+                    if let Some([item_x, item_y, item_z]) = three_component_values(&result) {
+                        xs.push(mesh_real_value(item_x, "CreateMesh x")?);
+                        ys.push(mesh_real_value(item_y, "CreateMesh y")?);
+                        zs.push(mesh_real_value(item_z, "CreateMesh z")?);
+                    } else if is_scalar_element(&result) {
+                        xs.push(Value::Number(Number::Real(u)));
+                        ys.push(Value::Number(Number::Real(v)));
+                        zs.push(mesh_real_value(&result, "CreateMesh z")?);
+                    } else {
+                        return Err(ValueError::InvalidArgument(
+                            "CreateMesh function must return a scalar or 3-element vector".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let x = Matrix::new(n, m, xs)?;
+        let y = Matrix::new(n, m, ys)?;
+        let z = Matrix::new(n, m, zs)?;
+        Ok(Value::Vector(vec![
+            Value::Matrix(x),
+            Value::Matrix(y),
+            Value::Matrix(z),
+        ]))
+    }
+
+    #[inline(never)]
+    fn eval_create_space_builtin(
+        &self,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let func_count = args
+            .iter()
+            .take_while(|value| matches!(value, Value::Function(_)))
+            .count();
+        if func_count != 1 && func_count != 3 {
+            return Err(ValueError::InvalidArgument(
+                "CreateSpace expects one function or three coordinate functions".into(),
+            ));
+        }
+        let mut functions = Vec::with_capacity(func_count);
+        for value in &args[..func_count] {
+            functions.push(require_function_arg(value, "CreateSpace")?);
+        }
+        for function in &functions {
+            if function.params.len() != 1 {
+                return Err(ValueError::InvalidArgument(
+                    "CreateSpace functions must take exactly one parameter (t)".into(),
+                ));
+            }
+        }
+        let rest = &args[func_count..];
+        let (t0, t1, n) = match rest.len() {
+            0 => (-5.0, 5.0, 20usize),
+            1 => {
+                let n = mesh_grid_count(&rest[0], "CreateSpace")?;
+                (-5.0, 5.0, n)
+            }
+            2 => (
+                mesh_real_arg(&rest[0], "CreateSpace")?,
+                mesh_real_arg(&rest[1], "CreateSpace")?,
+                20usize,
+            ),
+            3 => (
+                mesh_real_arg(&rest[0], "CreateSpace")?,
+                mesh_real_arg(&rest[1], "CreateSpace")?,
+                mesh_grid_count(&rest[2], "CreateSpace")?,
+            ),
+            _ => {
+                return Err(ValueError::InvalidArgument(
+                    "CreateSpace expects (F, n), (F, t0, t1[, n]) or three coordinate functions"
+                        .into(),
+                ));
+            }
+        };
+        if !(t0.is_finite() && t1.is_finite()) {
+            return Err(ValueError::InvalidArgument(
+                "CreateSpace range bounds must be finite".into(),
+            ));
+        }
+        if (t1 - t0).abs() <= f64::EPSILON {
+            return Err(ValueError::InvalidArgument(
+                "CreateSpace range bounds must be distinct".into(),
+            ));
+        }
+        if n > MAX_CREATE_GRID_POINTS {
+            return Err(ValueError::RangeTooLong {
+                limit: MAX_CREATE_GRID_POINTS,
+            });
+        }
+        let mut xs = Vec::with_capacity(n);
+        let mut ys = Vec::with_capacity(n);
+        let mut zs = Vec::with_capacity(n);
+        let scalar_ctx = ctx.scalar();
+        for index in 0..n {
+            let t = if index + 1 == n {
+                t1
+            } else {
+                t0 + (t1 - t0) * index as f64 / (n - 1) as f64
+            };
+            let t_value = Value::Number(Number::Real(t));
+            if func_count == 3 {
+                let x = self.call_function(
+                    "CreateSpace",
+                    Arc::clone(&functions[0]),
+                    vec![t_value.clone()],
+                    &scalar_ctx,
+                )?;
+                let y = self.call_function(
+                    "CreateSpace",
+                    Arc::clone(&functions[1]),
+                    vec![t_value.clone()],
+                    &scalar_ctx,
+                )?;
+                let z = self.call_function(
+                    "CreateSpace",
+                    Arc::clone(&functions[2]),
+                    vec![t_value],
+                    &scalar_ctx,
+                )?;
+                xs.push(mesh_real_value(&x, "CreateSpace x")?);
+                ys.push(mesh_real_value(&y, "CreateSpace y")?);
+                zs.push(mesh_real_value(&z, "CreateSpace z")?);
+            } else {
+                let result = self.call_function(
+                    "CreateSpace",
+                    Arc::clone(&functions[0]),
+                    vec![t_value],
+                    &scalar_ctx,
+                )?;
+                if let Some([item_x, item_y, item_z]) = three_component_values(&result) {
+                    xs.push(mesh_real_value(item_x, "CreateSpace x")?);
+                    ys.push(mesh_real_value(item_y, "CreateSpace y")?);
+                    zs.push(mesh_real_value(item_z, "CreateSpace z")?);
+                } else if is_scalar_element(&result) {
+                    xs.push(Value::Number(Number::Real(t)));
+                    ys.push(Value::Number(Number::Real(t)));
+                    zs.push(mesh_real_value(&result, "CreateSpace z")?);
+                } else {
+                    return Err(ValueError::InvalidArgument(
+                        "CreateSpace function must return a scalar or 3-element vector".into(),
+                    ));
+                }
+            }
+        }
+        Ok(Value::Vector(vec![
+            Value::Vector(xs),
+            Value::Vector(ys),
+            Value::Vector(zs),
+        ]))
     }
 
     #[inline(never)]
@@ -3667,6 +3957,67 @@ fn origin_from_value(value: &Value) -> Result<i64, ValueError> {
             expected: "a real integer",
             found: other.kind(),
         }),
+    }
+}
+
+const MAX_CREATE_GRID_POINTS: usize = 1_000_000;
+
+fn mesh_real_arg(value: &Value, name: &str) -> Result<f64, ValueError> {
+    match value {
+        Value::Number(Number::Real(x)) if x.is_finite() => Ok(*x),
+        Value::Quantity(quantity) => match quantity.value {
+            Number::Real(x) if x.is_finite() => Ok(x),
+            _ => Err(ValueError::InvalidArgument(format!(
+                "{name} range bounds must be real"
+            ))),
+        },
+        _ => Err(ValueError::InvalidArgument(format!(
+            "{name} range bounds must be real"
+        ))),
+    }
+}
+
+fn mesh_grid_count(value: &Value, name: &str) -> Result<usize, ValueError> {
+    let raw = match value {
+        Value::Number(Number::Real(x)) if x.is_finite() && x.fract() == 0.0 => *x,
+        _ => {
+            return Err(ValueError::InvalidArgument(format!(
+                "{name} grid size must be a dimensionless integer greater than 1"
+            )));
+        }
+    };
+    if raw < 2.0 || raw > 65_536.0 {
+        return Err(ValueError::InvalidArgument(format!(
+            "{name} grid size must be an integer greater than 1"
+        )));
+    }
+    Ok(raw as usize)
+}
+
+fn three_component_values(value: &Value) -> Option<[&Value; 3]> {
+    match value {
+        Value::Vector(items) if items.len() == 3 => Some([&items[0], &items[1], &items[2]]),
+        Value::Matrix(matrix)
+            if (matrix.rows == 3 && matrix.cols == 1) || (matrix.rows == 1 && matrix.cols == 3) =>
+        {
+            Some([&matrix.data[0], &matrix.data[1], &matrix.data[2]])
+        }
+        _ => None,
+    }
+}
+
+fn mesh_real_value(value: &Value, context: &str) -> Result<Value, ValueError> {
+    match value {
+        Value::Number(Number::Real(x)) if x.is_finite() => Number::real(*x).map(Value::Number),
+        Value::Quantity(quantity) => match quantity.value {
+            Number::Real(x) if x.is_finite() => Ok(Value::Quantity(quantity.clone())),
+            _ => Err(ValueError::InvalidArgument(format!(
+                "{context} must be a real value"
+            ))),
+        },
+        _ => Err(ValueError::InvalidArgument(format!(
+            "{context} must be a real value"
+        ))),
     }
 }
 
@@ -5301,6 +5652,47 @@ mod tests {
                 "expected sandbox rejection for {bad_path}"
             );
         }
+
+        // PRN write/append/read round-trip.
+        let prn_write = Expr::Call {
+            name: "WRITEPRN".into(),
+            args: vec![
+                Expr::String("out.prn".into()),
+                matrix_expr(1, 2, &[1.0, 2.0]),
+            ],
+        };
+        assert!(env.eval(&prn_write).is_ok());
+        let prn_append = Expr::Call {
+            name: "APPENDPRN".into(),
+            args: vec![
+                Expr::String("out.prn".into()),
+                matrix_expr(1, 2, &[3.0, 4.0]),
+            ],
+        };
+        assert!(env.eval(&prn_append).is_ok());
+        let prn_read = Expr::Call {
+            name: "READPRN".into(),
+            args: vec![Expr::String("out.prn".into())],
+        };
+        let Value::Matrix(prn) = env.eval(&prn_read).unwrap() else {
+            panic!("expected matrix from READPRN");
+        };
+        assert_eq!((prn.rows, prn.cols), (2, 2));
+        assert_eq!(prn.data[3], Value::Number(Number::Real(4.0)));
+
+        // Small grayscale BMP reads as a 0..=255 matrix via READ_IMAGE.
+        let image_policy = IoPolicy::new(&dir);
+        let gray = mathcrab_io::GrayImage::new(2, 2, vec![10, 20, 30, 40]).unwrap();
+        mathcrab_io::write_bmp(&image_policy, "dot.bmp", &gray).unwrap();
+        let read_image = Expr::Call {
+            name: "READ_IMAGE".into(),
+            args: vec![Expr::String("dot.bmp".into())],
+        };
+        let Value::Matrix(image_matrix) = env.eval(&read_image).unwrap() else {
+            panic!("expected matrix from READ_IMAGE");
+        };
+        assert_eq!((image_matrix.rows, image_matrix.cols), (2, 2));
+        assert_eq!(image_matrix.data[0], Value::Number(Number::Real(10.0)));
 
         // Without an IoPolicy, file access fails cleanly.
         let unconfigured = Environment::new();

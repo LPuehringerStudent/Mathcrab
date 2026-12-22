@@ -112,7 +112,9 @@ fn outcome_for(app: &MathcrabApp, id: u64) -> Option<mathcrab_app::domain::EvalO
     let region = app.sheet().regions.iter().find(|region| region.id == id)?;
     match &region.kind {
         RegionDisplayKind::Math { outcome, .. } => outcome.clone(),
-        RegionDisplayKind::Text { .. } | RegionDisplayKind::Plot { .. } => None,
+        RegionDisplayKind::Text { .. }
+        | RegionDisplayKind::RichText { .. }
+        | RegionDisplayKind::Plot { .. } => None,
     }
 }
 
@@ -473,9 +475,23 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
     harness.key_press(egui::Key::Tab);
     harness.run();
     assert!(harness.get_by_label("Math").is_focused());
-    harness.key_press(egui::Key::Tab);
-    harness.run();
-    assert!(harness.get_by_label("Formatting").is_focused());
+    for label in [
+        "Input/Output",
+        "Functions",
+        "Matrices/Tables",
+        "Plots",
+        "Math Formatting",
+        "Text Formatting",
+        "Calculation",
+        "Document",
+    ] {
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+        assert!(
+            harness.get_by_label(label).is_focused(),
+            "expected focus on Ribbon tab {label} in Mathcad Prime 12 order"
+        );
+    }
 
     // Focusing a region via keyboard/accessibility selects it and shows the
     // editor role while editing; arrow keys are locked to region movement.
