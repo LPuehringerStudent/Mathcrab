@@ -1256,17 +1256,17 @@ fn mcrab_error_display_and_source_for_all_variants() {
         "id": 0,
         "page": 0,
         "position": {"x": 0.0, "y": 0.0},
-        "kind": "plot"
+        "kind": "chart"
     }]);
     let feature_error = parse_doc(&doc).unwrap_err();
     match &feature_error {
         McrabError::UnsupportedFeature { path, feature } => {
             assert_eq!(path, "regions[0].kind");
-            assert!(feature.contains("plot"));
+            assert!(feature.contains("chart"));
         }
         other => panic!("expected UnsupportedFeature, got {other:?}"),
     }
-    assert!(feature_error.to_string().contains("plot"));
+    assert!(feature_error.to_string().contains("chart"));
     assert!(std::error::Error::source(&feature_error).is_none());
 }
 
