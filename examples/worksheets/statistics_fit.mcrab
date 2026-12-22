@@ -115,12 +115,12 @@
       },
       "size": {
         "width": 504.0,
-        "height": 430.0
+        "height": 270.0
       },
       "show_border": true,
       "kind": "area",
       "collapsed": false,
-      "height": 430.0,
+      "height": 270.0,
       "locked": false,
       "children": [
         {
@@ -206,8 +206,8 @@
         {
           "id": 5,
           "position": {
-            "x": 14.0,
-            "y": 252.0
+            "x": 260.0,
+            "y": 66.0
           },
           "kind": "math",
           "statement": {

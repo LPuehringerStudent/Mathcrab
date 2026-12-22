@@ -7,7 +7,8 @@ use mathcrab_app::symbolic_bridge::evaluate_symbolic_statement;
 use mathcrab_core::{Environment, Expr, Number, Statement, SymbolicKeyword, Value, format_value};
 use mathcrab_parser::parse_statement;
 use mathcrab_symbolic::{
-    ApproxF64, NoCancel, SymbolicContext, SymbolicExpr, evaluate_f64, parse_symbolic,
+    ApproxF64, NoCancel, Symbol, SymbolicContext, SymbolicExpr, evaluate_f64, parse_command,
+    parse_symbolic, render_canonical,
 };
 
 fn symbolic_parts(source: &str) -> (Expr, Vec<SymbolicKeyword>) {
@@ -153,14 +154,48 @@ fn symbolic_keyword_stack_matches_numeric_evaluation_at_multiple_points() {
     let symbolic = eval_symbolic_at(&result, &[]);
     close(symbolic, numeric, 1e-5, "pi -> float(6)");
 
-    // explicit preserves equivalence for a symbolic definition expression.
-    let (expr, _) = symbolic_parts("a^2 + 3 -> explicit");
-    let result = symbolic_result("a^2 + 3 -> explicit");
+    // explicit preserves equivalence for a symbolic definition expression and
+    // accepts the named variable argument (`explicit, a`).
+    let (expr, keywords) = symbolic_parts("a^2 + 3 -> explicit, a");
+    assert_eq!(keywords.len(), 1);
+    assert_eq!(keywords[0].name, "explicit");
+    assert!(
+        matches!(keywords[0].arguments.as_slice(), [Expr::Ident(name)] if name == "a"),
+        "explicit arguments: {:?}",
+        keywords[0].arguments
+    );
+    let result = symbolic_result("a^2 + 3 -> explicit, a");
     for a in [-3.0, 0.5, 2.0] {
         let symbolic = eval_symbolic_at(&result, &[("a", a)]);
         let numeric = eval_core_expr(&expr, &[("a", a)]);
-        close(symbolic, numeric, 1e-12, "explicit a^2 + 3");
+        close(symbolic, numeric, 1e-12, "explicit, a a^2 + 3");
     }
+}
+
+#[test]
+fn explicit_named_variable_substitutes_stored_definition_in_symbolic_context() {
+    let mut context = SymbolicContext::default();
+    context
+        .define(&Symbol::new("a"), parse_symbolic("2").unwrap())
+        .unwrap();
+    context
+        .define(&Symbol::new("b"), parse_symbolic("a + 1").unwrap())
+        .unwrap();
+    let command = parse_command("explicit(b^2 + 3, b)").unwrap();
+    let result = context.execute(&command, &NoCancel).unwrap();
+    assert_eq!(
+        render_canonical(result.as_expr().expect("explicit result")),
+        "12",
+        "explicit, b should substitute b := a + 1 then a := 2"
+    );
+    // Naming `a` substitutes only `a`; other stored definitions stay symbolic.
+    let only_a = parse_command("explicit(a + b, a)").unwrap();
+    let result = context.execute(&only_a, &NoCancel).unwrap();
+    assert_eq!(
+        render_canonical(result.as_expr().expect("explicit result")),
+        "2 + b",
+        "explicit, a should only expand the named symbol"
+    );
 }
 
 #[test]

@@ -325,7 +325,7 @@ fn conformance_worksheet() -> Worksheet {
         "sqrt(x^2) -> assume(x > 0) -> simplify",
         "1/(x^2 - 1) -> parfrac(x)",
         "pi -> float(6)",
-        "a^2 + 3 -> explicit",
+        "a^2 + 3 -> explicit, a",
     ] {
         ws.add(Position { x: 36.0, y }, RegionKind::Math(parse(source)));
         y += 28.0;

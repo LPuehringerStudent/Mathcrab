@@ -412,7 +412,7 @@
       "page": 0,
       "position": {
         "x": 40.0,
-        "y": 427.0
+        "y": 443.0
       },
       "kind": "math",
       "statement": {
@@ -439,7 +439,7 @@
       "page": 0,
       "position": {
         "x": 40.0,
-        "y": 463.0
+        "y": 479.0
       },
       "kind": "math",
       "statement": {
@@ -456,7 +456,7 @@
       "page": 0,
       "position": {
         "x": 40.0,
-        "y": 489.0
+        "y": 505.0
       },
       "kind": "math",
       "statement": {
@@ -484,7 +484,12 @@
         "keywords": [
           {
             "name": "explicit",
-            "arguments": []
+            "arguments": [
+              {
+                "kind": "ident",
+                "name": "a"
+              }
+            ]
           }
         ]
       }
@@ -494,7 +499,7 @@
       "page": 0,
       "position": {
         "x": 40.0,
-        "y": 525.0
+        "y": 541.0
       },
       "kind": "math",
       "statement": {
@@ -547,7 +552,7 @@
       "page": 0,
       "position": {
         "x": 40.0,
-        "y": 570.0
+        "y": 586.0
       },
       "kind": "math",
       "statement": {
