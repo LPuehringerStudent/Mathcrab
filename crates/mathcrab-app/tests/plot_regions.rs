@@ -656,8 +656,8 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     assert!(xy_render.is_ok(), "{:?}", xy_render.error);
     assert!(xy_render.evaluated.unwrap().traces[0].point_count > 32);
 
-    // Ctrl+7 creates a polar plot and accepts an r(theta) expression.
-    blank_harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num7);
+    // Ctrl+4 creates a polar plot and accepts an r(theta) expression.
+    blank_harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num4);
     blank_harness.run();
     assert_eq!(blank_harness.state().sheet().regions.len(), 2);
     let polar_id = 1;
@@ -1303,7 +1303,7 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
 
     // Ctrl+G works for polar plots too: 1+cos(q) becomes 1+cos(θ), which
     // evaluates live and uses standard 30° angular ticks.
-    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num7);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num4);
     harness.run();
     let polar_id = 1;
     assert_eq!(

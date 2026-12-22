@@ -34,6 +34,8 @@ pub enum UnitSystemSetting {
     Us,
     /// Centimetre-gram-second units.
     Cgs,
+    /// Dimensionless / no preferred unit system.
+    None,
     /// User-customized system (SI base with per-dimension overrides in the
     /// full units model).
     Custom,
@@ -41,7 +43,7 @@ pub enum UnitSystemSetting {
 
 impl UnitSystemSetting {
     /// All unit systems in display order.
-    pub const ALL: &'static [Self] = &[Self::Si, Self::Us, Self::Cgs, Self::Custom];
+    pub const ALL: &'static [Self] = &[Self::Si, Self::Us, Self::Cgs, Self::None, Self::Custom];
 
     /// Human-readable label shown on ribbon controls.
     pub const fn label(self) -> &'static str {
@@ -49,6 +51,7 @@ impl UnitSystemSetting {
             Self::Si => "SI",
             Self::Us => "USCS",
             Self::Cgs => "CGS",
+            Self::None => "None",
             Self::Custom => "Custom",
         }
     }
@@ -59,6 +62,7 @@ impl UnitSystemSetting {
             Self::Si => "si",
             Self::Us => "uscs",
             Self::Cgs => "cgs",
+            Self::None => "none",
             Self::Custom => "custom",
         }
     }
@@ -69,6 +73,7 @@ impl UnitSystemSetting {
             "si" => Some(Self::Si),
             "uscs" | "us" => Some(Self::Us),
             "cgs" => Some(Self::Cgs),
+            "none" => Some(Self::None),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -96,12 +101,12 @@ impl UnitSystemSetting {
     pub fn apply_to_worksheet(self, worksheet: &mut Worksheet) -> bool {
         let before = Self::from_worksheet(worksheet);
         let legacy = match self {
-            Self::Si | Self::Custom => UnitSystem::Si,
+            Self::Si | Self::Custom | Self::None => UnitSystem::Si,
             Self::Us => UnitSystem::Us,
             Self::Cgs => UnitSystem::Cgs,
         };
         worksheet.settings.unit_system = legacy;
-        if self == Self::Custom {
+        if matches!(self, Self::Custom | Self::None) {
             worksheet.metadata.insert(
                 CUSTOM_UNIT_SYSTEM_METADATA_KEY.to_string(),
                 serde_json::Value::String(self.token().to_string()),
@@ -114,9 +119,10 @@ impl UnitSystemSetting {
 
     /// Canonical display unit for `dim` under this unit system.
     ///
-    /// `SI` and `Custom` return `None` to preserve the core's coherent SI
-    /// derived-unit formatter (`simplify_units`); `USCS` and `CGS` return the
-    /// canonical display symbol matching Mathcad Prime's built-in tables.
+    /// `SI`, `None` and `Custom` return `None` to preserve the core's coherent SI
+    /// derived-unit formatter (`simplify_units`), or dimensionless output for
+    /// `None`; `USCS` and `CGS` return the canonical display symbol matching
+    /// Mathcad Prime's built-in tables.
     pub fn canonical_unit(self, dim: Dimension) -> Option<&'static str> {
         let lookup = |table: &[(&[i8; 7], &'static str)]| {
             table
@@ -125,7 +131,7 @@ impl UnitSystemSetting {
                 .map(|(_, symbol)| *symbol)
         };
         match self {
-            Self::Si | Self::Custom => None,
+            Self::Si | Self::Custom | Self::None => None,
             Self::Us => lookup(USCS_UNITS),
             Self::Cgs => lookup(CGS_UNITS),
         }
@@ -342,11 +348,13 @@ mod tests {
         for setting in [
             UnitSystemSetting::Us,
             UnitSystemSetting::Cgs,
+            UnitSystemSetting::None,
             UnitSystemSetting::Custom,
             UnitSystemSetting::Si,
         ] {
             assert!(setting.apply_to_worksheet(&mut ws));
             assert_eq!(UnitSystemSetting::from_worksheet(&ws), setting);
+            assert!(!setting.apply_to_worksheet(&mut ws));
         }
         ws.settings.unit_system = UnitSystem::Us;
         ws.metadata.remove(CUSTOM_UNIT_SYSTEM_METADATA_KEY);

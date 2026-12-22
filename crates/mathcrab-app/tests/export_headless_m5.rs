@@ -140,9 +140,9 @@ fn export_shortcut_and_current_page_selection_work_headless() {
     app.set_export_path_override(Some(all_output.clone()));
     let mut harness = build_harness(app);
 
-    // Ctrl/Cmd+Shift+E exports all pages through the injected target path.
+    // Ctrl/Cmd+Alt+E exports all pages through the injected target path.
     let export_modifiers = egui::Modifiers {
-        shift: true,
+        alt: true,
         ..egui::Modifiers::COMMAND
     };
     harness.key_press_modifiers(export_modifiers, egui::Key::E);

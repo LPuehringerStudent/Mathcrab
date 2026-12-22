@@ -5,6 +5,8 @@
 //! the `→` evaluation layout. It also exposes the Mathcad symbolic keyword and
 //! modifier catalogs used by the Ribbon and autocomplete palette.
 
+use std::collections::BTreeMap;
+
 use mathcrab_core::{BinOp, CompareOp, Expr, Statement, SymbolicKeyword, is_valid_identifier};
 use mathcrab_symbolic::{
     BuiltinFunction, CombineKind, CommandResult, Constant, ExactRational, NoCancel, Poly, Symbol,
@@ -188,14 +190,41 @@ pub fn is_known_symbolic_name(name: &str) -> bool {
     all_symbolic_names().any(|candidate| candidate == name)
 }
 
+/// Upstream worksheet definitions seeded into a symbolic evaluation context.
+///
+/// Scalar definitions (`a := 2`, `b := a + 1`) become `SymbolicContext`
+/// definitions used by `explicit`; user functions (`f(x) := x^2`) are expanded
+/// at call sites before the expression enters the symbolic engine.
+#[derive(Debug, Clone, Default)]
+pub struct SymbolicSeeds {
+    /// Symbolic scalar definitions keyed by name in reading order.
+    pub scalars: BTreeMap<Symbol, SymbolicExpr>,
+    /// User-defined worksheet functions keyed by name with parameter names and
+    /// the definition body AST.
+    pub functions: BTreeMap<String, (Vec<String>, Expr)>,
+}
+
 /// Evaluate a [`Statement::SymbolicEval`] into a canonical display string.
 pub fn evaluate_symbolic_statement(
     expr: &Expr,
     keywords: &[SymbolicKeyword],
 ) -> Result<String, String> {
+    evaluate_symbolic_statement_with_seeds(expr, keywords, &SymbolicSeeds::default())
+}
+
+/// Evaluate a [`Statement::SymbolicEval`] using upstream worksheet definitions.
+pub fn evaluate_symbolic_statement_with_seeds(
+    expr: &Expr,
+    keywords: &[SymbolicKeyword],
+    seeds: &SymbolicSeeds,
+) -> Result<String, String> {
     let mut context = SymbolicContext::default();
+    for (symbol, definition) in &seeds.scalars {
+        let _ = context.define(symbol, definition.clone());
+    }
     let budget = SymbolicBudget::default();
-    let initial_text = expr_to_symbolic_text(expr)?;
+    let expanded_expr = expand_function_calls(expr, seeds, 0);
+    let initial_text = expr_to_symbolic_text(&expanded_expr)?;
     let mut current: SymbolicExpr =
         parse_symbolic(&initial_text).map_err(|error| error.to_string())?;
     let mut display_override: Option<String> = None;
@@ -275,6 +304,91 @@ fn is_pure_modifier(name: &str) -> bool {
         name,
         "fully" | "all" | "raw" | "complex" | "real" | "domain"
     )
+}
+
+fn expand_function_calls(expr: &Expr, seeds: &SymbolicSeeds, depth: usize) -> Expr {
+    if depth >= 16 || seeds.functions.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Number(value) => Expr::Number(*value),
+        Expr::Bool(flag) => Expr::Bool(*flag),
+        Expr::String(text) => Expr::String(text.clone()),
+        Expr::AffineQuantity { value, unit } => Expr::AffineQuantity {
+            value: *value,
+            unit: unit.clone(),
+        },
+        Expr::Ident(_) => expr.clone(),
+        Expr::Neg(inner) => Expr::Neg(Box::new(expand_function_calls(inner, seeds, depth + 1))),
+        Expr::Not(inner) => Expr::Not(Box::new(expand_function_calls(inner, seeds, depth + 1))),
+        Expr::Call { name, args } => {
+            let args: Vec<Expr> = args
+                .iter()
+                .map(|arg| expand_function_calls(arg, seeds, depth + 1))
+                .collect();
+            if let Some((params, body)) = seeds.functions.get(name)
+                && params.len() == args.len()
+            {
+                let substitutions: BTreeMap<&str, &Expr> =
+                    params.iter().map(String::as_str).zip(args.iter()).collect();
+                let expanded = substitute_params(body, &substitutions);
+                return expand_function_calls(&expanded, seeds, depth + 1);
+            }
+            Expr::Call {
+                name: name.clone(),
+                args,
+            }
+        }
+        Expr::Binary { op, lhs, rhs } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(expand_function_calls(lhs, seeds, depth + 1)),
+            rhs: Box::new(expand_function_calls(rhs, seeds, depth + 1)),
+        },
+        Expr::Compare { op, lhs, rhs } => Expr::Compare {
+            op: *op,
+            lhs: Box::new(expand_function_calls(lhs, seeds, depth + 1)),
+            rhs: Box::new(expand_function_calls(rhs, seeds, depth + 1)),
+        },
+        Expr::Logical { op, lhs, rhs } => Expr::Logical {
+            op: *op,
+            lhs: Box::new(expand_function_calls(lhs, seeds, depth + 1)),
+            rhs: Box::new(expand_function_calls(rhs, seeds, depth + 1)),
+        },
+        _ => expr.clone(),
+    }
+}
+
+fn substitute_params(expr: &Expr, params: &BTreeMap<&str, &Expr>) -> Expr {
+    match expr {
+        Expr::Ident(name) => params
+            .get(name.as_str())
+            .map_or_else(|| expr.clone(), |replacement| (*replacement).clone()),
+        Expr::Neg(inner) => Expr::Neg(Box::new(substitute_params(inner, params))),
+        Expr::Not(inner) => Expr::Not(Box::new(substitute_params(inner, params))),
+        Expr::Call { name, args } => Expr::Call {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| substitute_params(arg, params))
+                .collect(),
+        },
+        Expr::Binary { op, lhs, rhs } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(substitute_params(lhs, params)),
+            rhs: Box::new(substitute_params(rhs, params)),
+        },
+        Expr::Compare { op, lhs, rhs } => Expr::Compare {
+            op: *op,
+            lhs: Box::new(substitute_params(lhs, params)),
+            rhs: Box::new(substitute_params(rhs, params)),
+        },
+        Expr::Logical { op, lhs, rhs } => Expr::Logical {
+            op: *op,
+            lhs: Box::new(substitute_params(lhs, params)),
+            rhs: Box::new(substitute_params(rhs, params)),
+        },
+        _ => expr.clone(),
+    }
 }
 
 fn execute_keyword(

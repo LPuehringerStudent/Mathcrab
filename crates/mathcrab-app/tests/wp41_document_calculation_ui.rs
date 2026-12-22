@@ -225,8 +225,11 @@ fn headless_tab_shortcuts_and_close_confirmation_work() {
     let path = write_worksheet(&dir, "sheet.mcrab", &ws);
     let mut harness = build_harness(app_with_path(&path));
 
-    // Ctrl+T opens a new blank tab.
-    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::T);
+    // Ctrl+Shift+N opens a new blank tab.
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::N,
+    );
     harness.run();
     assert_eq!(harness.state().tab_count(), 2);
     assert_eq!(harness.state().active_tab_index(), 1);
