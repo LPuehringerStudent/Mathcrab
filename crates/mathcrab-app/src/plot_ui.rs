@@ -711,10 +711,12 @@ pub fn environment_for_region(
             {
                 match &effective {
                     mathcrab_core::Statement::Define { name, .. }
+                    | mathcrab_core::Statement::GlobalDefine { name, .. }
                     | mathcrab_core::Statement::DefineFunction { name, .. } => {
                         env.define(name.clone(), value.clone());
                     }
-                    mathcrab_core::Statement::Evaluate(_) => {}
+                    mathcrab_core::Statement::Evaluate(_)
+                    | mathcrab_core::Statement::SymbolicEval { .. } => {}
                 }
             }
         }

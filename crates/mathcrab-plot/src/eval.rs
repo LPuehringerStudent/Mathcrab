@@ -152,7 +152,10 @@ pub fn parse_expression(source: &str) -> Result<Expr, PlotError> {
     })?;
     match statement {
         Statement::Evaluate(expr) => Ok(expr),
-        Statement::Define { .. } | Statement::DefineFunction { .. } => Err(PlotError::Parse {
+        Statement::Define { .. }
+        | Statement::GlobalDefine { .. }
+        | Statement::DefineFunction { .. }
+        | Statement::SymbolicEval { .. } => Err(PlotError::Parse {
             expression: source.to_string(),
             message: "expected an expression, found a definition".to_string(),
         }),
