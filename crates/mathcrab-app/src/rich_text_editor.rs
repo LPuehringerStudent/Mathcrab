@@ -690,6 +690,54 @@ impl RichTextSegment {
             RichTextSegmentKind::EmbeddedMath { .. } => None,
         }
     }
+
+    /// Horizontal chunks of this text segment with justification spacing
+    /// applied after whitespace graphemes.
+    ///
+    /// Each entry is `(dx, text)` relative to the segment's left edge `x`.
+    /// Non-text segments and segments without justification spacing yield a
+    /// single chunk (or none for embedded math).
+    pub fn justified_chunks(&self) -> Vec<(f32, &str)> {
+        let RichTextSegmentKind::Text { text, .. } = &self.kind else {
+            return Vec::new();
+        };
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if self.extra_space.abs() <= f32::EPSILON || self.boundaries.len() < 2 {
+            return vec![(self.x, text.as_str())];
+        }
+        let mut chunks = Vec::new();
+        let last = self.boundaries.len() - 1;
+        let mut index = 0usize;
+        while index < last {
+            let start = self.boundaries[index];
+            let spaces = start.spaces_before;
+            let mut end_index = index + 1;
+            while end_index < last && self.boundaries[end_index].spaces_before == spaces {
+                end_index += 1;
+            }
+            let end = self.boundaries[end_index];
+            let local_start = start.flat_offset.saturating_sub(self.flat_start);
+            let local_end = end.flat_offset.saturating_sub(self.flat_start);
+            if local_start < local_end
+                && local_end <= text.len()
+                && text.is_char_boundary(local_start)
+                && text.is_char_boundary(local_end)
+            {
+                chunks.push((
+                    self.x + start.rel_x + spaces as f32 * self.extra_space,
+                    &text[local_start..local_end],
+                ));
+            }
+            index = end_index;
+        }
+        if chunks.is_empty() {
+            vec![(self.x, text.as_str())]
+        } else {
+            chunks
+        }
+    }
 }
 
 /// One visual line of a rich text paragraph.
@@ -2235,6 +2283,8 @@ impl RichTextEditor {
                 }
             }
         }
+        self.typing_style.font_size = Some(preset.font_size);
+        self.typing_style.bold = preset.bold;
         let changed = self.commit_document(before, false);
         let _ = changed;
         changed
@@ -2627,6 +2677,42 @@ impl RichTextEditor {
                 return Some(url.clone());
             }
             running = end;
+        }
+        None
+    }
+
+    /// Range of the existing hyperlink touched by the current selection or
+    /// caret, together with its URL, expanded to cover a partial selection
+    /// inside the link.
+    pub fn hyperlink_edit_target(&self) -> Option<(String, RichTextPosition, RichTextPosition)> {
+        let start = self.selection.start();
+        let end = self.selection.end();
+        if start.paragraph != end.paragraph {
+            return None;
+        }
+        let paragraph = self.document.paragraphs.get(start.paragraph)?;
+        let mut running = 0usize;
+        for inline in &paragraph.inlines {
+            let len = inline_flat_len(inline);
+            let inline_start = running;
+            let inline_end = running + len;
+            running = inline_end;
+            if let InlineNode::Hyperlink { url, .. } = inline {
+                let hit = if self.selection.is_empty() {
+                    start.offset >= inline_start && start.offset <= inline_end
+                } else {
+                    start.offset < inline_end && end.offset > inline_start
+                };
+                if hit {
+                    let from = start.offset.min(inline_start);
+                    let to = end.offset.max(inline_end);
+                    return Some((
+                        url.clone(),
+                        RichTextPosition::new(start.paragraph, from),
+                        RichTextPosition::new(start.paragraph, to),
+                    ));
+                }
+            }
         }
         None
     }
@@ -3125,7 +3211,10 @@ pub fn layout_rich_text(
     for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
         // Numbered/bullet marker.
         let marker_text = match paragraph.style.list_kind {
-            ListKind::Bullet => Some("•".to_string()),
+            ListKind::Bullet => {
+                number_counters.clear();
+                Some("•".to_string())
+            }
             ListKind::Numbered => {
                 let counter = number_counters
                     .entry(paragraph.style.indent_level)
@@ -4040,6 +4129,21 @@ mod tests {
             &editor.document().paragraphs[0].inlines[1],
             InlineNode::Hyperlink { url, runs } if url == "https://example.org" && runs[0].text == "link"
         ));
+        // Editing at a collapsed caret inside a link expands to the whole link.
+        editor.set_caret(RichTextPosition::new(0, 5));
+        let target = editor.hyperlink_edit_target().expect("link target");
+        assert_eq!(target.0, "https://example.org");
+        assert_eq!(target.1, RichTextPosition::new(0, 4));
+        assert_eq!(target.2, RichTextPosition::new(0, 8));
+        assert!(editor.set_selection(target.1, target.2));
+        editor
+            .apply_hyperlink("https://example.net", Some("link"))
+            .unwrap();
+        assert_eq!(editor.document().plain_text(), "see link now");
+        assert!(matches!(
+            &editor.document().paragraphs[0].inlines[1],
+            InlineNode::Hyperlink { url, runs } if url == "https://example.net" && runs[0].text == "link"
+        ));
         // Remove hyperlink at caret transforms back into a run.
         editor.set_caret(RichTextPosition::new(0, 5));
         assert!(editor.remove_hyperlink());
@@ -4058,6 +4162,23 @@ mod tests {
         assert_eq!(editor.document().plain_text(), "sitesee link now");
         assert!(editor.hyperlink_at_caret().is_some());
         assert!(editor.apply_hyperlink("javascript:alert(1)", None).is_err());
+    }
+
+    #[test]
+    fn named_style_updates_empty_paragraph_typing_style() {
+        let mut editor = RichTextEditor::default();
+        assert!(editor.set_named_style(NamedTextStyle::Title));
+        let current = editor.current_format();
+        assert_eq!(current.style_name, NamedTextStyle::Title);
+        assert_eq!(current.font_size, Some(26.0));
+        assert!(current.bold);
+        assert_eq!(current.alignment, TextAlignment::Center);
+        assert!(editor.insert_text("Title"));
+        let InlineNode::Run { style, .. } = &editor.document().paragraphs[0].inlines[0] else {
+            panic!("run expected");
+        };
+        assert_eq!(style.font_size, Some(26.0));
+        assert!(style.bold);
     }
 
     #[test]
@@ -4250,13 +4371,30 @@ mod tests {
             .expect("numbered marker");
         assert_eq!(numbered.marker.as_ref().unwrap().text, "1.");
         // Justified non-last lines expand spaces to fill available width.
-        assert!(layout.lines.iter().any(|line| {
-            line.paragraph == 1
-                && line
-                    .segments
-                    .iter()
-                    .any(|segment| segment.extra_space > 0.0)
-        }));
+        let justified_segment = layout
+            .lines
+            .iter()
+            .filter(|line| line.paragraph == 1)
+            .flat_map(|line| line.segments.iter())
+            .find(|segment| segment.extra_space > 0.0)
+            .expect("justified segment");
+        let chunks = justified_segment.justified_chunks();
+        assert!(chunks.len() > 1);
+        let first_width = measurer.measure_text(
+            chunks[0].1,
+            &RunFont {
+                family: None,
+                size_pt: justified_segment.font_size,
+                bold: false,
+                italic: false,
+            },
+        );
+        let gap = chunks[1].0 - (chunks[0].0 + first_width);
+        assert!(
+            (gap - justified_segment.extra_space).abs() < 1e-3,
+            "justified whitespace gap {gap} should equal extra_space {}",
+            justified_segment.extra_space
+        );
         // Embedded math segment baseline equals the paragraph line baseline.
         let embedded_segment = layout
             .lines

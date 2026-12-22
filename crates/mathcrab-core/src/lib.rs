@@ -9,6 +9,7 @@ mod numeric;
 mod ops;
 pub mod program;
 pub mod solvers;
+pub mod stdlib;
 pub mod value;
 
 pub use ast::{
@@ -31,6 +32,7 @@ pub use solvers::{
     DEFAULT_CTOL, OdeMethod, SolveBlockSpec, SolveCall, SolveConstraint, SolveConstraintKind,
     SolveGuess, SolveResult,
 };
+pub use stdlib::{FunctionCategory, FunctionDoc, all_function_docs, function_doc};
 pub use value::{
     Complex, ComplexForm, FormatOptions, FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix,
     Number, QuantityValue, RangeValue, Value, ValueKind, format_value, format_value_in_unit,

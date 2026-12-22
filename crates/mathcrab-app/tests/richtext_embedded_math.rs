@@ -63,7 +63,9 @@ fn math_outcome(displays: &[RegionDisplay], id: u64) -> Option<EvalOutcome> {
         .find(|display| display.id == id)
         .and_then(|display| match &display.kind {
             RegionDisplayKind::Math { outcome, .. } => outcome.clone(),
-            RegionDisplayKind::Text { .. } | RegionDisplayKind::RichText { .. } => None,
+            RegionDisplayKind::Text { .. }
+            | RegionDisplayKind::RichText { .. }
+            | RegionDisplayKind::Plot { .. } => None,
         })
 }
 

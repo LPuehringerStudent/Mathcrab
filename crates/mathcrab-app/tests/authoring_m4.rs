@@ -40,7 +40,9 @@ fn outcome_for(app: &MathcrabApp, id: u64) -> Option<EvalOutcome> {
     let region = app.sheet().regions.iter().find(|region| region.id == id)?;
     match &region.kind {
         RegionDisplayKind::Math { outcome, .. } => outcome.clone(),
-        RegionDisplayKind::Text { .. } | RegionDisplayKind::RichText { .. } => None,
+        RegionDisplayKind::Text { .. }
+        | RegionDisplayKind::RichText { .. }
+        | RegionDisplayKind::Plot { .. } => None,
     }
 }
 
