@@ -14,7 +14,7 @@
 //! mathcrab run [--format text|json] [--mcdx] <file>
 //! mathcrab import [--format text|json] <file.mcdx>
 //! mathcrab check [--format text|json] [--mcdx] <file>
-//! mathcrab convert [--format text|json] [--force] <input.mcdx> <output.mcrab>
+//! mathcrab convert [--format text|json|html|rtf] [--force] <input.mcdx> <output.mcrab|.html|.rtf>
 //! ```
 //!
 //! `run` and `check` auto-detect `.mcrab` and `.mcdx` by extension; `.mcdx` wins
@@ -32,12 +32,14 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use mathcrab_core::{Environment, FormatOptions, format_value};
-use mathcrab_document::{McrabError, write_mcrab_path};
+use mathcrab_document::{
+    McrabError, McdxWarning, worksheet_to_html, worksheet_to_rtf, write_mcrab_path,
+};
 
-use args::{Command, OutputFormat, Subcommand, has_extension};
+use args::{Command, ConvertFormat, ConvertTarget, OutputFormat, Subcommand, has_extension};
 use eval::{
     EvalReport, LoadError, SourceKind, eval_statement_with_display, evaluate_text,
-    evaluate_worksheet, read_mcdx_worksheet, read_mcrab_worksheet, read_text_worksheet,
+    evaluate_worksheet, read_mcdx_worksheet_report, read_mcrab_worksheet, read_text_worksheet,
 };
 use render::{
     render_check_json, render_check_load_error_json, render_check_summary_text,
@@ -124,7 +126,8 @@ fn run_command(command: Command) -> u8 {
             output,
             force,
             format,
-        } => execute_convert(&input, &output, force, format),
+            target,
+        } => execute_convert(&input, &output, force, format, target),
     }
 }
 
@@ -168,8 +171,11 @@ fn execute_worksheet(
     let checked_only = subcommand == Subcommand::Check;
 
     let report = match source {
-        SourceKind::Mcdx => match read_mcdx_worksheet(path) {
-            Ok(worksheet) => evaluate_worksheet(&worksheet),
+        SourceKind::Mcdx => match read_mcdx_worksheet_report(path) {
+            Ok(import) => {
+                emit_mcdx_warnings(&import.warnings);
+                evaluate_worksheet(&import.worksheet)
+            }
             Err(error) => {
                 return report_load_error(&error, command, source, format, checked_only);
             }
@@ -191,13 +197,26 @@ fn execute_worksheet(
     emit_report(&report, command, source, format, checked_only)
 }
 
-fn execute_convert(input: &Path, output: &Path, force: bool, format: OutputFormat) -> u8 {
-    let worksheet = match read_mcdx_worksheet(input) {
-        Ok(worksheet) => worksheet,
+fn execute_convert(
+    input: &Path,
+    output: &Path,
+    force: bool,
+    format: ConvertFormat,
+    target: ConvertTarget,
+) -> u8 {
+    let import = match read_mcdx_worksheet_report(input) {
+        Ok(import) => import,
         Err(error) => {
-            return report_convert_error(error.message(), load_error_code(&error), format);
+            return report_convert_error(
+                error.message(),
+                load_error_code(&error),
+                format,
+                target,
+            );
         }
     };
+    emit_mcdx_warnings(&import.warnings);
+    let worksheet = &import.worksheet;
 
     if !force {
         match std::fs::symlink_metadata(output) {
@@ -206,35 +225,54 @@ fn execute_convert(input: &Path, output: &Path, force: bool, format: OutputForma
                     "cannot write {}: output file already exists (use --force to overwrite)",
                     output.display()
                 );
-                return report_convert_error(&message, EXIT_IO, format);
+                return report_convert_error(&message, EXIT_IO, format, target);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 let message = format!("cannot write {}: {error}", output.display());
-                return report_convert_error(&message, EXIT_IO, format);
+                return report_convert_error(&message, EXIT_IO, format, target);
             }
         }
     }
 
-    if let Err(error) = write_mcrab_path(output, &worksheet) {
-        let load_error = match error {
-            McrabError::Io(io) => LoadError::Io(format!("cannot write {}: {io}", output.display())),
-            other => LoadError::Format(format!("cannot write {}: {other}", output.display())),
-        };
-        return report_convert_error(load_error.message(), load_error_code(&load_error), format);
+    let write_result = match target {
+        ConvertTarget::Mcrab => write_mcrab_path(output, worksheet).map_err(|error| {
+            let load_error = match error {
+                McrabError::Io(io) => {
+                    LoadError::Io(format!("cannot write {}: {io}", output.display()))
+                }
+                other => {
+                    LoadError::Format(format!("cannot write {}: {other}", output.display()))
+                }
+            };
+            (load_error.message().to_string(), load_error_code(&load_error))
+        }),
+        ConvertTarget::Html => {
+            write_export_atomic(output, worksheet_to_html(worksheet).as_bytes())
+        }
+        ConvertTarget::Rtf => {
+            write_export_atomic(output, worksheet_to_rtf(worksheet).as_bytes())
+        }
+    };
+    if let Err((message, code)) = write_result {
+        return report_convert_error(&message, code, format, target);
     }
 
     let regions = worksheet.regions().len();
     let text = match format {
-        OutputFormat::Text => render_convert_success_text(input, output, regions),
-        OutputFormat::Json => format!(
+        ConvertFormat::Json => format!(
             "{}\n",
             render_convert_success_json(
                 &input.to_string_lossy(),
                 &output.to_string_lossy(),
-                regions
+                regions,
+                target.as_str(),
+                &import.warnings
             )
         ),
+        ConvertFormat::Text | ConvertFormat::Html | ConvertFormat::Rtf => {
+            render_convert_success_text(input, output, regions)
+        }
     };
     if let Err(error) = write_stdout(&text) {
         return output_error(error);
@@ -242,10 +280,61 @@ fn execute_convert(input: &Path, output: &Path, force: bool, format: OutputForma
     EXIT_OK
 }
 
-fn report_convert_error(message: &str, code: u8, format: OutputFormat) -> u8 {
+fn emit_mcdx_warnings(warnings: &[McdxWarning]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let mut text = String::new();
+    for warning in warnings {
+        text.push_str("warning: ");
+        text.push_str(&warning.to_string());
+        text.push('\n');
+    }
+    let _ = write_stderr(&text);
+}
+
+fn write_export_atomic(output: &Path, bytes: &[u8]) -> Result<(), (String, u8)> {
+    let parent = output.parent().filter(|path| !path.as_os_str().is_empty());
+    let directory = parent.unwrap_or_else(|| Path::new("."));
+    let file_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            (
+                format!("cannot write {}: invalid output path", output.display()),
+                EXIT_IO,
+            )
+        })?;
+    let temp_path = directory.join(format!(
+        ".{file_name}.{}.tmp",
+        std::process::id()
+    ));
+    if let Err(error) = std::fs::write(&temp_path, bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err((
+            format!("cannot write {}: {error}", output.display()),
+            EXIT_IO,
+        ));
+    }
+    if let Err(error) = std::fs::rename(&temp_path, output) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err((
+            format!("cannot write {}: {error}", output.display()),
+            EXIT_IO,
+        ));
+    }
+    Ok(())
+}
+
+fn report_convert_error(
+    message: &str,
+    code: u8,
+    format: ConvertFormat,
+    target: ConvertTarget,
+) -> u8 {
     let _ = write_stderr(&format!("{message}\n"));
-    if format == OutputFormat::Json {
-        let stdout_text = format!("{}\n", render_convert_error_json(message));
+    if format == ConvertFormat::Json {
+        let stdout_text = format!("{}\n", render_convert_error_json(message, target.as_str()));
         if let Err(error) = write_stdout(&stdout_text) {
             return output_error(error);
         }

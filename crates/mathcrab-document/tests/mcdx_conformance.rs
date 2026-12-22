@@ -761,7 +761,6 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
     // Unsupported expression elements
     let expr_elements = [
         "placeholder",
-        "program",
         "sequence",
         "indexer",
         "lambda",
@@ -807,12 +806,6 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         "log",
         "exp",
         "nthRoot",
-        "derivative",
-        "integral",
-        "summation",
-        "product",
-        "transpose",
-        "vectorize",
     ];
     for op in operators {
         let xml = worksheet_xml(&format!(
@@ -868,26 +861,30 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         }
     }
 
-    // Unsupported region-level families
-    for region_elem in ["plot", "chart", "picture", "excel", "solveBlock", "area"] {
-        let xml = worksheet_xml(&format!("<region><{region_elem}/></region>"));
-        match read_mcdx_bytes(&mcdx_with_xml(&xml)).unwrap_err() {
-            McdxError::Unsupported { element } => assert_eq!(element, region_elem),
-            other => panic!("region <{region_elem}>: expected Unsupported, got {other:?}"),
-        }
-    }
-
-    // Atomicity: a valid first region followed by an unsupported second region must fail completely.
+    // Unsupported proprietary controls are reported as structured warnings
+    // instead of aborting the whole worksheet import.
     let mixed = worksheet_xml(
         r#"
         <region top="10" left="10"><math><ml:real>1</ml:real></math></region>
-        <region top="20" left="10"><plot/></region>
+        <region region-id="99" top="20" left="10"><excelComponent/></region>
+        <region region-id="100" top="30" left="10"><chartComponent/></region>
+        <region region-id="101" top="40" left="10"><oleObject/></region>
+        <region region-id="102" top="50" left="10"><math><ml:apply><ml:plus/><ml:ComboBoxControl rows="1" cols="1"/><ml:real>2</ml:real></ml:apply></math></region>
         "#,
     );
-    match read_mcdx_bytes(&mcdx_with_xml(&mixed)).unwrap_err() {
-        McdxError::Unsupported { element } => assert_eq!(element, "plot"),
-        other => panic!("expected Unsupported(plot) on mixed worksheet, got {other:?}"),
-    }
+    let report = mathcrab_document::mcdx::read_mcdx_bytes_with_report(&mcdx_with_xml(&mixed))
+        .expect("proprietary controls should not abort import");
+    assert_eq!(report.worksheet.regions().len(), 1);
+    assert_eq!(
+        report.worksheet.regions()[0].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::Number(1.0)))
+    );
+    assert_eq!(report.warnings.len(), 4);
+    assert!(report.warnings.iter().any(|warning| warning.element == "excelComponent"
+        && warning.region_id.as_deref() == Some("99")));
+    assert!(report.warnings.iter().any(|warning| warning.element == "chartComponent"));
+    assert!(report.warnings.iter().any(|warning| warning.element == "oleObject"));
+    assert!(report.warnings.iter().any(|warning| warning.element == "ComboBoxControl"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,13 +1109,22 @@ fn text_xaml_extracts_nested_inlines_blocks_direct_runs_entities_and_unicode() {
         ws.regions()[0].kind,
         RegionKind::Text("direct run & <entities> α".to_string())
     );
-    assert_eq!(
-        ws.regions()[1].kind,
-        RegionKind::Text(
-            "Bold nested link-text\nSection line\nAfter break\nItem 1\nItem 2\nCell A\nCell B\nUI\nFig\nCafé 日本語 🚀 \"quote\" \\slash"
-                .to_string()
-        )
-    );
+    match &ws.regions()[1].kind {
+        RegionKind::RichText(document) => {
+            assert_eq!(
+                document.plain_text(),
+                "Bold nested link-text\nSection line\nAfter break\nItem 1\nItem 2\nCell A\nCell B\nUI\nFig\nCafé 日本語 🚀 \"quote\" \\slash"
+            );
+            assert!(
+                document
+                    .paragraphs
+                    .iter()
+                    .flat_map(|paragraph| &paragraph.inlines)
+                    .any(|inline| matches!(inline, mathcrab_document::InlineNode::Run { style, text, .. } if style.bold && text.starts_with("Bold")))
+            );
+        }
+        other => panic!("expected rich text region, got {other:?}"),
+    }
     assert_eq!(ws.regions()[2].kind, RegionKind::Text(String::new()));
     assert_eq!(ws.regions()[3].kind, RegionKind::Text(String::new()));
     assert_eq!(ws.regions()[4].kind, RegionKind::Text(String::new()));

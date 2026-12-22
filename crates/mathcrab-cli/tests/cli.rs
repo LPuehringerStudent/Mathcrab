@@ -624,13 +624,13 @@ fn malformed_mcdx_imports_fail_cleanly() {
     let unsupported = temp.write(
         "unsupported.mcdx",
         mcdx_with_regions(
-            r#"<region region-id="0"><math><ml:matrix><ml:real>1</ml:real></ml:matrix></math></region>"#,
+            r#"<region region-id="0"><math><ml:placeholder/></math></region>"#,
         ),
     );
     let out = mathcrab(&["import", utf8_path(&unsupported)]);
     assert_eq!(exit_code(&out), 4);
     assert!(
-        stderr_text(&out).contains("unsupported math element: matrix"),
+        stderr_text(&out).contains("unsupported math element: placeholder"),
         "stderr={}",
         stderr_text(&out)
     );
@@ -1538,12 +1538,12 @@ fn convert_json_and_overwrite_and_write_failures() {
     let unsupported = temp.write(
         "unsupported.mcdx",
         mcdx_with_regions(
-            r#"<region region-id="0"><math><ml:matrix><ml:real>1</ml:real></ml:matrix></math></region>"#,
+            r#"<region region-id="0"><math><ml:placeholder/></math></region>"#,
         ),
     );
     let out = mathcrab(&["convert", utf8_path(&unsupported), new_output_str]);
     assert_eq!(exit_code(&out), 4);
-    assert!(stderr_text(&out).contains("unsupported math element: matrix"));
+    assert!(stderr_text(&out).contains("unsupported math element: placeholder"));
     assert!(!new_output.exists());
 
     let no_parent = temp.path().join("missing-dir").join("out.mcrab");

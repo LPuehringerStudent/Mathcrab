@@ -70,6 +70,7 @@
 //!   export always use the persisted setup.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,7 +97,7 @@ use crate::document_history::{
 use crate::document_io::{
     AUTOSAVE_INTERVAL_MS, RecoverySnapshot, autosave_dir_for_preferences, default_autosave_dir,
     list_recovery_snapshots, remove_recovery_for, remove_recovery_snapshot, save_worksheet_atomic,
-    write_recovery_snapshot,
+    write_bytes_atomic, write_recovery_snapshot,
 };
 use crate::domain::{
     Document, MATH_FONT_SIZE, REGION_PADDING, RESULT_FONT_SIZE, RESULT_GAP, RegionDisplay,
@@ -106,6 +107,7 @@ use crate::domain::{
 use crate::editor::{EditBuffer, Template};
 use crate::export::{
     PageSelection, export_pdf_from_regions_with_setup, export_pdf_to_path_with_setup,
+    worksheet_to_html, worksheet_to_rtf,
 };
 use crate::icons::{Icon, IconRaster, rasterize};
 use crate::layout_map::MathGeometry;
@@ -1023,9 +1025,37 @@ impl MathcrabApp {
         let path = path.as_ref();
         match load_document(path) {
             Ok(document) => {
+                let is_mcdx = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mcdx"));
+                let warnings = document.warnings.clone();
+                let region_count = document.worksheet.regions().len();
                 self.apply_loaded_document(document);
                 self.status_error = None;
-                self.status_notice = None;
+                self.status_notice = if is_mcdx {
+                    let mut notice = format!(
+                        "Imported {} as an unsaved Mathcrab worksheet ({region_count} region(s))",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    );
+                    if !warnings.is_empty() {
+                        let _ = write!(
+                            notice,
+                            " with {} conversion warning(s): {}",
+                            warnings.len(),
+                            warnings[0]
+                        );
+                        if warnings.len() > 1 {
+                            notice.push_str("; …");
+                        }
+                    }
+                    notice.push_str(" — save as .mcrab to keep changes.");
+                    Some(notice)
+                } else {
+                    None
+                };
                 self.preferences.add_recent(path);
                 self.persist_preferences();
                 true
@@ -1040,18 +1070,20 @@ impl MathcrabApp {
 
     /// Handle a path dropped on the window.
     ///
-    /// `.mcrab` files are opened; other extensions produce a clear error and
-    /// leave the current document untouched.
+    /// `.mcrab` and `.mcdx` files are opened; other extensions produce a clear
+    /// error and leave the current document untouched.
     pub fn drop_path(&mut self, path: &Path) {
-        let is_mcrab = path
+        let supported = path
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("mcrab"));
-        if is_mcrab {
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("mcrab") || extension.eq_ignore_ascii_case("mcdx")
+            });
+        if supported {
             self.open_path(path);
         } else {
             self.status_error = Some(format!(
-                "Unsupported dropped file {}: expected a .mcrab worksheet",
+                "Unsupported dropped file {}: expected a .mcrab or .mcdx worksheet",
                 path.display()
             ));
         }
@@ -1072,7 +1104,7 @@ impl MathcrabApp {
     /// fail-closed and reports errors in the status bar.
     pub fn open_with_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Mathcrab worksheet", &["mcrab"])
+            .add_filter("Mathcrab or Mathcad worksheets", &["mcrab", "mcdx"])
             .pick_file()
         {
             self.open_path(path);
@@ -1204,6 +1236,120 @@ impl MathcrabApp {
             selection,
             &self.preferences.page_setup,
         )
+    }
+
+    /// Export the live worksheet to a self-contained HTML document at `path`.
+    pub fn export_html_to_path(&mut self, path: impl AsRef<Path>) -> bool {
+        let path = path.as_ref();
+        self.flush_editor_journal();
+        let materialized = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
+        let html = worksheet_to_html(&materialized);
+        match write_bytes_atomic(path, html.as_bytes()) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Exported HTML to {}",
+                    path.display()
+                ));
+                true
+            }
+            Err(error) => {
+                self.status_notice = None;
+                self.status_error = Some(format!(
+                    "Failed to export HTML to {}: {error}",
+                    path.display()
+                ));
+                false
+            }
+        }
+    }
+
+    /// Export the live worksheet to an RTF document at `path`.
+    pub fn export_rtf_to_path(&mut self, path: impl AsRef<Path>) -> bool {
+        let path = path.as_ref();
+        self.flush_editor_journal();
+        let materialized = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
+        let rtf = worksheet_to_rtf(&materialized);
+        match write_bytes_atomic(path, rtf.as_bytes()) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Exported RTF to {}",
+                    path.display()
+                ));
+                true
+            }
+            Err(error) => {
+                self.status_notice = None;
+                self.status_error = Some(format!(
+                    "Failed to export RTF to {}: {error}",
+                    path.display()
+                ));
+                false
+            }
+        }
+    }
+
+    fn default_export_file_name_for(&self, extension: &str) -> String {
+        let display = self.document.display_name();
+        let stem = Path::new(&display)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("worksheet");
+        format!("{stem}.{extension}")
+    }
+
+    /// Show the native save dialog (or injected path override) and export HTML.
+    pub fn export_html_with_dialog(&mut self) -> bool {
+        let path = if let Some(path) = self.export_path_override.clone() {
+            path
+        } else {
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter("HTML document", &["html", "htm"])
+                .set_file_name(self.default_export_file_name_for("html"));
+            if let Some(parent) = self.document.path.as_ref().and_then(|path| path.parent()) {
+                dialog = dialog.set_directory(parent);
+            }
+            let Some(path) = dialog.save_file() else {
+                return false;
+            };
+            path
+        };
+        let path = if path.extension().is_none() {
+            let mut with_extension = path;
+            with_extension.set_extension("html");
+            with_extension
+        } else {
+            path
+        };
+        self.export_html_to_path(path)
+    }
+
+    /// Show the native save dialog (or injected path override) and export RTF.
+    pub fn export_rtf_with_dialog(&mut self) -> bool {
+        let path = if let Some(path) = self.export_path_override.clone() {
+            path
+        } else {
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter("Rich Text Format", &["rtf"])
+                .set_file_name(self.default_export_file_name_for("rtf"));
+            if let Some(parent) = self.document.path.as_ref().and_then(|path| path.parent()) {
+                dialog = dialog.set_directory(parent);
+            }
+            let Some(path) = dialog.save_file() else {
+                return false;
+            };
+            path
+        };
+        let path = if path.extension().is_none() {
+            let mut with_extension = path;
+            with_extension.set_extension("rtf");
+            with_extension
+        } else {
+            path
+        };
+        self.export_rtf_to_path(path)
     }
 
     fn default_export_file_name(&self) -> String {
@@ -2825,7 +2971,7 @@ impl MathcrabApp {
                     if ui
                         .add(icon_button(Icon::FileOpen, "Open…"))
                         .on_hover_text(
-                            "Open a .mcrab worksheet (Ctrl/Cmd+O); files can also be dropped on the window",
+                            "Open a .mcrab or .mcdx worksheet (Ctrl/Cmd+O); files can also be dropped on the window",
                         )
                         .clicked()
                     {
@@ -2886,6 +3032,22 @@ impl MathcrabApp {
                         .clicked()
                     {
                         ribbon_actions.push(RibbonAction::ExportPdfCurrent);
+                        ui.close();
+                    }
+                    if ui
+                        .add(icon_button(Icon::ExportPdf, "Export HTML…"))
+                        .on_hover_text("Export all pages to a self-contained HTML document")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::ExportHtml);
+                        ui.close();
+                    }
+                    if ui
+                        .add(icon_button(Icon::ExportPdf, "Export RTF…"))
+                        .on_hover_text("Export the worksheet to a Rich Text Format document")
+                        .clicked()
+                    {
+                        ribbon_actions.push(RibbonAction::ExportRtf);
                         ui.close();
                     }
                     if ui
@@ -3659,6 +3821,12 @@ impl MathcrabApp {
             }
             RibbonAction::ExportPdfCurrent => {
                 self.export_current_page_with_dialog();
+            }
+            RibbonAction::ExportHtml => {
+                self.export_html_with_dialog();
+            }
+            RibbonAction::ExportRtf => {
+                self.export_rtf_with_dialog();
             }
             RibbonAction::PrintPdf => {
                 self.print_or_open_pdf(PageSelection::AllPages);
