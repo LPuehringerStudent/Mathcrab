@@ -1782,6 +1782,8 @@ fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
         font_size: 12.0,
         style: TextStyle::NORMAL,
         metrics: Metrics::ZERO,
+        muted: false,
+        rotation_deg: 0.0,
         source: Some(0..0),
     });
     assert!(layout_to_draw_ops(&empty_text, Point::default()).is_empty());
@@ -1795,6 +1797,8 @@ fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
             bold: true,
         },
         metrics: Metrics::new(Width(8.4), Height(14.0), Baseline(11.2)),
+        muted: false,
+        rotation_deg: 0.0,
         source: Some(3..5),
     });
     let ops = layout_to_draw_ops(&styled_text, Point { x: 2.0, y: 4.0 });
@@ -1808,6 +1812,8 @@ fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
             font_size: 14.0,
             italic: true,
             bold: true,
+            muted: false,
+            rotation_deg: 0.0,
             source: Some(3..5),
         }
     );
@@ -1866,6 +1872,8 @@ fn render_bridge_malformed_non_finite_boxes_never_panic_and_emit_finite_ops() {
         font_size: f32::NAN,
         style: TextStyle::NORMAL,
         metrics: nan_metrics,
+        muted: false,
+        rotation_deg: 0.0,
         source: None,
     });
     let boxes = vec![
