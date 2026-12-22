@@ -1621,3 +1621,86 @@ fn ribbon_tabs_follow_prime12_order_and_fit_1280px() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn font_picker_lists_real_fonts_searches_and_restyles_the_selection() {
+    let dir = temp_dir("font-picker");
+    let mut harness = build_harness(app_with_paths(&dir));
+    harness.get_by_label("Text box").click();
+    harness.run();
+    click_canvas_at(&mut harness, egui::pos2(360.0, 480.0));
+    let id = harness
+        .state()
+        .editing_region()
+        .expect("editing a text box");
+    harness.event(egui::Event::Text("Hello".into()));
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.get_by_label("Text Formatting").click();
+    harness.run();
+
+    let picker = |harness: &Harness<'static, MathcrabApp>| {
+        harness
+            .get_all_by_role(egui::accesskit::Role::ComboBox)
+            .find(|node| node.value().as_deref() == Some("Liberation Sans"))
+            .expect("font picker")
+            .rect()
+            .center()
+    };
+    let pos = picker(&harness);
+    click_canvas_at(&mut harness, pos);
+    // Typing goes to the search field, not to the worksheet behind it.
+    harness.event(egui::Event::Text("liberation ser".into()));
+    harness.run();
+    assert!(harness.query_by_label("Liberation Sans").is_none());
+    harness.get_by_label("Liberation Serif").click();
+    harness.run();
+
+    let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, id) else {
+        panic!("rich text display");
+    };
+    let InlineNode::Run { text, style } = &document.paragraphs[0].inlines[0] else {
+        panic!("run expected");
+    };
+    assert_eq!(text, "Hello");
+    assert_eq!(style.font_family.as_deref(), Some("Liberation Serif"));
+    assert!(
+        harness.query_by_label("Search fonts").is_none(),
+        "list closes"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_font_that_is_not_installed_keeps_its_name() {
+    let missing = "Mathcrab Missing Font";
+    let mut worksheet = Worksheet::new("Missing font");
+    let mut document = RichTextDocument::from_plain_text("still readable");
+    let InlineNode::Run { style, .. } = &mut document.paragraphs[0].inlines[0] else {
+        panic!("run expected");
+    };
+    style.font_family = Some(missing.to_string());
+    worksheet.add(
+        Position { x: 72.0, y: 72.0 },
+        mathcrab_document::RegionKind::RichText(document),
+    );
+    let dir = temp_dir("missing-font");
+    let path = dir.join("missing.mcrab");
+    fs::write(&path, to_mcrab_string(&worksheet).unwrap()).unwrap();
+
+    let harness = build_harness(MathcrabApp::with_paths(
+        StartupOptions {
+            open: Some(path.clone()),
+        },
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    ));
+    assert!(harness.state().status_error().is_none());
+    let saved = to_mcrab_string(&harness.state().document().worksheet).unwrap();
+    assert!(saved.contains(missing));
+    let pdf = export_worksheet_pdf(&worksheet, PageSelection::AllPages).unwrap();
+    assert!(String::from_utf8_lossy(&pdf).contains("LiberationSans"));
+    let _ = fs::remove_dir_all(&dir);
+}
