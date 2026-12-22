@@ -12,10 +12,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in math regions, with Mathcad-style keyboard shortcuts (`:` define, `=` evaluate, `/`
   stacked fraction, `^` superscript power, `\` square root, `Ctrl+\` nth root, `Ctrl+G`
   Latin-to-Greek toggle, `Ctrl+M` matrix, `Space` structural selection expansion).
-- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Document`) with Operators, Greek
-  Symbols, and Engineering Units palettes plus live number formatting controls (General,
-  Decimal, Scientific, Engineering with multiples-of-3 exponents, precision, derived SI
-  unit simplification, and Unicode superscript exponents).
+- Tabbed Mathcad-style Ribbon (`Math`, `Matrices/Tables`, `Math Formatting`,
+  `Text Formatting`, `Plots`, `Document`, `Calculation`) with Operators, Greek
+  Symbols, and Engineering Units palettes plus live number formatting controls
+  (General, Decimal, Scientific, Engineering with multiples-of-3 exponents,
+  precision, derived SI unit simplification, and Unicode superscript exponents).
+- `Matrices/Tables` and `Math Formatting` Ribbon tabs with a visual `M × N` matrix
+  picker, matrix row/column editing, matrix/vector operators, per-region result
+  formatting overrides (number style, fractions/mixed numbers/percent, radix,
+  complex/polar display, thresholds, matrix display options and identifier label
+  styling), plus expanded 2D structural editing for calculus, programming blocks,
+  symbolic `→` evaluation and live 2D matrix/vector result layouts.
+- Rich-text authoring workflow: the two-row `Text Formatting` Ribbon tab (font
+  family/size, Bold/Italic/Underline/Strikethrough/Subscript/Superscript, font and
+  highlight color pickers, Left/Center/Right/Justify alignment, Bullet/Numbered
+  lists, indent +/-, Normal/Title/Heading 1-3 presets and Clear Formatting),
+  multi-style run editing with proportional glyph metrics, `Ctrl+B`/`Ctrl+I`/`Ctrl+U`
+  shortcuts, hyperlinks (`Ctrl+K`) with a validation dialog, inline live evaluated
+  embedded math (`Ctrl+Shift+M`) editable on the paragraph baseline, Find & Replace
+  (`Ctrl+F`/`Ctrl+H`) across text regions, rich-text runs, embedded math and math
+  identifiers/strings with match highlighting and undoable Replace All, and vector
+  PDF export of styled rich text, lists, links and inline embedded math.
+- 2D Contour plots (`mathcrab-plot/src/contour.rs`): `z = f(x, y)` or `M×N` matrix grids, marching-squares isolines, filled color bands, automatic/custom levels, value labels, and color bar legend, with `Plots` Ribbon toggles (`Fill`, `Labels`, `Colorbar`) and `Ctrl+5`.
+- Interactive 3D surface/mesh/scatter plots (`mathcrab-plot/src/plot3d.rs`): `f(x, y)` surfaces, parametric surfaces/curves, `CreateMesh`/`CreateSpace` results, matrix heightfields, `M×3` scatter data, orthographic/perspective projection, yaw/pitch/zoom orbit (mouse drag) and scroll zoom, depth-sorted shaded/wireframe quads, 3D axes/ticks, colormap/colorbar controls, and `Ctrl+3`.
+- `CreateMesh` and `CreateSpace` built-ins for 3D plot data, plus vector PDF export of contour/3D polygons and `.mcrab` persistence (v0 backward compatible) for contour/3D options and camera state.
+- Document and Calculation Ribbon workflows: multi-document tabs
+  (`Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`), headers and footers in the canvas and PDF export,
+  Page and Draft views with page-boundary scratch gutter, collapsible areas, region
+  align/separate arrangement, input tables, images, page breaks and solve blocks,
+  calculation settings (`ORIGIN`, `TOL`, `CTOL`, random seed, unit systems,
+  auto-calculation), and first/previous/next/last error tracing.
 - Derived SI unit simplification (e.g. `m·kg·s^-2` → `N`) and inline display-unit
   conversion slot after `=` in evaluation regions.
 - Centered worksheet page canvas with Mathcad-style upright blue unit styling and
@@ -39,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TOL` convergence control.
 - Focused Mathcad-source regression suites and an audit report in
   [`docs/mathcad-source-audit.md`](docs/mathcad-source-audit.md).
+- Standard-library part 2 function families: descriptive statistics and
+  combinatorics, probability distributions with `rnd`/`Seed`, interpolation,
+  regression and smoothing, Fourier transforms, windows, and signal analysis,
+  with Functions-browser metadata and Mathcad Prime 12 descriptor layouts.
 
 ### Changed
 - Numeric comparisons now follow Mathcad's default `5e-13` fuzzy equality and
@@ -59,6 +89,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- Standard-library part 2 parity details: spline, `regress`, B-spline and `loess`
+  descriptor formats and `interp` decoding; `medsmooth` end contraction, odd-window
+  validation, and rectangular clipping; `fftshift` even-length shift; `stderr`
+  dimension retention; complex `skew`/`kurt`; vectorized `cnorm`/`rnd`; and
+  combination/permutation domain checks.
 - Proportional font metrics for text regions, eliminating caret drift.
 - Complex multiply/divide/square-root no longer overflow or underflow at
   extreme finite magnitudes; infallible `Dimension` operators no longer panic.
@@ -68,6 +103,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (including `℃`/`℉`) and round-trips those names.
 - Renderer no longer displays `-0` for negative zero AST literals and
   parenthesizes logical-`Not` power bases.
+- Document/Calculation UX details: Draft View renders pages continuously without
+  inter-page gaps, PDF headers/footers stay inside page margins, toggling Auto
+  Calculation preserves current results, disabled area children remain visible
+  (dimmed), area children can be edited/saved, image resize preserves aspect ratio
+  on vertical drags, and header/footer paths handle both POSIX and Windows paths.
 
 ## [0.1.0] - 2026-12-21
 

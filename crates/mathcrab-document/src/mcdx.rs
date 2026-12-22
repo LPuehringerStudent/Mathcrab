@@ -287,10 +287,7 @@ impl ImportReport {
         } else if count == 1 {
             format!("1 conversion warning: {}", self.warnings[0])
         } else {
-            format!(
-                "{count} conversion warnings: {}; …",
-                self.warnings[0]
-            )
+            format!("{count} conversion warnings: {}; …", self.warnings[0])
         }
     }
 }
@@ -322,9 +319,7 @@ pub fn read_mcdx_path_with_report(path: impl AsRef<Path>) -> Result<ImportReport
 }
 
 /// Read a `.mcdx` worksheet and its conversion warnings from a seekable reader.
-pub fn read_mcdx_reader_with_report<R: Read + Seek>(
-    reader: R,
-) -> Result<ImportReport, McdxError> {
+pub fn read_mcdx_reader_with_report<R: Read + Seek>(reader: R) -> Result<ImportReport, McdxError> {
     let mut archive = ZipArchive::new(reader).map_err(McdxError::Zip)?;
     let part_name = find_worksheet_part(&archive)?;
     let xml = read_worksheet_xml(&mut archive, &part_name)?;
@@ -357,7 +352,10 @@ pub fn read_mcdx_reader_with_report<R: Read + Seek>(
     import_presentation_settings(&mut worksheet, &mut parts, &mut warnings)?;
     import_header_footer_parts(&mut worksheet, &mut parts, &mut warnings)?;
 
-    Ok(ImportReport { worksheet, warnings })
+    Ok(ImportReport {
+        worksheet,
+        warnings,
+    })
 }
 
 /// Alias for [`read_mcdx_path_with_report`] emphasizing report-based import.
@@ -463,21 +461,14 @@ impl<'a, R: Read + Seek> McdxParts<'a, R> {
         read_bounded_entry(self.archive, &actual, limit, &normalized)
     }
 
-    fn read_text_part(
-        &mut self,
-        part: &str,
-        limit: u64,
-    ) -> Result<Option<String>, McdxError> {
+    fn read_text_part(&mut self, part: &str, limit: u64) -> Result<Option<String>, McdxError> {
         let Some(bytes) = self.read_part(part, limit)? else {
             return Ok(None);
         };
         decode_utf8_xml(bytes, part).map(Some)
     }
 
-    fn relationships_for(
-        &mut self,
-        part: &str,
-    ) -> Result<HashMap<String, String>, McdxError> {
+    fn relationships_for(&mut self, part: &str) -> Result<HashMap<String, String>, McdxError> {
         let key = normalize_part_name(part);
         if let Some(cached) = self.relationships.get(&key) {
             return Ok(cached.clone());
@@ -540,10 +531,7 @@ impl<'a, R: Read + Seek> McdxParts<'a, R> {
     }
 }
 
-fn parse_relationships(
-    bytes: &[u8],
-    label: &str,
-) -> Result<HashMap<String, String>, McdxError> {
+fn parse_relationships(bytes: &[u8], label: &str) -> Result<HashMap<String, String>, McdxError> {
     let text = decode_utf8_xml(bytes.to_vec(), label)?;
     let document = Document::parse(&text).map_err(McdxError::Xml)?;
     let root = document.root_element();
@@ -659,11 +647,10 @@ fn record_source_metadata(worksheet: &mut Worksheet, key: &str, value: JsonValue
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut chunks = bytes.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for chunk in chunks {
         let b0 = u32::from(chunk[0]);
         let b1 = u32::from(chunk[1]);
         let b2 = u32::from(chunk[2]);
@@ -673,7 +660,6 @@ fn base64_encode(bytes: &[u8]) -> String {
         out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
         out.push(TABLE[(triple & 0x3f) as usize] as char);
     }
-    let rem = chunks.remainder();
     match rem.len() {
         1 => {
             let triple = u32::from(rem[0]) << 16;
@@ -812,16 +798,17 @@ fn push_run_into_paragraph(paragraph: &mut Paragraph, text: &str, style: &TextRu
     });
 }
 
-fn parse_xaml_rich_document(root: Node<'_, '_>, label: &str) -> Result<RichTextDocument, McdxError> {
+fn parse_xaml_rich_document(
+    root: Node<'_, '_>,
+    label: &str,
+) -> Result<RichTextDocument, McdxError> {
     let mut collector = XamlCollector::default();
     let mut ctx = XamlContext::default();
-    if local_name(root) == "FlowDocument" {
-        if let Some(alignment) = attr_ci(root, "TextAlignment")
-            .and_then(parse_text_alignment)
-            && alignment != TextAlignment::Left
-        {
-            ctx.alignment = alignment;
-        }
+    if local_name(root) == "FlowDocument"
+        && let Some(alignment) = attr_ci(root, "TextAlignment").and_then(parse_text_alignment)
+        && alignment != TextAlignment::Left
+    {
+        ctx.alignment = alignment;
     }
     if local_name(root) == "Run" {
         parse_xaml_inline_element(root, &mut collector, &ctx, 0, label)?;
@@ -874,7 +861,8 @@ fn parse_xaml_block(
     match local_name(node) {
         "Paragraph" => {
             let mut paragraph_ctx = ctx.clone();
-            if let Some(raw) = attr_ci(node, "TextAlignment").or_else(|| attr_ci(node, "text-align"))
+            if let Some(raw) =
+                attr_ci(node, "TextAlignment").or_else(|| attr_ci(node, "text-align"))
                 && let Some(alignment) = parse_text_alignment(raw)
             {
                 paragraph_ctx.alignment = alignment;
@@ -951,12 +939,13 @@ fn parse_xaml_block(
             };
             let mut list_ctx = ctx.clone();
             list_ctx.list_kind = list_kind;
-            list_ctx.indent_level = list_ctx.indent_level.saturating_add(1).min(MAX_INDENT_LEVEL);
+            list_ctx.indent_level = list_ctx
+                .indent_level
+                .saturating_add(1)
+                .min(MAX_INDENT_LEVEL);
             for child in node.children() {
                 if child.is_element() {
-                    if local_name(child) == "ListItem" {
-                        parse_xaml_block(child, collector, &list_ctx, depth + 1, label)?;
-                    } else if is_xaml_block_element(local_name(child)) {
+                    if local_name(child) == "ListItem" || is_xaml_block_element(local_name(child)) {
                         parse_xaml_block(child, collector, &list_ctx, depth + 1, label)?;
                     } else {
                         let mut inline_ctx = list_ctx.clone();
@@ -1006,9 +995,8 @@ fn parse_xaml_block(
             collector.flush();
             for child in node.children() {
                 if child.is_element() {
-                    if local_name(child) == "TableCell" {
-                        parse_xaml_block(child, collector, ctx, depth + 1, label)?;
-                    } else if is_xaml_block_element(local_name(child)) {
+                    if local_name(child) == "TableCell" || is_xaml_block_element(local_name(child))
+                    {
                         parse_xaml_block(child, collector, ctx, depth + 1, label)?;
                     } else {
                         parse_xaml_inline_element(child, collector, ctx, depth + 1, label)?;
@@ -1235,12 +1223,12 @@ fn push_hyperlink_run(out: &mut Vec<TextRun>, text: &str, style: &TextRunStyle) 
     }
 }
 
-fn push_xaml_linebreak(
-    collector: &mut XamlCollector,
-    style: &TextRunStyle,
-    ctx: &XamlContext,
-) {
-    let ends_with_newline = match collector.current.as_ref().and_then(|paragraph| paragraph.inlines.last()) {
+fn push_xaml_linebreak(collector: &mut XamlCollector, style: &TextRunStyle, ctx: &XamlContext) {
+    let ends_with_newline = match collector
+        .current
+        .as_ref()
+        .and_then(|paragraph| paragraph.inlines.last())
+    {
         Some(InlineNode::Run { text, .. }) => text.ends_with('\n'),
         _ => false,
     };
@@ -1249,13 +1237,19 @@ fn push_xaml_linebreak(
     }
 }
 
-fn push_xaml_text(chunk: &str, collector: &mut XamlCollector, style: &TextRunStyle, ctx: &XamlContext) {
+fn push_xaml_text(
+    chunk: &str,
+    collector: &mut XamlCollector,
+    style: &TextRunStyle,
+    ctx: &XamlContext,
+) {
     if chunk.is_empty() {
         return;
     }
     if chunk.contains(['\n', '\r']) {
         // Pretty-printed XAML indentation is not document content.
-        let trimmed = chunk.trim_matches(|ch: char| ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ');
+        let trimmed =
+            chunk.trim_matches(|ch: char| ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ');
         if trimmed.is_empty() {
             return;
         }
@@ -1348,9 +1342,7 @@ fn apply_xaml_style_attrs(node: Node<'_, '_>, style: &mut TextRunStyle) {
     {
         style.highlight = Some(color);
     }
-    if let Some(raw) = attr_ci(node, "Typography.Variants")
-        .or_else(|| attr_ci(node, "variant"))
-    {
+    if let Some(raw) = attr_ci(node, "Typography.Variants").or_else(|| attr_ci(node, "variant")) {
         match raw.trim().to_ascii_lowercase().as_str() {
             "subscript" => style.script = TextScript::Subscript,
             "superscript" => style.script = TextScript::Superscript,
@@ -1466,21 +1458,25 @@ fn insert_embedded_math(
         if let Some(paragraph) = document.paragraphs.last_mut()
             && paragraph.inlines.len() < MAX_RICH_TEXT_INLINES_PER_PARAGRAPH
         {
-            paragraph.inlines.push(InlineNode::EmbeddedMath { id, statement });
+            paragraph
+                .inlines
+                .push(InlineNode::EmbeddedMath { id, statement });
         }
         return;
     };
     let mut remaining = offset;
     let paragraph_count = document.paragraphs.len();
-    for paragraph_index in 0..paragraph_count {
-        let paragraph_len = document.paragraphs[paragraph_index]
-            .plain_text()
-            .chars()
-            .count();
+    let mut target_index = None;
+    for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
+        let paragraph_len = paragraph.plain_text().chars().count();
         if remaining > paragraph_len && paragraph_index + 1 < paragraph_count {
             remaining = remaining.saturating_sub(paragraph_len + 1);
             continue;
         }
+        target_index = Some(paragraph_index);
+        break;
+    }
+    if let Some(paragraph_index) = target_index {
         insert_embedded_math_in_paragraph(
             &mut document.paragraphs[paragraph_index],
             remaining,
@@ -1492,7 +1488,9 @@ fn insert_embedded_math(
     if let Some(paragraph) = document.paragraphs.last_mut()
         && paragraph.inlines.len() < MAX_RICH_TEXT_INLINES_PER_PARAGRAPH
     {
-        paragraph.inlines.push(InlineNode::EmbeddedMath { id, statement });
+        paragraph
+            .inlines
+            .push(InlineNode::EmbeddedMath { id, statement });
     }
 }
 
@@ -1554,7 +1552,7 @@ fn insert_embedded_math_in_paragraph(
             }
         }
     }
-    let index = insert_at.unwrap_or_else(|| paragraph.inlines.len());
+    let index = insert_at.unwrap_or(paragraph.inlines.len());
     paragraph
         .inlines
         .insert(index, InlineNode::EmbeddedMath { id, statement });
@@ -1673,7 +1671,10 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
                     });
                 }
                 let param_name = parse_id(param)?;
-                if params.iter().any(|existing: &String| existing == &param_name) {
+                if params
+                    .iter()
+                    .any(|existing: &String| existing == &param_name)
+                {
                     return Err(McdxError::Invalid(format!(
                         "duplicate function parameter '{param_name}' in define"
                     )));
@@ -1795,7 +1796,11 @@ fn parse_sym_eval_statement(node: Node<'_, '_>) -> Result<Statement, McdxError> 
 
 fn parse_command_keyword(node: Node<'_, '_>) -> Result<Option<SymbolicKeyword>, McdxError> {
     let children: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
-    if children.is_empty() || children.iter().all(|child| local_name(*child) == "placeholder") {
+    if children.is_empty()
+        || children
+            .iter()
+            .all(|child| local_name(*child) == "placeholder")
+    {
         return Ok(None);
     }
     let first = children[0];
@@ -1993,8 +1998,7 @@ fn parse_mixed(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
             }
         }
     }
-    let (Some(whole), Some(numerator), Some(denominator)) = (whole, numerator, denominator)
-    else {
+    let (Some(whole), Some(numerator), Some(denominator)) = (whole, numerator, denominator) else {
         return Err(McdxError::Invalid(
             "mixed number requires whole, numerator, and denominator".to_string(),
         ));
@@ -2014,9 +2018,7 @@ fn parse_mixed(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
 fn parse_program_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     let steps = parse_program_steps_children(node, depth)?;
     if steps.is_empty() {
-        return Err(McdxError::Invalid(
-            "program has no steps".to_string(),
-        ));
+        return Err(McdxError::Invalid("program has no steps".to_string()));
     }
     Ok(Expr::Program(steps))
 }
@@ -2163,9 +2165,10 @@ fn parse_test_then_pair(
     for child in node.children().filter(Node::is_element) {
         match local_name(child) {
             "test" => {
-                let inner = child.children().find(Node::is_element).ok_or_else(|| {
-                    McdxError::Invalid("if test has no expression".to_string())
-                })?;
+                let inner = child
+                    .children()
+                    .find(Node::is_element)
+                    .ok_or_else(|| McdxError::Invalid("if test has no expression".to_string()))?;
                 test = Some(parse_expr(inner, depth + 1)?);
             }
             "then" => {
@@ -2214,8 +2217,7 @@ fn parse_if_step(node: Node<'_, '_>, depth: usize) -> Result<ProgramStep, McdxEr
                 }
             }
             let test = test.ok_or_else(|| McdxError::Invalid("if has no test".to_string()))?;
-            let then =
-                then.ok_or_else(|| McdxError::Invalid("if has no then".to_string()))?;
+            let then = then.ok_or_else(|| McdxError::Invalid("if has no then".to_string()))?;
             index = 2usize;
             (test, then)
         } else {
@@ -2281,9 +2283,7 @@ fn parse_solver_call(
                 args.push(parse_expr(child, depth + 1)?);
             }
             if !saw_child {
-                return Err(McdxError::Invalid(
-                    "sequence has no arguments".to_string(),
-                ));
+                return Err(McdxError::Invalid("sequence has no arguments".to_string()));
             }
         } else {
             args.push(parse_expr(*operand, depth + 1)?);
@@ -2334,8 +2334,8 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         | "lessOrEqual" | "greaterThan" | "greaterOrEqual" | "and" | "or" => {
             parse_binary_apply(operator, &operands, depth)
         }
-        "neg" | "sqrt" | "absval" | "not" | "factorial" | "percent" | "conjugate"
-        | "transpose" | "determinant" | "vectorize" | "vectorSum" => {
+        "neg" | "sqrt" | "absval" | "not" | "factorial" | "percent" | "conjugate" | "transpose"
+        | "determinant" | "vectorize" | "vectorSum" => {
             parse_unary_apply(operator, &operands, depth)
         }
         "scale" => parse_scale_apply(&operands, depth),
@@ -2352,8 +2352,8 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
             parse_solver_call(operator_node, &operands, depth)
         }
-        "real" | "imag" | "complex" | "str" | "parens" | "range" | "unitedValue"
-        | "sequence" | "apply" | "define" | "eval" | "function" => Err(McdxError::Unsupported {
+        "real" | "imag" | "complex" | "str" | "parens" | "range" | "unitedValue" | "sequence"
+        | "apply" | "define" | "eval" | "function" => Err(McdxError::Unsupported {
             element: operator.to_string(),
         }),
         other => Err(McdxError::Unsupported {
@@ -2451,7 +2451,11 @@ fn parse_unary_apply(
         "determinant" => Expr::determinant(argument),
         "vectorize" => Expr::vectorize(argument),
         "vectorSum" => Expr::vector_sum(argument),
-        _ => return Err(McdxError::Unsupported { element: operator.into() }),
+        _ => {
+            return Err(McdxError::Unsupported {
+                element: operator.into(),
+            });
+        }
     })
 }
 
@@ -2536,7 +2540,9 @@ fn parse_named_binary_apply(
         "polar" => Ok(Expr::polar(lhs, rhs)),
         "elementOf" => Ok(Expr::element_of(lhs, rhs)),
         "xor" => Ok(Expr::xor(lhs, rhs)),
-        _ => Err(McdxError::Unsupported { element: operator.into() }),
+        _ => Err(McdxError::Unsupported {
+            element: operator.into(),
+        }),
     }
 }
 
@@ -2565,9 +2571,7 @@ fn parse_id_apply(
                 args.push(parse_expr(child, depth + 1)?);
             }
             if !saw_child {
-                return Err(McdxError::Invalid(
-                    "sequence has no arguments".to_string(),
-                ));
+                return Err(McdxError::Invalid("sequence has no arguments".to_string()));
             }
         } else {
             args.push(parse_expr(*operand, depth + 1)?);
@@ -2586,10 +2590,7 @@ fn unwrap_apply_index_sequence<'a, 'input>(node: Node<'a, 'input>) -> Node<'a, '
     node
 }
 
-fn find_child_local<'a, 'input>(
-    parent: Node<'a, 'input>,
-    name: &str,
-) -> Option<Node<'a, 'input>> {
+fn find_child_local<'a, 'input>(parent: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
     parent
         .children()
         .filter(Node::is_element)
@@ -2626,14 +2627,10 @@ fn parse_lambda(node: Node<'_, '_>, depth: usize) -> Result<(String, Expr), Mcdx
     Ok((var, body))
 }
 
-fn parse_bound_wrapper(
-    wrapper: Node<'_, '_>,
-    depth: usize,
-) -> Result<Expr, McdxError> {
-    let inner = wrapper
-        .children()
-        .find(Node::is_element)
-        .ok_or_else(|| McdxError::Invalid(format!("<{}> has no expression", local_name(wrapper))))?;
+fn parse_bound_wrapper(wrapper: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    let inner = wrapper.children().find(Node::is_element).ok_or_else(|| {
+        McdxError::Invalid(format!("<{}> has no expression", local_name(wrapper)))
+    })?;
     parse_expr(inner, depth + 1)
 }
 
@@ -2648,15 +2645,11 @@ fn parse_derivative_op(
         .ok_or_else(|| McdxError::Invalid(format!("{operator} requires a lambda operand")))?;
     let (var, body) = parse_lambda(*lambda, depth)?;
     let mut order = None;
-    if let Some(degree) = operands
-        .iter()
-        .find(|node| local_name(**node) == "degree")
+    if let Some(degree) = operands.iter().find(|node| local_name(**node) == "degree")
+        && let Some(inner) = degree.children().find(Node::is_element)
+        && local_name(inner) != "placeholder"
     {
-        if let Some(inner) = degree.children().find(Node::is_element)
-            && local_name(inner) != "placeholder"
-        {
-            order = Some(Box::new(parse_expr(inner, depth + 1)?));
-        }
+        order = Some(Box::new(parse_expr(inner, depth + 1)?));
     }
     if operator == "partDerivative" {
         Ok(Expr::PartialDerivative {
@@ -2873,10 +2866,7 @@ fn parse_limit_op(
     })
 }
 
-fn gradient_vars_from_node(
-    node: Node<'_, '_>,
-    depth: usize,
-) -> Result<Vec<String>, McdxError> {
+fn gradient_vars_from_node(node: Node<'_, '_>, depth: usize) -> Result<Vec<String>, McdxError> {
     let node = unwrap_parens(node)?;
     match local_name(node) {
         "id" => Ok(vec![parse_id(node)?]),
@@ -2913,8 +2903,10 @@ fn collect_identifiers_from_expr(expr: &Expr) -> Vec<String> {
     fn walk(expr: &Expr, out: &mut Vec<String>) {
         match expr {
             Expr::Ident(name) => {
-                if !matches!(name.as_str(), "pi" | "π" | "e" | "i" | "j" | "∞" | "infinity")
-                    && !out.iter().any(|existing| existing == name)
+                if !matches!(
+                    name.as_str(),
+                    "pi" | "π" | "e" | "i" | "j" | "∞" | "infinity"
+                ) && !out.iter().any(|existing| existing == name)
                 {
                     out.push(name.clone());
                 }
@@ -3033,10 +3025,7 @@ fn parse_range(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         )));
     }
     if local_name(children[0]) == "sequence" {
-        let seq: Vec<Node<'_, '_>> = children[0]
-            .children()
-            .filter(Node::is_element)
-            .collect();
+        let seq: Vec<Node<'_, '_>> = children[0].children().filter(Node::is_element).collect();
         if seq.len() != 2 {
             return Err(McdxError::Invalid(format!(
                 "stepped range sequence expects 2 expressions, got {}",
@@ -3104,8 +3093,7 @@ struct ParsedUnitMonomial {
 }
 
 fn parse_unit_monomial(node: Node<'_, '_>) -> Result<ParsedUnitMonomial, McdxError> {
-    let references: Vec<Node<'_, '_>> =
-        node.children().filter(Node::is_element).collect();
+    let references: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
     if references.is_empty() {
         return Err(McdxError::Invalid(
             "unitMonomial has no unitReference".to_string(),
@@ -3456,9 +3444,7 @@ fn parse_radix_real(text: &str, base: &str, kind: &str) -> Result<f64, McdxError
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
     let magnitude = u128::from_str_radix(digits, radix).map_err(|_| {
-        McdxError::Invalid(format!(
-            "invalid <{kind}> value '{text}' for base {base}"
-        ))
+        McdxError::Invalid(format!("invalid <{kind}> value '{text}' for base {base}"))
     })?;
     let value = magnitude as f64;
     Ok(if negative { -value } else { value })
@@ -3562,20 +3548,12 @@ fn import_calculation_settings<R: Read + Seek>(
                 if let Some(value) = attr_local(child, "prn-precision")
                     && let Ok(parsed) = value.trim().parse::<i64>()
                 {
-                    record_source_metadata(
-                        worksheet,
-                        "prn_precision",
-                        JsonValue::from(parsed),
-                    );
+                    record_source_metadata(worksheet, "prn_precision", JsonValue::from(parsed));
                 }
                 if let Some(value) = attr_local(child, "prn-col-width")
                     && let Ok(parsed) = value.trim().parse::<i64>()
                 {
-                    record_source_metadata(
-                        worksheet,
-                        "prn_col_width",
-                        JsonValue::from(parsed),
-                    );
+                    record_source_metadata(worksheet, "prn_col_width", JsonValue::from(parsed));
                 }
             }
             "calculationBehavior" => {
@@ -3654,9 +3632,7 @@ fn import_calculation_settings<R: Read + Seek>(
                             let unit_name = attr_local(unit, "unit-name").unwrap_or("");
                             let quantity = attr_local(unit, "quantity-name").unwrap_or("");
                             if !unit_name.is_empty() || !quantity.is_empty() {
-                                target.push(JsonValue::String(format!(
-                                    "{quantity}:{unit_name}"
-                                )));
+                                target.push(JsonValue::String(format!("{quantity}:{unit_name}")));
                             }
                         }
                     }
@@ -3701,11 +3677,7 @@ fn import_calculation_settings<R: Read + Seek>(
                         }
                         _ => {}
                     }
-                    record_source_metadata(
-                        worksheet,
-                        "unit_system",
-                        JsonValue::String(name),
-                    );
+                    record_source_metadata(worksheet, "unit_system", JsonValue::String(name));
                 }
             }
             _ => {}
@@ -3812,7 +3784,8 @@ fn import_presentation_settings<R: Read + Seek>(
                         crate::mcrab::MAX_TOTAL_PAGES_OFFSET,
                     );
                 }
-                if let Some(value) = parse_bool_attr(child, "is-first-page-header-footer-different") {
+                if let Some(value) = parse_bool_attr(child, "is-first-page-header-footer-different")
+                {
                     worksheet.header_footer.different_first_page = value;
                 }
 
@@ -3858,7 +3831,7 @@ fn paper_dimensions(paper: &str) -> (f64, f64) {
         "A5" => (419.53, 595.28),
         "Legal" => (612.0, 1008.0),
         "Ledger" => (792.0, 1224.0),
-        "Letter" | _ => (612.0, 792.0),
+        _ => (612.0, 792.0),
     }
 }
 
@@ -4102,13 +4075,7 @@ fn import_header_footer_parts<R: Read + Seek>(
         let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
         let root = doc.root_element();
         if local_name(root) == "header" {
-            let items = parse_header_footer_root(
-                root,
-                HEADER_PART,
-                parts,
-                warnings,
-                None,
-            )?;
+            let items = parse_header_footer_root(root, HEADER_PART, parts, warnings, None)?;
             worksheet.header_footer.header = items;
         }
     }
@@ -4116,13 +4083,7 @@ fn import_header_footer_parts<R: Read + Seek>(
         let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
         let root = doc.root_element();
         if local_name(root) == "footer" {
-            let items = parse_header_footer_root(
-                root,
-                FOOTER_PART,
-                parts,
-                warnings,
-                None,
-            )?;
+            let items = parse_header_footer_root(root, FOOTER_PART, parts, warnings, None)?;
             worksheet.header_footer.footer = items;
         }
     }
@@ -4134,24 +4095,14 @@ fn import_header_footer_parts<R: Read + Seek>(
             for child in root.children().filter(Node::is_element) {
                 match local_name(child) {
                     "header" => {
-                        let items = parse_header_footer_root(
-                            child,
-                            HEADERS_PART,
-                            parts,
-                            warnings,
-                            None,
-                        )?;
+                        let items =
+                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, None)?;
                         worksheet.header_footer.header = items;
                     }
                     "first-page-header" => {
                         has_first_page = true;
-                        let items = parse_header_footer_root(
-                            child,
-                            HEADERS_PART,
-                            parts,
-                            warnings,
-                            None,
-                        )?;
+                        let items =
+                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, None)?;
                         worksheet.header_footer.first_page_header = items;
                     }
                     _ => {}
@@ -4170,24 +4121,14 @@ fn import_header_footer_parts<R: Read + Seek>(
             for child in root.children().filter(Node::is_element) {
                 match local_name(child) {
                     "footer" => {
-                        let items = parse_header_footer_root(
-                            child,
-                            FOOTERS_PART,
-                            parts,
-                            warnings,
-                            None,
-                        )?;
+                        let items =
+                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, None)?;
                         worksheet.header_footer.footer = items;
                     }
                     "first-page-footer" => {
                         has_first_page = true;
-                        let items = parse_header_footer_root(
-                            child,
-                            FOOTERS_PART,
-                            parts,
-                            warnings,
-                            None,
-                        )?;
+                        let items =
+                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, None)?;
                         worksheet.header_footer.first_page_footer = items;
                     }
                     _ => {}
@@ -4209,9 +4150,10 @@ fn parse_header_footer_root<R: Read + Seek>(
     _region_id: Option<&str>,
 ) -> Result<Vec<HeaderFooterItem>, McdxError> {
     let mut items = Vec::new();
-    let Some(regions) = root.children().find(|child| {
-        child.is_element() && local_name(*child) == "regions"
-    }) else {
+    let Some(regions) = root
+        .children()
+        .find(|child| child.is_element() && local_name(*child) == "regions")
+    else {
         return Ok(items);
     };
     for region in regions.children().filter(Node::is_element) {
@@ -4227,12 +4169,7 @@ fn parse_header_footer_root<R: Read + Seek>(
                         match local_name(child) {
                             "text" => {
                                 let doc = parse_text_document_from_node(
-                                    child,
-                                    part,
-                                    parts,
-                                    warnings,
-                                    region_id,
-                                    0,
+                                    child, part, parts, warnings, region_id, 0,
                                 )?;
                                 let text = doc.plain_text();
                                 if !text.is_empty() {
@@ -4252,12 +4189,7 @@ fn parse_header_footer_root<R: Read + Seek>(
                 }
                 "text" => {
                     let doc = parse_text_document_from_node(
-                        content,
-                        part,
-                        parts,
-                        warnings,
-                        region_id,
-                        0,
+                        content, part, parts, warnings, region_id, 0,
                     )?;
                     let text = doc.plain_text();
                     if !text.is_empty() {
@@ -4266,9 +4198,7 @@ fn parse_header_footer_root<R: Read + Seek>(
                 }
                 "math" => match parse_math_region(content) {
                     Ok((statement, _)) => items.push(HeaderFooterItem::Math(statement)),
-                    Err(McdxError::Unsupported { element })
-                        if is_scriptable_control(&element) =>
-                    {
+                    Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
                         push_warning(
                             warnings,
                             region_id,
@@ -4323,23 +4253,12 @@ fn parse_header_footer_root<R: Read + Seek>(
 // worksheet50 regions
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RegionFlags {
     disable_calc: bool,
     show_border: bool,
     optimize: bool,
     result_format: Option<ResultFormatOverride>,
-}
-
-impl Default for RegionFlags {
-    fn default() -> Self {
-        Self {
-            disable_calc: false,
-            show_border: false,
-            optimize: false,
-            result_format: None,
-        }
-    }
 }
 
 struct ParsedRegion {
@@ -4368,14 +4287,7 @@ fn flatten_regions<R: Read + Seek>(
                 local_name(child)
             )));
         }
-        let items = parse_region_node(
-            child,
-            worksheet,
-            parts,
-            warnings,
-            depth,
-            parent_position,
-        )?;
+        let items = parse_region_node(child, worksheet, parts, warnings, depth, parent_position)?;
         commit_parsed_regions(worksheet, items)?;
     }
     Ok(())
@@ -4453,16 +4365,7 @@ fn parse_region_node<R: Read + Seek>(
         }
         saw_content = true;
         let mut produced = dispatch_region_content(
-            element,
-            child,
-            region,
-            position,
-            size,
-            region_id,
-            worksheet,
-            parts,
-            warnings,
-            depth,
+            element, child, region, position, size, region_id, worksheet, parts, warnings, depth,
         )?;
         items.append(&mut produced);
     }
@@ -4498,7 +4401,9 @@ fn dispatch_region_content<R: Read + Seek>(
     depth: usize,
 ) -> Result<Vec<ParsedRegion>, McdxError> {
     match element {
-        "math" => handle_region_math(child, region, position, size, region_id, worksheet, warnings),
+        "math" => handle_region_math(
+            child, region, position, size, region_id, worksheet, warnings,
+        ),
         "text" => handle_region_text(
             child, region, position, size, region_id, worksheet, parts, warnings, depth,
         ),
@@ -4527,9 +4432,7 @@ fn dispatch_region_content<R: Read + Seek>(
         "reference" => handle_region_reference(
             child, region, position, size, region_id, worksheet, warnings,
         ),
-        "regions" => handle_region_regions(
-            child, position, worksheet, parts, warnings, depth,
-        ),
+        "regions" => handle_region_regions(child, position, worksheet, parts, warnings, depth),
         "excelComponent" | "chartComponent" | "oleObject" => {
             push_warning(
                 warnings,
@@ -4621,15 +4524,7 @@ fn handle_region_text<R: Read + Seek>(
         flags.disable_calc = disable;
     }
     parse_text_content(
-        child,
-        worksheet,
-        parts,
-        warnings,
-        depth,
-        position,
-        size,
-        region_id,
-        &flags,
+        child, worksheet, parts, warnings, depth, position, size, region_id, &flags,
     )
 }
 
@@ -4945,6 +4840,7 @@ fn parse_coordinate(node: Node<'_, '_>, attribute: &str) -> Result<Option<f32>, 
     Ok(Some(points))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_text_content<R: Read + Seek>(
     text_node: Node<'_, '_>,
     worksheet: &mut Worksheet,
@@ -4980,8 +4876,7 @@ fn parse_text_content<R: Read + Seek>(
         .iter()
         .any(|region| direct_math_child(*region).is_some());
     let has_caret_math = nested_regions.iter().any(|region| {
-        direct_math_child(*region).is_some()
-            && attr_local(*region, "text-caret-position").is_some()
+        direct_math_child(*region).is_some() && attr_local(*region, "text-caret-position").is_some()
     });
     let embed_inline = has_inline_math && (!plain || has_caret_math);
 
@@ -4999,17 +4894,13 @@ fn parse_text_content<R: Read + Seek>(
                         })?;
                         insert_embedded_math(&mut document, offset, id, statement);
                     }
-                    Err(McdxError::Unsupported { element })
-                        if is_scriptable_control(&element) =>
-                    {
+                    Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
                         push_warning(
                             warnings,
                             region_id,
                             McdxWarningKind::UnsupportedControl,
                             &element,
-                            format!(
-                                "scriptable control <{element}> in inline math was skipped"
-                            ),
+                            format!("scriptable control <{element}> in inline math was skipped"),
                         );
                     }
                     Err(error) => return Err(error),
@@ -5126,7 +5017,9 @@ fn parse_picture_content<R: Read + Seek>(
         )));
     };
     if bytes.len() > crate::mcrab::MAX_IMAGE_BYTES {
-        return Ok(Err("picture payload exceeds the maximum embedded image size".to_string()));
+        return Ok(Err(
+            "picture payload exceeds the maximum embedded image size".to_string(),
+        ));
     }
     let magic_ok = match format {
         ImageFormat::Png => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
@@ -5174,7 +5067,10 @@ fn image_natural_dimensions(bytes: &[u8], format: ImageFormat) -> (f32, f32) {
         && width > 0
         && height > 0
     {
-        return ((width as f32 * 0.75).max(1.0), (height as f32 * 0.75).max(1.0));
+        return (
+            (width as f32 * 0.75).max(1.0),
+            (height as f32 * 0.75).max(1.0),
+        );
     }
     (100.0, 100.0)
 }
@@ -5249,9 +5145,7 @@ fn parse_spec_table_content(
             Err(error) => return Err(error),
         };
         let Statement::Define { name, expr } = statement else {
-            return Ok(Err(
-                "spec-table column is not a definition".to_string(),
-            ));
+            return Ok(Err("spec-table column is not a definition".to_string()));
         };
         if !mathcrab_core::is_valid_identifier(&name) {
             return Ok(Err(format!(
@@ -5259,9 +5153,7 @@ fn parse_spec_table_content(
             )));
         }
         if names.iter().any(|existing: &String| existing == &name) {
-            return Ok(Err(format!(
-                "duplicate spec-table column name '{name}'"
-            )));
+            return Ok(Err(format!("duplicate spec-table column name '{name}'")));
         }
         let Some(matrix) = find_matrix_expression(&expr) else {
             return Ok(Err(format!(
@@ -5288,9 +5180,12 @@ fn parse_spec_table_content(
         return Ok(Err("spec-table exceeds maximum column count".to_string()));
     }
     let row_count = columns_values.first().map_or(0, Vec::len);
-    if columns_values.iter().any(|values| values.len() != row_count) {
+    if columns_values
+        .iter()
+        .any(|values| values.len() != row_count)
+    {
         return Ok(Err(
-            "spec-table columns have differing row counts".to_string(),
+            "spec-table columns have differing row counts".to_string()
         ));
     }
     if row_count.saturating_mul(names.len()) > crate::mcrab::MAX_TABLE_CELLS {
@@ -5466,19 +5361,17 @@ fn parse_solveblock_content<R: Read + Seek>(
                 Some(parent_position),
             )?;
             for item in parsed.drain(..) {
-                let role = explicit_role.unwrap_or_else(|| {
-                    match &item.region.kind {
-                        RegionKind::Math(Statement::Define { .. }) => SolveBlockRole::Guess,
-                        RegionKind::Math(Statement::Evaluate(Expr::Call { name, .. }))
-                            if matches!(
-                                name.to_ascii_lowercase().as_str(),
-                                "find" | "minimize" | "maximize" | "minerr" | "odesolve"
-                            ) =>
-                        {
-                            SolveBlockRole::Solver
-                        }
-                        _ => SolveBlockRole::Constraint,
+                let role = explicit_role.unwrap_or_else(|| match &item.region.kind {
+                    RegionKind::Math(Statement::Define { .. }) => SolveBlockRole::Guess,
+                    RegionKind::Math(Statement::Evaluate(Expr::Call { name, .. }))
+                        if matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "find" | "minimize" | "maximize" | "minerr" | "odesolve"
+                        ) =>
+                    {
+                        SolveBlockRole::Solver
                     }
+                    _ => SolveBlockRole::Constraint,
                 });
                 children.push(SolveBlockChild {
                     role,
@@ -5511,10 +5404,8 @@ fn parse_plot_dimensions(plot_node: Node<'_, '_>) -> Option<Size> {
             None
         }
     };
-    if let (Some(width), Some(height)) = (
-        convert(plot_node, "width"),
-        convert(plot_node, "height"),
-    ) {
+    if let (Some(width), Some(height)) = (convert(plot_node, "width"), convert(plot_node, "height"))
+    {
         return Some(Size { width, height });
     }
     if let Some(kind_node) = plot_node.children().find(|child| {
@@ -5524,10 +5415,8 @@ fn parse_plot_dimensions(plot_node: Node<'_, '_>) -> Option<Size> {
                 "xyPlot" | "polarPlot" | "contourPlot" | "plot3D"
             )
     }) && let Some(graph_size) = find_child_local(kind_node, "graph-size")
-        && let (Some(width), Some(height)) = (
-            convert(graph_size, "width"),
-            convert(graph_size, "height"),
-        )
+        && let (Some(width), Some(height)) =
+            (convert(graph_size, "width"), convert(graph_size, "height"))
     {
         return Some(Size { width, height });
     }
@@ -5569,8 +5458,7 @@ fn parse_plot_content<R: Read + Seek>(
             "plot region has no xyPlot/polarPlot/contourPlot/plot3D content".to_string(),
         ));
     };
-    let show_axis_expressions =
-        parse_bool_attr(plot_node, "show-axis-expressions").unwrap_or(true);
+    let show_axis_expressions = parse_bool_attr(plot_node, "show-axis-expressions").unwrap_or(true);
     let background_type = attr_local(plot_node, "background-type").unwrap_or("paper");
     let title = parse_plot_title(kind_node, parts, warnings, region_id, depth)?;
     let legend = parse_plot_legend(kind_node);
@@ -5615,16 +5503,18 @@ fn parse_plot_content<R: Read + Seek>(
             )?;
             region.axis_expressions = axis_expressions;
             let styles = parse_plot_trace_styles(kind_node, PlotKind::Xy)?;
-            let x_equations = primary_x.map(|axis| axis.equations.as_slice()).unwrap_or(&[]);
-            let y_equations = primary_y.map(|axis| axis.equations.as_slice()).unwrap_or(&[]);
-            let trace_count = styles
-                .len()
-                .max(x_equations.len())
-                .max(y_equations.len());
+            let x_equations = primary_x
+                .map(|axis| axis.equations.as_slice())
+                .unwrap_or(&[]);
+            let y_equations = primary_y
+                .map(|axis| axis.equations.as_slice())
+                .unwrap_or(&[]);
+            let trace_count = styles.len().max(x_equations.len()).max(y_equations.len());
             for index in 0..trace_count {
-                let style = styles.get(index).cloned().unwrap_or_else(|| {
-                    TraceStyleInfo::default_for(index)
-                });
+                let style = styles
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| TraceStyleInfo::default_for(index));
                 let y_expr = y_equations.get(index).cloned().flatten();
                 let x_source = x_equations.get(index).cloned().flatten();
                 let x_expr = x_source.filter(|source| {
@@ -5650,6 +5540,7 @@ fn parse_plot_content<R: Read + Seek>(
                     y_axis: 0,
                     parameter: None,
                     domain: Default::default(),
+                    data_expr: None,
                 });
             }
             region.plot.gridlines = build_grid_spec(primary_x, primary_y);
@@ -5666,10 +5557,7 @@ fn parse_plot_content<R: Read + Seek>(
             let angular_axes = parse_xy_axes(kind_node, "angularAxis", depth)?;
             let radial_axes = parse_xy_axes(kind_node, "radialAxis", depth)?;
             if !angular_axes.is_empty() {
-                region.plot.x_axes = angular_axes
-                    .iter()
-                    .map(|axis| axis.spec.clone())
-                    .collect();
+                region.plot.x_axes = angular_axes.iter().map(|axis| axis.spec.clone()).collect();
             }
             if !radial_axes.is_empty() {
                 region.plot.y_axes = radial_axes.iter().map(|axis| axis.spec.clone()).collect();
@@ -5701,9 +5589,10 @@ fn parse_plot_content<R: Read + Seek>(
                 .max(r_equations.len())
                 .max(theta_equations.len());
             for index in 0..trace_count {
-                let style = styles.get(index).cloned().unwrap_or_else(|| {
-                    TraceStyleInfo::default_for(index)
-                });
+                let style = styles
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| TraceStyleInfo::default_for(index));
                 let r_expr = r_equations.get(index).cloned().flatten();
                 let theta_source = theta_equations.get(index).cloned().flatten();
                 let theta_expr = theta_source.filter(|source| {
@@ -5729,6 +5618,7 @@ fn parse_plot_content<R: Read + Seek>(
                     y_axis: 0,
                     parameter: None,
                     domain: Default::default(),
+                    data_expr: None,
                 });
             }
             region.plot.gridlines = build_grid_spec(primary_angular, primary_radial);
@@ -5738,7 +5628,12 @@ fn parse_plot_content<R: Read + Seek>(
             Ok(Some(region))
         }
         "contourPlot" | "plot3D" => {
-            let mut region = PlotRegion::xy();
+            let is_contour = local_name(kind_node) == "contourPlot";
+            let mut region = if is_contour {
+                PlotRegion::contour()
+            } else {
+                PlotRegion::plot3d()
+            };
             region.show_axis_expressions = show_axis_expressions;
             region.equal_scale = parse_bool_attr(kind_node, "equal-scale").unwrap_or(false);
             region.plot.title = title.unwrap_or_default();
@@ -5764,7 +5659,14 @@ fn parse_plot_content<R: Read + Seek>(
                 "yAxis",
             )?;
             region.axis_expressions = axis_expressions;
-            let styles = parse_plot_trace_styles(kind_node, PlotKind::Xy)?;
+            let styles = parse_plot_trace_styles(
+                kind_node,
+                if is_contour {
+                    PlotKind::Contour
+                } else {
+                    PlotKind::Plot3D
+                },
+            )?;
             let mut equations = Vec::new();
             if let Some(plot_equations) = find_child_local(kind_node, "plotEquations") {
                 for equation in plot_equations
@@ -5779,7 +5681,7 @@ fn parse_plot_content<R: Read + Seek>(
                     }
                 }
             }
-            if local_name(kind_node) == "contourPlot" {
+            if is_contour {
                 if let Some(equation) = find_child_local(kind_node, "plotEquation")
                     && let Some(math_node) = equation
                         .children()
@@ -5787,19 +5689,39 @@ fn parse_plot_content<R: Read + Seek>(
                 {
                     equations.push(parse_plot_math_source(math_node, depth)?);
                 }
+                if let Some(contour_node) = find_child_local(kind_node, "contour")
+                    && let Some(contour) = region.plot.contour.as_mut()
+                {
+                    if let Some(label_attr) = attr_local(contour_node, "show-lables")
+                        .or_else(|| attr_local(contour_node, "show-labels"))
+                    {
+                        contour.show_labels = label_attr.eq_ignore_ascii_case("true");
+                    }
+                    if let Some(scheme) = attr_local(contour_node, "color-scheme") {
+                        contour.colormap = parse_plot_colormap_name(scheme);
+                    }
+                }
+            } else if let Some(camera) = find_child_local(kind_node, "CameraType") {
+                let camera = element_text(camera);
+                if camera.trim().eq_ignore_ascii_case("orthographic")
+                    && let Some(plot3d) = region.plot.plot3d.as_mut()
+                {
+                    plot3d.projection = mathcrab_plot::Projection::Orthographic;
+                }
             }
             let count = styles.len().max(equations.len());
             for index in 0..count {
-                let style = styles.get(index).cloned().unwrap_or_else(|| {
-                    TraceStyleInfo::default_for(index)
-                });
+                let style = styles
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| TraceStyleInfo::default_for(index));
                 let Some(Some(expression)) = equations.get(index).cloned() else {
                     continue;
                 };
                 region.plot.traces.push(TraceSpec {
                     name: style.name.clone(),
                     x_expr: None,
-                    y_expr: Some(expression),
+                    y_expr: None,
                     r_expr: None,
                     theta_expr: None,
                     style: style.style,
@@ -5812,6 +5734,7 @@ fn parse_plot_content<R: Read + Seek>(
                     y_axis: 0,
                     parameter: None,
                     domain: Default::default(),
+                    data_expr: Some(expression),
                 });
             }
             region.plot.gridlines = build_grid_spec(x_axes.first(), y_axes.first());
@@ -5840,9 +5763,10 @@ fn apply_domain_expression_overrides(
     let Some(axes_node) = find_child_local(plot_kind_node, "axes") else {
         return Ok(());
     };
-    let Some(axis_node) = axes_node.children().find(|child| {
-        child.is_element() && local_name(*child) == axis_name
-    }) else {
+    let Some(axis_node) = axes_node
+        .children()
+        .find(|child| child.is_element() && local_name(*child) == axis_name)
+    else {
         return Ok(());
     };
     let Some(domain_node) = axis_node.children().find(|child| {
@@ -5869,10 +5793,10 @@ fn apply_domain_expression_overrides(
         let Some(value_node) = find_child_local(domain_node, child_name) else {
             continue;
         };
-        if let Some(source) = parse_plot_value_source(value_node, 1)? {
-            if !is_numeric_literal_source(&source) {
-                *target = Some(source);
-            }
+        if let Some(source) = parse_plot_value_source(value_node, 1)?
+            && !is_numeric_literal_source(&source)
+        {
+            *target = Some(source);
         }
     }
     Ok(())
@@ -5925,14 +5849,14 @@ fn parse_xy_axes(
 
 fn parse_plot_axis(node: Node<'_, '_>, depth: usize) -> Result<ParsedPlotAxis, McdxError> {
     let mut spec = AxisSpec::new();
-    if let Some(axis_line) = find_child_local(node, "axisLine") {
-        if let Some(position) = attr_local(axis_line, "position") {
-            if position.trim().eq_ignore_ascii_case("origin") {
-                spec.axis_style = mathcrab_plot::AxisStyle::Crossed;
-            } else {
-                spec.axis_style = mathcrab_plot::AxisStyle::Boxed;
-            }
-        }
+    if let Some(axis_line) = find_child_local(node, "axisLine")
+        && let Some(position) = attr_local(axis_line, "position")
+    {
+        spec.axis_style = if position.trim().eq_ignore_ascii_case("origin") {
+            mathcrab_plot::AxisStyle::Crossed
+        } else {
+            mathcrab_plot::AxisStyle::Boxed
+        };
     }
     if let Some(axis_label) = find_child_local(node, "axisLabel") {
         if let Some(title_node) = find_child_local(axis_label, "title") {
@@ -6005,11 +5929,11 @@ fn parse_plot_axis(node: Node<'_, '_>, depth: usize) -> Result<ParsedPlotAxis, M
     let equations = parse_plot_equations(node, depth)?;
     let mut grid_lines = None;
     let mut grid_color = None;
-    if let Some(axis_grid) = find_child_local(node, "axisGrid") {
-        if let Some(lines) = find_child_local(axis_grid, "gridLines") {
-            grid_lines = parse_bool_attr(lines, "display");
-            grid_color = attr_local(lines, "color").and_then(parse_plot_color);
-        }
+    if let Some(axis_grid) = find_child_local(node, "axisGrid")
+        && let Some(lines) = find_child_local(axis_grid, "gridLines")
+    {
+        grid_lines = parse_bool_attr(lines, "display");
+        grid_color = attr_local(lines, "color").and_then(parse_plot_color);
     }
     let mut markers = Vec::new();
     if let Some(markers_node) = find_child_local(node, "markers") {
@@ -6173,10 +6097,18 @@ fn expr_to_source(expr: &Expr) -> String {
             "vector_sum" if args.len() == 1 => format!("sum{}", wrapped(&args[0])),
             "vectorize" if args.len() == 1 => format!("vectorize{}", wrapped(&args[0])),
             "polar" if args.len() == 2 => {
-                format!("({} ∠ {})", expr_to_source(&args[0]), expr_to_source(&args[1]))
+                format!(
+                    "({} ∠ {})",
+                    expr_to_source(&args[0]),
+                    expr_to_source(&args[1])
+                )
             }
             "cross" if args.len() == 2 => {
-                format!("({} × {})", expr_to_source(&args[0]), expr_to_source(&args[1]))
+                format!(
+                    "({} × {})",
+                    expr_to_source(&args[0]),
+                    expr_to_source(&args[1])
+                )
             }
             "inverse" if args.len() == 1 => format!("{}^-1", wrapped(&args[0])),
             "matrow" | "matcol" | "xor" | "element_of" if args.len() == 2 => {
@@ -6193,7 +6125,11 @@ fn expr_to_source(expr: &Expr) -> String {
                         expr_to_source(&args[1])
                     )
                 } else {
-                    format!("({} {op} {})", expr_to_source(&args[0]), expr_to_source(&args[1]))
+                    format!(
+                        "({} {op} {})",
+                        expr_to_source(&args[0]),
+                        expr_to_source(&args[1])
+                    )
                 }
             }
             _ => format!(
@@ -6337,11 +6273,9 @@ fn expr_to_source(expr: &Expr) -> String {
                 expr_to_source(range)
             ),
         },
-        Expr::Gradient { vars, body } => format!(
-            "grad({}, {})",
-            expr_to_source(body),
-            vars.join(", ")
-        ),
+        Expr::Gradient { vars, body } => {
+            format!("grad({}, {})", expr_to_source(body), vars.join(", "))
+        }
         Expr::Limit {
             var,
             target,
@@ -6388,12 +6322,12 @@ fn parse_plot_title<R: Read + Seek>(
         }
         return Ok(None);
     }
-    if let Some(title_node) = find_child_local(kind_node, "title") {
-        if let Some(text) = plot_title_text(title_node)? {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_string()));
-            }
+    if let Some(title_node) = find_child_local(kind_node, "title")
+        && let Some(text) = plot_title_text(title_node)?
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
         }
     }
     Ok(None)
@@ -6465,9 +6399,10 @@ fn parse_plot_trace_styles(
     let Some(traces_node) = find_child_local(kind_node, "traces") else {
         return Ok(styles);
     };
-    for trace in traces_node.children().filter(|child| {
-        child.is_element() && matches!(local_name(*child), "trace" | "trace3D")
-    }) {
+    for trace in traces_node
+        .children()
+        .filter(|child| child.is_element() && matches!(local_name(*child), "trace" | "trace3D"))
+    {
         let mut info = TraceStyleInfo::default_for(styles.len());
         if let Some(style_node) = find_child_local(trace, "traceStyle") {
             let style_text = element_text(style_node).trim().to_ascii_lowercase();
@@ -6492,10 +6427,11 @@ fn parse_plot_trace_styles(
             };
             if has_symbol {
                 info.symbol = symbol;
-                if let Some(weight) = parse_f64_attr(style_node, "symbol-weight") {
-                    if weight.is_finite() && weight > 0.0 {
-                        info.symbol_size = weight.clamp(0.5, 9.0) * 2.0;
-                    }
+                if let Some(weight) = parse_f64_attr(style_node, "symbol-weight")
+                    && weight.is_finite()
+                    && weight > 0.0
+                {
+                    info.symbol_size = weight.clamp(0.5, 9.0) * 2.0;
                 }
             } else if info.style == TraceStyle::Points {
                 info.symbol = symbol;
@@ -6523,6 +6459,20 @@ fn parse_plot_trace_styles(
         }
     }
     Ok(styles)
+}
+
+fn parse_plot_colormap_name(raw: &str) -> mathcrab_plot::ColorMap {
+    use mathcrab_plot::ColorMap;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "grayscale" | "greyscale" | "gray" | "grey" => ColorMap::Grayscale,
+        "gamma" | "gammacolormap" => ColorMap::Gamma,
+        "topographical" | "topographic" => ColorMap::Topographical,
+        "blue" | "blues" => ColorMap::Blue,
+        "red" => ColorMap::Red,
+        "green" => ColorMap::Green,
+        "none" => ColorMap::None,
+        _ => ColorMap::Rainbow,
+    }
 }
 
 fn parse_plot_color(raw: &str) -> Option<PlotColor> {
@@ -6579,24 +6529,18 @@ fn parse_plot_symbol(raw: &str) -> SymbolKind {
     }
 }
 
-fn build_grid_spec(
-    x_axis: Option<&ParsedPlotAxis>,
-    y_axis: Option<&ParsedPlotAxis>,
-) -> GridSpec {
-    let mut grid = GridSpec::default();
-    grid.x = x_axis
-        .and_then(|axis| axis.grid_lines)
-        .unwrap_or(true);
-    grid.y = y_axis
-        .and_then(|axis| axis.grid_lines)
-        .unwrap_or(true);
-    if let Some(color) = x_axis
+fn build_grid_spec(x_axis: Option<&ParsedPlotAxis>, y_axis: Option<&ParsedPlotAxis>) -> GridSpec {
+    let defaults = GridSpec::default();
+    let color = x_axis
         .and_then(|axis| axis.grid_color)
         .or_else(|| y_axis.and_then(|axis| axis.grid_color))
-    {
-        grid.color = color;
+        .unwrap_or(defaults.color);
+    GridSpec {
+        x: x_axis.and_then(|axis| axis.grid_lines).unwrap_or(true),
+        y: y_axis.and_then(|axis| axis.grid_lines).unwrap_or(true),
+        color,
+        ..defaults
     }
-    grid
 }
 
 fn combine_markers(

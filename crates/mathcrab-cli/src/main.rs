@@ -33,7 +33,7 @@ use std::process::ExitCode;
 
 use mathcrab_core::{Environment, FormatOptions, format_value};
 use mathcrab_document::{
-    McrabError, McdxWarning, worksheet_to_html, worksheet_to_rtf, write_mcrab_path,
+    McdxWarning, McrabError, worksheet_to_html, worksheet_to_rtf, write_mcrab_path,
 };
 
 use args::{Command, ConvertFormat, ConvertTarget, OutputFormat, Subcommand, has_extension};
@@ -207,12 +207,7 @@ fn execute_convert(
     let import = match read_mcdx_worksheet_report(input) {
         Ok(import) => import,
         Err(error) => {
-            return report_convert_error(
-                error.message(),
-                load_error_code(&error),
-                format,
-                target,
-            );
+            return report_convert_error(error.message(), load_error_code(&error), format, target);
         }
     };
     emit_mcdx_warnings(&import.warnings);
@@ -241,18 +236,15 @@ fn execute_convert(
                 McrabError::Io(io) => {
                     LoadError::Io(format!("cannot write {}: {io}", output.display()))
                 }
-                other => {
-                    LoadError::Format(format!("cannot write {}: {other}", output.display()))
-                }
+                other => LoadError::Format(format!("cannot write {}: {other}", output.display())),
             };
-            (load_error.message().to_string(), load_error_code(&load_error))
+            (
+                load_error.message().to_string(),
+                load_error_code(&load_error),
+            )
         }),
-        ConvertTarget::Html => {
-            write_export_atomic(output, worksheet_to_html(worksheet).as_bytes())
-        }
-        ConvertTarget::Rtf => {
-            write_export_atomic(output, worksheet_to_rtf(worksheet).as_bytes())
-        }
+        ConvertTarget::Html => write_export_atomic(output, worksheet_to_html(worksheet).as_bytes()),
+        ConvertTarget::Rtf => write_export_atomic(output, worksheet_to_rtf(worksheet).as_bytes()),
     };
     if let Err((message, code)) = write_result {
         return report_convert_error(&message, code, format, target);
@@ -305,10 +297,7 @@ fn write_export_atomic(output: &Path, bytes: &[u8]) -> Result<(), (String, u8)> 
                 EXIT_IO,
             )
         })?;
-    let temp_path = directory.join(format!(
-        ".{file_name}.{}.tmp",
-        std::process::id()
-    ));
+    let temp_path = directory.join(format!(".{file_name}.{}.tmp", std::process::id()));
     if let Err(error) = std::fs::write(&temp_path, bytes) {
         let _ = std::fs::remove_file(&temp_path);
         return Err((

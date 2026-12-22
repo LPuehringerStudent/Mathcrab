@@ -31,24 +31,28 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
+use krilla::Data as PdfData;
 use krilla::Document as PdfDocument;
+use krilla::action::{Action, LinkAction};
+use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::color::rgb;
 use krilla::embed::{AssociationKind, EmbeddedFile, MimeType};
 use krilla::error::KrillaError;
 use krilla::geom::Transform as PdfTransform;
-use krilla::geom::{PathBuilder, Point as PdfPoint};
+use krilla::geom::{PathBuilder, Point as PdfPoint, Rect as PdfRect};
+use krilla::image::Image as PdfImage;
 use krilla::metadata::{DateTime, Metadata};
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use krilla::text::{Font, TextDirection};
-use mathcrab_document::{Page, Worksheet};
+use mathcrab_document::{HeaderFooterSet, Page, Worksheet};
 use mathcrab_plot::{
     Color as PlotColor, LineStyle as PlotLineStyle, PlotDrawOp, SymbolKind as PlotSymbolKind,
     TextAnchor as PlotTextAnchor, measure_text as measure_plot_text,
 };
-use mathcrab_render::LayoutStyle;
+use mathcrab_render::{LayoutStyle, layout_statement};
 
 pub use mathcrab_document::export::{worksheet_to_html, worksheet_to_rtf};
 
@@ -63,13 +67,18 @@ pub fn export_worksheet_rtf(worksheet: &Worksheet) -> String {
 }
 
 use crate::document_io::write_bytes_atomic;
-use crate::page_setup::PageSetup;
+use crate::page_setup::{Margins, PageSetup};
 
+use crate::document_regions::{DocumentRegionDisplay, DocumentRegionKind};
 use crate::domain::{
-    MATH_FONT_SIZE, REGION_PADDING, RegionDisplay, RegionDisplayKind, TEXT_FONT_SIZE,
-    TEXT_LINE_HEIGHT, evaluate_worksheet, evaluate_worksheet_with_editor, math_lines_for,
+    EvalOutcome, MATH_FONT_SIZE, REGION_PADDING, RegionDisplay, RegionDisplayKind, TEXT_FONT_SIZE,
+    TEXT_LINE_HEIGHT, math_lines_for,
 };
-use crate::render_bridge::{DrawOp, Point, Rect, math_layout_to_draw_ops};
+use crate::render_bridge::{DrawOp, Point, Rect, layout_to_draw_ops, math_layout_to_draw_ops};
+use crate::rich_text_editor::{
+    EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_PAD_Y, EMBEDDED_MATH_RESULT_GAP, RichTextLayoutOptions,
+    RichTextSegmentKind, layout_rich_text, parse_html_color,
+};
 use crate::session::EditorSession;
 use crate::text_layout::TextGeometry;
 
@@ -246,11 +255,258 @@ impl From<io::Error> for ExportError {
     }
 }
 
+/// Minimal TrueType advance-width parser for the bundled Liberation Sans
+/// faces.
+///
+/// The PDF writer exposes glyph outlines and shaping but not public advance
+/// widths, so export layout reads `head`, `hhea`, `hmtx` and `cmap` directly
+/// from the same static TrueType bytes. This keeps PDF rich-text wrapping and
+/// run placement aligned with the actual embedded glyph metrics without adding
+/// a dependency.
+#[derive(Debug, Clone)]
+struct TrueTypeMetrics {
+    data: &'static [u8],
+    units_per_em: f32,
+    hmtx_offset: usize,
+    number_of_hmetrics: u16,
+    cmap: CmapMetrics,
+}
+
+#[derive(Debug, Clone)]
+enum CmapMetrics {
+    /// Format 4 segment mapping (BMP Unicode).
+    Format4 {
+        seg_count: usize,
+        end_codes: usize,
+        start_codes: usize,
+        id_deltas: usize,
+        id_range_offsets: usize,
+    },
+    /// Format 12 grouped mapping (full Unicode).
+    Format12 { groups: Vec<(u32, u32, u32)> },
+    /// Unsupported/empty mapping: every character maps to glyph 0.
+    None,
+}
+
+fn ttf_u16(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes = data.get(offset..offset + 2)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn ttf_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+impl TrueTypeMetrics {
+    fn parse(data: &'static [u8]) -> Option<Self> {
+        let num_tables = ttf_u16(data, 4)? as usize;
+        let mut head = None;
+        let mut hhea = None;
+        let mut hmtx = None;
+        let mut cmap = None;
+        for index in 0..num_tables {
+            let record = 12 + index * 16;
+            let tag = data.get(record..record + 4)?;
+            let offset = ttf_u32(data, record + 8)? as usize;
+            match tag {
+                b"head" => head = Some(offset),
+                b"hhea" => hhea = Some(offset),
+                b"hmtx" => hmtx = Some(offset),
+                b"cmap" => cmap = Some(offset),
+                _ => {}
+            }
+        }
+        let head = head?;
+        let hhea = hhea?;
+        let hmtx_offset = hmtx?;
+        let cmap_offset = cmap?;
+        let units_per_em = f32::from(ttf_u16(data, head + 18)?);
+        let number_of_hmetrics = ttf_u16(data, hhea + 34)?;
+        let cmap_metrics = Self::parse_cmap(data, cmap_offset)?;
+        Some(Self {
+            data,
+            units_per_em: if units_per_em > 0.0 {
+                units_per_em
+            } else {
+                1000.0
+            },
+            hmtx_offset,
+            number_of_hmetrics,
+            cmap: cmap_metrics,
+        })
+    }
+
+    fn parse_cmap(data: &[u8], cmap_offset: usize) -> Option<CmapMetrics> {
+        let num_tables = ttf_u16(data, cmap_offset + 2)? as usize;
+        let mut format4 = None;
+        let mut format12 = None;
+        for index in 0..num_tables {
+            let record = cmap_offset + 4 + index * 8;
+            let platform = ttf_u16(data, record)?;
+            let encoding = ttf_u16(data, record + 2)?;
+            let relative = ttf_u32(data, record + 4)? as usize;
+            let subtable = cmap_offset + relative;
+            let format = ttf_u16(data, subtable)?;
+            let unicode = platform == 0 || (platform == 3 && matches!(encoding, 1 | 10));
+            if !unicode {
+                continue;
+            }
+            if format == 12 {
+                format12 = Some(subtable);
+            } else if format == 4 {
+                format4 = Some(subtable);
+            }
+        }
+        if let Some(subtable) = format12
+            && let Some(metrics) = Self::parse_cmap12(data, subtable)
+        {
+            return Some(metrics);
+        }
+        if let Some(subtable) = format4
+            && let Some(metrics) = Self::parse_cmap4(data, subtable)
+        {
+            return Some(metrics);
+        }
+        Some(CmapMetrics::None)
+    }
+
+    fn parse_cmap4(data: &[u8], subtable: usize) -> Option<CmapMetrics> {
+        let seg_count_x2 = ttf_u16(data, subtable + 6)? as usize;
+        let seg_count = seg_count_x2 / 2;
+        let end_codes = subtable + 14;
+        let start_codes = end_codes + seg_count * 2 + 2;
+        let id_deltas = start_codes + seg_count * 2;
+        let id_range_offsets = id_deltas + seg_count * 2;
+        // Validate table bounds.
+        ttf_u16(data, id_range_offsets + seg_count * 2 - 2)?;
+        Some(CmapMetrics::Format4 {
+            seg_count,
+            end_codes,
+            start_codes,
+            id_deltas,
+            id_range_offsets,
+        })
+    }
+
+    fn parse_cmap12(data: &[u8], subtable: usize) -> Option<CmapMetrics> {
+        let num_groups = ttf_u32(data, subtable + 12)? as usize;
+        if num_groups > 65_536 {
+            return None;
+        }
+        let mut groups = Vec::with_capacity(num_groups);
+        for index in 0..num_groups {
+            let base = subtable + 16 + index * 12;
+            let start = ttf_u32(data, base)?;
+            let end = ttf_u32(data, base + 4)?;
+            let start_glyph = ttf_u32(data, base + 8)?;
+            groups.push((start, end, start_glyph));
+        }
+        Some(CmapMetrics::Format12 { groups })
+    }
+
+    fn glyph_id(&self, code: u32) -> u32 {
+        match &self.cmap {
+            CmapMetrics::Format12 { groups } => {
+                for &(start, end, start_glyph) in groups {
+                    if code >= start && code <= end {
+                        return start_glyph + (code - start);
+                    }
+                }
+                0
+            }
+            CmapMetrics::Format4 {
+                seg_count,
+                end_codes,
+                start_codes,
+                id_deltas,
+                id_range_offsets,
+            } => {
+                if code > 0xFFFF {
+                    return 0;
+                }
+                let code = code as u16;
+                for index in 0..*seg_count {
+                    let end = ttf_u16(self.data, end_codes + index * 2).unwrap_or(0);
+                    if code <= end {
+                        let start = ttf_u16(self.data, start_codes + index * 2).unwrap_or(0);
+                        if code < start {
+                            return 0;
+                        }
+                        let delta = ttf_u16(self.data, id_deltas + index * 2).unwrap_or(0);
+                        let range_offset =
+                            ttf_u16(self.data, id_range_offsets + index * 2).unwrap_or(0);
+                        if range_offset == 0 {
+                            return u32::from(code.wrapping_add(delta));
+                        }
+                        let address = id_range_offsets
+                            + index * 2
+                            + usize::from(range_offset)
+                            + 2 * usize::from(code - start);
+                        let glyph = ttf_u16(self.data, address).unwrap_or(0);
+                        if glyph == 0 {
+                            return 0;
+                        }
+                        return u32::from(glyph.wrapping_add(delta));
+                    }
+                }
+                0
+            }
+            CmapMetrics::None => 0,
+        }
+    }
+
+    fn advance_units(&self, glyph: u32) -> f32 {
+        let count = usize::from(self.number_of_hmetrics);
+        if count == 0 {
+            return 0.0;
+        }
+        let index = if glyph as usize >= count {
+            count - 1
+        } else {
+            glyph as usize
+        };
+        f32::from(ttf_u16(self.data, self.hmtx_offset + index * 4).unwrap_or(0))
+    }
+
+    fn measure_width(&self, text: &str, font_size: f32) -> f32 {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return 0.0;
+        }
+        let mut units = 0.0_f32;
+        for ch in text.chars() {
+            let glyph = self.glyph_id(ch as u32);
+            units += self.advance_units(glyph);
+        }
+        units * font_size / self.units_per_em
+    }
+}
+
+struct PdfRichTextMeasurer<'a> {
+    fonts: &'a PdfFonts,
+}
+
+impl crate::rich_text_editor::RichTextMeasurer for PdfRichTextMeasurer<'_> {
+    fn measure_text(&self, text: &str, font: &crate::rich_text_editor::RunFont<'_>) -> f32 {
+        let metrics = if font.bold {
+            &self.fonts.bold_metrics
+        } else if font.italic {
+            &self.fonts.italic_metrics
+        } else {
+            &self.fonts.regular_metrics
+        };
+        metrics.measure_width(text, font.size_pt)
+    }
+}
+
 /// Bundled font faces shared by every page of one export.
 struct PdfFonts {
     regular: Font,
     italic: Font,
     bold: Font,
+    regular_metrics: TrueTypeMetrics,
+    italic_metrics: TrueTypeMetrics,
+    bold_metrics: TrueTypeMetrics,
 }
 
 impl PdfFonts {
@@ -261,10 +517,19 @@ impl PdfFonts {
             .ok_or(ExportError::FontUnavailable { face: "italic" })?;
         let bold = Font::new(FONT_BOLD_BYTES.into(), 0)
             .ok_or(ExportError::FontUnavailable { face: "bold" })?;
+        let regular_metrics = TrueTypeMetrics::parse(FONT_REGULAR_BYTES)
+            .ok_or(ExportError::FontUnavailable { face: "regular" })?;
+        let italic_metrics = TrueTypeMetrics::parse(FONT_ITALIC_BYTES)
+            .ok_or(ExportError::FontUnavailable { face: "italic" })?;
+        let bold_metrics = TrueTypeMetrics::parse(FONT_BOLD_BYTES)
+            .ok_or(ExportError::FontUnavailable { face: "bold" })?;
         Ok(Self {
             regular,
             italic,
             bold,
+            regular_metrics,
+            italic_metrics,
+            bold_metrics,
         })
     }
 
@@ -384,6 +649,10 @@ fn page_selected(selection: PageSelection, page: usize, total_pages: usize) -> b
 }
 
 fn draw_rule(surface: &mut Surface<'_>, rect: Rect) {
+    draw_colored_rect(surface, rect, rgb::Color::new(0, 0, 0), 1.0);
+}
+
+fn draw_colored_rect(surface: &mut Surface<'_>, rect: Rect, color: rgb::Color, opacity: f32) {
     let x = finite_or_zero(rect.x);
     let y = finite_or_zero(rect.y);
     let width = finite_or_zero(rect.width);
@@ -398,8 +667,38 @@ fn draw_rule(surface: &mut Surface<'_>, rect: Rect) {
     builder.line_to(x, y + height);
     builder.close();
     if let Some(path) = builder.finish() {
-        surface.set_fill(Some(black_fill()));
+        surface.set_fill(Some(Fill {
+            paint: color.into(),
+            opacity: NormalizedF32::new(opacity.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
+            rule: FillRule::NonZero,
+        }));
         surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+}
+
+fn draw_colored_line(
+    surface: &mut Surface<'_>,
+    from: Point,
+    to: Point,
+    width: f32,
+    color: rgb::Color,
+) {
+    if (to.x - from.x).abs() <= 0.0 && (to.y - from.y).abs() <= 0.0 {
+        return;
+    }
+    let mut builder = PathBuilder::new();
+    builder.move_to(finite_or_zero(from.x), finite_or_zero(from.y));
+    builder.line_to(finite_or_zero(to.x), finite_or_zero(to.y));
+    if let Some(path) = builder.finish() {
+        surface.set_fill(None);
+        surface.set_stroke(Some(Stroke {
+            paint: color.into(),
+            width: finite_or_zero(width).max(0.5),
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            ..Stroke::default()
+        }));
         surface.draw_path(&path);
     }
 }
@@ -513,6 +812,284 @@ fn draw_draw_op(
             Ok(())
         }
     }
+}
+
+/// Link annotation emitted after a page surface finishes.
+struct ExportLink {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    url: String,
+    alt: String,
+}
+
+fn pdf_color_from_style(
+    style: &mathcrab_document::TextRunStyle,
+    default: rgb::Color,
+) -> (rgb::Color, f32) {
+    if let Some(value) = style.color.as_deref()
+        && let Some([r, g, b, a]) = parse_html_color(value)
+    {
+        return (rgb::Color::new(r, g, b), f32::from(a) / 255.0);
+    }
+    (default, 1.0)
+}
+
+struct RichTextViewport<'a> {
+    document: &'a mathcrab_document::RichTextDocument,
+    outcomes: &'a std::collections::BTreeMap<u64, Option<EvalOutcome>>,
+    wrap_width: f32,
+    content_origin: Point,
+}
+
+fn draw_rich_text_region(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    viewport: &RichTextViewport<'_>,
+    budget: &mut ExportBudget,
+    links: &mut Vec<ExportLink>,
+) -> Result<(), ExportError> {
+    let content_origin = viewport.content_origin;
+    let mut embedded_results = std::collections::BTreeMap::new();
+    for (id, outcome) in viewport.outcomes {
+        if let Some(outcome) = outcome {
+            embedded_results.insert(*id, outcome.sheet_text());
+        }
+    }
+    let layout = layout_rich_text(
+        viewport.document,
+        viewport.wrap_width,
+        TEXT_FONT_SIZE,
+        &PdfRichTextMeasurer { fonts },
+        &RichTextLayoutOptions {
+            embedded_results,
+            active_embedded: None,
+        },
+    );
+    let link_color = rgb::Color::new(0x05, 0x63, 0xC1);
+    for line in &layout.lines {
+        let baseline = content_origin.y + line.baseline;
+        if let Some(marker) = &line.marker {
+            let marker_color = rgb::Color::new(0, 0, 0);
+            draw_styled_pdf_text(
+                surface,
+                fonts,
+                StyledTextSpec {
+                    x: content_origin.x + marker.x,
+                    baseline,
+                    text: &marker.text,
+                    font_size: TEXT_FONT_SIZE,
+                    bold: true,
+                    italic: false,
+                    color: marker_color,
+                    opacity: 1.0,
+                },
+                budget,
+            )?;
+        }
+        for segment in &line.segments {
+            match &segment.kind {
+                RichTextSegmentKind::Text {
+                    inline: _,
+                    run: _,
+                    text,
+                    style,
+                    url,
+                } => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let x = content_origin.x + segment.x;
+                    let segment_baseline = content_origin.y + segment.baseline;
+                    let visual_width = segment.visual_width();
+                    // Background highlight rectangle.
+                    if let Some(highlight) = style.highlight.as_deref()
+                        && let Some([r, g, b, a]) = parse_html_color(highlight)
+                        && a > 0
+                    {
+                        budget.record_op()?;
+                        draw_colored_rect(
+                            surface,
+                            Rect::new(
+                                x,
+                                segment_baseline - segment.font_size * 0.95,
+                                visual_width,
+                                segment.font_size * 1.25,
+                            ),
+                            rgb::Color::new(r, g, b),
+                            f32::from(a) / 255.0,
+                        );
+                    }
+                    let (color, mut opacity) = pdf_color_from_style(
+                        style,
+                        if url.is_some() {
+                            link_color
+                        } else {
+                            rgb::Color::new(0, 0, 0)
+                        },
+                    );
+                    if url.is_some() && style.color.is_none() {
+                        opacity = 1.0;
+                    }
+                    for (chunk_dx, chunk) in segment.justified_chunks() {
+                        draw_styled_pdf_text(
+                            surface,
+                            fonts,
+                            StyledTextSpec {
+                                x: x + chunk_dx,
+                                baseline: segment_baseline,
+                                text: chunk,
+                                font_size: segment.font_size,
+                                bold: style.bold,
+                                italic: style.italic,
+                                color,
+                                opacity,
+                            },
+                            budget,
+                        )?;
+                    }
+                    let decoration_color = if url.is_some() && style.color.is_none() {
+                        link_color
+                    } else {
+                        color
+                    };
+                    if style.underline || url.is_some() {
+                        budget.record_op()?;
+                        draw_colored_line(
+                            surface,
+                            Point {
+                                x,
+                                y: segment_baseline + segment.font_size * 0.13,
+                            },
+                            Point {
+                                x: x + visual_width,
+                                y: segment_baseline + segment.font_size * 0.13,
+                            },
+                            (segment.font_size * 0.06).max(0.6),
+                            decoration_color,
+                        );
+                    }
+                    if style.strikethrough {
+                        budget.record_op()?;
+                        draw_colored_line(
+                            surface,
+                            Point {
+                                x,
+                                y: segment_baseline - segment.font_size * 0.28,
+                            },
+                            Point {
+                                x: x + visual_width,
+                                y: segment_baseline - segment.font_size * 0.28,
+                            },
+                            (segment.font_size * 0.06).max(0.6),
+                            decoration_color,
+                        );
+                    }
+                    if let Some(url) = url
+                        && !url.starts_with('#')
+                    {
+                        links.push(ExportLink {
+                            x,
+                            y: segment_baseline - segment.font_size * 0.9,
+                            width: visual_width,
+                            height: segment.font_size * 1.2,
+                            url: url.clone(),
+                            alt: text.clone(),
+                        });
+                    }
+                }
+                RichTextSegmentKind::EmbeddedMath {
+                    statement,
+                    result_text,
+                    metrics,
+                    ..
+                } => {
+                    let math_style = LayoutStyle::new(TEXT_FONT_SIZE);
+                    let layout_box = layout_statement(statement, &math_style);
+                    let math_top = content_origin.y + segment.baseline - metrics.baseline
+                        + EMBEDDED_MATH_PAD_Y;
+                    let math_origin = Point {
+                        x: content_origin.x + segment.x + EMBEDDED_MATH_PAD_X,
+                        y: math_top,
+                    };
+                    let ops = layout_to_draw_ops(&layout_box, math_origin);
+                    for op in &ops {
+                        draw_draw_op(surface, fonts, op, budget)?;
+                    }
+                    if let Some(result) = result_text {
+                        let math_width = layout_box.width().0.max(0.0);
+                        let result_x = math_origin.x + math_width + EMBEDDED_MATH_RESULT_GAP;
+                        let (color, _) = if result.contains("error") {
+                            (rgb::Color::new(0xB4, 0x1E, 0x1E), 1.0)
+                        } else {
+                            (rgb::Color::new(0x14, 0x5A, 0xAA), 1.0)
+                        };
+                        draw_styled_pdf_text(
+                            surface,
+                            fonts,
+                            StyledTextSpec {
+                                x: result_x,
+                                baseline: content_origin.y + segment.baseline,
+                                text: result,
+                                font_size: TEXT_FONT_SIZE,
+                                bold: false,
+                                italic: false,
+                                color,
+                                opacity: 1.0,
+                            },
+                            budget,
+                        )?;
+                    }
+                    let _ = metrics;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct StyledTextSpec<'a> {
+    x: f32,
+    baseline: f32,
+    text: &'a str,
+    font_size: f32,
+    bold: bool,
+    italic: bool,
+    color: rgb::Color,
+    opacity: f32,
+}
+
+fn draw_styled_pdf_text(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    spec: StyledTextSpec<'_>,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    budget.record_op()?;
+    if spec.text.is_empty() {
+        return Ok(());
+    }
+    budget.record_text(spec.text)?;
+    let font_size = finite_or_zero(spec.font_size);
+    if font_size <= 0.0 {
+        return Ok(());
+    }
+    surface.set_fill(Some(Fill {
+        paint: spec.color.into(),
+        opacity: NormalizedF32::new(spec.opacity.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
+        rule: FillRule::NonZero,
+    }));
+    surface.set_stroke(None);
+    surface.draw_text(
+        PdfPoint::from_xy(finite_or_zero(spec.x), finite_or_zero(spec.baseline)),
+        fonts.select(spec.italic, spec.bold),
+        font_size,
+        spec.text,
+        false,
+        TextDirection::Auto,
+    );
+    Ok(())
 }
 
 fn plot_paint(color: PlotColor) -> rgb::Color {
@@ -823,6 +1400,32 @@ fn draw_plot_op(
             }
             Ok(())
         }
+        PlotDrawOp::Polygon {
+            points,
+            fill,
+            stroke,
+        } => {
+            budget.record_op()?;
+            if points.len() < 3 {
+                return Ok(());
+            }
+            let mut builder = PathBuilder::new();
+            builder.move_to(points[0].x as f32 + origin.x, points[0].y as f32 + origin.y);
+            for point in &points[1..] {
+                builder.line_to(point.x as f32 + origin.x, point.y as f32 + origin.y);
+            }
+            builder.close();
+            if let Some(path) = builder.finish() {
+                surface.set_fill(Some(plot_fill(*fill)));
+                surface.set_stroke(
+                    stroke.map(|stroke| {
+                        plot_stroke(stroke.color, stroke.thickness, stroke.line_style)
+                    }),
+                );
+                surface.draw_path(&path);
+            }
+            Ok(())
+        }
         PlotDrawOp::Rect { rect, fill, stroke } => {
             budget.record_op()?;
             let mut builder = PathBuilder::new();
@@ -881,6 +1484,7 @@ fn draw_region(
     region: &RegionDisplay,
     budget: &mut ExportBudget,
     content_offset: Point,
+    links: &mut Vec<ExportLink>,
 ) -> Result<(), ExportError> {
     let pos_x = finite_or_zero(region.pos.x) + content_offset.x;
     let pos_y = finite_or_zero(region.pos.y) + content_offset.y;
@@ -894,6 +1498,7 @@ fn draw_region(
             layout,
             outcome,
             editing,
+            result_embedded,
             ..
         } => {
             // An empty region being edited only shows the UI placeholder;
@@ -906,7 +1511,9 @@ fn draw_region(
             for op in &ops {
                 draw_draw_op(surface, fonts, op, budget)?;
             }
-            if let Some(outcome) = outcome {
+            if let Some(outcome) = outcome
+                && !*result_embedded
+            {
                 // Editing/parse diagnostic lines are UI overlays, so place the
                 // result as if the region were not being edited.
                 let lines = math_lines_for(layout, false, false, Some(outcome));
@@ -953,6 +1560,23 @@ fn draw_region(
                 )?;
             }
         }
+        RegionDisplayKind::RichText {
+            document, outcomes, ..
+        } => {
+            let wrap_width = (finite_or_zero(region.bounds.width) - 2.0 * REGION_PADDING).max(1.0);
+            draw_rich_text_region(
+                surface,
+                fonts,
+                &RichTextViewport {
+                    document,
+                    outcomes,
+                    wrap_width,
+                    content_origin,
+                },
+                budget,
+                links,
+            )?;
+        }
         RegionDisplayKind::Plot { render, .. } => {
             for op in &render.scene.ops {
                 draw_plot_op(surface, fonts, op, content_origin, budget)?;
@@ -980,7 +1604,8 @@ fn draw_region(
 /// Build a vector PDF from already-laid-out regions and worksheet pages.
 ///
 /// `pages` supply each PDF page size in points and `regions` come from
-/// [`evaluate_worksheet`] / [`evaluate_worksheet_with_editor`] (or a live app
+/// [`crate::domain::evaluate_worksheet`] /
+/// [`crate::domain::evaluate_worksheet_with_editor`] (or a live app
 /// display cache). Regions are filtered to each selected page and ordered
 /// top-to-bottom then left-to-right with region id as a tiebreaker, matching
 /// worksheet reading order independent of slice order. Pages are emitted in
@@ -1036,6 +1661,7 @@ fn export_pdf_from_regions_inner(
         let bytes = match &region.kind {
             RegionDisplayKind::Math { source, .. } => source.len(),
             RegionDisplayKind::Text { text, .. } => text.len(),
+            RegionDisplayKind::RichText { document, .. } => document.plain_text().len(),
             RegionDisplayKind::Plot { render, .. } => render
                 .scene
                 .ops
@@ -1120,23 +1746,46 @@ fn export_pdf_from_regions_inner(
             height,
         })?;
         let mut page_writer = document.start_page_with(settings);
-        let mut surface = page_writer.surface();
+        let mut links = Vec::new();
+        {
+            let mut surface = page_writer.surface();
 
-        let mut page_regions: Vec<&RegionDisplay> = regions
-            .iter()
-            .filter(|region| region.page == page_index)
-            .collect();
-        page_regions.sort_by(|a, b| {
-            finite_or_zero(a.pos.y)
-                .total_cmp(&finite_or_zero(b.pos.y))
-                .then(finite_or_zero(a.pos.x).total_cmp(&finite_or_zero(b.pos.x)))
-                .then(a.id.cmp(&b.id))
-        });
-        for region in page_regions {
-            draw_region(&mut surface, &fonts, region, &mut budget, content_offset)?;
+            let mut page_regions: Vec<&RegionDisplay> = regions
+                .iter()
+                .filter(|region| region.page == page_index)
+                .collect();
+            page_regions.sort_by(|a, b| {
+                finite_or_zero(a.pos.y)
+                    .total_cmp(&finite_or_zero(b.pos.y))
+                    .then(finite_or_zero(a.pos.x).total_cmp(&finite_or_zero(b.pos.x)))
+                    .then(a.id.cmp(&b.id))
+            });
+            for region in page_regions {
+                draw_region(
+                    &mut surface,
+                    &fonts,
+                    region,
+                    &mut budget,
+                    content_offset,
+                    &mut links,
+                )?;
+            }
+
+            surface.finish();
         }
-
-        surface.finish();
+        for link in links {
+            if let Some(rect) =
+                PdfRect::from_xywh(link.x, link.y, link.width.max(0.1), link.height.max(0.1))
+            {
+                page_writer.add_annotation(Annotation::new_link(
+                    LinkAnnotation::new(
+                        rect,
+                        Target::Action(Action::Link(LinkAction::new(link.url))),
+                    ),
+                    Some(link.alt),
+                ));
+            }
+        }
         page_writer.finish();
     }
 
@@ -1144,13 +1793,911 @@ fn export_pdf_from_regions_inner(
     Ok(bytes)
 }
 
+/// Metadata used to expand dynamic header/footer fields during PDF export.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderFooterExportContext {
+    /// Display file name.
+    pub file_name: String,
+    /// Display file path.
+    pub file_path: String,
+    /// Saved date string.
+    pub saved_date: String,
+    /// Base directory for resolving relative image region paths.
+    pub image_base_dir: Option<std::path::PathBuf>,
+}
+
+impl HeaderFooterExportContext {
+    /// Build a context for an exported worksheet and optional source path.
+    pub fn for_worksheet(worksheet: &Worksheet, path: Option<&Path>) -> Self {
+        let file_name = crate::page_presentation::file_name_display(path, &worksheet.title);
+        let file_path = crate::page_presentation::file_path_display(path);
+        let saved_date = crate::page_presentation::saved_date_for_path(path);
+        let image_base_dir = path.and_then(|path| path.parent().map(Path::to_path_buf));
+        Self {
+            file_name,
+            file_path,
+            saved_date,
+            image_base_dir,
+        }
+    }
+}
+
+fn gray_fill(value: u8) -> Fill {
+    Fill {
+        paint: rgb::Color::new(value, value, value).into(),
+        opacity: NormalizedF32::ONE,
+        rule: FillRule::NonZero,
+    }
+}
+
+fn fill_rect_with(surface: &mut Surface<'_>, rect: Rect, value: u8) {
+    let width = finite_or_zero(rect.width);
+    let height = finite_or_zero(rect.height);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let x = finite_or_zero(rect.x);
+    let y = finite_or_zero(rect.y);
+    let mut builder = PathBuilder::new();
+    builder.move_to(x, y);
+    builder.line_to(x + width, y);
+    builder.line_to(x + width, y + height);
+    builder.line_to(x, y + height);
+    builder.close();
+    if let Some(path) = builder.finish() {
+        surface.set_fill(Some(gray_fill(value)));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+}
+
+fn stroke_rect_with(surface: &mut Surface<'_>, rect: Rect, width: f32) {
+    let width_pts = finite_or_zero(rect.width);
+    let height_pts = finite_or_zero(rect.height);
+    if width_pts <= 0.0 || height_pts <= 0.0 {
+        return;
+    }
+    let x = finite_or_zero(rect.x);
+    let y = finite_or_zero(rect.y);
+    draw_polyline(
+        surface,
+        &[
+            Point { x, y },
+            Point {
+                x: x + width_pts,
+                y,
+            },
+            Point {
+                x: x + width_pts,
+                y: y + height_pts,
+            },
+            Point {
+                x,
+                y: y + height_pts,
+            },
+        ],
+        true,
+        width,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_line(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    budget: &mut ExportBudget,
+    x: f32,
+    baseline: f32,
+    text: &str,
+    font_size: f32,
+    bold: bool,
+) -> Result<(), ExportError> {
+    draw_text_run(
+        surface,
+        fonts,
+        TextRunSpec {
+            x,
+            baseline,
+            text,
+            font_size,
+            italic: false,
+            bold,
+        },
+        budget,
+    )
+}
+
+fn pdf_image_from_bytes(bytes: &[u8]) -> Option<PdfImage> {
+    let data = PdfData::from(bytes.to_vec());
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        PdfImage::from_png(data, true).ok()
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        PdfImage::from_jpeg(data, true).ok()
+    } else {
+        None
+    }
+}
+
+fn draw_pdf_image(
+    surface: &mut Surface<'_>,
+    bytes: &[u8],
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> bool {
+    let Some(image) = pdf_image_from_bytes(bytes) else {
+        return false;
+    };
+    let Some(size) = krilla::geom::Size::from_wh(width.max(0.1), height.max(0.1)) else {
+        return false;
+    };
+    surface.push_transform(&krilla::geom::Transform::from_translate(
+        finite_or_zero(x),
+        finite_or_zero(y),
+    ));
+    surface.draw_image(image, size);
+    surface.pop();
+    true
+}
+
+fn draw_document_region(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    region: &DocumentRegionDisplay,
+    budget: &mut ExportBudget,
+    content_offset: Point,
+    context: &HeaderFooterExportContext,
+) -> Result<(), ExportError> {
+    let x = finite_or_zero(region.pos.x) + content_offset.x;
+    let y = finite_or_zero(region.pos.y) + content_offset.y;
+    let width = finite_or_zero(region.bounds.width).max(0.1);
+    let height = finite_or_zero(region.bounds.height).max(0.1);
+    match &region.kind {
+        DocumentRegionKind::Area {
+            collapsed,
+            show_border,
+            locked,
+            child_count,
+            ..
+        } => {
+            // Header band background and border.
+            let header_height = (crate::document_regions::AREA_HEADER_HEIGHT_PT).min(height);
+            fill_rect_with(surface, Rect::new(x, y, width, header_height), 238);
+            if *show_border {
+                stroke_rect_with(surface, Rect::new(x, y, width, height), 0.8);
+            }
+            // Chevron (expanded = down triangle, collapsed = right triangle).
+            let cx = x + 10.0;
+            let cy = y + header_height * 0.5;
+            let chevron = if *collapsed {
+                vec![
+                    Point {
+                        x: cx - 3.0,
+                        y: cy - 4.5,
+                    },
+                    Point { x: cx + 4.0, y: cy },
+                    Point {
+                        x: cx - 3.0,
+                        y: cy + 4.5,
+                    },
+                ]
+            } else {
+                vec![
+                    Point {
+                        x: cx - 4.5,
+                        y: cy - 3.0,
+                    },
+                    Point {
+                        x: cx + 4.5,
+                        y: cy - 3.0,
+                    },
+                    Point { x: cx, y: cy + 4.0 },
+                ]
+            };
+            draw_polyline(surface, &chevron, true, 1.2);
+            let label = if *collapsed {
+                format!("Collapsible Area ({child_count} hidden, collapsed)")
+            } else {
+                format!("Collapsible Area ({child_count} region(s))")
+            };
+            let mut title = label;
+            if *locked {
+                title.push_str(" [Locked]");
+            }
+            draw_text_line(
+                surface,
+                fonts,
+                budget,
+                x + 22.0,
+                y + header_height * 0.68,
+                &title,
+                9.0,
+                true,
+            )?;
+        }
+        DocumentRegionKind::Image { content } => {
+            let bytes = crate::document_regions::image_content_bytes(
+                content,
+                context.image_base_dir.as_deref(),
+            );
+            let drawn = bytes
+                .ok()
+                .is_some_and(|bytes| draw_pdf_image(surface, &bytes, x, y, width, height));
+            if !drawn {
+                fill_rect_with(surface, Rect::new(x, y, width, height), 235);
+                stroke_rect_with(surface, Rect::new(x, y, width, height), 0.6);
+                draw_text_line(
+                    surface,
+                    fonts,
+                    budget,
+                    x + 4.0,
+                    y + 12.0,
+                    "Image unavailable",
+                    8.0,
+                    false,
+                )?;
+            }
+        }
+        DocumentRegionKind::Table { table } => {
+            let columns = table.columns.len().max(1);
+            let col_width = width / columns as f32;
+            let total_rows = 2 + table.rows.len();
+            let row_height = height / total_rows.max(1) as f32;
+            fill_rect_with(surface, Rect::new(x, y, width, height), 252);
+            // Outer and horizontal grid lines.
+            stroke_rect_with(surface, Rect::new(x, y, width, height), 0.6);
+            for row in 1..total_rows {
+                let ly = y + row as f32 * row_height;
+                draw_polyline(
+                    surface,
+                    &[
+                        Point { x, y: ly },
+                        Point {
+                            x: x + width,
+                            y: ly,
+                        },
+                    ],
+                    false,
+                    0.4,
+                );
+            }
+            for col in 1..columns {
+                let lx = x + col as f32 * col_width;
+                draw_polyline(
+                    surface,
+                    &[
+                        Point { x: lx, y },
+                        Point {
+                            x: lx,
+                            y: y + height,
+                        },
+                    ],
+                    false,
+                    0.4,
+                );
+            }
+            let font_size = row_height.clamp(6.0, 9.0) * 0.72;
+            for (col, column) in table.columns.iter().enumerate() {
+                let cx = x + col as f32 * col_width + 3.0;
+                draw_text_line(
+                    surface,
+                    fonts,
+                    budget,
+                    cx,
+                    y + row_height * 0.68,
+                    &column.name,
+                    font_size,
+                    true,
+                )?;
+                draw_text_line(
+                    surface,
+                    fonts,
+                    budget,
+                    cx,
+                    y + row_height * 1.68,
+                    column.unit.as_deref().unwrap_or(""),
+                    font_size,
+                    false,
+                )?;
+            }
+            for (row_index, row) in table.rows.iter().enumerate() {
+                let baseline = y + (row_index + 2) as f32 * row_height + row_height * 0.68;
+                for col in 0..table.columns.len() {
+                    let value = row.get(col).copied().unwrap_or(0.0);
+                    let text = format_table_number(value);
+                    draw_text_line(
+                        surface,
+                        fonts,
+                        budget,
+                        x + col as f32 * col_width + 3.0,
+                        baseline,
+                        &text,
+                        font_size,
+                        false,
+                    )?;
+                }
+            }
+        }
+        DocumentRegionKind::SolveBlock { sections, result } => {
+            fill_rect_with(surface, Rect::new(x, y, width, height), 250);
+            stroke_rect_with(surface, Rect::new(x, y, width, height), 1.0);
+            let mut cursor_y = y + crate::document_regions::SOLVE_BLOCK_PADDING_PT;
+            let section = |surface: &mut Surface<'_>,
+                           fonts: &PdfFonts,
+                           budget: &mut ExportBudget,
+                           cursor_y: &mut f32,
+                           label: &str,
+                           lines: &[String],
+                           extra: Option<String>|
+             -> Result<(), ExportError> {
+                if lines.is_empty() {
+                    return Ok(());
+                }
+                fill_rect_with(
+                    surface,
+                    Rect::new(
+                        x + 2.0,
+                        *cursor_y - 12.0,
+                        width - 4.0,
+                        crate::document_regions::SOLVE_BLOCK_SECTION_HEADER_PT,
+                    ),
+                    228,
+                );
+                draw_text_line(
+                    surface,
+                    fonts,
+                    budget,
+                    x + crate::document_regions::SOLVE_BLOCK_PADDING_PT,
+                    *cursor_y,
+                    label,
+                    8.5,
+                    true,
+                )?;
+                *cursor_y += crate::document_regions::SOLVE_BLOCK_SECTION_HEADER_PT;
+                for line in lines {
+                    draw_text_line(
+                        surface,
+                        fonts,
+                        budget,
+                        x + crate::document_regions::SOLVE_BLOCK_PADDING_PT + 6.0,
+                        *cursor_y,
+                        line,
+                        9.5,
+                        false,
+                    )?;
+                    *cursor_y += crate::document_regions::SOLVE_BLOCK_LINE_PT;
+                }
+                if let Some(extra) = extra {
+                    draw_text_line(
+                        surface,
+                        fonts,
+                        budget,
+                        x + crate::document_regions::SOLVE_BLOCK_PADDING_PT + 6.0,
+                        *cursor_y,
+                        &extra,
+                        9.5,
+                        false,
+                    )?;
+                    *cursor_y += crate::document_regions::SOLVE_BLOCK_LINE_PT;
+                }
+                Ok(())
+            };
+            section(
+                surface,
+                fonts,
+                budget,
+                &mut cursor_y,
+                "Guess Values",
+                &sections.guesses,
+                None,
+            )?;
+            section(
+                surface,
+                fonts,
+                budget,
+                &mut cursor_y,
+                "Constraints",
+                &sections.constraints,
+                None,
+            )?;
+            let solver_extra = match result {
+                Some(Ok(eval)) => Some(format!("= {}", eval.result_text)),
+                Some(Err(error)) => Some(format!("error: {error}")),
+                None => None,
+            };
+            if let Some(solver) = &sections.solver {
+                section(
+                    surface,
+                    fonts,
+                    budget,
+                    &mut cursor_y,
+                    "Solver",
+                    std::slice::from_ref(solver),
+                    solver_extra,
+                )?;
+            }
+        }
+        DocumentRegionKind::PageBreak => {}
+        DocumentRegionKind::Include { path } => {
+            fill_rect_with(surface, Rect::new(x, y, width, height), 248);
+            stroke_rect_with(surface, Rect::new(x, y, width, height), 0.5);
+            draw_text_line(
+                surface,
+                fonts,
+                budget,
+                x + 4.0,
+                y + height * 0.7,
+                &format!("Included worksheet: {path}"),
+                8.5,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn format_table_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "n/a".to_string();
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let mut text = format!("{value:.6}");
+    while text.contains('.') && text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_page_header_footer(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    budget: &mut ExportBudget,
+    header_footer: &HeaderFooterSet,
+    context: &HeaderFooterExportContext,
+    page_index: usize,
+    total_pages: usize,
+    page_width: f32,
+    page_height: f32,
+    margins: Margins,
+) -> Result<(), ExportError> {
+    let margins = margins.sanitized_for(page_width, page_height);
+    let field_context = crate::page_presentation::HeaderFooterContext::new(
+        header_footer,
+        page_index,
+        total_pages,
+        context.file_name.clone(),
+        context.file_path.clone(),
+        context.saved_date.clone(),
+    );
+    let header_items = crate::page_presentation::resolve_header_footer_items(
+        crate::page_presentation::header_items_for_page(header_footer, page_index),
+        &field_context,
+    );
+    let footer_items = crate::page_presentation::resolve_header_footer_items(
+        crate::page_presentation::footer_items_for_page(header_footer, page_index),
+        &field_context,
+    );
+    // Header/footer bands are page-local (independent of the printable-content
+    // margin offset used for regions): the header sits in the top margin and
+    // the footer in the bottom margin. `header_footer_text_origin` adds the
+    // left content margin itself.
+    let header_band = Rect::new(0.0, 0.0, page_width, margins.top);
+    let footer_band = Rect::new(
+        0.0,
+        page_height - margins.bottom,
+        page_width,
+        margins.bottom,
+    );
+    let mut draw_items = |items: &[crate::page_presentation::ResolvedHeaderFooterItem],
+                          band: Rect,
+                          header: bool|
+     -> Result<(), ExportError> {
+        let mut cursor_x =
+            band.x + margins.left + crate::page_presentation::HEADER_FOOTER_PADDING_PT;
+        let origin =
+            crate::page_presentation::header_footer_text_origin(&band, header, margins.left);
+        let baseline = origin.y + crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT * 0.8;
+        for item in items {
+            match item {
+                crate::page_presentation::ResolvedHeaderFooterItem::Text(text) => {
+                    draw_text_line(
+                        surface,
+                        fonts,
+                        budget,
+                        cursor_x,
+                        baseline,
+                        text,
+                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
+                        false,
+                    )?;
+                    cursor_x += crate::render_bridge::text_width_estimate(
+                        text,
+                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
+                    ) + 4.0;
+                }
+                crate::page_presentation::ResolvedHeaderFooterItem::Field { value, .. } => {
+                    draw_text_line(
+                        surface,
+                        fonts,
+                        budget,
+                        cursor_x,
+                        baseline,
+                        value,
+                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
+                        false,
+                    )?;
+                    cursor_x += crate::render_bridge::text_width_estimate(
+                        value,
+                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
+                    ) + 4.0;
+                }
+                crate::page_presentation::ResolvedHeaderFooterItem::Math { source, .. } => {
+                    draw_text_line(
+                        surface,
+                        fonts,
+                        budget,
+                        cursor_x,
+                        baseline,
+                        source,
+                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
+                        false,
+                    )?;
+                    cursor_x += crate::render_bridge::text_width_estimate(
+                        source,
+                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
+                    ) + 4.0;
+                }
+                crate::page_presentation::ResolvedHeaderFooterItem::Image(image) => {
+                    let (img_w, img_h) =
+                        crate::page_presentation::header_footer_image_size(image, &band);
+                    if let Ok(bytes) = crate::document_regions::image_content_bytes(
+                        image,
+                        context.image_base_dir.as_deref(),
+                    ) {
+                        let img_y = baseline - img_h + 2.0;
+                        if draw_pdf_image(surface, &bytes, cursor_x, img_y, img_w, img_h) {
+                            cursor_x += img_w + 4.0;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    draw_items(&header_items, header_band, true)?;
+    draw_items(&footer_items, footer_band, false)?;
+    Ok(())
+}
+
+/// Export a worksheet with document regions, images, tables, solve blocks and
+/// dynamic headers/footers to PDF bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn export_pdf_with_presentation(
+    title: &str,
+    pages: &[Page],
+    regions: &[RegionDisplay],
+    document_regions: &[DocumentRegionDisplay],
+    header_footer: &HeaderFooterSet,
+    context: &HeaderFooterExportContext,
+    selection: PageSelection,
+    setup: Option<&PageSetup>,
+) -> Result<Vec<u8>, ExportError> {
+    let page_indices = selected_page_indices(pages.len(), selection)?;
+    if regions.len() + document_regions.len() > MAX_EXPORT_REGIONS {
+        return Err(ExportError::TooManyRegions {
+            limit: MAX_EXPORT_REGIONS,
+        });
+    }
+    // Preflight text weight before layout allocations.
+    let mut preflight_text_bytes = 0usize;
+    let mut add_text = |bytes: usize| -> Result<(), ExportError> {
+        preflight_text_bytes = preflight_text_bytes.saturating_add(bytes);
+        if preflight_text_bytes > MAX_EXPORT_TEXT_BYTES {
+            return Err(ExportError::TooMuchText {
+                limit: MAX_EXPORT_TEXT_BYTES,
+            });
+        }
+        Ok(())
+    };
+    for region in regions {
+        if !page_selected(selection, region.page, pages.len()) {
+            continue;
+        }
+        let bytes = match &region.kind {
+            RegionDisplayKind::Math { source, .. } => source.len(),
+            RegionDisplayKind::Text { text, .. } => text.len(),
+            RegionDisplayKind::RichText { document, .. } => document.plain_text().len(),
+            RegionDisplayKind::Plot { render, .. } => render
+                .scene
+                .ops
+                .iter()
+                .map(|op| match op {
+                    PlotDrawOp::Text { text, .. } => text.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+                .saturating_add(render.error.as_ref().map_or(0, String::len)),
+        };
+        add_text(bytes)?;
+    }
+    for region in document_regions {
+        if !page_selected(selection, region.page, pages.len()) {
+            continue;
+        }
+        match &region.kind {
+            DocumentRegionKind::Table { table } => {
+                for column in &table.columns {
+                    add_text(column.name.len() + column.unit.as_deref().map_or(0, str::len))?;
+                }
+                add_text(table.rows.len() * table.columns.len() * 8)?;
+            }
+            DocumentRegionKind::SolveBlock { sections, result } => {
+                for line in sections
+                    .guesses
+                    .iter()
+                    .chain(sections.constraints.iter())
+                    .chain(sections.solver.iter())
+                {
+                    add_text(line.len())?;
+                }
+                if let Some(result) = result {
+                    match result {
+                        Ok(eval) => add_text(eval.result_text.len())?,
+                        Err(error) => add_text(error.len())?,
+                    }
+                }
+            }
+            DocumentRegionKind::Include { path } => add_text(path.len())?,
+            DocumentRegionKind::Area { .. }
+            | DocumentRegionKind::Image { .. }
+            | DocumentRegionKind::PageBreak => {}
+        }
+    }
+    let sanitized_setup = setup.map(PageSetup::sanitized);
+    let setup_dimensions = sanitized_setup.map(|setup| setup.page_dimensions_pt());
+    let content_offset = sanitized_setup.map_or(Point::default(), |setup| Point {
+        x: setup.margins.left,
+        y: setup.margins.top,
+    });
+    let margins = sanitized_setup
+        .map(|setup| setup.margins)
+        .unwrap_or(Margins::uniform(crate::page_setup::DEFAULT_MARGIN_PT));
+    for &page_index in &page_indices {
+        let (width, height) = match setup_dimensions {
+            Some((width, height)) => (width, height),
+            None => (pages[page_index].width, pages[page_index].height),
+        };
+        if !valid_page_dimension(width) || !valid_page_dimension(height) {
+            return Err(ExportError::InvalidPage {
+                page: page_index,
+                width,
+                height,
+            });
+        }
+        let page_context = crate::page_presentation::HeaderFooterContext::new(
+            header_footer,
+            page_index,
+            pages.len(),
+            context.file_name.clone(),
+            context.file_path.clone(),
+            context.saved_date.clone(),
+        );
+        for item in crate::page_presentation::resolve_header_footer_items(
+            crate::page_presentation::header_items_for_page(header_footer, page_index),
+            &page_context,
+        )
+        .iter()
+        .chain(
+            crate::page_presentation::resolve_header_footer_items(
+                crate::page_presentation::footer_items_for_page(header_footer, page_index),
+                &page_context,
+            )
+            .iter(),
+        ) {
+            if let Some(text) = item.display_text() {
+                add_text(text.len())?;
+            }
+        }
+    }
+
+    let fonts = PdfFonts::load()?;
+    let mut document = PdfDocument::new();
+    let mut metadata = Metadata::new()
+        .creator("Mathcrab".to_string())
+        .producer("Mathcrab PDF export (krilla)".to_string())
+        .description(
+            "Vector worksheet export with embedded subset fonts. Liberation Sans is licensed under the SIL Open Font License 1.1; the license notice is embedded as an attachment."
+                .to_string(),
+        )
+        .keywords(vec![
+            "Mathcrab".to_string(),
+            "worksheet".to_string(),
+            "vector".to_string(),
+        ]);
+    if !title.trim().is_empty() {
+        metadata = metadata.title(title.to_string());
+    }
+    document.set_metadata(metadata);
+    let _ = document.embed_file(EmbeddedFile {
+        path: EMBEDDED_LICENSE_FILE_NAME.to_string(),
+        mime_type: MimeType::new("text/plain"),
+        description: Some(
+            "SIL Open Font License 1.1 notice for the embedded Liberation Sans fonts".to_string(),
+        ),
+        association_kind: AssociationKind::Supplement,
+        data: FONT_LICENSE_TEXT.as_bytes().into(),
+        modification_date: Some(DateTime::new(2024).month(1).day(1)),
+        compress: Some(true),
+        location: None,
+    });
+
+    enum PageItem<'a> {
+        Region(&'a RegionDisplay),
+        Document(&'a DocumentRegionDisplay),
+    }
+    let mut budget = ExportBudget::default();
+    for page_index in page_indices {
+        let (width, height) = match setup_dimensions {
+            Some((width, height)) => (width, height),
+            None => (pages[page_index].width, pages[page_index].height),
+        };
+        let settings = PageSettings::from_wh(width, height).ok_or(ExportError::InvalidPage {
+            page: page_index,
+            width,
+            height,
+        })?;
+        let mut page_writer = document.start_page_with(settings);
+        let mut links = Vec::new();
+        {
+            let mut surface = page_writer.surface();
+            draw_page_header_footer(
+                &mut surface,
+                &fonts,
+                &mut budget,
+                header_footer,
+                context,
+                page_index,
+                pages.len(),
+                width,
+                height,
+                margins,
+            )?;
+            let mut items: Vec<(u8, f32, f32, u64, PageItem<'_>)> = Vec::new();
+            for region in regions.iter().filter(|region| region.page == page_index) {
+                items.push((
+                    3,
+                    finite_or_zero(region.pos.y),
+                    finite_or_zero(region.pos.x),
+                    region.id,
+                    PageItem::Region(region),
+                ));
+            }
+            for region in document_regions
+                .iter()
+                .filter(|region| region.page == page_index)
+            {
+                let z = match region.kind {
+                    DocumentRegionKind::Area { .. } => 0,
+                    DocumentRegionKind::PageBreak => 1,
+                    _ => 2,
+                };
+                items.push((
+                    z,
+                    finite_or_zero(region.pos.y),
+                    finite_or_zero(region.pos.x),
+                    region.id,
+                    PageItem::Document(region),
+                ));
+            }
+            items.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.total_cmp(&b.1))
+                    .then(a.2.total_cmp(&b.2))
+                    .then(a.3.cmp(&b.3))
+            });
+            for (_, _, _, _, item) in items {
+                match item {
+                    PageItem::Region(region) => {
+                        draw_region(
+                            &mut surface,
+                            &fonts,
+                            region,
+                            &mut budget,
+                            content_offset,
+                            &mut links,
+                        )?;
+                    }
+                    PageItem::Document(region) => {
+                        draw_document_region(
+                            &mut surface,
+                            &fonts,
+                            region,
+                            &mut budget,
+                            content_offset,
+                            context,
+                        )?;
+                    }
+                }
+            }
+            surface.finish();
+        }
+        for link in links {
+            if let Some(rect) =
+                PdfRect::from_xywh(link.x, link.y, link.width.max(0.1), link.height.max(0.1))
+            {
+                page_writer.add_annotation(Annotation::new_link(
+                    LinkAnnotation::new(
+                        rect,
+                        Target::Action(Action::Link(LinkAction::new(link.url))),
+                    ),
+                    Some(link.alt),
+                ));
+            }
+        }
+        page_writer.finish();
+    }
+    let bytes = document.finish()?;
+    Ok(bytes)
+}
+
+/// Build a presentation PDF and write it atomically to `path`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_pdf_with_presentation_to_path(
+    path: &Path,
+    title: &str,
+    pages: &[Page],
+    regions: &[RegionDisplay],
+    document_regions: &[DocumentRegionDisplay],
+    header_footer: &HeaderFooterSet,
+    context: &HeaderFooterExportContext,
+    selection: PageSelection,
+    setup: Option<&PageSetup>,
+) -> Result<ExportReport, ExportError> {
+    let page_count = selected_page_count(pages.len(), selection)?;
+    let bytes = export_pdf_with_presentation(
+        title,
+        pages,
+        regions,
+        document_regions,
+        header_footer,
+        context,
+        selection,
+        setup,
+    )?;
+    write_bytes_atomic(path, &bytes)?;
+    Ok(ExportReport {
+        page_count,
+        bytes: bytes.len(),
+    })
+}
+
 /// Export a worksheet's pages to PDF bytes without an editor session.
 pub fn export_worksheet_pdf(
     worksheet: &Worksheet,
     selection: PageSelection,
 ) -> Result<Vec<u8>, ExportError> {
-    let regions = evaluate_worksheet(worksheet);
-    export_pdf_from_regions(&worksheet.title, &worksheet.pages, &regions, selection)
+    let displays = crate::domain::worksheet_displays(
+        worksheet,
+        Margins::uniform(crate::page_setup::DEFAULT_MARGIN_PT),
+    );
+    let context = HeaderFooterExportContext::for_worksheet(worksheet, None);
+    export_pdf_with_presentation(
+        &worksheet.title,
+        &worksheet.pages,
+        &displays.regions,
+        &displays.document_regions,
+        &worksheet.header_footer,
+        &context,
+        selection,
+        None,
+    )
 }
 
 /// Export a worksheet using an [`EditorSession`]'s live sources and results.
@@ -1159,8 +2706,22 @@ pub fn export_worksheet_with_editor_pdf(
     editor: &EditorSession,
     selection: PageSelection,
 ) -> Result<Vec<u8>, ExportError> {
-    let regions = evaluate_worksheet_with_editor(worksheet, editor);
-    export_pdf_from_regions(&worksheet.title, &worksheet.pages, &regions, selection)
+    let displays = crate::domain::worksheet_displays_with_editor(
+        worksheet,
+        editor,
+        Margins::uniform(crate::page_setup::DEFAULT_MARGIN_PT),
+    );
+    let context = HeaderFooterExportContext::for_worksheet(worksheet, None);
+    export_pdf_with_presentation(
+        &worksheet.title,
+        &worksheet.pages,
+        &displays.regions,
+        &displays.document_regions,
+        &worksheet.header_footer,
+        &context,
+        selection,
+        None,
+    )
 }
 
 /// Build a PDF from laid-out regions and write it atomically to `path`.
@@ -1212,13 +2773,21 @@ pub fn export_worksheet_pdf_to_path(
     worksheet: &Worksheet,
     selection: PageSelection,
 ) -> Result<ExportReport, ExportError> {
-    let regions = evaluate_worksheet(worksheet);
-    export_pdf_to_path(
+    let displays = crate::domain::worksheet_displays(
+        worksheet,
+        Margins::uniform(crate::page_setup::DEFAULT_MARGIN_PT),
+    );
+    let context = HeaderFooterExportContext::for_worksheet(worksheet, None);
+    export_pdf_with_presentation_to_path(
         path,
         &worksheet.title,
         &worksheet.pages,
-        &regions,
+        &displays.regions,
+        &displays.document_regions,
+        &worksheet.header_footer,
+        &context,
         selection,
+        None,
     )
 }
 
@@ -1229,19 +2798,29 @@ pub fn export_worksheet_with_editor_pdf_to_path(
     editor: &EditorSession,
     selection: PageSelection,
 ) -> Result<ExportReport, ExportError> {
-    let regions = evaluate_worksheet_with_editor(worksheet, editor);
-    export_pdf_to_path(
+    let displays = crate::domain::worksheet_displays_with_editor(
+        worksheet,
+        editor,
+        Margins::uniform(crate::page_setup::DEFAULT_MARGIN_PT),
+    );
+    let context = HeaderFooterExportContext::for_worksheet(worksheet, None);
+    export_pdf_with_presentation_to_path(
         path,
         &worksheet.title,
         &worksheet.pages,
-        &regions,
+        &displays.regions,
+        &displays.document_regions,
+        &worksheet.header_footer,
+        &context,
         selection,
+        None,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::evaluate_worksheet;
     use mathcrab_core::{BinOp, Expr, Statement};
     use mathcrab_document::{Position, RegionKind};
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -25,10 +25,12 @@ use mathcrab_plot::{
     evaluate_plot_with_env, layout_plot, resolve_axis_expressions,
 };
 
-use crate::richtext::{InlineNode, ListKind, Paragraph, RichTextDocument, TextAlignment, TextRunStyle};
+use crate::richtext::{
+    InlineNode, ListKind, Paragraph, RichTextDocument, TextAlignment, TextRunStyle,
+};
 use crate::{
-    Area, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource,
-    PlotRegion, Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
+    Area, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource, PlotRegion,
+    Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
 };
 
 /// Render a worksheet as a self-contained HTML document.
@@ -50,9 +52,9 @@ pub fn worksheet_to_html(worksheet: &Worksheet) -> String {
     for (page_index, page) in worksheet.pages.iter().enumerate() {
         let width = finite_positive(page.width, 612.0);
         let height = finite_positive(page.height, 792.0);
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "<section class=\"page\" data-page=\"{}\" style=\"width:{:.2}pt;height:{:.2}pt\">\n",
+            "<section class=\"page\" data-page=\"{}\" style=\"width:{:.2}pt;height:{:.2}pt\">",
             page_index + 1,
             width,
             height
@@ -60,12 +62,26 @@ pub fn worksheet_to_html(worksheet: &Worksheet) -> String {
         let (header, footer) = page_header_footer(worksheet, page_index);
         if !header.is_empty() {
             let _ = write!(out, "<header class=\"page-header\">");
-            render_header_footer_html(worksheet, &header, page_index, total_pages, &options, &mut out);
+            render_header_footer_html(
+                worksheet,
+                &header,
+                page_index,
+                total_pages,
+                &options,
+                &mut out,
+            );
             out.push_str("</header>\n");
         }
         if !footer.is_empty() {
             let _ = write!(out, "<footer class=\"page-footer\">");
-            render_header_footer_html(worksheet, &footer, page_index, total_pages, &options, &mut out);
+            render_header_footer_html(
+                worksheet,
+                &footer,
+                page_index,
+                total_pages,
+                &options,
+                &mut out,
+            );
             out.push_str("</footer>\n");
         }
         let mut regions: Vec<&Region> = worksheet
@@ -81,14 +97,7 @@ pub fn worksheet_to_html(worksheet: &Worksheet) -> String {
                 .then(a.id.cmp(&b.id))
         });
         for region in regions {
-            render_region_html(
-                worksheet,
-                region,
-                &evaluation,
-                &options,
-                &mut out,
-                0,
-            );
+            render_region_html(worksheet, region, &evaluation, &options, &mut out, 0);
         }
         out.push_str("</section>\n");
     }
@@ -106,10 +115,7 @@ pub fn worksheet_to_rtf(worksheet: &Worksheet) -> String {
     out.push_str("{\\fonttbl{\\f0\\fswiss Helvetica;}{\\f1\\fmodern Courier New;}}\n");
     out.push_str("{\\colortbl ;\\red0\\green0\\blue0;");
     for (red, green, blue) in &colors {
-        let _ = write!(
-            out,
-            "\\red{red}\\green{green}\\blue{blue};"
-        );
+        let _ = write!(out, "\\red{red}\\green{green}\\blue{blue};");
     }
     out.push_str("}\n\\viewkind4\\uc1\n");
     let total_pages = worksheet.pages.len();
@@ -140,7 +146,15 @@ pub fn worksheet_to_rtf(worksheet: &Worksheet) -> String {
                 .then(a.id.cmp(&b.id))
         });
         for region in regions {
-            render_region_rtf(worksheet, region, &evaluation, &options, &colors, &mut out, 0);
+            render_region_rtf(
+                worksheet,
+                region,
+                &evaluation,
+                &options,
+                &colors,
+                &mut out,
+                0,
+            );
         }
         if !footer.is_empty() {
             render_header_footer_rtf(
@@ -359,9 +373,7 @@ fn render_region_html(
     let width_style = explicit
         .map(|size| format!("width:{:.2}pt;height:{:.2}pt;", size.width, size.height))
         .unwrap_or_default();
-    let base_style = format!(
-        "left:{x:.2}pt;top:{y:.2}pt;{width_style}"
-    );
+    let base_style = format!("left:{x:.2}pt;top:{y:.2}pt;{width_style}");
     match &region.kind {
         RegionKind::Math(statement) => {
             let _ = write!(
@@ -370,17 +382,17 @@ fn render_region_html(
                 escape_attr(&base_style)
             );
             out.push_str(&mathml_statement(statement));
-            if matches!(statement, Statement::Evaluate(_)) {
-                if let Some(result) = evaluation.results.get(&region.id) {
-                    append_html_result(result, options, out);
-                }
+            if matches!(statement, Statement::Evaluate(_))
+                && let Some(result) = evaluation.results.get(&region.id)
+            {
+                append_html_result(result, options, out);
             }
             out.push_str("</div>\n");
         }
         RegionKind::Text(text) => {
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "<div class=\"region text-region\" style=\"{}\"><pre class=\"plain-text\">{}</pre></div>\n",
+                "<div class=\"region text-region\" style=\"{}\"><pre class=\"plain-text\">{}</pre></div>",
                 escape_attr(&base_style),
                 escape_html(text)
             );
@@ -410,9 +422,9 @@ fn render_region_html(
         }
         RegionKind::Area(area) => {
             let open = if area.collapsed { "" } else { " open" };
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "<details class=\"region area-region\"{open} style=\"{}\"><summary>Area</summary>\n",
+                "<details class=\"region area-region\"{open} style=\"{}\"><summary>Area</summary>",
                 escape_attr(&base_style)
             );
             for child in &area.children {
@@ -421,9 +433,9 @@ fn render_region_html(
             out.push_str("</details>\n");
         }
         RegionKind::SolveBlock(block) => {
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "<div class=\"region solve-block\" style=\"{}\"><div class=\"container-label\">Solve block</div>\n",
+                "<div class=\"region solve-block\" style=\"{}\"><div class=\"container-label\">Solve block</div>",
                 escape_attr(&base_style)
             );
             render_solve_block_html(worksheet, block, evaluation, options, out, depth + 1);
@@ -433,9 +445,9 @@ fn render_region_html(
             out.push_str("<div class=\"page-break\"></div>\n");
         }
         RegionKind::Image(image) => {
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "<div class=\"region image-region\" style=\"{}\">{}</div>\n",
+                "<div class=\"region image-region\" style=\"{}\">{}</div>",
                 escape_attr(&base_style),
                 image_html(image)
             );
@@ -450,9 +462,9 @@ fn render_region_html(
             out.push_str("</div>\n");
         }
         RegionKind::Include(include) => {
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "<div class=\"region include-region\" style=\"{}\">Included worksheet: <code>{}</code></div>\n",
+                "<div class=\"region include-region\" style=\"{}\">Included worksheet: <code>{}</code></div>",
                 escape_attr(&base_style),
                 escape_html(&include.path)
             );
@@ -489,9 +501,9 @@ fn render_solve_block_html(
             SolveBlockRole::Constraint => "Constraint",
             SolveBlockRole::Solver => "Solver",
         };
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "<div class=\"solve-child role-{}\"><span class=\"solve-role\">{}</span>\n",
+            "<div class=\"solve-child role-{}\"><span class=\"solve-role\">{}</span>",
             label.to_lowercase(),
             label
         );
@@ -706,6 +718,8 @@ fn render_plot_svg(
     let default_size = match region.kind() {
         mathcrab_plot::PlotKind::Xy => (300.0_f32, 230.0_f32),
         mathcrab_plot::PlotKind::Polar => (250.0_f32, 250.0_f32),
+        mathcrab_plot::PlotKind::Contour => (320.0_f32, 260.0_f32),
+        mathcrab_plot::PlotKind::Plot3D => (320.0_f32, 280.0_f32),
     };
     let (width, height) = worksheet
         .region_size(region_id)
@@ -722,20 +736,20 @@ fn render_plot_svg(
         max: region.axis_expressions.x_max.as_deref(),
         tick_step: region.axis_expressions.x_tick_step.as_deref(),
     };
-    if let Some(axis) = plot.x_axes.first_mut() {
-        if let Ok(updated) = resolve_axis_expressions(env, axis, x_override) {
-            *axis = updated;
-        }
+    if let Some(axis) = plot.x_axes.first_mut()
+        && let Ok(updated) = resolve_axis_expressions(env, axis, x_override)
+    {
+        *axis = updated;
     }
     let y_override = AxisOverrideExpressions {
         min: region.axis_expressions.y_min.as_deref(),
         max: region.axis_expressions.y_max.as_deref(),
         tick_step: region.axis_expressions.y_tick_step.as_deref(),
     };
-    if let Some(axis) = plot.y_axes.first_mut() {
-        if let Ok(updated) = resolve_axis_expressions(env, axis, y_override) {
-            *axis = updated;
-        }
+    if let Some(axis) = plot.y_axes.first_mut()
+        && let Ok(updated) = resolve_axis_expressions(env, axis, y_override)
+    {
+        *axis = updated;
     }
     if let Some(hint) = region
         .x_expression
@@ -744,7 +758,9 @@ fn render_plot_svg(
         .filter(|value| is_valid_identifier(value))
     {
         let default_parameter = match plot.kind {
-            mathcrab_plot::PlotKind::Xy => "x",
+            mathcrab_plot::PlotKind::Xy
+            | mathcrab_plot::PlotKind::Contour
+            | mathcrab_plot::PlotKind::Plot3D => "x",
             mathcrab_plot::PlotKind::Polar => "theta",
         };
         if hint != default_parameter && hint != "θ" {
@@ -795,9 +811,9 @@ fn render_plot_svg(
 fn render_scene_svg(scene: &PlotScene, out: &mut String) {
     let width = finite_positive(scene.width as f32, 1.0);
     let height = finite_positive(scene.height as f32, 1.0);
-    let _ = write!(
+    let _ = writeln!(
         out,
-        "<svg class=\"plot-svg\" xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.2}pt\" height=\"{height:.2}pt\" viewBox=\"0 0 {:.2} {:.2}\" role=\"img\">\n",
+        "<svg class=\"plot-svg\" xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.2}pt\" height=\"{height:.2}pt\" viewBox=\"0 0 {:.2} {:.2}\" role=\"img\">",
         scene.width, scene.height
     );
     for op in &scene.ops {
@@ -809,7 +825,7 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                     rect.x, rect.y, rect.width, rect.height
                 );
                 append_svg_fill(*fill, out);
-                append_svg_stroke(stroke.map(|stroke| svg_stroke_attrs(stroke)), out);
+                append_svg_stroke(stroke.map(svg_stroke_attrs), out);
                 out.push_str("/>\n");
             }
             PlotDrawOp::Polyline { points, stroke } => {
@@ -824,11 +840,10 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                 out.push_str(&svg_stroke_attrs(*stroke));
                 out.push_str("/>\n");
             }
-            PlotDrawOp::Line { from, to, stroke }
-            | PlotDrawOp::Marker { from, to, stroke } => {
-                let _ = write!(
+            PlotDrawOp::Line { from, to, stroke } | PlotDrawOp::Marker { from, to, stroke } => {
+                let _ = writeln!(
                     out,
-                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\"{} />\n",
+                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\"{} />",
                     from.x,
                     from.y,
                     to.x,
@@ -836,10 +851,34 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                     svg_stroke_attrs(*stroke)
                 );
             }
-            PlotDrawOp::Bar { rect, color } => {
+            PlotDrawOp::Polygon {
+                points,
+                fill,
+                stroke,
+            } => {
+                if points.len() < 3 {
+                    continue;
+                }
+                out.push_str("<polygon points=\"");
+                for point in points {
+                    let _ = write!(out, "{:.2},{:.2} ", point.x, point.y);
+                }
+                out.push('"');
                 let _ = write!(
                     out,
-                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{}\"{}/>\n",
+                    " fill=\"{}\"{}",
+                    plot_color_hex(*fill),
+                    svg_opacity_attr(*fill)
+                );
+                if let Some(stroke) = stroke {
+                    out.push_str(&svg_stroke_attrs(*stroke));
+                }
+                out.push_str("/>\n");
+            }
+            PlotDrawOp::Bar { rect, color } => {
+                let _ = writeln!(
+                    out,
+                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{}\"{}/>",
                     rect.x,
                     rect.y,
                     rect.width,
@@ -858,9 +897,9 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                 let color_hex = plot_color_hex(*color);
                 match symbol {
                     PlotSymbolKind::Circle => {
-                        let _ = write!(
+                        let _ = writeln!(
                             out,
-                            "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{color_hex}\"{}/>\n",
+                            "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{color_hex}\"{}/>",
                             center.x,
                             center.y,
                             r,
@@ -868,9 +907,9 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                         );
                     }
                     PlotSymbolKind::Square => {
-                        let _ = write!(
+                        let _ = writeln!(
                             out,
-                            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{color_hex}\"{}/>\n",
+                            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{color_hex}\"{}/>",
                             center.x - r,
                             center.y - r,
                             r * 2.0,
@@ -879,21 +918,30 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                         );
                     }
                     PlotSymbolKind::Diamond => {
-                        let _ = write!(
+                        let _ = writeln!(
                             out,
-                            "<polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{color_hex}\"{}/>\n",
-                            center.x, center.y - r, center.x + r, center.y,
-                            center.x, center.y + r, center.x - r, center.y,
+                            "<polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{color_hex}\"{}/>",
+                            center.x,
+                            center.y - r,
+                            center.x + r,
+                            center.y,
+                            center.x,
+                            center.y + r,
+                            center.x - r,
+                            center.y,
                             svg_opacity_attr(*color)
                         );
                     }
                     PlotSymbolKind::Triangle => {
-                        let _ = write!(
+                        let _ = writeln!(
                             out,
-                            "<polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{color_hex}\"{}/>\n",
-                            center.x, center.y - r,
-                            center.x + r, center.y + r,
-                            center.x - r, center.y + r,
+                            "<polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{color_hex}\"{}/>",
+                            center.x,
+                            center.y - r,
+                            center.x + r,
+                            center.y + r,
+                            center.x - r,
+                            center.y + r,
                             svg_opacity_attr(*color)
                         );
                     }
@@ -910,9 +958,9 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                             ]
                         };
                         for (x1, y1, x2, y2) in lines {
-                            let _ = write!(
+                            let _ = writeln!(
                                 out,
-                                "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{color_hex}\" stroke-width=\"{:.2}\"{}/>\n",
+                                "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{color_hex}\" stroke-width=\"{:.2}\"{}/>",
                                 (r * 0.35).max(0.5),
                                 svg_opacity_attr(*color)
                             );
@@ -949,7 +997,7 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                         rotation_deg, position.x, position.y
                     );
                 }
-                let _ = write!(out, ">{}</text>\n", escape_html(text));
+                let _ = writeln!(out, ">{}</text>", escape_html(text));
             }
         }
     }
@@ -1000,7 +1048,11 @@ fn svg_opacity_attr(color: PlotColor) -> String {
     if color.a == 255 {
         String::new()
     } else {
-        format!(" fill-opacity=\"{:.3}\" stroke-opacity=\"{:.3}\"", f32::from(color.a) / 255.0, f32::from(color.a) / 255.0)
+        format!(
+            " fill-opacity=\"{:.3}\" stroke-opacity=\"{:.3}\"",
+            f32::from(color.a) / 255.0,
+            f32::from(color.a) / 255.0
+        )
     }
 }
 
@@ -1092,9 +1144,7 @@ fn mathml_statement(statement: &Statement) -> String {
         }
         Statement::Evaluate(expr) => mathml_expr(expr),
     };
-    format!(
-        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"inline\">{body}</math>"
-    )
+    format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"inline\">{body}</math>")
 }
 
 fn mathml_expr(expr: &Expr) -> String {
@@ -1112,16 +1162,8 @@ fn mathml_expr(expr: &Expr) -> String {
         Expr::Not(inner) => format!("<mrow><mo>¬</mo>{}</mrow>", mathml_expr(inner)),
         Expr::Call { name, args } => mathml_call(name, args),
         Expr::Binary { op, lhs, rhs } => match op {
-            BinOp::Div => format!(
-                "<mfrac>{}{}</mfrac>",
-                mathml_expr(lhs),
-                mathml_expr(rhs)
-            ),
-            BinOp::Pow => format!(
-                "<msup>{}{}</msup>",
-                mathml_expr(lhs),
-                mathml_expr(rhs)
-            ),
+            BinOp::Div => format!("<mfrac>{}{}</mfrac>", mathml_expr(lhs), mathml_expr(rhs)),
+            BinOp::Pow => format!("<msup>{}{}</msup>", mathml_expr(lhs), mathml_expr(rhs)),
             _ => {
                 let symbol = match op {
                     BinOp::Add => "+",
@@ -1169,7 +1211,11 @@ fn mathml_expr(expr: &Expr) -> String {
         }
         Expr::Vector(items) => format!(
             "<mrow><mo>[</mo>{}<mo>]</mo></mrow>",
-            items.iter().map(mathml_expr).collect::<Vec<_>>().join("<mo>,</mo>")
+            items
+                .iter()
+                .map(mathml_expr)
+                .collect::<Vec<_>>()
+                .join("<mo>,</mo>")
         ),
         Expr::Matrix { rows, cols, data } => {
             let mut out = String::from("<mrow><mo>[</mo><mtable>");
@@ -1278,12 +1324,7 @@ fn mathml_expr(expr: &Expr) -> String {
     }
 }
 
-fn mathml_iteration(
-    symbol: &str,
-    var: &str,
-    bounds: &IterationBounds,
-    body: &Expr,
-) -> String {
+fn mathml_iteration(symbol: &str, var: &str, bounds: &IterationBounds, body: &Expr) -> String {
     match bounds {
         IterationBounds::Bounds { lower, upper } => format!(
             "<mrow><munderover><mo>{symbol}</mo><mrow><mi>{}</mi><mo>=</mo>{}</mrow>{}</munderover>{}</mrow>",
@@ -1325,10 +1366,7 @@ fn mathml_call(name: &str, args: &[Expr]) -> String {
             mathml_expr(&args[0]),
             mathml_expr(&args[1])
         ),
-        ("inverse", 1) => format!(
-            "<msup>{}</msup>",
-            mathml_expr(&args[0])
-        ),
+        ("inverse", 1) => format!("<msup>{}</msup>", mathml_expr(&args[0])),
         ("matrow", 2) | ("matcol", 2) => format!(
             "<msub>{}<mrow>{}</mrow></msub>",
             mathml_expr(&args[0]),
@@ -1345,7 +1383,11 @@ fn mathml_call(name: &str, args: &[Expr]) -> String {
             mathml_expr(&args[1])
         ),
         _ => {
-            let rendered = args.iter().map(mathml_expr).collect::<Vec<_>>().join("<mo>,</mo>");
+            let rendered = args
+                .iter()
+                .map(mathml_expr)
+                .collect::<Vec<_>>()
+                .join("<mo>,</mo>");
             format!(
                 "<mrow><mi>{}</mi><mo>(</mo>{rendered}<mo>)</mo></mrow>",
                 escape_xml(name)
@@ -1431,7 +1473,10 @@ fn mathml_program_step(step: &ProgramStep) -> String {
         }
         ProgramStep::Break => "<mi>break</mi>".to_string(),
         ProgramStep::Continue => "<mi>continue</mi>".to_string(),
-        ProgramStep::Return(expr) => format!("<mrow><mi>return</mi><mspace width=\"0.25em\"/>{}</mrow>", mathml_expr(expr)),
+        ProgramStep::Return(expr) => format!(
+            "<mrow><mi>return</mi><mspace width=\"0.25em\"/>{}</mrow>",
+            mathml_expr(expr)
+        ),
         ProgramStep::Expr(expr) => mathml_expr(expr),
     }
 }
@@ -1580,11 +1625,17 @@ fn render_region_rtf(
                 match plot.kind() {
                     mathcrab_plot::PlotKind::Xy => "XY plot".to_string(),
                     mathcrab_plot::PlotKind::Polar => "Polar plot".to_string(),
+                    mathcrab_plot::PlotKind::Contour => "Contour plot".to_string(),
+                    mathcrab_plot::PlotKind::Plot3D => "3D plot".to_string(),
                 }
             } else {
                 plot.plot.title.clone()
             };
-            let _ = writeln!(out, "\\pard\\plain\\f0\\b\\fs22 {}\\b0\\par", rtf_escape(&title));
+            let _ = writeln!(
+                out,
+                "\\pard\\plain\\f0\\b\\fs22 {}\\b0\\par",
+                rtf_escape(&title)
+            );
             for trace in &plot.plot.traces {
                 let label = trace.name.clone().unwrap_or_default();
                 let expression = match plot.kind() {
@@ -1597,6 +1648,9 @@ fn render_region_rtf(
                         .r_expr
                         .clone()
                         .unwrap_or_else(|| trace.theta_expr.clone().unwrap_or_default()),
+                    mathcrab_plot::PlotKind::Contour | mathcrab_plot::PlotKind::Plot3D => {
+                        trace.data_expr.clone().unwrap_or_default()
+                    }
                 };
                 let _ = writeln!(
                     out,
@@ -1657,7 +1711,11 @@ fn render_region_rtf(
                 })
                 .collect::<Vec<_>>()
                 .join("\\tab ");
-            let _ = writeln!(out, "\\pard\\plain\\f0\\b {}\\b0\\par", rtf_escape(&header.replace("\\tab ", "\t")));
+            let _ = writeln!(
+                out,
+                "\\pard\\plain\\f0\\b {}\\b0\\par",
+                rtf_escape(&header.replace("\\tab ", "\t"))
+            );
             for row in &table.rows {
                 let line = row
                     .iter()
@@ -1733,10 +1791,7 @@ fn render_paragraph_rtf(
         crate::NamedTextStyle::Normal => 22,
     };
     let indent = u32::from(paragraph.style.indent_level) * 360;
-    let _ = write!(
-        out,
-        "\\pard\\plain\\f0{align}\\fs{size}\\li{indent} "
-    );
+    let _ = write!(out, "\\pard\\plain\\f0{align}\\fs{size}\\li{indent} ");
     match paragraph.style.list_kind {
         ListKind::Bullet => out.push_str("\\bullet  "),
         ListKind::Numbered => {
@@ -1895,7 +1950,9 @@ fn expr_linear(expr: &Expr) -> String {
             ("cross", 2) => format!("({}) × ({})", expr_linear(&args[0]), expr_linear(&args[1])),
             ("inverse", 1) => format!("({})^-1", expr_linear(&args[0])),
             ("xor", 2) => format!("({}) ⊕ ({})", expr_linear(&args[0]), expr_linear(&args[1])),
-            ("element_of", 2) => format!("({}) ∈ ({})", expr_linear(&args[0]), expr_linear(&args[1])),
+            ("element_of", 2) => {
+                format!("({}) ∈ ({})", expr_linear(&args[0]), expr_linear(&args[1]))
+            }
             _ => format!(
                 "{name}({})",
                 args.iter().map(expr_linear).collect::<Vec<_>>().join(", ")
@@ -1963,14 +2020,14 @@ fn expr_linear(expr: &Expr) -> String {
         Expr::Index { target, indices } => format!(
             "{}[{}]",
             expr_linear(target),
-            indices.iter().map(expr_linear).collect::<Vec<_>>().join(", ")
+            indices
+                .iter()
+                .map(expr_linear)
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         Expr::Derivative { var, order, body } => match order {
-            Some(order) => format!(
-                "diff({}, {var}, {})",
-                expr_linear(body),
-                expr_linear(order)
-            ),
+            Some(order) => format!("diff({}, {var}, {})", expr_linear(body), expr_linear(order)),
             None => format!("diff({}, {var})", expr_linear(body)),
         },
         Expr::PartialDerivative { var, order, body } => match order {
@@ -2007,7 +2064,11 @@ fn expr_linear(expr: &Expr) -> String {
                 expr_linear(upper)
             ),
             IterationBounds::Range(range) => {
-                format!("sum({}, {var} in {})", expr_linear(body), expr_linear(range))
+                format!(
+                    "sum({}, {var} in {})",
+                    expr_linear(body),
+                    expr_linear(range)
+                )
             }
         },
         Expr::Product { var, bounds, body } => match bounds {
@@ -2018,7 +2079,11 @@ fn expr_linear(expr: &Expr) -> String {
                 expr_linear(upper)
             ),
             IterationBounds::Range(range) => {
-                format!("prod({}, {var} in {})", expr_linear(body), expr_linear(range))
+                format!(
+                    "prod({}, {var} in {})",
+                    expr_linear(body),
+                    expr_linear(range)
+                )
             }
         },
         Expr::Gradient { vars, body } => {
@@ -2041,7 +2106,11 @@ fn expr_linear(expr: &Expr) -> String {
                 expr_linear(target)
             )
         }
-        Expr::Program(steps) => steps.iter().map(program_step_linear).collect::<Vec<_>>().join("; "),
+        Expr::Program(steps) => steps
+            .iter()
+            .map(program_step_linear)
+            .collect::<Vec<_>>()
+            .join("; "),
     }
 }
 
@@ -2059,7 +2128,11 @@ fn program_step_linear(step: &ProgramStep) -> String {
             let mut out = format!(
                 "if {} ({})",
                 expr_linear(condition),
-                then_body.iter().map(program_step_linear).collect::<Vec<_>>().join("; ")
+                then_body
+                    .iter()
+                    .map(program_step_linear)
+                    .collect::<Vec<_>>()
+                    .join("; ")
             );
             for branch in branches {
                 let label = match branch.kind {
@@ -2069,13 +2142,22 @@ fn program_step_linear(step: &ProgramStep) -> String {
                 out.push_str(&format!(
                     " {label} {} ({})",
                     expr_linear(&branch.condition),
-                    branch.body.iter().map(program_step_linear).collect::<Vec<_>>().join("; ")
+                    branch
+                        .body
+                        .iter()
+                        .map(program_step_linear)
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ));
             }
             if let Some(else_body) = else_body {
                 out.push_str(&format!(
                     " else ({})",
-                    else_body.iter().map(program_step_linear).collect::<Vec<_>>().join("; ")
+                    else_body
+                        .iter()
+                        .map(program_step_linear)
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ));
             }
             out
@@ -2087,17 +2169,30 @@ fn program_step_linear(step: &ProgramStep) -> String {
         } => format!(
             "for {var} in {} ({})",
             expr_linear(iterable),
-            body.iter().map(program_step_linear).collect::<Vec<_>>().join("; ")
+            body.iter()
+                .map(program_step_linear)
+                .collect::<Vec<_>>()
+                .join("; ")
         ),
         ProgramStep::While { condition, body } => format!(
             "while {} ({})",
             expr_linear(condition),
-            body.iter().map(program_step_linear).collect::<Vec<_>>().join("; ")
+            body.iter()
+                .map(program_step_linear)
+                .collect::<Vec<_>>()
+                .join("; ")
         ),
         ProgramStep::Try { body, on_error } => format!(
             "try ({}) on error ({})",
-            body.iter().map(program_step_linear).collect::<Vec<_>>().join("; "),
-            on_error.iter().map(program_step_linear).collect::<Vec<_>>().join("; ")
+            body.iter()
+                .map(program_step_linear)
+                .collect::<Vec<_>>()
+                .join("; "),
+            on_error
+                .iter()
+                .map(program_step_linear)
+                .collect::<Vec<_>>()
+                .join("; ")
         ),
         ProgramStep::Break => "break".to_string(),
         ProgramStep::Continue => "continue".to_string(),
