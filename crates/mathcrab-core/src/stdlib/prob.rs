@@ -1,7 +1,7 @@
 //! Probability distributions, quantiles, deterministic samplers, and `rnd`/`Seed`.
 
-use std::cell::Cell;
 use std::f64::consts::{PI, SQRT_2};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::ValueError;
 use crate::numeric::Number;
@@ -15,17 +15,17 @@ const RNG_MODULUS: u64 = 2_147_483_647;
 const RNG_MULTIPLIER: u64 = 48_271;
 
 /// Advance the Park-Miller state shared through [`crate::Environment`].
-fn uniform(rng: &Cell<u64>) -> f64 {
-    let mut state = rng.get();
+fn uniform(rng: &AtomicU64) -> f64 {
+    let mut state = rng.load(Ordering::Relaxed);
     if state == 0 || state >= RNG_MODULUS {
         state = 1;
     }
     let next = (state * RNG_MULTIPLIER) % RNG_MODULUS;
-    rng.set(next);
+    rng.store(next, Ordering::Relaxed);
     next as f64 / RNG_MODULUS as f64
 }
 
-fn standard_normal(rng: &Cell<u64>) -> f64 {
+fn standard_normal(rng: &AtomicU64) -> f64 {
     let u1 = uniform(rng).max(1e-300);
     let u2 = uniform(rng);
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
@@ -35,7 +35,7 @@ fn standard_normal(rng: &Cell<u64>) -> f64 {
 pub(crate) fn dispatch(
     name: &str,
     args: &[Value],
-    rng: &Cell<u64>,
+    rng: &AtomicU64,
 ) -> Option<Result<Value, ValueError>> {
     Some(match name {
         // Normal
@@ -1482,7 +1482,7 @@ fn sample_count<'a>(
     Ok((count as usize, &args[1..]))
 }
 
-fn gamma_sample(rng: &Cell<u64>, shape: f64) -> Result<f64, ValueError> {
+fn gamma_sample(rng: &AtomicU64, shape: f64) -> Result<f64, ValueError> {
     if shape < 1.0 {
         let g = gamma_sample(rng, shape + 1.0)?;
         let u = uniform(rng).max(1e-300);
@@ -1511,7 +1511,7 @@ fn gamma_sample(rng: &Cell<u64>, shape: f64) -> Result<f64, ValueError> {
     Err(ValueError::NonFiniteResult)
 }
 
-fn builtin_rnorm(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rnorm(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rnorm", 3)?;
     let (mu, sigma) = normal_params(params)?;
     let mut out = Vec::with_capacity(count);
@@ -1521,7 +1521,7 @@ fn builtin_rnorm(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
     super::real_vector_value(out)
 }
 
-fn builtin_runif(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_runif(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "runif", 3)?;
     let (a, b) = interval_params(params)?;
     let mut out = Vec::with_capacity(count);
@@ -1531,7 +1531,7 @@ fn builtin_runif(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
     super::real_vector_value(out)
 }
 
-fn builtin_rexp(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rexp(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rexp", 2)?;
     let rate = positive_param(params, 0, "rate")?;
     let mut out = Vec::with_capacity(count);
@@ -1542,7 +1542,7 @@ fn builtin_rexp(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
     super::real_vector_value(out)
 }
 
-fn builtin_rgamma(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rgamma(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rgamma", 2)?;
     let shape = positive_param(params, 0, "shape")?;
     let mut out = Vec::with_capacity(count);
@@ -1552,7 +1552,7 @@ fn builtin_rgamma(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> 
     super::real_vector_value(out)
 }
 
-fn builtin_rbeta(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rbeta(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rbeta", 3)?;
     let (a, b) = two_positive_params(params, "shape")?;
     let mut out = Vec::with_capacity(count);
@@ -1568,7 +1568,7 @@ fn builtin_rbeta(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
     super::real_vector_value(out)
 }
 
-fn builtin_rchisq(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rchisq(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rchisq", 2)?;
     let df = positive_param(params, 0, "degrees of freedom")?;
     let mut out = Vec::with_capacity(count);
@@ -1578,7 +1578,7 @@ fn builtin_rchisq(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> 
     super::real_vector_value(out)
 }
 
-fn builtin_rt(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rt(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rt", 2)?;
     let df = positive_param(params, 0, "degrees of freedom")?;
     let mut out = Vec::with_capacity(count);
@@ -1590,7 +1590,7 @@ fn builtin_rt(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
     super::real_vector_value(out)
 }
 
-fn builtin_rf(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rf(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rF", 3)?;
     let (d1, d2) = two_positive_params(params, "degrees of freedom")?;
     let mut out = Vec::with_capacity(count);
@@ -1602,7 +1602,7 @@ fn builtin_rf(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
     super::real_vector_value(out)
 }
 
-fn builtin_rweibull(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rweibull(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rweibull", 2)?;
     let shape = positive_param(params, 0, "shape")?;
     let mut out = Vec::with_capacity(count);
@@ -1613,7 +1613,7 @@ fn builtin_rweibull(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError
     super::real_vector_value(out)
 }
 
-fn builtin_rlnorm(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rlnorm(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rlnorm", 3)?;
     let (mu, sigma) = normal_params(params)?;
     let mut out = Vec::with_capacity(count);
@@ -1623,7 +1623,7 @@ fn builtin_rlnorm(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> 
     super::real_vector_value(out)
 }
 
-fn builtin_rcauchy(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rcauchy(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rcauchy", 3)?;
     let (location, scale) = location_scale_params(params)?;
     let mut out = Vec::with_capacity(count);
@@ -1633,7 +1633,7 @@ fn builtin_rcauchy(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError>
     super::real_vector_value(out)
 }
 
-fn builtin_rlogis(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rlogis(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rlogis", 3)?;
     let (location, scale) = location_scale_params(params)?;
     let mut out = Vec::with_capacity(count);
@@ -1644,7 +1644,7 @@ fn builtin_rlogis(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> 
     super::real_vector_value(out)
 }
 
-fn builtin_rbinom(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rbinom(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rbinom", 3)?;
     let n = nonnegative_int_param(params, 0, "trials")? as i64;
     let prob = probability_param(params, 1)?;
@@ -1656,7 +1656,7 @@ fn builtin_rbinom(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> 
     super::real_vector_value(out)
 }
 
-fn builtin_rpois(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rpois(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rpois", 2)?;
     let lambda = positive_param(params, 0, "mean")?;
     let mut out = Vec::with_capacity(count);
@@ -1667,7 +1667,7 @@ fn builtin_rpois(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
     super::real_vector_value(out)
 }
 
-fn builtin_rgeom(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rgeom(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rgeom", 2)?;
     let prob = probability_param(params, 0)?;
     if prob <= 0.0 {
@@ -1683,7 +1683,7 @@ fn builtin_rgeom(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
     super::real_vector_value(out)
 }
 
-fn builtin_rhypergeom(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rhypergeom(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rhypergeom", 4)?;
     let (a, b, n) = hyper_params(params)?;
     let mut out = Vec::with_capacity(count);
@@ -1694,7 +1694,7 @@ fn builtin_rhypergeom(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueErr
     super::real_vector_value(out)
 }
 
-fn builtin_rnbinom(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rnbinom(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let (count, params) = sample_count(args, "rnbinom", 3)?;
     let n = positive_int_param(params, 0, "size")?;
     let q = probability_param(params, 1)?;
@@ -1722,7 +1722,7 @@ fn builtin_rnbinom(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError>
     super::real_vector_value(out)
 }
 
-fn builtin_rnd(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
+fn builtin_rnd(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
     let x = match args {
         [x] => x,
         _ => return Err(wrong_arity("rnd", "1", args.len())),
@@ -1759,8 +1759,8 @@ fn builtin_rnd(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
     }
 }
 
-fn builtin_seed(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
-    let previous = rng.get().clamp(1, RNG_MODULUS - 1);
+fn builtin_seed(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
+    let previous = rng.load(Ordering::Relaxed).clamp(1, RNG_MODULUS - 1);
     match args {
         [] => real_f64(previous as f64),
         [x] => {
@@ -1783,7 +1783,7 @@ fn builtin_seed(args: &[Value], rng: &Cell<u64>) -> Result<Value, ValueError> {
                     "seed must be an integer between 1 and 2147483647".into(),
                 ));
             }
-            rng.set(rounded as u64);
+            rng.store(rounded as u64, Ordering::Relaxed);
             real_f64(previous as f64)
         }
         _ => Err(wrong_arity("Seed", "1", args.len())),

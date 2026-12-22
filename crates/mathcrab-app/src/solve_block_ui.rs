@@ -99,7 +99,10 @@ fn parse_constraint(region: &Region) -> Result<ParsedConstraint, String> {
     };
     let expr = match statement {
         Statement::Evaluate(expr) => expr,
-        Statement::Define { .. } | Statement::DefineFunction { .. } => {
+        Statement::Define { .. }
+        | Statement::GlobalDefine { .. }
+        | Statement::DefineFunction { .. }
+        | Statement::SymbolicEval { .. } => {
             return Err(format!(
                 "constraint region {} must be an equation or inequality",
                 region.id
@@ -266,7 +269,7 @@ pub fn evaluate_solve_block(
                     ));
                 };
                 match statement {
-                    Statement::Define { name, expr } => {
+                    Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
                         let value = env
                             .eval(expr)
                             .map_err(|error| format!("guess `{name}` error: {error}"))?;
@@ -276,7 +279,9 @@ pub fn evaluate_solve_block(
                             guess_map.push((name.clone(), value));
                         }
                     }
-                    Statement::Evaluate(_) | Statement::DefineFunction { .. } => {
+                    Statement::Evaluate(_)
+                    | Statement::DefineFunction { .. }
+                    | Statement::SymbolicEval { .. } => {
                         return Err(format!(
                             "guess region {} must define a variable (`x := value`)",
                             child.region.id
@@ -591,6 +596,12 @@ mod tests {
         };
         let error = evaluate_solve_block(&no_guess, &env, &FormatOptions::default()).unwrap_err();
         assert!(error.contains("no guess value"), "{error}");
+    }
+
+    #[test]
+    fn environment_is_send_and_sync_for_solver_closures() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Environment>();
     }
 
     #[test]

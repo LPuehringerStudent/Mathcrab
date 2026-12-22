@@ -5,7 +5,7 @@
 //! core operator/linear-algebra dispatch, and [`all_function_docs`] exposes a
 //! static metadata table for the Functions browser.
 
-use std::cell::Cell;
+use std::sync::atomic::AtomicU64;
 
 mod bessel;
 mod dd;
@@ -37,7 +37,7 @@ pub(crate) fn dispatch(
     name: &str,
     args: &[Value],
     origin: i64,
-    rng: &Cell<u64>,
+    rng: &AtomicU64,
 ) -> Option<Result<Value, ValueError>> {
     if let Some(sentinel) = util::sentinel_arg(args) {
         return Some(Ok(sentinel));
