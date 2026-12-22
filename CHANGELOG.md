@@ -108,6 +108,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- P0 container, placeholder and program-navigation blockers:
+  - Incomplete structured math expressions now keep their full 2D tree and
+    placeholder slots across commit/Esc/click-away/re-open and undo/redo
+    (integrals, derivatives, roots, matrices and unfinished program blocks no
+    longer collapse to a stale last-valid AST or show `unexpected character ▯`);
+    empty slots render as clean Mathcad-style dashed placeholder boxes.
+  - Solve Blocks are real editable containers with unclipped vertical
+    `Guess Values` / `Constraints` / `Solver` bands. Users can click a band to
+    type real 2D math regions (`x := 1`, equality constraints `x^2 = 9` /
+    `x^2 == 9`, inequality constraints `x <= 5` / `x >= 0`, `Find(x) =`,
+    `Minerr`, `Minimize`, `Maximize`, `Odesolve`), add/edit/delete multiple
+    guesses and constraints, evaluate live with `mathcrab-core`, undo/redo, and
+    save/reopen the block and its children.
+  - Collapsible Areas are real containers: insertion avoids overlapping existing
+    regions or wraps the selection, typing inside an expanded area creates child
+    regions, dragging regions into/out of an area adopts/detaches them, the
+    header shows a real child count and `−`/`+` collapse toggle, collapsing hides
+    children and shifts downstream regions cleanly while children keep evaluating
+    in reading order, and children persist in `.mcrab`.
+  - Programs can be continued after `for`/`while`/`if`/`try` bodies from the
+    keyboard (`Right`/`Down`, `Shift+Enter`, Space+Enter, Enter on an empty inner
+    line, and Backspace deleting empty placeholder lines without dropping the
+    enclosing loop), and program rendering now uses Prime 12's double/nested
+    vertical bars (including PDF export), `for i ∈ 1..n`, and variable-styled
+    local program variables such as `s`.
+- Mathcad-style plot regions: unselected plots now show borderless typeset trace
+  and X-axis expressions with no empty `min`/`tick`/`max` form boxes, custom
+  Y/r limit expressions outside the chart border, and a full
+  width chart canvas; selected plots expose compact inline axis-limit edit fields
+  near the axis ends; `Tab`/`Shift+Tab` cycle through plot fields instead of
+  leaving for app chrome; `Ctrl+G` converts Latin letters to Greek in plot fields
+  (and polar traces accept both `theta` and `θ`); the Legend toggle renders a
+  visible swatch legend for named and unnamed traces in screen and vector PDF
+  output; plot hover dots/readouts snap to the nearest trace sample; Add Trace
+  focuses the new expression; polar angular ticks use 30° steps with non-overlapping
+  labels; and 3D surfaces/meshes/scatter geometry clip to the plot canvas with
+  collision-free axis labels when zoomed.
 - `.mcrab` v0 now round-trips every math AST node, so worksheets containing
   global definitions (`≡`), symbolic evaluation with keyword/modifier stacks
   (`→`), calculus operators (`d/dx`, `∫`, `∑`, `∏`, `∇`, limits), and program

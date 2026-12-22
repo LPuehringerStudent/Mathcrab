@@ -23,6 +23,7 @@ use mathcrab_app::plot_ui::{
     MIN_PLOT_HEIGHT_PT, MIN_PLOT_WIDTH_PT, PlotFieldId, PlotHover, PlotRenderData,
 };
 use mathcrab_app::recalc::IncrementalEngine;
+use mathcrab_app::render_bridge::Point;
 use mathcrab_app::ribbon_model::RibbonAction;
 use mathcrab_app::session::EditorSession;
 use mathcrab_app::startup::StartupOptions;
@@ -815,12 +816,18 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
         .set_plot_field_value(plot_id, PlotFieldId::TraceY(1), "g(x) * 1 m");
     harness.run();
 
-    // Hover over the plot area: crosshair coordinate readout in axis units.
+    // Hover over the plot area: crosshair readout snaps to the nearest
+    // actual trace sample (showing the curve value, not the raw pointer).
+    let region_rect = harness.get_by_label_contains("XY plot region").rect();
     let (_, render) = plot_display(harness.state(), plot_id);
     let area = render.scene.plot_area;
+    let pointer_local = Point {
+        x: area.x as f32 + area.width as f32 * 0.5,
+        y: area.y as f32 + area.height as f32 * 0.5,
+    };
     let pointer = egui::pos2(
-        region_rect.min.x + (REGION_PADDING + area.x as f32 + area.width as f32 * 0.5) * zoom,
-        region_rect.min.y + (REGION_PADDING + area.y as f32 + area.height as f32 * 0.5) * zoom,
+        region_rect.min.x + (REGION_PADDING + pointer_local.x) * zoom,
+        region_rect.min.y + (REGION_PADDING + pointer_local.y) * zoom,
     );
     harness.hover_at(pointer);
     harness.step();
@@ -838,15 +845,48 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
     assert!(readout.contains(" m"), "y axis unit appears: {readout}");
     let (_, render_at_hover) = plot_display(harness.state(), plot_id);
     let evaluated_hover = render_at_hover.evaluated.as_ref().unwrap();
-    let expected_x = (evaluated_hover.x_axes[0].min + evaluated_hover.x_axes[0].max) * 0.5;
-    let expected_y = (evaluated_hover.y_axes[0].min + evaluated_hover.y_axes[0].max) * 0.5;
+    let x_axis = &evaluated_hover.x_axes[0];
+    let y_axis = &evaluated_hover.y_axes[0];
+    let mut nearest_dist2 = f64::INFINITY;
+    let mut matched_sample = false;
+    let max_tie_tolerance = 1.0e-2;
+    for trace in &evaluated_hover.traces {
+        for segment in &trace.segments {
+            for sample in segment {
+                let px = area.x + (sample.x - x_axis.min) / (x_axis.max - x_axis.min) * area.width;
+                let py = area.y + (y_axis.max - sample.y) / (y_axis.max - y_axis.min) * area.height;
+                let dist2 = (px - f64::from(pointer_local.x)).powi(2)
+                    + (py - f64::from(pointer_local.y)).powi(2);
+                if dist2 < nearest_dist2 {
+                    nearest_dist2 = dist2;
+                }
+                if (sample.x - x_value).abs() < 1.0e-6 && (sample.y - y_value).abs() < 1.0e-6 {
+                    matched_sample = true;
+                    assert!(
+                        (f64::from(hover.content_point.x) - px).abs() < 1.0e-3
+                            && (f64::from(hover.content_point.y) - py).abs() < 1.0e-3,
+                        "hover dot must match its snapped sample position: {hover:?} vs ({px}, {py})"
+                    );
+                }
+            }
+        }
+    }
     assert!(
-        (x_value - expected_x).abs() < 0.05,
-        "midpoint x {x_value} vs {expected_x}"
+        matched_sample,
+        "hover readout ({x_value}, {y_value}) must be an actual trace sample"
     );
+    let snapped_dist2 = (f64::from(hover.content_point.x) - f64::from(pointer_local.x)).powi(2)
+        + (f64::from(hover.content_point.y) - f64::from(pointer_local.y)).powi(2);
     assert!(
-        (y_value - expected_y).abs() < 0.05,
-        "midpoint y {y_value} vs {expected_y}"
+        snapped_dist2 <= nearest_dist2 + max_tie_tolerance,
+        "hover dot must snap to the nearest trace sample: snapped_dist2={snapped_dist2} nearest={nearest_dist2}"
+    );
+    // The snapped curve value differs from the raw pointer midpoint value.
+    let raw_y = y_axis.min + (y_axis.max - y_axis.min) * 0.5;
+    assert!(
+        (y_value - raw_y).abs() > 1.0e-3
+            || (x_value - (x_axis.min + x_axis.max) * 0.5).abs() > 1.0e-3,
+        "hover readout must show a curve sample, not the pointer midpoint"
     );
     assert!(matches!(
         harness.state().plot_hover(),
@@ -1112,6 +1152,202 @@ fn fresh_plot_add_and_remove_trace_controls_preserve_remaining_traces() {
         "deleting a trace preserves remaining custom colors"
     );
     assert!(render.is_ok(), "{:?}", render.error);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
+    let dir = temp_dir("interactions");
+    let app = MathcrabApp::with_paths(
+        StartupOptions::default(),
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    let mut harness = build_harness(app);
+
+    // Ctrl+2 inserts an XY plot and focuses its first trace expression.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num2);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(0)))
+    );
+
+    // Ctrl+G converts the Latin letter before the caret to Greek in a plot
+    // expression field.
+    harness.event(egui::Event::Text("sin(q)".into()));
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::G);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(0)))
+    );
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), 0);
+    assert_eq!(plot.plot.traces[0].y_expr.as_deref(), Some("sin(θ)"));
+
+    harness
+        .state_mut()
+        .set_plot_field_value(0, PlotFieldId::TraceY(0), "sin(x)");
+    harness.run();
+
+    // Tab / Shift+Tab cycle through the plot's own fields instead of leaving
+    // the plot for app chrome.
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(0)))
+    );
+    let expected_order = [
+        PlotFieldId::XExpression,
+        PlotFieldId::XMin,
+        PlotFieldId::XTickStep,
+        PlotFieldId::XMax,
+        PlotFieldId::YMin,
+        PlotFieldId::YTickStep,
+        PlotFieldId::YMax,
+        PlotFieldId::TraceY(0),
+    ];
+    for expected in expected_order {
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+        assert_eq!(
+            harness.state().plot_field_editing(),
+            Some((0, expected)),
+            "Tab must stay inside plot fields"
+        );
+    }
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::YMax))
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().plot_field_editing(), None);
+
+    // Escaping editing leaves the plot selected; Shift+Tab starts at the last
+    // field so keyboard traversal can enter from either direction.
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::YMax))
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().plot_field_editing(), None);
+
+    // Clicking Add Trace focuses the newly added trace expression.
+    harness.get_by_label("Plots").click();
+    harness.run();
+    harness.get_by_label("Add Trace").click();
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), 0);
+    let new_trace = plot.plot.traces.len() - 1;
+    assert_eq!(new_trace, 1);
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(new_trace)))
+    );
+    // Tab from the second trace advances to X, and Shift+Tab returns.
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::XExpression))
+    );
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(new_trace)))
+    );
+    harness.event(egui::Event::Text("cos(x)".into()));
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), 0);
+    assert_eq!(
+        plot.plot.traces[new_trace].y_expr.as_deref(),
+        Some("cos(x)")
+    );
+
+    // Toggling Legend ON renders a visible legend with trace expressions;
+    // toggling it OFF removes the legend again.
+    harness.get_by_label("Legend").click();
+    harness.run();
+    let (plot, render) = plot_display(harness.state(), 0);
+    assert!(plot.plot.legend.visible);
+    for label in ["sin(x)", "cos(x)"] {
+        assert!(
+            render.scene.ops.iter().any(|op| matches!(
+                op,
+                mathcrab_plot::PlotDrawOp::Text { text, .. } if text == label
+            )),
+            "legend must render trace expression {label}"
+        );
+    }
+    harness.get_by_label("Legend").click();
+    harness.run();
+    let (plot, render) = plot_display(harness.state(), 0);
+    assert!(!plot.plot.legend.visible);
+    assert!(!render.scene.ops.iter().any(|op| matches!(
+        op,
+        mathcrab_plot::PlotDrawOp::Text { text, .. } if text == "sin(x)"
+    )));
+
+    // Ctrl+G works for polar plots too: 1+cos(q) becomes 1+cos(θ), which
+    // evaluates live and uses standard 30° angular ticks.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num7);
+    harness.run();
+    let polar_id = 1;
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((polar_id, PlotFieldId::TraceY(0)))
+    );
+    harness.event(egui::Event::Text("1+cos(q)".into()));
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::G);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    let (polar, polar_render) = plot_display(harness.state(), polar_id);
+    assert_eq!(polar.plot.traces[0].r_expr.as_deref(), Some("1+cos(θ)"));
+    assert!(polar_render.is_ok(), "{:?}", polar_render.error);
+    let evaluated = polar_render.evaluated.as_ref().unwrap();
+    assert!(evaluated.traces[0].point_count > 32);
+    let tick_values: Vec<f64> = evaluated.x_axes[0]
+        .ticks
+        .iter()
+        .map(|tick| tick.value)
+        .collect();
+    assert_eq!(&tick_values[..3], &[0.0, 30.0, 60.0]);
+    assert!(
+        evaluated.x_axes[0]
+            .ticks
+            .iter()
+            .any(|tick| tick.label == "90°")
+    );
+
+    // The Legend toggle renders a polar legend with the r(θ) expression too.
+    assert!(
+        harness
+            .state_mut()
+            .apply_plot_ribbon_action(RibbonAction::PlotToggleLegend)
+    );
+    harness.run();
+    let (polar, polar_render) = plot_display(harness.state(), polar_id);
+    assert!(polar.plot.legend.visible);
+    assert!(polar_render.scene.ops.iter().any(|op| matches!(
+        op,
+        mathcrab_plot::PlotDrawOp::Text { text, .. } if text == "1+cos(θ)"
+    )));
+
     let _ = fs::remove_dir_all(&dir);
 }
 

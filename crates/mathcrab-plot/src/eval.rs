@@ -454,7 +454,7 @@ pub fn evaluate_plot_with_env(
                     return Err(PlotError::NoValidSamples { trace: index });
                 }
                 EvaluatedTrace {
-                    name: trace.name.clone(),
+                    name: trace_legend_label(plot.kind, trace),
                     style: trace.style,
                     line_style: trace.line_style,
                     thickness: trace.thickness,
@@ -509,7 +509,7 @@ pub fn evaluate_plot_with_env(
                     return Err(PlotError::NoValidSamples { trace: index });
                 }
                 EvaluatedTrace {
-                    name: trace.name.clone(),
+                    name: trace_legend_label(plot.kind, trace),
                     style: trace.style,
                     line_style: trace.line_style,
                     thickness: trace.thickness,
@@ -646,9 +646,13 @@ pub fn evaluate_plot_with_env(
         }
         PlotKind::Polar => {
             for (index, spec) in plot.x_axes.iter().enumerate() {
+                let angular_suffix = match spec.unit.as_deref().map(str::trim) {
+                    Some("deg" | "°") => Some("°"),
+                    _ => None,
+                };
                 let full_turn = polar_full_turn(spec);
                 let dim = x_dims[index].unwrap_or(Dimension::DIMENSIONLESS);
-                resolved_x.push(resolve_axis(
+                let mut axis = resolve_axis(
                     "x",
                     spec,
                     dim,
@@ -656,7 +660,35 @@ pub fn evaluate_plot_with_env(
                     limits,
                     Some((0.0, full_turn)),
                     false,
-                )?);
+                )?;
+                if spec.tick_step.is_none() && spec.scale == AxisScale::Linear {
+                    let step = polar_angular_step(axis.max - axis.min, full_turn);
+                    let values = linear_ticks_with_step(
+                        axis.min,
+                        axis.max,
+                        step,
+                        limits.max_ticks_per_axis,
+                    )?;
+                    axis.ticks = values
+                        .into_iter()
+                        .map(|value| {
+                            let mut label = format_tick_with_step(value, step);
+                            if let Some(suffix) = angular_suffix
+                                && !label.ends_with(suffix)
+                            {
+                                label.push_str(suffix);
+                            }
+                            AxisTick { value, label }
+                        })
+                        .collect();
+                } else if let Some(suffix) = angular_suffix {
+                    for tick in &mut axis.ticks {
+                        if !tick.label.ends_with(suffix) {
+                            tick.label.push_str(suffix);
+                        }
+                    }
+                }
+                resolved_x.push(axis);
             }
             for (index, spec) in plot.y_axes.iter().enumerate() {
                 let dim = y_dims[index].unwrap_or(Dimension::DIMENSIONLESS);
@@ -691,6 +723,44 @@ pub fn evaluate_plot_with_env(
         contour: None,
         plot3d: None,
     })
+}
+
+fn trace_legend_label(kind: PlotKind, trace: &TraceSpec) -> Option<String> {
+    if let Some(name) = trace
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return Some(name.to_string());
+    }
+    let expression = match kind {
+        PlotKind::Xy => trace.y_expr.as_deref().or(trace.x_expr.as_deref()),
+        PlotKind::Polar => trace.r_expr.as_deref().or(trace.theta_expr.as_deref()),
+        PlotKind::Contour | PlotKind::Plot3D => trace.data_expr.as_deref(),
+    }?;
+    let expression = expression.trim();
+    (!expression.is_empty()).then(|| expression.to_string())
+}
+
+/// Standard Mathcad Prime angular tick interval: twelve 30-degree sectors
+/// across a full turn, subdivided for partial angular ranges.
+fn polar_angular_step(span: f64, full_turn: f64) -> f64 {
+    let full_turn = if full_turn.is_finite() && full_turn > 0.0 {
+        full_turn
+    } else {
+        TAU
+    };
+    let mut step = full_turn / 12.0;
+    if span.is_finite() && span > 0.0 {
+        while span / step > 12.0 + 1.0e-9 && step > full_turn / 3600.0 {
+            step /= 2.0;
+        }
+        while span / step < 2.0 - 1.0e-9 && step > full_turn / 3600.0 {
+            step /= 2.0;
+        }
+    }
+    step
 }
 
 fn polar_full_turn(spec: &AxisSpec) -> f64 {
@@ -1662,7 +1732,7 @@ fn evaluate_polar_trace_raw(
                     dim: Dimension::DIMENSIONLESS,
                 };
                 let bound = scalar_to_value(theta_scalar, index, "theta")?;
-                local.define(param_name.clone(), bound);
+                bind_polar_theta_alias(&mut local, &param_name, &bound);
                 let r = eval_scalar_expr(&local, &r_expr, index, "r", budget)?;
                 Ok(r.map(|r| (r, theta_scalar)))
             })
@@ -1802,6 +1872,24 @@ fn evaluate_polar_trace_raw(
     }
 }
 
+/// Bind a polar trace's angle parameter under both the ASCII keyword
+/// `theta` and the Mathcad-style Greek letter `θ` so either spelling works
+/// in polar expressions.
+fn bind_polar_theta_alias(local: &mut Environment, param_name: &str, bound: &Value) {
+    local.define(param_name.to_string(), bound.clone());
+    match param_name {
+        "theta" => {
+            if param_name != "θ" {
+                local.define("θ".to_string(), bound.clone());
+            }
+        }
+        "θ" => {
+            local.define("theta".to_string(), bound.clone());
+        }
+        _ => {}
+    }
+}
+
 fn polar_theta_domain(
     axis: &AxisSpec,
     trace: &TraceSpec,
@@ -1873,7 +1961,7 @@ fn parametric_polar_sample(
             trace_index,
             "parameter",
         )?;
-        local.define(param_name.clone(), bound);
+        bind_polar_theta_alias(&mut local, &param_name, &bound);
         let r = eval_scalar_expr(&local, r_expr, trace_index, "r", budget)?;
         let theta = eval_scalar_expr(&local, theta_expr, trace_index, "theta", budget)?;
         match (r, theta) {
