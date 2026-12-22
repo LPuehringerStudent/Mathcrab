@@ -68,7 +68,7 @@ fn dips_convert_to_points_and_optional_width_height_become_region_size() {
         </region>
         "#,
     );
-    assert_eq!(ws.regions()[0].pos, Position { x: 54.0, y: 72.0 });
+    assert_eq!(ws.regions()[0].pos, Position { x: 126.0, y: 144.0 });
     let size = ws.region_size(ws.regions()[0].id).expect("explicit size");
     assert_eq!(
         size,
@@ -78,8 +78,8 @@ fn dips_convert_to_points_and_optional_width_height_become_region_size() {
         }
     );
     let pos = ws.regions()[1].pos;
-    assert!((pos.x - 28.346_457).abs() < 1e-5);
-    assert!((pos.y - 28.346_457).abs() < 1e-5);
+    assert!((pos.x - 100.346_46).abs() < 1e-5);
+    assert!((pos.y - 100.346_46).abs() < 1e-5);
     assert_eq!(ws.region_size(ws.regions()[1].id), None);
 }
 

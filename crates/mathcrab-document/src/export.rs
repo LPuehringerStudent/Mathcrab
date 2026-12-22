@@ -13,11 +13,12 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranchKind, Environment, Expr, FormatOptions, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, ProgramStep, Statement, Value, format_value,
-    is_valid_identifier,
+    IterationBounds, LimitDirection, LogicalOp, Number, ProgramStep, Statement, Value,
+    format_value, is_valid_identifier,
 };
 use mathcrab_plot::{
     AxisOverrideExpressions, Color as PlotColor, PlotDrawOp, PlotLayoutOptions, PlotLimits,
@@ -33,8 +34,102 @@ use crate::{
     Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
 };
 
+/// Header/footer field context for HTML and RTF export.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportContext {
+    /// Display file name for `FileName` fields.
+    pub file_name: String,
+    /// Display file path for `FilePath` fields.
+    pub file_path: String,
+    /// Saved date string for `SavedDate` fields.
+    pub saved_date: String,
+}
+
+impl ExportContext {
+    /// Context derived from a worksheet title only.
+    pub fn for_worksheet(worksheet: &Worksheet) -> Self {
+        let title = worksheet.title.trim();
+        Self {
+            file_name: if title.is_empty() {
+                "Untitled".to_string()
+            } else {
+                title.to_string()
+            },
+            file_path: String::new(),
+            saved_date: String::new(),
+        }
+    }
+
+    /// Context derived from an optional source path.
+    ///
+    /// Both POSIX and Windows separators are recognised for the display file
+    /// name; the saved date uses the file's modification time when available.
+    pub fn for_path(worksheet: &Worksheet, path: Option<&Path>) -> Self {
+        let fallback = worksheet.title.trim();
+        let file_name = match path {
+            Some(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if fallback.is_empty() {
+                        "Untitled".to_string()
+                    } else {
+                        fallback.to_string()
+                    }
+                }),
+            None => {
+                if fallback.is_empty() {
+                    "Untitled".to_string()
+                } else {
+                    fallback.to_string()
+                }
+            }
+        };
+        let file_path = path
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let saved_date = match path
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        {
+            Some(duration) => format_unix_date_ymd(duration.as_secs()),
+            None => String::new(),
+        };
+        Self {
+            file_name,
+            file_path,
+            saved_date,
+        }
+    }
+}
+
+fn format_unix_date_ymd(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// Render a worksheet as a self-contained HTML document.
 pub fn worksheet_to_html(worksheet: &Worksheet) -> String {
+    worksheet_to_html_with_context(worksheet, &ExportContext::for_worksheet(worksheet))
+}
+
+/// Render a worksheet as HTML using an explicit header/footer context.
+pub fn worksheet_to_html_with_context(worksheet: &Worksheet, context: &ExportContext) -> String {
     let options = export_format_options(worksheet);
     let evaluation = evaluate_worksheet(worksheet);
     let mut out = String::new();
@@ -67,7 +162,7 @@ pub fn worksheet_to_html(worksheet: &Worksheet) -> String {
                 &header,
                 page_index,
                 total_pages,
-                &options,
+                context,
                 &mut out,
             );
             out.push_str("</header>\n");
@@ -79,7 +174,7 @@ pub fn worksheet_to_html(worksheet: &Worksheet) -> String {
                 &footer,
                 page_index,
                 total_pages,
-                &options,
+                context,
                 &mut out,
             );
             out.push_str("</footer>\n");
@@ -107,6 +202,11 @@ pub fn worksheet_to_html(worksheet: &Worksheet) -> String {
 
 /// Render a worksheet as an RTF 1 document.
 pub fn worksheet_to_rtf(worksheet: &Worksheet) -> String {
+    worksheet_to_rtf_with_context(worksheet, &ExportContext::for_worksheet(worksheet))
+}
+
+/// Render a worksheet as RTF 1 using an explicit header/footer context.
+pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportContext) -> String {
     let options = export_format_options(worksheet);
     let evaluation = evaluate_worksheet(worksheet);
     let colors = collect_rtf_colors(worksheet);
@@ -118,21 +218,80 @@ pub fn worksheet_to_rtf(worksheet: &Worksheet) -> String {
         let _ = write!(out, "\\red{red}\\green{green}\\blue{blue};");
     }
     out.push_str("}\n\\viewkind4\\uc1\n");
+    // Page geometry and margins so Word/LibreOffice lay out header/footer
+    // bands and printable content consistently.
+    let first_page = worksheet.pages.first().copied().unwrap_or_default();
+    let page_width = finite_positive(first_page.width, 612.0);
+    let page_height = finite_positive(first_page.height, 792.0);
+    let margins = worksheet
+        .page_margins
+        .map(|m| (m.left, m.top, m.right, m.bottom))
+        .unwrap_or((72.0, 72.0, 72.0, 72.0));
+    let twips = |points: f32| -> i64 { (points * 20.0).round() as i64 };
+    let _ = writeln!(
+        out,
+        r"\paperw{}\paperh{}\margl{}\margr{}\margt{}\margb{}",
+        twips(page_width),
+        twips(page_height),
+        twips(margins.0),
+        twips(margins.2),
+        twips(margins.1),
+        twips(margins.3),
+    );
     let total_pages = worksheet.pages.len();
+    let regular_header = worksheet.header_footer.header.clone();
+    let regular_footer = worksheet.header_footer.footer.clone();
+    let first_header = worksheet.header_footer.first_page_header.clone();
+    let first_footer = worksheet.header_footer.first_page_footer.clone();
+    let different_first = worksheet.header_footer.different_first_page;
+    if different_first {
+        out.push_str("\\titlepg\n");
+        render_header_footer_rtf_group(
+            worksheet,
+            "headerf",
+            &first_header,
+            0,
+            total_pages,
+            context,
+            &options,
+            &colors,
+            &mut out,
+        );
+        render_header_footer_rtf_group(
+            worksheet,
+            "footerf",
+            &first_footer,
+            0,
+            total_pages,
+            context,
+            &options,
+            &colors,
+            &mut out,
+        );
+    }
+    render_header_footer_rtf_group(
+        worksheet,
+        "header",
+        &regular_header,
+        0,
+        total_pages,
+        context,
+        &options,
+        &colors,
+        &mut out,
+    );
+    render_header_footer_rtf_group(
+        worksheet,
+        "footer",
+        &regular_footer,
+        0,
+        total_pages,
+        context,
+        &options,
+        &colors,
+        &mut out,
+    );
     for page_index in 0..worksheet.pages.len() {
-        let (header, footer) = page_header_footer(worksheet, page_index);
-        if !header.is_empty() {
-            render_header_footer_rtf(
-                worksheet,
-                &header,
-                page_index,
-                total_pages,
-                &options,
-                &colors,
-                &mut out,
-            );
-            out.push_str("\\par\n");
-        }
         let mut regions: Vec<&Region> = worksheet
             .regions()
             .iter()
@@ -155,18 +314,6 @@ pub fn worksheet_to_rtf(worksheet: &Worksheet) -> String {
                 &mut out,
                 0,
             );
-        }
-        if !footer.is_empty() {
-            render_header_footer_rtf(
-                worksheet,
-                &footer,
-                page_index,
-                total_pages,
-                &options,
-                &colors,
-                &mut out,
-            );
-            out.push_str("\\par\n");
         }
         if page_index + 1 < worksheet.pages.len() {
             out.push_str("\\page\n");
@@ -200,8 +347,31 @@ struct Evaluation {
     plot_environments: HashMap<u64, Environment>,
 }
 
-fn evaluate_worksheet(worksheet: &Worksheet) -> Evaluation {
+fn export_environment(worksheet: &Worksheet) -> Environment {
+    let settings = worksheet.calculation.clamped();
     let mut env = Environment::new();
+    env.set_origin(i64::from(settings.origin));
+    let tol = if settings.tol > 0.0 {
+        settings.tol
+    } else {
+        mathcrab_core::DEFAULT_TOL
+    };
+    let ctol = if settings.ctol > 0.0 {
+        settings.ctol
+    } else {
+        mathcrab_core::DEFAULT_CTOL
+    };
+    let _ = env.set_tol(tol);
+    let _ = env.set_ctol(ctol);
+    env.define(
+        "rand_seed",
+        Value::Number(Number::Real(settings.random_seed as f64)),
+    );
+    env
+}
+
+fn evaluate_worksheet(worksheet: &Worksheet) -> Evaluation {
+    let mut env = export_environment(worksheet);
     let mut results = HashMap::new();
     let mut plot_environments = HashMap::new();
     for region in worksheet.evaluation_order() {
@@ -256,30 +426,75 @@ fn field_text(
     field: HeaderFooterField,
     page_index: usize,
     total_pages: usize,
+    context: &ExportContext,
 ) -> String {
     match field {
-        HeaderFooterField::PageNumber => {
-            (worksheet.header_footer.starting_page_number as u64 + page_index as u64).to_string()
-        }
+        HeaderFooterField::PageNumber => (i64::from(worksheet.header_footer.starting_page_number)
+            + page_index as i64)
+            .max(0)
+            .to_string(),
         HeaderFooterField::TotalPages => {
-            let total = total_pages as i64 + i64::from(worksheet.header_footer.total_pages_offset);
+            let total = total_pages as i64
+                + i64::from(
+                    worksheet
+                        .header_footer
+                        .starting_page_number
+                        .saturating_sub(1),
+                )
+                + i64::from(worksheet.header_footer.total_pages_offset);
             total.max(0).to_string()
         }
         HeaderFooterField::FileName => {
-            if worksheet.title.trim().is_empty() {
-                "worksheet.mcrab".to_string()
+            let name = context.file_name.trim();
+            if !name.is_empty() {
+                name.to_string()
             } else {
-                worksheet.title.clone()
+                let title = worksheet.title.trim();
+                if title.is_empty() {
+                    "Untitled".to_string()
+                } else {
+                    title.to_string()
+                }
             }
         }
-        HeaderFooterField::FilePath => worksheet.title.clone(),
-        HeaderFooterField::SavedDate => worksheet
-            .metadata
-            .get("saved_date")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .to_string(),
+        HeaderFooterField::FilePath => context.file_path.clone(),
+        HeaderFooterField::SavedDate => {
+            if !context.saved_date.trim().is_empty() {
+                context.saved_date.clone()
+            } else {
+                worksheet
+                    .metadata
+                    .get("saved_date")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            }
+        }
     }
+}
+
+/// Join rendered header/footer pieces with smart single spaces between
+/// non-whitespace boundaries.
+fn join_header_footer_pieces(pieces: Vec<(String, bool, bool)>) -> Vec<(String, bool, bool)> {
+    let mut out: Vec<(String, bool, bool)> = Vec::with_capacity(pieces.len());
+    let mut previous_ends_space = true;
+    for mut piece in pieces {
+        if piece.0.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !previous_ends_space && !piece.1 {
+            piece.0.insert(0, ' ');
+        }
+        previous_ends_space = piece.2;
+        out.push(piece);
+    }
+    out
+}
+
+fn boundary_spaces(text: &str) -> (bool, bool) {
+    let starts = text.chars().next().is_some_and(char::is_whitespace);
+    let ends = text.chars().last().is_some_and(char::is_whitespace);
+    (starts, ends)
 }
 
 fn render_header_footer_html(
@@ -287,73 +502,100 @@ fn render_header_footer_html(
     items: &[HeaderFooterItem],
     page_index: usize,
     total_pages: usize,
-    options: &FormatOptions,
+    context: &ExportContext,
     out: &mut String,
 ) {
+    let mut pieces: Vec<(String, bool, bool)> = Vec::new();
     for item in items {
         match item {
-            HeaderFooterItem::Text(text) => out.push_str(&escape_html(text)),
+            HeaderFooterItem::Text(text) => {
+                let (starts, ends) = boundary_spaces(text);
+                pieces.push((escape_html(text), starts, ends));
+            }
             HeaderFooterItem::Math(statement) => {
-                out.push_str("<span class=\"inline-math\">");
-                out.push_str(&mathml_statement(statement));
-                out.push_str("</span>");
+                let mut html = String::from("<span class=\"inline-math\">");
+                html.push_str(&mathml_statement(statement));
+                html.push_str("</span>");
+                pieces.push((html, false, false));
             }
             HeaderFooterItem::Field(field) => {
-                out.push_str(&escape_html(&field_text(
-                    worksheet,
-                    *field,
-                    page_index,
-                    total_pages,
-                )));
+                let text = field_text(worksheet, *field, page_index, total_pages, context);
+                let (starts, ends) = boundary_spaces(&text);
+                pieces.push((escape_html(&text), starts, ends));
             }
             HeaderFooterItem::Image(image) => {
-                out.push_str(&image_html(image));
+                pieces.push((image_html(image), false, false));
             }
         }
-        out.push(' ');
     }
-    let _ = options;
+    for (html, _, _) in join_header_footer_pieces(pieces) {
+        out.push_str(&html);
+    }
 }
 
-fn render_header_footer_rtf(
+#[allow(clippy::too_many_arguments)]
+fn render_header_footer_rtf_group(
     worksheet: &Worksheet,
+    group: &str,
     items: &[HeaderFooterItem],
     page_index: usize,
     total_pages: usize,
+    context: &ExportContext,
     options: &FormatOptions,
     colors: &[(u8, u8, u8)],
     out: &mut String,
 ) {
-    out.push_str("\\pard\\plain\\f0\\fs18\\cf1 ");
-    let mut first = true;
+    if items.is_empty() {
+        return;
+    }
+    let _ = write!(out, "{{\\{group}\\pard\\plain\\f0\\fs18\\cf1 ");
+    let _ = colors;
+    let mut pieces: Vec<(String, bool, bool)> = Vec::new();
     for item in items {
-        if !first {
-            out.push_str("  ");
-        }
-        first = false;
         match item {
-            HeaderFooterItem::Text(text) => out.push_str(&rtf_escape(text)),
+            HeaderFooterItem::Text(text) => {
+                let (starts, ends) = boundary_spaces(text);
+                pieces.push((rtf_escape(text), starts, ends));
+            }
             HeaderFooterItem::Math(statement) => {
-                out.push_str(&rtf_escape(&statement_linear(statement, None, options)));
+                pieces.push((
+                    rtf_escape(&statement_linear(statement, None, options)),
+                    false,
+                    false,
+                ));
             }
             HeaderFooterItem::Field(field) => {
-                out.push_str(&rtf_escape(&field_text(
-                    worksheet,
-                    *field,
-                    page_index,
-                    total_pages,
-                )));
+                let value = field_text(worksheet, *field, page_index, total_pages, context);
+                let (starts, ends) = boundary_spaces(&value);
+                let rendered = match field {
+                    HeaderFooterField::PageNumber => format!(
+                        "{{\\field{{\\*\\fldinst PAGE}}{{\\fldrslt {}}}}}",
+                        rtf_escape(&value)
+                    ),
+                    HeaderFooterField::TotalPages => format!(
+                        "{{\\field{{\\*\\fldinst NUMPAGES}}{{\\fldrslt {}}}}}",
+                        rtf_escape(&value)
+                    ),
+                    _ => rtf_escape(&value),
+                };
+                pieces.push((rendered, starts, ends));
             }
             HeaderFooterItem::Image(image) => {
-                let _ = write!(
-                    out,
-                    "[Image {:.0}x{:.0}pt]",
-                    image.display_width, image.display_height
-                );
+                pieces.push((
+                    rtf_escape(&format!(
+                        "[Image {:.0}x{:.0}pt]",
+                        image.display_width, image.display_height
+                    )),
+                    false,
+                    false,
+                ));
             }
         }
     }
-    let _ = colors;
+    for (piece, _, _) in join_header_footer_pieces(pieces) {
+        out.push_str(&piece);
+    }
+    out.push_str("\\par}\n");
 }
 
 fn render_region_html(
@@ -364,22 +606,52 @@ fn render_region_html(
     out: &mut String,
     depth: usize,
 ) {
+    render_region_html_at(worksheet, region, evaluation, options, out, depth, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_region_html_at(
+    worksheet: &Worksheet,
+    region: &Region,
+    evaluation: &Evaluation,
+    options: &FormatOptions,
+    out: &mut String,
+    depth: usize,
+    contained: bool,
+) {
     if depth > 32 {
         return;
     }
-    let x = region.pos.x;
-    let y = region.pos.y;
     let explicit = worksheet.region_size(region.id);
-    let width_style = explicit
-        .map(|size| format!("width:{:.2}pt;height:{:.2}pt;", size.width, size.height))
-        .unwrap_or_default();
-    let base_style = format!("left:{x:.2}pt;top:{y:.2}pt;{width_style}");
+    let base_style = if contained {
+        String::new()
+    } else {
+        let x = region.pos.x;
+        let y = region.pos.y;
+        let width_style = explicit
+            .map(|size| format!("width:{:.2}pt;height:{:.2}pt;", size.width, size.height))
+            .unwrap_or_default();
+        format!("left:{x:.2}pt;top:{y:.2}pt;{width_style}")
+    };
+    let style_attr = if base_style.is_empty() {
+        String::new()
+    } else {
+        format!(" style=\"{}\"", escape_attr(&base_style))
+    };
+    let class = |name: &str| {
+        if contained {
+            format!("region {name} contained")
+        } else {
+            format!("region {name}")
+        }
+    };
     match &region.kind {
         RegionKind::Math(statement) => {
             let _ = write!(
                 out,
-                "<div class=\"region math-region\" style=\"{}\">",
-                escape_attr(&base_style)
+                "<div class=\"{}\"{}>",
+                class("math-region"),
+                style_attr
             );
             out.push_str(&mathml_statement(statement));
             if matches!(statement, Statement::Evaluate(_))
@@ -392,25 +664,23 @@ fn render_region_html(
         RegionKind::Text(text) => {
             let _ = writeln!(
                 out,
-                "<div class=\"region text-region\" style=\"{}\"><pre class=\"plain-text\">{}</pre></div>",
-                escape_attr(&base_style),
+                "<div class=\"{}\">{}<pre class=\"plain-text\">{}</pre></div>",
+                class("text-region"),
+                style_attr,
                 escape_html(text)
             );
         }
         RegionKind::RichText(document) => {
-            let _ = write!(
-                out,
-                "<div class=\"region rich-text\" style=\"{}\">",
-                escape_attr(&base_style)
-            );
+            let _ = write!(out, "<div class=\"{}\"{}>", class("rich-text"), style_attr);
             render_rich_text_html(document, evaluation, options, out);
             out.push_str("</div>\n");
         }
         RegionKind::Plot(plot) => {
             let _ = write!(
                 out,
-                "<div class=\"region plot-region\" style=\"{}\">",
-                escape_attr(&base_style)
+                "<div class=\"{}\"{}>",
+                class("plot-region"),
+                style_attr
             );
             let env = evaluation
                 .plot_environments
@@ -424,39 +694,48 @@ fn render_region_html(
             let open = if area.collapsed { "" } else { " open" };
             let _ = writeln!(
                 out,
-                "<details class=\"region area-region\"{open} style=\"{}\"><summary>Area</summary>",
-                escape_attr(&base_style)
+                "<details class=\"region area-region{}{}\"{}><summary>Area</summary>",
+                if contained { " contained" } else { "" },
+                open,
+                style_attr
             );
             for child in &area.children {
-                render_region_inner_html(worksheet, child, evaluation, options, out, depth + 1);
+                render_region_html_at(worksheet, child, evaluation, options, out, depth + 1, true);
             }
             out.push_str("</details>\n");
         }
         RegionKind::SolveBlock(block) => {
             let _ = writeln!(
                 out,
-                "<div class=\"region solve-block\" style=\"{}\"><div class=\"container-label\">Solve block</div>",
-                escape_attr(&base_style)
+                "<div class=\"{}\"{}><div class=\"container-label\">Solve block</div>",
+                class("solve-block"),
+                style_attr
             );
             render_solve_block_html(worksheet, block, evaluation, options, out, depth + 1);
             out.push_str("</div>\n");
         }
         RegionKind::PageBreak => {
-            out.push_str("<div class=\"page-break\"></div>\n");
+            if contained {
+                out.push_str("<div class=\"page-break contained\"></div>\n");
+            } else {
+                out.push_str("<div class=\"page-break\"></div>\n");
+            }
         }
         RegionKind::Image(image) => {
             let _ = writeln!(
                 out,
-                "<div class=\"region image-region\" style=\"{}\">{}</div>",
-                escape_attr(&base_style),
+                "<div class=\"{}\"{}>{}</div>",
+                class("image-region"),
+                style_attr,
                 image_html(image)
             );
         }
         RegionKind::Table(table) => {
             let _ = write!(
                 out,
-                "<div class=\"region table-region\" style=\"{}\">",
-                escape_attr(&base_style)
+                "<div class=\"{}\"{}>",
+                class("table-region"),
+                style_attr
             );
             render_table_html(table, out);
             out.push_str("</div>\n");
@@ -464,8 +743,9 @@ fn render_region_html(
         RegionKind::Include(include) => {
             let _ = writeln!(
                 out,
-                "<div class=\"region include-region\" style=\"{}\">Included worksheet: <code>{}</code></div>",
-                escape_attr(&base_style),
+                "<div class=\"{}\">{}Included worksheet: <code>{}</code></div>",
+                class("include-region"),
+                style_attr,
                 escape_html(&include.path)
             );
         }
@@ -480,11 +760,7 @@ fn render_region_inner_html(
     out: &mut String,
     depth: usize,
 ) {
-    let saved_pos = region.pos;
-    let mut copy = region.clone();
-    copy.pos = crate::Position { x: 0.0, y: 0.0 };
-    let _ = saved_pos;
-    render_region_html(worksheet, &copy, evaluation, options, out, depth);
+    render_region_html_at(worksheet, region, evaluation, options, out, depth, true);
 }
 
 fn render_solve_block_html(
@@ -1147,6 +1423,37 @@ fn mathml_statement(statement: &Statement) -> String {
     format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"inline\">{body}</math>")
 }
 
+fn mathml_precedence(expr: &Expr) -> u8 {
+    match expr {
+        Expr::Binary { op, .. } => match op {
+            BinOp::Pow => 3,
+            BinOp::Mul | BinOp::Div => 2,
+            BinOp::Add | BinOp::Sub => 1,
+        },
+        Expr::Neg(_) | Expr::Not(_) => 3,
+        Expr::Compare { .. } | Expr::Logical { .. } | Expr::Range { .. } => 0,
+        _ => 4,
+    }
+}
+
+fn mathml_operand(expr: &Expr, min_precedence: u8) -> String {
+    let rendered = mathml_expr(expr);
+    if mathml_precedence(expr) < min_precedence {
+        format!("<mrow><mo>(</mo>{rendered}<mo>)</mo></mrow>")
+    } else {
+        rendered
+    }
+}
+
+fn mathml_power_base(expr: &Expr) -> String {
+    let rendered = mathml_expr(expr);
+    if mathml_precedence(expr) < 4 {
+        format!("<mrow><mo>(</mo>{rendered}<mo>)</mo></mrow>")
+    } else {
+        rendered
+    }
+}
+
 fn mathml_expr(expr: &Expr) -> String {
     match expr {
         Expr::Number(value) => format!("<mn>{}</mn>", escape_xml(&format_number(*value))),
@@ -1163,23 +1470,39 @@ fn mathml_expr(expr: &Expr) -> String {
         Expr::Call { name, args } => mathml_call(name, args),
         Expr::Binary { op, lhs, rhs } => match op {
             BinOp::Div => format!("<mfrac>{}{}</mfrac>", mathml_expr(lhs), mathml_expr(rhs)),
-            BinOp::Pow => format!("<msup>{}{}</msup>", mathml_expr(lhs), mathml_expr(rhs)),
-            _ => {
-                let symbol = match op {
-                    BinOp::Add => "+",
-                    BinOp::Sub => "-",
-                    BinOp::Mul => "·",
-                    BinOp::Div | BinOp::Pow => unreachable!(),
+            BinOp::Pow => {
+                let base = mathml_power_base(lhs);
+                let exponent = match rhs.as_ref() {
+                    Expr::Binary { op: BinOp::Pow, .. } => mathml_expr(rhs),
+                    _ => mathml_operand(rhs, 4),
                 };
-                let mul_space = if *op == BinOp::Mul {
-                    "<mo>&#x2062;</mo>"
+                format!("<msup>{base}{exponent}</msup>")
+            }
+            BinOp::Add => format!(
+                "<mrow>{}<mo>+</mo>{}</mrow>",
+                mathml_operand(lhs, 1),
+                mathml_operand(rhs, 1)
+            ),
+            BinOp::Sub => {
+                let right = if matches!(rhs.as_ref(), Expr::Neg(_)) {
+                    format!("<mrow><mo>(</mo>{}<mo>)</mo></mrow>", mathml_expr(rhs))
                 } else {
-                    ""
+                    mathml_operand(rhs, 2)
+                };
+                format!("<mrow>{}<mo>-</mo>{right}</mrow>", mathml_operand(lhs, 1))
+            }
+            BinOp::Mul => {
+                let right = if matches!(
+                    rhs.as_ref(),
+                    Expr::Neg(_) | Expr::Binary { op: BinOp::Div, .. }
+                ) {
+                    format!("<mrow><mo>(</mo>{}<mo>)</mo></mrow>", mathml_expr(rhs))
+                } else {
+                    mathml_operand(rhs, 2)
                 };
                 format!(
-                    "<mrow>{}<mo>{symbol}</mo>{mul_space}{}</mrow>",
-                    mathml_expr(lhs),
-                    mathml_expr(rhs)
+                    "<mrow>{}<mo>&#x2062;</mo>{right}</mrow>",
+                    mathml_operand(lhs, 2)
                 )
             }
         },
@@ -1194,8 +1517,8 @@ fn mathml_expr(expr: &Expr) -> String {
             };
             format!(
                 "<mrow>{}<mo>{symbol}</mo>{}</mrow>",
-                mathml_expr(lhs),
-                mathml_expr(rhs)
+                mathml_operand(lhs, 1),
+                mathml_operand(rhs, 1)
             )
         }
         Expr::Logical { op, lhs, rhs } => {
@@ -1205,8 +1528,8 @@ fn mathml_expr(expr: &Expr) -> String {
             };
             format!(
                 "<mrow>{}<mo>{symbol}</mo>{}</mrow>",
-                mathml_expr(lhs),
-                mathml_expr(rhs)
+                mathml_operand(lhs, 0),
+                mathml_operand(rhs, 0)
             )
         }
         Expr::Vector(items) => format!(
@@ -1258,18 +1581,22 @@ fn mathml_expr(expr: &Expr) -> String {
         Expr::Derivative { var, order, body } | Expr::PartialDerivative { var, order, body } => {
             let partial = matches!(expr, Expr::PartialDerivative { .. });
             let d = if partial { "∂" } else { "d" };
-            let (numer_order, denom_order) = match order {
+            let var = escape_xml(var);
+            let (numerator, denominator) = match order {
                 Some(order) => {
                     let order_ml = mathml_expr(order);
                     (
-                        format!("<msup><mn>1</mn>{order_ml}</msup>"),
-                        format!("<msup><mi>{}</mi>{order_ml}</msup>", escape_xml(var)),
+                        format!("<msup><mi>{d}</mi>{order_ml}</msup>"),
+                        format!("<mrow><mi>{d}</mi><msup><mi>{var}</mi>{order_ml}</msup></mrow>"),
                     )
                 }
-                None => (String::new(), format!("<mi>{}</mi>", escape_xml(var))),
+                None => (
+                    format!("<mi>{d}</mi>"),
+                    format!("<mrow><mi>{d}</mi><mi>{var}</mi></mrow>"),
+                ),
             };
             format!(
-                "<mrow><mfrac><mrow><mi>{d}</mi>{numer_order}</mrow><mrow><mi>{d}</mi>{denom_order}</mrow></mfrac><mrow>{}</mrow></mrow>",
+                "<mrow><mfrac>{numerator}{denominator}</mfrac><mrow>{}</mrow></mrow>",
                 mathml_expr(body)
             )
         }
@@ -1352,7 +1679,7 @@ fn mathml_call(name: &str, args: &[Expr]) -> String {
         ("factorial", 1) => format!("<mrow>{}<mo>!</mo></mrow>", arg_ml(0)),
         ("percent", 1) => format!("<mrow>{}<mo>%</mo></mrow>", arg_ml(0)),
         ("conjugate", 1) => format!("<mover><mrow>{}</mrow><mo>‾</mo></mover>", arg_ml(0)),
-        ("transpose", 1) => format!("<msup>{}</msup>", mathml_expr(&args[0])),
+        ("transpose", 1) => format!("<msup>{}<mi>T</mi></msup>", mathml_power_base(&args[0])),
         ("det", 1) => format!("<mrow><mo>|</mo>{}<mo>|</mo></mrow>", arg_ml(0)),
         ("vector_sum", 1) => format!("<mrow><mo>∑</mo>{}</mrow>", arg_ml(0)),
         ("vectorize", 1) => format!("<mover><mrow>{}</mrow><mo>→</mo></mover>", arg_ml(0)),
@@ -1366,7 +1693,7 @@ fn mathml_call(name: &str, args: &[Expr]) -> String {
             mathml_expr(&args[0]),
             mathml_expr(&args[1])
         ),
-        ("inverse", 1) => format!("<msup>{}</msup>", mathml_expr(&args[0])),
+        ("inverse", 1) => format!("<msup>{}<mn>-1</mn></msup>", mathml_power_base(&args[0])),
         ("matrow", 2) | ("matcol", 2) => format!(
             "<msub>{}<mrow>{}</mrow></msub>",
             mathml_expr(&args[0]),
@@ -1929,6 +2256,19 @@ fn mathml_plain_fallback(statement: &Statement) -> String {
     statement_linear(statement, None, &FormatOptions::default())
 }
 
+fn linear_precedence(expr: &Expr) -> u8 {
+    match expr {
+        Expr::Binary { op, .. } => match op {
+            BinOp::Pow => 3,
+            BinOp::Mul | BinOp::Div => 2,
+            BinOp::Add | BinOp::Sub => 1,
+        },
+        Expr::Neg(_) | Expr::Not(_) => 3,
+        Expr::Compare { .. } | Expr::Logical { .. } | Expr::Range { .. } | Expr::Program(_) => 0,
+        _ => 4,
+    }
+}
+
 fn expr_linear(expr: &Expr) -> String {
     match expr {
         Expr::Number(value) => format_number(*value),
@@ -1959,14 +2299,56 @@ fn expr_linear(expr: &Expr) -> String {
             ),
         },
         Expr::Binary { op, lhs, rhs } => {
-            let symbol = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Div => "/",
-                BinOp::Pow => "^",
+            let precedence = linear_precedence(lhs);
+            let left = |min: u8| {
+                if precedence < min {
+                    format!("({})", expr_linear(lhs))
+                } else {
+                    expr_linear(lhs)
+                }
             };
-            format!("{} {symbol} {}", expr_linear(lhs), expr_linear(rhs))
+            let right_precedence = linear_precedence(rhs);
+            let right = |min: u8, wrap_neg: bool| {
+                let needs =
+                    right_precedence < min || (wrap_neg && matches!(rhs.as_ref(), Expr::Neg(_)));
+                if needs {
+                    format!("({})", expr_linear(rhs))
+                } else {
+                    expr_linear(rhs)
+                }
+            };
+            match op {
+                BinOp::Add => format!("{} + {}", left(1), right(1, false)),
+                BinOp::Sub => format!("{} - {}", left(1), right(2, true)),
+                BinOp::Mul => format!(
+                    "{} * {}",
+                    left(2),
+                    if matches!(
+                        rhs.as_ref(),
+                        Expr::Neg(_) | Expr::Binary { op: BinOp::Div, .. }
+                    ) {
+                        format!("({})", expr_linear(rhs))
+                    } else {
+                        right(2, false)
+                    }
+                ),
+                BinOp::Div => format!("{} / {}", left(2), right(3, true)),
+                BinOp::Pow => {
+                    let base = if linear_precedence(lhs) < 4 {
+                        format!("({})", expr_linear(lhs))
+                    } else {
+                        expr_linear(lhs)
+                    };
+                    let exponent = match rhs.as_ref() {
+                        Expr::Binary { op: BinOp::Pow, .. } => expr_linear(rhs),
+                        other if linear_precedence(other) < 4 => {
+                            format!("({})", expr_linear(other))
+                        }
+                        other => expr_linear(other),
+                    };
+                    format!("{base} ^ {exponent}")
+                }
+            }
         }
         Expr::Compare { op, lhs, rhs } => {
             let symbol = match op {
@@ -2208,6 +2590,8 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .page-header { position: absolute; top: 12pt; left: 24pt; right: 24pt; font-size: 10pt; color: #333; border-bottom: 0.5pt solid #bbb; padding-bottom: 3pt; }
 .page-footer { position: absolute; bottom: 12pt; left: 24pt; right: 24pt; font-size: 10pt; color: #333; border-top: 0.5pt solid #bbb; padding-top: 3pt; }
 .region { position: absolute; box-sizing: border-box; padding: 2pt; }
+.region.contained { position: static; display: block; padding: 2pt 0; }
+.page-break.contained { position: static; margin: 4pt 0; }
 .math-region { font-size: 12pt; }
 .plain-text { margin: 0; font-family: Helvetica, Arial, sans-serif; font-size: 12pt; white-space: pre-wrap; }
 .rich-text p { margin: 0 0 0.35em; white-space: pre-wrap; }

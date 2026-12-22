@@ -33,7 +33,8 @@ use std::process::ExitCode;
 
 use mathcrab_core::{Environment, FormatOptions, format_value};
 use mathcrab_document::{
-    McdxWarning, McrabError, worksheet_to_html, worksheet_to_rtf, write_mcrab_path,
+    ExportContext, McdxWarning, McrabError, worksheet_to_html_with_context,
+    worksheet_to_rtf_with_context, write_mcrab_path,
 };
 
 use args::{Command, ConvertFormat, ConvertTarget, OutputFormat, Subcommand, has_extension};
@@ -243,8 +244,20 @@ fn execute_convert(
                 load_error_code(&load_error),
             )
         }),
-        ConvertTarget::Html => write_export_atomic(output, worksheet_to_html(worksheet).as_bytes()),
-        ConvertTarget::Rtf => write_export_atomic(output, worksheet_to_rtf(worksheet).as_bytes()),
+        ConvertTarget::Html => {
+            let context = ExportContext::for_path(worksheet, Some(input));
+            write_export_atomic(
+                output,
+                worksheet_to_html_with_context(worksheet, &context).as_bytes(),
+            )
+        }
+        ConvertTarget::Rtf => {
+            let context = ExportContext::for_path(worksheet, Some(input));
+            write_export_atomic(
+                output,
+                worksheet_to_rtf_with_context(worksheet, &context).as_bytes(),
+            )
+        }
     };
     if let Err((message, code)) = write_result {
         return report_convert_error(&message, code, format, target);

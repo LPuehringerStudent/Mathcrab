@@ -54,7 +54,10 @@ use mathcrab_plot::{
 };
 use mathcrab_render::{LayoutStyle, layout_statement};
 
-pub use mathcrab_document::export::{worksheet_to_html, worksheet_to_rtf};
+pub use mathcrab_document::export::{
+    ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,
+    worksheet_to_rtf_with_context,
+};
 
 /// Render a worksheet as a self-contained HTML document.
 pub fn export_worksheet_html(worksheet: &Worksheet) -> String {
@@ -1804,6 +1807,9 @@ pub struct HeaderFooterExportContext {
     pub saved_date: String,
     /// Base directory for resolving relative image region paths.
     pub image_base_dir: Option<std::path::PathBuf>,
+    /// Worksheet margins to use for header/footer bands; falls back to the
+    /// explicit page setup margins (or the one-inch default).
+    pub page_margins: Option<Margins>,
 }
 
 impl HeaderFooterExportContext {
@@ -1818,6 +1824,7 @@ impl HeaderFooterExportContext {
             file_path,
             saved_date,
             image_base_dir,
+            page_margins: None,
         }
     }
 }
@@ -2462,12 +2469,13 @@ pub fn export_pdf_with_presentation(
     }
     let sanitized_setup = setup.map(PageSetup::sanitized);
     let setup_dimensions = sanitized_setup.map(|setup| setup.page_dimensions_pt());
-    let content_offset = sanitized_setup.map_or(Point::default(), |setup| Point {
-        x: setup.margins.left,
-        y: setup.margins.top,
-    });
-    let margins = sanitized_setup
-        .map(|setup| setup.margins)
+    // Regions and document regions are stored in page-local points from the
+    // page's top-left corner; the page setup supplies the page box and
+    // header/footer margins, never an additional content offset.
+    let content_offset = Point::default();
+    let margins = context
+        .page_margins
+        .or_else(|| sanitized_setup.map(|setup| setup.margins))
         .unwrap_or(Margins::uniform(crate::page_setup::DEFAULT_MARGIN_PT));
     for &page_index in &page_indices {
         let (width, height) = match setup_dimensions {
