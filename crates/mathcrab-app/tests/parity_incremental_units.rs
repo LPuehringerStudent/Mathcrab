@@ -477,7 +477,7 @@ fn unit_system_switching_si_uscs_cgs_updates_display_and_persists() {
     assert!(us_force.text().ends_with("lbf"), "US force: {us_force:?}");
     assert!(
         us_force.text().ends_with("lbf")
-            && us_force.text().starts_with("2.698")
+            && us_force.text().starts_with("(2.698")
             && us_force.text().contains("10³"),
         "US force text: {:?}",
         us_force.text()

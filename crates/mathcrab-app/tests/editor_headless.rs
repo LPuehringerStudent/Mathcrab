@@ -97,9 +97,9 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
         harness.state().editor().active_selection(),
         Some(Selection::range(0, 5))
     );
-    harness.event(egui::Event::Text("F/4".into()));
+    harness.event(egui::Event::Text("F/4 =".into()));
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("F / 4"));
+    assert_eq!(harness.state().editor().active_source(), Some("F / 4 ="));
     let RegionDisplayKind::Math {
         layout,
         outcome,
@@ -121,7 +121,7 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
         .label()
         .unwrap()
         .to_string();
-    assert!(label.contains("F / 4"));
+    assert!(label.contains("F / 4 ="));
     assert!(label.contains("= 1"));
     assert!(harness.state().document().dirty);
 
@@ -138,11 +138,11 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
 
     // Redo restores the edit (Ctrl+Y; Ctrl+Shift+Z inserts ∞ in math edit).
     let redo_mods = egui::Modifiers::COMMAND;
-    while harness.state().editor().active_source() != Some("F / 4") {
+    while harness.state().editor().active_source() != Some("F / 4 =") {
         harness.key_press_modifiers(redo_mods, egui::Key::Y);
         harness.run();
     }
-    assert_eq!(harness.state().editor().active_source(), Some("F / 4"));
+    assert_eq!(harness.state().editor().active_source(), Some("F / 4 ="));
     let RegionDisplayKind::Math { outcome, .. } = math_region(&harness, 1) else {
         panic!("expected math region");
     };
@@ -157,10 +157,10 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
         .active_source()
         .unwrap()
         .to_string();
-    assert_ne!(undone_source, "F / 4");
+    assert_ne!(undone_source, "F / 4 =");
     harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Y);
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("F / 4"));
+    assert_eq!(harness.state().editor().active_source(), Some("F / 4 ="));
 
     // Escape leaves edit mode while preserving the edited source/result.
     harness.key_press(egui::Key::Escape);
@@ -173,7 +173,7 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
         panic!("expected math region");
     };
     assert!(!*editing);
-    assert_eq!(source, "F / 4");
+    assert_eq!(source, "F / 4 =");
     // Enter starts editing the selected math region again.
     harness.key_press(egui::Key::Enter);
     harness.run();
@@ -274,9 +274,9 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
     assert!(outcome.is_none());
 
     // Complete the expression to recover live evaluation.
-    harness.event(egui::Event::Text(" 1".into()));
+    harness.event(egui::Event::Text(" 1 =".into()));
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("1 + 1"));
+    assert_eq!(harness.state().editor().active_source(), Some("1 + 1 ="));
     let RegionDisplayKind::Math {
         parse_error,
         outcome,
@@ -289,6 +289,8 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
     assert_eq!(outcome, &Some(EvalOutcome::Value("2".into())));
 
     // Structural Space expands selection, Backspace removes selected node, Undo restores it.
+    harness.key_press(egui::Key::ArrowLeft);
+    harness.run();
     harness.key_press(egui::Key::Space);
     harness.run();
     assert!(
@@ -299,10 +301,10 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
     );
     harness.key_press(egui::Key::Backspace);
     harness.run();
-    assert_ne!(harness.state().editor().active_source(), Some("1 + 1"));
+    assert_ne!(harness.state().editor().active_source(), Some("1 + 1 ="));
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("1 + 1"));
+    assert_eq!(harness.state().editor().active_source(), Some("1 + 1 ="));
 
     // Enter commits math editing and places an insertion point directly below
     // (never inserts `\n` into a math expression).
@@ -310,7 +312,7 @@ fn invalid_syntax_reports_parse_error_stale_result_and_recovers() {
     harness.run();
     assert_eq!(harness.state().editing_region(), None);
     assert!(harness.state().insertion_point().is_some());
-    assert_eq!(harness.state().editor().region_source(1), Some("1 + 1"));
+    assert_eq!(harness.state().editor().region_source(1), Some("1 + 1 ="));
 }
 
 #[test]
@@ -414,7 +416,7 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
         });
     assert!(copied, "copy command should carry selected linear source");
 
-    harness.event(egui::Event::Paste("2 + 3".into()));
+    harness.event(egui::Event::Paste("2 + 3 =".into()));
     harness.run();
     assert_eq!(harness.state().editor().active_source(), Some("2 + 3 ="));
     let RegionDisplayKind::Math { outcome, .. } = math_region(&harness, 4) else {

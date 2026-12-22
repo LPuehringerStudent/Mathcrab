@@ -495,7 +495,7 @@ fn power_and_script_geometry() {
         }
         other => panic!("expected Superscript, got {other:?}"),
     }
-    assert_metrics(&power, 12.24, 13.92, 11.52);
+    assert_metrics(&power, 12.96, 13.92, 11.52);
 
     let script_style = LayoutStyle {
         font_size: style.font_size * style.script_scale,
@@ -516,7 +516,7 @@ fn power_and_script_geometry() {
     }
     // Base ascent 9.6, descent 2.4; lowered script (shift 2.4) extends
     // descent to 2.4 + 2.4 = 4.8 while ascent stays 9.6.
-    assert_metrics(&subscript, 14.4, 14.4, 9.6);
+    assert_metrics(&subscript, 14.88, 14.4, 9.6);
 
     let custom = LayoutStyle {
         font_size: 10.0,
@@ -595,13 +595,24 @@ fn calls_and_nested_calls() {
     match &sin_x {
         LayoutBox::Row(row) => {
             assert_eq!(row.gap, Width::ZERO);
+            assert_eq!(row.children.len(), 2);
             match &row.children[0] {
                 LayoutBox::Text(text) => assert_eq!(text.style, TextStyle::NORMAL),
                 other => panic!("expected Text, got {other:?}"),
             }
-            match &row.children[2] {
-                LayoutBox::Text(text) => assert_eq!(text.style, TextStyle::ITALIC),
-                other => panic!("expected Text, got {other:?}"),
+            match &row.children[1] {
+                LayoutBox::Row(args) => {
+                    assert_eq!(args.children.len(), 3);
+                    let inner = match &args.children[1] {
+                        LayoutBox::Row(inner) if inner.children.len() == 1 => &inner.children[0],
+                        other => other,
+                    };
+                    match inner {
+                        LayoutBox::Text(text) => assert_eq!(text.style, TextStyle::ITALIC),
+                        other => panic!("expected Text, got {other:?}"),
+                    }
+                }
+                other => panic!("expected delimited args Row, got {other:?}"),
             }
         }
         other => panic!("expected Row, got {other:?}"),
@@ -619,9 +630,16 @@ fn calls_and_nested_calls() {
         strings(&["sin", "(", "cos", "(", "x", ")", ")"])
     );
     match &nested {
-        LayoutBox::Row(row) => {
-            assert!(matches!(row.children[2], LayoutBox::Radical(_)));
-        }
+        LayoutBox::Row(row) => match &row.children[1] {
+            LayoutBox::Row(args) => {
+                let inner = match &args.children[1] {
+                    LayoutBox::Row(inner) if inner.children.len() == 1 => &inner.children[0],
+                    other => other,
+                };
+                assert!(matches!(inner, LayoutBox::Radical(_)));
+            }
+            other => panic!("expected delimited args Row, got {other:?}"),
+        },
         other => panic!("expected Row, got {other:?}"),
     }
     assert_invariants(&nested);

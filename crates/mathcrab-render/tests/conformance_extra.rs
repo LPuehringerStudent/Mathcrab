@@ -1699,7 +1699,7 @@ fn superscript_and_subscript_tall_and_short_script_geometry_boundaries() {
     // descent = max(2, 20 - 4, 0) = 16; height = 30; baseline = 14; width = 16.
     let tall_sup = layout_superscript(make_box(6.0, 10.0, 8.0), make_box(10.0, 30.0, 10.0), &style);
     assert_invariants(&tall_sup);
-    assert_metrics(&tall_sup, 16.0, 30.0, 14.0);
+    assert_metrics(&tall_sup, 16.6, 30.0, 14.0);
 
     // 2. Superscript with short script and zero-descent base: (sh - sb) - shift < 0 clamps to 0.
     // Base: w=6, h=10, b=10 (descent 0). Script: w=4, h=3, b=2 (descent 1).
@@ -1707,7 +1707,7 @@ fn superscript_and_subscript_tall_and_short_script_geometry_boundaries() {
     // descent = max(0, 1 - 4, 0) = 0; height = 10; baseline = 10; width = 10.
     let short_sup = layout_superscript(make_box(6.0, 10.0, 10.0), make_box(4.0, 3.0, 2.0), &style);
     assert_invariants(&short_sup);
-    assert_metrics(&short_sup, 10.0, 10.0, 10.0);
+    assert_metrics(&short_sup, 10.6, 10.0, 10.0);
 
     // 3. Subscript with tall script whose ascent exceeds base ascent even after downward shift.
     // Base: w=6, h=10, b=8 (descent 2). Script: w=10, h=20, b=15 (descent 5).
@@ -1715,7 +1715,7 @@ fn superscript_and_subscript_tall_and_short_script_geometry_boundaries() {
     // descent = max(2, 2 + 5, 0) = 7; height = 20; baseline = 13; width = 16.
     let tall_sub = layout_subscript(make_box(6.0, 10.0, 8.0), make_box(10.0, 20.0, 15.0), &style);
     assert_invariants(&tall_sub);
-    assert_metrics(&tall_sub, 16.0, 20.0, 13.0);
+    assert_metrics(&tall_sub, 16.4, 20.0, 13.0);
 
     // 4. Subscript with zero-ascent base and short script where sb - shift < 0 clamps to 0.
     // Base: w=6, h=4, b=0 (descent 4). Script: w=4, h=3, b=1 (descent 2).
@@ -1724,7 +1724,7 @@ fn superscript_and_subscript_tall_and_short_script_geometry_boundaries() {
     let zero_ascent_sub =
         layout_subscript(make_box(6.0, 4.0, 0.0), make_box(4.0, 3.0, 1.0), &style);
     assert_invariants(&zero_ascent_sub);
-    assert_metrics(&zero_ascent_sub, 10.0, 4.0, 0.0);
+    assert_metrics(&zero_ascent_sub, 10.4, 4.0, 0.0);
 
     // 5. AST power with a fraction exponent verifies tall script layout through `layout()`.
     let frac_exp = layout(
@@ -1744,7 +1744,7 @@ fn superscript_and_subscript_tall_and_short_script_geometry_boundaries() {
     };
     let collapsed = layout(&bin(BinOp::Pow, ident("x"), num(2.0)), &zero_scale);
     assert_invariants(&collapsed);
-    assert_metrics(&collapsed, 7.2, 12.0, 9.6);
+    assert_metrics(&collapsed, 7.92, 12.0, 9.6);
 }
 
 #[test]
@@ -2234,7 +2234,7 @@ fn custom_style_ratios_drive_subscript_radical_and_matrix_spacing() {
         LayoutBox::Subscript(s) => assert_close(s.shift.0, 5.0, 1e-5),
         other => panic!("expected Subscript, got {other:?}"),
     }
-    assert_metrics(&sub, 12.0, 15.0, 8.0);
+    assert_metrics(&sub, 12.4, 15.0, 8.0);
 
     // Radical: sign=12.0, gap=3.0, rule=2.0, clearance=4.0 -> radicand_top=6.0.
     // Radicand "x": w=6, h=10, b=8 -> total w=21, h=16, b=14.

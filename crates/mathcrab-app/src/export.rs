@@ -52,7 +52,10 @@ use mathcrab_plot::{
     Color as PlotColor, LineStyle as PlotLineStyle, PlotDrawOp, SymbolKind as PlotSymbolKind,
     TextAnchor as PlotTextAnchor, measure_text as measure_plot_text,
 };
-use mathcrab_render::{LayoutStyle, layout_statement};
+use mathcrab_render::{
+    Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextShaper, TextStyle, Width,
+    layout_statement_with_options,
+};
 
 pub use mathcrab_document::export::{
     ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,
@@ -77,6 +80,7 @@ use crate::domain::{
     EvalOutcome, MATH_FONT_SIZE, REGION_PADDING, RegionDisplay, RegionDisplayKind, TEXT_FONT_SIZE,
     TEXT_LINE_HEIGHT, math_lines_for,
 };
+use crate::formatting::{formatted_result_layout, layout_equals_result};
 use crate::render_bridge::{DrawOp, Point, Rect, layout_to_draw_ops, math_layout_to_draw_ops};
 use crate::rich_text_editor::{
     EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_PAD_Y, EMBEDDED_MATH_RESULT_GAP, RichTextLayoutOptions,
@@ -94,8 +98,102 @@ pub const FONT_ITALIC_BYTES: &[u8] = include_bytes!("../assets/fonts/LiberationS
 /// Bold Liberation Sans face bundled for bold runs and bold-italic fallback.
 pub const FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Bold.ttf");
 
-/// SIL Open Font License 1.1 notice for the bundled Liberation Sans faces.
+/// Regular Liberation Serif face used for authentic Mathcad math typography.
+pub const MATH_FONT_REGULAR_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/LiberationSerif-Regular.ttf");
+
+/// Italic Liberation Serif face used for math variables and bold-italic units.
+pub const MATH_FONT_ITALIC_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/LiberationSerif-Italic.ttf");
+
+/// Bold Liberation Serif face used for math keywords and labels.
+pub const MATH_FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/LiberationSerif-Bold.ttf");
+
+/// Bold-italic Liberation Serif face used for Mathcad bold-italic unit labels.
+pub const MATH_FONT_BOLD_ITALIC_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/LiberationSerif-BoldItalic.ttf");
+
+/// Noto Sans Math fallback face (SIL Open Font License 1.1) covering math
+/// symbols absent from Liberation Serif (`∈`, `∇`, `⟨`, `⟩`, `ℝ`, `▯`).
+pub const MATH_FALLBACK_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSansMath-Regular.ttf");
+
+/// Vertical ascent ratio of the bundled Liberation Serif faces (hhea ascent /
+/// units-per-em), shared by screen harfbuzz/fontdue shaper and PDF output.
+pub const MATH_FONT_ASCENT_RATIO: f32 = 0.891;
+/// Full line-height ratio of the bundled Liberation Serif faces.
+pub const MATH_FONT_HEIGHT_RATIO: f32 = 1.15;
+
+/// SIL Open Font License 1.1 notice for the bundled Liberation Sans and
+/// Liberation Serif faces.
 pub const FONT_LICENSE_TEXT: &str = include_str!("../assets/fonts/LICENSE.txt");
+
+/// Font-metric shaper backed by the bundled Liberation Serif faces.
+///
+/// Used for deterministic PDF math layout and for the pure domain display
+/// layout so committed math, active editing and PDF export share identical
+/// glyph widths and baselines.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MathFontShaper;
+
+struct BundledMathMetrics {
+    regular: TrueTypeMetrics,
+    italic: TrueTypeMetrics,
+    bold: TrueTypeMetrics,
+    bold_italic: TrueTypeMetrics,
+}
+
+fn bundled_math_fallback_metrics() -> &'static TrueTypeMetrics {
+    use std::sync::OnceLock;
+    static FALLBACK: OnceLock<TrueTypeMetrics> = OnceLock::new();
+    FALLBACK.get_or_init(|| {
+        TrueTypeMetrics::parse(MATH_FALLBACK_BYTES)
+            .expect("bundled Noto Sans Math fallback metrics")
+    })
+}
+
+fn bundled_math_metrics() -> &'static BundledMathMetrics {
+    use std::sync::OnceLock;
+    static METRICS: OnceLock<BundledMathMetrics> = OnceLock::new();
+    METRICS.get_or_init(|| BundledMathMetrics {
+        regular: TrueTypeMetrics::parse(MATH_FONT_REGULAR_BYTES)
+            .expect("bundled Liberation Serif regular metrics"),
+        italic: TrueTypeMetrics::parse(MATH_FONT_ITALIC_BYTES)
+            .expect("bundled Liberation Serif italic metrics"),
+        bold: TrueTypeMetrics::parse(MATH_FONT_BOLD_BYTES)
+            .expect("bundled Liberation Serif bold metrics"),
+        bold_italic: TrueTypeMetrics::parse(MATH_FONT_BOLD_ITALIC_BYTES)
+            .expect("bundled Liberation Serif bold-italic metrics"),
+    })
+}
+
+impl TextShaper for MathFontShaper {
+    fn measure(&self, text: &str, font_size: f32, style: TextStyle) -> Metrics {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return Metrics::ZERO;
+        }
+        let metrics = bundled_math_metrics();
+        let face = match (style.bold, style.italic) {
+            (true, true) => &metrics.bold_italic,
+            (true, false) => &metrics.bold,
+            (false, true) => &metrics.italic,
+            (false, false) => &metrics.regular,
+        };
+        let fallback = bundled_math_fallback_metrics();
+        let mut width = 0.0_f32;
+        for ch in text.chars() {
+            let primary_face = if face.glyph_id(ch as u32) == 0 {
+                fallback
+            } else {
+                face
+            };
+            width += primary_face.measure_width(&ch.to_string(), font_size);
+        }
+        let width = width.max(0.0);
+        let height = font_size * MATH_FONT_HEIGHT_RATIO;
+        let baseline = (font_size * MATH_FONT_ASCENT_RATIO).clamp(0.0, height);
+        Metrics::new(Width(width), Height(height), Baseline(baseline))
+    }
+}
 
 /// Name used when the font license notice is embedded in exported PDFs.
 pub const EMBEDDED_LICENSE_FILE_NAME: &str = "Mathcrab-Font-License-OFL-1.1.txt";
@@ -503,6 +601,10 @@ impl crate::rich_text_editor::RichTextMeasurer for PdfRichTextMeasurer<'_> {
 }
 
 /// Bundled font faces shared by every page of one export.
+///
+/// UI/text/plot chrome uses Liberation Sans while math regions use Liberation
+/// Serif (regular, italic, bold, bold-italic) so PDF output matches the
+/// on-screen Mathcad typography.
 struct PdfFonts {
     regular: Font,
     italic: Font,
@@ -510,6 +612,16 @@ struct PdfFonts {
     regular_metrics: TrueTypeMetrics,
     italic_metrics: TrueTypeMetrics,
     bold_metrics: TrueTypeMetrics,
+    math_regular: Font,
+    math_italic: Font,
+    math_bold: Font,
+    math_bold_italic: Font,
+    math_regular_metrics: TrueTypeMetrics,
+    math_italic_metrics: TrueTypeMetrics,
+    math_bold_metrics: TrueTypeMetrics,
+    math_bold_italic_metrics: TrueTypeMetrics,
+    math_fallback: Font,
+    math_fallback_metrics: TrueTypeMetrics,
 }
 
 impl PdfFonts {
@@ -526,6 +638,45 @@ impl PdfFonts {
             .ok_or(ExportError::FontUnavailable { face: "italic" })?;
         let bold_metrics = TrueTypeMetrics::parse(FONT_BOLD_BYTES)
             .ok_or(ExportError::FontUnavailable { face: "bold" })?;
+        let math_regular =
+            Font::new(MATH_FONT_REGULAR_BYTES.into(), 0).ok_or(ExportError::FontUnavailable {
+                face: "math regular",
+            })?;
+        let math_italic =
+            Font::new(MATH_FONT_ITALIC_BYTES.into(), 0).ok_or(ExportError::FontUnavailable {
+                face: "math italic",
+            })?;
+        let math_bold = Font::new(MATH_FONT_BOLD_BYTES.into(), 0)
+            .ok_or(ExportError::FontUnavailable { face: "math bold" })?;
+        let math_bold_italic = Font::new(MATH_FONT_BOLD_ITALIC_BYTES.into(), 0).ok_or(
+            ExportError::FontUnavailable {
+                face: "math bold italic",
+            },
+        )?;
+        let math_regular_metrics = TrueTypeMetrics::parse(MATH_FONT_REGULAR_BYTES).ok_or(
+            ExportError::FontUnavailable {
+                face: "math regular",
+            },
+        )?;
+        let math_italic_metrics =
+            TrueTypeMetrics::parse(MATH_FONT_ITALIC_BYTES).ok_or(ExportError::FontUnavailable {
+                face: "math italic",
+            })?;
+        let math_bold_metrics = TrueTypeMetrics::parse(MATH_FONT_BOLD_BYTES)
+            .ok_or(ExportError::FontUnavailable { face: "math bold" })?;
+        let math_bold_italic_metrics = TrueTypeMetrics::parse(MATH_FONT_BOLD_ITALIC_BYTES).ok_or(
+            ExportError::FontUnavailable {
+                face: "math bold italic",
+            },
+        )?;
+        let math_fallback =
+            Font::new(MATH_FALLBACK_BYTES.into(), 0).ok_or(ExportError::FontUnavailable {
+                face: "math fallback",
+            })?;
+        let math_fallback_metrics =
+            TrueTypeMetrics::parse(MATH_FALLBACK_BYTES).ok_or(ExportError::FontUnavailable {
+                face: "math fallback",
+            })?;
         Ok(Self {
             regular,
             italic,
@@ -533,18 +684,46 @@ impl PdfFonts {
             regular_metrics,
             italic_metrics,
             bold_metrics,
+            math_regular,
+            math_italic,
+            math_bold,
+            math_bold_italic,
+            math_regular_metrics,
+            math_italic_metrics,
+            math_bold_metrics,
+            math_bold_italic_metrics,
+            math_fallback,
+            math_fallback_metrics,
         })
+    }
+
+    fn math_primary_metrics(&self, italic: bool, bold: bool) -> &TrueTypeMetrics {
+        match (bold, italic) {
+            (true, true) => &self.math_bold_italic_metrics,
+            (true, false) => &self.math_bold_metrics,
+            (false, true) => &self.math_italic_metrics,
+            (false, false) => &self.math_regular_metrics,
+        }
     }
 
     fn select(&self, italic: bool, bold: bool) -> Font {
         if bold {
-            // Only regular, italic and bold faces are bundled; bold-italic
-            // runs use the bold face so emphasis is preserved.
+            // Only regular, italic and bold sans faces are bundled for text
+            // regions; bold-italic runs use the bold face.
             self.bold.clone()
         } else if italic {
             self.italic.clone()
         } else {
             self.regular.clone()
+        }
+    }
+
+    fn select_math(&self, italic: bool, bold: bool) -> Font {
+        match (bold, italic) {
+            (true, true) => self.math_bold_italic.clone(),
+            (true, false) => self.math_bold.clone(),
+            (false, true) => self.math_italic.clone(),
+            (false, false) => self.math_regular.clone(),
         }
     }
 }
@@ -739,6 +918,10 @@ struct TextRunSpec<'a> {
     bold: bool,
     muted: bool,
     rotation_deg: f32,
+    /// Select the serif math face family instead of the sans text family.
+    math: bool,
+    /// Optional fill color override (defaults to black).
+    color: Option<rgb::Color>,
 }
 
 fn draw_text_run(
@@ -756,22 +939,84 @@ fn draw_text_run(
     if font_size <= 0.0 {
         return Ok(());
     }
-    surface.set_fill(Some(if run.muted {
+    let fill = if run.muted {
         // 60% black over white matches Prime's 0.6-opacity matrix headings.
         gray_fill(102)
+    } else if let Some(color) = run.color {
+        Fill {
+            paint: color.into(),
+            opacity: NormalizedF32::ONE,
+            rule: FillRule::NonZero,
+        }
     } else {
         black_fill()
-    }));
+    };
+    surface.set_fill(Some(fill));
     surface.set_stroke(None);
+    let font = if run.math {
+        fonts.select_math(run.italic, run.bold)
+    } else {
+        fonts.select(run.italic, run.bold)
+    };
+    if run.math && run.rotation_deg.abs() <= 1.0e-6 {
+        let primary = fonts.select_math(run.italic, run.bold);
+        let primary_metrics = fonts.math_primary_metrics(run.italic, run.bold);
+        let fallback_metrics = &fonts.math_fallback_metrics;
+        let mut x = finite_or_zero(run.x);
+        let mut chunk = String::new();
+        let mut chunk_fallback = false;
+        let mut flush = |chunk: &mut String, chunk_fallback: bool, x: &mut f32| {
+            if chunk.is_empty() {
+                return;
+            }
+            let face = if chunk_fallback {
+                fonts.math_fallback.clone()
+            } else {
+                primary.clone()
+            };
+            let metrics = if chunk_fallback {
+                fallback_metrics
+            } else {
+                primary_metrics
+            };
+            surface.draw_text(
+                PdfPoint::from_xy(*x, finite_or_zero(run.baseline)),
+                face,
+                font_size,
+                chunk.as_str(),
+                false,
+                TextDirection::Auto,
+            );
+            *x += metrics.measure_width(chunk, font_size).max(0.0);
+            chunk.clear();
+        };
+        for ch in run.text.chars() {
+            let missing = primary_metrics.glyph_id(ch as u32) == 0
+                && fallback_metrics.glyph_id(ch as u32) != 0;
+            if !chunk.is_empty() && missing != chunk_fallback {
+                flush(&mut chunk, chunk_fallback, &mut x);
+            }
+            chunk_fallback = missing;
+            chunk.push(ch);
+        }
+        flush(&mut chunk, chunk_fallback, &mut x);
+        return Ok(());
+    }
     if run.rotation_deg.abs() > 1.0e-6 {
-        let width = measure_plot_text(run.text, f64::from(font_size)).width as f32;
+        let width = if run.math {
+            fonts
+                .math_primary_metrics(run.italic, run.bold)
+                .measure_width(run.text, font_size)
+        } else {
+            measure_plot_text(run.text, f64::from(font_size)).width as f32
+        };
         let cx = finite_or_zero(run.x);
         let cy = finite_or_zero(run.baseline);
         surface.push_transform(&PdfTransform::from_translate(cx, cy));
         surface.push_transform(&PdfTransform::from_rotate(run.rotation_deg));
         surface.draw_text(
             PdfPoint::from_xy(-width / 2.0, font_size * 0.3),
-            fonts.select(run.italic, run.bold),
+            font,
             font_size,
             run.text,
             false,
@@ -782,7 +1027,7 @@ fn draw_text_run(
     } else {
         surface.draw_text(
             PdfPoint::from_xy(finite_or_zero(run.x), finite_or_zero(run.baseline)),
-            fonts.select(run.italic, run.bold),
+            font,
             font_size,
             run.text,
             false,
@@ -809,21 +1054,34 @@ fn draw_draw_op(
             muted,
             rotation_deg,
             ..
-        } => draw_text_run(
-            surface,
-            fonts,
-            TextRunSpec {
-                x: origin.x,
-                baseline: *baseline,
-                text,
-                font_size: *font_size,
-                italic: *italic,
-                bold: *bold,
-                muted: *muted,
-                rotation_deg: *rotation_deg,
-            },
-            budget,
-        ),
+        } => {
+            let color = if *muted {
+                None
+            } else if *italic && *bold {
+                Some(rgb::Color::new(0x00, 0x00, 0x8b))
+            } else if matches!(text.as_str(), "π" | "∞" | "τ") {
+                Some(rgb::Color::new(0x55, 0x6b, 0x2f))
+            } else {
+                None
+            };
+            draw_text_run(
+                surface,
+                fonts,
+                TextRunSpec {
+                    x: origin.x,
+                    baseline: *baseline,
+                    text,
+                    font_size: *font_size,
+                    italic: *italic,
+                    bold: *bold,
+                    muted: *muted,
+                    rotation_deg: *rotation_deg,
+                    math: true,
+                    color,
+                },
+                budget,
+            )
+        }
         DrawOp::Rule { rect } => {
             budget.record_op()?;
             draw_rule(surface, *rect);
@@ -1038,7 +1296,13 @@ fn draw_rich_text_region(
                     ..
                 } => {
                     let math_style = LayoutStyle::new(TEXT_FONT_SIZE);
-                    let layout_box = layout_statement(statement, &math_style);
+                    let unit_pred = |name: &str| mathcrab_core::lookup_unit_info(name).is_some();
+                    let layout_box = layout_statement_with_options(
+                        statement,
+                        &math_style,
+                        &MathFontShaper,
+                        LayoutOptions::with_unit_predicate(&unit_pred),
+                    );
                     let math_top = content_origin.y + segment.baseline - metrics.baseline
                         + EMBEDDED_MATH_PAD_Y;
                     let math_origin = Point {
@@ -1052,26 +1316,39 @@ fn draw_rich_text_region(
                     if let Some(result) = result_text {
                         let math_width = layout_box.width().0.max(0.0);
                         let result_x = math_origin.x + math_width + EMBEDDED_MATH_RESULT_GAP;
-                        let (color, _) = if result.contains("error") {
-                            (rgb::Color::new(0xB4, 0x1E, 0x1E), 1.0)
+                        if result.contains("error") {
+                            draw_text_run(
+                                surface,
+                                fonts,
+                                TextRunSpec {
+                                    x: result_x,
+                                    baseline: content_origin.y + segment.baseline,
+                                    text: result,
+                                    font_size: TEXT_FONT_SIZE,
+                                    italic: false,
+                                    bold: false,
+                                    muted: false,
+                                    rotation_deg: 0.0,
+                                    math: false,
+                                    color: Some(rgb::Color::new(0xB4, 0x1E, 0x1E)),
+                                },
+                                budget,
+                            )?;
                         } else {
-                            (rgb::Color::new(0x14, 0x5A, 0xAA), 1.0)
-                        };
-                        draw_styled_pdf_text(
-                            surface,
-                            fonts,
-                            StyledTextSpec {
+                            let clean = result.strip_prefix("= ").unwrap_or(result);
+                            let result_layout =
+                                formatted_result_layout(clean, &math_style, &MathFontShaper);
+                            let combined =
+                                layout_equals_result(result_layout, &math_style, &MathFontShaper);
+                            let baseline = content_origin.y + segment.baseline;
+                            let origin = Point {
                                 x: result_x,
-                                baseline: content_origin.y + segment.baseline,
-                                text: result,
-                                font_size: TEXT_FONT_SIZE,
-                                bold: false,
-                                italic: false,
-                                color,
-                                opacity: 1.0,
-                            },
-                            budget,
-                        )?;
+                                y: baseline - combined.baseline().0,
+                            };
+                            for op in layout_to_draw_ops(&combined, origin) {
+                                draw_draw_op(surface, fonts, &op, budget)?;
+                            }
+                        }
                     }
                     let _ = metrics;
                 }
@@ -1551,22 +1828,44 @@ fn draw_region(
                 let lines = math_lines_for(layout, false, false, Some(outcome));
                 if let (Some(origin), Some(baseline)) = (lines.result_origin, lines.result_baseline)
                 {
-                    let display_text = outcome.sheet_text();
-                    draw_text_run(
-                        surface,
-                        fonts,
-                        TextRunSpec {
+                    if outcome.placement() == crate::domain::ResultPlacement::Inline {
+                        let raw = outcome.sheet_text();
+                        let clean = raw.strip_prefix("= ").unwrap_or(&raw);
+                        let result_layout = formatted_result_layout(clean, &style, &MathFontShaper);
+                        let combined = layout_equals_result(result_layout, &style, &MathFontShaper);
+                        let result_baseline = content_origin.y + baseline;
+                        let result_origin = Point {
                             x: content_origin.x + origin.x,
-                            baseline: content_origin.y + baseline,
-                            text: &display_text,
-                            font_size: lines.result_font_size,
-                            italic: false,
-                            bold: false,
-                            muted: false,
-                            rotation_deg: 0.0,
-                        },
-                        budget,
-                    )?;
+                            y: result_baseline - combined.baseline().0,
+                        };
+                        for op in layout_to_draw_ops(&combined, result_origin) {
+                            draw_draw_op(surface, fonts, &op, budget)?;
+                        }
+                    } else {
+                        let display_text = outcome.sheet_text();
+                        let error_color = if outcome.is_error() || outcome.stale_was_error() {
+                            Some(rgb::Color::new(0xB4, 0x1E, 0x1E))
+                        } else {
+                            None
+                        };
+                        draw_text_run(
+                            surface,
+                            fonts,
+                            TextRunSpec {
+                                x: content_origin.x + origin.x,
+                                baseline: content_origin.y + baseline,
+                                text: &display_text,
+                                font_size: lines.result_font_size,
+                                italic: false,
+                                bold: false,
+                                muted: false,
+                                rotation_deg: 0.0,
+                                math: false,
+                                color: error_color,
+                            },
+                            budget,
+                        )?;
+                    }
                 }
             }
         }
@@ -1591,6 +1890,8 @@ fn draw_region(
                         bold: false,
                         muted: false,
                         rotation_deg: 0.0,
+                        math: false,
+                        color: None,
                     },
                     budget,
                 )?;
@@ -1630,6 +1931,8 @@ fn draw_region(
                         bold: false,
                         muted: false,
                         rotation_deg: 0.0,
+                        math: false,
+                        color: None,
                     },
                     budget,
                 )?;
@@ -1946,6 +2249,8 @@ fn draw_text_line(
             bold,
             muted: false,
             rotation_deg: 0.0,
+            math: false,
+            color: None,
         },
         budget,
     )
