@@ -69,8 +69,8 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
     assert_eq!(app.editing_region(), Some(id));
     assert!(app.document().dirty);
     assert!(app.document().window_title().contains(" *"));
-    type_active(&mut app, 100, "2 + 3");
-    assert_eq!(app.editor().active_source(), Some("2 + 3"));
+    type_active(&mut app, 100, "2 + 3 =");
+    assert_eq!(app.editor().active_source(), Some("2 + 3 ="));
 
     // Moving flushes the text transaction first, then records one structural
     // transaction; live evaluation survives and ids stay stable.
@@ -88,7 +88,7 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
         app.document().worksheet.region(id).unwrap().pos,
         Position { x: 72.0, y: 72.0 }
     );
-    assert_eq!(app.editor().region_source(id), Some("2 + 3"));
+    assert_eq!(app.editor().region_source(id), Some("2 + 3 ="));
     assert!(app.undo());
     assert_eq!(app.editor().region_source(id), Some(""));
     assert_eq!(outcome_for(&app, id), None);
@@ -103,7 +103,7 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
     assert_eq!(app.document().worksheet.regions().len(), 1);
     assert_eq!(app.document().worksheet.regions()[0].id, id);
     assert!(app.redo());
-    assert_eq!(app.editor().region_source(id), Some("2 + 3"));
+    assert_eq!(app.editor().region_source(id), Some("2 + 3 ="));
     assert!(app.redo());
     assert_eq!(
         app.document().worksheet.region(id).unwrap().pos,
@@ -244,7 +244,7 @@ fn moving_region_changes_reading_order_dependencies_and_stale_markers() {
         .create_region(RegionTool::Math, 0, Position { x: 72.0, y: 140.0 })
         .unwrap();
     assert!(app.edit_selected());
-    type_active(&mut app, 2, "10 + x");
+    type_active(&mut app, 2, "10 + x =");
     assert_eq!(
         outcome_for(&app, eval),
         Some(EvalOutcome::Value("12".into()))
@@ -300,7 +300,7 @@ fn save_reopen_canonical_roundtrip_recent_files_and_source_lossiness() {
         .create_region(RegionTool::Math, 0, Position { x: 72.0, y: 220.0 })
         .unwrap();
     assert!(app.edit_selected());
-    type_active(&mut app, 30, "F * 2");
+    type_active(&mut app, 30, "F * 2 =");
     assert_eq!(
         outcome_for(&app, eval_id),
         Some(EvalOutcome::Value("8".into()))
@@ -462,7 +462,7 @@ fn autosave_recovery_prompt_cleanup_and_discard() {
         .create_region(RegionTool::Math, 0, Position { x: 60.0, y: 160.0 })
         .unwrap();
     assert!(app.edit_selected());
-    type_active(&mut app, 20, "21 * 2");
+    type_active(&mut app, 20, "21 * 2 =");
     assert!(app.document().dirty);
 
     let snapshot_path = app.autosave_now().expect("autosave writes snapshot");

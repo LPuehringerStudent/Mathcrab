@@ -127,8 +127,9 @@ use crate::find_replace::{
     replace_all,
 };
 use crate::formatting::{
-    IdentifierLabel, ResultFormatEdit, apply_result_format_edit, effective_result_format,
-    layout_equals_result, region_has_custom_format,
+    FormattedMatrix, IdentifierLabel, ResultFormatEdit, apply_result_format_edit,
+    effective_result_format, formatted_result_layout, layout_equals_result,
+    region_has_custom_format,
 };
 use crate::functions_browser::{self, FunctionBrowser, FunctionBrowserGroup};
 use crate::icons::{Icon, IconRaster, rasterize};
@@ -221,14 +222,15 @@ impl TextShaper for EguiShaper<'_> {
         }
         let z = self.zoom.max(0.25);
         let scaled = (font_size * z).max(1.0);
-        let mut format = TextFormat::simple(FontId::proportional(scaled), Color32::WHITE);
-        format.italics = style.italic;
+        let font_id = FontId::new(scaled, math_font_family(style.bold, style.italic));
+        let mut format = TextFormat::simple(font_id, Color32::WHITE);
+        format.italics = false;
         let mut job = LayoutJob::default();
         job.append(text, 0.0, format);
         let galley = self.painter.layout_job(job);
         let width = (galley.size().x / z).max(0.0);
-        let height = (galley.size().y / z).max(font_size);
-        let baseline = height * 0.8;
+        let height = font_size * crate::export::MATH_FONT_HEIGHT_RATIO;
+        let baseline = (font_size * crate::export::MATH_FONT_ASCENT_RATIO).clamp(0.0, height);
         Metrics::new(Width(width), Height(height), Baseline(baseline))
     }
 }
@@ -247,6 +249,36 @@ impl TextMeasurer for EguiShaper<'_> {
         );
         (self.painter.layout_job(job).size().x / z).max(0.0)
     }
+}
+
+/// Build the 2D typeset layout of an inline evaluation outcome.
+///
+/// Handles 2D matrix results, scientific notation with superscript exponents,
+/// stacked fractions/mixed numbers and bold-italic unit suffixes. When
+/// `unit_slot` is present on an actively edited evaluation, the trailing unit
+/// suffix is stripped because the editable unit slot renders it separately.
+fn display_result_layout(
+    outcome: &crate::domain::EvalOutcome,
+    result_matrix: Option<&FormattedMatrix>,
+    unit_slot: Option<&str>,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> Option<mathcrab_render::LayoutBox> {
+    if outcome.placement() != ResultPlacement::Inline {
+        return None;
+    }
+    if let Some(grid) = result_matrix {
+        return Some(grid.to_layout(style, shaper));
+    }
+    let raw = outcome.sheet_text();
+    let mut text = raw.strip_prefix("= ").unwrap_or(&raw).trim().to_string();
+    if let Some(unit) = unit_slot.map(str::trim).filter(|unit| !unit.is_empty()) {
+        let suffix = format!(" {unit}");
+        if let Some(stripped) = text.strip_suffix(&suffix) {
+            text = stripped.trim_end().to_string();
+        }
+    }
+    Some(formatted_result_layout(&text, style, shaper))
 }
 
 fn is_unit_symbol_in_scope(name: &str, defined: &HashSet<String>) -> bool {
@@ -684,6 +716,24 @@ struct HyperlinkDialogState {
 const TEXT_FONT_REGULAR_FAMILY: &str = "mathcrab-text-regular";
 const TEXT_FONT_BOLD_FAMILY: &str = "mathcrab-text-bold";
 const TEXT_FONT_ITALIC_FAMILY: &str = "mathcrab-text-italic";
+
+/// Serif math font families registered in `install_ui_font` (Mathcad-style
+/// Liberation Serif regular/italic/bold/bold-italic, with sans fallback for
+/// glyphs outside the serif face).
+const MATH_FONT_REGULAR_FAMILY: &str = "mathcrab-math-regular";
+const MATH_FONT_ITALIC_FAMILY: &str = "mathcrab-math-italic";
+const MATH_FONT_BOLD_FAMILY: &str = "mathcrab-math-bold";
+const MATH_FONT_BOLD_ITALIC_FAMILY: &str = "mathcrab-math-bold-italic";
+
+fn math_font_family(bold: bool, italic: bool) -> egui::FontFamily {
+    let name = match (bold, italic) {
+        (true, true) => MATH_FONT_BOLD_ITALIC_FAMILY,
+        (true, false) => MATH_FONT_BOLD_FAMILY,
+        (false, true) => MATH_FONT_ITALIC_FAMILY,
+        (false, false) => MATH_FONT_REGULAR_FAMILY,
+    };
+    egui::FontFamily::Name(name.into())
+}
 
 fn rich_text_font_family(bold: bool, italic: bool) -> egui::FontFamily {
     let name = if bold {
@@ -3058,7 +3108,17 @@ impl MathcrabApp {
 
     fn init_struct_editor_for(&mut self, region_id: u64) {
         let mut se = match self.editor.region_parse_state(region_id) {
-            Some(ParseState::Valid(stmt)) => StructEditor::from_statement(stmt),
+            Some(ParseState::Valid(stmt)) => {
+                if matches!(stmt, Statement::Evaluate(_))
+                    && self.editor.region_has_explicit_eval(region_id) == Some(false)
+                {
+                    let source = self.editor.region_source(region_id).unwrap_or_default();
+                    StructEditor::from_source(source)
+                        .unwrap_or_else(|_| StructEditor::from_statement(stmt))
+                } else {
+                    StructEditor::from_statement(stmt)
+                }
+            }
             Some(ParseState::Empty) => StructEditor::new_empty(),
             Some(ParseState::Invalid(_)) => {
                 let source = self
@@ -13107,68 +13167,139 @@ impl MathcrabApp {
             && *active_id == region.id
             && self.editor.active_region() == Some(region.id)
         {
-            let (eval_text, embedded) = match &region.kind {
+            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
+            let (eval_layout, eval_text, result_included) = match &region.kind {
                 RegionDisplayKind::Math {
                     outcome,
                     result_matrix,
                     ..
                 } => {
-                    let active_matrix = result_matrix.is_some()
-                        && matches!(se.stmt(), MathEditStmt::Evaluate { .. });
-                    if active_matrix {
-                        (None, false)
-                    } else {
+                    let is_evaluate = matches!(se.stmt(), MathEditStmt::Evaluate { .. });
+                    let is_symbolic = matches!(se.stmt(), MathEditStmt::SymbolicEval { .. });
+                    if is_evaluate {
+                        if result_matrix.is_some() {
+                            // Prime hides a matrix result while its region is
+                            // being edited; the expression keeps its spacing.
+                            (None, None, false)
+                        } else if let Some(outcome) = outcome.as_ref() {
+                            let unit_slot = se.unit_slot_source();
+                            let layout = display_result_layout(
+                                outcome,
+                                None,
+                                unit_slot.as_deref(),
+                                &style,
+                                shaper,
+                            );
+                            let included = layout.is_some();
+                            (layout, None, included)
+                        } else {
+                            (None, None, false)
+                        }
+                    } else if is_symbolic {
                         let text = self.active_eval_embedded_text(region.id, outcome.as_ref());
-                        let embedded = text.is_some();
-                        (text, embedded)
+                        let included = text.is_some();
+                        (None, text, included)
+                    } else {
+                        (None, None, false)
                     }
                 }
                 RegionDisplayKind::Text { .. }
                 | RegionDisplayKind::RichText { .. }
-                | RegionDisplayKind::Plot { .. } => (None, false),
+                | RegionDisplayKind::Plot { .. } => (None, None, false),
             };
-            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
-            let (layout_box, slot_map) = se.to_layout_box_with_eval_and_units(
+            let (layout_box, slot_map) = se.to_layout_box_with_eval_layout_and_units(
                 &style,
                 shaper,
+                eval_layout.as_ref(),
                 eval_text.as_deref(),
                 Some(&unit_pred),
             );
-            return Some((layout_box, Some(slot_map), embedded));
+            return Some((layout_box, Some(slot_map), result_included));
         }
-        if let RegionDisplayKind::Math {
-            result_embedded: true,
+        let RegionDisplayKind::Math {
+            source,
+            outcome,
+            result_matrix,
             ..
         } = &region.kind
+        else {
+            return None;
+        };
+        let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
+        let synthetic_source = self
+            .editor
+            .region_source_is_synthetic(region.id)
+            .unwrap_or(true);
+        if !synthetic_source && let Ok(se) = StructEditor::from_source(source) {
+            let mut eval_layout: Option<mathcrab_render::LayoutBox> = None;
+            let mut eval_text: Option<String> = None;
+            let mut included = false;
+            if matches!(se.stmt(), MathEditStmt::Evaluate { .. }) {
+                if let Some(outcome) = outcome.as_ref()
+                    && let Some(layout) =
+                        display_result_layout(outcome, result_matrix.as_ref(), None, &style, shaper)
+                {
+                    eval_layout = Some(layout);
+                    included = true;
+                }
+            } else if matches!(se.stmt(), MathEditStmt::SymbolicEval { .. }) {
+                if let Some(outcome) = outcome.as_ref()
+                    && outcome.placement() == ResultPlacement::Inline
+                {
+                    let raw = outcome.sheet_text();
+                    let text = raw.strip_prefix("= ").unwrap_or(&raw).trim().to_string();
+                    if !text.is_empty() {
+                        eval_text = Some(text);
+                        included = true;
+                    }
+                }
+            }
+            let (layout_box, _) = se.to_layout_box_with_eval_layout_and_units(
+                &style,
+                shaper,
+                eval_layout.as_ref(),
+                eval_text.as_deref(),
+                Some(&unit_pred),
+            );
+            return Some((layout_box, None, included));
+        }
+        if synthetic_source
+            && matches!(
+                &region.kind,
+                RegionDisplayKind::Math {
+                    result_embedded: true,
+                    ..
+                }
+            )
         {
             return None;
         }
         if let Some(ParseState::Invalid(_)) = self.editor.region_parse_state(region.id)
-            && let RegionDisplayKind::Math { source, .. } = &region.kind
             && let Some(se) = StructEditor::from_incomplete_source(source)
         {
-            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
-            let (layout_box, _) =
-                se.to_layout_box_with_eval_and_units(&style, shaper, None, Some(&unit_pred));
+            let (layout_box, _) = se.to_layout_box_with_eval_layout_and_units(
+                &style,
+                shaper,
+                None,
+                None,
+                Some(&unit_pred),
+            );
             return Some((layout_box, None, false));
         }
         let stmt = match self.editor.region_parse_state(region.id) {
             Some(ParseState::Valid(stmt)) => Some(stmt),
             Some(ParseState::Empty) => None,
             Some(ParseState::Invalid(_)) => {
-                let source = self.editor.region_source(region.id).unwrap_or_default();
                 if let Some(se) = StructEditor::from_incomplete_source(source) {
-                    let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
-                    let (layout_box, _) = se.to_layout_box_with_eval_and_units(
+                    let (layout_box, _) = se.to_layout_box_with_eval_layout_and_units(
                         &style,
                         shaper,
+                        None,
                         None,
                         Some(&unit_pred),
                     );
                     return Some((layout_box, None, false));
                 }
-                // Genuinely malformed syntax keeps using the committed stale
-                // layout from the domain display (with its inline diagnostic).
                 None
             }
             None => self
@@ -13181,10 +13312,9 @@ impl MathcrabApp {
                     _ => None,
                 }),
         }?;
-        let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
         let opts = LayoutOptions::with_unit_predicate(&unit_pred);
-        let layout_box = layout_statement_with_options(stmt, &style, shaper, opts);
-        Some((layout_box, None, false))
+        let base_layout = layout_statement_with_options(stmt, &style, shaper, opts);
+        Some((base_layout, None, false))
     }
 
     fn inline_result_text(&self, region_id: u64, outcome: &crate::domain::EvalOutcome) -> String {
@@ -13346,22 +13476,6 @@ impl MathcrabApp {
                         } else {
                             None
                         };
-                        let embedded_eval_text = if eval_embedded {
-                            self.active_eval_embedded_text(region.id, outcome.as_ref())
-                        } else {
-                            None
-                        };
-                        let embedded_eval_color = outcome.as_ref().map_or(palette.result, |out| {
-                            if out.is_error() || out.stale_was_error() {
-                                palette.error
-                            } else if out.is_pending() {
-                                palette.pending
-                            } else if out.is_stale() {
-                                palette.stale
-                            } else {
-                                palette.result
-                            }
-                        });
                         paint_draw_ops(
                             painter,
                             canvas_min,
@@ -13371,9 +13485,7 @@ impl MathcrabApp {
                             DrawOpPaintStyle {
                                 override_color,
                                 is_unit: &unit_pred,
-                                embedded_eval: embedded_eval_text
-                                    .as_deref()
-                                    .map(|text| (text, embedded_eval_color)),
+                                embedded_eval: None,
                             },
                         );
                         (
@@ -13496,11 +13608,15 @@ impl MathcrabApp {
                     match outcome.placement() {
                         ResultPlacement::Inline => {
                             if !eval_embedded && !*result_embedded {
-                                if let Some(grid) = result_matrix {
-                                    let grid_style = LayoutStyle::new(MATH_FONT_SIZE);
-                                    let grid_layout = grid.to_layout(&grid_style, shaper);
+                                if let Some(result_layout) = display_result_layout(
+                                    outcome,
+                                    result_matrix.as_ref(),
+                                    None,
+                                    &style,
+                                    shaper,
+                                ) {
                                     let combined =
-                                        layout_equals_result(grid_layout, &grid_style, shaper);
+                                        layout_equals_result(result_layout, &style, shaper);
                                     let origin = Point {
                                         x: content_origin.x + expr_width + RESULT_GAP,
                                         y: content_origin.y + expr_baseline - combined.baseline().0,
@@ -13513,36 +13629,11 @@ impl MathcrabApp {
                                         &ops,
                                         palette,
                                         DrawOpPaintStyle {
-                                            override_color: Some(color),
-                                            is_unit: &unit_pred,
-                                            embedded_eval: None,
-                                        },
-                                    );
-                                } else {
-                                    let result_text = self.inline_result_text(region.id, outcome);
-                                    let run = DrawOp::TextRun {
-                                        origin: Point {
-                                            x: content_origin.x + expr_width + RESULT_GAP,
-                                            y: content_origin.y + expr_baseline
-                                                - MATH_FONT_SIZE * 0.8,
-                                        },
-                                        baseline: content_origin.y + expr_baseline,
-                                        text: result_text,
-                                        font_size: MATH_FONT_SIZE,
-                                        italic: false,
-                                        bold: false,
-                                        muted: false,
-                                        rotation_deg: 0.0,
-                                        source: None,
-                                    };
-                                    paint_draw_ops(
-                                        painter,
-                                        canvas_min,
-                                        &self.model.view,
-                                        &[run],
-                                        palette,
-                                        DrawOpPaintStyle {
-                                            override_color: Some(color),
+                                            override_color: if disabled {
+                                                Some(palette.disabled_ink)
+                                            } else {
+                                                None
+                                            },
                                             is_unit: &unit_pred,
                                             embedded_eval: None,
                                         },
@@ -15396,6 +15487,36 @@ fn install_ui_font(ctx: &egui::Context) {
             crate::export::FONT_ITALIC_BYTES,
         )),
     );
+    fonts.font_data.insert(
+        "LiberationSerif-Regular".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FONT_REGULAR_BYTES,
+        )),
+    );
+    fonts.font_data.insert(
+        "LiberationSerif-Bold".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FONT_BOLD_BYTES,
+        )),
+    );
+    fonts.font_data.insert(
+        "LiberationSerif-Italic".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FONT_ITALIC_BYTES,
+        )),
+    );
+    fonts.font_data.insert(
+        "LiberationSerif-BoldItalic".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FONT_BOLD_ITALIC_BYTES,
+        )),
+    );
+    fonts.font_data.insert(
+        "NotoSansMath-Regular".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            crate::export::MATH_FALLBACK_BYTES,
+        )),
+    );
     let mut regular_chain = vec!["LiberationSans-Regular".to_owned()];
     regular_chain.extend(default_proportional.iter().cloned());
     let mut bold_chain = vec!["LiberationSans-Bold".to_owned()];
@@ -15414,6 +15535,39 @@ fn install_ui_font(ctx: &egui::Context) {
         egui::FontFamily::Name(TEXT_FONT_ITALIC_FAMILY.into()),
         italic_chain,
     );
+    let fallback = default_proportional.clone();
+    for (family_name, primary, fallback_sans) in [
+        (
+            MATH_FONT_REGULAR_FAMILY,
+            "LiberationSerif-Regular",
+            "LiberationSans-Regular",
+        ),
+        (
+            MATH_FONT_ITALIC_FAMILY,
+            "LiberationSerif-Italic",
+            "LiberationSans-Italic",
+        ),
+        (
+            MATH_FONT_BOLD_FAMILY,
+            "LiberationSerif-Bold",
+            "LiberationSans-Bold",
+        ),
+        (
+            MATH_FONT_BOLD_ITALIC_FAMILY,
+            "LiberationSerif-BoldItalic",
+            "LiberationSans-Bold",
+        ),
+    ] {
+        let mut math_chain = vec![
+            primary.to_owned(),
+            fallback_sans.to_owned(),
+            "NotoSansMath-Regular".to_owned(),
+        ];
+        math_chain.extend(fallback.iter().cloned());
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(family_name.into()), math_chain);
+    }
     let mut chain = vec!["Inter".to_owned()];
     chain.extend(default_proportional);
     let family = egui::FontFamily::Name(UI_FONT_FAMILY.into());
@@ -15590,7 +15744,7 @@ impl Palette {
                 selection_border: Color32::from_rgb(242, 107, 29),
                 editor_selection: Color32::from_rgba_unmultiplied(242, 107, 29, 80),
                 caret: Color32::from_rgb(196, 78, 10),
-                result: Color32::from_rgb(30, 100, 180),
+                result: Color32::from_rgb(24, 26, 30),
                 stale: Color32::from_rgb(170, 110, 20),
                 pending: Color32::from_rgb(110, 90, 170),
                 error: Color32::from_rgb(190, 40, 40),
@@ -15604,7 +15758,7 @@ impl Palette {
                 page_shadow: Color32::from_black_alpha(110),
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 30),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 58),
-                unit_ink: Color32::from_rgb(0x1a, 0x5f, 0xb4),
+                unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
                 active_math_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 42),
                 placeholder_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
@@ -15631,7 +15785,7 @@ impl Palette {
                 selection_border: Color32::from_rgb(217, 86, 15),
                 editor_selection: Color32::from_rgba_unmultiplied(242, 107, 29, 70),
                 caret: Color32::from_rgb(196, 78, 10),
-                result: Color32::from_rgb(20, 90, 170),
+                result: Color32::from_rgb(20, 22, 26),
                 stale: Color32::from_rgb(160, 100, 20),
                 pending: Color32::from_rgb(100, 80, 160),
                 error: Color32::from_rgb(180, 30, 30),
@@ -15645,7 +15799,7 @@ impl Palette {
                 page_shadow: Color32::from_black_alpha(45),
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 26),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 50),
-                unit_ink: Color32::from_rgb(0x1a, 0x5f, 0xb4),
+                unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
                 active_math_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(0x1a, 0x5f, 0xb4, 42),
                 placeholder_border: Color32::from_rgb(0x1a, 0x5f, 0xb4),
@@ -16389,24 +16543,25 @@ fn paint_draw_ops(
                 if text == "=" && !*italic {
                     seen_eval_eq = true;
                 }
+                let bold_italic_unit = *italic && *bold;
                 let run_color = if is_embedded_eval_run {
                     embedded_eval.take().map_or(palette.result, |(_, c)| c)
                 } else if let Some(color) = override_color {
                     color
+                } else if role == TextRole::Unit || bold_italic_unit {
+                    palette.unit_ink
+                } else if matches!(text.as_str(), "π" | "∞" | "τ") {
+                    Color32::from_rgb(0x55, 0x6b, 0x2f)
                 } else {
-                    match role {
-                        TextRole::Unit => palette.unit_ink,
-                        _ => palette.ink,
-                    }
+                    palette.ink
                 };
-                let use_italic = *italic && role == TextRole::Variable;
-                let font = FontId::proportional(size);
+                let font = FontId::new(size, math_font_family(*bold, *italic));
                 let mut format = TextFormat::simple(font, run_color);
-                format.italics = use_italic;
+                format.italics = false;
                 let mut job = LayoutJob::default();
                 job.append(text, 0.0, format);
                 let galley = painter.layout_job(job);
-                let baseline_offset = galley.size().y * 0.8;
+                let baseline_offset = *font_size * crate::export::MATH_FONT_ASCENT_RATIO * zoom;
                 let pos = Pos2::new(screen_origin.x, baseline_y - baseline_offset);
                 if rotation_deg.abs() > 1.0e-6 {
                     // Rotated runs (matrix column indices) carry their box
@@ -16431,17 +16586,6 @@ fn paint_draw_ops(
                         .with_override_text_color(run_color);
                     painter.add(shape);
                 } else {
-                    if *bold {
-                        // egui's default proportional family has no separate bold
-                        // face; a sub-pixel horizontal overprint gives keyword
-                        // runs and boolean `=` visibly heavier strokes while
-                        // retaining exact metrics.
-                        painter.galley(
-                            Pos2::new(pos.x + (size * 0.045).max(0.45), pos.y),
-                            galley.clone(),
-                            run_color,
-                        );
-                    }
                     painter.galley(pos, galley, run_color);
                 }
             }
@@ -16751,7 +16895,7 @@ mod tests {
         app.sync_sheet_if_needed();
         assert_eq!(app.editing_region(), Some(1));
         assert!(app.editor_mut().select_all());
-        assert!(app.editor_mut().insert_text("F/4"));
+        assert!(app.editor_mut().insert_text("F/4 ="));
         app.sync_sheet_if_needed();
         let RegionDisplayKind::Math { outcome, .. } = &app.sheet().regions[1].kind else {
             panic!("expected math region");

@@ -37,9 +37,69 @@ pub use mathcrab_render::PLACEHOLDER_GLYPH;
 /// never shown to users.
 pub const PLACEHOLDER_TOKEN: &str = "__mathcrab_placeholder__";
 
-use crate::formatting::{IdentifierLabel, resolved_label_style, symbolic_result_expr};
+/// Internal function name used while round-tripping explicit grouping
+/// parentheses through the linear parser as a one-argument call. Converted
+/// immediately into [`MathEditNode::Parens`] by [`MathEditNode::from_expr`].
+const GROUP_TOKEN: &str = "__mathcrab_paren__";
+
+use crate::formatting::{
+    IdentifierLabel, resolved_label_style, source_has_explicit_eval, symbolic_result_expr,
+};
 use crate::greek;
 use crate::render_bridge::{Point, Rect};
+
+/// Rewrite grouping parentheses as a private one-argument call before parsing
+/// so the linear parser preserves explicit `(...)` groups as
+/// [`MathEditNode::Parens`] nodes. Function call and definition-header
+/// parentheses stay untouched.
+fn mark_grouping_parens(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut prev_sig: Option<char> = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in src.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+                prev_sig = Some('"');
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            continue;
+        }
+        if ch == '(' {
+            let grouping = match prev_sig {
+                None => true,
+                Some(c)
+                    if c.is_alphanumeric()
+                        || c == '_'
+                        || matches!(c, ')' | ']' | '}' | '∫' | '∑' | '∏' | '√') =>
+                {
+                    false
+                }
+                Some(_) => true,
+            };
+            if grouping {
+                out.push_str(GROUP_TOKEN);
+            }
+            out.push('(');
+        } else {
+            out.push(ch);
+        }
+        if !ch.is_whitespace() {
+            prev_sig = Some(ch);
+        }
+    }
+    out
+}
 
 /// Default maximum number of undo snapshots retained by [`StructEditor`].
 pub const DEFAULT_MAX_HISTORY: usize = 200;
@@ -835,6 +895,12 @@ impl MathEditNode {
 
     /// Build a [`MathEditNode`] from a core [`Expr`].
     pub fn from_expr(expr: &Expr) -> Self {
+        if let Expr::Call { name, args } = expr
+            && name == GROUP_TOKEN
+            && args.len() == 1
+        {
+            return Self::Parens(Box::new(Self::from_expr(&args[0])));
+        }
         match expr {
             Expr::Number(n) => Self::Token(n.to_string()),
             Expr::Bool(b) => Self::Token(if *b { "true" } else { "false" }.into()),
@@ -1056,7 +1122,7 @@ impl MathEditNode {
                 } else {
                     base.to_canonical_source()
                 };
-                let e = if exp.precedence() < 4 {
+                let e = if exp.precedence() < 4 && !matches!(exp.as_ref(), Self::Unary { .. }) {
                     format!("({})", exp.to_canonical_source())
                 } else {
                     exp.to_canonical_source()
@@ -2693,20 +2759,16 @@ impl StructEditor {
         {
             return Ok(Self::new_empty());
         }
-        let has_placeholder =
-            src.contains(PLACEHOLDER_GLYPH) || src.contains('□') || src.contains(PLACEHOLDER_TOKEN);
         let normalized = src
             .replace(PLACEHOLDER_GLYPH, PLACEHOLDER_TOKEN)
             .replace('□', PLACEHOLDER_TOKEN);
-        let parsed = mathcrab_parser::parse_statement(&normalized)?;
+        let marked = mark_grouping_parens(&normalized);
+        let parsed = mathcrab_parser::parse_statement(&marked)?;
         let mut editor = Self::from_statement(&parsed);
         // Bare expressions are laid out without a trailing `=`; an implicit
         // evaluate wrapper from the linear parser is folded back to `Bare`
-        // when round-tripping an incomplete placeholder expression.
-        if has_placeholder
-            && !normalized.trim_end().ends_with('=')
-            && matches!(parsed, Statement::Evaluate(_))
-        {
+        // whenever the source did not explicitly end with `=`.
+        if !source_has_explicit_eval(&normalized) && matches!(parsed, Statement::Evaluate(_)) {
             let old = std::mem::replace(
                 &mut editor.stmt,
                 MathEditStmt::Bare(MathEditNode::Placeholder),
@@ -3029,7 +3091,29 @@ impl StructEditor {
         eval_text: Option<&str>,
         is_unit: Option<&dyn Fn(&str) -> bool>,
     ) -> (LayoutBox, SlotMap) {
-        let annotated = layout_stmt(&self.stmt, style, shaper, eval_text, is_unit, &self.labels);
+        self.to_layout_box_with_eval_layout_and_units(style, shaper, None, eval_text, is_unit)
+    }
+
+    /// Lay out the current structural tree with an already-typeset rich result
+    /// layout (for 2D scientific/fraction/unit result styling) and an optional
+    /// unit predicate.
+    pub fn to_layout_box_with_eval_layout_and_units(
+        &self,
+        style: &LayoutStyle,
+        shaper: &dyn TextShaper,
+        eval_layout: Option<&LayoutBox>,
+        eval_text: Option<&str>,
+        is_unit: Option<&dyn Fn(&str) -> bool>,
+    ) -> (LayoutBox, SlotMap) {
+        let annotated = layout_stmt(
+            &self.stmt,
+            style,
+            shaper,
+            eval_layout,
+            eval_text,
+            is_unit,
+            &self.labels,
+        );
         let mut entries = Vec::new();
         collect_slots(Point { x: 0.0, y: 0.0 }, &annotated, &mut entries);
         (annotated.layout, SlotMap { entries })
@@ -6205,6 +6289,45 @@ fn script_style(style: &LayoutStyle) -> LayoutStyle {
     s
 }
 
+fn make_delimiter_annotated(
+    glyph: &str,
+    inner: Metrics,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> AnnotatedBox {
+    let font_size = non_neg(style.font_size);
+    let raw = normalize_metrics(shaper.measure(glyph, font_size, TextStyle::NORMAL));
+    let final_height = raw.height.0.max(non_neg(inner.height.0));
+    let final_baseline = if final_height > 0.0 {
+        if non_neg(inner.height.0) > raw.height.0 {
+            non_neg(inner.baseline.0).clamp(0.0, final_height)
+        } else {
+            non_neg(raw.baseline.0).clamp(0.0, final_height)
+        }
+    } else {
+        0.0
+    };
+    AnnotatedBox {
+        layout: LayoutBox::Text(Text {
+            metrics: normalize_metrics(Metrics::new(
+                Width(non_neg(raw.width.0)),
+                Height(final_height),
+                Baseline(final_baseline),
+            )),
+            text: glyph.to_string(),
+            font_size,
+            style: TextStyle::NORMAL,
+            muted: false,
+            rotation_deg: 0.0,
+            source: None,
+        }),
+        path: None,
+        font_size,
+        is_leaf: false,
+        children: Vec::new(),
+    }
+}
+
 fn wrap_delimiters(
     inner: AnnotatedBox,
     open: &str,
@@ -6212,22 +6335,9 @@ fn wrap_delimiters(
     ctx: &LayoutCtx<'_>,
     path: Option<NodePath>,
 ) -> AnnotatedBox {
-    let open_box = make_text_annotated(
-        open,
-        ctx.style.font_size,
-        TextStyle::NORMAL,
-        ctx.shaper,
-        None,
-        false,
-    );
-    let close_box = make_text_annotated(
-        close,
-        ctx.style.font_size,
-        TextStyle::NORMAL,
-        ctx.shaper,
-        None,
-        false,
-    );
+    let inner_metrics = inner.layout.metrics();
+    let open_box = make_delimiter_annotated(open, inner_metrics, ctx.style, ctx.shaper);
+    let close_box = make_delimiter_annotated(close, inner_metrics, ctx.style, ctx.shaper);
     make_row_annotated(
         vec![open_box, inner, close_box],
         0.0,
@@ -6251,7 +6361,7 @@ fn superscript_annotated(
     let composite_baseline = non_neg(sup.metrics.baseline.0);
     let base_y = composite_baseline - non_neg(base_m.baseline.0);
     let script_y = (composite_baseline - non_neg(sup.shift.0)) - non_neg(script_m.baseline.0);
-    let script_x = non_neg(base_m.width.0);
+    let script_x = non_neg(base_m.width.0) + non_neg(sup.gap.0);
     AnnotatedBox {
         layout: sup_layout,
         path,
@@ -6979,6 +7089,7 @@ fn layout_stmt(
     stmt: &MathEditStmt,
     style: &LayoutStyle,
     shaper: &dyn TextShaper,
+    eval_layout: Option<&LayoutBox>,
     eval_text: Option<&str>,
     is_unit: Option<&dyn Fn(&str) -> bool>,
     labels: &[(NodePath, IdentifierLabel)],
@@ -7026,7 +7137,15 @@ fn layout_stmt(
             let eq_box =
                 make_text_annotated("=", style.font_size, TextStyle::NORMAL, shaper, None, false);
             let mut items = vec![expr_box, eq_box];
-            if let Some(eval) = eval_text.filter(|s| !s.is_empty()) {
+            if let Some(layout) = eval_layout {
+                items.push(AnnotatedBox {
+                    layout: layout.clone(),
+                    path: None,
+                    font_size: style.font_size,
+                    is_leaf: false,
+                    children: Vec::new(),
+                });
+            } else if let Some(eval) = eval_text.filter(|s| !s.is_empty()) {
                 items.push(make_text_annotated(
                     eval,
                     style.font_size,
@@ -7297,26 +7416,18 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
             wrap_delimiters(inner_box, "|", "|", ctx, Some(path.clone()))
         }
         MathEditNode::Call { name, args } => {
-            let mut items = Vec::with_capacity(args.len() * 2 + 3);
-            items.push(make_text_annotated(
+            let name_box = make_text_annotated(
                 name.clone(),
                 style.font_size,
                 TextStyle::NORMAL,
                 shaper,
                 None,
                 false,
-            ));
-            items.push(make_text_annotated(
-                "(",
-                style.font_size,
-                TextStyle::NORMAL,
-                shaper,
-                None,
-                false,
-            ));
+            );
+            let mut arg_items = Vec::with_capacity(args.len() * 2);
             for (i, arg) in args.iter().enumerate() {
                 if i > 0 {
-                    items.push(make_text_annotated(
+                    arg_items.push(make_text_annotated(
                         ", ",
                         style.font_size,
                         TextStyle::NORMAL,
@@ -7325,17 +7436,16 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
                         false,
                     ));
                 }
-                items.push(layout_node(arg, &path.with(PathStep::CallArg(i)), ctx));
+                arg_items.push(layout_node(arg, &path.with(PathStep::CallArg(i)), ctx));
             }
-            items.push(make_text_annotated(
-                ")",
+            let args_row = make_row_annotated(arg_items, 0.0, style.font_size, None);
+            let delimited = wrap_delimiters(args_row, "(", ")", ctx, None);
+            make_row_annotated(
+                vec![name_box, delimited],
+                0.0,
                 style.font_size,
-                TextStyle::NORMAL,
-                shaper,
-                None,
-                false,
-            ));
-            make_row_annotated(items, 0.0, style.font_size, Some(path.clone()))
+                Some(path.clone()),
+            )
         }
         MathEditNode::Index { target, indices } => {
             let base_box = layout_node(target, &path.with(PathStep::IndexTarget), ctx);
@@ -7375,7 +7485,7 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
             let base_y = composite_baseline - non_neg(base_m.baseline.0);
             let script_y =
                 (composite_baseline + non_neg(sub.shift.0)) - non_neg(script_m.baseline.0);
-            let script_x = non_neg(base_m.width.0);
+            let script_x = non_neg(base_m.width.0) + non_neg(sub.gap.0);
             AnnotatedBox {
                 layout: sub_layout,
                 path: Some(path.clone()),
@@ -8040,7 +8150,7 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
             let base_y = composite_baseline - non_neg(base_m.baseline.0);
             let script_y =
                 (composite_baseline + non_neg(sub.shift.0)) - non_neg(script_m.baseline.0);
-            let script_x = non_neg(base_m.width.0);
+            let script_x = non_neg(base_m.width.0) + non_neg(sub.gap.0);
             let operator = AnnotatedBox {
                 layout: sub_layout,
                 path: None,
@@ -8873,8 +8983,8 @@ mod tests {
             "variable F should be italic"
         );
         assert!(
-            unit_texts.iter().any(|(t, italic)| t == "N" && !*italic),
-            "unit N should be upright"
+            unit_texts.iter().any(|(t, italic)| t == "N" && *italic),
+            "unit N should be bold italic"
         );
 
         let mut ed_eval = StructEditor::new_empty();
@@ -8889,8 +8999,8 @@ mod tests {
         let mut eval_texts = Vec::new();
         collect_texts(&eval_layout, &mut eval_texts);
         assert!(
-            eval_texts.iter().any(|(t, italic)| t == "kN" && !*italic),
-            "unit_slot token kN should be upright"
+            eval_texts.iter().any(|(t, italic)| t == "kN" && *italic),
+            "unit_slot token kN should be bold italic"
         );
     }
 
@@ -9448,7 +9558,7 @@ mod tests {
         let (layout, _) = labelled.to_layout_box(&style, &shaper);
         assert!(matches!(
             layout,
-            LayoutBox::Text(ref text) if text.style.bold && !text.style.italic
+            LayoutBox::Text(ref text) if text.style.bold && text.style.italic
         ));
         labelled.apply(MathEditAction::SetLabel(IdentifierLabel::Auto));
         let (layout, _) = labelled.to_layout_box(&style, &shaper);

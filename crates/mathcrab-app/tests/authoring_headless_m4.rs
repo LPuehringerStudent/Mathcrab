@@ -118,9 +118,9 @@ fn toolbar_placement_keyboard_authoring_move_resize_pages_and_undo() {
     assert!(harness.state().document().window_title().contains(" *"));
 
     // Type a math source in the focused new region.
-    harness.event(egui::Event::Text("2 + 3".into()));
+    harness.event(egui::Event::Text("2 + 3 =".into()));
     harness.run();
-    assert_eq!(harness.state().editor().active_source(), Some("2 + 3"));
+    assert_eq!(harness.state().editor().active_source(), Some("2 + 3 ="));
     assert_eq!(
         outcome_for(harness.state(), 0),
         Some(EvalOutcome::Value("5".into()))

@@ -4,7 +4,7 @@
 //! [`Document`] wraps `mathcrab_document::Worksheet` and derived region
 //! presentation data is rebuilt by [`evaluate_worksheet`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,8 @@ use mathcrab_document::{
 };
 use mathcrab_plot::PlotKind;
 use mathcrab_render::{
-    DeterministicShaper, LayoutBox, LayoutOptions, LayoutStyle, layout, layout_symbolic_eval,
-    layout_with_options, to_text,
+    DeterministicShaper, LayoutBox, LayoutOptions, LayoutStyle, layout,
+    layout_statement_with_options, layout_symbolic_eval, layout_with_options, to_text,
 };
 
 use crate::calculation::{UnitSystemSetting, environment_for_settings};
@@ -28,6 +28,7 @@ use crate::document_regions::{
     compute_layout, disabled_region_ids, solve_block_child_ids, solve_block_role_of,
     table_column_statements,
 };
+use crate::export::MathFontShaper;
 use crate::formatting::{
     FormattedMatrix, combine_with_result, effective_result_format,
     format_value_in_unit_with_result_format, format_value_with_result_format, symbolic_result_expr,
@@ -341,7 +342,10 @@ impl EvalOutcome {
 }
 
 /// Gap between an expression and its inline result, in points.
-pub const RESULT_GAP: f32 = 6.0;
+///
+/// Matches `MATH_FONT_SIZE * LayoutStyle::operator_gap` (0.25 em) so the
+/// spacing around `=` is identical while editing and after commit.
+pub const RESULT_GAP: f32 = MATH_FONT_SIZE * 0.25;
 
 /// Where a math region's evaluation outcome is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -772,25 +776,17 @@ fn layout_style() -> LayoutStyle {
 
 fn math_layout(
     statement: &Statement,
+    source: Option<&str>,
     symbolic_result: Option<&str>,
     matrix_result: Option<&FormattedMatrix>,
+    defined: &HashSet<String>,
 ) -> MathLayout {
     let style = layout_style();
-    let shaper = DeterministicShaper::default();
-    let options = LayoutOptions::default();
-    let (head, body) = match statement {
-        Statement::Define { name, expr } => (
-            Some(format!("{name} := ")),
-            layout_with_options(expr, &style, &shaper, options),
-        ),
-        Statement::GlobalDefine { name, expr } => (
-            Some(format!("{name} ≡ ")),
-            layout_with_options(expr, &style, &shaper, options),
-        ),
-        Statement::DefineFunction { name, params, body } => (
-            Some(format!("{name}({}) := ", params.join(", "))),
-            layout_with_options(body, &style, &shaper, options),
-        ),
+    let shaper = MathFontShaper;
+    let is_unit =
+        |name: &str| mathcrab_core::lookup_unit_info(name).is_some() && !defined.contains(name);
+    let options = LayoutOptions::with_unit_predicate(&is_unit);
+    let body = match statement {
         Statement::SymbolicEval {
             expr,
             keywords,
@@ -798,7 +794,7 @@ fn math_layout(
             hide_keywords,
         } => {
             let result_expr = symbolic_result.and_then(symbolic_result_expr);
-            let body = layout_symbolic_eval(
+            layout_symbolic_eval(
                 expr,
                 keywords,
                 result_expr.as_ref(),
@@ -807,21 +803,249 @@ fn math_layout(
                 &style,
                 &shaper,
                 options,
-            );
-            (None, body)
+            )
         }
         Statement::Evaluate(expr) => {
-            let expr_layout = layout_with_options(expr, &style, &shaper, options);
-            let body = if let Some(grid) = matrix_result {
+            let expr_layout = source
+                .map(|source| {
+                    let trimmed = source.trim_end();
+                    let body = trimmed.strip_suffix('=').unwrap_or(trimmed).trim_end();
+                    StructEditor::from_source(body)
+                        .map(|editor| {
+                            editor
+                                .to_layout_box_with_eval_and_units(
+                                    &style,
+                                    &shaper,
+                                    None,
+                                    Some(&is_unit),
+                                )
+                                .0
+                        })
+                        .unwrap_or_else(|_| layout_with_options(expr, &style, &shaper, options))
+                })
+                .unwrap_or_else(|| layout_with_options(expr, &style, &shaper, options));
+            if let Some(grid) = matrix_result {
                 let grid_layout = grid.to_layout(&style, &shaper);
                 combine_with_result(expr_layout, grid_layout, &style, &shaper)
             } else {
                 expr_layout
-            };
-            (None, body)
+            }
         }
+        _ => source
+            .and_then(|source| StructEditor::from_source(source).ok())
+            .map(|editor| {
+                editor
+                    .to_layout_box_with_eval_and_units(&style, &shaper, None, Some(&is_unit))
+                    .0
+            })
+            .unwrap_or_else(|| layout_statement_with_options(statement, &style, &shaper, options)),
     };
-    MathLayout { head, body }
+    MathLayout { head: None, body }
+}
+
+/// Collect variable/function names defined in reading order up to and
+/// including `target_region_id`, so worksheet names shadow physical unit
+/// symbols when styling labels.
+fn defined_names_up_to(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+    target_region_id: u64,
+) -> HashSet<String> {
+    let mut defined = HashSet::new();
+    for region in worksheet.evaluation_order() {
+        if let RegionKind::Control(control) = &region.kind {
+            defined.insert(control.variable.clone());
+        }
+        if let RegionKind::Table(table) = &region.kind {
+            for column in &table.columns {
+                defined.insert(column.name.clone());
+            }
+        }
+        if let RegionKind::Math(ws_stmt) = &region.kind {
+            let stmt = match editor.and_then(|e| e.region_parse_state(region.id)) {
+                Some(ParseState::Valid(parsed)) => Some(parsed),
+                Some(ParseState::Invalid(_)) => editor
+                    .and_then(|e| e.region_last_valid_statement(region.id))
+                    .or(Some(ws_stmt)),
+                Some(ParseState::Empty) | None => Some(ws_stmt),
+            };
+            if let Some(stmt) = stmt {
+                match stmt {
+                    Statement::Define { name, .. }
+                    | Statement::GlobalDefine { name, .. }
+                    | Statement::DefineFunction { name, .. } => {
+                        defined.insert(name.clone());
+                    }
+                    Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
+                }
+                if region.id == target_region_id {
+                    collect_statement_local_names(stmt, &mut defined);
+                }
+            }
+        }
+        if region.id == target_region_id {
+            break;
+        }
+    }
+    defined
+}
+
+fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
+    match stmt {
+        Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
+            collect_expr_local_names(expr, out);
+        }
+        Statement::DefineFunction { params, body, .. } => {
+            for param in params {
+                out.insert(param.clone());
+            }
+            collect_expr_local_names(body, out);
+        }
+        Statement::Evaluate(expr) => collect_expr_local_names(expr, out),
+        Statement::SymbolicEval { expr, keywords, .. } => {
+            collect_expr_local_names(expr, out);
+            for keyword in keywords {
+                for arg in &keyword.arguments {
+                    collect_expr_local_names(arg, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_expr_local_names(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Program(steps) => {
+            for step in steps {
+                collect_step_local_names(step, out);
+            }
+        }
+        Expr::Neg(inner) | Expr::Not(inner) => collect_expr_local_names(inner, out),
+        Expr::Call { args, .. } | Expr::Vector(args) => {
+            for arg in args {
+                collect_expr_local_names(arg, out);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Compare { lhs, rhs, .. }
+        | Expr::Logical { lhs, rhs, .. } => {
+            collect_expr_local_names(lhs, out);
+            collect_expr_local_names(rhs, out);
+        }
+        Expr::Matrix { data, .. } => {
+            for item in data {
+                collect_expr_local_names(item, out);
+            }
+        }
+        Expr::Range { start, next, end } => {
+            collect_expr_local_names(start, out);
+            if let Some(next) = next {
+                collect_expr_local_names(next, out);
+            }
+            collect_expr_local_names(end, out);
+        }
+        Expr::Index { target, indices } => {
+            collect_expr_local_names(target, out);
+            for index in indices {
+                collect_expr_local_names(index, out);
+            }
+        }
+        Expr::Derivative { order, body, .. } | Expr::PartialDerivative { order, body, .. } => {
+            if let Some(order) = order {
+                collect_expr_local_names(order, out);
+            }
+            collect_expr_local_names(body, out);
+        }
+        Expr::Integral {
+            lower, upper, body, ..
+        } => {
+            collect_expr_local_names(lower, out);
+            collect_expr_local_names(upper, out);
+            collect_expr_local_names(body, out);
+        }
+        Expr::Summation { bounds, body, .. } | Expr::Product { bounds, body, .. } => {
+            match bounds {
+                mathcrab_core::IterationBounds::Bounds { lower, upper } => {
+                    collect_expr_local_names(lower, out);
+                    collect_expr_local_names(upper, out);
+                }
+                mathcrab_core::IterationBounds::Range(range) => {
+                    collect_expr_local_names(range, out);
+                }
+            }
+            collect_expr_local_names(body, out);
+        }
+        Expr::Limit { target, body, .. } => {
+            collect_expr_local_names(target, out);
+            collect_expr_local_names(body, out);
+        }
+        Expr::Gradient { body, .. } => collect_expr_local_names(body, out),
+        Expr::Number(_)
+        | Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::AffineQuantity { .. }
+        | Expr::Ident(_) => {}
+    }
+}
+
+fn collect_step_local_names(step: &mathcrab_core::ProgramStep, out: &mut HashSet<String>) {
+    use mathcrab_core::ProgramStep;
+    match step {
+        ProgramStep::LocalAssign { target, expr } => {
+            if let Expr::Ident(name) = target {
+                out.insert(name.clone());
+            }
+            collect_expr_local_names(expr, out);
+        }
+        ProgramStep::If {
+            condition,
+            then_body,
+            branches,
+            else_body,
+        } => {
+            collect_expr_local_names(condition, out);
+            for step in then_body {
+                collect_step_local_names(step, out);
+            }
+            for branch in branches {
+                collect_expr_local_names(&branch.condition, out);
+                for step in &branch.body {
+                    collect_step_local_names(step, out);
+                }
+            }
+            if let Some(body) = else_body {
+                for step in body {
+                    collect_step_local_names(step, out);
+                }
+            }
+        }
+        ProgramStep::For {
+            var,
+            iterable,
+            body,
+        } => {
+            out.insert(var.clone());
+            collect_expr_local_names(iterable, out);
+            for step in body {
+                collect_step_local_names(step, out);
+            }
+        }
+        ProgramStep::While { condition, body } => {
+            collect_expr_local_names(condition, out);
+            for step in body {
+                collect_step_local_names(step, out);
+            }
+        }
+        ProgramStep::Try { body, on_error } => {
+            for step in body.iter().chain(on_error.iter()) {
+                collect_step_local_names(step, out);
+            }
+        }
+        ProgramStep::Return(expr) | ProgramStep::Expr(expr) => {
+            collect_expr_local_names(expr, out);
+        }
+        ProgramStep::Break | ProgramStep::Continue => {}
+    }
 }
 
 /// Default formatting options derived from worksheet settings.
@@ -1091,7 +1315,15 @@ pub fn region_specs_with_base(
                     match parse_state {
                         ParseState::Empty => RegionSpec::empty_math(region.id, source),
                         ParseState::Valid(parsed) => {
-                            RegionSpec::math(region.id, source, parsed.clone())
+                            if matches!(parsed, Statement::Evaluate(_))
+                                && editor.region_has_explicit_eval(region.id) == Some(false)
+                            {
+                                // Bare expressions without `=` render their
+                                // expression only (Mathcad Prime behaviour).
+                                RegionSpec::empty_math(region.id, source)
+                            } else {
+                                RegionSpec::math(region.id, source, parsed.clone())
+                            }
                         }
                         ParseState::Invalid(_) => {
                             if StructEditor::from_incomplete_source(source).is_some() {
@@ -1442,6 +1674,9 @@ fn build_region_display(
             }
             let display_unit = display_units.get(&region.id).map(String::as_str);
             let active_format = effective_region_result_format(worksheet, region.id, opts);
+            let explicit_eval = editor
+                .map(|editor| editor.region_has_explicit_eval(region.id).unwrap_or(true))
+                .unwrap_or(true);
             let mut outcome = None;
             let mut result_matrix = None;
             let mut result_embedded = false;
@@ -1463,7 +1698,7 @@ fn build_region_display(
                             }
                         }
                     }
-                    Some(Statement::Evaluate(_)) => {
+                    Some(Statement::Evaluate(_)) if explicit_eval => {
                         let (computed, grid) = outcome_from_evaluation_with_format(
                             true,
                             evaluation,
@@ -1475,6 +1710,7 @@ fn build_region_display(
                         result_matrix = grid;
                         result_embedded = result_matrix.is_some();
                     }
+                    Some(Statement::Evaluate(_)) => {}
                     Some(_) => {
                         let (computed, _) = outcome_from_evaluation_with_format(
                             false,
@@ -1499,10 +1735,16 @@ fn build_region_display(
             } else if empty_source || effective_statement.is_none() {
                 placeholder_math_layout()
             } else {
+                let defined = defined_names_up_to(worksheet, editor, region.id);
+                let live_source = editor
+                    .filter(|editor| editor.region_source_is_synthetic(region.id) == Some(false))
+                    .map(|_| source.as_str());
                 math_layout(
                     effective_statement.as_ref().unwrap_or(statement),
+                    live_source,
                     symbolic_result.as_deref(),
                     result_matrix.as_ref(),
+                    &defined,
                 )
             };
             let bounds = math_region_size(
@@ -2453,12 +2695,21 @@ mod tests {
             let _ = editor.active_selection();
             let _ = editor.insert_text("x");
         }
-        // Restore a valid expression after malformed attempts.
+        // A bare expression without `=` renders without a phantom result.
         assert!(editor.select_all());
         assert!(editor.insert_text("3 * 3"));
+        let regions = evaluate_worksheet_with_editor(&ws, &editor);
+        let RegionDisplayKind::Math { outcome, .. } = &regions[0].kind else {
+            panic!("expected math region");
+        };
+        assert_eq!(outcome, &None, "bare expression must not auto-evaluate");
+
+        // Restore a valid explicit evaluation after malformed attempts.
+        assert!(editor.select_all());
+        assert!(editor.insert_text("3 * 3 ="));
         assert_eq!(
             editor.active_selection(),
-            Some(Selection::caret("3 * 3".len()))
+            Some(Selection::caret("3 * 3 =".len()))
         );
         let regions = evaluate_worksheet_with_editor(&ws, &editor);
         let RegionDisplayKind::Math {
@@ -2499,7 +2750,7 @@ mod tests {
         else {
             panic!("expected math outcome");
         };
-        assert_eq!(outcome, &EvalOutcome::Value("2.5 × 10³ cm".into()));
+        assert_eq!(outcome, &EvalOutcome::Value("(2.5 · 10³) cm".into()));
 
         // Incompatible unit yields a clean error outcome instead of panicking.
         units.insert(id, "s".to_string());

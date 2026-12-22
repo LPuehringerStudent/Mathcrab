@@ -16,7 +16,7 @@ use mathcrab_document::{
 };
 use mathcrab_render::{
     Baseline, Height, LayoutBox, LayoutStyle, Matrix, Metrics, Row, Text, TextShaper, TextStyle,
-    Width, layout_matrix,
+    Width, layout_fraction, layout_matrix, layout_superscript,
 };
 
 /// Semantic identifier label styles from Mathcad Prime.
@@ -65,12 +65,15 @@ impl IdentifierLabel {
     }
 
     /// Distinct visual style for this label.
+    ///
+    /// Mirrors `FontConstants.GetDefaultIdLabelFormat`: variables are italic,
+    /// units are bold italic (dark navy), constants are bold italic, functions
+    /// upright, and keywords/system labels bold upright.
     pub const fn text_style(self) -> TextStyle {
         match self {
-            Self::Auto | Self::Function | Self::Unit => TextStyle::NORMAL,
+            Self::Auto | Self::Function => TextStyle::NORMAL,
             Self::Variable => TextStyle::ITALIC,
-            Self::Constant => TextStyle::BOLD,
-            Self::System => TextStyle::BOLD_ITALIC,
+            Self::Unit | Self::Constant | Self::System => TextStyle::BOLD_ITALIC,
             Self::Keyword => TextStyle::BOLD,
         }
     }
@@ -236,6 +239,9 @@ pub fn format_value_in_unit_with_result_format(
             let converted = convert_number_to_unit(quantity.value, unit)?;
             let mut out = format_number_with_format(converted, format);
             if format.unit.format_units {
+                if is_exponential_number_text(&out) {
+                    out = format!("({out})");
+                }
                 out.push(' ');
                 out.push_str(unit);
             }
@@ -249,6 +255,9 @@ pub fn format_value_in_unit_with_result_format(
             let converted = convert_number_to_unit(*number, unit)?;
             let mut out = format_number_with_format(converted, format);
             if format.unit.format_units {
+                if is_exponential_number_text(&out) {
+                    out = format!("({out})");
+                }
                 out.push(' ');
                 out.push_str(unit);
             }
@@ -355,7 +364,10 @@ fn format_quantity_with_format(
     };
     let mut rendered = format_number_with_format(number, format);
     if let Some(unit) = suffix {
-        let needs_parens = matches!(number, Number::Complex(c) if c.re != 0.0);
+        // Mathcad Prime wraps complex and exponential/scientific mantissas in
+        // parentheses before a unit (`(2.207 · 10³) J`, `(3 + 4i) V`).
+        let needs_parens = matches!(number, Number::Complex(c) if c.re != 0.0)
+            || is_exponential_number_text(&rendered);
         if needs_parens {
             rendered = format!("({rendered}) {unit}");
         } else {
@@ -364,6 +376,19 @@ fn format_quantity_with_format(
         }
     }
     rendered
+}
+
+/// True when a formatted real number uses exponential notation
+/// (`a · 10ⁿ` or `a × 10ⁿ`, including `E` notation).
+fn is_exponential_number_text(text: &str) -> bool {
+    text.contains("· 10")
+        || text.contains("× 10")
+        || text.contains("·10")
+        || text.contains("×10")
+        || (text.contains('E')
+            && text
+                .trim_start_matches(['-', '−'])
+                .starts_with(|c: char| c.is_ascii_digit()))
 }
 
 fn fallback_unit_suffix(
@@ -664,9 +689,9 @@ fn format_exponential(value: f64, power_base: i32, format: &ResultFormat) -> Str
     } else if exp == 0 {
         mantissa_text
     } else if exp == 1 {
-        format!("{mantissa_text} × 10")
+        format!("{mantissa_text} · 10")
     } else {
-        format!("{mantissa_text} × 10{}", superscript_exponent(exp))
+        format!("{mantissa_text} · 10{}", superscript_exponent(exp))
     }
 }
 
@@ -858,14 +883,12 @@ impl FormattedMatrix {
         } else {
             0.0
         };
-        let text_style =
-            TextStyle::for_role(mathcrab_render::TextRole::Number, style.italic_identifiers);
         let mut rows: Vec<Vec<LayoutBox>> = Vec::with_capacity(self.rows);
         for row in 0..self.rows {
             let mut row_boxes = Vec::with_capacity(self.cols);
             for col in 0..self.cols {
                 let cell = self.cell(row, col).unwrap_or("");
-                row_boxes.push(text_box(cell, base_size, text_style, shaper));
+                row_boxes.push(formatted_result_layout(cell, style, shaper));
             }
             rows.push(row_boxes);
         }
@@ -1196,6 +1219,9 @@ fn format_quantity_converted(
     let converted = convert_number_to_unit(quantity.value, unit).ok()?;
     let mut out = format_number_with_format(converted, format);
     if format.unit.format_units {
+        if is_exponential_number_text(&out) {
+            out = format!("({out})");
+        }
         out.push(' ');
         out.push_str(unit);
     }
@@ -1648,6 +1674,541 @@ pub fn matrix_format_from_override(base: &MatrixFormat, ov: &MatrixFormatOverrid
     ov.apply_to(base)
 }
 
+/// True when linear source ends with an explicit evaluation `=` operator
+/// (rather than `:=`, `==`, `<=`, `>=`, `!=`, or a bare expression).
+pub fn source_has_explicit_eval(source: &str) -> bool {
+    let trimmed = source.trim_end();
+    let Some(before) = trimmed.strip_suffix('=') else {
+        return false;
+    };
+    !before.ends_with([':', '=', '<', '>', '!', '≠', '≤', '≥', '≡'])
+}
+
+/// Build a 2D typeset layout for a formatted result string.
+///
+/// Recognizes the formats produced by [`format_value_with_result_format`]:
+/// decimal/radix numbers, scientific/engineering `a · 10ⁿ` (with crisp
+/// superscript exponent), stacked fractions and mixed numbers (`1 1/4`),
+/// complex/polar numbers, and trailing physical-unit suffixes (rendered in
+/// Mathcad's bold-italic unit face).
+pub fn formatted_result_layout(
+    text: &str,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let trimmed = text.trim();
+    let trimmed = trimmed
+        .strip_prefix('=')
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return text_box("", style.font_size, TextStyle::NORMAL, shaper);
+    }
+    // Parenthesized numeric core followed by a unit: `(2.207 · 10³) J`.
+    if let Some(close) = matching_outer_paren(trimmed) {
+        let inner_text = &trimmed[1..close];
+        let rest = trimmed[close + 1..].trim();
+        if !rest.is_empty() {
+            let open = text_box("(", style.font_size, TextStyle::NORMAL, shaper);
+            let inner = formatted_result_layout(inner_text, style, shaper);
+            let close_box = text_box(")", style.font_size, TextStyle::NORMAL, shaper);
+            let parens = row_box(vec![open, inner, close_box], Width::ZERO);
+            let unit = formatted_unit_layout(rest, style, shaper);
+            return row_box(vec![parens, unit], Width(em(style, 0.22)));
+        }
+    }
+    // Scientific/engineering mantissa × 10ⁿ with optional unit suffix.
+    if let Some((layout, consumed)) = parse_scientific_prefix(trimmed, style, shaper) {
+        return attach_unit_suffix(layout, &trimmed[consumed..], style, shaper);
+    }
+    // Mixed number or stacked fraction with optional unit suffix.
+    if let Some((layout, consumed)) = parse_fraction_prefix(trimmed, style, shaper) {
+        return attach_unit_suffix(layout, &trimmed[consumed..], style, shaper);
+    }
+    // Complex cartesian or polar expression without outer parentheses.
+    if is_complex_result_text(trimmed) {
+        return formatted_complex_layout(trimmed, style, shaper);
+    }
+    // Plain number followed by a unit (`735.75 N`, `9.81 m/s²`).
+    let number_end = trimmed
+        .find(|ch: char| ch.is_whitespace())
+        .unwrap_or(trimmed.len());
+    let head = &trimmed[..number_end];
+    let rest = trimmed[number_end..].trim();
+    let head_layout = text_box(
+        &normalize_math_minus(head),
+        style.font_size,
+        TextStyle::NORMAL,
+        shaper,
+    );
+    if !rest.is_empty() && starts_like_unit(rest) {
+        let unit = formatted_unit_layout(rest, style, shaper);
+        return row_box(vec![head_layout, unit], Width(em(style, 0.22)));
+    }
+    if rest.is_empty() {
+        head_layout
+    } else {
+        // Generic fallback: keep operators spaced and apply minus glyphs.
+        formatted_generic_layout(trimmed, style, shaper)
+    }
+}
+
+fn matching_outer_paren(text: &str) -> Option<usize> {
+    if !text.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn starts_like_unit(text: &str) -> bool {
+    let first = text.chars().next();
+    matches!(first, Some(ch) if ch.is_alphabetic() || ch == '°' || ch == 'µ' || ch == 'Ω')
+}
+
+fn attach_unit_suffix(
+    layout: LayoutBox,
+    rest: &str,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return layout;
+    }
+    if starts_like_unit(rest) {
+        let unit = formatted_unit_layout(rest, style, shaper);
+        return row_box(vec![layout, unit], Width(em(style, 0.22)));
+    }
+    // Percent / punctuation attached directly to the number.
+    let suffix = text_box(rest, style.font_size, TextStyle::NORMAL, shaper);
+    row_box(vec![layout, suffix], Width(em(style, 0.04)))
+}
+
+fn normalize_math_minus(text: &str) -> String {
+    text.replace('-', "−")
+}
+
+fn em(style: &LayoutStyle, ratio: f32) -> f32 {
+    if style.font_size.is_finite() {
+        (style.font_size * ratio).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn is_superscript_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '⁻' | '⁺' | '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹'
+    )
+}
+
+fn canonical_superscript(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(match ch {
+            '⁻' => '−',
+            '⁺' => '+',
+            '⁰' => '0',
+            '¹' => '1',
+            '²' => '2',
+            '³' => '3',
+            '⁴' => '4',
+            '⁵' => '5',
+            '⁶' => '6',
+            '⁷' => '7',
+            '⁸' => '8',
+            '⁹' => '9',
+            other => other,
+        });
+    }
+    out
+}
+
+fn parse_scientific_prefix(
+    text: &str,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> Option<(LayoutBox, usize)> {
+    let (sep_at, sep_len) = ["· 10", "× 10", "·10", "×10"]
+        .iter()
+        .filter_map(|needle| text.find(needle).map(|at| (at, needle.len())))
+        .min_by_key(|(at, _)| *at)?;
+    let mantissa = text[..sep_at].trim();
+    if mantissa.is_empty() || !mantissa.chars().any(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let after_sep = sep_at + sep_len;
+    let mut end = after_sep;
+    let mut exponent = String::new();
+    if let Some(rest) = text.get(after_sep..) {
+        let sup_len: usize = rest
+            .char_indices()
+            .take_while(|(_, ch)| is_superscript_char(*ch))
+            .map(|(idx, ch)| idx + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if sup_len > 0 {
+            exponent = canonical_superscript(&rest[..sup_len]);
+            end = after_sep + sup_len;
+        } else if let Some(rest2) = rest.strip_prefix('^') {
+            let digits_len = rest2
+                .char_indices()
+                .take_while(|(_, ch)| ch.is_ascii_digit() || *ch == '-' || *ch == '+')
+                .map(|(idx, ch)| idx + ch.len_utf8())
+                .last()
+                .unwrap_or(0);
+            exponent = normalize_math_minus(&rest2[..digits_len]);
+            end = after_sep + 1 + digits_len;
+        } else if rest.starts_with("E+") || rest.starts_with("E-") {
+            // E notation rendered as mantissa × 10ⁿ for consistency.
+            exponent = normalize_math_minus(&rest[1..4]);
+            end = after_sep + 4;
+        }
+    }
+    let mantissa_box = text_box(
+        &normalize_math_minus(mantissa),
+        style.font_size,
+        TextStyle::NORMAL,
+        shaper,
+    );
+    let dot = text_box("·", style.font_size, TextStyle::NORMAL, shaper);
+    let base_ten = text_box("10", style.font_size, TextStyle::NORMAL, shaper);
+    let power = if exponent.is_empty() {
+        base_ten
+    } else {
+        let script_size = style.font_size * style.script_scale;
+        let script = text_box(&exponent, script_size, TextStyle::NORMAL, shaper);
+        layout_superscript(base_ten, script, style)
+    };
+    let layout = row_box(vec![mantissa_box, dot, power], Width(em(style, 0.10)));
+    Some((layout, end))
+}
+
+fn parse_fraction_prefix(
+    text: &str,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> Option<(LayoutBox, usize)> {
+    let start = 0usize;
+    let (mut idx, negative) = if text.starts_with('-') || text.starts_with('−') {
+        let ch_len = text.chars().next()?.len_utf8();
+        (ch_len, true)
+    } else {
+        (start, false)
+    };
+    let whole_start = idx;
+    let first_len = text[idx..]
+        .char_indices()
+        .take_while(|(_, ch)| ch.is_ascii_digit())
+        .map(|(i, ch)| i + ch.len_utf8())
+        .last()
+        .unwrap_or(0);
+    if first_len == 0 {
+        return None;
+    }
+    idx += first_len;
+    let first_digits = &text[whole_start..idx];
+    // Simple fraction `num/den`.
+    if text[idx..].starts_with('/') {
+        let den_start = idx + 1;
+        let den_len = text[den_start..]
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_ascii_digit())
+            .map(|(i, ch)| i + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if den_len == 0 {
+            return None;
+        }
+        let den = &text[den_start..den_start + den_len];
+        let frac = layout_fraction(
+            text_box(first_digits, style.font_size, TextStyle::NORMAL, shaper),
+            text_box(den, style.font_size, TextStyle::NORMAL, shaper),
+            style,
+        );
+        let layout = if negative {
+            let sign = text_box("−", style.font_size, TextStyle::NORMAL, shaper);
+            row_box(vec![sign, frac], Width(em(style, 0.02)))
+        } else {
+            frac
+        };
+        return Some((layout, den_start + den_len));
+    }
+    // Mixed number `whole num/den`.
+    if text[idx..].starts_with(' ') {
+        let num_start = idx + 1;
+        let num_len = text[num_start..]
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_ascii_digit())
+            .map(|(i, ch)| i + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if num_len == 0 {
+            return None;
+        }
+        let slash = num_start + num_len;
+        if !text[slash..].starts_with('/') {
+            return None;
+        }
+        let den_start = slash + 1;
+        let den_len = text[den_start..]
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_ascii_digit())
+            .map(|(i, ch)| i + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if den_len == 0 {
+            return None;
+        }
+        let num = &text[num_start..slash];
+        let den = &text[den_start..den_start + den_len];
+        let whole_box = text_box(first_digits, style.font_size, TextStyle::NORMAL, shaper);
+        let frac = layout_fraction(
+            text_box(num, style.font_size, TextStyle::NORMAL, shaper),
+            text_box(den, style.font_size, TextStyle::NORMAL, shaper),
+            style,
+        );
+        let core = row_box(vec![whole_box, frac], Width(em(style, 0.10)));
+        let layout = if negative {
+            let sign = text_box("−", style.font_size, TextStyle::NORMAL, shaper);
+            row_box(vec![sign, core], Width(em(style, 0.02)))
+        } else {
+            core
+        };
+        return Some((layout, den_start + den_len));
+    }
+    None
+}
+
+fn is_complex_result_text(text: &str) -> bool {
+    text.contains(" + ")
+        || text.contains(" - ")
+        || text.contains(" − ")
+        || text.contains("∠")
+        || text.ends_with('i')
+        || text.ends_with('j')
+}
+
+fn formatted_complex_layout(text: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+    // Split out operators while preserving `i`/`j` and `π` styling.
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if (ch == '+' || ch == '-' || ch == '∠') && !current.trim().is_empty() {
+            parts.push((current.trim().to_string(), false));
+            current.clear();
+            parts.push((
+                if ch == '-' {
+                    "−".into()
+                } else {
+                    ch.to_string()
+                },
+                true,
+            ));
+            index += 1;
+            if index < chars.len() && chars[index] == ' ' {
+                index += 1;
+            }
+            continue;
+        }
+        current.push(ch);
+        index += 1;
+    }
+    if !current.trim().is_empty() {
+        parts.push((current.trim().to_string(), false));
+    }
+    let mut children = Vec::new();
+    for (part, is_op) in parts {
+        if is_op {
+            children.push(text_box(&part, style.font_size, TextStyle::NORMAL, shaper));
+        } else if part == "i" || part == "j" {
+            children.push(text_box(&part, style.font_size, TextStyle::ITALIC, shaper));
+        } else if part == "π" {
+            children.push(text_box(
+                &part,
+                style.font_size,
+                TextStyle::BOLD_ITALIC,
+                shaper,
+            ));
+        } else {
+            // Handle suffixes like `4i`, `2j`, `π/4`, `°`.
+            if (part.ends_with('i') || part.ends_with('j'))
+                && part.len() > 1
+                && part[..part.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.')
+            {
+                let (num, suffix) = part.split_at(part.len() - 1);
+                children.push(row_box(
+                    vec![
+                        text_box(num, style.font_size, TextStyle::NORMAL, shaper),
+                        text_box(suffix, style.font_size, TextStyle::ITALIC, shaper),
+                    ],
+                    Width::ZERO,
+                ));
+            } else if let Some((num, den)) = part.split_once('/') {
+                let frac = layout_fraction(
+                    text_box(num, style.font_size, TextStyle::NORMAL, shaper),
+                    text_box(den, style.font_size, TextStyle::NORMAL, shaper),
+                    style,
+                );
+                children.push(frac);
+            } else {
+                children.push(text_box(
+                    &normalize_math_minus(&part),
+                    style.font_size,
+                    TextStyle::NORMAL,
+                    shaper,
+                ));
+            }
+        }
+    }
+    if children.is_empty() {
+        text_box(
+            &normalize_math_minus(text),
+            style.font_size,
+            TextStyle::NORMAL,
+            shaper,
+        )
+    } else {
+        row_box(children, Width(em(style, style.operator_gap)))
+    }
+}
+
+fn formatted_generic_layout(text: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+    let mut children = Vec::new();
+    for token in text.split_whitespace() {
+        children.push(text_box(
+            &normalize_math_minus(token),
+            style.font_size,
+            TextStyle::NORMAL,
+            shaper,
+        ));
+    }
+    if children.is_empty() {
+        text_box("", style.font_size, TextStyle::NORMAL, shaper)
+    } else {
+        row_box(children, Width(em(style, style.operator_gap)))
+    }
+}
+
+fn formatted_unit_layout(text: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+    let mut children: Vec<LayoutBox> = Vec::new();
+    let mut token = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    let flush = |token: &mut String, children: &mut Vec<LayoutBox>, exponent: Option<String>| {
+        let base = std::mem::take(token).trim().to_string();
+        if base.is_empty() {
+            return;
+        }
+        let base_box = text_box(&base, style.font_size, TextStyle::BOLD_ITALIC, shaper);
+        if let Some(exp) = exponent {
+            let script = text_box(
+                &exp,
+                style.font_size * style.script_scale,
+                TextStyle::NORMAL,
+                shaper,
+            );
+            children.push(layout_superscript(base_box, script, style));
+        } else {
+            children.push(base_box);
+        }
+    };
+    while index < chars.len() {
+        let ch = chars[index];
+        if is_superscript_char(ch) {
+            let mut exp = String::new();
+            while index < chars.len() && is_superscript_char(chars[index]) {
+                exp.push(chars[index]);
+                index += 1;
+            }
+            let base = token.trim().to_string();
+            token.clear();
+            if !base.is_empty() {
+                let base_box = text_box(&base, style.font_size, TextStyle::BOLD_ITALIC, shaper);
+                let script = text_box(
+                    &canonical_superscript(&exp),
+                    style.font_size * style.script_scale,
+                    TextStyle::NORMAL,
+                    shaper,
+                );
+                children.push(layout_superscript(base_box, script, style));
+            }
+            continue;
+        }
+        if ch == '^' {
+            index += 1;
+            let mut exp = String::new();
+            while index < chars.len()
+                && (chars[index].is_ascii_digit() || chars[index] == '-' || chars[index] == '+')
+            {
+                exp.push(chars[index]);
+                index += 1;
+            }
+            flush(&mut token, &mut children, Some(normalize_math_minus(&exp)));
+            continue;
+        }
+        if ch == '/' || ch == '·' || ch == '*' {
+            flush(&mut token, &mut children, None);
+            let glyph = if ch == '/' { "/" } else { "·" };
+            children.push(text_box(glyph, style.font_size, TextStyle::NORMAL, shaper));
+            index += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            flush(&mut token, &mut children, None);
+            index += 1;
+            continue;
+        }
+        token.push(ch);
+        index += 1;
+    }
+    flush(&mut token, &mut children, None);
+    if children.is_empty() {
+        text_box(text, style.font_size, TextStyle::BOLD_ITALIC, shaper)
+    } else if children.len() == 1 {
+        children.pop().unwrap()
+    } else {
+        row_box(children, Width(em(style, 0.05)))
+    }
+}
+
+fn row_box(children: Vec<LayoutBox>, gap: Width) -> LayoutBox {
+    let gap = Width(if gap.0.is_finite() {
+        gap.0.max(0.0)
+    } else {
+        0.0
+    });
+    let metrics = row_metrics(
+        &children.iter().map(LayoutBox::metrics).collect::<Vec<_>>(),
+        gap.0,
+        0.0,
+    );
+    LayoutBox::Row(Row {
+        metrics,
+        children,
+        gap,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1669,28 +2230,28 @@ mod tests {
         fmt.precision = 3;
         fmt.show_trailing_zeros = false;
         let sci = format_real_with_format(12345.0, &fmt);
-        assert_eq!(sci, "1.235 × 10⁴");
+        assert_eq!(sci, "1.235 · 10⁴");
         fmt.use_e_notation = true;
         let e = format_real_with_format(12345.0, &fmt);
         assert_eq!(e, "1.235E+004");
         fmt.number_style = NumberStyle::Engineering;
         fmt.use_e_notation = false;
         let eng = format_real_with_format(12345.0, &fmt);
-        assert_eq!(eng, "12.345 × 10³");
+        assert_eq!(eng, "12.345 · 10³");
         fmt.precision = 2;
         fmt.show_trailing_zeros = true;
-        assert_eq!(format_real_with_format(12345.0, &fmt), "12.35 × 10³");
+        assert_eq!(format_real_with_format(12345.0, &fmt), "12.35 · 10³");
         // Negative exponents use Unicode superscript minus/digits like
         // Prime's TickmarkFormatterHelper.Exponent.
         fmt.show_trailing_zeros = false;
-        assert_eq!(format_real_with_format(0.00456, &fmt), "4.56 × 10⁻³");
+        assert_eq!(format_real_with_format(0.00456, &fmt), "4.56 · 10⁻³");
         fmt.number_style = NumberStyle::Scientific;
         fmt.precision = 3;
-        assert_eq!(format_real_with_format(12345.0, &fmt), "1.235 × 10⁴");
-        assert_eq!(format_real_with_format(0.000123, &fmt), "1.23 × 10⁻⁴");
-        // Prime emits `× 10` without an exponent glyph for exponent 1.
+        assert_eq!(format_real_with_format(12345.0, &fmt), "1.235 · 10⁴");
+        assert_eq!(format_real_with_format(0.000123, &fmt), "1.23 · 10⁻⁴");
+        // Prime emits `· 10` without an exponent glyph for exponent 1.
         fmt.precision = 2;
-        assert_eq!(format_real_with_format(12.3, &fmt), "1.23 × 10");
+        assert_eq!(format_real_with_format(12.3, &fmt), "1.23 · 10");
         fmt.number_style = NumberStyle::Percent;
         fmt.precision = 1;
         let pct = format_real_with_format(0.125, &fmt);
@@ -1968,12 +2529,12 @@ mod tests {
         assert_eq!(fmt.exponential_threshold, 3);
         assert_eq!(format_real_with_format(735.75, &fmt), "735.75");
         assert_eq!(format_real_with_format(-735.75, &fmt), "-735.75");
-        assert_eq!(format_real_with_format(2207.0, &fmt), "2.207 × 10³");
-        assert_eq!(format_real_with_format(-2207.0, &fmt), "-2.207 × 10³");
+        assert_eq!(format_real_with_format(2207.0, &fmt), "2.207 · 10³");
+        assert_eq!(format_real_with_format(-2207.0, &fmt), "-2.207 · 10³");
         assert_eq!(format_real_with_format(999.9, &fmt), "999.9");
-        assert_eq!(format_real_with_format(1000.0, &fmt), "1 × 10³");
+        assert_eq!(format_real_with_format(1000.0, &fmt), "1 · 10³");
         assert_eq!(format_real_with_format(0.01, &fmt), "0.01");
-        assert_eq!(format_real_with_format(0.009, &fmt), "9 × 10⁻³");
+        assert_eq!(format_real_with_format(0.009, &fmt), "9 · 10⁻³");
         assert_eq!(format_real_with_format(1.23456, &fmt), "1.235");
 
         // Decimal style never switches to scientific at the threshold.
@@ -1990,17 +2551,17 @@ mod tests {
             number_style: NumberStyle::Scientific,
             ..fmt
         };
-        assert_eq!(format_real_with_format(2207.0, &scientific), "2.207 × 10³");
-        assert_eq!(format_real_with_format(735.75, &scientific), "7.358 × 10²");
+        assert_eq!(format_real_with_format(2207.0, &scientific), "2.207 · 10³");
+        assert_eq!(format_real_with_format(735.75, &scientific), "7.358 · 10²");
         let engineering = ResultFormat {
             number_style: NumberStyle::Engineering,
             ..fmt
         };
         assert_eq!(format_real_with_format(735.75, &engineering), "735.75");
-        assert_eq!(format_real_with_format(2207.0, &engineering), "2.207 × 10³");
+        assert_eq!(format_real_with_format(2207.0, &engineering), "2.207 · 10³");
         assert_eq!(
             format_real_with_format(0.00456, &engineering),
-            "4.56 × 10⁻³"
+            "4.56 · 10⁻³"
         );
 
         // Prime treats exponential threshold 0 as 1: scientific for
@@ -2009,9 +2570,9 @@ mod tests {
             exponential_threshold: 0,
             ..fmt
         };
-        assert_eq!(format_real_with_format(0.5, &threshold_zero), "5 × 10⁻¹");
+        assert_eq!(format_real_with_format(0.5, &threshold_zero), "5 · 10⁻¹");
         assert_eq!(format_real_with_format(5.0, &threshold_zero), "5");
-        assert_eq!(format_real_with_format(10.0, &threshold_zero), "1 × 10");
+        assert_eq!(format_real_with_format(10.0, &threshold_zero), "1 · 10");
     }
 
     #[test]
@@ -2054,7 +2615,7 @@ mod tests {
         let matrix = Value::Matrix(Matrix::new(2, 2, values).unwrap());
         let fmt = ResultFormat::default();
         let grid = FormattedMatrix::from_value(&matrix, &fmt).unwrap();
-        assert_eq!(grid.flat_text(), "[0.333, 2.207 × 10³; 735.75, 2]");
+        assert_eq!(grid.flat_text(), "[0.333, 2.207 · 10³; 735.75, 2]");
 
         let override_fmt = ResultFormat {
             precision: 1,

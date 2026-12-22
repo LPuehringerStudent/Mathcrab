@@ -47,7 +47,7 @@ fn default_general_format_uses_prime_decimal_places_and_exponential_threshold() 
     let third = ws.add(Position { x: 0.0, y: 80.0 }, RegionKind::Math(parse("1/3")));
     let regions = evaluate_worksheet(&ws);
     assert_eq!(outcome_text(&regions, force), "735.75 N");
-    assert_eq!(outcome_text(&regions, energy), "2.207 × 10³ J");
+    assert_eq!(outcome_text(&regions, energy), "(2.207 · 10³) J");
     assert_eq!(outcome_text(&regions, third), "0.333");
 }
 
@@ -72,7 +72,7 @@ fn matrix_cells_use_worksheet_and_region_result_format() {
     let regions = evaluate_worksheet(&ws);
     assert_eq!(
         outcome_text(&regions, id),
-        "[0.333, 2.207 × 10³; 735.75, 0.667]"
+        "[0.333, 2.207 · 10³; 735.75, 0.667]"
     );
     let RegionDisplayKind::Math {
         result_matrix: Some(grid),
@@ -81,7 +81,7 @@ fn matrix_cells_use_worksheet_and_region_result_format() {
     else {
         panic!("expected formatted matrix result");
     };
-    assert_eq!(grid.cells, vec!["0.333", "2.207 × 10³", "735.75", "0.667"]);
+    assert_eq!(grid.cells, vec!["0.333", "2.207 · 10³", "735.75", "0.667"]);
 
     // Per-region precision override applies to every matrix cell.
     ws.region_mut(id).unwrap().result_format = Some(ResultFormatOverride {
