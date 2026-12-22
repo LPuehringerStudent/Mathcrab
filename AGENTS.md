@@ -17,7 +17,7 @@ Mathcrab is a full Rust rewrite of **PTC Mathcad Prime**. We have authorization 
 
 - **Pure Rust rewrite:** Implement features natively in idiomatic, safe Rust across the workspace crates (`mathcrab-units`, `mathcrab-core`, `mathcrab-parser`, `mathcrab-document`, `mathcrab-render`, `mathcrab-cli`, `mathcrab-app`, `mathcrab-testkit`, plus new crates such as `mathcrab-symbolic`, `mathcrab-plot`, `mathcrab-io`).
 - **No `unsafe`:** `unsafe_code = "forbid"` is enforced workspace-wide.
-- **GUI boundary:** Inside `crates/mathcrab-app`, only `src/app.rs` may depend on `egui`/`eframe`; keep all domain, editor, layout, plotting, formatting, and I/O modules pure and unit-testable without a display.
+- **GUI boundary:** Inside `crates/mathcrab-app`, only `src/app.rs` and its private submodules in `src/app/` may depend on `egui`/`eframe`; keep all domain, editor, layout, plotting, formatting, and I/O modules pure and unit-testable without a display.
 - **Public API docs:** Document all public items; CI runs `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
 - **Dependencies:** Prefer minimal, well-maintained crates; justify any new dependency in the PR body.
 
