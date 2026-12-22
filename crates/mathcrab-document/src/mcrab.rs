@@ -43,16 +43,32 @@
 //!   `Worksheet::next_id` is not stored and is recomputed as `max(id) + 1`
 //!   (or `0` for an empty worksheet) when loading.
 //! - `Statement::Define` is `{"kind":"define","name":...,"expr":...}`,
+//!   `Statement::GlobalDefine` is
+//!   `{"kind":"global_define","name":...,"expr":...}`,
 //!   `Statement::DefineFunction` is
-//!   `{"kind":"define_function","name":...,"params":[...],"body":...}`, and
-//!   `Statement::Evaluate` is `{"kind":"evaluate","expr":...}`.
+//!   `{"kind":"define_function","name":...,"params":[...],"body":...}`,
+//!   `Statement::SymbolicEval` is
+//!   `{"kind":"symbolic_eval","expr":...,"keywords":[{"name":...,"arguments":[...]}],"hide_lhs":true?,"hide_keywords":true?}`
+//!   (the hide flags are omitted when false), and `Statement::Evaluate` is
+//!   `{"kind":"evaluate","expr":...}`.
 //! - Expressions are tagged with `kind`: `number`, `bool`, `string`,
 //!   `affine_quantity`, `ident`, `neg`, `not`, `binary` (`op` one of `add`,
 //!   `sub`, `mul`, `div`, `pow`), `compare` (`op` one of `eq`, `ne`, `lt`,
 //!   `le`, `gt`, `ge`), `logical` (`op` one of `and`, `or`), `vector`
 //!   (`items`), `matrix` (`rows`, `cols`, `data`), `range` (`start`, optional
-//!   `next`, `end`), `index` (`target`, `indices`), and `call`:
+//!   `next`, `end`), `index` (`target`, `indices`), `derivative` /
+//!   `partial_derivative` (`var`, optional `order`, `body`), `integral`
+//!   (`var`, `lower`, `upper`, `body`, `algorithm` one of `auto`, `adaptive`,
+//!   `romberg`, `infinite`), `summation` / `product` (`var`, `bounds` with
+//!   `kind` `bounds`/`range`, `body`), `gradient` (`vars`, `body`), `limit`
+//!   (`var`, `target`, `direction` one of `two_sided`, `left`, `right`,
+//!   `body`), `program` (`steps` array of program step objects), and `call`:
 //!   `{"kind":"call","name":...,"args":[...]}`.
+//! - Program steps are tagged with `kind`: `local_assign` (`target`, `expr`),
+//!   `if` (`condition`, `then_body`, `branches` of `else_if`/`also_if` objects
+//!   with `condition` and `body`, optional `else_body`), `for` (`var`,
+//!   `iterable`, `body`), `while` (`condition`, `body`), `try` (`body`,
+//!   `on_error`), `break`, `continue`, `return` (`expr`), and `expr` (`expr`).
 //! - Text regions preserve the exact UTF-8 string, including newlines,
 //!   quotes, backslashes and non-ASCII characters. No trimming is performed.
 //!   Plain `kind: "text"` regions remain byte-identical to earlier v0 output;
@@ -355,7 +371,10 @@ fn index_path(parent: &str, index: usize) -> String {
 }
 
 fn validate_identifier(name: &str, path: &str) -> Result<(), McrabError> {
-    if is_valid_identifier(name) || matches!(name, "∞" | "infinity") {
+    // `∞`, `infinity`, and `∂` are lexed as identifier tokens for calculus
+    // bounds/operators even though they are symbol characters outside
+    // `is_valid_identifier`.
+    if is_valid_identifier(name) || matches!(name, "∞" | "infinity" | "∂") {
         Ok(())
     } else {
         Err(validation(
@@ -4862,6 +4881,20 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
                 expr,
             })
         }
+        "global_define" => {
+            check_unknown_fields(object, &["kind", "name", "expr"], path)?;
+            let name = require_string(object, "name", path)?;
+            validate_identifier(name, &child_path(path, "name"))?;
+            let expr = parse_expr(
+                require_field(object, "expr", path)?,
+                &child_path(path, "expr"),
+                1,
+            )?;
+            Ok(Statement::GlobalDefine {
+                name: name.to_string(),
+                expr,
+            })
+        }
         "define_function" => {
             check_unknown_fields(object, &["kind", "name", "params", "body"], path)?;
             let name = require_string(object, "name", path)?;
@@ -4900,19 +4933,14 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
                 body,
             })
         }
-        "global_define" => {
-            check_unknown_fields(object, &["kind", "name", "expr"], path)?;
-            let name = require_string(object, "name", path)?;
-            validate_identifier(name, &child_path(path, "name"))?;
+        "evaluate" => {
+            check_unknown_fields(object, &["kind", "expr"], path)?;
             let expr = parse_expr(
                 require_field(object, "expr", path)?,
                 &child_path(path, "expr"),
                 1,
             )?;
-            Ok(Statement::GlobalDefine {
-                name: name.to_string(),
-                expr,
-            })
+            Ok(Statement::Evaluate(expr))
         }
         "symbolic_eval" => {
             check_unknown_fields(
@@ -4925,10 +4953,22 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
                 &child_path(path, "expr"),
                 1,
             )?;
-            let keywords = match object.get("keywords") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(value) => parse_symbolic_keywords(value, &child_path(path, "keywords"), 1)?,
-            };
+            let keywords_path = child_path(path, "keywords");
+            let keywords_value = require_field(object, "keywords", path)?;
+            let keywords_array = keywords_value.as_array().ok_or_else(|| {
+                validation(
+                    &keywords_path,
+                    "expected an array of symbolic keyword objects",
+                )
+            })?;
+            let mut keywords = Vec::with_capacity(keywords_array.len());
+            for (index, value) in keywords_array.iter().enumerate() {
+                keywords.push(parse_symbolic_keyword(
+                    value,
+                    &index_path(&keywords_path, index),
+                    1,
+                )?);
+            }
             let hide_lhs = optional_bool(object, "hide_lhs", path)?.unwrap_or(false);
             let hide_keywords = optional_bool(object, "hide_keywords", path)?.unwrap_or(false);
             Ok(Statement::SymbolicEval {
@@ -4938,15 +4978,6 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
                 hide_keywords,
             })
         }
-        "evaluate" => {
-            check_unknown_fields(object, &["kind", "expr"], path)?;
-            let expr = parse_expr(
-                require_field(object, "expr", path)?,
-                &child_path(path, "expr"),
-                1,
-            )?;
-            Ok(Statement::Evaluate(expr))
-        }
         other => Err(unsupported_feature(
             kind_path,
             format!("unknown or reserved statement kind {other:?}"),
@@ -4954,33 +4985,365 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
     }
 }
 
-fn parse_symbolic_keywords(
+fn parse_symbolic_keyword(
     value: &Value,
     path: &str,
-    ast_depth: usize,
-) -> Result<Vec<SymbolicKeyword>, McrabError> {
-    let array = value
-        .as_array()
-        .ok_or_else(|| validation(path, "expected an array of symbolic keywords"))?;
-    let mut keywords = Vec::with_capacity(array.len());
-    for (index, item) in array.iter().enumerate() {
-        let keyword_path = index_path(path, index);
-        let object = expect_object(item, &keyword_path)?;
-        check_unknown_fields(object, &["name", "arguments"], &keyword_path)?;
-        let name = require_string(object, "name", &keyword_path)?;
-        validate_identifier(name, &child_path(&keyword_path, "name"))?;
-        let arguments = match object.get("arguments") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(_) => parse_expr_list(object, "arguments", &keyword_path, ast_depth)?,
-        };
-        keywords.push(SymbolicKeyword {
-            name: name.to_string(),
-            arguments,
-        });
+    depth: usize,
+) -> Result<SymbolicKeyword, McrabError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(validation(
+            path,
+            format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
+        ));
     }
-    Ok(keywords)
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["name", "arguments"], path)?;
+    let name = require_string(object, "name", path)?;
+    validate_identifier(name, &child_path(path, "name"))?;
+    let arguments = parse_expr_list(object, "arguments", path, depth)?;
+    Ok(SymbolicKeyword {
+        name: name.to_string(),
+        arguments,
+    })
 }
 
+fn validate_assignment_target(target: &Expr, path: &str) -> Result<(), McrabError> {
+    match target {
+        Expr::Ident(_) | Expr::Index { .. } => Ok(()),
+        _ => Err(validation(
+            path,
+            "local assignment target must be an identifier or indexed expression",
+        )),
+    }
+}
+
+#[inline(never)]
+fn parse_program_steps_field(
+    object: &Map<String, Value>,
+    key: &str,
+    required: bool,
+    path: &str,
+    depth: usize,
+) -> Result<Vec<ProgramStep>, McrabError> {
+    let steps_path = child_path(path, key);
+    let value = if required {
+        require_field(object, key, path)?
+    } else {
+        match object.get(key) {
+            Some(value) => value,
+            None => return Ok(Vec::new()),
+        }
+    };
+    let array = value
+        .as_array()
+        .ok_or_else(|| validation(&steps_path, "expected an array of program steps"))?;
+    let mut steps = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        steps.push(parse_program_step(
+            item,
+            &index_path(&steps_path, index),
+            depth + 1,
+        )?);
+    }
+    Ok(steps)
+}
+
+#[inline(never)]
+fn parse_conditional_branch_kind(
+    object: &Map<String, Value>,
+    path: &str,
+) -> Result<ConditionalBranchKind, McrabError> {
+    let kind_path = child_path(path, "kind");
+    match require_string(object, "kind", path)? {
+        "else_if" => Ok(ConditionalBranchKind::ElseIf),
+        "also_if" => Ok(ConditionalBranchKind::AlsoIf),
+        other => Err(validation(
+            kind_path,
+            format!("unknown conditional branch kind {other:?}"),
+        )),
+    }
+}
+
+#[inline(never)]
+fn parse_conditional_branch(
+    value: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<ConditionalBranch, McrabError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(validation(
+            path,
+            format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
+        ));
+    }
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["kind", "condition", "body"], path)?;
+    let kind = parse_conditional_branch_kind(object, path)?;
+    let condition = parse_expr(
+        require_field(object, "condition", path)?,
+        &child_path(path, "condition"),
+        depth + 1,
+    )?;
+    let body = parse_program_steps_field(object, "body", true, path, depth)?;
+    Ok(ConditionalBranch {
+        kind,
+        condition,
+        body,
+    })
+}
+
+#[inline(never)]
+fn parse_local_assign_step(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<ProgramStep, McrabError> {
+    check_unknown_fields(object, &["kind", "target", "expr"], path)?;
+    let target_path = child_path(path, "target");
+    let target = parse_expr(
+        require_field(object, "target", path)?,
+        &target_path,
+        depth + 1,
+    )?;
+    validate_assignment_target(&target, &target_path)?;
+    let expr = parse_expr(
+        require_field(object, "expr", path)?,
+        &child_path(path, "expr"),
+        depth + 1,
+    )?;
+    Ok(ProgramStep::LocalAssign { target, expr })
+}
+
+#[inline(never)]
+fn parse_if_step(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<ProgramStep, McrabError> {
+    check_unknown_fields(
+        object,
+        &["kind", "condition", "then_body", "branches", "else_body"],
+        path,
+    )?;
+    let condition = parse_expr(
+        require_field(object, "condition", path)?,
+        &child_path(path, "condition"),
+        depth + 1,
+    )?;
+    let then_body = parse_program_steps_field(object, "then_body", true, path, depth)?;
+    let branches_path = child_path(path, "branches");
+    let branches_value = require_field(object, "branches", path)?;
+    let branches_array = branches_value
+        .as_array()
+        .ok_or_else(|| validation(&branches_path, "expected an array of conditional branches"))?;
+    let mut branches = Vec::with_capacity(branches_array.len());
+    for (index, item) in branches_array.iter().enumerate() {
+        branches.push(parse_conditional_branch(
+            item,
+            &index_path(&branches_path, index),
+            depth + 1,
+        )?);
+    }
+    let else_body = match object.get("else_body") {
+        Some(_) => Some(parse_program_steps_field(
+            object,
+            "else_body",
+            true,
+            path,
+            depth,
+        )?),
+        None => None,
+    };
+    Ok(ProgramStep::If {
+        condition,
+        then_body,
+        branches,
+        else_body,
+    })
+}
+
+#[inline(never)]
+fn parse_for_step(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<ProgramStep, McrabError> {
+    check_unknown_fields(object, &["kind", "var", "iterable", "body"], path)?;
+    let var = require_string(object, "var", path)?;
+    validate_identifier(var, &child_path(path, "var"))?;
+    let iterable = parse_expr(
+        require_field(object, "iterable", path)?,
+        &child_path(path, "iterable"),
+        depth + 1,
+    )?;
+    let body = parse_program_steps_field(object, "body", true, path, depth)?;
+    Ok(ProgramStep::For {
+        var: var.to_string(),
+        iterable,
+        body,
+    })
+}
+
+#[inline(never)]
+fn parse_while_step(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<ProgramStep, McrabError> {
+    check_unknown_fields(object, &["kind", "condition", "body"], path)?;
+    let condition = parse_expr(
+        require_field(object, "condition", path)?,
+        &child_path(path, "condition"),
+        depth + 1,
+    )?;
+    let body = parse_program_steps_field(object, "body", true, path, depth)?;
+    Ok(ProgramStep::While { condition, body })
+}
+
+#[inline(never)]
+fn parse_try_step(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<ProgramStep, McrabError> {
+    check_unknown_fields(object, &["kind", "body", "on_error"], path)?;
+    let body = parse_program_steps_field(object, "body", true, path, depth)?;
+    let on_error = parse_program_steps_field(object, "on_error", true, path, depth)?;
+    Ok(ProgramStep::Try { body, on_error })
+}
+
+#[inline(never)]
+fn parse_return_step(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<ProgramStep, McrabError> {
+    check_unknown_fields(object, &["kind", "expr"], path)?;
+    let expr = parse_expr(
+        require_field(object, "expr", path)?,
+        &child_path(path, "expr"),
+        depth + 1,
+    )?;
+    Ok(ProgramStep::Return(expr))
+}
+
+#[inline(never)]
+fn parse_expr_step(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<ProgramStep, McrabError> {
+    check_unknown_fields(object, &["kind", "expr"], path)?;
+    let expr = parse_expr(
+        require_field(object, "expr", path)?,
+        &child_path(path, "expr"),
+        depth + 1,
+    )?;
+    Ok(ProgramStep::Expr(expr))
+}
+
+#[inline(never)]
+fn parse_program_step(value: &Value, path: &str, depth: usize) -> Result<ProgramStep, McrabError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(validation(
+            path,
+            format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
+        ));
+    }
+    let object = expect_object(value, path)?;
+    let kind_path = child_path(path, "kind");
+    let kind = require_field(object, "kind", path)?
+        .as_str()
+        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+    match kind {
+        "local_assign" => parse_local_assign_step(object, path, depth),
+        "if" => parse_if_step(object, path, depth),
+        "for" => parse_for_step(object, path, depth),
+        "while" => parse_while_step(object, path, depth),
+        "try" => parse_try_step(object, path, depth),
+        "break" => {
+            check_unknown_fields(object, &["kind"], path)?;
+            Ok(ProgramStep::Break)
+        }
+        "continue" => {
+            check_unknown_fields(object, &["kind"], path)?;
+            Ok(ProgramStep::Continue)
+        }
+        "return" => parse_return_step(object, path, depth),
+        "expr" => parse_expr_step(object, path, depth),
+        other => Err(unsupported_feature(
+            kind_path,
+            format!("unknown or reserved program step kind {other:?}"),
+        )),
+    }
+}
+
+#[inline(never)]
+fn parse_iteration_bounds_bounds(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<IterationBounds, McrabError> {
+    check_unknown_fields(object, &["kind", "lower", "upper"], path)?;
+    let lower = parse_expr(
+        require_field(object, "lower", path)?,
+        &child_path(path, "lower"),
+        depth + 1,
+    )?;
+    let upper = parse_expr(
+        require_field(object, "upper", path)?,
+        &child_path(path, "upper"),
+        depth + 1,
+    )?;
+    Ok(IterationBounds::Bounds {
+        lower: Box::new(lower),
+        upper: Box::new(upper),
+    })
+}
+
+#[inline(never)]
+fn parse_iteration_bounds_range(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<IterationBounds, McrabError> {
+    check_unknown_fields(object, &["kind", "expr"], path)?;
+    let expr = parse_expr(
+        require_field(object, "expr", path)?,
+        &child_path(path, "expr"),
+        depth + 1,
+    )?;
+    Ok(IterationBounds::Range(Box::new(expr)))
+}
+
+#[inline(never)]
+fn parse_iteration_bounds(
+    value: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<IterationBounds, McrabError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(validation(
+            path,
+            format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
+        ));
+    }
+    let object = expect_object(value, path)?;
+    let kind_path = child_path(path, "kind");
+    let kind = require_field(object, "kind", path)?
+        .as_str()
+        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+    match kind {
+        "bounds" => parse_iteration_bounds_bounds(object, path, depth),
+        "range" => parse_iteration_bounds_range(object, path, depth),
+        other => Err(unsupported_feature(
+            kind_path,
+            format!("unknown or reserved iteration bounds kind {other:?}"),
+        )),
+    }
+}
+
+#[inline(never)]
 fn parse_expr_list(
     object: &Map<String, Value>,
     key: &str,
@@ -4999,49 +5362,7 @@ fn parse_expr_list(
     Ok(items)
 }
 
-fn parse_expr(value: &Value, path: &str, depth: usize) -> Result<Expr, McrabError> {
-    if depth > MAX_AST_DEPTH {
-        return Err(validation(
-            path,
-            format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
-        ));
-    }
-    let object = expect_object(value, path)?;
-    let kind_path = child_path(path, "kind");
-    let kind = require_field(object, "kind", path)?
-        .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
-    match kind {
-        "number" => parse_number_expr(object, path),
-        "ident" => parse_ident_expr(object, path),
-        "neg" => Ok(Expr::Neg(Box::new(parse_unary_expr(object, path, depth)?))),
-        "not" => Ok(Expr::Not(Box::new(parse_unary_expr(object, path, depth)?))),
-        "binary" => parse_binary_expr(object, path, depth),
-        "bool" => parse_bool_expr(object, path),
-        "string" => parse_string_expr(object, path),
-        "affine_quantity" => parse_affine_expr(object, path),
-        "compare" => parse_compare_expr(object, path, depth),
-        "logical" => parse_logical_expr(object, path, depth),
-        "vector" => parse_vector_expr(object, path, depth),
-        "matrix" => parse_matrix_expr(object, path, depth),
-        "range" => parse_range_expr(object, path, depth),
-        "index" => parse_index_expr(object, path, depth),
-        "call" => parse_call_expr(object, path, depth),
-        "derivative" | "partial_derivative" => {
-            parse_derivative_expr(object, path, depth, kind == "partial_derivative")
-        }
-        "integral" => parse_integral_expr(object, path, depth),
-        "summation" | "product" => parse_iteration_expr(object, path, depth, kind == "product"),
-        "gradient" => parse_gradient_expr(object, path, depth),
-        "limit" => parse_limit_expr(object, path, depth),
-        "program" => parse_program_expr(object, path, depth),
-        other => Err(unsupported_feature(
-            kind_path,
-            format!("unknown or reserved expression kind {other:?}"),
-        )),
-    }
-}
-
+#[inline(never)]
 fn parse_number_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value"], path)?;
     let number_path = child_path(path, "value");
@@ -5055,6 +5376,7 @@ fn parse_number_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, Mc
     Ok(Expr::Number(number))
 }
 
+#[inline(never)]
 fn parse_ident_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "name"], path)?;
     let name = require_string(object, "name", path)?;
@@ -5062,19 +5384,22 @@ fn parse_ident_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, Mcr
     Ok(Expr::Ident(name.to_string()))
 }
 
-fn parse_unary_expr(
+#[inline(never)]
+fn parse_neg_expr(
     object: &Map<String, Value>,
     path: &str,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "expr"], path)?;
-    parse_expr(
+    let expr = parse_expr(
         require_field(object, "expr", path)?,
         &child_path(path, "expr"),
         depth + 1,
-    )
+    )?;
+    Ok(Expr::Neg(Box::new(expr)))
 }
 
+#[inline(never)]
 fn parse_binary_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5112,6 +5437,7 @@ fn parse_binary_expr(
     })
 }
 
+#[inline(never)]
 fn parse_bool_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value"], path)?;
     let value_path = child_path(path, "value");
@@ -5121,13 +5447,15 @@ fn parse_bool_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, Mcra
     Ok(Expr::Bool(value))
 }
 
+#[inline(never)]
 fn parse_string_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value"], path)?;
     let value = require_string(object, "value", path)?;
     Ok(Expr::String(value.to_string()))
 }
 
-fn parse_affine_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
+#[inline(never)]
+fn parse_affine_quantity_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value", "unit"], path)?;
     let value_path = child_path(path, "value");
     let value = require_field(object, "value", path)?
@@ -5149,6 +5477,22 @@ fn parse_affine_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, Mc
     })
 }
 
+#[inline(never)]
+fn parse_not_expr(
+    object: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<Expr, McrabError> {
+    check_unknown_fields(object, &["kind", "expr"], path)?;
+    let expr = parse_expr(
+        require_field(object, "expr", path)?,
+        &child_path(path, "expr"),
+        depth + 1,
+    )?;
+    Ok(Expr::Not(Box::new(expr)))
+}
+
+#[inline(never)]
 fn parse_compare_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5187,6 +5531,7 @@ fn parse_compare_expr(
     })
 }
 
+#[inline(never)]
 fn parse_logical_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5221,6 +5566,7 @@ fn parse_logical_expr(
     })
 }
 
+#[inline(never)]
 fn parse_vector_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5231,6 +5577,7 @@ fn parse_vector_expr(
     Ok(Expr::Vector(items))
 }
 
+#[inline(never)]
 fn parse_matrix_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5267,6 +5614,7 @@ fn parse_matrix_expr(
     Ok(Expr::Matrix { rows, cols, data })
 }
 
+#[inline(never)]
 fn parse_range_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5298,6 +5646,7 @@ fn parse_range_expr(
     })
 }
 
+#[inline(never)]
 fn parse_index_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5322,6 +5671,7 @@ fn parse_index_expr(
     })
 }
 
+#[inline(never)]
 fn parse_call_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5345,43 +5695,83 @@ fn parse_call_expr(
     })
 }
 
+#[inline(never)]
+fn parse_expr(value: &Value, path: &str, depth: usize) -> Result<Expr, McrabError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(validation(
+            path,
+            format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
+        ));
+    }
+    let object = expect_object(value, path)?;
+    let kind_path = child_path(path, "kind");
+    let kind = require_field(object, "kind", path)?
+        .as_str()
+        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+    match kind {
+        "number" => parse_number_expr(object, path),
+        "ident" => parse_ident_expr(object, path),
+        "neg" => parse_neg_expr(object, path, depth),
+        "binary" => parse_binary_expr(object, path, depth),
+        "bool" => parse_bool_expr(object, path),
+        "string" => parse_string_expr(object, path),
+        "affine_quantity" => parse_affine_quantity_expr(object, path),
+        "not" => parse_not_expr(object, path, depth),
+        "compare" => parse_compare_expr(object, path, depth),
+        "logical" => parse_logical_expr(object, path, depth),
+        "vector" => parse_vector_expr(object, path, depth),
+        "matrix" => parse_matrix_expr(object, path, depth),
+        "range" => parse_range_expr(object, path, depth),
+        "index" => parse_index_expr(object, path, depth),
+        "call" => parse_call_expr(object, path, depth),
+        "derivative" | "partial_derivative" | "integral" | "summation" | "product" | "gradient"
+        | "limit" | "program" => parse_extended_expr(kind, object, path, depth),
+        other => Err(unsupported_feature(
+            kind_path,
+            format!("unknown or reserved expression kind {other:?}"),
+        )),
+    }
+}
+
+#[inline(never)]
 fn parse_derivative_expr(
+    is_partial: bool,
     object: &Map<String, Value>,
     path: &str,
     depth: usize,
-    partial: bool,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "var", "order", "body"], path)?;
     let var = require_string(object, "var", path)?;
     validate_identifier(var, &child_path(path, "var"))?;
     let order = match object.get("order") {
-        None | Some(Value::Null) => None,
-        Some(_) => Some(Box::new(parse_expr(
-            require_field(object, "order", path)?,
+        Some(value) => Some(Box::new(parse_expr(
+            value,
             &child_path(path, "order"),
             depth + 1,
         )?)),
+        None => None,
     };
-    let body = parse_expr(
+    let body = Box::new(parse_expr(
         require_field(object, "body", path)?,
         &child_path(path, "body"),
         depth + 1,
-    )?;
-    if partial {
+    )?);
+    if is_partial {
         Ok(Expr::PartialDerivative {
             var: var.to_string(),
             order,
-            body: Box::new(body),
+            body,
         })
     } else {
         Ok(Expr::Derivative {
             var: var.to_string(),
             order,
-            body: Box::new(body),
+            body,
         })
     }
 }
 
+#[inline(never)]
 fn parse_integral_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5394,11 +5784,35 @@ fn parse_integral_expr(
     )?;
     let var = require_string(object, "var", path)?;
     validate_identifier(var, &child_path(path, "var"))?;
+    let lower = Box::new(parse_expr(
+        require_field(object, "lower", path)?,
+        &child_path(path, "lower"),
+        depth + 1,
+    )?);
+    let upper = Box::new(parse_expr(
+        require_field(object, "upper", path)?,
+        &child_path(path, "upper"),
+        depth + 1,
+    )?);
+    let body = Box::new(parse_expr(
+        require_field(object, "body", path)?,
+        &child_path(path, "body"),
+        depth + 1,
+    )?);
     let algorithm = match object.get("algorithm") {
-        None | Some(Value::Null) => IntegralAlgorithm::Auto,
-        Some(Value::String(token)) => {
-            parse_integral_algorithm(token, &child_path(path, "algorithm"))?
-        }
+        None => IntegralAlgorithm::Auto,
+        Some(Value::String(token)) => match token.as_str() {
+            "auto" => IntegralAlgorithm::Auto,
+            "adaptive" => IntegralAlgorithm::Adaptive,
+            "romberg" => IntegralAlgorithm::Romberg,
+            "infinite" => IntegralAlgorithm::Infinite,
+            other => {
+                return Err(validation(
+                    child_path(path, "algorithm"),
+                    format!("unknown integral algorithm {other:?}"),
+                ));
+            }
+        },
         Some(_) => {
             return Err(validation(
                 child_path(path, "algorithm"),
@@ -5406,35 +5820,21 @@ fn parse_integral_expr(
             ));
         }
     };
-    let lower = parse_expr(
-        require_field(object, "lower", path)?,
-        &child_path(path, "lower"),
-        depth + 1,
-    )?;
-    let upper = parse_expr(
-        require_field(object, "upper", path)?,
-        &child_path(path, "upper"),
-        depth + 1,
-    )?;
-    let body = parse_expr(
-        require_field(object, "body", path)?,
-        &child_path(path, "body"),
-        depth + 1,
-    )?;
     Ok(Expr::Integral {
         var: var.to_string(),
-        lower: Box::new(lower),
-        upper: Box::new(upper),
-        body: Box::new(body),
+        lower,
+        upper,
+        body,
         algorithm,
     })
 }
 
-fn parse_iteration_expr(
+#[inline(never)]
+fn parse_summation_expr(
+    is_product: bool,
     object: &Map<String, Value>,
     path: &str,
     depth: usize,
-    product: bool,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "var", "bounds", "body"], path)?;
     let var = require_string(object, "var", path)?;
@@ -5444,26 +5844,27 @@ fn parse_iteration_expr(
         &child_path(path, "bounds"),
         depth + 1,
     )?;
-    let body = parse_expr(
+    let body = Box::new(parse_expr(
         require_field(object, "body", path)?,
         &child_path(path, "body"),
         depth + 1,
-    )?;
-    if product {
+    )?);
+    if is_product {
         Ok(Expr::Product {
             var: var.to_string(),
             bounds,
-            body: Box::new(body),
+            body,
         })
     } else {
         Ok(Expr::Summation {
             var: var.to_string(),
             bounds,
-            body: Box::new(body),
+            body,
         })
     }
 }
 
+#[inline(never)]
 fn parse_gradient_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5475,32 +5876,30 @@ fn parse_gradient_expr(
     let vars_array = vars_value
         .as_array()
         .ok_or_else(|| validation(&vars_path, "expected an array of variable names"))?;
-    if vars_array.is_empty() {
+    let mut vars = Vec::with_capacity(vars_array.len());
+    for (index, item) in vars_array.iter().enumerate() {
+        let var_path = index_path(&vars_path, index);
+        let var = item
+            .as_str()
+            .ok_or_else(|| validation(&var_path, "expected a variable name string"))?;
+        validate_identifier(var, &var_path)?;
+        vars.push(var.to_string());
+    }
+    if vars.is_empty() {
         return Err(validation(
             &vars_path,
             "gradient requires at least one variable",
         ));
     }
-    let mut vars = Vec::with_capacity(vars_array.len());
-    for (index, item) in vars_array.iter().enumerate() {
-        let item_path = index_path(&vars_path, index);
-        let name = item
-            .as_str()
-            .ok_or_else(|| validation(&item_path, "expected a variable name string"))?;
-        validate_identifier(name, &item_path)?;
-        vars.push(name.to_string());
-    }
-    let body = parse_expr(
+    let body = Box::new(parse_expr(
         require_field(object, "body", path)?,
         &child_path(path, "body"),
         depth + 1,
-    )?;
-    Ok(Expr::Gradient {
-        vars,
-        body: Box::new(body),
-    })
+    )?);
+    Ok(Expr::Gradient { vars, body })
 }
 
+#[inline(never)]
 fn parse_limit_expr(
     object: &Map<String, Value>,
     path: &str,
@@ -5513,8 +5912,13 @@ fn parse_limit_expr(
     )?;
     let var = require_string(object, "var", path)?;
     validate_identifier(var, &child_path(path, "var"))?;
+    let target = Box::new(parse_expr(
+        require_field(object, "target", path)?,
+        &child_path(path, "target"),
+        depth + 1,
+    )?);
     let direction = match object.get("direction") {
-        None | Some(Value::Null) => LimitDirection::TwoSided,
+        None => LimitDirection::TwoSided,
         Some(Value::String(token)) => match token.as_str() {
             "two_sided" => LimitDirection::TwoSided,
             "left" => LimitDirection::Left,
@@ -5533,314 +5937,49 @@ fn parse_limit_expr(
             ));
         }
     };
-    let target = parse_expr(
-        require_field(object, "target", path)?,
-        &child_path(path, "target"),
-        depth + 1,
-    )?;
-    let body = parse_expr(
+    let body = Box::new(parse_expr(
         require_field(object, "body", path)?,
         &child_path(path, "body"),
         depth + 1,
-    )?;
+    )?);
     Ok(Expr::Limit {
         var: var.to_string(),
-        target: Box::new(target),
+        target,
         direction,
-        body: Box::new(body),
+        body,
     })
 }
 
+#[inline(never)]
 fn parse_program_expr(
     object: &Map<String, Value>,
     path: &str,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "steps"], path)?;
-    let steps = parse_program_steps(
-        require_field(object, "steps", path)?,
-        &child_path(path, "steps"),
-        depth + 1,
-    )?;
+    let steps = parse_program_steps_field(object, "steps", true, path, depth)?;
     Ok(Expr::Program(steps))
 }
 
-fn parse_integral_algorithm(token: &str, path: &str) -> Result<IntegralAlgorithm, McrabError> {
-    match token {
-        "auto" => Ok(IntegralAlgorithm::Auto),
-        "adaptive" => Ok(IntegralAlgorithm::Adaptive),
-        "romberg" => Ok(IntegralAlgorithm::Romberg),
-        "infinite" => Ok(IntegralAlgorithm::Infinite),
-        other => Err(validation(
-            path,
-            format!("unknown integral algorithm {other:?}"),
-        )),
-    }
-}
-
-fn parse_iteration_bounds(
-    value: &Value,
+#[inline(never)]
+fn parse_extended_expr(
+    kind: &str,
+    object: &Map<String, Value>,
     path: &str,
-    ast_depth: usize,
-) -> Result<IterationBounds, McrabError> {
-    let object = expect_object(value, path)?;
-    let kind_path = child_path(path, "kind");
-    let kind = require_field(object, "kind", path)?
-        .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+    depth: usize,
+) -> Result<Expr, McrabError> {
     match kind {
-        "bounds" => {
-            check_unknown_fields(object, &["kind", "lower", "upper"], path)?;
-            let lower = parse_expr(
-                require_field(object, "lower", path)?,
-                &child_path(path, "lower"),
-                ast_depth + 1,
-            )?;
-            let upper = parse_expr(
-                require_field(object, "upper", path)?,
-                &child_path(path, "upper"),
-                ast_depth + 1,
-            )?;
-            Ok(IterationBounds::Bounds {
-                lower: Box::new(lower),
-                upper: Box::new(upper),
-            })
-        }
-        "range" => {
-            check_unknown_fields(object, &["kind", "expr"], path)?;
-            let expr = parse_expr(
-                require_field(object, "expr", path)?,
-                &child_path(path, "expr"),
-                ast_depth + 1,
-            )?;
-            Ok(IterationBounds::Range(Box::new(expr)))
-        }
-        other => Err(validation(
-            kind_path,
-            format!("unknown iteration bounds kind {other:?}"),
-        )),
-    }
-}
-
-fn parse_program_steps(
-    value: &Value,
-    path: &str,
-    ast_depth: usize,
-) -> Result<Vec<ProgramStep>, McrabError> {
-    if ast_depth > MAX_AST_DEPTH {
-        return Err(validation(
-            path,
-            format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
-        ));
-    }
-    let array = value
-        .as_array()
-        .ok_or_else(|| validation(path, "expected an array of program steps"))?;
-    let mut steps = Vec::with_capacity(array.len());
-    for (index, item) in array.iter().enumerate() {
-        steps.push(parse_program_step(
-            item,
-            &index_path(path, index),
-            ast_depth + 1,
-        )?);
-    }
-    Ok(steps)
-}
-
-fn parse_program_step(
-    value: &Value,
-    path: &str,
-    ast_depth: usize,
-) -> Result<ProgramStep, McrabError> {
-    if ast_depth > MAX_AST_DEPTH {
-        return Err(validation(
-            path,
-            format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
-        ));
-    }
-    let object = expect_object(value, path)?;
-    let kind_path = child_path(path, "kind");
-    let kind = require_field(object, "kind", path)?
-        .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
-    match kind {
-        "local_assign" => {
-            check_unknown_fields(object, &["kind", "target", "expr"], path)?;
-            let target = parse_expr(
-                require_field(object, "target", path)?,
-                &child_path(path, "target"),
-                ast_depth + 1,
-            )?;
-            if !matches!(target, Expr::Ident(_) | Expr::Index { .. }) {
-                return Err(validation(
-                    child_path(path, "target"),
-                    "local assignment target must be an identifier or indexed element",
-                ));
-            }
-            let expr = parse_expr(
-                require_field(object, "expr", path)?,
-                &child_path(path, "expr"),
-                ast_depth + 1,
-            )?;
-            Ok(ProgramStep::LocalAssign { target, expr })
-        }
-        "if" => {
-            check_unknown_fields(
-                object,
-                &["kind", "condition", "then_body", "branches", "else_body"],
-                path,
-            )?;
-            let condition = parse_expr(
-                require_field(object, "condition", path)?,
-                &child_path(path, "condition"),
-                ast_depth + 1,
-            )?;
-            let then_body = parse_program_steps(
-                require_field(object, "then_body", path)?,
-                &child_path(path, "then_body"),
-                ast_depth + 1,
-            )?;
-            let branches = match object.get("branches") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(value) => {
-                    let branches_path = child_path(path, "branches");
-                    let array = value.as_array().ok_or_else(|| {
-                        validation(&branches_path, "expected an array of conditional branches")
-                    })?;
-                    let mut branches = Vec::with_capacity(array.len());
-                    for (index, item) in array.iter().enumerate() {
-                        let branch_path = index_path(&branches_path, index);
-                        let branch_object = expect_object(item, &branch_path)?;
-                        let branch_kind_path = child_path(&branch_path, "kind");
-                        let branch_kind = require_field(branch_object, "kind", &branch_path)?
-                            .as_str()
-                            .ok_or_else(|| validation(&branch_kind_path, "expected a string"))?;
-                        let branch_kind = match branch_kind {
-                            "else_if" => ConditionalBranchKind::ElseIf,
-                            "also_if" => ConditionalBranchKind::AlsoIf,
-                            other => {
-                                return Err(validation(
-                                    branch_kind_path,
-                                    format!("unknown conditional branch kind {other:?}"),
-                                ));
-                            }
-                        };
-                        check_unknown_fields(
-                            branch_object,
-                            &["kind", "condition", "body"],
-                            &branch_path,
-                        )?;
-                        let branch_condition = parse_expr(
-                            require_field(branch_object, "condition", &branch_path)?,
-                            &child_path(&branch_path, "condition"),
-                            ast_depth + 1,
-                        )?;
-                        let branch_body = parse_program_steps(
-                            require_field(branch_object, "body", &branch_path)?,
-                            &child_path(&branch_path, "body"),
-                            ast_depth + 1,
-                        )?;
-                        branches.push(ConditionalBranch {
-                            kind: branch_kind,
-                            condition: branch_condition,
-                            body: branch_body,
-                        });
-                    }
-                    branches
-                }
-            };
-            let else_body = match object.get("else_body") {
-                None | Some(Value::Null) => None,
-                Some(_) => Some(parse_program_steps(
-                    require_field(object, "else_body", path)?,
-                    &child_path(path, "else_body"),
-                    ast_depth + 1,
-                )?),
-            };
-            Ok(ProgramStep::If {
-                condition,
-                then_body,
-                branches,
-                else_body,
-            })
-        }
-        "for" => {
-            check_unknown_fields(object, &["kind", "var", "iterable", "body"], path)?;
-            let var = require_string(object, "var", path)?;
-            validate_identifier(var, &child_path(path, "var"))?;
-            let iterable = parse_expr(
-                require_field(object, "iterable", path)?,
-                &child_path(path, "iterable"),
-                ast_depth + 1,
-            )?;
-            let body = parse_program_steps(
-                require_field(object, "body", path)?,
-                &child_path(path, "body"),
-                ast_depth + 1,
-            )?;
-            Ok(ProgramStep::For {
-                var: var.to_string(),
-                iterable,
-                body,
-            })
-        }
-        "while" => {
-            check_unknown_fields(object, &["kind", "condition", "body"], path)?;
-            let condition = parse_expr(
-                require_field(object, "condition", path)?,
-                &child_path(path, "condition"),
-                ast_depth + 1,
-            )?;
-            let body = parse_program_steps(
-                require_field(object, "body", path)?,
-                &child_path(path, "body"),
-                ast_depth + 1,
-            )?;
-            Ok(ProgramStep::While { condition, body })
-        }
-        "try" => {
-            check_unknown_fields(object, &["kind", "body", "on_error"], path)?;
-            let body = parse_program_steps(
-                require_field(object, "body", path)?,
-                &child_path(path, "body"),
-                ast_depth + 1,
-            )?;
-            let on_error = parse_program_steps(
-                require_field(object, "on_error", path)?,
-                &child_path(path, "on_error"),
-                ast_depth + 1,
-            )?;
-            Ok(ProgramStep::Try { body, on_error })
-        }
-        "break" => {
-            check_unknown_fields(object, &["kind"], path)?;
-            Ok(ProgramStep::Break)
-        }
-        "continue" => {
-            check_unknown_fields(object, &["kind"], path)?;
-            Ok(ProgramStep::Continue)
-        }
-        "return" => {
-            check_unknown_fields(object, &["kind", "expr"], path)?;
-            let expr = parse_expr(
-                require_field(object, "expr", path)?,
-                &child_path(path, "expr"),
-                ast_depth + 1,
-            )?;
-            Ok(ProgramStep::Return(expr))
-        }
-        "expr" => {
-            check_unknown_fields(object, &["kind", "expr"], path)?;
-            let expr = parse_expr(
-                require_field(object, "expr", path)?,
-                &child_path(path, "expr"),
-                ast_depth + 1,
-            )?;
-            Ok(ProgramStep::Expr(expr))
-        }
-        other => Err(unsupported_feature(
-            kind_path,
-            format!("unknown or reserved program step kind {other:?}"),
+        "derivative" => parse_derivative_expr(false, object, path, depth),
+        "partial_derivative" => parse_derivative_expr(true, object, path, depth),
+        "integral" => parse_integral_expr(object, path, depth),
+        "summation" => parse_summation_expr(false, object, path, depth),
+        "product" => parse_summation_expr(true, object, path, depth),
+        "gradient" => parse_gradient_expr(object, path, depth),
+        "limit" => parse_limit_expr(object, path, depth),
+        "program" => parse_program_expr(object, path, depth),
+        _ => Err(unsupported_feature(
+            child_path(path, "kind"),
+            format!("unknown or reserved expression kind {kind:?}"),
         )),
     }
 }
@@ -8385,21 +8524,39 @@ impl CanonicalWriter {
                 self.out.push_str(",\n");
                 self.push_indent(field_indent);
                 self.out.push_str("\"keywords\": ");
-                self.write_symbolic_keywords(
-                    keywords,
-                    field_indent,
-                    json_depth + 1,
-                    1,
-                    &child_path(path, "keywords"),
-                )?;
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"hide_lhs\": ");
-                self.push_bool(*hide_lhs);
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"hide_keywords\": ");
-                self.push_bool(*hide_keywords);
+                let keywords_path = child_path(path, "keywords");
+                let keywords_list_depth = json_depth + 1;
+                check_json_depth(keywords_list_depth, &keywords_path)?;
+                if keywords.is_empty() {
+                    self.out.push_str("[]");
+                } else {
+                    self.out.push_str("[\n");
+                    for (index, keyword) in keywords.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        self.push_indent(field_indent + 1);
+                        self.write_symbolic_keyword(
+                            keyword,
+                            field_indent + 1,
+                            json_depth + 2,
+                            &index_path(&keywords_path, index),
+                        )?;
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push(']');
+                }
+                if *hide_lhs {
+                    self.out.push_str(",\n");
+                    self.push_indent(field_indent);
+                    self.out.push_str("\"hide_lhs\": true");
+                }
+                if *hide_keywords {
+                    self.out.push_str(",\n");
+                    self.push_indent(field_indent);
+                    self.out.push_str("\"hide_keywords\": true");
+                }
                 self.out.push('\n');
             }
         }
@@ -8408,45 +8565,161 @@ impl CanonicalWriter {
         Ok(())
     }
 
-    fn write_symbolic_keywords(
+    fn write_symbolic_keyword(
         &mut self,
-        keywords: &[SymbolicKeyword],
+        keyword: &SymbolicKeyword,
+        indent: usize,
+        json_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        validate_identifier(&keyword.name, &child_path(path, "name"))?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"name\": ");
+        self.push_json_string(&keyword.name, &child_path(path, "name"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"arguments\": ");
+        self.write_expr_list(
+            &keyword.arguments,
+            field_indent,
+            json_depth,
+            1,
+            &child_path(path, "arguments"),
+        )?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_iteration_bounds(
+        &mut self,
+        bounds: &IterationBounds,
         indent: usize,
         json_depth: usize,
         ast_depth: usize,
         path: &str,
     ) -> Result<(), McrabError> {
+        if ast_depth > MAX_AST_DEPTH {
+            return Err(validation(
+                path,
+                format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
+            ));
+        }
         check_json_depth(json_depth, path)?;
-        if keywords.is_empty() {
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        match bounds {
+            IterationBounds::Bounds { lower, upper } => {
+                self.write_bounds_iteration(
+                    lower,
+                    upper,
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    path,
+                )?;
+            }
+            IterationBounds::Range(expr) => {
+                self.write_range_iteration(expr, field_indent, json_depth, ast_depth, path)?;
+            }
+        }
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_bounds_iteration(
+        &mut self,
+        lower: &Expr,
+        upper: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"bounds\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"lower\": ");
+        self.write_expr(
+            lower,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "lower"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"upper\": ");
+        self.write_expr(
+            upper,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "upper"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_range_iteration(
+        &mut self,
+        expr: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"range\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"expr\": ");
+        self.write_expr(
+            expr,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "expr"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_program_steps_list(
+        &mut self,
+        steps: &[ProgramStep],
+        indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        let list_depth = json_depth + 1;
+        check_json_depth(list_depth, path)?;
+        if steps.is_empty() {
             self.out.push_str("[]");
             return Ok(());
         }
         self.out.push_str("[\n");
-        for (index, keyword) in keywords.iter().enumerate() {
+        for (index, step) in steps.iter().enumerate() {
             if index > 0 {
                 self.out.push_str(",\n");
             }
-            let item_path = index_path(path, index);
-            let field_indent = indent + 1;
-            self.push_indent(field_indent);
-            self.out.push_str("{\n");
-            validate_identifier(&keyword.name, &child_path(&item_path, "name"))?;
-            self.push_indent(field_indent + 1);
-            self.out.push_str("\"name\": ");
-            self.push_json_string(&keyword.name, &child_path(&item_path, "name"))?;
-            self.out.push_str(",\n");
-            self.push_indent(field_indent + 1);
-            self.out.push_str("\"arguments\": ");
-            self.write_expr_list(
-                &keyword.arguments,
-                field_indent + 1,
+            self.push_indent(indent + 1);
+            self.write_program_step(
+                step,
+                indent + 1,
                 json_depth + 2,
-                ast_depth,
-                &child_path(&item_path, "arguments"),
+                ast_depth + 1,
+                &index_path(path, index),
             )?;
-            self.out.push('\n');
-            self.push_indent(field_indent);
-            self.out.push('}');
         }
         self.out.push('\n');
         self.push_indent(indent);
@@ -8454,6 +8727,789 @@ impl CanonicalWriter {
         Ok(())
     }
 
+    #[inline(never)]
+    fn write_conditional_branch(
+        &mut self,
+        branch: &ConditionalBranch,
+        indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        if ast_depth > MAX_AST_DEPTH {
+            return Err(validation(
+                path,
+                format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
+            ));
+        }
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        let mut first = true;
+        self.out.push_str("{\n");
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"kind\": ");
+        self.push_json_string(
+            match branch.kind {
+                ConditionalBranchKind::ElseIf => "else_if",
+                ConditionalBranchKind::AlsoIf => "also_if",
+            },
+            &child_path(path, "kind"),
+        )?;
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"condition\": ");
+        self.write_expr(
+            &branch.condition,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "condition"),
+        )?;
+        self.separate_field(&mut first, field_indent);
+        self.out.push_str("\"body\": ");
+        self.write_program_steps_list(
+            &branch.body,
+            field_indent,
+            json_depth,
+            ast_depth,
+            &child_path(path, "body"),
+        )?;
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_program_step(
+        &mut self,
+        step: &ProgramStep,
+        indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        if ast_depth > MAX_AST_DEPTH {
+            return Err(validation(
+                path,
+                format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
+            ));
+        }
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        match step {
+            ProgramStep::LocalAssign { target, expr } => {
+                self.write_local_assign_step(
+                    target,
+                    expr,
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    path,
+                )?;
+            }
+            ProgramStep::If {
+                condition,
+                then_body,
+                branches,
+                else_body,
+            } => {
+                self.write_if_step(
+                    condition,
+                    then_body,
+                    branches,
+                    else_body.as_deref(),
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    path,
+                )?;
+            }
+            ProgramStep::For {
+                var,
+                iterable,
+                body,
+            } => {
+                self.write_for_step(
+                    var,
+                    iterable,
+                    body,
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    path,
+                )?;
+            }
+            ProgramStep::While { condition, body } => {
+                self.write_while_step(condition, body, field_indent, json_depth, ast_depth, path)?;
+            }
+            ProgramStep::Try { body, on_error } => {
+                self.write_try_step(body, on_error, field_indent, json_depth, ast_depth, path)?;
+            }
+            ProgramStep::Break => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"break\"");
+            }
+            ProgramStep::Continue => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"continue\"");
+            }
+            ProgramStep::Return(expr) => {
+                self.write_expr_program_step(
+                    "return",
+                    expr,
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    path,
+                )?;
+            }
+            ProgramStep::Expr(expr) => {
+                self.write_expr_program_step(
+                    "expr",
+                    expr,
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    path,
+                )?;
+            }
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_local_assign_step(
+        &mut self,
+        target: &Expr,
+        expr: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        validate_assignment_target(target, &child_path(path, "target"))?;
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"local_assign\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"target\": ");
+        self.write_expr(
+            target,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "target"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"expr\": ");
+        self.write_expr(
+            expr,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "expr"),
+        )?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_if_step(
+        &mut self,
+        condition: &Expr,
+        then_body: &[ProgramStep],
+        branches: &[ConditionalBranch],
+        else_body: Option<&[ProgramStep]>,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"if\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"condition\": ");
+        self.write_expr(
+            condition,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "condition"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"then_body\": ");
+        self.write_program_steps_list(
+            then_body,
+            field_indent,
+            json_depth,
+            ast_depth,
+            &child_path(path, "then_body"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"branches\": ");
+        let branches_path = child_path(path, "branches");
+        let branches_list_depth = json_depth + 1;
+        check_json_depth(branches_list_depth, &branches_path)?;
+        if branches.is_empty() {
+            self.out.push_str("[]");
+        } else {
+            self.out.push_str("[\n");
+            for (index, branch) in branches.iter().enumerate() {
+                if index > 0 {
+                    self.out.push_str(",\n");
+                }
+                self.push_indent(field_indent + 1);
+                self.write_conditional_branch(
+                    branch,
+                    field_indent + 1,
+                    json_depth + 2,
+                    ast_depth + 1,
+                    &index_path(&branches_path, index),
+                )?;
+            }
+            self.out.push('\n');
+            self.push_indent(field_indent);
+            self.out.push(']');
+        }
+        if let Some(else_body) = else_body {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"else_body\": ");
+            self.write_program_steps_list(
+                else_body,
+                field_indent,
+                json_depth,
+                ast_depth,
+                &child_path(path, "else_body"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_for_step(
+        &mut self,
+        var: &str,
+        iterable: &Expr,
+        body: &[ProgramStep],
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        validate_identifier(var, &child_path(path, "var"))?;
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"for\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"var\": ");
+        self.push_json_string(var, &child_path(path, "var"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"iterable\": ");
+        self.write_expr(
+            iterable,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "iterable"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"body\": ");
+        self.write_program_steps_list(
+            body,
+            field_indent,
+            json_depth,
+            ast_depth,
+            &child_path(path, "body"),
+        )?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_while_step(
+        &mut self,
+        condition: &Expr,
+        body: &[ProgramStep],
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"while\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"condition\": ");
+        self.write_expr(
+            condition,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "condition"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"body\": ");
+        self.write_program_steps_list(
+            body,
+            field_indent,
+            json_depth,
+            ast_depth,
+            &child_path(path, "body"),
+        )?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_try_step(
+        &mut self,
+        body: &[ProgramStep],
+        on_error: &[ProgramStep],
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"try\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"body\": ");
+        self.write_program_steps_list(
+            body,
+            field_indent,
+            json_depth,
+            ast_depth,
+            &child_path(path, "body"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"on_error\": ");
+        self.write_program_steps_list(
+            on_error,
+            field_indent,
+            json_depth,
+            ast_depth,
+            &child_path(path, "on_error"),
+        )?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_expr_program_step(
+        &mut self,
+        kind: &str,
+        expr: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"");
+        self.out.push_str(kind);
+        self.out.push_str("\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"expr\": ");
+        self.write_expr(
+            expr,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "expr"),
+        )?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_extended_expr(
+        &mut self,
+        expr: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        match expr {
+            Expr::Derivative { var, order, body } => self.write_derivative_expr(
+                false,
+                var,
+                order.as_deref(),
+                body,
+                field_indent,
+                json_depth,
+                ast_depth,
+                path,
+            ),
+            Expr::PartialDerivative { var, order, body } => self.write_derivative_expr(
+                true,
+                var,
+                order.as_deref(),
+                body,
+                field_indent,
+                json_depth,
+                ast_depth,
+                path,
+            ),
+            Expr::Integral {
+                var,
+                lower,
+                upper,
+                body,
+                algorithm,
+            } => self.write_integral_expr(
+                var,
+                lower,
+                upper,
+                body,
+                *algorithm,
+                field_indent,
+                json_depth,
+                ast_depth,
+                path,
+            ),
+            Expr::Summation { var, bounds, body } => self.write_summation_expr(
+                false,
+                var,
+                bounds,
+                body,
+                field_indent,
+                json_depth,
+                ast_depth,
+                path,
+            ),
+            Expr::Product { var, bounds, body } => self.write_summation_expr(
+                true,
+                var,
+                bounds,
+                body,
+                field_indent,
+                json_depth,
+                ast_depth,
+                path,
+            ),
+            Expr::Gradient { vars, body } => {
+                self.write_gradient_expr(vars, body, field_indent, json_depth, ast_depth, path)
+            }
+            Expr::Limit {
+                var,
+                target,
+                direction,
+                body,
+            } => self.write_limit_expr(
+                var,
+                target,
+                *direction,
+                body,
+                field_indent,
+                json_depth,
+                ast_depth,
+                path,
+            ),
+            Expr::Program(steps) => {
+                self.write_program_expr(steps, field_indent, json_depth, ast_depth, path)
+            }
+            _ => unreachable!("write_extended_expr called for a basic expression"),
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_derivative_expr(
+        &mut self,
+        is_partial: bool,
+        var: &str,
+        order: Option<&Expr>,
+        body: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        validate_identifier(var, &child_path(path, "var"))?;
+        self.push_indent(field_indent);
+        self.out.push_str(if is_partial {
+            "\"kind\": \"partial_derivative\",\n"
+        } else {
+            "\"kind\": \"derivative\",\n"
+        });
+        self.push_indent(field_indent);
+        self.out.push_str("\"var\": ");
+        self.push_json_string(var, &child_path(path, "var"))?;
+        self.out.push_str(",\n");
+        if let Some(order) = order {
+            self.push_indent(field_indent);
+            self.out.push_str("\"order\": ");
+            self.write_expr(
+                order,
+                field_indent,
+                json_depth + 1,
+                ast_depth + 1,
+                &child_path(path, "order"),
+            )?;
+            self.out.push_str(",\n");
+        }
+        self.push_indent(field_indent);
+        self.out.push_str("\"body\": ");
+        self.write_expr(
+            body,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "body"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_integral_expr(
+        &mut self,
+        var: &str,
+        lower: &Expr,
+        upper: &Expr,
+        body: &Expr,
+        algorithm: IntegralAlgorithm,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        validate_identifier(var, &child_path(path, "var"))?;
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"integral\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"var\": ");
+        self.push_json_string(var, &child_path(path, "var"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"lower\": ");
+        self.write_expr(
+            lower,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "lower"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"upper\": ");
+        self.write_expr(
+            upper,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "upper"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"body\": ");
+        self.write_expr(
+            body,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "body"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"algorithm\": ");
+        self.push_json_string(
+            match algorithm {
+                IntegralAlgorithm::Auto => "auto",
+                IntegralAlgorithm::Adaptive => "adaptive",
+                IntegralAlgorithm::Romberg => "romberg",
+                IntegralAlgorithm::Infinite => "infinite",
+            },
+            &child_path(path, "algorithm"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_summation_expr(
+        &mut self,
+        is_product: bool,
+        var: &str,
+        bounds: &IterationBounds,
+        body: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        validate_identifier(var, &child_path(path, "var"))?;
+        self.push_indent(field_indent);
+        self.out.push_str(if is_product {
+            "\"kind\": \"product\",\n"
+        } else {
+            "\"kind\": \"summation\",\n"
+        });
+        self.push_indent(field_indent);
+        self.out.push_str("\"var\": ");
+        self.push_json_string(var, &child_path(path, "var"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"bounds\": ");
+        self.write_iteration_bounds(
+            bounds,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "bounds"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"body\": ");
+        self.write_expr(
+            body,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "body"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_gradient_expr(
+        &mut self,
+        vars: &[String],
+        body: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        let vars_path = child_path(path, "vars");
+        if vars.is_empty() {
+            return Err(validation(
+                &vars_path,
+                "gradient requires at least one variable",
+            ));
+        }
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"gradient\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"vars\": ");
+        let list_depth = json_depth + 1;
+        check_json_depth(list_depth, &vars_path)?;
+        self.out.push_str("[\n");
+        for (index, var) in vars.iter().enumerate() {
+            if index > 0 {
+                self.out.push_str(",\n");
+            }
+            let var_path = index_path(&vars_path, index);
+            validate_identifier(var, &var_path)?;
+            self.push_indent(field_indent + 1);
+            self.push_json_string(var, &var_path)?;
+        }
+        self.out.push('\n');
+        self.push_indent(field_indent);
+        self.out.push(']');
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"body\": ");
+        self.write_expr(
+            body,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "body"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_limit_expr(
+        &mut self,
+        var: &str,
+        target: &Expr,
+        direction: LimitDirection,
+        body: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        validate_identifier(var, &child_path(path, "var"))?;
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"limit\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"var\": ");
+        self.push_json_string(var, &child_path(path, "var"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"target\": ");
+        self.write_expr(
+            target,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "target"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"direction\": ");
+        self.push_json_string(
+            match direction {
+                LimitDirection::TwoSided => "two_sided",
+                LimitDirection::Left => "left",
+                LimitDirection::Right => "right",
+            },
+            &child_path(path, "direction"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"body\": ");
+        self.write_expr(
+            body,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "body"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_program_expr(
+        &mut self,
+        steps: &[ProgramStep],
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"program\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"steps\": ");
+        self.write_program_steps_list(
+            steps,
+            field_indent,
+            json_depth,
+            ast_depth,
+            &child_path(path, "steps"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
     fn write_expr(
         &mut self,
         expr: &Expr,
@@ -8472,210 +9528,36 @@ impl CanonicalWriter {
         let field_indent = indent + 1;
         self.out.push_str("{\n");
         match expr {
-            Expr::Number(value) => {
-                self.write_number_expr(*value, field_indent, path)?;
+            Expr::Number(_)
+            | Expr::Bool(_)
+            | Expr::String(_)
+            | Expr::AffineQuantity { .. }
+            | Expr::Ident(_) => {
+                self.write_literal_expr(expr, field_indent, path)?;
             }
-            Expr::Bool(flag) => {
-                self.write_bool_expr(*flag, field_indent);
+            Expr::Neg(_)
+            | Expr::Not(_)
+            | Expr::Binary { .. }
+            | Expr::Compare { .. }
+            | Expr::Logical { .. } => {
+                self.write_operator_expr(expr, field_indent, json_depth, ast_depth, path)?;
             }
-            Expr::String(text) => {
-                self.write_string_expr(text, field_indent, path)?;
+            Expr::Vector(_)
+            | Expr::Matrix { .. }
+            | Expr::Range { .. }
+            | Expr::Index { .. }
+            | Expr::Call { .. } => {
+                self.write_collection_expr(expr, field_indent, json_depth, ast_depth, path)?;
             }
-            Expr::AffineQuantity { value, unit } => {
-                self.write_affine_expr(*value, unit, field_indent, path)?;
-            }
-            Expr::Ident(name) => {
-                self.write_ident_expr(name, field_indent, path)?;
-            }
-            Expr::Neg(inner) => {
-                self.write_unary_expr(inner, "neg", field_indent, json_depth, ast_depth, path)?;
-            }
-            Expr::Not(inner) => {
-                self.write_unary_expr(inner, "not", field_indent, json_depth, ast_depth, path)?;
-            }
-            Expr::Compare { op, lhs, rhs } => {
-                let op_name = match op {
-                    CompareOp::Eq => "eq",
-                    CompareOp::Ne => "ne",
-                    CompareOp::Lt => "lt",
-                    CompareOp::Le => "le",
-                    CompareOp::Gt => "gt",
-                    CompareOp::Ge => "ge",
-                };
-                self.write_binary_expr(
-                    "compare",
-                    op_name,
-                    lhs,
-                    rhs,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Logical { op, lhs, rhs } => {
-                let op_name = match op {
-                    LogicalOp::And => "and",
-                    LogicalOp::Or => "or",
-                };
-                self.write_binary_expr(
-                    "logical",
-                    op_name,
-                    lhs,
-                    rhs,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Vector(items) => {
-                self.write_list_expr(
-                    "vector",
-                    "items",
-                    items,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Matrix { rows, cols, data } => {
-                self.write_matrix_expr(
-                    *rows,
-                    *cols,
-                    data,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Range { start, next, end } => {
-                self.write_range_expr(
-                    start,
-                    next.as_deref(),
-                    end,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Index { target, indices } => {
-                self.write_index_expr(target, indices, field_indent, json_depth, ast_depth, path)?;
-            }
-            Expr::Derivative { var, order, body } => {
-                self.write_derivative_expr(
-                    var,
-                    order.as_deref(),
-                    body,
-                    false,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::PartialDerivative { var, order, body } => {
-                self.write_derivative_expr(
-                    var,
-                    order.as_deref(),
-                    body,
-                    true,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Integral {
-                var,
-                lower,
-                upper,
-                body,
-                algorithm,
-            } => {
-                self.write_integral_expr(
-                    var,
-                    lower,
-                    upper,
-                    body,
-                    *algorithm,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Summation { var, bounds, body } => {
-                self.write_iteration_expr(
-                    var,
-                    bounds,
-                    body,
-                    false,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Product { var, bounds, body } => {
-                self.write_iteration_expr(
-                    var,
-                    bounds,
-                    body,
-                    true,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Gradient { vars, body } => {
-                self.write_gradient_expr(vars, body, field_indent, json_depth, ast_depth, path)?;
-            }
-            Expr::Limit {
-                var,
-                target,
-                direction,
-                body,
-            } => {
-                self.write_limit_expr(
-                    var,
-                    target,
-                    *direction,
-                    body,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
-            }
-            Expr::Program(steps) => {
-                self.write_program_expr(steps, field_indent, json_depth, ast_depth, path)?;
-            }
-            Expr::Call { name, args } => {
-                self.write_call_expr(name, args, field_indent, json_depth, ast_depth, path)?;
-            }
-            Expr::Binary { op, lhs, rhs } => {
-                let op_name = match op {
-                    BinOp::Add => "add",
-                    BinOp::Sub => "sub",
-                    BinOp::Mul => "mul",
-                    BinOp::Div => "div",
-                    BinOp::Pow => "pow",
-                };
-                self.write_binary_expr(
-                    "binary",
-                    op_name,
-                    lhs,
-                    rhs,
-                    field_indent,
-                    json_depth,
-                    ast_depth,
-                    path,
-                )?;
+            Expr::Derivative { .. }
+            | Expr::PartialDerivative { .. }
+            | Expr::Integral { .. }
+            | Expr::Summation { .. }
+            | Expr::Product { .. }
+            | Expr::Gradient { .. }
+            | Expr::Limit { .. }
+            | Expr::Program(_) => {
+                self.write_extended_expr(expr, field_indent, json_depth, ast_depth, path)?;
             }
         }
         self.push_indent(indent);
@@ -8683,6 +9565,99 @@ impl CanonicalWriter {
         Ok(())
     }
 
+    #[inline(never)]
+    fn write_literal_expr(
+        &mut self,
+        expr: &Expr,
+        field_indent: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        match expr {
+            Expr::Number(value) => self.write_number_expr(*value, field_indent, path),
+            Expr::Bool(flag) => {
+                self.write_bool_expr(*flag, field_indent);
+                Ok(())
+            }
+            Expr::String(text) => self.write_string_expr(text, field_indent, path),
+            Expr::AffineQuantity { value, unit } => {
+                self.write_affine_quantity_expr(*value, unit, field_indent, path)
+            }
+            Expr::Ident(name) => self.write_ident_expr(name, field_indent, path),
+            _ => unreachable!("write_literal_expr called for a non-literal expression"),
+        }
+    }
+
+    #[inline(never)]
+    fn write_operator_expr(
+        &mut self,
+        expr: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        match expr {
+            Expr::Neg(inner) => {
+                self.write_neg_expr(inner, field_indent, json_depth, ast_depth, path)
+            }
+            Expr::Not(inner) => {
+                self.write_not_expr(inner, field_indent, json_depth, ast_depth, path)
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                self.write_binary_expr(*op, lhs, rhs, field_indent, json_depth, ast_depth, path)
+            }
+            Expr::Compare { op, lhs, rhs } => {
+                self.write_compare_expr(*op, lhs, rhs, field_indent, json_depth, ast_depth, path)
+            }
+            Expr::Logical { op, lhs, rhs } => {
+                self.write_logical_expr(*op, lhs, rhs, field_indent, json_depth, ast_depth, path)
+            }
+            _ => unreachable!("write_operator_expr called for a non-operator expression"),
+        }
+    }
+
+    #[inline(never)]
+    fn write_collection_expr(
+        &mut self,
+        expr: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        match expr {
+            Expr::Vector(items) => {
+                self.write_vector_expr(items, field_indent, json_depth, ast_depth, path)
+            }
+            Expr::Matrix { rows, cols, data } => self.write_matrix_expr(
+                *rows,
+                *cols,
+                data,
+                field_indent,
+                json_depth,
+                ast_depth,
+                path,
+            ),
+            Expr::Range { start, next, end } => self.write_range_expr(
+                start,
+                next.as_deref(),
+                end,
+                field_indent,
+                json_depth,
+                ast_depth,
+                path,
+            ),
+            Expr::Index { target, indices } => {
+                self.write_index_expr(target, indices, field_indent, json_depth, ast_depth, path)
+            }
+            Expr::Call { name, args } => {
+                self.write_call_expr(name, args, field_indent, json_depth, ast_depth, path)
+            }
+            _ => unreachable!("write_collection_expr called for a non-collection expression"),
+        }
+    }
+
+    #[inline(never)]
     fn write_number_expr(
         &mut self,
         value: f64,
@@ -8698,6 +9673,7 @@ impl CanonicalWriter {
         Ok(())
     }
 
+    #[inline(never)]
     fn write_bool_expr(&mut self, flag: bool, field_indent: usize) {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"bool\",\n");
@@ -8707,6 +9683,7 @@ impl CanonicalWriter {
         self.out.push('\n');
     }
 
+    #[inline(never)]
     fn write_string_expr(
         &mut self,
         text: &str,
@@ -8722,7 +9699,8 @@ impl CanonicalWriter {
         Ok(())
     }
 
-    fn write_affine_expr(
+    #[inline(never)]
+    fn write_affine_quantity_expr(
         &mut self,
         value: f64,
         unit: &str,
@@ -8748,6 +9726,7 @@ impl CanonicalWriter {
         Ok(())
     }
 
+    #[inline(never)]
     fn write_ident_expr(
         &mut self,
         name: &str,
@@ -8764,19 +9743,17 @@ impl CanonicalWriter {
         Ok(())
     }
 
-    fn write_unary_expr(
+    #[inline(never)]
+    fn write_neg_expr(
         &mut self,
         inner: &Expr,
-        kind: &str,
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
         path: &str,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
-        self.out.push_str("\"kind\": \"");
-        self.out.push_str(kind);
-        self.out.push_str("\",\n");
+        self.out.push_str("\"kind\": \"neg\",\n");
         self.push_indent(field_indent);
         self.out.push_str("\"expr\": ");
         self.write_expr(
@@ -8790,11 +9767,35 @@ impl CanonicalWriter {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_binary_expr(
+    #[inline(never)]
+    fn write_not_expr(
         &mut self,
-        kind: &str,
-        op_name: &str,
+        inner: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"not\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"expr\": ");
+        self.write_expr(
+            inner,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "expr"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_compare_expr(
+        &mut self,
+        op: CompareOp,
         lhs: &Expr,
         rhs: &Expr,
         field_indent: usize,
@@ -8802,10 +9803,16 @@ impl CanonicalWriter {
         ast_depth: usize,
         path: &str,
     ) -> Result<(), McrabError> {
+        let op_name = match op {
+            CompareOp::Eq => "eq",
+            CompareOp::Ne => "ne",
+            CompareOp::Lt => "lt",
+            CompareOp::Le => "le",
+            CompareOp::Gt => "gt",
+            CompareOp::Ge => "ge",
+        };
         self.push_indent(field_indent);
-        self.out.push_str("\"kind\": \"");
-        self.out.push_str(kind);
-        self.out.push_str("\",\n");
+        self.out.push_str("\"kind\": \"compare\",\n");
         self.push_indent(field_indent);
         self.out.push_str("\"op\": ");
         self.push_json_string(op_name, &child_path(path, "op"))?;
@@ -8833,11 +9840,54 @@ impl CanonicalWriter {
         Ok(())
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn write_list_expr(
+    fn write_logical_expr(
         &mut self,
-        kind: &str,
-        field: &str,
+        op: LogicalOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &str,
+    ) -> Result<(), McrabError> {
+        let op_name = match op {
+            LogicalOp::And => "and",
+            LogicalOp::Or => "or",
+        };
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"logical\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"op\": ");
+        self.push_json_string(op_name, &child_path(path, "op"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"lhs\": ");
+        self.write_expr(
+            lhs,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "lhs"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"rhs\": ");
+        self.write_expr(
+            rhs,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "rhs"),
+        )?;
+        self.out.push('\n');
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_vector_expr(
+        &mut self,
         items: &[Expr],
         field_indent: usize,
         json_depth: usize,
@@ -8845,9 +9895,7 @@ impl CanonicalWriter {
         path: &str,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
-        self.out.push_str("\"kind\": \"");
-        self.out.push_str(kind);
-        self.out.push_str("\",\n");
+        self.out.push_str("\"kind\": \"vector\",\n");
         self.push_indent(field_indent);
         self.out.push_str("\"items\": ");
         self.write_expr_list(
@@ -8855,12 +9903,13 @@ impl CanonicalWriter {
             field_indent,
             json_depth,
             ast_depth,
-            &child_path(path, field),
+            &child_path(path, "items"),
         )?;
         self.out.push('\n');
         Ok(())
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn write_matrix_expr(
         &mut self,
@@ -8912,6 +9961,7 @@ impl CanonicalWriter {
         Ok(())
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn write_range_expr(
         &mut self,
@@ -8960,6 +10010,7 @@ impl CanonicalWriter {
         Ok(())
     }
 
+    #[inline(never)]
     fn write_index_expr(
         &mut self,
         target: &Expr,
@@ -9000,263 +10051,7 @@ impl CanonicalWriter {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_derivative_expr(
-        &mut self,
-        var: &str,
-        order: Option<&Expr>,
-        body: &Expr,
-        partial: bool,
-        field_indent: usize,
-        json_depth: usize,
-        ast_depth: usize,
-        path: &str,
-    ) -> Result<(), McrabError> {
-        validate_identifier(var, &child_path(path, "var"))?;
-        let kind = if partial {
-            "partial_derivative"
-        } else {
-            "derivative"
-        };
-        self.push_indent(field_indent);
-        self.out.push_str("\"kind\": ");
-        self.push_json_string(kind, &child_path(path, "kind"))?;
-        self.out.push_str(",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"var\": ");
-        self.push_json_string(var, &child_path(path, "var"))?;
-        self.out.push_str(",\n");
-        if let Some(order) = order {
-            self.push_indent(field_indent);
-            self.out.push_str("\"order\": ");
-            self.write_expr(
-                order,
-                field_indent,
-                json_depth + 1,
-                ast_depth + 1,
-                &child_path(path, "order"),
-            )?;
-            self.out.push_str(",\n");
-        }
-        self.push_indent(field_indent);
-        self.out.push_str("\"body\": ");
-        self.write_expr(
-            body,
-            field_indent,
-            json_depth + 1,
-            ast_depth + 1,
-            &child_path(path, "body"),
-        )?;
-        self.out.push('\n');
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_integral_expr(
-        &mut self,
-        var: &str,
-        lower: &Expr,
-        upper: &Expr,
-        body: &Expr,
-        algorithm: IntegralAlgorithm,
-        field_indent: usize,
-        json_depth: usize,
-        ast_depth: usize,
-        path: &str,
-    ) -> Result<(), McrabError> {
-        validate_identifier(var, &child_path(path, "var"))?;
-        self.push_indent(field_indent);
-        self.out.push_str("\"kind\": \"integral\",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"var\": ");
-        self.push_json_string(var, &child_path(path, "var"))?;
-        self.out.push_str(",\n");
-        for (key, child) in [("lower", lower), ("upper", upper), ("body", body)] {
-            self.push_indent(field_indent);
-            self.out.push('"');
-            self.out.push_str(key);
-            self.out.push_str("\": ");
-            self.write_expr(
-                child,
-                field_indent,
-                json_depth + 1,
-                ast_depth + 1,
-                &child_path(path, key),
-            )?;
-            self.out.push_str(",\n");
-        }
-        self.push_indent(field_indent);
-        self.out.push_str("\"algorithm\": ");
-        let algorithm = match algorithm {
-            IntegralAlgorithm::Auto => "auto",
-            IntegralAlgorithm::Adaptive => "adaptive",
-            IntegralAlgorithm::Romberg => "romberg",
-            IntegralAlgorithm::Infinite => "infinite",
-        };
-        self.push_json_string(algorithm, &child_path(path, "algorithm"))?;
-        self.out.push('\n');
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_iteration_expr(
-        &mut self,
-        var: &str,
-        bounds: &IterationBounds,
-        body: &Expr,
-        product: bool,
-        field_indent: usize,
-        json_depth: usize,
-        ast_depth: usize,
-        path: &str,
-    ) -> Result<(), McrabError> {
-        validate_identifier(var, &child_path(path, "var"))?;
-        let kind = if product { "product" } else { "summation" };
-        self.push_indent(field_indent);
-        self.out.push_str("\"kind\": ");
-        self.push_json_string(kind, &child_path(path, "kind"))?;
-        self.out.push_str(",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"var\": ");
-        self.push_json_string(var, &child_path(path, "var"))?;
-        self.out.push_str(",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"bounds\": ");
-        self.write_iteration_bounds(
-            bounds,
-            field_indent,
-            json_depth + 1,
-            ast_depth + 1,
-            &child_path(path, "bounds"),
-        )?;
-        self.out.push_str(",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"body\": ");
-        self.write_expr(
-            body,
-            field_indent,
-            json_depth + 1,
-            ast_depth + 1,
-            &child_path(path, "body"),
-        )?;
-        self.out.push('\n');
-        Ok(())
-    }
-
-    fn write_gradient_expr(
-        &mut self,
-        vars: &[String],
-        body: &Expr,
-        field_indent: usize,
-        json_depth: usize,
-        ast_depth: usize,
-        path: &str,
-    ) -> Result<(), McrabError> {
-        if vars.is_empty() {
-            return Err(validation(
-                child_path(path, "vars"),
-                "gradient requires at least one variable",
-            ));
-        }
-        self.push_indent(field_indent);
-        self.out.push_str("\"kind\": \"gradient\",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"vars\": [");
-        for (index, name) in vars.iter().enumerate() {
-            if index > 0 {
-                self.out.push_str(", ");
-            }
-            validate_identifier(name, &index_path(&child_path(path, "vars"), index))?;
-            self.push_json_string(name, &index_path(&child_path(path, "vars"), index))?;
-        }
-        self.out.push_str("],\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"body\": ");
-        self.write_expr(
-            body,
-            field_indent,
-            json_depth + 1,
-            ast_depth + 1,
-            &child_path(path, "body"),
-        )?;
-        self.out.push('\n');
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_limit_expr(
-        &mut self,
-        var: &str,
-        target: &Expr,
-        direction: LimitDirection,
-        body: &Expr,
-        field_indent: usize,
-        json_depth: usize,
-        ast_depth: usize,
-        path: &str,
-    ) -> Result<(), McrabError> {
-        validate_identifier(var, &child_path(path, "var"))?;
-        self.push_indent(field_indent);
-        self.out.push_str("\"kind\": \"limit\",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"var\": ");
-        self.push_json_string(var, &child_path(path, "var"))?;
-        self.out.push_str(",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"target\": ");
-        self.write_expr(
-            target,
-            field_indent,
-            json_depth + 1,
-            ast_depth + 1,
-            &child_path(path, "target"),
-        )?;
-        self.out.push_str(",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"direction\": ");
-        let direction = match direction {
-            LimitDirection::TwoSided => "two_sided",
-            LimitDirection::Left => "left",
-            LimitDirection::Right => "right",
-        };
-        self.push_json_string(direction, &child_path(path, "direction"))?;
-        self.out.push_str(",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"body\": ");
-        self.write_expr(
-            body,
-            field_indent,
-            json_depth + 1,
-            ast_depth + 1,
-            &child_path(path, "body"),
-        )?;
-        self.out.push('\n');
-        Ok(())
-    }
-
-    fn write_program_expr(
-        &mut self,
-        steps: &[ProgramStep],
-        field_indent: usize,
-        json_depth: usize,
-        ast_depth: usize,
-        path: &str,
-    ) -> Result<(), McrabError> {
-        self.push_indent(field_indent);
-        self.out.push_str("\"kind\": \"program\",\n");
-        self.push_indent(field_indent);
-        self.out.push_str("\"steps\": ");
-        self.write_program_steps(
-            steps,
-            field_indent,
-            json_depth + 1,
-            ast_depth + 1,
-            &child_path(path, "steps"),
-        )?;
-        self.out.push('\n');
-        Ok(())
-    }
-
+    #[inline(never)]
     fn write_call_expr(
         &mut self,
         name: &str,
@@ -9303,352 +10098,55 @@ impl CanonicalWriter {
         Ok(())
     }
 
-    fn write_iteration_bounds(
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_binary_expr(
         &mut self,
-        bounds: &IterationBounds,
-        indent: usize,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
         path: &str,
     ) -> Result<(), McrabError> {
-        check_json_depth(json_depth, path)?;
-        self.out.push_str("{\n");
-        let field_indent = indent + 1;
-        match bounds {
-            IterationBounds::Bounds { lower, upper } => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"bounds\",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"lower\": ");
-                self.write_expr(
-                    lower,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "lower"),
-                )?;
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"upper\": ");
-                self.write_expr(
-                    upper,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "upper"),
-                )?;
-                self.out.push('\n');
-            }
-            IterationBounds::Range(expr) => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"range\",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"expr\": ");
-                self.write_expr(
-                    expr,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "expr"),
-                )?;
-                self.out.push('\n');
-            }
-        }
-        self.push_indent(indent);
-        self.out.push('}');
-        Ok(())
-    }
-
-    fn write_program_steps(
-        &mut self,
-        steps: &[ProgramStep],
-        indent: usize,
-        json_depth: usize,
-        ast_depth: usize,
-        path: &str,
-    ) -> Result<(), McrabError> {
-        check_json_depth(json_depth, path)?;
-        if steps.is_empty() {
-            self.out.push_str("[]");
-            return Ok(());
-        }
-        self.out.push_str("[\n");
-        for (index, step) in steps.iter().enumerate() {
-            if index > 0 {
-                self.out.push_str(",\n");
-            }
-            self.push_indent(indent + 1);
-            self.write_program_step(
-                step,
-                indent + 1,
-                json_depth + 2,
-                ast_depth + 1,
-                &index_path(path, index),
-            )?;
-        }
+        let op_name = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul => "mul",
+            BinOp::Div => "div",
+            BinOp::Pow => "pow",
+        };
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"binary\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"op\": ");
+        self.push_json_string(op_name, &child_path(path, "op"))?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"lhs\": ");
+        self.write_expr(
+            lhs,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "lhs"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"rhs\": ");
+        self.write_expr(
+            rhs,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "rhs"),
+        )?;
         self.out.push('\n');
-        self.push_indent(indent);
-        self.out.push(']');
         Ok(())
     }
 
-    fn write_program_step(
-        &mut self,
-        step: &ProgramStep,
-        indent: usize,
-        json_depth: usize,
-        ast_depth: usize,
-        path: &str,
-    ) -> Result<(), McrabError> {
-        if ast_depth > MAX_AST_DEPTH {
-            return Err(validation(
-                path,
-                format!("math AST nesting exceeds maximum depth {MAX_AST_DEPTH}"),
-            ));
-        }
-        check_json_depth(json_depth, path)?;
-        self.out.push_str("{\n");
-        let field_indent = indent + 1;
-        match step {
-            ProgramStep::LocalAssign { target, expr } => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"local_assign\",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"target\": ");
-                self.write_expr(
-                    target,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "target"),
-                )?;
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"expr\": ");
-                self.write_expr(
-                    expr,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "expr"),
-                )?;
-                self.out.push('\n');
-            }
-            ProgramStep::If {
-                condition,
-                then_body,
-                branches,
-                else_body,
-            } => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"if\",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"condition\": ");
-                self.write_expr(
-                    condition,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "condition"),
-                )?;
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"then_body\": ");
-                self.write_program_steps(
-                    then_body,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "then_body"),
-                )?;
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"branches\": ");
-                let branches_path = child_path(path, "branches");
-                if branches.is_empty() {
-                    self.out.push_str("[]");
-                } else {
-                    self.out.push_str("[\n");
-                    for (index, branch) in branches.iter().enumerate() {
-                        if index > 0 {
-                            self.out.push_str(",\n");
-                        }
-                        let branch_path = index_path(&branches_path, index);
-                        let branch_indent = field_indent + 1;
-                        self.push_indent(branch_indent);
-                        self.out.push_str("{\n");
-                        self.push_indent(branch_indent + 1);
-                        self.out.push_str("\"kind\": ");
-                        let kind = match branch.kind {
-                            ConditionalBranchKind::ElseIf => "else_if",
-                            ConditionalBranchKind::AlsoIf => "also_if",
-                        };
-                        self.push_json_string(kind, &child_path(&branch_path, "kind"))?;
-                        self.out.push_str(",\n");
-                        self.push_indent(branch_indent + 1);
-                        self.out.push_str("\"condition\": ");
-                        self.write_expr(
-                            &branch.condition,
-                            branch_indent + 1,
-                            json_depth + 2,
-                            ast_depth + 1,
-                            &child_path(&branch_path, "condition"),
-                        )?;
-                        self.out.push_str(",\n");
-                        self.push_indent(branch_indent + 1);
-                        self.out.push_str("\"body\": ");
-                        self.write_program_steps(
-                            &branch.body,
-                            branch_indent + 1,
-                            json_depth + 2,
-                            ast_depth + 1,
-                            &child_path(&branch_path, "body"),
-                        )?;
-                        self.out.push('\n');
-                        self.push_indent(branch_indent);
-                        self.out.push('}');
-                    }
-                    self.out.push('\n');
-                    self.push_indent(field_indent);
-                    self.out.push(']');
-                }
-                if let Some(else_body) = else_body {
-                    self.out.push_str(",\n");
-                    self.push_indent(field_indent);
-                    self.out.push_str("\"else_body\": ");
-                    self.write_program_steps(
-                        else_body,
-                        field_indent,
-                        json_depth + 1,
-                        ast_depth + 1,
-                        &child_path(path, "else_body"),
-                    )?;
-                }
-                self.out.push('\n');
-            }
-            ProgramStep::For {
-                var,
-                iterable,
-                body,
-            } => {
-                validate_identifier(var, &child_path(path, "var"))?;
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"for\",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"var\": ");
-                self.push_json_string(var, &child_path(path, "var"))?;
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"iterable\": ");
-                self.write_expr(
-                    iterable,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "iterable"),
-                )?;
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"body\": ");
-                self.write_program_steps(
-                    body,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "body"),
-                )?;
-                self.out.push('\n');
-            }
-            ProgramStep::While { condition, body } => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"while\",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"condition\": ");
-                self.write_expr(
-                    condition,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "condition"),
-                )?;
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"body\": ");
-                self.write_program_steps(
-                    body,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "body"),
-                )?;
-                self.out.push('\n');
-            }
-            ProgramStep::Try { body, on_error } => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"try\",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"body\": ");
-                self.write_program_steps(
-                    body,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "body"),
-                )?;
-                self.out.push_str(",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"on_error\": ");
-                self.write_program_steps(
-                    on_error,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "on_error"),
-                )?;
-                self.out.push('\n');
-            }
-            ProgramStep::Break => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"break\"\n");
-            }
-            ProgramStep::Continue => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"continue\"\n");
-            }
-            ProgramStep::Return(expr) => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"return\",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"expr\": ");
-                self.write_expr(
-                    expr,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "expr"),
-                )?;
-                self.out.push('\n');
-            }
-            ProgramStep::Expr(expr) => {
-                self.push_indent(field_indent);
-                self.out.push_str("\"kind\": \"expr\",\n");
-                self.push_indent(field_indent);
-                self.out.push_str("\"expr\": ");
-                self.write_expr(
-                    expr,
-                    field_indent,
-                    json_depth + 1,
-                    ast_depth + 1,
-                    &child_path(path, "expr"),
-                )?;
-                self.out.push('\n');
-            }
-        }
-        self.push_indent(indent);
-        self.out.push('}');
-        Ok(())
-    }
-
+    #[inline(never)]
     fn write_expr_list(
         &mut self,
         items: &[Expr],

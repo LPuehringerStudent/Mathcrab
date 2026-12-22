@@ -388,8 +388,8 @@ fn worksheet_settings_control_precision_clamping_and_unit_visibility() {
         RegionKind::Math(parse("5 m")),
     );
 
-    // Precision 0 clamps to 1 significant digit; show_units = false omits unit.
-    ws.settings.precision = 0;
+    // ResultFormat precision 0 shows no decimal places; show_units = false omits unit.
+    ws.result_format.precision = 0;
     ws.settings.show_units = false;
     let low = evaluate_worksheet(&ws);
     let RegionDisplayKind::Math {
@@ -406,11 +406,11 @@ fn worksheet_settings_control_precision_clamping_and_unit_visibility() {
     else {
         panic!("expected quantity outcome");
     };
-    assert_eq!(num_low, "0.3");
+    assert_eq!(num_low, "0");
     assert_eq!(qty_no_unit, "5");
 
-    // Precision above 15 clamps to 15; show_units = true includes unit.
-    ws.settings.precision = 25;
+    // Precision above 15 clamps to 15 decimal places; show_units = true includes unit.
+    ws.result_format.precision = 25;
     ws.settings.show_units = true;
     let high = evaluate_worksheet(&ws);
     let RegionDisplayKind::Math {
