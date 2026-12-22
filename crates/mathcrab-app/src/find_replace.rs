@@ -908,6 +908,7 @@ mod tests {
         let mut state = FindReplaceState::new();
         state.set_query("alpha", "", FindOptions::default(), &ws, Some(&editor));
         assert_eq!(state.match_count(), 5);
+        assert_eq!(state.current, None);
         assert_eq!(state.find_next(&ws, Some(&editor)), Some(0));
         assert_eq!(state.find_next(&ws, Some(&editor)), Some(1));
         assert_eq!(state.find_previous(&ws, Some(&editor)), Some(0));
