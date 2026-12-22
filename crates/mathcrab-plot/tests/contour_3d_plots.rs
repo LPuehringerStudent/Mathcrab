@@ -4,9 +4,9 @@ use mathcrab_core::{Environment, Matrix, Number, Value};
 use mathcrab_parser::parse_statement;
 use mathcrab_plot::{
     AxisSpec, Camera3D, ColorMap, ContourGrid, ContourLevels, ContourNode, ContourSpec, Plot,
-    Plot3DSpec, PlotDrawOp, PlotKind, PlotLayoutOptions, PlotLimits, Point3, Projection,
+    Plot3DSpec, PlotDrawOp, PlotKind, PlotLayoutOptions, PlotLimits, Point3, Projection, Rect,
     Trace3DGeometry, Trace3DKind, TraceSpec, evaluate_plot, evaluate_plot_with_env,
-    extract_filled_bands, extract_isolines, layout_plot,
+    extract_filled_bands, extract_isolines, layout_plot, measure_text,
 };
 
 fn env_with(sources: &[&str]) -> Environment {
@@ -339,6 +339,98 @@ fn plot3d_surface_scene_has_shaded_polygons_axes_and_colorbar() {
             .iter()
             .any(|op| matches!(op, PlotDrawOp::Line { .. }))
     );
+}
+
+#[test]
+fn plot3d_zoom_clips_surface_to_canvas_and_avoids_label_collisions() {
+    let mut plot = Plot::plot3d()
+        .with_title("Zoomed 3D")
+        .with_x_axis(AxisSpec::new().with_range(-6.0, 6.0).with_label("x"))
+        .with_y_axis(AxisSpec::new().with_range(-6.0, 6.0).with_label("y"));
+    plot.traces.push(TraceSpec::data("sin(sqrt(x^2 + y^2))"));
+    plot.plot3d = Some(Plot3DSpec {
+        grid_resolution: 21,
+        zoom: 4.5,
+        ..Plot3DSpec::default()
+    });
+    let evaluated = evaluate_plot_with_env(&plot, &Environment::new(), &PlotLimits::default())
+        .expect("zoomed 3D evaluates");
+    let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).expect("3D layout");
+    let area = scene.plot_area;
+    let mut polygon_count = 0usize;
+    for op in &scene.ops {
+        match op {
+            PlotDrawOp::Polygon { points, .. } => {
+                polygon_count += 1;
+                assert!(
+                    points.iter().all(|point| area.contains(*point)),
+                    "clipped 3D polygon point escaped plot canvas: {points:?} outside {area:?}"
+                );
+            }
+            PlotDrawOp::Polyline { points, .. } => {
+                assert!(
+                    points.iter().all(|point| area.contains(*point)),
+                    "clipped 3D polyline escaped plot canvas"
+                );
+            }
+            PlotDrawOp::Point { center, .. } => {
+                assert!(
+                    area.contains(*center),
+                    "3D point escaped plot canvas: {center:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(polygon_count > 100, "zoomed surface still emits polygons");
+
+    let measure_label = |position: mathcrab_plot::Point,
+                         text: &str,
+                         font_size: f64,
+                         anchor: mathcrab_plot::TextAnchor|
+     -> Rect {
+        let metrics = measure_text(text, font_size);
+        let left = match anchor {
+            mathcrab_plot::TextAnchor::Start => position.x,
+            mathcrab_plot::TextAnchor::Middle => position.x - metrics.width * 0.5,
+            mathcrab_plot::TextAnchor::End => position.x - metrics.width,
+        };
+        Rect::new(
+            left,
+            position.y - metrics.ascent,
+            metrics.width,
+            metrics.height,
+        )
+    };
+    let labels: Vec<(&str, Rect)> = scene
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            PlotDrawOp::Text {
+                position,
+                text,
+                font_size,
+                anchor,
+                ..
+            } => Some((
+                text.as_str(),
+                measure_label(*position, text, *font_size, *anchor),
+            )),
+            _ => None,
+        })
+        .collect();
+    for (index, (text_a, rect_a)) in labels.iter().enumerate() {
+        for (text_b, rect_b) in labels.iter().skip(index + 1) {
+            let overlap = rect_a.x < rect_b.right()
+                && rect_b.x < rect_a.right()
+                && rect_a.y < rect_b.bottom()
+                && rect_b.y < rect_a.bottom();
+            assert!(
+                !overlap,
+                "3D labels {text_a:?} and {text_b:?} overlap: {rect_a:?} vs {rect_b:?}"
+            );
+        }
+    }
 }
 
 #[test]
