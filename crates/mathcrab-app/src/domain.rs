@@ -767,15 +767,33 @@ fn effective_statement(region: &Region, editor: Option<&EditorSession>) -> Optio
 
 /// Build normalized engine specs from a worksheet in evaluation order.
 ///
+/// When an [`EditorSession`] is supplied, its live linear sources and parse
+/// states take precedence over the persisted worksheet AST. Parse-invalid
+/// sources retain the session's last valid statement as effective AST while
+/// marking the spec stale; empty math sources produce no statement.
+///
 /// Includes nested math/text regions of collapsible areas (even when
-/// collapsed), input tables as vector definitions, and skips disabled
-/// regions/subtrees and solve-block children (evaluated separately by
-/// [`crate::solve_block_ui`]).
+/// collapsed), input tables as vector definitions, and each inline
+/// [`RegionKind::RichText`] embedded math statement with its stable embedded id
+/// at its exact paragraph/inline position. Skips disabled regions/subtrees and
+/// solve-block children (evaluated separately by [`crate::solve_block_ui`]).
 pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Vec<RegionSpec> {
     let disabled = disabled_region_ids(worksheet);
     let solve_children = solve_block_child_ids(worksheet);
+    let evaluation_order = worksheet.evaluation_order();
+    let mut max_id = 0u64;
+    for region in &evaluation_order {
+        max_id = max_id.max(region.id);
+        if let RegionKind::RichText(document) = &region.kind {
+            for embedded in document.embedded_math() {
+                max_id = max_id.max(embedded.id);
+            }
+        }
+    }
+    let mut next_synthetic = max_id.saturating_add(1);
+    let mut used_ids = BTreeSet::new();
     let mut specs = Vec::with_capacity(worksheet.regions().len());
-    for region in worksheet.evaluation_order() {
+    for region in evaluation_order {
         if disabled.contains(&region.id) || solve_children.contains(&region.id) {
             continue;
         }
@@ -799,6 +817,7 @@ pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Ve
                 } else {
                     RegionSpec::math(region.id, to_text(statement), statement.clone())
                 };
+                used_ids.insert(region.id);
                 specs.push(spec);
             }
             RegionKind::Text(text) => {
@@ -806,9 +825,31 @@ pub fn region_specs(worksheet: &Worksheet, editor: Option<&EditorSession>) -> Ve
                     .and_then(|editor| editor.region_text_source(region.id))
                     .unwrap_or(text)
                     .to_string();
+                used_ids.insert(region.id);
                 specs.push(RegionSpec::text(region.id, source));
             }
+            RegionKind::RichText(document) => {
+                let text_id = if used_ids.insert(region.id) {
+                    region.id
+                } else {
+                    unique_spec_id(&mut used_ids, &mut next_synthetic)
+                };
+                specs.push(RegionSpec::text(text_id, document.plain_text()));
+                for embedded in document.embedded_math() {
+                    let embedded_id = if used_ids.insert(embedded.id) {
+                        embedded.id
+                    } else {
+                        unique_spec_id(&mut used_ids, &mut next_synthetic)
+                    };
+                    specs.push(RegionSpec::embedded_math(
+                        embedded_id,
+                        to_text(embedded.statement),
+                        embedded.statement.clone(),
+                    ));
+                }
+            }
             RegionKind::Table(table) => {
+                used_ids.insert(region.id);
                 specs.push(RegionSpec::table(
                     region.id,
                     format!("{table:?}"),
@@ -881,6 +922,11 @@ fn evaluate_solve_blocks(
             RegionKind::Table(table) => {
                 for statement in table_column_statements(table) {
                     let _ = env.exec(&statement);
+                }
+            }
+            RegionKind::RichText(document) => {
+                for embedded in document.embedded_math() {
+                    let _ = env.exec(embedded.statement);
                 }
             }
             RegionKind::SolveBlock(block) => {
@@ -1133,6 +1179,17 @@ pub fn build_worksheet_displays(
         display_units,
         Margins::uniform(DEFAULT_MARGIN_PT),
     )
+}
+
+fn unique_spec_id(used_ids: &mut BTreeSet<u64>, next_synthetic: &mut u64) -> u64 {
+    let mut candidate = *next_synthetic;
+    loop {
+        if used_ids.insert(candidate) {
+            *next_synthetic = candidate.checked_add(1).unwrap_or(1);
+            return candidate;
+        }
+        candidate = candidate.checked_add(1).unwrap_or(1);
+    }
 }
 
 /// Evaluate all regions of a worksheet in reading order and build display data.
