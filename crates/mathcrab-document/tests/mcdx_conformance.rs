@@ -798,15 +798,7 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
     );
 
     // Unsupported operators in <apply>
-    let operators = [
-        "sin",
-        "cos",
-        "tan",
-        "ln",
-        "log",
-        "exp",
-        "nthRoot",
-    ];
+    let operators = ["sin", "cos", "tan", "ln", "log", "exp", "nthRoot"];
     for op in operators {
         let xml = worksheet_xml(&format!(
             "<region><math><ml:apply><ml:{op}/><ml:real>1</ml:real></ml:apply></math></region>"
@@ -880,11 +872,31 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         RegionKind::Math(Statement::Evaluate(Expr::Number(1.0)))
     );
     assert_eq!(report.warnings.len(), 4);
-    assert!(report.warnings.iter().any(|warning| warning.element == "excelComponent"
-        && warning.region_id.as_deref() == Some("99")));
-    assert!(report.warnings.iter().any(|warning| warning.element == "chartComponent"));
-    assert!(report.warnings.iter().any(|warning| warning.element == "oleObject"));
-    assert!(report.warnings.iter().any(|warning| warning.element == "ComboBoxControl"));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.element == "excelComponent"
+                && warning.region_id.as_deref() == Some("99"))
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.element == "chartComponent")
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.element == "oleObject")
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.element == "ComboBoxControl")
+    );
 }
 
 // ---------------------------------------------------------------------------

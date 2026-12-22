@@ -13,12 +13,13 @@ use std::fmt;
 use std::ops::Range;
 
 use mathcrab_core::Statement;
-use mathcrab_document::{RegionKind, Worksheet};
+use mathcrab_document::{RegionKind, RichTextDocument, Worksheet};
 use mathcrab_parser::parse_statement;
 use mathcrab_render::to_text;
 
 use crate::editor::{EditBuffer, Selection, Template};
 use crate::history::{EditHistory, EditKind, EditTransaction};
+use crate::rich_text_editor::RichTextEditor;
 
 /// A parser diagnostic converted to character and byte source positions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,13 +139,21 @@ fn diagnostic_span(source: &str, char_pos: usize) -> Range<usize> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegionEditKind {
+    Math,
+    Text,
+    RichText,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct RegionEdit {
     buffer: EditBuffer,
     parsed: ParseState,
     last_valid_statement: Option<Statement>,
     last_valid_source: String,
-    is_text: bool,
+    kind: RegionEditKind,
+    rich: Option<RichTextEditor>,
 }
 
 impl RegionEdit {
@@ -160,7 +169,8 @@ impl RegionEdit {
             parsed,
             last_valid_statement,
             last_valid_source,
-            is_text: false,
+            kind: RegionEditKind::Math,
+            rich: None,
         }
     }
 
@@ -170,7 +180,19 @@ impl RegionEdit {
             parsed: ParseState::Empty,
             last_valid_statement: None,
             last_valid_source: String::new(),
-            is_text: true,
+            kind: RegionEditKind::Text,
+            rich: None,
+        }
+    }
+
+    fn from_rich(document: &RichTextDocument) -> Self {
+        Self {
+            buffer: EditBuffer::from_source(""),
+            parsed: ParseState::Empty,
+            last_valid_statement: None,
+            last_valid_source: String::new(),
+            kind: RegionEditKind::RichText,
+            rich: Some(RichTextEditor::new(document.clone())),
         }
     }
 
@@ -180,14 +202,27 @@ impl RegionEdit {
             parsed: ParseState::Empty,
             last_valid_statement: None,
             last_valid_source: String::new(),
-            is_text: false,
+            kind: RegionEditKind::Math,
+            rich: None,
         }
+    }
+
+    fn is_math(&self) -> bool {
+        self.kind == RegionEditKind::Math
+    }
+
+    fn is_text(&self) -> bool {
+        self.kind == RegionEditKind::Text
+    }
+
+    fn is_rich_text(&self) -> bool {
+        self.kind == RegionEditKind::RichText
     }
 }
 
 /// Opaque snapshot of all tracked region sources, parse states, selections
 /// and the active region used by app-level structural undo transactions.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EditorContentSnapshot {
     regions: BTreeMap<u64, RegionEdit>,
     active: Option<u64>,
@@ -199,7 +234,13 @@ impl EditorContentSnapshot {
         let sources: usize = self
             .regions
             .values()
-            .map(|region| region.buffer.text().len())
+            .map(|region| {
+                region.buffer.text().len()
+                    + region
+                        .rich
+                        .as_ref()
+                        .map_or(0, |editor| editor.document().plain_text().len())
+            })
             .sum();
         sources.saturating_add(self.regions.len().saturating_mul(96))
     }
@@ -232,22 +273,31 @@ impl EditorSession {
     /// their exact plain text. Each buffer starts with its caret at the end of
     /// the source.
     pub fn from_worksheet(worksheet: &Worksheet) -> Self {
-        let mut session = Self::default();
-        for region in worksheet.regions() {
-            match &region.kind {
-                RegionKind::Math(statement) => {
-                    session
-                        .regions
-                        .insert(region.id, RegionEdit::from_statement(statement));
+        fn register(session: &mut EditorSession, regions: &[mathcrab_document::Region]) {
+            for region in regions {
+                match &region.kind {
+                    RegionKind::Math(statement) => {
+                        session
+                            .regions
+                            .insert(region.id, RegionEdit::from_statement(statement));
+                    }
+                    RegionKind::Text(text) => {
+                        session
+                            .regions
+                            .insert(region.id, RegionEdit::from_text(text));
+                    }
+                    RegionKind::RichText(document) => {
+                        session
+                            .regions
+                            .insert(region.id, RegionEdit::from_rich(document));
+                    }
+                    RegionKind::Area(area) => register(session, &area.children),
+                    _ => {}
                 }
-                RegionKind::Text(text) => {
-                    session
-                        .regions
-                        .insert(region.id, RegionEdit::from_text(text));
-                }
-                _ => {}
             }
         }
+        let mut session = Self::default();
+        register(&mut session, worksheet.regions());
         session
     }
 
@@ -320,7 +370,7 @@ impl EditorSession {
     pub fn region_text_source(&self, region_id: u64) -> Option<&str> {
         self.regions
             .get(&region_id)
-            .filter(|region| region.is_text)
+            .filter(|region| region.is_text())
             .map(|region| region.buffer.text())
     }
 
@@ -328,14 +378,63 @@ impl EditorSession {
     pub fn region_is_text(&self, region_id: u64) -> bool {
         self.regions
             .get(&region_id)
-            .is_some_and(|region| region.is_text)
+            .is_some_and(RegionEdit::is_text)
     }
 
-    /// Parse state of a tracked math region (`None` for text regions).
+    /// Whether a tracked region is a rich text region.
+    pub fn region_is_rich_text(&self, region_id: u64) -> bool {
+        self.regions
+            .get(&region_id)
+            .is_some_and(RegionEdit::is_rich_text)
+    }
+
+    /// Whether a tracked region is a math region.
+    pub fn region_is_math(&self, region_id: u64) -> bool {
+        self.regions
+            .get(&region_id)
+            .is_some_and(RegionEdit::is_math)
+    }
+
+    /// Live rich text document for a tracked rich text region.
+    pub fn region_rich_text_document(&self, region_id: u64) -> Option<&RichTextDocument> {
+        self.regions
+            .get(&region_id)
+            .filter(|region| region.is_rich_text())
+            .and_then(|region| region.rich.as_ref())
+            .map(RichTextEditor::document)
+    }
+
+    /// Live rich text editor for a tracked rich text region.
+    pub fn region_rich_text_editor(&self, region_id: u64) -> Option<&RichTextEditor> {
+        self.regions
+            .get(&region_id)
+            .and_then(|region| region.rich.as_ref())
+    }
+
+    /// Mutable live rich text editor for a tracked rich text region.
+    pub fn region_rich_text_editor_mut(&mut self, region_id: u64) -> Option<&mut RichTextEditor> {
+        self.regions
+            .get_mut(&region_id)
+            .and_then(|region| region.rich.as_mut())
+    }
+
+    /// Mutable live rich text editor for the active region.
+    pub fn active_rich_text_editor(&self) -> Option<&RichTextEditor> {
+        let id = self.active?;
+        self.region_rich_text_editor(id)
+    }
+
+    /// Mutable live rich text editor for the active region.
+    pub fn active_rich_text_editor_mut(&mut self) -> Option<&mut RichTextEditor> {
+        let id = self.active?;
+        self.region_rich_text_editor_mut(id)
+    }
+
+    /// Parse state of a tracked math region (`None` for text/rich regions).
     pub fn region_parse_state(&self, region_id: u64) -> Option<&ParseState> {
         self.regions
             .get(&region_id)
-            .filter(|region| !region.is_text)
+            .filter(|region| region.is_math())
             .map(|region| &region.parsed)
     }
 
@@ -343,7 +442,7 @@ impl EditorSession {
     pub fn region_last_valid_statement(&self, region_id: u64) -> Option<&Statement> {
         self.regions
             .get(&region_id)
-            .filter(|region| !region.is_text)
+            .filter(|region| region.is_math())
             .and_then(|region| region.last_valid_statement.as_ref())
     }
 
@@ -351,7 +450,7 @@ impl EditorSession {
     pub fn region_last_valid_source(&self, region_id: u64) -> Option<&str> {
         self.regions
             .get(&region_id)
-            .filter(|region| !region.is_text)
+            .filter(|region| region.is_math())
             .map(|region| region.last_valid_source.as_str())
     }
 
@@ -367,11 +466,7 @@ impl EditorSession {
     /// Returns `false` when the region does not exist or is a text region.
     /// Opening breaks typing coalescing and clears any active preedit.
     pub fn open_region(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
-        let Some(region) = worksheet
-            .regions()
-            .iter()
-            .find(|region| region.id == region_id)
-        else {
+        let Some(region) = crate::document_regions::find_region(worksheet, region_id) else {
             return false;
         };
         let RegionKind::Math(statement) = &region.kind else {
@@ -394,11 +489,7 @@ impl EditorSession {
     /// Returns `false` when the region does not exist or is a math region.
     /// Opening breaks typing coalescing and clears any active preedit.
     pub fn open_text_region(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
-        let Some(region) = worksheet
-            .regions()
-            .iter()
-            .find(|region| region.id == region_id)
-        else {
+        let Some(region) = crate::document_regions::find_region(worksheet, region_id) else {
             return false;
         };
         let RegionKind::Text(text) = &region.kind else {
@@ -407,6 +498,28 @@ impl EditorSession {
         self.regions
             .entry(region_id)
             .or_insert_with(|| RegionEdit::from_text(text));
+        if self.active != Some(region_id) {
+            self.active = Some(region_id);
+            self.ime_preedit.clear();
+            self.history.break_coalescing();
+            self.push_event(SourceEvent::RegionOpened { region_id });
+        }
+        true
+    }
+
+    /// Enter edit mode for a rich text region in `worksheet`.
+    ///
+    /// Returns `false` when the region does not exist or is not rich text.
+    pub fn open_rich_text_region(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
+        let Some(region) = crate::document_regions::find_region(worksheet, region_id) else {
+            return false;
+        };
+        let RegionKind::RichText(document) = &region.kind else {
+            return false;
+        };
+        self.regions
+            .entry(region_id)
+            .or_insert_with(|| RegionEdit::from_rich(document));
         if self.active != Some(region_id) {
             self.active = Some(region_id);
             self.ime_preedit.clear();
@@ -511,15 +624,17 @@ impl EditorSession {
         self.regions.insert(region_id, RegionEdit::from_text(text));
     }
 
+    /// Insert a rich text editor entry for a freshly created rich text region.
+    pub fn register_rich_text_region(&mut self, region_id: u64, document: &RichTextDocument) {
+        self.regions
+            .insert(region_id, RegionEdit::from_rich(document));
+    }
+
     /// Ensure a region exists in the session, deriving its source from the
     /// worksheet when it is not already tracked (for example after redo of a
     /// structural creation).
     pub fn ensure_region_from_worksheet(&mut self, worksheet: &Worksheet, region_id: u64) -> bool {
-        let Some(region) = worksheet
-            .regions()
-            .iter()
-            .find(|region| region.id == region_id)
-        else {
+        let Some(region) = crate::document_regions::find_region(worksheet, region_id) else {
             return false;
         };
         if self.regions.contains_key(&region_id) {
@@ -528,10 +643,65 @@ impl EditorSession {
         let edit = match &region.kind {
             RegionKind::Math(statement) => RegionEdit::from_statement(statement),
             RegionKind::Text(text) => RegionEdit::from_text(text),
+            RegionKind::RichText(document) => RegionEdit::from_rich(document),
             _ => return false,
         };
         self.regions.insert(region_id, edit);
         self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    /// Mark a rich text region as edited after live editor mutations.
+    ///
+    /// Increments the revision, marks the session dirty and queues a
+    /// [`SourceEvent::SourceEdited`] event so views and the evaluator refresh.
+    pub fn touch_rich_text_region(&mut self, region_id: u64) -> bool {
+        if !self.region_is_rich_text(region_id) {
+            return false;
+        }
+        self.revision = self.revision.saturating_add(1);
+        self.dirty = true;
+        self.history.break_coalescing();
+        let revision = self.revision;
+        self.push_event(SourceEvent::SourceEdited {
+            region_id,
+            revision,
+        });
+        true
+    }
+
+    /// Replace the entire live source of a math or plain text region without
+    /// recording a session history journal entry.
+    ///
+    /// Used by worksheet Find & Replace, whose undo transaction is recorded in
+    /// the app-level unified history. Rich text regions are edited through
+    /// their [`RichTextEditor`] instead.
+    pub fn replace_region_source_for_find(&mut self, region_id: u64, source: &str) -> bool {
+        let parsed = parse_source(source);
+        let Some(region) = self.regions.get_mut(&region_id) else {
+            return false;
+        };
+        if region.is_rich_text() || region.buffer.text() == source {
+            return false;
+        }
+        region
+            .buffer
+            .restore(source, Selection::caret(source.len()));
+        if region.is_math() {
+            if let ParseState::Valid(statement) = &parsed {
+                region.last_valid_statement = Some(statement.clone());
+                region.last_valid_source = source.to_string();
+            }
+            region.parsed = parsed;
+        }
+        self.revision = self.revision.saturating_add(1);
+        self.dirty = true;
+        let revision = self.revision;
+        self.history.break_coalescing();
+        self.push_event(SourceEvent::SourceEdited {
+            region_id,
+            revision,
+        });
         true
     }
 
@@ -741,7 +911,7 @@ impl EditorSession {
             let Some(region) = self.regions.get(&region_id) else {
                 return false;
             };
-            (parse_source(source), region.is_text)
+            (parse_source(source), !region.is_math())
         };
         let Some(region) = self.regions.get_mut(&region_id) else {
             return false;
@@ -860,7 +1030,7 @@ impl EditorSession {
             }
             let after_source = region.buffer.text().to_string();
             let after_selection = region.buffer.selection();
-            let parsed = if region.is_text || after_source == before_source {
+            let parsed = if !region.is_math() || after_source == before_source {
                 None
             } else {
                 Some(parse_source(&after_source))
@@ -933,7 +1103,7 @@ impl EditorSession {
     ) -> Option<u64> {
         let (parsed, is_text) = {
             let region = self.regions.get(&region_id)?;
-            (parse_source(source), region.is_text)
+            (parse_source(source), !region.is_math())
         };
         let region = self.regions.get_mut(&region_id)?;
         region.buffer.restore(source, selection);
@@ -974,29 +1144,48 @@ impl EditorSession {
 /// - Text regions are written verbatim as UTF-8 plain text; text styles and
 ///   inline math are not part of the v0 schema.
 pub fn materialize_worksheet_for_save(worksheet: &Worksheet, editor: &EditorSession) -> Worksheet {
-    let mut materialized = worksheet.clone();
-    for region in worksheet.regions() {
-        match &region.kind {
-            RegionKind::Math(_) => {
-                let replacement = match editor.region_parse_state(region.id) {
-                    Some(ParseState::Valid(statement)) => Some(statement.clone()),
+    fn replace_region(region: &mut mathcrab_document::Region, editor: &EditorSession) {
+        let region_id = region.id;
+        match &mut region.kind {
+            RegionKind::Math(statement) => {
+                let replacement = match editor.region_parse_state(region_id) {
+                    Some(ParseState::Valid(parsed)) => Some(parsed.clone()),
                     Some(ParseState::Invalid(_)) => {
-                        editor.region_last_valid_statement(region.id).cloned()
+                        editor.region_last_valid_statement(region_id).cloned()
                     }
                     Some(ParseState::Empty) | None => None,
                 };
-                if let Some(statement) = replacement {
-                    materialized.replace_region_kind(region.id, RegionKind::Math(statement));
+                if let Some(parsed) = replacement {
+                    *statement = parsed;
                 }
             }
-            RegionKind::Text(_) => {
-                if editor.region_is_text(region.id)
-                    && let Some(text) = editor.region_text_source(region.id)
+            RegionKind::Text(text) => {
+                if editor.region_is_text(region_id)
+                    && let Some(source) = editor.region_text_source(region_id)
                 {
-                    materialized.replace_region_kind(region.id, RegionKind::Text(text.to_string()));
+                    *text = source.to_string();
+                }
+            }
+            RegionKind::Area(area) => {
+                for child in &mut area.children {
+                    replace_region(child, editor);
+                }
+            }
+            RegionKind::RichText(document) => {
+                if editor.region_is_rich_text(region_id)
+                    && let Some(live) = editor.region_rich_text_document(region_id)
+                {
+                    *document = live.clone();
                 }
             }
             _ => {}
+        }
+    }
+    let mut materialized = worksheet.clone();
+    let top_level_ids: Vec<u64> = worksheet.regions().iter().map(|region| region.id).collect();
+    for id in top_level_ids {
+        if let Some(region) = materialized.region_mut(id) {
+            replace_region(region, editor);
         }
     }
     materialized

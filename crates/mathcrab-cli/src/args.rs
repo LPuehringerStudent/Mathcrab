@@ -541,11 +541,7 @@ mod tests {
         );
         assert_eq!(
             parse_args(&args(&[
-                "convert",
-                "--format",
-                "html",
-                "in.mcdx",
-                "out.htm"
+                "convert", "--format", "html", "in.mcdx", "out.htm"
             ])),
             Ok(Command::Convert {
                 input: PathBuf::from("in.mcdx"),

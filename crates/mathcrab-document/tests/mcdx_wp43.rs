@@ -5,18 +5,15 @@
 use std::io::{Cursor, Write};
 
 use mathcrab_core::{
-    BinOp, CompareOp, ConditionalBranchKind, Environment, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, Number, ProgramStep, Statement, SymbolicKeyword,
-    Value,
+    BinOp, CompareOp, ConditionalBranchKind, Environment, Expr, IntegralAlgorithm, IterationBounds,
+    LimitDirection, LogicalOp, Number, ProgramStep, Statement, SymbolicKeyword, Value,
 };
-use mathcrab_document::mcdx::{
-    McdxWarningKind, read_mcdx_bytes, read_mcdx_bytes_with_report,
-};
+use mathcrab_document::mcdx::{McdxWarningKind, read_mcdx_bytes, read_mcdx_bytes_with_report};
 use mathcrab_document::mcrab::{from_mcrab_str, to_mcrab_string};
 use mathcrab_document::{
     ComplexDisplay, GridSize, HeaderFooterField, HeaderFooterItem, ImageFormat, ImageSource,
-    InlineNode, ListKind, NumberStyle, Radix, RegionKind,
-    SolveBlockRole, TextAlignment, TextScript, UnitSystem,
+    InlineNode, ListKind, NumberStyle, Radix, RegionKind, SolveBlockRole, TextAlignment,
+    TextScript, UnitSystem,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -100,7 +97,7 @@ fn eval_expr(statement: Statement) -> Value {
     match statement {
         Statement::Define { name, expr } => {
             env.exec(&Statement::Define { name, expr }).unwrap();
-            return Value::Undefined;
+            Value::Undefined
         }
         other => env.exec(&other).unwrap(),
     }
@@ -578,6 +575,20 @@ const FULL_WORKSHEET_REGIONS: &str = r##"
 <region region-id="49" top="1980" left="0">
   <math><ml:apply><ml:plus/><ml:ComboBoxControl rows="1" cols="1"/><ml:real>2</ml:real></ml:apply></math>
 </region>
+<region region-id="50" top="2020" left="40" width="300" height="260">
+  <plot>
+    <plot3D equal-scale="false">
+      <traces><trace3D><traceStyle color="#FF1F77B4" line-style="Solid" line-weight="1" symbol="none">surface</traceStyle><traceLabel>xy</traceLabel></trace3D></traces>
+      <axes>
+        <xAxis rank="1"><axisLine position="origin"/><axisGrid><gridFrequency>2</gridFrequency><gridLabels display="true"/><gridLines display="false"/><tickMarks display="true"/></axisGrid><xyDomain scale-type="linear" auto-scale="true"><startValue><ml:placeholder/></startValue><endValue><ml:placeholder/></endValue></xyDomain></xAxis>
+        <yAxis rank="1"><axisLine position="origin"/><axisGrid><gridFrequency>2</gridFrequency><gridLabels display="true"/><gridLines display="false"/><tickMarks display="true"/></axisGrid><xyDomain scale-type="linear" auto-scale="true"><startValue><ml:placeholder/></startValue><endValue><ml:placeholder/></endValue></xyDomain></yAxis>
+        <zAxis rank="1"><axisLine position="origin"/><axisGrid><gridFrequency>2</gridFrequency><gridLabels display="true"/><gridLines display="false"/><tickMarks display="true"/></axisGrid><zDomain scale-type="linear" auto-scale="true"><startValue><ml:placeholder/></startValue><endValue><ml:placeholder/></endValue></zDomain></zAxis>
+      </axes>
+      <plotEquations><plotEquation><math><ml:apply><ml:mult/><ml:id>x</ml:id><ml:id>y</ml:id></ml:apply></math></plotEquation></plotEquations>
+      <CameraType>Orthographic</CameraType>
+    </plot3D>
+  </plot>
+</region>
 "##;
 
 fn full_fixture() -> Vec<u8> {
@@ -646,22 +657,26 @@ fn full_fixture() -> Vec<u8> {
     build_zip(&[
         (
             "[Content_Types].xml",
-            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#.to_vec(),
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#
+                .to_vec(),
         ),
         ("mathcad/worksheet.xml", worksheet.into_bytes()),
         ("mathcad/header.xml", header.as_bytes().to_vec()),
         ("mathcad/footer.xml", footer.as_bytes().to_vec()),
-        ("mathcad/settings/calculation.xml", calculation.as_bytes().to_vec()),
-        ("mathcad/settings/presentation.xml", presentation.as_bytes().to_vec()),
-        ("mathcad/_rels/worksheet.xml.rels", worksheet_rels.into_bytes()),
         (
-            "mathcad/media/image1.png",
-            decode_base64(PNG_1X1_B64),
+            "mathcad/settings/calculation.xml",
+            calculation.as_bytes().to_vec(),
         ),
         (
-            "mathcad/xaml/FlowDocument36.XamlPackage",
-            package,
+            "mathcad/settings/presentation.xml",
+            presentation.as_bytes().to_vec(),
         ),
+        (
+            "mathcad/_rels/worksheet.xml.rels",
+            worksheet_rels.into_bytes(),
+        ),
+        ("mathcad/media/image1.png", decode_base64(PNG_1X1_B64)),
+        ("mathcad/xaml/FlowDocument36.XamlPackage", package),
     ])
 }
 
@@ -676,15 +691,25 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
             && warning.kind == McdxWarningKind::UnsupportedControl
             && warning.region_id.as_deref() == Some("46")
     }));
-    assert!(warnings.iter().any(|warning| warning.element == "chartComponent"));
-    assert!(warnings.iter().any(|warning| warning.element == "oleObject"));
-    assert!(warnings
-        .iter()
-        .any(|warning| warning.element == "ComboBoxControl"));
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.element == "chartComponent")
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.element == "oleObject")
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.element == "ComboBoxControl")
+    );
 
     let ws = &report.worksheet;
-    // 49 top-level regions minus 4 skipped controls.
-    assert_eq!(ws.regions().len(), 45, "regions: {:?}", ws.regions().len());
+    // 50 top-level regions minus 4 skipped controls.
+    assert_eq!(ws.regions().len(), 46, "regions: {:?}", ws.regions().len());
 
     // Settings from calculation.xml.
     assert_eq!(ws.calculation.origin, 1);
@@ -696,7 +721,10 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert!(ws.calculation.exact_boolean);
     assert!(ws.calculation.units_in_symbolics);
     assert!(ws.calculation.constants_in_symbolics);
-    assert_eq!(ws.calculation.zero_over_zero, mathcrab_document::ZeroOverZeroPolicy::Zero);
+    assert_eq!(
+        ws.calculation.zero_over_zero,
+        mathcrab_document::ZeroOverZeroPolicy::Zero
+    );
     assert_eq!(ws.settings.unit_system, UnitSystem::Us);
     assert_eq!(ws.metadata["source_mcdx"]["cache_worksheet"], true);
     assert_eq!(ws.metadata["source_mcdx"]["prn_precision"], 6);
@@ -860,10 +888,26 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     let Statement::Evaluate(Expr::Program(steps)) = &program_statement else {
         panic!("expected program statement");
     };
-    assert!(steps.iter().any(|step| matches!(step, ProgramStep::LocalAssign { .. })));
-    assert!(steps.iter().any(|step| matches!(step, ProgramStep::For { .. })));
-    assert!(steps.iter().any(|step| matches!(step, ProgramStep::While { .. })));
-    assert!(steps.iter().any(|step| matches!(step, ProgramStep::Try { .. })));
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, ProgramStep::LocalAssign { .. }))
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, ProgramStep::For { .. }))
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, ProgramStep::While { .. }))
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, ProgramStep::Try { .. }))
+    );
     let Some(ProgramStep::If { branches, .. }) = steps.last() else {
         panic!("expected final if step");
     };
@@ -888,20 +932,42 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
             },
         }
     );
-    assert!(matches!(math(12), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "factorial"));
-    assert!(matches!(math(13), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "percent"));
-    assert!(matches!(math(14), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "conjugate"));
+    assert!(
+        matches!(math(12), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "factorial")
+    );
+    assert!(
+        matches!(math(13), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "percent")
+    );
+    assert!(
+        matches!(math(14), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "conjugate")
+    );
     assert!(matches!(math(15), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "det"));
-    assert!(matches!(math(16), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "transpose"));
-    assert!(matches!(math(17), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "matrow"));
-    assert!(matches!(math(18), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "matcol"));
-    assert!(matches!(math(19), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "vectorize"));
-    assert!(matches!(math(20), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "vector_sum"));
-    assert!(matches!(math(21), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "polar"));
-    assert!(matches!(math(22), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "element_of"));
+    assert!(
+        matches!(math(16), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "transpose")
+    );
+    assert!(
+        matches!(math(17), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "matrow")
+    );
+    assert!(
+        matches!(math(18), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "matcol")
+    );
+    assert!(
+        matches!(math(19), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "vectorize")
+    );
+    assert!(
+        matches!(math(20), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "vector_sum")
+    );
+    assert!(
+        matches!(math(21), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "polar")
+    );
+    assert!(
+        matches!(math(22), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "element_of")
+    );
     assert!(matches!(math(23), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "xor"));
     assert!(matches!(math(24), Statement::Define { ref name, .. } if name == "B"));
-    assert!(matches!(math(25), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "cross"));
+    assert!(
+        matches!(math(25), Statement::Evaluate(Expr::Call { ref name, .. }) if name == "cross")
+    );
 
     // Symbolic evaluation + command stack.
     assert_eq!(
@@ -1018,12 +1084,18 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert_eq!(xy.plot.x_axes[0].max, Some(5.0));
     assert_eq!(xy.plot.x_axes[0].tick_step, Some(1.0));
     assert_eq!(xy.plot.x_axes[0].label.as_deref(), Some("Time"));
-    assert_eq!(xy.plot.x_axes[0].axis_style, mathcrab_plot::AxisStyle::Crossed);
+    assert_eq!(
+        xy.plot.x_axes[0].axis_style,
+        mathcrab_plot::AxisStyle::Crossed
+    );
     assert_eq!(xy.plot.y_axes[0].min, Some(0.0));
     assert_eq!(xy.plot.y_axes[0].max, Some(25.0));
     assert!(xy.plot.gridlines.x && xy.plot.gridlines.y);
     assert!(xy.plot.legend.visible);
-    assert_eq!(xy.plot.legend.position, mathcrab_plot::LegendPosition::TopRight);
+    assert_eq!(
+        xy.plot.legend.position,
+        mathcrab_plot::LegendPosition::TopRight
+    );
     assert_eq!(xy.plot.traces.len(), 1);
     let trace = &xy.plot.traces[0];
     assert_eq!(trace.name.as_deref(), Some("x^2"));
@@ -1044,24 +1116,21 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert_eq!(polar.plot.x_axes[0].max, Some(360.0));
     assert_eq!(polar.plot.traces.len(), 1);
     assert_eq!(polar.plot.traces[0].name.as_deref(), Some("sin"));
-    assert_eq!(
-        polar.plot.traces[0].r_expr.as_deref(),
-        Some("sin(theta)")
-    );
+    assert_eq!(polar.plot.traces[0].r_expr.as_deref(), Some("sin(theta)"));
     assert!(polar.plot.traces[0].theta_expr.is_none());
     assert!(!polar.plot.gridlines.x && !polar.plot.gridlines.y);
 
-    // Contour plot approximated as XY plot with its equation trace.
+    // Contour plot maps natively to the contour plot kind with its data trace.
     let RegionKind::Plot(contour) = &regions[38].kind else {
         panic!("expected contour plot mapping, got {:?}", regions[38].kind);
     };
-    assert_eq!(contour.kind(), mathcrab_plot::PlotKind::Xy);
+    assert_eq!(contour.kind(), mathcrab_plot::PlotKind::Contour);
     assert!(contour.equal_scale);
     assert_eq!(contour.plot.traces.len(), 1);
-    assert_eq!(
-        contour.plot.traces[0].y_expr.as_deref(),
-        Some("(x * y)")
-    );
+    assert_eq!(contour.plot.traces[0].data_expr.as_deref(), Some("(x * y)"));
+    let contour_spec = contour.plot.contour.as_ref().expect("contour spec");
+    assert!(contour_spec.show_labels);
+    assert_eq!(contour_spec.colormap, mathcrab_plot::ColorMap::Rainbow);
 
     // Collapsible Area with protection data and nested regions.
     let RegionKind::Area(area) = &regions[39].kind else {
@@ -1085,7 +1154,10 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
 
     // Page break.
     assert_eq!(regions[40].kind, RegionKind::PageBreak);
-    assert_eq!(regions[40].pos, mathcrab_document::Position { x: 0.0, y: 1170.0 });
+    assert_eq!(
+        regions[40].pos,
+        mathcrab_document::Position { x: 0.0, y: 1170.0 }
+    );
 
     // Picture with embedded PNG, converted display dimensions.
     let RegionKind::Image(image) = &regions[41].kind else {
@@ -1125,6 +1197,21 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
         &block.children[2].region.kind,
         RegionKind::Math(Statement::Evaluate(Expr::Call { name, .. })) if name == "find"
     ));
+
+    // 3D plot maps natively with its data trace and orthographic camera.
+    let plot3d = regions
+        .iter()
+        .find_map(|region| match &region.kind {
+            RegionKind::Plot(plot) if plot.kind() == mathcrab_plot::PlotKind::Plot3D => Some(plot),
+            _ => None,
+        })
+        .expect("3D plot region");
+    assert_eq!(plot3d.plot.traces.len(), 1);
+    assert_eq!(plot3d.plot.traces[0].data_expr.as_deref(), Some("(x * y)"));
+    assert_eq!(
+        plot3d.plot.plot3d.as_ref().expect("plot3d spec").projection,
+        mathcrab_plot::Projection::Orthographic
+    );
 
     // Reference include sanitized to a safe relative .mcrab path and disabled.
     let include_region = regions
@@ -1170,7 +1257,9 @@ fn imported_math_expressions_evaluate_through_the_core_environment() {
             _ => None,
         })
         .collect();
-    for expected in [3.0, 4.0, 9.0, 18.0, 24.0, 10.0, 120.0, 7.0, 25.0, 120.0, 0.5, -2.0] {
+    for expected in [
+        3.0, 4.0, 9.0, 18.0, 24.0, 10.0, 120.0, 7.0, 25.0, 120.0, 0.5, -2.0,
+    ] {
         assert!(
             numbers.iter().any(|value| (value - expected).abs() < 1e-9),
             "expected evaluated value {expected}, got {numbers:?}"
@@ -1241,9 +1330,8 @@ fn focused_math50_constructs_import() {
     assert!(else_body.is_some());
 
     // Percent legacy encoding through `<mult>` with an id "%".
-    let stmt = parse_math(
-        r#"<ml:apply><ml:mult/><ml:id>%</ml:id><ml:real>25</ml:real></ml:apply>"#,
-    );
+    let stmt =
+        parse_math(r#"<ml:apply><ml:mult/><ml:id>%</ml:id><ml:real>25</ml:real></ml:apply>"#);
     assert_eq!(
         stmt,
         Statement::Evaluate(Expr::Call {
@@ -1325,7 +1413,10 @@ fn structured_warnings_keep_supported_regions_and_mcrab_round_trip_is_canonical(
         "spec-table",
     ] {
         assert!(
-            report.warnings.iter().any(|warning| warning.element == element),
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.element == element),
             "missing warning for {element}: {:?}",
             report.warnings
         );

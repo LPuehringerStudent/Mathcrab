@@ -238,6 +238,8 @@ fn math_region_with_style(
             parse_error: None,
             editing: false,
             eval_state: RegionState::Empty,
+            result_matrix: None,
+            result_embedded: false,
         },
     }
 }
@@ -1068,7 +1070,10 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
     };
     match &region.kind {
         RegionDisplayKind::Math {
-            layout, outcome, ..
+            layout,
+            outcome,
+            result_embedded,
+            ..
         } => {
             let style = LayoutStyle::new(MATH_FONT_SIZE);
             for op in math_layout_to_draw_ops(layout, &style, content_origin) {
@@ -1092,7 +1097,9 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                     }
                 }
             }
-            if let Some(outcome) = outcome {
+            if let Some(outcome) = outcome
+                && !*result_embedded
+            {
                 let lines = math_lines_for(layout, false, false, Some(outcome));
                 let origin = lines.result_origin.expect("result origin");
                 let baseline = lines.result_baseline.expect("result baseline");
@@ -1120,6 +1127,7 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                 ));
             }
         }
+        RegionDisplayKind::RichText { .. } => {}
     }
     ink
 }
@@ -1191,6 +1199,133 @@ fn assert_ink_matches(content: &pdf::Content, regions: &[RegionDisplay], offset:
 // ---------------------------------------------------------------------------
 // PDF structure, fonts, license and selectable text
 // ---------------------------------------------------------------------------
+
+#[test]
+fn wp41_pdf_export_renders_headers_footers_areas_images_tables_and_solve_blocks() {
+    use mathcrab_app::document_regions;
+    use mathcrab_document::{
+        HeaderFooterField, HeaderFooterItem, HeaderFooterSet, ImageContent, ImageFormat,
+        ImageSource, Position, RegionKind, TableColumn, TableData, Worksheet,
+    };
+
+    let mut ws = Worksheet::new("Beam PDF");
+    ws.header_footer = HeaderFooterSet {
+        header: vec![
+            HeaderFooterItem::Text("BeamHeader".into()),
+            HeaderFooterItem::Field(HeaderFooterField::FileName),
+            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
+        ],
+        footer: vec![
+            HeaderFooterItem::Text("BeamFooter".into()),
+            HeaderFooterItem::Field(HeaderFooterField::TotalPages),
+        ],
+        ..HeaderFooterSet::default()
+    };
+    let area = document_regions::insert_collapsible_area(&mut ws, 0, Position { x: 72.0, y: 72.0 })
+        .unwrap();
+    assert!(
+        document_regions::append_area_child(
+            &mut ws,
+            area,
+            Position { x: 16.0, y: 28.0 },
+            RegionKind::Math(Statement::Evaluate(Expr::Number(5.0))),
+        )
+        .is_some()
+    );
+    assert!(
+        document_regions::insert_image(
+            &mut ws,
+            0,
+            Position { x: 350.0, y: 90.0 },
+            ImageContent {
+                source: ImageSource::Embedded {
+                    format: ImageFormat::Png,
+                    base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
+                },
+                display_width: 40.0,
+                display_height: 40.0,
+                preserve_aspect_ratio: true,
+            },
+        )
+        .is_some()
+    );
+    let table =
+        document_regions::insert_input_table(&mut ws, 0, Position { x: 72.0, y: 190.0 }).unwrap();
+    assert!(document_regions::set_table_column_name(
+        &mut ws, table, 0, "load"
+    ));
+    assert!(document_regions::set_table_column_name(
+        &mut ws, table, 1, "span"
+    ));
+    assert!(document_regions::replace_table_data(
+        &mut ws,
+        table,
+        TableData {
+            columns: vec![
+                TableColumn {
+                    name: "load".into(),
+                    unit: Some("N".into())
+                },
+                TableColumn {
+                    name: "span".into(),
+                    unit: Some("m".into())
+                },
+            ],
+            rows: vec![vec![1.0, 2.0], vec![3.0, 4.0]],
+        },
+    ));
+    assert!(
+        document_regions::insert_solve_block(&mut ws, 0, Position { x: 72.0, y: 340.0 }).is_some()
+    );
+
+    let pdf = parse_pdf(export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap());
+    assert_eq!(pdf.pages().len(), 1);
+    let text = pdf.pages()[0].content.joined_text();
+    for needle in [
+        "BeamHeader",
+        "Beam PDF",
+        "BeamFooter",
+        "Collapsible Area",
+        "load",
+        "span",
+        "Guess Values",
+        "Constraints",
+        "Solver",
+    ] {
+        assert!(
+            text.contains(needle),
+            "missing {needle:?} in PDF text: {text:?}"
+        );
+    }
+    let image_xobject = pdf::find(&pdf.raw, b"/Subtype /Image", 0).is_some()
+        || pdf::find(&pdf.raw, b"/Subtype/Image", 0).is_some()
+        || pdf::find(&pdf.raw, b"/Image", 0).is_some();
+    assert!(
+        image_xobject,
+        "embedded image XObject must be present in the exported PDF"
+    );
+    // Header and footer runs must sit inside the top/bottom page margins,
+    // never in the content area or past the page edge.
+    let runs = &pdf.pages()[0].content.runs;
+    let header = runs
+        .iter()
+        .find(|run| run.text.contains("BeamHeader"))
+        .expect("header text run");
+    let footer = runs
+        .iter()
+        .find(|run| run.text.contains("BeamFooter"))
+        .expect("footer text run");
+    assert!(
+        header.y > 0.0 && header.y < 72.0,
+        "header must be in the top margin: {:?}",
+        header
+    );
+    assert!(
+        footer.y > 792.0 - 72.0 && footer.y < 792.0,
+        "footer must be in the bottom margin: {:?}",
+        footer
+    );
+}
 
 #[test]
 fn pdf_xref_trailer_and_page_tree_are_consistent_for_mixed_page_sizes() {
@@ -1461,7 +1596,9 @@ fn pdf_geometry_matches_screen_draw_ops_for_fractions_radicals_arrays_and_text()
                 &LayoutStyle::new(MATH_FONT_SIZE),
                 Point::default(),
             )),
-            RegionDisplayKind::Text { .. } | RegionDisplayKind::Plot { .. } => None,
+            RegionDisplayKind::Text { .. }
+            | RegionDisplayKind::RichText { .. }
+            | RegionDisplayKind::Plot { .. } => None,
         })
         .flatten()
         .collect();
