@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `mathcrab-bench`: performance benchmarks for startup, parsing, evaluation,
+  symbolics, document I/O, layout, plotting and whole worksheets, with JSON
+  reports and `--compare` against an earlier run (see `docs/benchmarking.md`).
 - P1/P2 Mathcad Prime 12 UX overhaul: blank-canvas math shortcuts now create
   and focus a math region (`Ctrl+M` 1×1 matrix, `Ctrl+\` nth root,
   `Ctrl+Shift+I` integral, `Ctrl+Shift+4` summation, `Ctrl+.` symbolic arrow),
