@@ -15,8 +15,8 @@ use mathcrab_document::{
     ResultFormatOverride, TableCoordinate, TableSize, UnitFormatOverride, Worksheet,
 };
 use mathcrab_render::{
-    Baseline, Height, LayoutBox, LayoutStyle, Metrics, Row, Text, TextShaper, TextStyle, Width,
-    layout_matrix,
+    Baseline, Height, LayoutBox, LayoutStyle, Matrix, Metrics, Row, Text, TextShaper, TextStyle,
+    Width, layout_matrix,
 };
 
 /// Semantic identifier label styles from Mathcad Prime.
@@ -551,22 +551,116 @@ fn should_display_scientific(value: f64, format: &ResultFormat) -> bool {
 
 fn format_fixed_decimal(value: f64, format: &ResultFormat) -> String {
     let places = usize::from(format.precision.min(15));
-    let raw = format!("{value:.places$}");
-    let raw = if raw.starts_with('-') && raw.chars().skip(1).all(|c| c == '0' || c == '.') {
-        raw[1..].to_string()
-    } else {
-        raw
-    };
-    if format.show_trailing_zeros {
-        raw
-    } else {
-        let trimmed = trim_decimal_text(&raw);
-        if trimmed == "-0" {
-            "0".to_string()
-        } else {
-            trimmed
+    format_fixed_decimal_with(value, places, format.show_trailing_zeros)
+}
+
+/// Round a finite real value to `places` decimal places using Mathcad Prime's
+/// half-away-from-zero rule.
+///
+/// Prime formats through .NET's custom numeric format strings
+/// (`RealNumberFormatter.GetFormatStringForDouble` -> `"0." + '#'/'0' * n`),
+/// which convert the double to its shortest round-trippable decimal form and
+/// then round decimal midpoints away from zero (for example `1.2345` with
+/// `0.###` -> `1.235`, `2.5` with `0` -> `3`, `0.125` with `0.00` -> `0.13`).
+/// Rust's `{:.n}` formatting rounds exact ties to even instead, so this helper
+/// implements the Prime rule directly on the shortest decimal representation.
+fn format_fixed_decimal_with(value: f64, places: usize, show_trailing_zeros: bool) -> String {
+    if !value.is_finite() {
+        return "non-finite".to_string();
+    }
+    let negative = value.is_sign_negative() && value != 0.0;
+    // Rust's `Display` for f64 emits the shortest round-trippable decimal
+    // expansion (never E-notation), matching .NET's pre-rounding digits.
+    let raw = format!("{}", value.abs());
+    let (integer_part, fraction_part) = raw.split_once('.').unwrap_or((raw.as_str(), ""));
+
+    let mut digits: Vec<u8> = integer_part
+        .bytes()
+        .filter(|byte| byte.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        digits.push(b'0');
+    }
+    let fraction: Vec<u8> = fraction_part
+        .bytes()
+        .filter(|byte| byte.is_ascii_digit())
+        .collect();
+    let kept_fraction_len = places;
+    for index in 0..kept_fraction_len {
+        digits.push(*fraction.get(index).unwrap_or(&b'0'));
+    }
+
+    let round_up = fraction
+        .get(kept_fraction_len)
+        .is_some_and(|digit| *digit >= b'5');
+    if round_up {
+        let mut carry = true;
+        for digit in digits.iter_mut().rev() {
+            if *digit == b'9' {
+                *digit = b'0';
+            } else {
+                *digit += 1;
+                carry = false;
+                break;
+            }
+        }
+        if carry {
+            digits.insert(0, b'1');
         }
     }
+
+    let split_at = digits.len().saturating_sub(kept_fraction_len);
+    let integer: String = digits[..split_at]
+        .iter()
+        .map(|digit| *digit as char)
+        .collect();
+    let integer = integer.trim_start_matches('0');
+    let integer = if integer.is_empty() { "0" } else { integer };
+
+    let mut fraction_text: String = digits[split_at..]
+        .iter()
+        .map(|digit| *digit as char)
+        .collect();
+    if !show_trailing_zeros {
+        while fraction_text.ends_with('0') {
+            fraction_text.pop();
+        }
+    }
+    let is_zero = integer == "0" && fraction_text.bytes().all(|byte| byte == b'0');
+
+    let mut out = String::new();
+    if negative && !is_zero {
+        out.push('-');
+    }
+    out.push_str(integer);
+    if !fraction_text.is_empty() {
+        out.push('.');
+        out.push_str(&fraction_text);
+    }
+    out
+}
+
+fn superscript_exponent(exponent: i32) -> String {
+    let mut out = String::new();
+    if exponent < 0 {
+        out.push('⁻');
+    }
+    for digit in exponent.unsigned_abs().to_string().chars() {
+        out.push(match digit {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            '9' => '⁹',
+            _ => '?',
+        });
+    }
+    out
 }
 
 fn format_exponential(value: f64, power_base: i32, format: &ResultFormat) -> String {
@@ -577,20 +671,8 @@ fn format_exponential(value: f64, power_base: i32, format: &ResultFormat) -> Str
     let raw_exp = abs.log10().floor() as i32;
     let exp = raw_exp.div_euclid(power_base) * power_base;
     let mantissa = value / 10_f64.powi(exp);
-    let significant = usize::from(format.precision.clamp(0, 15).max(1));
-    let sig_digits = significant + 1;
-    let digits_after = sig_digits.saturating_sub(1);
-    let raw = format!("{mantissa:.digits_after$}");
-    let mantissa_text = if format.show_trailing_zeros {
-        raw
-    } else {
-        trim_decimal_text(&raw)
-    };
-    let mantissa_text = if mantissa_text == "-0" {
-        "0".to_string()
-    } else {
-        mantissa_text
-    };
+    let places = usize::from(format.precision.clamp(0, 15));
+    let mantissa_text = format_fixed_decimal_with(mantissa, places, format.show_trailing_zeros);
     if format.use_e_notation {
         let sign = if exp < 0 { '-' } else { '+' };
         format!("{mantissa_text}E{sign}{:03}", exp.unsigned_abs().min(999))
@@ -599,19 +681,7 @@ fn format_exponential(value: f64, power_base: i32, format: &ResultFormat) -> Str
     } else if exp == 1 {
         format!("{mantissa_text} × 10")
     } else {
-        format!("{mantissa_text} × 10^{exp}")
-    }
-}
-
-fn trim_decimal_text(raw: &str) -> String {
-    if !raw.contains('.') {
-        return raw.to_string();
-    }
-    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() || trimmed == "-" {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
+        format!("{mantissa_text} × 10{}", superscript_exponent(exp))
     }
 }
 
@@ -790,44 +860,280 @@ impl FormattedMatrix {
     }
 
     /// Lay out the matrix/vector as a bracketed 2D grid.
+    ///
+    /// Row and column indices follow Mathcad Prime's `VisualMatrixNode`
+    /// headings: smaller (`font_size - 2`) muted runs placed outside the
+    /// brackets, right-aligned in the row-heading column with 2 pt padding and
+    /// rotated `-90°` above each column. The returned box's baseline stays on
+    /// the bracket grid baseline so `=` and adjacent text remain vertically
+    /// centered on the matrix cells.
     pub fn to_layout(&self, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+        let base_size = if style.font_size.is_finite() {
+            style.font_size.max(0.0)
+        } else {
+            0.0
+        };
         let text_style =
             TextStyle::for_role(mathcrab_render::TextRole::Number, style.italic_identifiers);
-        let index_style = TextStyle::NORMAL;
-        let index_font = (style.font_size * 0.7).max(1.0);
-        let mut rows: Vec<Vec<LayoutBox>> = Vec::with_capacity(self.rows + 1);
-        if self.show_indices {
-            let mut header = Vec::with_capacity(self.cols + 1);
-            header.push(text_box("", style.font_size, TextStyle::NORMAL, shaper));
-            for col in 0..self.cols {
-                let label = (self.col_offset + col).to_string();
-                header.push(text_box(&label, index_font, index_style, shaper));
-            }
-            rows.push(header);
-        }
+        let mut rows: Vec<Vec<LayoutBox>> = Vec::with_capacity(self.rows);
         for row in 0..self.rows {
-            let mut row_boxes = Vec::with_capacity(self.cols + usize::from(self.show_indices));
-            if self.show_indices {
-                let label = (self.row_offset + row).to_string();
-                row_boxes.push(text_box(&label, index_font, index_style, shaper));
-            }
+            let mut row_boxes = Vec::with_capacity(self.cols);
             for col in 0..self.cols {
                 let cell = self.cell(row, col).unwrap_or("");
-                row_boxes.push(text_box(cell, style.font_size, text_style, shaper));
+                row_boxes.push(text_box(cell, base_size, text_style, shaper));
             }
             rows.push(row_boxes);
         }
         let grid = layout_matrix(&rows, style);
-        let grid_metrics = grid.metrics();
-        let gap = Width(style.font_size * 0.08);
+        let (grid_metrics, grid_row_heights, grid_row_gap, grid_column_widths, grid_column_gap) =
+            match &grid {
+                LayoutBox::Matrix(matrix) => (
+                    matrix.metrics,
+                    matrix.row_heights.clone(),
+                    matrix.row_gap,
+                    matrix.column_widths.clone(),
+                    matrix.column_gap,
+                ),
+                _ => unreachable!("layout_matrix always returns LayoutBox::Matrix"),
+            };
+        let gap = Width(base_size * 0.08);
         let open = delimiter_box("[", grid_metrics, style, shaper);
         let close = delimiter_box("]", grid_metrics, style, shaper);
-        LayoutBox::Row(Row {
-            metrics: row_metrics(&[open.metrics(), grid_metrics, close.metrics()], gap.0, 0.0),
-            children: vec![open, grid, close],
+        let open_width = open.width().0.max(0.0);
+        let bracket_children = vec![open, grid, close];
+        let bracket_metrics = row_metrics(
+            &bracket_children
+                .iter()
+                .map(LayoutBox::metrics)
+                .collect::<Vec<_>>(),
+            gap.0,
+            0.0,
+        );
+        let bracket_row = LayoutBox::Row(Row {
+            metrics: bracket_metrics,
+            children: bracket_children,
             gap,
+        });
+        // Prime `VisualMatrixNode` sets `BaselineToMidPointAdjustment` to half
+        // the glyph ink height so a matrix centers vertically against adjacent
+        // math text (`A = [matrix]`), while its own grid stays top-aligned.
+        let matrix_center_offset = (base_size * 0.3).max(0.0);
+        if !self.show_indices {
+            let width = bracket_row.width().0;
+            let height = bracket_row.height().0;
+            let baseline = (grid_metrics.baseline.0 + matrix_center_offset).clamp(0.0, height);
+            return LayoutBox::Matrix(Matrix {
+                metrics: Metrics::new(Width(width), Height(height), Baseline(baseline)),
+                rows: vec![vec![bracket_row]],
+                column_widths: vec![Width(width)],
+                row_heights: vec![Height(height)],
+                row_baselines: vec![grid_metrics.baseline],
+                column_gap: Width::ZERO,
+                row_gap: Height::ZERO,
+            });
+        }
+
+        // Mathcad Prime `VisualMatrixNode` headings: `font.Size - 2`, panel
+        // opacity 0.6, 2 pt cell padding, row labels right-aligned beside the
+        // left bracket, column labels rotated vertically above each column.
+        const HEADING_FONT_DELTA: f32 = 2.0;
+        const HEADING_PADDING: f32 = 2.0;
+        const HEADING_GAP_BELOW: f32 = 2.0;
+        let heading_font = (base_size - HEADING_FONT_DELTA).max(1.0);
+        let row_labels: Vec<String> = (0..self.rows)
+            .map(|row| (self.row_offset + row).to_string())
+            .collect();
+        let column_labels: Vec<String> = (0..self.cols)
+            .map(|col| (self.col_offset + col).to_string())
+            .collect();
+
+        let row_label_boxes: Vec<LayoutBox> = row_labels
+            .iter()
+            .map(|label| heading_text_box(label, heading_font, 0.0, shaper))
+            .collect();
+        let row_max_width = row_label_boxes
+            .iter()
+            .map(|label| label.width().0.max(0.0))
+            .fold(0.0_f32, f32::max);
+        let row_heading_width = row_max_width + 2.0 * HEADING_PADDING;
+        let mut row_heading_rows: Vec<Vec<LayoutBox>> = Vec::with_capacity(self.rows);
+        let mut row_heading_baselines: Vec<Baseline> = Vec::with_capacity(self.rows);
+        for (row, label) in row_label_boxes.into_iter().enumerate() {
+            let label_metrics = label.metrics();
+            let lead = HEADING_PADDING + (row_max_width - label_metrics.width.0).max(0.0);
+            let row_height = grid_row_heights
+                .get(row)
+                .map_or(label_metrics.height.0, |height| height.0);
+            let row_baseline = if row_height > label_metrics.height.0 {
+                (row_height - label_metrics.height.0) / 2.0 + label_metrics.baseline.0
+            } else {
+                label_metrics.baseline.0
+            };
+            let cell = LayoutBox::Row(Row {
+                metrics: Metrics::new(
+                    Width(row_heading_width),
+                    label_metrics.height,
+                    label_metrics.baseline,
+                ),
+                children: vec![spacer_box(lead), label],
+                gap: Width::ZERO,
+            });
+            row_heading_rows.push(vec![cell]);
+            row_heading_baselines.push(Baseline(row_baseline));
+        }
+        let row_heading = LayoutBox::Matrix(Matrix {
+            metrics: Metrics::new(
+                Width(row_heading_width),
+                grid_metrics.height,
+                grid_metrics.baseline,
+            ),
+            rows: row_heading_rows,
+            column_widths: vec![Width(row_heading_width)],
+            row_heights: grid_row_heights.clone(),
+            row_baselines: row_heading_baselines,
+            column_gap: Width::ZERO,
+            row_gap: grid_row_gap,
+        });
+
+        let column_label_boxes: Vec<LayoutBox> = column_labels
+            .iter()
+            .map(|label| heading_text_box(label, heading_font, -90.0, shaper))
+            .collect();
+        let column_heading_height = column_label_boxes
+            .iter()
+            .map(|label| label.height().0.max(0.0))
+            .fold(0.0_f32, f32::max);
+        let mut column_heading_cells = Vec::with_capacity(column_label_boxes.len());
+        for (col, label) in column_label_boxes.into_iter().enumerate() {
+            let column_width = grid_column_widths.get(col).map_or(0.0, |width| width.0);
+            let label_width = label.width().0.max(0.0);
+            let lead = ((column_width - label_width) / 2.0).max(0.0);
+            column_heading_cells.push(LayoutBox::Row(Row {
+                metrics: Metrics::new(
+                    Width(column_width),
+                    Height(column_heading_height),
+                    Baseline(column_heading_height / 2.0),
+                ),
+                children: vec![spacer_box(lead), label],
+                gap: Width::ZERO,
+            }));
+        }
+        let column_heading = LayoutBox::Matrix(Matrix {
+            metrics: Metrics::new(
+                grid_metrics.width,
+                Height(column_heading_height),
+                Baseline(column_heading_height / 2.0),
+            ),
+            rows: vec![column_heading_cells],
+            column_widths: grid_column_widths,
+            row_heights: vec![Height(column_heading_height)],
+            row_baselines: vec![Baseline(column_heading_height / 2.0)],
+            column_gap: grid_column_gap,
+            row_gap: Height::ZERO,
+        });
+
+        let main_children = vec![row_heading, bracket_row];
+        let main_metrics = row_metrics(
+            &main_children
+                .iter()
+                .map(LayoutBox::metrics)
+                .collect::<Vec<_>>(),
+            0.0,
+            0.0,
+        );
+        let main_row = LayoutBox::Row(Row {
+            metrics: main_metrics,
+            children: main_children,
+            gap: Width::ZERO,
+        });
+        let total_width = main_row.width().0;
+        let column_offset = row_heading_width + open_width + gap.0;
+        let column_heading_row = LayoutBox::Row(Row {
+            metrics: Metrics::new(
+                Width(total_width.max(column_offset + grid_metrics.width.0)),
+                Height(column_heading_height),
+                Baseline(column_heading_height / 2.0),
+            ),
+            children: vec![spacer_box(column_offset), column_heading],
+            gap: Width::ZERO,
+        });
+        let total_height = column_heading_height + HEADING_GAP_BELOW + grid_metrics.height.0;
+        let grid_offset = column_heading_height + HEADING_GAP_BELOW;
+        let baseline =
+            (grid_offset + grid_metrics.baseline.0 + matrix_center_offset).clamp(0.0, total_height);
+        LayoutBox::Matrix(Matrix {
+            metrics: Metrics::new(
+                Width(total_width.max(column_offset + grid_metrics.width.0)),
+                Height(total_height),
+                Baseline(baseline),
+            ),
+            rows: vec![vec![column_heading_row], vec![main_row]],
+            column_widths: vec![Width(total_width.max(column_offset + grid_metrics.width.0))],
+            row_heights: vec![Height(column_heading_height), grid_metrics.height],
+            row_baselines: vec![Baseline(column_heading_height / 2.0), grid_metrics.baseline],
+            column_gap: Width::ZERO,
+            row_gap: Height(HEADING_GAP_BELOW),
         })
     }
+}
+
+fn spacer_box(width: f32) -> LayoutBox {
+    LayoutBox::Text(Text {
+        metrics: Metrics::new(Width(width.max(0.0)), Height::ZERO, Baseline::ZERO),
+        text: String::new(),
+        font_size: 0.0,
+        style: TextStyle::NORMAL,
+        muted: false,
+        rotation_deg: 0.0,
+        source: None,
+    })
+}
+
+fn heading_text_box(
+    text: &str,
+    font_size: f32,
+    rotation_deg: f32,
+    shaper: &dyn TextShaper,
+) -> LayoutBox {
+    let font_size = if font_size.is_finite() {
+        font_size.max(0.0)
+    } else {
+        0.0
+    };
+    let raw = shaper.measure(text, font_size, TextStyle::NORMAL);
+    let raw_width = if raw.width.0.is_finite() {
+        raw.width.0.max(0.0)
+    } else {
+        0.0
+    };
+    let raw_height = if raw.height.0.is_finite() {
+        raw.height.0.max(0.0)
+    } else {
+        0.0
+    };
+    let raw_baseline = if raw.baseline.0.is_finite() {
+        raw.baseline.0.clamp(0.0, raw_height)
+    } else {
+        0.0
+    };
+    let (width, height, baseline) = if rotation_deg.abs() > 1.0e-6 {
+        (raw_height, raw_width, raw_width / 2.0)
+    } else {
+        (raw_width, raw_height, raw_baseline)
+    };
+    LayoutBox::Text(Text {
+        metrics: Metrics::new(
+            Width(width.max(0.0)),
+            Height(height.max(0.0)),
+            Baseline(baseline.clamp(0.0, height.max(0.0))),
+        ),
+        text: text.to_string(),
+        font_size,
+        style: TextStyle::NORMAL,
+        muted: true,
+        rotation_deg,
+        source: None,
+    })
 }
 
 fn formatted_matrix_from_values(
@@ -934,6 +1240,8 @@ fn delimiter_box(
         text: glyph.to_string(),
         font_size: style.font_size.max(0.0),
         style: TextStyle::NORMAL,
+        muted: false,
+        rotation_deg: 0.0,
         source: None,
     })
 }
@@ -965,6 +1273,8 @@ fn text_box(text: &str, font_size: f32, style: TextStyle, shaper: &dyn TextShape
         text: text.to_string(),
         font_size,
         style,
+        muted: false,
+        rotation_deg: 0.0,
         source: None,
     })
 }
@@ -1374,18 +1684,63 @@ mod tests {
         fmt.precision = 3;
         fmt.show_trailing_zeros = false;
         let sci = format_real_with_format(12345.0, &fmt);
-        assert!(sci.contains("× 10^4"), "{sci}");
+        assert_eq!(sci, "1.235 × 10⁴");
         fmt.use_e_notation = true;
         let e = format_real_with_format(12345.0, &fmt);
-        assert!(e.contains("E+004"), "{e}");
+        assert_eq!(e, "1.235E+004");
         fmt.number_style = NumberStyle::Engineering;
         fmt.use_e_notation = false;
         let eng = format_real_with_format(12345.0, &fmt);
-        assert!(eng.contains("12.3") && eng.contains("10^3"), "{eng}");
+        assert_eq!(eng, "12.345 × 10³");
+        fmt.precision = 2;
+        fmt.show_trailing_zeros = true;
+        assert_eq!(format_real_with_format(12345.0, &fmt), "12.35 × 10³");
+        // Negative exponents use Unicode superscript minus/digits like
+        // Prime's TickmarkFormatterHelper.Exponent.
+        fmt.show_trailing_zeros = false;
+        assert_eq!(format_real_with_format(0.00456, &fmt), "4.56 × 10⁻³");
+        fmt.number_style = NumberStyle::Scientific;
+        fmt.precision = 3;
+        assert_eq!(format_real_with_format(12345.0, &fmt), "1.235 × 10⁴");
+        assert_eq!(format_real_with_format(0.000123, &fmt), "1.23 × 10⁻⁴");
+        // Prime emits `× 10` without an exponent glyph for exponent 1.
+        fmt.precision = 2;
+        assert_eq!(format_real_with_format(12.3, &fmt), "1.23 × 10");
         fmt.number_style = NumberStyle::Percent;
         fmt.precision = 1;
         let pct = format_real_with_format(0.125, &fmt);
         assert_eq!(pct, "12.5%");
+    }
+
+    #[test]
+    fn prime_half_away_from_zero_rounding_and_trailing_zeros() {
+        // Mathcad Prime uses .NET custom numeric format rounding on the
+        // shortest decimal representation: midpoints round away from zero.
+        let mut fmt = ResultFormat {
+            number_style: NumberStyle::Decimal,
+            precision: 1,
+            show_trailing_zeros: false,
+            ..ResultFormat::default()
+        };
+        assert_eq!(format_real_with_format(1.25, &fmt), "1.3");
+        assert_eq!(format_real_with_format(-1.25, &fmt), "-1.3");
+        assert_eq!(format_real_with_format(2.25, &fmt), "2.3");
+        fmt.precision = 0;
+        assert_eq!(format_real_with_format(2.5, &fmt), "3");
+        assert_eq!(format_real_with_format(-2.5, &fmt), "-3");
+        fmt.precision = 2;
+        assert_eq!(format_real_with_format(0.125, &fmt), "0.13");
+        fmt.precision = 3;
+        assert_eq!(format_real_with_format(1.2345, &fmt), "1.235");
+        assert_eq!(format_real_with_format(12.345, &fmt), "12.345");
+        fmt.precision = 2;
+        assert_eq!(format_real_with_format(12.345, &fmt), "12.35");
+        assert_eq!(format_real_with_format(9.995, &fmt), "10");
+        fmt.show_trailing_zeros = true;
+        assert_eq!(format_real_with_format(0.0, &fmt), "0.00");
+        assert_eq!(format_real_with_format(3.0, &fmt), "3.00");
+        fmt.show_trailing_zeros = false;
+        assert_eq!(format_real_with_format(-0.0001, &fmt), "0");
     }
 
     #[test]
@@ -1473,14 +1828,86 @@ mod tests {
         let style = LayoutStyle::default();
         let shaper = DeterministicShaper::default();
         let layout = grid.to_layout(&style, &shaper);
-        let LayoutBox::Row(row) = layout else {
-            panic!("expected bracketed matrix row");
+        let LayoutBox::Matrix(outer) = layout else {
+            panic!("expected indexed matrix composite");
         };
+        // Row 0 is the column-heading strip; row 1 holds the bracketed grid.
+        assert_eq!(outer.rows.len(), 2);
+        let LayoutBox::Row(main_row) = &outer.rows[1][0] else {
+            panic!("expected row-heading + bracket row");
+        };
+        assert!(matches!(&main_row.children[0], LayoutBox::Matrix(_)));
+        let LayoutBox::Row(bracket_row) = &main_row.children[1] else {
+            panic!("expected bracket row");
+        };
+        let LayoutBox::Matrix(grid_matrix) = &bracket_row.children[1] else {
+            panic!("expected bracketed cell grid");
+        };
+        assert_eq!(grid_matrix.rows.len(), 2);
+        assert_eq!(grid_matrix.rows[0].len(), 2);
+        // Indices live outside the brackets, are muted, use font_size - 2,
+        // and column indices are rotated -90 degrees.
+        let mut headings = Vec::new();
+        fn collect_headings(node: &LayoutBox, out: &mut Vec<(String, f32, bool, f32)>) {
+            match node {
+                LayoutBox::Text(text) if text.muted => {
+                    out.push((
+                        text.text.clone(),
+                        text.font_size,
+                        text.muted,
+                        text.rotation_deg,
+                    ));
+                }
+                LayoutBox::Row(row) => {
+                    for child in &row.children {
+                        collect_headings(child, out);
+                    }
+                }
+                LayoutBox::Matrix(matrix) => {
+                    for row in &matrix.rows {
+                        for cell in row {
+                            collect_headings(cell, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect_headings(&outer.rows[1][0], &mut headings);
+        let row_headings: Vec<_> = headings
+            .iter()
+            .filter(|(_, _, _, rotation)| rotation.abs() < 1e-6)
+            .collect();
+        assert_eq!(row_headings.len(), 2, "row headings: {row_headings:?}");
         assert!(
-            row.children
+            row_headings
                 .iter()
-                .any(|child| matches!(child, LayoutBox::Matrix(_)))
+                .all(|(_, size, muted, _)| *size == 10.0 && *muted)
         );
+        assert_eq!(row_headings[0].0, "0");
+        assert_eq!(row_headings[1].0, "1");
+        let mut column_headings = Vec::new();
+        collect_headings(&outer.rows[0][0], &mut column_headings);
+        assert_eq!(column_headings.len(), 2);
+        assert!(
+            column_headings
+                .iter()
+                .all(|(_, size, muted, rotation)| *size == 10.0
+                    && *muted
+                    && (*rotation + 90.0).abs() < 1e-6),
+            "column headings: {column_headings:?}"
+        );
+        // The grid itself contains only cells (indices are not inside brackets).
+        let grid_texts: Vec<&str> = grid_matrix
+            .rows
+            .iter()
+            .flatten()
+            .filter_map(|cell| match cell {
+                LayoutBox::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(grid_texts, vec!["1", "2", "3", "4"]);
     }
 
     #[test]

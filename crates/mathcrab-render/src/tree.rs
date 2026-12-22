@@ -255,6 +255,14 @@ pub struct Text {
     pub font_size: f32,
     /// Style flags for the run.
     pub style: TextStyle,
+    /// Render the run de-emphasized (60% opacity), as used by Mathcad
+    /// Prime's matrix row/column index headings (`VisualMatrixNode`).
+    pub muted: bool,
+    /// Clockwise rotation of the run in degrees about its box center.
+    ///
+    /// Zero for normal horizontal math runs. Matrix column indices use
+    /// `-90.0` to match Prime's rotated `ColumnHeading` stack.
+    pub rotation_deg: f32,
     /// Optional source byte range when the AST carries spans.
     ///
     /// The current core AST has no spans, so the layout engine sets this to

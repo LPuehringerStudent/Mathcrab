@@ -270,6 +270,8 @@ fn make_box(width: f32, height: f32, baseline: f32) -> LayoutBox {
         text: "box".to_string(),
         font_size: height.max(0.0),
         style: TextStyle::NORMAL,
+        muted: false,
+        rotation_deg: 0.0,
         source: None,
     })
 }
