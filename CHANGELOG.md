@@ -12,10 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in math regions, with Mathcad-style keyboard shortcuts (`:` define, `=` evaluate, `/`
   stacked fraction, `^` superscript power, `\` square root, `Ctrl+\` nth root, `Ctrl+G`
   Latin-to-Greek toggle, `Ctrl+M` matrix, `Space` structural selection expansion).
-- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Document`) with Operators, Greek
-  Symbols, and Engineering Units palettes plus live number formatting controls (General,
-  Decimal, Scientific, Engineering with multiples-of-3 exponents, precision, derived SI
-  unit simplification, and Unicode superscript exponents).
+- Tabbed Mathcad-style Ribbon (`Math`, `Formatting`, `Plots`, `Document`, `Calculation`)
+  with Operators, Greek Symbols, and Engineering Units palettes plus live number
+  formatting controls (General, Decimal, Scientific, Engineering with multiples-of-3
+  exponents, precision, derived SI unit simplification, and Unicode superscript
+  exponents).
+- Document and Calculation Ribbon workflows: multi-document tabs
+  (`Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`), headers and footers in the canvas and PDF export,
+  Page and Draft views with page-boundary scratch gutter, collapsible areas, region
+  align/separate arrangement, input tables, images, page breaks and solve blocks,
+  calculation settings (`ORIGIN`, `TOL`, `CTOL`, random seed, unit systems,
+  auto-calculation), and first/previous/next/last error tracing.
 - Derived SI unit simplification (e.g. `m·kg·s^-2` → `N`) and inline display-unit
   conversion slot after `=` in evaluation regions.
 - Centered worksheet page canvas with Mathcad-style upright blue unit styling and
@@ -39,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TOL` convergence control.
 - Focused Mathcad-source regression suites and an audit report in
   [`docs/mathcad-source-audit.md`](docs/mathcad-source-audit.md).
+- Standard-library part 2 function families: descriptive statistics and
+  combinatorics, probability distributions with `rnd`/`Seed`, interpolation,
+  regression and smoothing, Fourier transforms, windows, and signal analysis,
+  with Functions-browser metadata and Mathcad Prime 12 descriptor layouts.
 
 ### Changed
 - Numeric comparisons now follow Mathcad's default `5e-13` fuzzy equality and
@@ -59,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- Standard-library part 2 parity details: spline, `regress`, B-spline and `loess`
+  descriptor formats and `interp` decoding; `medsmooth` end contraction, odd-window
+  validation, and rectangular clipping; `fftshift` even-length shift; `stderr`
+  dimension retention; complex `skew`/`kurt`; vectorized `cnorm`/`rnd`; and
+  combination/permutation domain checks.
 - Proportional font metrics for text regions, eliminating caret drift.
 - Complex multiply/divide/square-root no longer overflow or underflow at
   extreme finite magnitudes; infallible `Dimension` operators no longer panic.
@@ -68,6 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (including `℃`/`℉`) and round-trips those names.
 - Renderer no longer displays `-0` for negative zero AST literals and
   parenthesizes logical-`Not` power bases.
+- Document/Calculation UX details: Draft View renders pages continuously without
+  inter-page gaps, PDF headers/footers stay inside page margins, toggling Auto
+  Calculation preserves current results, disabled area children remain visible
+  (dimmed), area children can be edited/saved, image resize preserves aspect ratio
+  on vertical drags, and header/footer paths handle both POSIX and Windows paths.
 
 ## [0.1.0] - 2026-12-21
 

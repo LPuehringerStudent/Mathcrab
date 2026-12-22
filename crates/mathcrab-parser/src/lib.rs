@@ -3,45 +3,69 @@
 //! Grammar (precedence low → high):
 //! ```text
 //! statement  := ident ":=" expr
+//!             | ident "≡" expr
 //!             | ident "(" [param ("," param)*] ")" ":=" expr
 //!             | expr ["="]
+//!             | expr ("->" | "→") keyword_stack
 //! expr       := logical_or
-//! logical_or := logical_and ("||" logical_and)*
+//! logical_or := logical_xor ("||" logical_xor)*
+//! logical_xor := logical_and (("⊕" | "xor") logical_and)*
 //! logical_and := comparison ("&&" comparison)*
-//! comparison := range (("==" | "!=" | "<" | "<=" | ">" | ">=") range)*
+//! comparison := element_of (compare element_of)*
+//! element_of := range ("∈" range)*
 //! range      := additive [".." additive]
 //!             | additive "," additive ".." additive
-//! additive   := term (("+" | "-") term)*
-//! term       := unary (("*" | "/" | <implicit>) unary)*
-//! unary      := "-" unary | "!" unary | postfix ["^" unary]
-//! postfix    := atom ("[" expr ("," expr)* "]")*
+//! additive   := polar_cross (("+" | "-") polar_cross)*
+//! polar_cross := term (("×" | "∠") term)*
+//! term       := unary (("*" | "/" | "÷" | <implicit>) unary)*
+//! unary      := "-" unary | "!" unary | "→" unary
+//!             | calculus_prefix unary
+//!             | postfix ["^" (unary | "T" | selector)]
+//! postfix    := atom ("[" expr ("," expr)* "]"
+//!                   | "!" | "%" | "ᵀ" | "⁻¹" | overline)*
 //! atom       := number [affine-unit] | string | bool
 //!             | ident ["(" [expr ("," expr)*] ")"]
 //!             | "[" [expr ("," expr)* (";" expr ("," expr)*)*] "]"
-//!             | "(" expr ")"
+//!             | "(" expr ")" | "|" expr "|" | program-block
+//!             | calculus-call | "∫" "(" ... ")" | "∑" unary ...
+//! calculus-prefix := ("d" ["^" order] "/" "dx" ["^" order])
+//!                  | ("∂" ["^" order] "/" "∂x" ["^" order])
 //! ```
 //! Array literals use `[a, b, c]` for vectors and `[a, b; c, d]` for
 //! matrices (row-major, `;` between rows). The `a, b .. c` range form uses
 //! backtracking so comma-separated call arguments stay unambiguous:
 //! `sum(0, 2..10)` is one range argument while `f(1, 2, 3)` has three
-//! arguments.
-//! Juxtaposition (`3 kg`, `4i`) is implicit multiplication, as in Mathcad.
-//! `i`/`j` are ordinary identifiers resolved as complex constants by core;
-//! affine literals such as `20 °C` are recognised at atom level when the unit
-//! symbol resolves to an affine temperature scale. Unit symbols may contain
-//! Unicode characters (for example `°C` or `Ω`).
+//! arguments. Juxtaposition (`3 kg`, `4i`) is implicit multiplication, as in
+//! Mathcad. `i`/`j` are ordinary identifiers resolved as complex constants by
+//! core; affine literals such as `20 °C` are recognised at atom level when the
+//! unit symbol resolves to an affine temperature scale. Unit symbols may
+//! contain Unicode characters (for example `°C` or `Ω`).
+//!
+//! Extended Mathcad syntax adds postfix factorial/percent/transpose/conjugate/
+//! inverse, cross/polar/xor/element-of operators, `m^<c>`/`m^⟨c⟩` matrix
+//! selectors, calculus calls (`diff`, `pdiff`, `int`/`∫`, `sum`, `prod`,
+//! `lim`, `grad`) and prefix `d/dx`, `d^n/dx^n`, `∂/∂x` notation, program
+//! blocks (`{ ... }` with `←`/`<-` local assignment, `if`/`else if`/`also if`/
+//! `else`, `for`, `while`, `try ... on error`, `break`, `continue`, `return`),
+//! symbolic evaluation (`expr -> keyword ...` / `expr → keyword ...`), and
+//! global definitions (`≡`).
 //!
 //! Function definitions use `f(x, y) := expr`. Parameters must be unique
 //! identifiers and cannot be reserved language names; the parameter list may
-//! be empty (`f() := expr`). Definition bodies are single expressions (local
-//! `:=` blocks and lambdas are deferred, see RFC 0001).
+//! be empty (`f() := expr`).
+
+mod lexer;
 
 use std::collections::HashSet;
 use std::fmt;
 
+use mathcrab_core::program::{ConditionalBranch, ProgramStep};
 use mathcrab_core::{
-    BinOp, CompareOp, Expr, LogicalOp, Statement, is_affine_unit, is_reserved_name,
+    BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
+    Statement, SymbolicKeyword, is_affine_unit, is_reserved_name, is_valid_identifier,
 };
+
+use lexer::{Tok, lex};
 
 /// Parse failure with character position and human-readable message.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,231 +84,29 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-#[derive(Debug, Clone, PartialEq)]
-enum Tok {
-    Num(f64),
-    Ident(String),
-    Str(String),
-    Bool(bool),
-    Op(char),
-    Define,
-    Compare(CompareOp),
-    And,
-    Or,
-    Not,
-    DotDot,
-}
-
-fn lex_string(chars: &[char], start: usize) -> Result<(String, usize), ParseError> {
-    let mut out = String::new();
-    let mut i = start + 1;
-    while i < chars.len() {
-        let c = chars[i];
-        i += 1;
-        if c == '"' {
-            return Ok((out, i));
-        }
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        if i >= chars.len() {
-            break;
-        }
-        let escape = chars[i];
-        i += 1;
-        match escape {
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            '0' => out.push('\0'),
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            'u' => {
-                if chars.get(i) != Some(&'{') {
-                    return Err(ParseError {
-                        pos: i,
-                        message: "expected '{' after \\u".into(),
-                    });
-                }
-                i += 1;
-                let hex_start = i;
-                while i < chars.len() && chars[i] != '}' {
-                    i += 1;
-                }
-                if i >= chars.len() {
-                    return Err(ParseError {
-                        pos: start,
-                        message: "unterminated string literal".into(),
-                    });
-                }
-                let hex: String = chars[hex_start..i].iter().collect();
-                i += 1;
-                let code = u32::from_str_radix(&hex, 16).map_err(|_| ParseError {
-                    pos: hex_start,
-                    message: format!("bad unicode escape {hex:?}"),
-                })?;
-                let decoded = char::from_u32(code).ok_or_else(|| ParseError {
-                    pos: hex_start,
-                    message: format!("invalid unicode scalar U+{code:04X}"),
-                })?;
-                out.push(decoded);
-            }
-            other => {
-                return Err(ParseError {
-                    pos: i - 1,
-                    message: format!("unknown escape sequence \\{other}"),
-                });
-            }
-        }
-    }
-    Err(ParseError {
-        pos: start,
-        message: "unterminated string literal".into(),
-    })
-}
-
-fn lex(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
-    let chars: Vec<char> = src.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-        } else if c.is_ascii_digit()
-            || (c == '.' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
-        {
-            let start = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < chars.len() && chars[i] == '.' && !(i + 1 < chars.len() && chars[i + 1] == '.') {
-                i += 1;
-                while i < chars.len() && chars[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
-                let mut j = i + 1;
-                if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
-                    j += 1;
-                }
-                let mut has_digits = false;
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    j += 1;
-                    has_digits = true;
-                }
-                if !has_digits {
-                    return Err(ParseError {
-                        pos: start,
-                        message: "incomplete exponent in number literal".into(),
-                    });
-                }
-                i = j;
-            }
-            if chars.get(i) == Some(&'.') && chars.get(i + 1) != Some(&'.') {
-                return Err(ParseError {
-                    pos: i,
-                    message: "malformed number literal".into(),
-                });
-            }
-            let s: String = chars[start..i].iter().collect();
-            let n: f64 = s.parse().map_err(|_| ParseError {
-                pos: start,
-                message: format!("bad number {s:?}"),
-            })?;
-            if !n.is_finite() {
-                return Err(ParseError {
-                    pos: start,
-                    message: format!("number is not finite: {s}"),
-                });
-            }
-            out.push((start, Tok::Num(n)));
-        } else if c.is_alphabetic() || matches!(c, '_' | '°' | '℃' | '℉') {
-            let start = i;
-            while i < chars.len()
-                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '°' | '℃' | '℉'))
-            {
-                i += 1;
-            }
-            let s: String = chars[start..i].iter().collect();
-            let tok = match s.as_str() {
-                "true" => Tok::Bool(true),
-                "false" => Tok::Bool(false),
-                _ => Tok::Ident(s),
-            };
-            out.push((start, tok));
-        } else if c == '"' {
-            let (value, next) = lex_string(&chars, i)?;
-            out.push((i, Tok::Str(value)));
-            i = next;
-        } else if c == ':' && chars.get(i + 1) == Some(&'=') {
-            out.push((i, Tok::Define));
-            i += 2;
-        } else if c == '=' {
-            if chars.get(i + 1) == Some(&'=') {
-                out.push((i, Tok::Compare(CompareOp::Eq)));
-                i += 2;
-            } else {
-                out.push((i, Tok::Op('=')));
-                i += 1;
-            }
-        } else if c == '!' {
-            if chars.get(i + 1) == Some(&'=') {
-                out.push((i, Tok::Compare(CompareOp::Ne)));
-                i += 2;
-            } else {
-                out.push((i, Tok::Not));
-                i += 1;
-            }
-        } else if c == '<' {
-            if chars.get(i + 1) == Some(&'=') {
-                out.push((i, Tok::Compare(CompareOp::Le)));
-                i += 2;
-            } else {
-                out.push((i, Tok::Compare(CompareOp::Lt)));
-                i += 1;
-            }
-        } else if c == '>' {
-            if chars.get(i + 1) == Some(&'=') {
-                out.push((i, Tok::Compare(CompareOp::Ge)));
-                i += 2;
-            } else {
-                out.push((i, Tok::Compare(CompareOp::Gt)));
-                i += 1;
-            }
-        } else if c == '&' && chars.get(i + 1) == Some(&'&') {
-            out.push((i, Tok::And));
-            i += 2;
-        } else if c == '|' && chars.get(i + 1) == Some(&'|') {
-            out.push((i, Tok::Or));
-            i += 2;
-        } else if c == '.' && chars.get(i + 1) == Some(&'.') {
-            out.push((i, Tok::DotDot));
-            i += 2;
-        } else if "+-*/^(),[];".contains(c) {
-            out.push((i, Tok::Op(c)));
-            i += 1;
-        } else {
-            return Err(ParseError {
-                pos: i,
-                message: format!("unexpected character {c:?}"),
-            });
-        }
-    }
-    Ok(out)
-}
-
 struct Parser {
     toks: Vec<(usize, Tok)>,
     i: usize,
     end: usize,
+    stop_at_gt: bool,
 }
 
 impl Parser {
+    fn new(toks: Vec<(usize, Tok)>, end: usize) -> Self {
+        Self {
+            toks,
+            i: 0,
+            end,
+            stop_at_gt: false,
+        }
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.i).map(|(_, t)| t)
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<&Tok> {
+        self.toks.get(self.i + offset).map(|(_, t)| t)
     }
 
     fn pos(&self) -> usize {
@@ -316,43 +138,121 @@ impl Parser {
         }
     }
 
+    fn eat_ident(&mut self, name: &str) -> bool {
+        if matches!(self.peek(), Some(Tok::Ident(s)) if s == name) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_ident(&mut self, what: &str) -> Result<String, ParseError> {
+        match self.peek().cloned() {
+            Some(Tok::Ident(name)) => {
+                self.i += 1;
+                Ok(name)
+            }
+            _ => self.err(format!("expected {what}")),
+        }
+    }
+
     fn expr(&mut self) -> Result<Expr, ParseError> {
         self.logical_or()
     }
 
     fn logical_or(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.logical_and()?;
-        while self.eat_tok(&Tok::Or) {
-            let rhs = self.logical_and()?;
-            lhs = Expr::Logical {
-                op: LogicalOp::Or,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+        let lhs = self.comparison()?;
+        let has_more = match self.peek() {
+            Some(Tok::And | Tok::Xor | Tok::Or) => true,
+            Some(Tok::Ident(name)) if name == "xor" => true,
+            _ => false,
+        };
+        if has_more {
+            self.logical_or_tail(lhs)
+        } else {
+            Ok(lhs)
         }
-        Ok(lhs)
     }
 
-    fn logical_and(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.comparison()?;
-        while self.eat_tok(&Tok::And) {
-            let rhs = self.comparison()?;
-            lhs = Expr::Logical {
-                op: LogicalOp::And,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+    fn logical_or_tail(&mut self, first: Expr) -> Result<Expr, ParseError> {
+        // Single-frame precedence climbing for || (0), ⊕/xor (1), && (2).
+        fn apply(op: LogicalKind, lhs: Expr, rhs: Expr) -> Expr {
+            match op {
+                LogicalKind::And => Expr::Logical {
+                    op: LogicalOp::And,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                LogicalKind::Or => Expr::Logical {
+                    op: LogicalOp::Or,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                LogicalKind::Xor => Expr::xor(lhs, rhs),
+            }
         }
-        Ok(lhs)
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum LogicalKind {
+            Or,
+            Xor,
+            And,
+        }
+        let mut values = vec![first];
+        let mut ops: Vec<(LogicalKind, u8)> = Vec::new();
+        loop {
+            let (op, prec) = if self.eat_tok(&Tok::And) {
+                (LogicalKind::And, 2)
+            } else if self.eat_tok(&Tok::Xor) || self.eat_ident("xor") {
+                (LogicalKind::Xor, 1)
+            } else if self.eat_tok(&Tok::Or) {
+                (LogicalKind::Or, 0)
+            } else {
+                break;
+            };
+            while let Some(&(_, last_prec)) = ops.last()
+                && last_prec >= prec
+            {
+                let (last_op, _) = ops.pop().unwrap();
+                let rhs = values.pop().unwrap();
+                let lhs = values.pop().unwrap();
+                values.push(apply(last_op, lhs, rhs));
+            }
+            ops.push((op, prec));
+            values.push(self.comparison()?);
+        }
+        while let Some((op, _)) = ops.pop() {
+            let rhs = values.pop().unwrap();
+            let lhs = values.pop().unwrap();
+            values.push(apply(op, lhs, rhs));
+        }
+        Ok(values.pop().unwrap())
     }
 
     fn comparison(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.range()?;
+        let lhs = self.range()?;
+        match self.peek() {
+            Some(Tok::ElementOf) => self.comparison_tail(lhs),
+            Some(Tok::Compare(op)) if !(self.stop_at_gt && *op == CompareOp::Gt) => {
+                self.comparison_tail(lhs)
+            }
+            _ => Ok(lhs),
+        }
+    }
+
+    fn comparison_tail(&mut self, mut lhs: Expr) -> Result<Expr, ParseError> {
+        while self.eat_tok(&Tok::ElementOf) {
+            let rhs = self.range()?;
+            lhs = Expr::element_of(lhs, rhs);
+        }
         loop {
             let op = match self.peek() {
                 Some(Tok::Compare(op)) => *op,
                 _ => return Ok(lhs),
             };
+            if self.stop_at_gt && op == CompareOp::Gt {
+                return Ok(lhs);
+            }
             self.i += 1;
             let rhs = self.range()?;
             lhs = Expr::Compare {
@@ -365,6 +265,14 @@ impl Parser {
 
     fn range(&mut self) -> Result<Expr, ParseError> {
         let start = self.additive()?;
+        if matches!(self.peek(), Some(Tok::Op(',') | Tok::DotDot)) {
+            self.range_tail(start)
+        } else {
+            Ok(start)
+        }
+    }
+
+    fn range_tail(&mut self, start: Expr) -> Result<Expr, ParseError> {
         if self.peek() == Some(&Tok::Op(',')) {
             let saved = self.i;
             self.i += 1;
@@ -393,35 +301,99 @@ impl Parser {
     }
 
     fn additive(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.term()?;
+        let lhs = self.term()?;
+        if matches!(
+            self.peek(),
+            Some(Tok::Op('+' | '-') | Tok::Cross | Tok::Polar)
+        ) {
+            self.additive_tail(lhs)
+        } else {
+            Ok(lhs)
+        }
+    }
+
+    fn additive_tail(&mut self, first: Expr) -> Result<Expr, ParseError> {
+        // Single-frame precedence climbing for + - (0) and × ∠ (1).
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum AddKind {
+            Add,
+            Sub,
+            Cross,
+            Polar,
+        }
+        fn apply(op: AddKind, lhs: Expr, rhs: Expr) -> Expr {
+            match op {
+                AddKind::Add => Expr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                AddKind::Sub => Expr::Binary {
+                    op: BinOp::Sub,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                AddKind::Cross => Expr::cross(lhs, rhs),
+                AddKind::Polar => Expr::polar(lhs, rhs),
+            }
+        }
+        let mut values = vec![first];
+        let mut ops: Vec<(AddKind, u8)> = Vec::new();
         loop {
-            let op = if self.eat_op('+') {
-                BinOp::Add
+            let (op, prec) = if self.eat_op('+') {
+                (AddKind::Add, 0)
             } else if self.eat_op('-') {
-                BinOp::Sub
+                (AddKind::Sub, 0)
+            } else if self.eat_tok(&Tok::Cross) {
+                (AddKind::Cross, 1)
+            } else if self.eat_tok(&Tok::Polar) {
+                (AddKind::Polar, 1)
             } else {
-                return Ok(lhs);
+                break;
             };
-            let rhs = self.term()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            while let Some(&(_, last_prec)) = ops.last()
+                && last_prec >= prec
+            {
+                let (last_op, _) = ops.pop().unwrap();
+                let rhs = values.pop().unwrap();
+                let lhs = values.pop().unwrap();
+                values.push(apply(last_op, lhs, rhs));
+            }
+            ops.push((op, prec));
+            values.push(self.term()?);
+        }
+        while let Some((op, _)) = ops.pop() {
+            let rhs = values.pop().unwrap();
+            let lhs = values.pop().unwrap();
+            values.push(apply(op, lhs, rhs));
+        }
+        Ok(values.pop().unwrap())
+    }
+
+    fn is_implicit_mul_start(&self) -> bool {
+        match self.peek() {
+            Some(Tok::Num(_) | Tok::Op('(')) => true,
+            Some(Tok::Ident(name)) => !matches!(name.as_str(), "in" | "xor"),
+            _ => false,
         }
     }
 
     fn term(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.unary()?;
+        let lhs = self.unary()?;
+        if matches!(self.peek(), Some(Tok::Op('*' | '/' | '÷'))) || self.is_implicit_mul_start() {
+            self.term_tail(lhs)
+        } else {
+            Ok(lhs)
+        }
+    }
+
+    fn term_tail(&mut self, mut lhs: Expr) -> Result<Expr, ParseError> {
         loop {
             let op = if self.eat_op('*') {
                 BinOp::Mul
-            } else if self.eat_op('/') {
+            } else if self.eat_op('/') || self.eat_op('÷') {
                 BinOp::Div
-            } else if matches!(
-                self.peek(),
-                Some(Tok::Num(_) | Tok::Ident(_) | Tok::Op('('))
-            ) {
+            } else if self.is_implicit_mul_start() {
                 BinOp::Mul
             } else {
                 return Ok(lhs);
@@ -436,77 +408,286 @@ impl Parser {
     }
 
     fn unary(&mut self) -> Result<Expr, ParseError> {
-        if self.eat_op('-') {
-            let inner = self.unary()?;
-            return match inner {
-                Expr::AffineQuantity { value, unit } => Ok(Expr::AffineQuantity {
-                    value: -value,
-                    unit,
-                }),
-                other => Ok(Expr::Neg(Box::new(other))),
-            };
-        }
-        if self.eat_tok(&Tok::Not) {
-            return Ok(Expr::Not(Box::new(self.unary()?)));
+        match self.peek() {
+            Some(Tok::Op('-')) => {
+                self.i += 1;
+                return self.unary_neg();
+            }
+            Some(Tok::Not) => {
+                self.i += 1;
+                return Ok(Expr::Not(Box::new(self.unary()?)));
+            }
+            Some(Tok::SymbolicArrow) => {
+                // Prefix `→` is the Mathcad vectorize operator; infix `→` is
+                // handled at statement level as symbolic evaluation.
+                self.i += 1;
+                return Ok(Expr::vectorize(self.unary()?));
+            }
+            Some(Tok::Ident(name)) if name == "d" || name == "∂" => {
+                if let Some(expr) = self.try_derivative_prefix()? {
+                    return Ok(expr);
+                }
+            }
+            _ => {}
         }
         let base = self.postfix()?;
-        if self.eat_op('^') {
-            let exp = self.unary()?;
-            return Ok(Expr::Binary {
-                op: BinOp::Pow,
-                lhs: Box::new(base),
-                rhs: Box::new(exp),
-            });
+        if matches!(self.peek(), Some(Tok::Op('^'))) {
+            self.i += 1;
+            return self.power_tail(base);
         }
         Ok(base)
     }
 
+    fn unary_neg(&mut self) -> Result<Expr, ParseError> {
+        let inner = self.unary()?;
+        match inner {
+            Expr::AffineQuantity { value, unit } => Ok(Expr::AffineQuantity {
+                value: -value,
+                unit,
+            }),
+            other => Ok(Expr::Neg(Box::new(other))),
+        }
+    }
+
+    fn power_tail(&mut self, base: Expr) -> Result<Expr, ParseError> {
+        if matches!(
+            self.peek(),
+            Some(Tok::Compare(CompareOp::Lt) | Tok::Op('⟨'))
+        ) {
+            return self.matrix_selector(base);
+        }
+        if matches!(self.peek(), Some(Tok::Ident(s)) if s == "T") {
+            self.i += 1;
+            return Ok(Expr::matrix_transpose(base));
+        }
+        if self.eat_tok(&Tok::Transpose) {
+            return Ok(Expr::matrix_transpose(base));
+        }
+        if self.eat_tok(&Tok::Inverse) {
+            return Ok(Expr::matrix_inverse(base));
+        }
+        let exp = self.unary()?;
+        Ok(Expr::Binary {
+            op: BinOp::Pow,
+            lhs: Box::new(base),
+            rhs: Box::new(exp),
+        })
+    }
+
+    fn matrix_selector(&mut self, base: Expr) -> Result<Expr, ParseError> {
+        let (open, close) = if self.eat_op('⟨') {
+            (false, '⟩')
+        } else if matches!(self.peek(), Some(Tok::Compare(CompareOp::Lt))) {
+            self.i += 1;
+            (true, '>')
+        } else {
+            return self.err("expected selector");
+        };
+        let prior_stop = self.stop_at_gt;
+        self.stop_at_gt = open;
+        let index = self.expr();
+        self.stop_at_gt = prior_stop;
+        let index = index?;
+        let closed = if open {
+            matches!(self.peek(), Some(Tok::Compare(CompareOp::Gt))) && {
+                self.i += 1;
+                true
+            }
+        } else {
+            self.eat_op(close)
+        };
+        if !closed {
+            return self.err("expected '>' to close matrix selector");
+        }
+        let is_row = matches!(&index, Expr::Ident(name) if name == "r" || name == "row");
+        if is_row {
+            Ok(Expr::matrix_row(base, index))
+        } else {
+            Ok(Expr::matrix_column(base, index))
+        }
+    }
+
+    fn is_body_start(&self) -> bool {
+        matches!(
+            self.peek(),
+            Some(
+                Tok::Num(_)
+                    | Tok::Ident(_)
+                    | Tok::Bool(_)
+                    | Tok::Str(_)
+                    | Tok::Op('(')
+                    | Tok::Op('[')
+                    | Tok::Op('{')
+                    | Tok::Op('|')
+                    | Tok::Not
+                    | Tok::Symbol(_)
+                    | Tok::SymbolicArrow
+            )
+        )
+    }
+
+    fn try_derivative_prefix(&mut self) -> Result<Option<Expr>, ParseError> {
+        let is_partial = match self.peek() {
+            Some(Tok::Ident(name)) if name == "d" => false,
+            Some(Tok::Ident(name)) if name == "∂" => true,
+            _ => return Ok(None),
+        };
+        if !matches!(self.peek_at(1), Some(Tok::Op('/') | Tok::Op('^'))) {
+            return Ok(None);
+        }
+        let start = self.i;
+        let attempt = (|| -> Result<Option<Expr>, ParseError> {
+            self.i += 1;
+            let order = if self.eat_op('^') {
+                Some(Box::new(self.postfix()?))
+            } else {
+                None
+            };
+            if !self.eat_op('/') {
+                return Ok(None);
+            }
+            let Some(Tok::Ident(den)) = self.peek().cloned() else {
+                return Ok(None);
+            };
+            let mut chars = den.chars();
+            let wanted = if is_partial { '∂' } else { 'd' };
+            if chars.next() != Some(wanted) {
+                return Ok(None);
+            }
+            let var: String = chars.collect();
+            if var.is_empty() {
+                return Ok(None);
+            }
+            self.i += 1;
+            if self.eat_op('^') {
+                let _ = self.postfix()?;
+            }
+            if !self.is_body_start() {
+                return Ok(None);
+            }
+            let body = self.derivative_body()?;
+            Ok(Some(if is_partial {
+                Expr::PartialDerivative {
+                    var,
+                    order,
+                    body: Box::new(body),
+                }
+            } else {
+                Expr::Derivative {
+                    var,
+                    order,
+                    body: Box::new(body),
+                }
+            }))
+        })();
+        match attempt {
+            Ok(Some(expr)) => Ok(Some(expr)),
+            Ok(None) | Err(_) => {
+                self.i = start;
+                Ok(None)
+            }
+        }
+    }
+
+    fn derivative_body(&mut self) -> Result<Expr, ParseError> {
+        let mut lhs = self.term()?;
+        loop {
+            if self.eat_tok(&Tok::Cross) {
+                let rhs = self.term()?;
+                lhs = Expr::cross(lhs, rhs);
+            } else if self.eat_tok(&Tok::Polar) {
+                let rhs = self.term()?;
+                lhs = Expr::polar(lhs, rhs);
+            } else {
+                return Ok(lhs);
+            }
+        }
+    }
+
     fn postfix(&mut self) -> Result<Expr, ParseError> {
         let mut target = self.atom()?;
-        while self.eat_op('[') {
-            if self.eat_op(']') {
-                return self.err("empty index list");
-            }
-            let mut indices = Vec::new();
-            loop {
-                indices.push(self.expr()?);
-                if self.eat_op(',') {
-                    continue;
+        loop {
+            match self.peek() {
+                Some(Tok::Op('[')) => {
+                    self.i += 1;
+                    target = self.postfix_index(target)?;
                 }
-                if self.eat_op(']') {
-                    break;
+                Some(Tok::Not) => {
+                    self.i += 1;
+                    target = Expr::factorial(target);
                 }
-                return self.err("expected ',' or ']' in index expression");
+                Some(Tok::Op('%')) => {
+                    self.i += 1;
+                    target = Expr::percent(target);
+                }
+                Some(Tok::Transpose) => {
+                    self.i += 1;
+                    target = Expr::matrix_transpose(target);
+                }
+                Some(Tok::Inverse) => {
+                    self.i += 1;
+                    target = Expr::matrix_inverse(target);
+                }
+                Some(Tok::Conjugate) => {
+                    self.i += 1;
+                    target = Expr::conjugate(target);
+                }
+                _ => return Ok(target),
             }
-            target = Expr::Index {
-                target: Box::new(target),
-                indices,
-            };
         }
-        Ok(target)
+    }
+
+    fn postfix_index(&mut self, target: Expr) -> Result<Expr, ParseError> {
+        if self.eat_op(']') {
+            return self.err("empty index list");
+        }
+        let mut indices = Vec::new();
+        loop {
+            indices.push(self.expr()?);
+            if self.eat_op(',') {
+                continue;
+            }
+            if self.eat_op(']') {
+                break;
+            }
+            return self.err("expected ',' or ']' in index expression");
+        }
+        Ok(Expr::Index {
+            target: Box::new(target),
+            indices,
+        })
     }
 
     fn array_literal(&mut self) -> Result<Expr, ParseError> {
         if self.eat_op(']') {
             return Ok(Expr::Vector(Vec::new()));
         }
-        let mut rows: Vec<Vec<Expr>> = vec![Vec::new()];
+        let first = self.expr()?;
+        if self.eat_op(']') {
+            return Ok(Expr::Vector(vec![first]));
+        }
+        self.array_literal_tail(first)
+    }
+
+    fn array_literal_tail(&mut self, first: Expr) -> Result<Expr, ParseError> {
+        let mut rows: Vec<Vec<Expr>> = vec![vec![first]];
         loop {
-            let element = self.expr()?;
-            if let Some(row) = rows.last_mut() {
-                row.push(element);
-            }
             if self.eat_op(',') {
-                continue;
-            }
-            if self.eat_op(';') {
+                let element = self.expr()?;
+                if let Some(row) = rows.last_mut() {
+                    row.push(element);
+                }
+            } else if self.eat_op(';') {
                 rows.push(Vec::new());
-                continue;
-            }
-            if self.eat_op(']') {
+                let element = self.expr()?;
+                if let Some(row) = rows.last_mut() {
+                    row.push(element);
+                }
+            } else if self.eat_op(']') {
                 break;
+            } else {
+                return self.err("expected ',', ';' or ']' in array literal");
             }
-            return self.err("expected ',', ';' or ']' in array literal");
         }
         if rows.len() == 1 {
             let row = rows.into_iter().next().unwrap_or_default();
@@ -525,46 +706,575 @@ impl Parser {
         })
     }
 
-    fn atom(&mut self) -> Result<Expr, ParseError> {
-        match self.peek().cloned() {
-            Some(Tok::Num(n)) => {
-                self.i += 1;
-                if let Some(Tok::Ident(unit)) = self.peek().cloned()
-                    && is_affine_unit(&unit)
-                {
-                    self.i += 1;
-                    return Ok(Expr::AffineQuantity { value: n, unit });
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, ParseError> {
+        let mut args = Vec::new();
+        if self.eat_op(')') {
+            return Ok(args);
+        }
+        loop {
+            args.push(self.expr()?);
+            if self.eat_op(',') {
+                continue;
+            }
+            if self.eat_op(')') {
+                break;
+            }
+            return self.err("expected ',' or ')'");
+        }
+        Ok(args)
+    }
+
+    fn var_from_expr(&self, expr: &Expr, context: &str) -> Result<String, ParseError> {
+        match expr {
+            Expr::Ident(name) if !name.is_empty() => Ok(name.clone()),
+            _ => self.err(format!("expected a variable identifier for {context}")),
+        }
+    }
+
+    fn parse_special_call(&mut self, name: &str) -> Result<Option<Expr>, ParseError> {
+        match name {
+            "sum" | "prod" | "product" => Ok(Some(self.parse_iteration_call(name)?)),
+            "diff" | "pdiff" => {
+                let args = self.parse_call_args()?;
+                if !(2..=3).contains(&args.len()) {
+                    return self.err(format!("{name} expects 2 or 3 arguments"));
                 }
-                Ok(Expr::Number(n))
+                let var = self.var_from_expr(&args[1], name)?;
+                let order = args.get(2).cloned().map(Box::new);
+                let body = Box::new(args[0].clone());
+                Ok(Some(if name == "diff" {
+                    Expr::Derivative { var, order, body }
+                } else {
+                    Expr::PartialDerivative { var, order, body }
+                }))
             }
-            Some(Tok::Bool(flag)) => {
-                self.i += 1;
-                Ok(Expr::Bool(flag))
-            }
-            Some(Tok::Str(text)) => {
-                self.i += 1;
-                Ok(Expr::String(text))
-            }
-            Some(Tok::Ident(s)) => {
-                self.i += 1;
-                if !self.eat_op('(') {
-                    return Ok(Expr::Ident(s));
+            "int" | "∫" | "integral" | "romberg" => {
+                let args = self.parse_call_args()?;
+                if args.len() == 4 && (name != "integral" || args.len() == 4) {
+                    let var = self.var_from_expr(&args[1], name)?;
+                    let lower = Box::new(args[2].clone());
+                    let upper = Box::new(args[3].clone());
+                    let body = Box::new(args[0].clone());
+                    let algorithm = if name == "romberg" {
+                        IntegralAlgorithm::Romberg
+                    } else {
+                        IntegralAlgorithm::Auto
+                    };
+                    return Ok(Some(Expr::Integral {
+                        var,
+                        lower,
+                        upper,
+                        body,
+                        algorithm,
+                    }));
                 }
-                let mut args = Vec::new();
+                if name == "int" || name == "∫" {
+                    return self.err(format!(
+                        "{name} expects 4 arguments: (expr, variable, lower, upper)"
+                    ));
+                }
+                Ok(Some(Expr::Call {
+                    name: name.to_string(),
+                    args,
+                }))
+            }
+            "lim" => {
+                let args = self.parse_call_args()?;
+                if !(3..=4).contains(&args.len()) {
+                    return self.err("lim expects 3 or 4 arguments");
+                }
+                let var = self.var_from_expr(&args[1], "lim")?;
+                let target = Box::new(args[2].clone());
+                let direction = if let Some(dir) = args.get(3) {
+                    match self.var_from_expr(dir, "lim direction")?.as_str() {
+                        "left" => LimitDirection::Left,
+                        "right" => LimitDirection::Right,
+                        other => {
+                            return self.err(format!(
+                                "unknown limit direction {other:?} (expected left or right)"
+                            ));
+                        }
+                    }
+                } else {
+                    LimitDirection::TwoSided
+                };
+                Ok(Some(Expr::Limit {
+                    var,
+                    target,
+                    direction,
+                    body: Box::new(args[0].clone()),
+                }))
+            }
+            "grad" => {
+                let args = self.parse_call_args()?;
+                if args.len() < 2 {
+                    return self.err("grad expects an expression and at least one variable");
+                }
+                let mut vars = Vec::with_capacity(args.len() - 1);
+                for arg in &args[1..] {
+                    vars.push(self.var_from_expr(arg, "grad")?);
+                }
+                Ok(Some(Expr::Gradient {
+                    vars,
+                    body: Box::new(args[0].clone()),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_iteration_call(&mut self, name: &str) -> Result<Expr, ParseError> {
+        if self.eat_op(')') {
+            return Ok(Expr::Call {
+                name: name.to_string(),
+                args: Vec::new(),
+            });
+        }
+        let first = self.expr()?;
+        let mut args = vec![first];
+        if self.eat_op(',') {
+            if let (Some(Tok::Ident(var)), Some(Tok::Ident(kw))) =
+                (self.peek().cloned(), self.peek_at(1).cloned())
+                && kw == "in"
+                && is_valid_identifier(&var)
+                && !is_reserved_name(&var)
+            {
+                self.i += 2;
+                let iterable = self.expr()?;
+                if !self.eat_op(')') {
+                    return self.err("expected ')'");
+                }
+                let body = Box::new(args.remove(0));
+                let bounds = IterationBounds::Range(Box::new(iterable));
+                return Ok(if name == "sum" {
+                    Expr::Summation { var, bounds, body }
+                } else {
+                    Expr::Product { var, bounds, body }
+                });
+            }
+            loop {
+                let arg = self.expr()?;
+                args.push(arg);
+                if self.eat_op(',') {
+                    continue;
+                }
                 if self.eat_op(')') {
-                    return Ok(Expr::Call { name: s, args });
+                    break;
                 }
+                return self.err("expected ',' or ')'");
+            }
+        } else if !self.eat_op(')') {
+            return self.err("expected ',' or ')'");
+        }
+        if args.len() == 4
+            && let Expr::Ident(var) = &args[1]
+        {
+            let var = var.clone();
+            let body = Box::new(args[0].clone());
+            let bounds = IterationBounds::Bounds {
+                lower: Box::new(args[2].clone()),
+                upper: Box::new(args[3].clone()),
+            };
+            return Ok(if name == "sum" {
+                Expr::Summation { var, bounds, body }
+            } else {
+                Expr::Product { var, bounds, body }
+            });
+        }
+        Ok(Expr::Call {
+            name: name.to_string(),
+            args,
+        })
+    }
+
+    fn parse_program_block(&mut self) -> Result<Expr, ParseError> {
+        let steps = self.parse_steps_block()?;
+        Ok(Expr::Program(steps))
+    }
+
+    fn parse_steps_block(&mut self) -> Result<Vec<ProgramStep>, ParseError> {
+        if !self.eat_op('{') {
+            return self.err("expected '{' to start block");
+        }
+        let mut steps = Vec::new();
+        loop {
+            while self.eat_op(';') {}
+            if matches!(self.peek(), Some(Tok::Op('}'))) {
+                break;
+            }
+            if self.peek().is_none() {
+                return self.err("unterminated program block");
+            }
+            steps.push(self.parse_program_step()?);
+        }
+        if !self.eat_op('}') {
+            return self.err("expected '}' to close block");
+        }
+        Ok(steps)
+    }
+
+    fn parse_program_step(&mut self) -> Result<ProgramStep, ParseError> {
+        if let Some(Tok::Ident(kw)) = self.peek().cloned() {
+            match kw.as_str() {
+                "if" if self.peek_at(1) != Some(&Tok::Op('(')) => {
+                    return self.parse_if_step();
+                }
+                "for" => {
+                    self.i += 1;
+                    let var = self.expect_ident("loop variable after 'for'")?;
+                    if !self.eat_ident("in") {
+                        return self.err("expected 'in' after for loop variable");
+                    }
+                    let iterable = self.expr()?;
+                    let body = self.parse_steps_block()?;
+                    return Ok(ProgramStep::For {
+                        var,
+                        iterable,
+                        body,
+                    });
+                }
+                "while" => {
+                    self.i += 1;
+                    let condition = self.expr()?;
+                    let body = self.parse_steps_block()?;
+                    return Ok(ProgramStep::While { condition, body });
+                }
+                "try" => {
+                    self.i += 1;
+                    let body = self.parse_steps_block()?;
+                    if !self.eat_ident("on") || !self.eat_ident("error") {
+                        return self.err("expected 'on error' after try block");
+                    }
+                    let on_error = self.parse_steps_block()?;
+                    return Ok(ProgramStep::Try { body, on_error });
+                }
+                "return" => {
+                    self.i += 1;
+                    let expr = self.expr()?;
+                    return Ok(ProgramStep::Return(expr));
+                }
+                "break" => {
+                    self.i += 1;
+                    return Ok(ProgramStep::Break);
+                }
+                "continue" => {
+                    self.i += 1;
+                    return Ok(ProgramStep::Continue);
+                }
+                _ => {}
+            }
+        }
+        let save = self.i;
+        if let Ok(target) = self.postfix()
+            && matches!(target, Expr::Ident(_) | Expr::Index { .. })
+            && self.eat_tok(&Tok::LocalAssign)
+        {
+            let expr = self.expr()?;
+            return Ok(ProgramStep::LocalAssign { target, expr });
+        }
+        self.i = save;
+        let expr = self.expr()?;
+        Ok(ProgramStep::Expr(expr))
+    }
+
+    fn parse_if_step(&mut self) -> Result<ProgramStep, ParseError> {
+        self.i += 1; // if
+        let condition = self.expr()?;
+        let then_body = self.parse_steps_block()?;
+        let mut branches = Vec::new();
+        let mut else_body = None;
+        while let Some(Tok::Ident(kw)) = self.peek().cloned() {
+            if kw == "else" && matches!(self.peek_at(1), Some(Tok::Ident(next)) if next == "if") {
+                self.i += 2;
+                let cond = self.expr()?;
+                let body = self.parse_steps_block()?;
+                branches.push(ConditionalBranch::else_if(cond, body));
+            } else if kw == "also"
+                && matches!(self.peek_at(1), Some(Tok::Ident(next)) if next == "if")
+            {
+                self.i += 2;
+                let cond = self.expr()?;
+                let body = self.parse_steps_block()?;
+                branches.push(ConditionalBranch::also_if(cond, body));
+            } else if kw == "elseif" {
+                self.i += 1;
+                let cond = self.expr()?;
+                let body = self.parse_steps_block()?;
+                branches.push(ConditionalBranch::else_if(cond, body));
+            } else if kw == "alsoif" {
+                self.i += 1;
+                let cond = self.expr()?;
+                let body = self.parse_steps_block()?;
+                branches.push(ConditionalBranch::also_if(cond, body));
+            } else if kw == "else" {
+                self.i += 1;
+                let body = self.parse_steps_block()?;
+                else_body = Some(body);
+                break;
+            } else {
+                break;
+            }
+        }
+        Ok(ProgramStep::If {
+            condition,
+            then_body,
+            branches,
+            else_body,
+        })
+    }
+
+    fn parse_symbolic_arg(&mut self) -> Result<Expr, ParseError> {
+        let lhs = self.expr()?;
+        if self.eat_op('=') {
+            let rhs = self.expr()?;
+            return Ok(Expr::Compare {
+                op: CompareOp::Eq,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            });
+        }
+        Ok(lhs)
+    }
+
+    fn is_flag_ident(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "hide_lhs" | "hide-lhs" | "hide_keywords" | "hide-keywords"
+        )
+    }
+
+    fn try_parse_symbolic_flag(
+        &mut self,
+        hide_lhs: &mut bool,
+        hide_keywords: &mut bool,
+    ) -> Result<bool, ParseError> {
+        // Bracketed comma/space-separated flag list: `[hide_lhs, hide_keywords]`.
+        if matches!(self.peek(), Some(Tok::Op('['))) {
+            let save = self.i;
+            self.i += 1;
+            let mut saw = false;
+            loop {
+                while self.eat_op(',') {}
+                if self.eat_op(']') {
+                    if saw {
+                        return Ok(true);
+                    }
+                    break;
+                }
+                if let Some(Tok::Ident(name)) = self.peek().cloned() {
+                    if name == "hide" {
+                        self.i += 1;
+                        if self.eat_op('-')
+                            && let Some(Tok::Ident(part)) = self.peek().cloned()
+                        {
+                            match part.as_str() {
+                                "lhs" => {
+                                    self.i += 1;
+                                    *hide_lhs = true;
+                                    saw = true;
+                                    continue;
+                                }
+                                "keywords" => {
+                                    self.i += 1;
+                                    *hide_keywords = true;
+                                    saw = true;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    match name.as_str() {
+                        "hide_lhs" | "hide-lhs" => {
+                            self.i += 1;
+                            *hide_lhs = true;
+                            saw = true;
+                            continue;
+                        }
+                        "hide_keywords" | "hide-keywords" => {
+                            self.i += 1;
+                            *hide_keywords = true;
+                            saw = true;
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
+                break;
+            }
+            if saw {
+                if !self.eat_op(']') {
+                    self.i = save;
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            self.i = save;
+        }
+        if let Some(Tok::Ident(name)) = self.peek().cloned() {
+            if name == "hide" {
+                if matches!(self.peek_at(1), Some(Tok::Op('-')))
+                    && let Some(Tok::Ident(part)) = self.peek_at(2).cloned()
+                {
+                    match part.as_str() {
+                        "lhs" => {
+                            self.i += 3;
+                            *hide_lhs = true;
+                            return Ok(true);
+                        }
+                        "keywords" => {
+                            self.i += 3;
+                            *hide_keywords = true;
+                            return Ok(true);
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(false);
+            }
+            match name.as_str() {
+                "hide_lhs" => {
+                    self.i += 1;
+                    *hide_lhs = true;
+                    return Ok(true);
+                }
+                "hide_keywords" => {
+                    self.i += 1;
+                    *hide_keywords = true;
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn next_is_symbolic_flag(&self) -> bool {
+        match self.peek() {
+            Some(Tok::Ident(name)) if self.is_flag_ident(name) => true,
+            Some(Tok::Ident(name)) if name == "hide" => {
+                matches!(self.peek_at(1), Some(Tok::Op('-')))
+            }
+            Some(Tok::Op('[')) => true,
+            _ => false,
+        }
+    }
+
+    fn parse_symbolic_tail(&mut self) -> Result<(Vec<SymbolicKeyword>, bool, bool), ParseError> {
+        let mut keywords = Vec::new();
+        let mut hide_lhs = false;
+        let mut hide_keywords = false;
+        loop {
+            while self.eat_op(',') || self.eat_op(';') {}
+            if self.peek().is_none() || matches!(self.peek(), Some(Tok::Op('='))) {
+                break;
+            }
+            if self.try_parse_symbolic_flag(&mut hide_lhs, &mut hide_keywords)? {
+                continue;
+            }
+            let name = self.expect_ident("symbolic keyword")?;
+            let mut arguments = Vec::new();
+            if self.eat_op('(') {
+                if !self.eat_op(')') {
+                    loop {
+                        if self.try_parse_symbolic_flag(&mut hide_lhs, &mut hide_keywords)? {
+                            if self.eat_op(')') {
+                                break;
+                            }
+                            continue;
+                        }
+                        arguments.push(self.parse_symbolic_arg()?);
+                        if self.eat_op(',') {
+                            continue;
+                        }
+                        if self.eat_op(')') {
+                            break;
+                        }
+                        return self.err("expected ',' or ')' in symbolic keyword arguments");
+                    }
+                }
+            } else if self.eat_op(',') {
                 loop {
-                    args.push(self.expr()?);
+                    if self.next_is_symbolic_flag()
+                        && self.try_parse_symbolic_flag(&mut hide_lhs, &mut hide_keywords)?
+                    {
+                        break;
+                    }
+                    if matches!(self.peek(), Some(Tok::SymbolicArrow | Tok::Op(';'))) {
+                        break;
+                    }
+                    arguments.push(self.parse_symbolic_arg()?);
                     if self.eat_op(',') {
                         continue;
                     }
-                    if self.eat_op(')') {
-                        break;
-                    }
-                    return self.err("expected ',' or ')'");
+                    break;
                 }
-                Ok(Expr::Call { name: s, args })
+            } else if self.peek().is_some()
+                && !matches!(
+                    self.peek(),
+                    Some(Tok::SymbolicArrow | Tok::Op(';') | Tok::Op('='))
+                )
+                && !self.next_is_symbolic_flag()
+            {
+                arguments.push(self.parse_symbolic_arg()?);
+            }
+            keywords.push(SymbolicKeyword { name, arguments });
+            if self.eat_tok(&Tok::SymbolicArrow) || self.eat_op(';') {
+                continue;
+            }
+            if self.next_is_symbolic_flag() {
+                continue;
+            }
+            // A comma at top level begins modifiers/arguments for this keyword
+            // or the next stacked keyword; loop only if it can be consumed.
+            if matches!(self.peek(), Some(Tok::Op(','))) {
+                continue;
+            }
+            break;
+        }
+        Ok((keywords, hide_lhs, hide_keywords))
+    }
+
+    fn atom(&mut self) -> Result<Expr, ParseError> {
+        match self.peek() {
+            Some(Tok::Num(_)) => self.atom_number(),
+            Some(Tok::Bool(flag)) => {
+                let flag = *flag;
+                self.i += 1;
+                Ok(Expr::Bool(flag))
+            }
+            Some(Tok::Str(_)) => {
+                let Some(Tok::Str(text)) = self.peek().cloned() else {
+                    unreachable!()
+                };
+                self.i += 1;
+                Ok(Expr::String(text))
+            }
+            Some(Tok::Ident(_)) => {
+                let Some(Tok::Ident(name)) = self.peek().cloned() else {
+                    unreachable!()
+                };
+                self.i += 1;
+                self.atom_ident(name)
+            }
+            Some(Tok::Symbol(sym)) => {
+                let sym = *sym;
+                self.i += 1;
+                self.atom_symbol(sym)
+            }
+            Some(Tok::Op('|')) => {
+                self.i += 1;
+                let inner = self.expr()?;
+                if !self.eat_op('|') {
+                    return self.err("expected closing '|'");
+                }
+                // `abs` accepts scalars (absolute value) and square matrices
+                // (determinant), matching Mathcad's `|x|` / `|M|` outfix bars.
+                Ok(Expr::Call {
+                    name: "abs".into(),
+                    args: vec![inner],
+                })
             }
             Some(Tok::Op('[')) => {
                 self.i += 1;
@@ -572,14 +1282,76 @@ impl Parser {
             }
             Some(Tok::Op('(')) => {
                 self.i += 1;
-                let e = self.expr()?;
-                if !self.eat_op(')') {
-                    return self.err("expected ')'");
-                }
-                Ok(e)
+                self.parse_paren()
             }
+            Some(Tok::Op('{')) => self.parse_program_block(),
             _ => self.err("expected a number, literal, name, '[' or '('"),
         }
+    }
+
+    fn atom_number(&mut self) -> Result<Expr, ParseError> {
+        let Some(Tok::Num(n)) = self.peek() else {
+            return self.err("expected a number");
+        };
+        let n = *n;
+        self.i += 1;
+        if let Some(Tok::Ident(unit)) = self.peek().cloned()
+            && is_affine_unit(&unit)
+        {
+            self.i += 1;
+            return Ok(Expr::AffineQuantity { value: n, unit });
+        }
+        Ok(Expr::Number(n))
+    }
+
+    fn atom_ident(&mut self, s: String) -> Result<Expr, ParseError> {
+        if !self.eat_op('(') {
+            return Ok(Expr::Ident(s));
+        }
+        if let Some(expr) = self.parse_special_call(&s)? {
+            return Ok(expr);
+        }
+        let args = self.parse_call_args()?;
+        Ok(Expr::Call { name: s, args })
+    }
+
+    fn atom_symbol(&mut self, sym: char) -> Result<Expr, ParseError> {
+        match sym {
+            '∫' | '∏' | '∇' => {
+                if !self.eat_op('(') {
+                    return self.err(format!("expected '(' after {sym:?} calculus operator"));
+                }
+                let special_name = match sym {
+                    '∫' => "∫",
+                    '∏' => "prod",
+                    '∇' => "grad",
+                    _ => unreachable!(),
+                };
+                match self.parse_special_call(special_name)? {
+                    Some(expr) => Ok(expr),
+                    None => self.err(format!("unsupported calculus operator {sym:?}")),
+                }
+            }
+            '∑' => {
+                if self.eat_op('(') {
+                    match self.parse_special_call("sum")? {
+                        Some(expr) => Ok(expr),
+                        None => self.err("unsupported summation operator"),
+                    }
+                } else {
+                    Ok(Expr::vector_sum(self.unary()?))
+                }
+            }
+            _ => self.err("unexpected symbol"),
+        }
+    }
+
+    fn parse_paren(&mut self) -> Result<Expr, ParseError> {
+        let e = self.expr()?;
+        if !self.eat_op(')') {
+            return self.err("expected ')'");
+        }
+        Ok(e)
     }
 }
 
@@ -680,26 +1452,49 @@ fn try_function_header(
     Ok(Some((name, params, close + 2)))
 }
 
+fn is_symbolic_function_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "simplify"
+            | "expand"
+            | "factor"
+            | "collect"
+            | "coeffs"
+            | "substitute"
+            | "parfrac"
+            | "combine"
+            | "float"
+            | "explicit"
+            | "assume"
+            | "solve"
+            | "diff"
+            | "differentiate"
+            | "integrate"
+            | "int"
+            | "series"
+            | "limit"
+            | "rewrite"
+            | "confrac"
+            | "laplace"
+            | "fourier"
+            | "ztrans"
+    )
+}
+
 /// Parse one math region.
 pub fn parse_statement(src: &str) -> Result<Statement, ParseError> {
     let toks = lex(src)?;
+    let end = src.chars().count();
     if let Some((name, params, after_define)) = try_function_header(&toks)? {
-        let mut p = Parser {
-            toks,
-            i: after_define,
-            end: src.chars().count(),
-        };
+        let mut p = Parser::new(toks, end);
+        p.i = after_define;
         let body = p.expr()?;
         if p.i != p.toks.len() {
             return p.err("unexpected input after expression");
         }
         return Ok(Statement::DefineFunction { name, params, body });
     }
-    let mut p = Parser {
-        toks,
-        i: 0,
-        end: src.chars().count(),
-    };
+    let mut p = Parser::new(toks, end);
 
     if let (Some(Tok::Ident(name)), Some(Tok::Define)) =
         (p.toks.first().map(|t| &t.1), p.toks.get(1).map(|t| &t.1))
@@ -712,8 +1507,48 @@ pub fn parse_statement(src: &str) -> Result<Statement, ParseError> {
         }
         return Ok(Statement::Define { name, expr });
     }
+    if let (Some(Tok::Ident(name)), Some(Tok::GlobalDefine)) =
+        (p.toks.first().map(|t| &t.1), p.toks.get(1).map(|t| &t.1))
+    {
+        let name = name.clone();
+        p.i = 2;
+        let expr = p.expr()?;
+        if p.i != p.toks.len() {
+            return p.err("unexpected input after expression");
+        }
+        return Ok(Statement::GlobalDefine { name, expr });
+    }
 
     let expr = p.expr()?;
+    if p.eat_tok(&Tok::SymbolicArrow) {
+        let (mut keywords, hide_lhs, hide_keywords) = p.parse_symbolic_tail()?;
+        p.eat_op('=');
+        if p.i != p.toks.len() {
+            return p.err("unexpected input after expression");
+        }
+        if keywords.is_empty()
+            && let Expr::Call { name, args } = &expr
+            && is_symbolic_function_keyword(name)
+            && let Some((first, rest)) = args.split_first()
+        {
+            keywords.push(SymbolicKeyword {
+                name: name.clone(),
+                arguments: rest.to_vec(),
+            });
+            return Ok(Statement::SymbolicEval {
+                expr: first.clone(),
+                keywords,
+                hide_lhs,
+                hide_keywords,
+            });
+        }
+        return Ok(Statement::SymbolicEval {
+            expr,
+            keywords,
+            hide_lhs,
+            hide_keywords,
+        });
+    }
     p.eat_op('=');
     if p.i != p.toks.len() {
         return p.err("unexpected input after expression");

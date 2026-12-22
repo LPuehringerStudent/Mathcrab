@@ -10,7 +10,7 @@
 use mathcrab_core::{Expr, Statement};
 use mathcrab_document::{Page, Position, Region, RegionKind, RichTextDocument, Size, Worksheet};
 
-use crate::domain::{PAGE_GAP, REGION_PADDING, Size as DisplaySize, page_layouts};
+use crate::domain::{PAGE_GAP, REGION_PADDING, Size as DisplaySize, page_layouts_for_mode};
 use crate::render_bridge::Point;
 
 /// Default arrow-key move step in points.
@@ -61,7 +61,7 @@ impl RegionTool {
 
 /// Resolve a pointer position to the page containing it, if any.
 pub fn page_at_doc_point(worksheet: &Worksheet, point: Point) -> Option<usize> {
-    page_layouts(&worksheet.pages)
+    page_layouts_for_mode(&worksheet.pages, worksheet.page_presentation.view_mode)
         .into_iter()
         .find(|page| page.rect().contains(point))
         .map(|page| page.index)
@@ -69,7 +69,7 @@ pub fn page_at_doc_point(worksheet: &Worksheet, point: Point) -> Option<usize> {
 
 /// Choose the page nearest to a document y coordinate (clamped to first/last).
 pub fn nearest_page_for_doc_y(worksheet: &Worksheet, doc_y: f32) -> usize {
-    let layouts = page_layouts(&worksheet.pages);
+    let layouts = page_layouts_for_mode(&worksheet.pages, worksheet.page_presentation.view_mode);
     if layouts.is_empty() {
         return 0;
     }
@@ -197,7 +197,7 @@ pub fn move_region_to_doc_point(
         return false;
     }
     let target_page = nearest_page_for_doc_y(worksheet, doc_point.y);
-    let layouts = page_layouts(&worksheet.pages);
+    let layouts = page_layouts_for_mode(&worksheet.pages, worksheet.page_presentation.view_mode);
     let Some(layout) = layouts.get(target_page).copied() else {
         return false;
     };
@@ -239,7 +239,7 @@ pub fn move_region_by_paged(
         return false;
     };
     let current_page = worksheet.region_page(id).unwrap_or(0);
-    let layouts = page_layouts(&worksheet.pages);
+    let layouts = page_layouts_for_mode(&worksheet.pages, worksheet.page_presentation.view_mode);
     let Some(current) = layouts.get(current_page).copied() else {
         return false;
     };
@@ -493,7 +493,7 @@ mod tests {
             width: 80.0,
             height: 30.0,
         };
-        let layouts = page_layouts(&ws.pages);
+        let layouts = crate::domain::page_layouts(&ws.pages);
         let target_doc = Point {
             x: layouts[page_one].origin.x + 50.0,
             y: layouts[page_one].origin.y + 60.0,

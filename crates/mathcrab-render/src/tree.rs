@@ -31,6 +31,20 @@ pub enum Box {
     Radical(Radical),
     /// A rectangular grid of boxes.
     Matrix(Matrix),
+    /// An expression with a conjugate overbar or vectorize arrow accent.
+    Accent(Accent),
+    /// A fraction-style derivative operator followed by its expression.
+    Derivative(DerivativeBox),
+    /// A tall integral sign with stacked limits and a differential.
+    Integral(IntegralBox),
+    /// A tall summation/product sign with stacked bounds and a body.
+    BigOperator(BigOperatorBox),
+    /// A limit operator with its approach condition underneath and body.
+    Limit(LimitBox),
+    /// A vertical-bar program block with indented steps.
+    Program(ProgramBox),
+    /// A symbolic evaluation arrow with stacked keywords and optional result.
+    Symbolic(SymbolicBox),
 }
 
 /// Alias for the root layout tree node.
@@ -50,6 +64,13 @@ impl LayoutBox {
             Self::Subscript(node) => node.metrics,
             Self::Radical(node) => node.metrics,
             Self::Matrix(node) => node.metrics,
+            Self::Accent(node) => node.metrics,
+            Self::Derivative(node) => node.metrics,
+            Self::Integral(node) => node.metrics,
+            Self::BigOperator(node) => node.metrics,
+            Self::Limit(node) => node.metrics,
+            Self::Program(node) => node.metrics,
+            Self::Symbolic(node) => node.metrics,
         }
     }
 
@@ -381,4 +402,161 @@ pub struct Matrix {
     pub column_gap: Width,
     /// Vertical spacing between adjacent rows.
     pub row_gap: Height,
+}
+
+/// Accent kind drawn over an expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentKind {
+    /// Complex conjugate overbar (`x̄`).
+    Conjugate,
+    /// Element-wise vectorize arrow (`→`).
+    Vectorize,
+}
+
+/// An accent (overbar or arrow) drawn above a child expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Accent {
+    /// Bounding metrics of the accented expression.
+    pub metrics: Metrics,
+    /// Expression under the accent.
+    pub child: std::boxed::Box<LayoutBox>,
+    /// Accent kind (overbar or vectorize arrow).
+    pub kind: AccentKind,
+    /// Vertical clearance between the child top and the accent.
+    pub clearance: Height,
+    /// Stroke thickness of the accent.
+    pub rule_thickness: Height,
+}
+
+/// A fraction-style derivative or partial derivative operator followed by its
+/// body expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivativeBox {
+    /// Bounding metrics of the operator-plus-body box.
+    pub metrics: Metrics,
+    /// Derivative numerator (`d` / `d^n` / `∂` / `∂^n`).
+    pub numerator: std::boxed::Box<LayoutBox>,
+    /// Derivative denominator (`dx` / `dx^n` / `∂x` / `∂x^n`).
+    pub denominator: std::boxed::Box<LayoutBox>,
+    /// Differentiated expression to the right of the operator.
+    pub body: std::boxed::Box<LayoutBox>,
+    /// Clearance on each side of the fraction bar.
+    pub gap: Height,
+    /// Thickness of the fraction bar.
+    pub rule_thickness: Height,
+    /// Horizontal padding around the numerator/denominator.
+    pub padding: Width,
+    /// Horizontal gap between the derivative operator and its body.
+    pub body_gap: Width,
+}
+
+/// A tall integral sign with upper/lower limits, integrand and differential.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntegralBox {
+    /// Bounding metrics of the integral expression.
+    pub metrics: Metrics,
+    /// Tall integral glyph.
+    pub symbol: std::boxed::Box<LayoutBox>,
+    /// Upper integration limit stacked above the integral sign.
+    pub upper: Option<std::boxed::Box<LayoutBox>>,
+    /// Lower integration limit stacked below the integral sign.
+    pub lower: Option<std::boxed::Box<LayoutBox>>,
+    /// Integrand expression to the right of the integral sign.
+    pub integrand: std::boxed::Box<LayoutBox>,
+    /// Differential suffix (`dx`).
+    pub differential: std::boxed::Box<LayoutBox>,
+    /// Vertical gap between a limit and the integral sign.
+    pub limit_gap: Height,
+    /// Horizontal gap between the limit column and the integrand.
+    pub gap: Width,
+    /// Horizontal gap between the integrand and the differential.
+    pub differential_gap: Width,
+}
+
+/// A tall summation or product sign with stacked bounds above/below and body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BigOperatorBox {
+    /// Bounding metrics of the big-operator expression.
+    pub metrics: Metrics,
+    /// Large operator glyph (`∑` or `∏`).
+    pub symbol: std::boxed::Box<LayoutBox>,
+    /// Upper bound stacked above the symbol.
+    pub upper: Option<std::boxed::Box<LayoutBox>>,
+    /// Lower bound stacked below the symbol.
+    pub lower: Option<std::boxed::Box<LayoutBox>>,
+    /// Summand/product body to the right of the symbol column.
+    pub body: std::boxed::Box<LayoutBox>,
+    /// Vertical gap between a bound and the symbol.
+    pub limit_gap: Height,
+    /// Horizontal gap between the symbol column and the body.
+    pub gap: Width,
+}
+
+/// A limit operator with its approach condition underneath and body to right.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitBox {
+    /// Bounding metrics of the limit expression.
+    pub metrics: Metrics,
+    /// `lim` label.
+    pub label: std::boxed::Box<LayoutBox>,
+    /// Approach condition (`x → a` / `x → a⁺`) below the label.
+    pub condition: std::boxed::Box<LayoutBox>,
+    /// Expression whose limit is taken, to the right.
+    pub body: std::boxed::Box<LayoutBox>,
+    /// Vertical gap between label and condition.
+    pub under_gap: Height,
+    /// Horizontal gap between the limit operator and body.
+    pub gap: Width,
+}
+
+/// One indented line inside a program block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramLine {
+    /// Indentation level (0 for top-level steps, 1+ inside control bodies).
+    pub indent: usize,
+    /// Laid-out content of the line (keywords, assignment, or expression).
+    pub content: std::boxed::Box<LayoutBox>,
+}
+
+/// A vertical-bar program block with indented steps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramBox {
+    /// Bounding metrics of the program block.
+    pub metrics: Metrics,
+    /// Program lines in source order.
+    pub lines: Vec<ProgramLine>,
+    /// Vertical gap between consecutive lines.
+    pub line_gap: Height,
+    /// Horizontal indentation per nesting level.
+    pub indent_width: Width,
+    /// Width of the vertical left bar.
+    pub bar_width: Width,
+    /// Horizontal gap between the vertical bar and line content.
+    pub bar_gap: Width,
+    /// Vertical padding above the first and below the last line.
+    pub padding: Height,
+}
+
+/// A symbolic evaluation box: optional left expression, keyword stack above
+/// the arrow, arrow glyph, and optional result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolicBox {
+    /// Bounding metrics of the symbolic evaluation.
+    pub metrics: Metrics,
+    /// Left-hand expression (omitted when `hide_lhs` is set).
+    pub lhs: Option<std::boxed::Box<LayoutBox>>,
+    /// Stacked keyword/modifier boxes above the arrow.
+    pub keywords: Vec<LayoutBox>,
+    /// Right-arrow glyph box.
+    pub arrow: std::boxed::Box<LayoutBox>,
+    /// Optional symbolic result to the right of the arrow.
+    pub result: Option<std::boxed::Box<LayoutBox>>,
+    /// Vertical gap between stacked keywords and between stack and arrow.
+    pub keyword_gap: Height,
+    /// Horizontal gap around the arrow column.
+    pub gap: Width,
+    /// Whether the left-hand expression is hidden.
+    pub hide_lhs: bool,
+    /// Whether the keyword stack is hidden.
+    pub hide_keywords: bool,
 }

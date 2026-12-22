@@ -109,7 +109,7 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
     let _ = region;
     let mut symbols = StatementSymbols::default();
     let body = match statement {
-        Statement::Define { name, expr } => {
+        Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
             symbols.defines.push(SymbolDef {
                 name: name.clone(),
                 kind: SymbolKind::Variable,
@@ -139,7 +139,7 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
             }
             Some(expr)
         }
-        Statement::Evaluate(expr) => Some(expr),
+        Statement::SymbolicEval { expr, .. } | Statement::Evaluate(expr) => Some(expr),
     };
 
     if let Some(expr) = body {
@@ -150,7 +150,10 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
     let defines_function = matches!(statement, Statement::DefineFunction { .. });
     let own_name = match statement {
         Statement::DefineFunction { name, .. } => Some(name.as_str()),
-        Statement::Define { .. } | Statement::Evaluate(_) => None,
+        Statement::Define { .. }
+        | Statement::GlobalDefine { .. }
+        | Statement::Evaluate(_)
+        | Statement::SymbolicEval { .. } => None,
     };
     let params: BTreeSet<&str> = symbols.params.iter().map(String::as_str).collect();
 
@@ -281,6 +284,32 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
         }
     }
     references
+}
+
+/// Merge symbol summaries from multiple statements attached to one region.
+fn merge_statement_symbols(region: RegionId, statements: &[Statement]) -> StatementSymbols {
+    let mut merged = StatementSymbols::default();
+    let mut free: BTreeSet<SymbolRef> = BTreeSet::new();
+    let mut captured: BTreeSet<SymbolRef> = BTreeSet::new();
+    let mut self_refs: BTreeSet<SymbolRef> = BTreeSet::new();
+    for statement in statements {
+        let symbols = extract_statement_symbols(region, statement);
+        merged.defines.extend(symbols.defines);
+        merged.references.extend(symbols.references);
+        if merged.params.is_empty() {
+            merged.params = symbols.params;
+        }
+        merged.duplicate_params.extend(symbols.duplicate_params);
+        merged.truncated |= symbols.truncated;
+        merged.uses_self |= symbols.uses_self;
+        free.extend(symbols.free_references);
+        captured.extend(symbols.captured);
+        self_refs.extend(symbols.self_references);
+    }
+    merged.free_references = free.into_iter().collect();
+    merged.captured = captured.into_iter().collect();
+    merged.self_references = self_refs.into_iter().collect();
+    merged
 }
 
 /// True for names treated as constants or units when unbound.
@@ -414,8 +443,10 @@ pub fn extract_plot_symbols(region: RegionId, expressions: &[String]) -> Stateme
             continue;
         };
         let expr = match &statement {
-            Statement::Evaluate(expr) => expr,
-            Statement::Define { expr, .. } | Statement::DefineFunction { body: expr, .. } => expr,
+            Statement::Evaluate(expr) | Statement::SymbolicEval { expr, .. } => expr,
+            Statement::Define { expr, .. }
+            | Statement::GlobalDefine { expr, .. }
+            | Statement::DefineFunction { body: expr, .. } => expr,
         };
         let collected = collect_references(expr, &mut truncated);
         for reference in collected {
@@ -444,11 +475,27 @@ impl DependencyIndex {
     /// empty math regions; those still appear in [`Self::order`] so callers
     /// can keep deterministic plans and reading-order positions.
     pub fn build(regions: &[(RegionId, Option<Statement>)]) -> Self {
-        let inputs: Vec<(RegionId, Option<Statement>, Vec<String>)> = regions
+        let inputs: Vec<(RegionId, Vec<Statement>, Vec<String>)> = regions
             .iter()
-            .map(|(id, statement)| (*id, statement.clone(), Vec::new()))
+            .map(|(id, statement)| {
+                (
+                    *id,
+                    statement.iter().cloned().collect::<Vec<Statement>>(),
+                    Vec::new(),
+                )
+            })
             .collect();
-        Self::build_with_plots(&inputs)
+        Self::build_combined(&inputs)
+    }
+
+    /// Build the dependency index when one region (such as an input table)
+    /// contributes multiple synthetic definition statements.
+    pub fn build_multi(regions: &[(RegionId, Vec<Statement>)]) -> Self {
+        let inputs: Vec<(RegionId, Vec<Statement>, Vec<String>)> = regions
+            .iter()
+            .map(|(id, statements)| (*id, statements.clone(), Vec::new()))
+            .collect();
+        Self::build_combined(&inputs)
     }
 
     /// Build the static dependency index including plot region expressions.
@@ -458,18 +505,34 @@ impl DependencyIndex {
     /// used only for dependency edges, so editing an upstream definition marks
     /// dependent plots dirty alongside math regions.
     pub fn build_with_plots(regions: &[(RegionId, Option<Statement>, Vec<String>)]) -> Self {
+        let inputs: Vec<(RegionId, Vec<Statement>, Vec<String>)> = regions
+            .iter()
+            .map(|(id, statement, plot_expressions)| {
+                (
+                    *id,
+                    statement.iter().cloned().collect::<Vec<Statement>>(),
+                    plot_expressions.clone(),
+                )
+            })
+            .collect();
+        Self::build_combined(&inputs)
+    }
+
+    /// Build the dependency index from zero or more synthetic statements per
+    /// region plus optional plot trace/axis expressions.
+    pub(crate) fn build_combined(regions: &[(RegionId, Vec<Statement>, Vec<String>)]) -> Self {
         let mut index = Self::default();
         let mut current: BTreeMap<String, RegionId> = BTreeMap::new();
 
-        for (region_id, statement, plot_expressions) in regions {
+        for (region_id, statements, plot_expressions) in regions {
             if index.order.contains(region_id) {
                 continue;
             }
             index.order.push(*region_id);
             index.dependencies.entry(*region_id).or_default();
             index.dependents.entry(*region_id).or_default();
-            let symbols = if let Some(statement) = statement {
-                extract_statement_symbols(*region_id, statement)
+            let symbols = if !statements.is_empty() {
+                merge_statement_symbols(*region_id, statements)
             } else if !plot_expressions.is_empty() {
                 extract_plot_symbols(*region_id, plot_expressions)
             } else {

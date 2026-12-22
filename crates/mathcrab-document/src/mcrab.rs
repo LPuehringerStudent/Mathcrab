@@ -6653,6 +6653,18 @@ impl CanonicalWriter {
                 )?;
                 self.out.push('\n');
             }
+            Statement::GlobalDefine { .. } => {
+                return Err(unsupported_feature(
+                    path,
+                    "global definition serialization is not yet supported in .mcrab v0",
+                ));
+            }
+            Statement::SymbolicEval { .. } => {
+                return Err(unsupported_feature(
+                    path,
+                    "symbolic evaluation serialization is not yet supported in .mcrab v0",
+                ));
+            }
         }
         self.push_indent(indent);
         self.out.push('}');
