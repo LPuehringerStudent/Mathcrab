@@ -231,6 +231,8 @@ fn math_region_with_style(
                     text: body_text.into(),
                     font_size: 12.0,
                     style,
+                    muted: false,
+                    rotation_deg: 0.0,
                     source: None,
                 }),
             },
