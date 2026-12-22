@@ -2375,6 +2375,21 @@ impl StructEditor {
         self.cursor.selected_path()
     }
 
+    /// Focus the first argument placeholder of the innermost function call
+    /// containing the cursor (used after inserting a call template so users
+    /// fill arguments left-to-right with `Tab`).
+    pub fn focus_first_call_argument(&mut self) -> bool {
+        for step in self.cursor.path.0.iter_mut().rev() {
+            if let PathStep::CallArg(index) = step {
+                *index = 0;
+                self.cursor.caret = 0;
+                self.cursor.selection_depth = 0;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Explicitly set the cursor (clearing invalid offsets).
     pub fn set_cursor(&mut self, cursor: EditCursor) {
         if let Some(node) = self.node_at(&cursor.path) {

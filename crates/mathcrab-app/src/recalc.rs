@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mathcrab_core::{EvalError, Statement, Value};
 use mathcrab_document::{CalculationSettings, TableData};
+use mathcrab_io::IoPolicy;
 
 use crate::calculation::environment_for_settings;
 use crate::dependency::{DependencyIndex, RegionId};
@@ -355,6 +356,7 @@ pub struct IncrementalEngine {
     eval_counts: BTreeMap<RegionId, u64>,
     last_report: SyncReport,
     calculation: CalculationSettings,
+    io_policy: Option<IoPolicy>,
 }
 
 impl IncrementalEngine {
@@ -366,6 +368,47 @@ impl IncrementalEngine {
     /// Worksheet calculation settings currently applied by the evaluator.
     pub fn calculation_settings(&self) -> &CalculationSettings {
         &self.calculation
+    }
+
+    /// Worksheet-relative file-access policy applied to I/O builtins.
+    pub fn io_policy(&self) -> Option<&IoPolicy> {
+        self.io_policy.as_ref()
+    }
+
+    /// Install or replace the sandboxed file-access policy.
+    ///
+    /// When the policy changes, every evaluable region is marked pending so
+    /// `READCSV`, `READEXCEL`, and other file-access results recompute against
+    /// the new worksheet folder or sandbox settings.
+    pub fn set_io_policy(&mut self, policy: Option<IoPolicy>) -> bool {
+        if self.io_policy == policy {
+            return false;
+        }
+        self.io_policy = policy;
+        let ids: Vec<RegionId> = self.order.clone();
+        for id in ids {
+            let has_content = self
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.spec.has_content());
+            if !has_content {
+                continue;
+            }
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.state = if entry.result.is_some() {
+                    RegionState::Stale
+                } else {
+                    RegionState::Pending
+                };
+            }
+            self.pending_dirty.insert(id);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generation = 1;
+        }
+        self.refresh_stale_states();
+        true
     }
 
     /// Configure `ORIGIN`, `TOL`, `CTOL`, and related calculation settings.
@@ -709,6 +752,7 @@ impl IncrementalEngine {
         let cycle_ids: BTreeSet<RegionId> = self.graph.cycles.iter().flatten().copied().collect();
         let order = self.order.clone();
         let mut env = environment_for_settings(&self.calculation);
+        env.set_io_policy(self.io_policy.clone());
         let mut evaluated = Vec::new();
 
         for id in order {
@@ -1099,8 +1143,19 @@ pub fn full_recompute_with_settings(
     specs: &[RegionSpec],
     settings: CalculationSettings,
 ) -> BTreeMap<RegionId, RegionEvaluation> {
+    full_recompute_with_settings_and_io(specs, settings, None)
+}
+
+/// Evaluate a complete snapshot with explicit calculation settings and a
+/// sandboxed file-access policy.
+pub fn full_recompute_with_settings_and_io(
+    specs: &[RegionSpec],
+    settings: CalculationSettings,
+    io_policy: Option<IoPolicy>,
+) -> BTreeMap<RegionId, RegionEvaluation> {
     let mut engine = IncrementalEngine::new();
     engine.set_calculation_settings(settings);
+    engine.set_io_policy(io_policy);
     engine.sync(specs);
     engine.evaluations_snapshot()
 }
