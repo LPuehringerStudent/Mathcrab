@@ -1,0 +1,1539 @@
+{
+  "format": "mathcrab.worksheet",
+  "version": 0,
+  "title": "Tensile Test Statistics & Curve Fitting",
+  "pages": [
+    {
+      "width": 612.0,
+      "height": 792.0
+    },
+    {
+      "width": 612.0,
+      "height": 792.0
+    },
+    {
+      "width": 612.0,
+      "height": 792.0
+    }
+  ],
+  "regions": [
+    {
+      "id": 0,
+      "page": 0,
+      "position": {
+        "x": 50.0,
+        "y": 54.0
+      },
+      "size": {
+        "width": 512.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "title"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Tensile Test Statistics & Curve Fitting"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Ten coupon measurements of extension (mm) versus tensile load (kN). The Input Table on page 2 defines x_mm and y_kN in reading order; the baseline vectors below are overridden by the table when present."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 1,
+      "page": 0,
+      "position": {
+        "x": 50.0,
+        "y": 136.0
+      },
+      "size": {
+        "width": 512.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "1 · Dataset overview"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "page": 0,
+      "position": {
+        "x": 50.0,
+        "y": 170.0
+      },
+      "size": {
+        "width": 512.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Baseline column vectors for the tensile test dataset. They mirror the Input Table values and keep headless evaluation deterministic when table editing is unavailable; the Input Table redefines the same variables in reading order."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 6,
+      "page": 0,
+      "position": {
+        "x": 50.0,
+        "y": 230.0
+      },
+      "size": {
+        "width": 504.0,
+        "height": 270.0
+      },
+      "show_border": true,
+      "kind": "area",
+      "collapsed": false,
+      "height": 270.0,
+      "locked": false,
+      "children": [
+        {
+          "id": 3,
+          "position": {
+            "x": 14.0,
+            "y": 24.0
+          },
+          "kind": "rich_text",
+          "rich_text": {
+            "paragraphs": [
+              {
+                "style": {
+                  "style_name": "heading2"
+                },
+                "inlines": [
+                  {
+                    "kind": "run",
+                    "text": "Baseline vectors (mm and kN)"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": 4,
+          "position": {
+            "x": 14.0,
+            "y": 66.0
+          },
+          "kind": "math",
+          "statement": {
+            "kind": "define",
+            "name": "x_mm",
+            "expr": {
+              "kind": "vector",
+              "items": [
+                {
+                  "kind": "number",
+                  "value": 0.5
+                },
+                {
+                  "kind": "number",
+                  "value": 1.0
+                },
+                {
+                  "kind": "number",
+                  "value": 1.5
+                },
+                {
+                  "kind": "number",
+                  "value": 2.0
+                },
+                {
+                  "kind": "number",
+                  "value": 2.5
+                },
+                {
+                  "kind": "number",
+                  "value": 3.0
+                },
+                {
+                  "kind": "number",
+                  "value": 3.5
+                },
+                {
+                  "kind": "number",
+                  "value": 4.0
+                },
+                {
+                  "kind": "number",
+                  "value": 4.5
+                },
+                {
+                  "kind": "number",
+                  "value": 5.0
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": 5,
+          "position": {
+            "x": 260.0,
+            "y": 66.0
+          },
+          "kind": "math",
+          "statement": {
+            "kind": "define",
+            "name": "y_kN",
+            "expr": {
+              "kind": "vector",
+              "items": [
+                {
+                  "kind": "number",
+                  "value": 1.4
+                },
+                {
+                  "kind": "number",
+                  "value": 3.1
+                },
+                {
+                  "kind": "number",
+                  "value": 4.6
+                },
+                {
+                  "kind": "number",
+                  "value": 6.0
+                },
+                {
+                  "kind": "number",
+                  "value": 7.3
+                },
+                {
+                  "kind": "number",
+                  "value": 8.4
+                },
+                {
+                  "kind": "number",
+                  "value": 9.2
+                },
+                {
+                  "kind": "number",
+                  "value": 9.8
+                },
+                {
+                  "kind": "number",
+                  "value": 10.1
+                },
+                {
+                  "kind": "number",
+                  "value": 10.2
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "page": 1,
+      "position": {
+        "x": 50.0,
+        "y": 54.0
+      },
+      "size": {
+        "width": 512.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "2 · Input Table and summary statistics"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "The table columns define the x_mm and y_kN vectors in reading order. Summary statistics and normal-distribution quantiles update when table cells change."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 9,
+      "page": 1,
+      "position": {
+        "x": 50.0,
+        "y": 130.0
+      },
+      "size": {
+        "width": 144.0,
+        "height": 214.0
+      },
+      "kind": "table",
+      "columns": [
+        {
+          "name": "x_mm"
+        },
+        {
+          "name": "y_kN"
+        }
+      ],
+      "rows": [
+        [0.5, 1.4],
+        [1.0, 3.1],
+        [1.5, 4.6],
+        [2.0, 6.0],
+        [2.5, 7.3],
+        [3.0, 8.4],
+        [3.5, 9.2],
+        [4.0, 9.8],
+        [4.5, 10.1],
+        [5.0, 10.2]
+      ]
+    },
+    {
+      "id": 10,
+      "page": 1,
+      "position": {
+        "x": 222.0,
+        "y": 136.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "n_pts",
+        "expr": {
+          "kind": "call",
+          "name": "length",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 11,
+      "page": 1,
+      "position": {
+        "x": 222.0,
+        "y": 164.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "mean_x",
+        "expr": {
+          "kind": "call",
+          "name": "mean",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 12,
+      "page": 1,
+      "position": {
+        "x": 222.0,
+        "y": 192.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "mean_y",
+        "expr": {
+          "kind": "call",
+          "name": "mean",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 13,
+      "page": 1,
+      "position": {
+        "x": 222.0,
+        "y": 220.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "s_x",
+        "expr": {
+          "kind": "call",
+          "name": "Stdev",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 14,
+      "page": 1,
+      "position": {
+        "x": 222.0,
+        "y": 248.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "s_y",
+        "expr": {
+          "kind": "call",
+          "name": "Stdev",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 15,
+      "page": 1,
+      "position": {
+        "x": 222.0,
+        "y": 276.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "corr_xy",
+        "expr": {
+          "kind": "call",
+          "name": "corr",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 16,
+      "page": 1,
+      "position": {
+        "x": 222.0,
+        "y": 304.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "p_2s",
+        "expr": {
+          "kind": "binary",
+          "op": "sub",
+          "lhs": {
+            "kind": "call",
+            "name": "pnorm",
+            "args": [
+              {
+                "kind": "number",
+                "value": 2.0
+              },
+              {
+                "kind": "number",
+                "value": 0.0
+              },
+              {
+                "kind": "number",
+                "value": 1.0
+              }
+            ]
+          },
+          "rhs": {
+            "kind": "call",
+            "name": "pnorm",
+            "args": [
+              {
+                "kind": "neg",
+                "expr": {
+                  "kind": "number",
+                  "value": 2.0
+                }
+              },
+              {
+                "kind": "number",
+                "value": 0.0
+              },
+              {
+                "kind": "number",
+                "value": 1.0
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 17,
+      "page": 1,
+      "position": {
+        "x": 222.0,
+        "y": 332.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "z_95",
+        "expr": {
+          "kind": "call",
+          "name": "qnorm",
+          "args": [
+            {
+              "kind": "number",
+              "value": 0.975
+            },
+            {
+              "kind": "number",
+              "value": 0.0
+            },
+            {
+              "kind": "number",
+              "value": 1.0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 18,
+      "page": 1,
+      "position": {
+        "x": 222.0,
+        "y": 360.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "pdf_peak",
+        "expr": {
+          "kind": "call",
+          "name": "dnorm",
+          "args": [
+            {
+              "kind": "number",
+              "value": 0.0
+            },
+            {
+              "kind": "number",
+              "value": 0.0
+            },
+            {
+              "kind": "number",
+              "value": 1.0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 19,
+      "page": 1,
+      "position": {
+        "x": 50.0,
+        "y": 396.0
+      },
+      "size": {
+        "width": 248.0,
+        "height": 220.0
+      },
+      "kind": "plot",
+      "plot_kind": "xy",
+      "title": "Standard normal PDF φ(z)",
+      "x_expression": "x",
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": null,
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": null
+      },
+      "x_axes": [
+        {
+          "min": -3.5,
+          "max": 3.5,
+          "tick_step": 1.0,
+          "scale": "linear",
+          "unit": null,
+          "label": "z",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": null,
+          "max": null,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": null,
+          "label": "φ(z)",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "φ(z)",
+          "x_expr": null,
+          "y_expr": "dnorm(x, 0, 1)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "solid",
+          "thickness": 2.0,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [23, 190, 207, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        }
+      ],
+      "markers": [],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": false,
+        "position": "top_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    },
+    {
+      "id": 23,
+      "page": 1,
+      "position": {
+        "x": 326.0,
+        "y": 396.0
+      },
+      "size": {
+        "width": 240.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading2"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Distribution checks"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Two-sigma probability: "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 20,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "p_2s"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": ". 95% normal quantile: "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 21,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "z_95"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": ". Peak standard-normal density: "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 22,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "pdf_peak"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": "."
+              }
+            ]
+          },
+          {
+            "style": {
+              "list_kind": "bullet"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "mean and Stdev describe the coupon sample; pnorm/qnorm map between z-scores and probability."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 25,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 54.0
+      },
+      "size": {
+        "width": 512.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "3 · Regression, spline and histogram diagnostics"
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Polynomial regression descriptors, a natural cubic spline and linear interpolation are evaluated at 2.5 mm extension. The histogram bins the load measurements for the bar plot."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 26,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 120.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "fit_lin",
+        "expr": {
+          "kind": "call",
+          "name": "regress",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            },
+            {
+              "kind": "number",
+              "value": 1.0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 27,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 146.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "fit_quad",
+        "expr": {
+          "kind": "call",
+          "name": "regress",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            },
+            {
+              "kind": "number",
+              "value": 2.0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 28,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 172.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "spline_fit",
+        "expr": {
+          "kind": "call",
+          "name": "cspline",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 29,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 198.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "slope_fit",
+        "expr": {
+          "kind": "call",
+          "name": "slope",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 30,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 224.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "intercept_fit",
+        "expr": {
+          "kind": "call",
+          "name": "intercept",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 31,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 250.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "lin_at_2_5",
+        "expr": {
+          "kind": "call",
+          "name": "linterp",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            },
+            {
+              "kind": "number",
+              "value": 2.5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 32,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 276.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "quad_at_2_5",
+        "expr": {
+          "kind": "call",
+          "name": "interp",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "fit_quad"
+            },
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            },
+            {
+              "kind": "number",
+              "value": 2.5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 33,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 302.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "spline_at_2_5",
+        "expr": {
+          "kind": "call",
+          "name": "interp",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "spline_fit"
+            },
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            },
+            {
+              "kind": "number",
+              "value": 2.5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 34,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 328.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define",
+        "name": "hist_data",
+        "expr": {
+          "kind": "call",
+          "name": "histogram",
+          "args": [
+            {
+              "kind": "number",
+              "value": 4.0
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 35,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 354.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "fit_line",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "call",
+          "name": "interp",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "fit_lin"
+            },
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            },
+            {
+              "kind": "ident",
+              "name": "x"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 36,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 380.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "fit_quad_curve",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "call",
+          "name": "interp",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "fit_quad"
+            },
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            },
+            {
+              "kind": "ident",
+              "name": "x"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 37,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 406.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "define_function",
+        "name": "fit_spline_curve",
+        "params": [
+          "x"
+        ],
+        "body": {
+          "kind": "call",
+          "name": "interp",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "spline_fit"
+            },
+            {
+              "kind": "ident",
+              "name": "x_mm"
+            },
+            {
+              "kind": "ident",
+              "name": "y_kN"
+            },
+            {
+              "kind": "ident",
+              "name": "x"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 38,
+      "page": 2,
+      "position": {
+        "x": 34.0,
+        "y": 430.0
+      },
+      "size": {
+        "width": 260.0,
+        "height": 200.0
+      },
+      "kind": "plot",
+      "plot_kind": "xy",
+      "title": "Tensile response & fits",
+      "x_expression": "x",
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": null,
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": null
+      },
+      "x_axes": [
+        {
+          "min": 0.0,
+          "max": 5.5,
+          "tick_step": 1.0,
+          "scale": "linear",
+          "unit": null,
+          "label": "Extension (mm)",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": null,
+          "max": null,
+          "tick_step": null,
+          "scale": "linear",
+          "unit": null,
+          "label": "Load (kN)",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "Measured",
+          "x_expr": "x_mm",
+          "y_expr": "y_kN",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "points",
+          "line_style": "solid",
+          "thickness": 1.0,
+          "symbol": "circle",
+          "symbol_size": 3.5,
+          "color": [31, 119, 180, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        },
+        {
+          "name": "Linear regression",
+          "x_expr": null,
+          "y_expr": "fit_line(x)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "solid",
+          "thickness": 1.5,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [214, 39, 40, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        },
+        {
+          "name": "Quadratic regression",
+          "x_expr": null,
+          "y_expr": "fit_quad_curve(x)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "dashed",
+          "thickness": 1.5,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [255, 127, 14, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        },
+        {
+          "name": "Cubic spline",
+          "x_expr": null,
+          "y_expr": "fit_spline_curve(x)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "lines",
+          "line_style": "solid",
+          "thickness": 1.8,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [44, 160, 44, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        }
+      ],
+      "markers": [],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": true,
+        "position": "bottom_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    },
+    {
+      "id": 39,
+      "page": 2,
+      "position": {
+        "x": 318.0,
+        "y": 430.0
+      },
+      "size": {
+        "width": 248.0,
+        "height": 190.0
+      },
+      "kind": "plot",
+      "plot_kind": "xy",
+      "title": "Load histogram (4 bins)",
+      "x_expression": "x",
+      "show_axis_expressions": true,
+      "equal_scale": false,
+      "axis_expressions": {
+        "x_min": null,
+        "x_max": null,
+        "x_tick_step": null,
+        "y_min": null,
+        "y_max": null,
+        "y_tick_step": null
+      },
+      "x_axes": [
+        {
+          "min": 0.0,
+          "max": 12.0,
+          "tick_step": 2.0,
+          "scale": "linear",
+          "unit": null,
+          "label": "Load bin midpoint (kN)",
+          "axis_style": "boxed"
+        }
+      ],
+      "y_axes": [
+        {
+          "min": 0.0,
+          "max": 6.0,
+          "tick_step": 1.0,
+          "scale": "linear",
+          "unit": null,
+          "label": "Count",
+          "axis_style": "boxed"
+        }
+      ],
+      "traces": [
+        {
+          "name": "Count",
+          "x_expr": "matcol(hist_data, 0)",
+          "y_expr": "matcol(hist_data, 1)",
+          "r_expr": null,
+          "theta_expr": null,
+          "style": "bar",
+          "line_style": "solid",
+          "thickness": 1.0,
+          "symbol": "circle",
+          "symbol_size": 3.0,
+          "color": [23, 190, 207, 255],
+          "x_axis": 0,
+          "y_axis": 0,
+          "parameter": null,
+          "domain": "auto"
+        }
+      ],
+      "markers": [],
+      "gridlines": {
+        "x": true,
+        "y": true,
+        "color": [208, 208, 208, 255],
+        "thickness": 0.5,
+        "line_style": "solid"
+      },
+      "background": {
+        "color": [255, 255, 255, 255]
+      },
+      "legend": {
+        "visible": false,
+        "position": "top_right",
+        "text_color": [0, 0, 0, 255],
+        "background": [255, 255, 255, 255],
+        "border_color": [128, 128, 128, 255],
+        "font_size": 9.0
+      }
+    },
+    {
+      "id": 43,
+      "page": 2,
+      "position": {
+        "x": 50.0,
+        "y": 656.0
+      },
+      "size": {
+        "width": 512.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "At x = 2.5 mm — linear interpolation: "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 40,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "lin_at_2_5"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": " kN; quadratic regression: "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 41,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "quad_at_2_5"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": " kN; cubic spline: "
+              },
+              {
+                "kind": "embedded_math",
+                "id": 42,
+                "statement": {
+                  "kind": "evaluate",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "spline_at_2_5"
+                  }
+                }
+              },
+              {
+                "kind": "run",
+                "text": " kN."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "settings": {
+    "unit_system": "si",
+    "show_units": true,
+    "precision": 5
+  },
+  "header_footer": {
+    "header": [
+{
+        "kind": "text",
+        "text": "Mathcrab Statistics · Tensile Test Regression"
+      },
+{
+        "kind": "text",
+        "text": "  ·  Page "
+      },
+{
+        "kind": "field",
+        "field": "page_number"
+      },
+{
+        "kind": "text",
+        "text": " of "
+      },
+{
+        "kind": "field",
+        "field": "total_pages"
+      }
+    ],
+    "footer": [
+{
+        "kind": "text",
+        "text": "Input Table · regression, spline, histogram and normal quantiles"
+      },
+{
+        "kind": "text",
+        "text": "  ·  "
+      },
+{
+        "kind": "field",
+        "field": "file_name"
+      }
+    ],
+    "first_page_header": [],
+    "first_page_footer": [],
+    "different_first_page": false,
+    "starting_page_number": 1,
+    "total_pages_offset": 0
+  },
+  "metadata": {
+    "author": "Mathcrab examples",
+    "description": "Engineering statistics and curve fitting showcase: Input Table data, mean/Stdev, normal quantiles, regress/cspline/linterp, histogram and XY plots."
+  }
+}
