@@ -40,6 +40,8 @@ pub enum RibbonTab {
     /// Math Formatting: per-region result formatting, matrix display options,
     /// and identifier label styling.
     Formatting,
+    /// Rich text formatting: font, paragraph, lists, styles and links.
+    TextFormatting,
     /// Document and page layout: pages, page setup, view modes, headers and
     /// footers, collapsible areas, images, tables, solve blocks and
     /// align/separate arrangement.
@@ -58,6 +60,7 @@ impl RibbonTab {
         Self::Math,
         Self::MatricesTables,
         Self::Formatting,
+        Self::TextFormatting,
         Self::Plots,
         Self::Document,
         Self::Calculation,
@@ -69,6 +72,7 @@ impl RibbonTab {
             Self::Math => "Math",
             Self::MatricesTables => "Matrices/Tables",
             Self::Formatting => "Math Formatting",
+            Self::TextFormatting => "Text Formatting",
             Self::Document => "Document",
             Self::Calculation => "Calculation",
             Self::Plots => "Plots",
@@ -81,12 +85,135 @@ impl RibbonTab {
             Self::Math => 0,
             Self::MatricesTables => 1,
             Self::Formatting => 2,
-            Self::Plots => 3,
-            Self::Document => 4,
-            Self::Calculation => 5,
+            Self::TextFormatting => 3,
+            Self::Plots => 4,
+            Self::Document => 5,
+            Self::Calculation => 6,
         }
     }
 }
+
+/// Named color swatch for font and highlight color pickers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorSwatch {
+    /// Accessible color name.
+    pub name: &'static str,
+    /// HTML color in `#rrggbb` form.
+    pub hex: &'static str,
+}
+
+/// Font families offered by the Text Formatting Ribbon tab.
+pub const TEXT_FONT_FAMILIES: &[&str] = &[
+    "Liberation Sans",
+    "Arial",
+    "Calibri",
+    "Times New Roman",
+    "Georgia",
+    "Courier New",
+    "Verdana",
+    "Tahoma",
+];
+
+/// Font sizes in points offered by the Text Formatting Ribbon tab.
+pub const TEXT_FONT_SIZES: &[f32] = &[
+    8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0, 32.0, 36.0, 48.0, 72.0,
+];
+
+/// Standard font color palette (Mathcad-style theme colors).
+pub const TEXT_COLOR_PALETTE: &[ColorSwatch] = &[
+    ColorSwatch {
+        name: "Automatic",
+        hex: "#000000",
+    },
+    ColorSwatch {
+        name: "Dark Red",
+        hex: "#c00000",
+    },
+    ColorSwatch {
+        name: "Red",
+        hex: "#ff0000",
+    },
+    ColorSwatch {
+        name: "Orange",
+        hex: "#ed7d31",
+    },
+    ColorSwatch {
+        name: "Gold",
+        hex: "#ffc000",
+    },
+    ColorSwatch {
+        name: "Green",
+        hex: "#00b050",
+    },
+    ColorSwatch {
+        name: "Teal",
+        hex: "#008080",
+    },
+    ColorSwatch {
+        name: "Blue",
+        hex: "#0070c0",
+    },
+    ColorSwatch {
+        name: "Dark Blue",
+        hex: "#002060",
+    },
+    ColorSwatch {
+        name: "Purple",
+        hex: "#7030a0",
+    },
+    ColorSwatch {
+        name: "Gray",
+        hex: "#7f7f7f",
+    },
+    ColorSwatch {
+        name: "Dark Gray",
+        hex: "#404040",
+    },
+    ColorSwatch {
+        name: "Black",
+        hex: "#000000",
+    },
+    ColorSwatch {
+        name: "White",
+        hex: "#ffffff",
+    },
+];
+
+/// Highlight color palette for the Text Formatting Ribbon tab.
+pub const TEXT_HIGHLIGHT_PALETTE: &[ColorSwatch] = &[
+    ColorSwatch {
+        name: "No Highlight",
+        hex: "#00000000",
+    },
+    ColorSwatch {
+        name: "Yellow",
+        hex: "#ffff00",
+    },
+    ColorSwatch {
+        name: "Bright Green",
+        hex: "#00ff00",
+    },
+    ColorSwatch {
+        name: "Turquoise",
+        hex: "#00ffff",
+    },
+    ColorSwatch {
+        name: "Pink",
+        hex: "#ff00ff",
+    },
+    ColorSwatch {
+        name: "Light Blue",
+        hex: "#80d8ff",
+    },
+    ColorSwatch {
+        name: "Light Orange",
+        hex: "#ffcc80",
+    },
+    ColorSwatch {
+        name: "Light Gray",
+        hex: "#d9d9d9",
+    },
+];
 
 /// Matrix/vector operator shortcuts offered by the Matrices/Tables tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -527,6 +654,10 @@ pub enum RibbonAction {
     CycleTheme,
     /// Trigger an immediate full worksheet recalculation.
     RecalculateNow,
+    /// Open the Find & Replace panel focused on the Find field (Ctrl/Cmd+F).
+    OpenFind,
+    /// Open the Find & Replace panel focused on the Replace field (Ctrl/Cmd+H).
+    OpenReplace,
     /// Switch between Page View and Draft View.
     SetPageViewMode(PageViewMode),
     /// Select Standard or Fine worksheet grid spacing.
@@ -1347,13 +1478,14 @@ mod tests {
 
     #[test]
     fn ribbon_tabs_all_and_indices_are_consistent() {
-        assert_eq!(RibbonTab::ALL.len(), 6);
+        assert_eq!(RibbonTab::ALL.len(), 7);
         assert_eq!(
             RibbonTab::ALL,
             &[
                 RibbonTab::Math,
                 RibbonTab::MatricesTables,
                 RibbonTab::Formatting,
+                RibbonTab::TextFormatting,
                 RibbonTab::Plots,
                 RibbonTab::Document,
                 RibbonTab::Calculation,
@@ -1366,7 +1498,17 @@ mod tests {
             assert_eq!(tab.index(), expected_idx);
             assert!(!tab.label().is_empty());
         }
+        assert_eq!(RibbonTab::TextFormatting.label(), "Text Formatting");
+        assert_eq!(RibbonTab::Plots.label(), "Plots");
         assert_eq!(RibbonTab::default(), RibbonTab::Math);
+        assert!(!TEXT_FONT_FAMILIES.is_empty());
+        assert!(!TEXT_FONT_SIZES.is_empty());
+        assert!(!TEXT_COLOR_PALETTE.is_empty());
+        assert!(!TEXT_HIGHLIGHT_PALETTE.is_empty());
+        for swatch in TEXT_COLOR_PALETTE.iter().chain(TEXT_HIGHLIGHT_PALETTE) {
+            assert!(swatch.hex.starts_with('#'));
+            assert!(!swatch.name.is_empty());
+        }
     }
 
     #[test]
