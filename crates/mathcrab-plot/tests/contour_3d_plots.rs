@@ -4,10 +4,20 @@ use mathcrab_core::{Environment, Matrix, Number, Value};
 use mathcrab_parser::parse_statement;
 use mathcrab_plot::{
     AxisSpec, Camera3D, ColorMap, ContourGrid, ContourLevels, ContourNode, ContourSpec, Plot,
-    Plot3DSpec, PlotDrawOp, PlotKind, PlotLayoutOptions, PlotLimits, Point3, Projection, Rect,
-    Trace3DGeometry, Trace3DKind, TraceSpec, evaluate_plot, evaluate_plot_with_env,
+    Plot3DSpec, PlotDrawOp, PlotKind, PlotLayoutOptions, PlotLimits, Point, Point3, Projection,
+    Rect, Trace3DGeometry, Trace3DKind, TraceSpec, evaluate_plot, evaluate_plot_with_env,
     extract_filled_bands, extract_isolines, layout_plot, measure_text,
 };
+
+/// Clip results can land on a boundary within floating-point epsilon.
+fn inside(area: Rect, point: Point) -> bool {
+    point.x.is_finite()
+        && point.y.is_finite()
+        && point.x >= area.left() - 1.0e-6
+        && point.y >= area.top() - 1.0e-6
+        && point.x <= area.right() + 1.0e-6
+        && point.y <= area.bottom() + 1.0e-6
+}
 
 fn env_with(sources: &[&str]) -> Environment {
     let mut env = Environment::new();
@@ -351,6 +361,7 @@ fn plot3d_zoom_clips_surface_to_canvas_and_avoids_label_collisions() {
     plot.plot3d = Some(Plot3DSpec {
         grid_resolution: 21,
         zoom: 4.5,
+        show_colorbar: false,
         ..Plot3DSpec::default()
     });
     let evaluated = evaluate_plot_with_env(&plot, &Environment::new(), &PlotLimits::default())
@@ -363,20 +374,26 @@ fn plot3d_zoom_clips_surface_to_canvas_and_avoids_label_collisions() {
             PlotDrawOp::Polygon { points, .. } => {
                 polygon_count += 1;
                 assert!(
-                    points.iter().all(|point| area.contains(*point)),
+                    points.iter().all(|point| inside(area, *point)),
                     "clipped 3D polygon point escaped plot canvas: {points:?} outside {area:?}"
                 );
             }
             PlotDrawOp::Polyline { points, .. } => {
                 assert!(
-                    points.iter().all(|point| area.contains(*point)),
+                    points.iter().all(|point| inside(area, *point)),
                     "clipped 3D polyline escaped plot canvas"
                 );
             }
             PlotDrawOp::Point { center, .. } => {
                 assert!(
-                    area.contains(*center),
+                    inside(area, *center),
                     "3D point escaped plot canvas: {center:?}"
+                );
+            }
+            PlotDrawOp::Line { from, to, .. } => {
+                assert!(
+                    inside(area, *from) && inside(area, *to),
+                    "clipped 3D line escaped plot canvas: {from:?} -> {to:?} outside {area:?}"
                 );
             }
             _ => {}
@@ -430,6 +447,75 @@ fn plot3d_zoom_clips_surface_to_canvas_and_avoids_label_collisions() {
                 "3D labels {text_a:?} and {text_b:?} overlap: {rect_a:?} vs {rect_b:?}"
             );
         }
+    }
+}
+
+#[test]
+fn plot3d_zoom_clips_curves_and_scatter_to_canvas() {
+    let mut curve = Plot::plot3d()
+        .with_x_axis(AxisSpec::new().with_range(-1.0, 1.0))
+        .with_y_axis(AxisSpec::new().with_range(-1.0, 1.0));
+    curve
+        .traces
+        .push(TraceSpec::data("[t*cos(t), t*sin(t), t]"));
+    curve.plot3d = Some(Plot3DSpec {
+        grid_resolution: 9,
+        zoom: 4.5,
+        show_axes: false,
+        show_colorbar: false,
+        ..Plot3DSpec::default()
+    });
+    let evaluated = evaluate_plot_with_env(&curve, &Environment::new(), &PlotLimits::default())
+        .expect("zoomed curve evaluates");
+    let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).expect("curve layout");
+    let area = scene.plot_area;
+    let mut curve_points = 0usize;
+    for op in &scene.ops {
+        if let PlotDrawOp::Polyline { points, .. } = op {
+            curve_points += points.len();
+            assert!(
+                points.iter().all(|point| inside(area, *point)),
+                "clipped 3D curve point escaped plot canvas: {points:?} outside {area:?}"
+            );
+        }
+    }
+    assert!(
+        curve_points >= 2,
+        "zoomed curve must still emit clipped polyline points"
+    );
+
+    let mut scatter = Plot::plot3d();
+    scatter
+        .traces
+        .push(TraceSpec::data("[0, 0, 0; 1, 1, 1; -1, -1, -1]"));
+    scatter.plot3d = Some(Plot3DSpec {
+        grid_resolution: 9,
+        zoom: 4.5,
+        show_axes: false,
+        show_colorbar: false,
+        ..Plot3DSpec::default()
+    });
+    let evaluated = evaluate_plot_with_env(&scatter, &Environment::new(), &PlotLimits::default())
+        .expect("zoomed scatter evaluates");
+    let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).expect("scatter layout");
+    let area = scene.plot_area;
+    let points: Vec<mathcrab_plot::Point> = scene
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            PlotDrawOp::Point { center, .. } => Some(*center),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !points.is_empty() && points.len() < 3,
+        "zoomed scatter clips outlying points while keeping the center: {points:?}"
+    );
+    for point in points {
+        assert!(
+            inside(area, point),
+            "3D scatter point escaped plot canvas: {point:?}"
+        );
     }
 }
 

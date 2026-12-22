@@ -59,6 +59,16 @@ const TRACE_STRIP_PAD: f32 = 2.0;
 const X_LIMIT_OFFSET: f32 = 17.0;
 /// Nominal font size used to estimate field text widths.
 const FIELD_ESTIMATE_FONT_SIZE: f32 = 8.5;
+/// Plot layout geometry shared with the deterministic plot engine.
+const PLOT_OUTER_MARGIN: f32 = 6.0;
+const PLOT_FONT_SIZE: f32 = 9.0;
+const PLOT_TITLE_FONT_SIZE: f32 = 11.0;
+const PLOT_TICK_LENGTH: f32 = 3.0;
+const PLOT_LABEL_GAP: f32 = 3.0;
+const PLOT_AXIS_LINE_WIDTH: f32 = 0.8;
+const PLOT_BAR_WIDTH_RATIO: f32 = 0.8;
+/// Gap reserved between external Y-limit labels and the chart's tick labels.
+const Y_LIMIT_RESERVE_GAP: f32 = 5.0;
 
 /// Identifies one editable inline placeholder on a plot region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -397,6 +407,61 @@ fn estimated_text_width(text: &str) -> f32 {
     mathcrab_plot::measure_text(text, f64::from(FIELD_ESTIMATE_FONT_SIZE)).width as f32
 }
 
+fn y_limit_field_width(display: &str, content_width: f32) -> f32 {
+    let max_width = (finite_non_negative(content_width) * 0.35).max(22.0);
+    (estimated_text_width(display) + FIELD_TEXT_PAD).clamp(22.0, max_width)
+}
+
+/// Left margin width reserved for non-empty custom Y/r limit expressions.
+///
+/// Empty `min`/`tick`/`max` placeholders remain compact fields inside the chart
+/// and are only shown while the plot is selected, so they reserve no space.
+fn y_limit_reserve_width(region: &PlotRegion, content_width: f32) -> f32 {
+    if !region.show_axis_expressions {
+        return 0.0;
+    }
+    let mut widest = 0.0_f32;
+    for value in [
+        region.axis_expressions.y_min.as_deref(),
+        region.axis_expressions.y_tick_step.as_deref(),
+        region.axis_expressions.y_max.as_deref(),
+    ] {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        widest = widest.max(y_limit_field_width(value, content_width));
+    }
+    if widest > 0.0 {
+        widest + Y_LIMIT_RESERVE_GAP
+    } else {
+        0.0
+    }
+}
+
+fn y_axis_has_visible_label(region: &PlotRegion) -> bool {
+    let Some(mut axis) = region.plot.y_axes.first().cloned() else {
+        return false;
+    };
+    let base = match region.plot.kind {
+        PlotKind::Polar => "r",
+        _ => "y",
+    };
+    ensure_unit_aware_label(&mut axis, base);
+    axis.label
+        .as_deref()
+        .is_some_and(|label| !label.trim().is_empty())
+}
+
+/// Left edge of the external Y/r limit label band, placed just outside the
+/// rotated axis label (when present) and to the left of the tick labels.
+fn y_limit_label_left(region: &PlotRegion) -> f32 {
+    if y_axis_has_visible_label(region) {
+        PLOT_OUTER_MARGIN + PLOT_FONT_SIZE * 0.8 + PLOT_FONT_SIZE * 1.05 * 0.5 + 2.5
+    } else {
+        PLOT_OUTER_MARGIN + 2.5
+    }
+}
+
 /// Compute editable inline placeholder boxes for `region` and content size.
 pub fn layout_plot_fields(
     region: &PlotRegion,
@@ -515,18 +580,24 @@ fn layout_plot_fields_for_area(
             plot_bottom - limit_height - 2.0,
         ),
     ];
+    // Non-empty custom min/tick/max expressions sit outside the chart border
+    // in the reserved left band so they never overlap plotted curves. Empty
+    // placeholders stay compact fields just inside the axis ends and are only
+    // visible while selected.
+    let y_limit_left = y_limit_label_left(region);
     for (id, value, placeholder, y) in y_limit_specs {
-        let display = if value.trim().is_empty() {
-            placeholder
-        } else {
+        let has_value = !value.trim().is_empty();
+        let display = if has_value {
             value.as_str()
+        } else {
+            placeholder
         };
-        let field_width = limit_width(display);
-        let rect = clamp_field_rect(
-            Rect::new(plot_left + 3.0, y, field_width, limit_height),
-            width,
-            height,
-        );
+        let (x, field_width) = if has_value {
+            (y_limit_left, y_limit_field_width(display, width))
+        } else {
+            (plot_left + 3.0, limit_width(display))
+        };
+        let rect = clamp_field_rect(Rect::new(x, y, field_width, limit_height), width, height);
         fields.push(PlotFieldBox {
             id,
             label: id.category(kind).to_string(),
@@ -1176,16 +1247,18 @@ pub fn evaluate_plot_region(
             "plot region is too small for axes and labels".to_string(),
         );
     }
+    let y_limit_reserve = y_limit_reserve_width(region, width);
     let options = PlotLayoutOptions {
         width: f64::from(scene_rect.width),
         height: f64::from(scene_rect.height),
-        outer_margin: 6.0,
-        font_size: 9.0,
-        title_font_size: 11.0,
-        tick_length: 3.0,
-        label_gap: 3.0,
-        axis_line_width: 0.8,
-        bar_width_ratio: 0.8,
+        outer_margin: f64::from(PLOT_OUTER_MARGIN),
+        extra_left_margin: f64::from(y_limit_reserve),
+        font_size: f64::from(PLOT_FONT_SIZE),
+        title_font_size: f64::from(PLOT_TITLE_FONT_SIZE),
+        tick_length: f64::from(PLOT_TICK_LENGTH),
+        label_gap: f64::from(PLOT_LABEL_GAP),
+        axis_line_width: f64::from(PLOT_AXIS_LINE_WIDTH),
+        bar_width_ratio: f64::from(PLOT_BAR_WIDTH_RATIO),
     };
     let evaluated = match evaluate_plot_with_env(&eval_plot, env, &PlotLimits::default()) {
         Ok(evaluated) => evaluated,
@@ -1654,6 +1727,74 @@ mod tests {
     }
 
     #[test]
+    fn y_limit_expressions_render_outside_chart_border_without_overlapping_curves() {
+        let mut region = xy_region_with(&["sin(x)", "cos(x)"]);
+        region.axis_expressions.y_min = Some("-2".into());
+        region.axis_expressions.y_tick_step = Some("1 m".into());
+        region.axis_expressions.y_max = Some("2".into());
+        let data = expect_plot(evaluate_plot_region(&region, &env_with(&[]), 360.0, 260.0));
+        let area = data.plot_area();
+        let outside_limit = area.left() as f32 - PLOT_TICK_LENGTH - PLOT_LABEL_GAP;
+        for id in [PlotFieldId::YMin, PlotFieldId::YTickStep, PlotFieldId::YMax] {
+            let field = data
+                .fields
+                .iter()
+                .find(|field| field.id == id)
+                .unwrap_or_else(|| panic!("missing field {id:?}"));
+            assert!(
+                field.rect.right() <= outside_limit,
+                "custom Y limit {id:?} must sit outside the chart border: {:?} vs area {:?}",
+                field.rect,
+                area
+            );
+            for trace in &data.evaluated.as_ref().unwrap().traces {
+                for segment in &trace.segments {
+                    for sample in segment {
+                        let Some(px) = axis_value_to_position(
+                            &data.evaluated.as_ref().unwrap().x_axes[0],
+                            sample.x,
+                            area.left(),
+                            area.right(),
+                        ) else {
+                            continue;
+                        };
+                        let Some(py) = axis_value_to_position(
+                            &data.evaluated.as_ref().unwrap().y_axes[0],
+                            sample.y,
+                            area.bottom(),
+                            area.top(),
+                        ) else {
+                            continue;
+                        };
+                        assert!(
+                            !field.rect.contains(Point {
+                                x: px as f32,
+                                y: py as f32,
+                            }),
+                            "custom Y limit {id:?} overlaps a plotted curve sample"
+                        );
+                    }
+                }
+            }
+        }
+        // Empty placeholders stay inside the chart for compact selected editing.
+        let mut empty_region = xy_region_with(&["sin(x)"]);
+        empty_region.axis_expressions.y_tick_step = None;
+        let data = expect_plot(evaluate_plot_region(
+            &empty_region,
+            &env_with(&[]),
+            360.0,
+            260.0,
+        ));
+        let empty_tick = data
+            .fields
+            .iter()
+            .find(|field| field.id == PlotFieldId::YTickStep)
+            .unwrap();
+        assert!(empty_tick.rect.x >= data.plot_area().left() as f32);
+    }
+
+    #[test]
     fn inline_fields_cover_edges_without_overlap_and_hit_test() {
         let mut region = xy_region_with(&["sin(x)", "cos(x)"]);
         let env = env_with(&[]);
@@ -2076,6 +2217,55 @@ mod tests {
         assert!(hover.readout.contains("θ = "), "{hover:?}");
         assert!(hover.readout.contains("deg"), "{hover:?}");
         assert!(hover_plot(&data, center).is_some());
+        assert!(hover_plot(&data, Point { x: 0.0, y: 0.0 }).is_none());
+
+        // Log-scaled axes also snap in screen space to the nearest sample.
+        let mut log_xy = xy_region_with(&["x"]);
+        log_xy.plot.x_axes[0] = AxisSpec::new()
+            .with_range(1.0, 100.0)
+            .with_scale(AxisScale::Log10)
+            .with_label("x");
+        log_xy.plot.y_axes[0] = AxisSpec::new().with_range(0.0, 10.0).with_label("y");
+        let data = expect_plot(evaluate_plot_region(&log_xy, &env, 360.0, 260.0));
+        let evaluated = data.evaluated.as_ref().unwrap();
+        let area = data.plot_area();
+        let pointer = Point {
+            x: (area.left() + area.width * 0.56) as f32,
+            y: (area.top() + area.height * 0.41) as f32,
+        };
+        let x_axis = &evaluated.x_axes[0];
+        let y_axis = &evaluated.y_axes[0];
+        let mut nearest: Option<(f64, f64, f64, f64, f64)> = None;
+        for trace in &evaluated.traces {
+            for segment in &trace.segments {
+                for sample in segment {
+                    let Some(px) =
+                        axis_value_to_position(x_axis, sample.x, area.left(), area.right())
+                    else {
+                        continue;
+                    };
+                    let Some(py) =
+                        axis_value_to_position(y_axis, sample.y, area.bottom(), area.top())
+                    else {
+                        continue;
+                    };
+                    let dist2 =
+                        (px - f64::from(pointer.x)).powi(2) + (py - f64::from(pointer.y)).powi(2);
+                    if nearest.is_none_or(|(best, ..)| dist2 < best) {
+                        nearest = Some((dist2, px, py, sample.x, sample.y));
+                    }
+                }
+            }
+        }
+        let (_, px, py, sample_x, sample_y) = nearest.expect("log XY trace samples");
+        let hover = hover_plot(&data, pointer).expect("inside log plot area");
+        assert!(
+            (f64::from(hover.content_point.x) - px).abs() < 1.0e-3
+                && (f64::from(hover.content_point.y) - py).abs() < 1.0e-3,
+            "log-axis hover must snap to the nearest sample: {hover:?} vs ({px}, {py})"
+        );
+        assert!((hover.x_value - sample_x).abs() < 1.0e-6, "{hover:?}");
+        assert!((hover.y_value - sample_y).abs() < 1.0e-6, "{hover:?}");
     }
 
     #[test]
