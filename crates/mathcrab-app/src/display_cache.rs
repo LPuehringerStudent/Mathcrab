@@ -11,7 +11,7 @@ use mathcrab_core::{Environment, Expr, Statement, SymbolicKeyword};
 use mathcrab_document::{PlotRegion, RichTextDocument};
 use mathcrab_plot::{Bindings, TraceCache};
 
-use crate::domain::MathLayout;
+use crate::domain::{MathLayout, Size};
 use crate::formatting::FormattedMatrix;
 use crate::plot_ui::{PlotRenderData, evaluate_plot_region_cached, plot_region_expressions};
 use crate::symbolic_bridge::{SymbolicSeeds, evaluate_symbolic_statement_with_seeds};
@@ -63,7 +63,7 @@ struct TextEntry {
     document: RichTextDocument,
     width: f32,
     results: BTreeMap<u64, String>,
-    height: f32,
+    size: Size,
 }
 
 #[derive(Debug, Default)]
@@ -150,31 +150,31 @@ impl DisplayCache {
         result
     }
 
-    /// Laid-out height of a rich text region.
-    pub(crate) fn text_height(
+    /// Laid-out content size of a rich text region.
+    pub(crate) fn text_size(
         &mut self,
         id: u64,
         document: &RichTextDocument,
         width: f32,
         results: BTreeMap<u64, String>,
-        measure: impl FnOnce(BTreeMap<u64, String>) -> f32,
-    ) -> f32 {
+        measure: impl FnOnce(BTreeMap<u64, String>) -> Size,
+    ) -> Size {
         if let Some(entry) = self.text.get(&id)
             && entry.width == width
             && entry.results == results
             && entry.document == *document
         {
-            return entry.height;
+            return entry.size;
         }
-        let height = measure(results.clone());
+        let size = measure(results.clone());
         let entry = TextEntry {
             document: document.clone(),
             width,
             results,
-            height,
+            size,
         };
         self.text.insert(id, entry);
-        height
+        size
     }
 
     /// Evaluated and laid-out plot region.

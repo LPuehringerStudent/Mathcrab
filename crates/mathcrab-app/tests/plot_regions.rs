@@ -1384,3 +1384,75 @@ fn generate_plots_fixture() {
         .join("plots.mcrab");
     fs::write(&path, to_mcrab_string(&ws).unwrap()).unwrap();
 }
+
+#[test]
+fn dragging_from_a_plot_field_moves_the_plot_and_clicking_edits_it() {
+    let dir = temp_dir("field-drag");
+    let mut ws = Worksheet::new("Field drag");
+    let mut plot = PlotRegion::xy();
+    plot.plot.traces = vec![TraceSpec::function("sin(x)")];
+    plot.x_expression = Some("x".into());
+    let id = ws.add(Position { x: 100.0, y: 100.0 }, RegionKind::Plot(plot));
+    let (app, _) = app_for_worksheet(&dir, "field-drag", &ws);
+    let mut harness = build_harness(app);
+    let canvas_min = harness.get_by_label("Worksheet canvas").rect().min;
+
+    // An empty axis limit is clickable only once the plot is selected; a trace
+    // expression is always on screen.
+    for field in [PlotFieldId::YMax, PlotFieldId::XMin, PlotFieldId::TraceY(0)] {
+        assert!(harness.state_mut().select_region(id));
+        harness.run();
+        let field_pos = |app: &MathcrabApp| {
+            let (_, render) = plot_display(app, id);
+            let rect = render.fields.iter().find(|f| f.id == field).unwrap().rect;
+            let region = app.sheet().regions.iter().find(|r| r.id == id).unwrap();
+            let page = app.sheet().page_origin(region.page);
+            let screen = app.view_model().view.doc_to_screen(Point {
+                x: page.x + region.pos.x + REGION_PADDING + rect.x + rect.width * 0.5,
+                y: page.y + region.pos.y + REGION_PADDING + rect.y + rect.height * 0.5,
+            });
+            egui::pos2(canvas_min.x + screen.x, canvas_min.y + screen.y)
+        };
+        // Hovering paints the slot hint without changing any state.
+        let start = field_pos(harness.state());
+        harness.hover_at(start);
+        harness.run();
+        assert_eq!(harness.state().plot_field_editing(), None);
+
+        let before = harness.state().document().worksheet.region(id).unwrap().pos;
+        let zoom = harness.state().view_model().view.zoom();
+        drag_at(&mut harness, start, start + egui::vec2(30.0, 24.0));
+        let after = harness.state().document().worksheet.region(id).unwrap().pos;
+        assert!(
+            (after.x - before.x - 30.0 / zoom).abs() < 1.0
+                && (after.y - before.y - 24.0 / zoom).abs() < 1.0,
+            "{field:?} drag moves the plot: {before:?} -> {after:?}"
+        );
+        assert_eq!(harness.state().plot_field_editing(), None, "{field:?}");
+        assert_eq!(
+            harness.state().view_model().selected_region,
+            Some(id),
+            "{field:?}"
+        );
+
+        let target = field_pos(harness.state());
+        click_at(&mut harness, target);
+        assert_eq!(
+            harness.state().plot_field_editing(),
+            Some((id, field)),
+            "click edits {field:?}"
+        );
+        assert_eq!(
+            harness.state().document().worksheet.region(id).unwrap().pos,
+            after,
+            "a click leaves the plot in place"
+        );
+
+        // Dragging from the field being edited also moves the plot.
+        drag_at(&mut harness, target, target + egui::vec2(-20.0, 0.0));
+        assert_eq!(harness.state().plot_field_editing(), None, "{field:?}");
+        let moved = harness.state().document().worksheet.region(id).unwrap().pos;
+        assert!((moved.x - after.x + 20.0 / zoom).abs() < 1.0, "{moved:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

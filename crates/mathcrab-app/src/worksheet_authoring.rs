@@ -28,6 +28,12 @@ pub const MIN_CONTENT_WIDTH: f32 = 16.0;
 /// Minimum explicit content height in points.
 pub const MIN_CONTENT_HEIGHT: f32 = 12.0;
 
+/// Width of a moved region that must stay on the page, in points.
+///
+/// Prime lets regions extend into the non-printable space right of the page;
+/// keeping this much on the page leaves every region reachable.
+pub const MIN_ON_PAGE_WIDTH: f32 = 120.0;
+
 /// Region kind offered by the authoring toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionTool {
@@ -123,6 +129,27 @@ pub fn clamp_position_to_page(
     }
 }
 
+/// Clamp the page-local top-left position of a region being moved.
+///
+/// Like [`clamp_position_to_page`], except that the region may extend past the
+/// right page edge while [`MIN_ON_PAGE_WIDTH`] points of it stay on the page.
+pub fn clamp_moved_position(
+    worksheet: &Worksheet,
+    page: usize,
+    pos: Position,
+    size: DisplaySize,
+) -> Position {
+    clamp_position_to_page(
+        worksheet,
+        page,
+        pos,
+        DisplaySize {
+            width: size.width.min(MIN_ON_PAGE_WIDTH),
+            height: size.height,
+        },
+    )
+}
+
 /// Create a math or text region at `pos` on `page`.
 ///
 /// Math regions are stored with a placeholder `0` AST until the first valid
@@ -180,8 +207,8 @@ pub fn delete_region(worksheet: &mut Worksheet, id: u64) -> Option<Region> {
 /// Move a region so its top-left lands at `doc_point` in stacked page space.
 ///
 /// The target page is the page under the point (or the nearest page when the
-/// point lies in a page gap). The local position is clamped inside that page
-/// using the region's current display `bounds`.
+/// point lies in a page gap). The local position is clamped to that page with
+/// [`clamp_moved_position`] using the region's current display `bounds`.
 pub fn move_region_to_doc_point(
     worksheet: &mut Worksheet,
     id: u64,
@@ -205,7 +232,7 @@ pub fn move_region_to_doc_point(
         x: doc_point.x - layout.origin.x,
         y: doc_point.y - layout.origin.y,
     };
-    let clamped = clamp_position_to_page(worksheet, target_page, raw, bounds);
+    let clamped = clamp_moved_position(worksheet, target_page, raw, bounds);
     if old_page == target_page && old_pos == clamped {
         return false;
     }
@@ -246,11 +273,6 @@ pub fn move_region_by_paged(
     let old_pos = region.pos;
     let old_page = current_page;
 
-    let width = if bounds.width.is_finite() {
-        bounds.width.max(0.0)
-    } else {
-        0.0
-    };
     let height = if bounds.height.is_finite() {
         bounds.height.max(0.0)
     } else {
@@ -271,15 +293,15 @@ pub fn move_region_by_paged(
         local_y = 0.0;
     }
 
-    let target_layout = layouts.get(target_page).copied().unwrap_or(current);
-    let max_x = (target_layout.width - width).max(0.0);
-    let max_y = (target_layout.height - height).max(0.0);
-    let local_x = desired_x.clamp(0.0, max_x);
-    let local_y = local_y.clamp(0.0, max_y);
-    let target_pos = Position {
-        x: local_x,
-        y: local_y,
-    };
+    let target_pos = clamp_moved_position(
+        worksheet,
+        target_page,
+        Position {
+            x: desired_x,
+            y: local_y,
+        },
+        bounds,
+    );
     if target_page == old_page && target_pos == old_pos {
         return false;
     }
@@ -518,6 +540,28 @@ mod tests {
         assert!(page == 0 || page == 1);
         assert!(region.pos.x <= ws.pages[page].width - bounds.width);
         assert!(region.pos.y >= 0.0);
+    }
+
+    #[test]
+    fn moved_regions_may_overhang_the_right_page_edge() {
+        let mut ws = blank();
+        let id = create_region_at(&mut ws, RegionTool::Text, 0, Position::default()).unwrap();
+        let bounds = DisplaySize {
+            width: 368.0,
+            height: 40.0,
+        };
+        let limit = ws.pages[0].width - MIN_ON_PAGE_WIDTH;
+        assert!(move_region_to_doc_point(
+            &mut ws,
+            id,
+            Point { x: 456.0, y: 0.0 },
+            bounds
+        ));
+        assert_eq!(ws.region(id).unwrap().pos.x, 456.0);
+        assert!(move_region_by_paged(&mut ws, id, 5000.0, 0.0, bounds));
+        assert_eq!(ws.region(id).unwrap().pos.x, limit);
+        assert!(move_region_by_paged(&mut ws, id, -5000.0, 0.0, bounds));
+        assert_eq!(ws.region(id).unwrap().pos.x, 0.0);
     }
 
     #[test]

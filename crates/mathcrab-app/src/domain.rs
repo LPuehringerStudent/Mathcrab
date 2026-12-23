@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use mathcrab_core::{EvalError, Expr, FormatOptions, Statement, Value};
 use mathcrab_document::{
     McdxError, McdxWarning, McrabError, Page, PageViewMode, PlotRegion, Position, Region,
-    RegionKind, ResultFormat, RichTextDocument, SolveBlock, SolveBlockRole, Worksheet,
-    read_mcdx_path_with_report, read_mcrab_path,
+    RegionKind, ResultFormat, RichTextDocument, SolveBlock, SolveBlockRole, TextAlignment,
+    Worksheet, read_mcdx_path_with_report, read_mcrab_path,
 };
 use mathcrab_plot::PlotKind;
 use mathcrab_render::{
@@ -74,6 +74,9 @@ pub const REGION_PADDING: f32 = 4.0;
 
 /// Default text-region wrap width when the document carries no explicit size.
 pub const DEFAULT_TEXT_WIDTH: f32 = 360.0;
+
+/// Smallest content width of a text region without an explicit size.
+pub const MIN_AUTO_TEXT_WIDTH: f32 = 48.0;
 
 /// Default vertical gap between pages in worksheet coordinates, in points.
 ///
@@ -1264,25 +1267,48 @@ fn outcome_from_evaluation_with_format(
     }
 }
 
-fn text_region_width(worksheet: &Worksheet, region_id: u64) -> f32 {
-    if let Some(size) = worksheet.region_size(region_id) {
-        let width = finite_positive(size.width);
-        if width > 0.0 {
-            return width;
-        }
-    }
-    DEFAULT_TEXT_WIDTH
+/// Author-set content width of a text region, if any.
+fn explicit_text_width(worksheet: &Worksheet, region_id: u64) -> Option<f32> {
+    worksheet
+        .region_size(region_id)
+        .map(|size| finite_positive(size.width))
+        .filter(|width| *width > 0.0)
 }
 
-fn wrapped_line_count(text: &str, width: f32, font_size: f32) -> usize {
-    crate::text_layout::wrap_text_with_measurer(
-        text,
-        finite_positive(width).max(1.0),
-        font_size,
-        &crate::system_fonts::SystemTextMeasurer,
-    )
-    .len()
-    .max(1)
+/// Content width of an auto-width text region whose longest wrapped line is
+/// `line_width` points.
+///
+/// Every line still fits the result, so wrapping the text again to this width
+/// yields the same lines as wrapping to [`DEFAULT_TEXT_WIDTH`]. The extra point
+/// absorbs rounding when the region padding is added and removed again.
+fn auto_text_width(line_width: f32) -> f32 {
+    (finite_positive(line_width).ceil() + 1.0).clamp(MIN_AUTO_TEXT_WIDTH, DEFAULT_TEXT_WIDTH)
+}
+
+/// Width covered by the longest line of a rich text layout, including its
+/// indent and list marker.
+///
+/// Centered, right-aligned and justified paragraphs are placed against the
+/// wrap width, so they need all of `wrap_width`.
+fn rich_text_line_width(
+    document: &RichTextDocument,
+    layout: &crate::rich_text_editor::RichTextLayout,
+    wrap_width: f32,
+) -> f32 {
+    if document
+        .paragraphs
+        .iter()
+        .any(|paragraph| paragraph.style.alignment != TextAlignment::Left)
+    {
+        return wrap_width;
+    }
+    layout.lines.iter().fold(0.0_f32, |widest, line| {
+        let marker = line
+            .marker
+            .as_ref()
+            .map_or(0.0, |marker| marker.x + marker.width);
+        widest.max(line.text_x + line.width).max(marker)
+    })
 }
 
 fn placeholder_math_layout() -> MathLayout {
@@ -1930,18 +1956,19 @@ fn build_region_display(
                 .unwrap_or(text)
                 .to_string();
             let editing = editor.is_some_and(|editor| editor.active_region() == Some(region.id));
-            let width = text_region_width(worksheet, region.id);
             let explicit = worksheet.region_size(region.id);
-            let content_width = explicit.map_or(width, |size| {
-                let explicit_width = finite_positive(size.width);
-                if explicit_width > 0.0 {
-                    explicit_width
-                } else {
-                    width
-                }
+            let explicit_width = explicit_text_width(worksheet, region.id);
+            let wrap_width = explicit_width.unwrap_or(DEFAULT_TEXT_WIDTH);
+            let lines = crate::text_layout::wrap_text_with_measurer(
+                &display_text,
+                wrap_width,
+                TEXT_FONT_SIZE,
+                &crate::system_fonts::SystemTextMeasurer,
+            );
+            let width = explicit_width.unwrap_or_else(|| {
+                auto_text_width(lines.iter().map(|line| line.width).fold(0.0, f32::max))
             });
-            let lines = wrapped_line_count(&display_text, content_width, TEXT_FONT_SIZE);
-            let content_height = lines as f32 * TEXT_LINE_HEIGHT;
+            let content_height = lines.len().max(1) as f32 * TEXT_LINE_HEIGHT;
             let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
             let bounds = Size {
                 width: (width + 2.0 * REGION_PADDING).max(24.0),
@@ -1988,16 +2015,9 @@ fn build_region_display(
                 .unwrap_or(document)
                 .clone();
             let editing = editor.is_some_and(|editor| editor.active_region() == Some(region.id));
-            let width = text_region_width(worksheet, region.id);
             let explicit = worksheet.region_size(region.id);
-            let content_width = explicit.map_or(width, |size| {
-                let explicit_width = finite_positive(size.width);
-                if explicit_width > 0.0 {
-                    explicit_width
-                } else {
-                    width
-                }
-            });
+            let explicit_width = explicit_text_width(worksheet, region.id);
+            let wrap_width = explicit_width.unwrap_or(DEFAULT_TEXT_WIDTH);
             let mut outcomes = BTreeMap::new();
             let mut embedded_results = BTreeMap::new();
             let active_format = effective_region_result_format(worksheet, region.id, opts);
@@ -2022,28 +2042,43 @@ fn build_region_display(
                 }
                 outcomes.insert(embedded.id, outcome);
             }
-            let content_height = cache
-                .text_height(
-                    region.id,
-                    &live_document,
-                    content_width,
-                    embedded_results,
-                    |embedded_results| {
-                        crate::rich_text_editor::layout_rich_text(
-                            &live_document,
-                            content_width,
-                            TEXT_FONT_SIZE,
-                            &crate::system_fonts::CatalogTextMeasurer,
-                            &crate::rich_text_editor::RichTextLayoutOptions {
-                                embedded_results,
-                                active_embedded: None,
-                                skip_caret_stops: true,
-                            },
-                        )
-                        .height
-                    },
-                )
-                .max(TEXT_LINE_HEIGHT);
+            let content = cache.text_size(
+                region.id,
+                &live_document,
+                wrap_width,
+                embedded_results,
+                |embedded_results| {
+                    let layout = crate::rich_text_editor::layout_rich_text(
+                        &live_document,
+                        wrap_width,
+                        TEXT_FONT_SIZE,
+                        &crate::system_fonts::CatalogTextMeasurer,
+                        &crate::rich_text_editor::RichTextLayoutOptions {
+                            embedded_results,
+                            active_embedded: None,
+                            skip_caret_stops: true,
+                        },
+                    );
+                    Size {
+                        width: rich_text_line_width(&live_document, &layout, wrap_width),
+                        height: layout.height,
+                    }
+                },
+            );
+            // Inline math being edited is laid out live and may outgrow the
+            // committed content, so its region keeps the full wrap width.
+            let editing_inline_math = editing
+                && editor
+                    .and_then(EditorSession::active_rich_text_editor)
+                    .is_some_and(|editor| editor.embedded_edit().is_some());
+            let width = explicit_width.unwrap_or_else(|| {
+                if editing_inline_math {
+                    DEFAULT_TEXT_WIDTH
+                } else {
+                    auto_text_width(content.width)
+                }
+            });
+            let content_height = content.height.max(TEXT_LINE_HEIGHT);
             let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
             let bounds = Size {
                 width: (width + 2.0 * REGION_PADDING).max(24.0),
@@ -2838,11 +2873,109 @@ mod tests {
             assert_eq!(at_margin, mid_page, "rich={rich} mid-page move");
             assert_eq!(at_margin, at_right, "rich={rich} right-page move");
             assert!(
-                (at_margin.width - (DEFAULT_TEXT_WIDTH + 2.0 * REGION_PADDING)).abs() < 1e-4,
-                "rich={rich} default width stays stable: {:?}",
-                at_margin
+                at_margin.height > 2.0 * TEXT_LINE_HEIGHT
+                    && at_margin.width > DEFAULT_TEXT_WIDTH * 0.5
+                    && at_margin.width <= DEFAULT_TEXT_WIDTH + 2.0 * REGION_PADDING,
+                "rich={rich} wraps at the default width: {at_margin:?}"
             );
         }
+    }
+
+    #[test]
+    fn short_text_moves_to_the_right_side_without_rewrapping() {
+        for rich in [false, true] {
+            let mut ws = Worksheet::new("Short label");
+            let kind = if rich {
+                RegionKind::RichText(RichTextDocument::from_plain_text("hi"))
+            } else {
+                RegionKind::Text("hi".to_string())
+            };
+            let id = ws.add(Position { x: 72.0, y: 72.0 }, kind);
+            let before = evaluate_worksheet(&ws)[0].bounds;
+            assert_eq!(before.width, MIN_AUTO_TEXT_WIDTH + 2.0 * REGION_PADDING);
+
+            assert!(crate::worksheet_authoring::move_region_to_doc_point(
+                &mut ws,
+                id,
+                Point { x: 456.0, y: 72.0 },
+                before,
+            ));
+            assert_eq!(
+                ws.region(id).unwrap().pos,
+                Position { x: 456.0, y: 72.0 },
+                "rich={rich}"
+            );
+            let after = evaluate_worksheet(&ws)[0].bounds;
+            assert_eq!(before, after, "rich={rich} keeps its size");
+            assert!(456.0 + after.width <= ws.pages[0].width, "rich={rich} fits");
+        }
+    }
+
+    #[test]
+    fn auto_width_text_wraps_identically_inside_its_shrunk_box() {
+        let samples = [
+            "hi".to_string(),
+            String::new(),
+            "one\n\ntwo words here\n".to_string(),
+            "W".repeat(200),
+            "The quick brown fox jumps over the lazy dog, again and again. ".repeat(6),
+            format!("start {} end of the paragraph", "iW".repeat(90)),
+            "wide      gaps      ".repeat(12),
+        ];
+        for text in samples {
+            let mut ws = Worksheet::new("Shrunk box");
+            ws.add(Position::default(), RegionKind::Text(text.clone()));
+            let mut rich = RichTextDocument::from_plain_text(&text);
+            rich.paragraphs[0].style.indent_level = 1;
+            rich.paragraphs[0].style.list_kind = mathcrab_document::ListKind::Bullet;
+            ws.add(
+                Position { x: 0.0, y: 400.0 },
+                RegionKind::RichText(rich.clone()),
+            );
+            let displays = evaluate_worksheet(&ws);
+            let inner = |index: usize| displays[index].bounds.width - 2.0 * REGION_PADDING;
+
+            let plain = |width: f32| {
+                crate::text_layout::wrap_text_with_measurer(
+                    &text,
+                    width,
+                    TEXT_FONT_SIZE,
+                    &crate::system_fonts::SystemTextMeasurer,
+                )
+            };
+            assert_eq!(plain(DEFAULT_TEXT_WIDTH), plain(inner(0)), "{text:?}");
+
+            let rich_lines = |width: f32| -> Vec<(usize, usize, usize)> {
+                crate::rich_text_editor::layout_rich_text(
+                    &rich,
+                    width,
+                    TEXT_FONT_SIZE,
+                    &crate::system_fonts::CatalogTextMeasurer,
+                    &crate::rich_text_editor::RichTextLayoutOptions::default(),
+                )
+                .lines
+                .iter()
+                .map(|line| (line.paragraph, line.flat_start, line.flat_end))
+                .collect()
+            };
+            assert_eq!(
+                rich_lines(DEFAULT_TEXT_WIDTH),
+                rich_lines(inner(1)),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aligned_rich_text_keeps_the_full_wrap_width() {
+        let mut document = RichTextDocument::from_plain_text("hi");
+        document.paragraphs[0].style.alignment = TextAlignment::Center;
+        let mut ws = Worksheet::new("Centered");
+        ws.add(Position::default(), RegionKind::RichText(document));
+        assert_eq!(
+            evaluate_worksheet(&ws)[0].bounds.width,
+            DEFAULT_TEXT_WIDTH + 2.0 * REGION_PADDING
+        );
     }
 
     #[test]

@@ -185,8 +185,9 @@ use crate::text_layout::{TextGeometry, TextMeasurer};
 use crate::view_model::{DEFAULT_PAN, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
     MIN_CONTENT_HEIGHT, MIN_CONTENT_WIDTH, MOVE_STEP_PT, RESIZE_STEP_PT, RegionTool,
-    add_page_with_geometry, clamp_position_to_page, create_region_at, duplicate_region,
-    move_region_by_paged, move_region_to_doc_point, page_at_doc_point, remove_page,
+    add_page_with_geometry, clamp_moved_position, clamp_position_to_page, create_region_at,
+    duplicate_region, move_region_by_paged, move_region_to_doc_point, page_at_doc_point,
+    remove_page,
 };
 use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 
@@ -1848,6 +1849,16 @@ impl MathcrabApp {
         self.plot_hover.as_ref().map(|(id, hover)| (*id, hover))
     }
 
+    /// Whether the empty axis-limit slots of a plot accept clicks: it is the
+    /// selected region or one of its fields is being edited.
+    fn plot_limit_slots_active(&self, region_id: u64) -> bool {
+        self.model.selected_region == Some(region_id)
+            || self
+                .plot_field_edit
+                .as_ref()
+                .is_some_and(|edit| edit.region_id == region_id)
+    }
+
     fn plot_field_at_doc(&self, doc_point: Point) -> Option<(u64, PlotFieldId)> {
         let hit = self.sheet.hit_test(doc_point)?;
         let region = self.sheet.regions.iter().find(|region| region.id == hit)?;
@@ -1866,11 +1877,7 @@ impl MathcrabApp {
             x: doc_point.x - content_origin.x,
             y: doc_point.y - content_origin.y,
         };
-        let selected = self.model.selected_region == Some(region.id)
-            || self
-                .plot_field_edit
-                .as_ref()
-                .is_some_and(|edit| edit.region_id == region.id);
+        let selected = self.plot_limit_slots_active(region.id);
         let picked = plot_ui::pick_field(render, local)?;
         render
             .fields
@@ -3259,8 +3266,13 @@ impl MathcrabApp {
             }
             RegionDisplayKind::Text { text, .. } => {
                 let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
-                let geometry =
-                    TextGeometry::new(text, wrap_width, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT);
+                let geometry = TextGeometry::new_with_measurer(
+                    text,
+                    wrap_width,
+                    TEXT_FONT_SIZE,
+                    TEXT_LINE_HEIGHT,
+                    &crate::system_fonts::SystemTextMeasurer,
+                );
                 self.active_text_geometry = Some(ActiveTextGeometry {
                     region_id,
                     content_origin,
@@ -10821,7 +10833,8 @@ impl MathcrabApp {
             };
             let press_doc = self.model.view.screen_to_doc(press_canvas);
             let press_on_plot_field = self.plot_field_at_doc(press_doc).is_some();
-            if !press_on_plot_field && self.plot_field_edit.is_some() {
+            // A click edits the field; a drag from it moves the whole plot.
+            if self.plot_field_edit.is_some() {
                 self.finish_plot_field_edit();
             }
             let mut started = false;
@@ -10870,9 +10883,6 @@ impl MathcrabApp {
                 None
             };
             if !started && let Some(region_id) = press_on_plot3d {
-                if self.plot_field_edit.is_some() {
-                    self.finish_plot_field_edit();
-                }
                 self.model.selected_region = Some(region_id);
                 if let Some(region) = self
                     .sheet
@@ -10892,7 +10902,7 @@ impl MathcrabApp {
                 started = true;
             }
 
-            let hit_info = if press_on_plot_field || started || space_pan {
+            let hit_info = if started || space_pan {
                 None
             } else {
                 self.sheet.hit_test(press_doc).and_then(|hit| {
@@ -11130,7 +11140,7 @@ impl MathcrabApp {
                                 },
                             );
                             let bounds = self.selected_region_bounds(region_id);
-                            let pos = clamp_position_to_page(
+                            let pos = clamp_moved_position(
                                 &self.document.worksheet,
                                 page,
                                 raw_pos,
@@ -12056,6 +12066,15 @@ impl MathcrabApp {
         } else {
             None
         };
+        // Region under the pointer and the plot field it would edit on click.
+        let hovered_plot_field = hovered_region.and_then(|id| {
+            let pointer = pointer?;
+            let field = self.plot_field_at_doc(self.model.view.screen_to_doc(Point {
+                x: pointer.x - canvas_min.x,
+                y: pointer.y - canvas_min.y,
+            }));
+            Some((id, field.map(|(_, field)| field)))
+        });
         for region in &self.sheet.regions {
             // Measuring with the canvas font rasterizes every glyph, so regions
             // well outside the canvas keep the bounds of the sheet layout.
@@ -12132,6 +12151,11 @@ impl MathcrabApp {
                         &paint_shaper,
                         disabled,
                         region_hover,
+                        hovered_plot_field
+                            .filter(|(id, _)| {
+                                *id == region.id && self.plot_limit_slots_active(region.id)
+                            })
+                            .map(|(_, field)| field),
                     );
                     self.paint_find_highlights(
                         &region_painter,
@@ -12768,6 +12792,7 @@ impl MathcrabApp {
         shaper: &EguiShaper<'_>,
         disabled: bool,
         hover: Option<&PlotHover>,
+        limit_slot_hover: Option<Option<PlotFieldId>>,
     ) {
         let zoom = self.model.view.zoom();
         match &region.kind {
@@ -13542,7 +13567,10 @@ impl MathcrabApp {
                         .filter(|edit| edit.region_id == region.id);
                     for field in &render.fields {
                         let is_active = active_edit.is_some_and(|edit| edit.field == field.id);
-                        if !plot_ui::field_is_visible(field) && !is_active {
+                        let slot_hint = limit_slot_hover
+                            .filter(|_| !is_active)
+                            .and_then(|hovered| plot_ui::limit_slot_hint(field, hovered));
+                        if !plot_ui::field_is_visible(field) && !is_active && slot_hint.is_none() {
                             continue;
                         }
                         let field_doc = DocRect::new(
@@ -13554,6 +13582,28 @@ impl MathcrabApp {
                         let field_screen =
                             doc_rect_to_screen(&self.model.view, field_doc, canvas_min);
                         if !field_screen.intersects(painter.clip_rect()) {
+                            continue;
+                        }
+                        if let Some(hint) = slot_hint {
+                            // Unfilled, so curves and grid lines show through.
+                            let named = hint == plot_ui::LimitSlotHint::Named;
+                            let opacity = if named { 1.0 } else { 0.45 };
+                            paint_dashed_rect(
+                                painter,
+                                field_screen.shrink(0.5),
+                                Stroke::new(1.0, palette.control_border.gamma_multiply(opacity)),
+                                (2.0 * zoom).clamp(1.5, 5.0),
+                            );
+                            if named {
+                                let font_pt = (field.rect.height * 0.72).clamp(6.0, 9.5);
+                                painter.text(
+                                    field_screen.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    &field.placeholder,
+                                    FontId::proportional((font_pt * zoom).max(1.0)),
+                                    palette.ink.gamma_multiply(0.58),
+                                );
+                            }
                             continue;
                         }
                         // Fields sit on the light worksheet paper in every

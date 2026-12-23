@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Text regions without an explicit size keep their line breaks when moved, and
+  their box fits the text, so short labels can be placed anywhere across the
+  page. Moved regions may extend past the right page edge, as in Prime (#167).
+- Plot fields are readable in both themes and empty axis limits no longer cover
+  the chart: their slots are outlined while the pointer is over a selected plot.
+  Clicking a plot field edits it and dragging from it moves the plot (#171).
+- A new text block stays inside the page margins (#172).
+
 ## [0.1.0-alpha] - 2026-12-23
 
 First alpha release (`0.1.0-alpha`) of Mathcrab (`mathcrab-app` desktop
