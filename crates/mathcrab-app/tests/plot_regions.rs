@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use flate2::read::ZlibDecoder;
-use mathcrab_app::app::MathcrabApp;
+use mathcrab_app::app::{GRID_PT, MathcrabApp};
 use mathcrab_app::domain::{
     REGION_PADDING, RegionDisplayKind, evaluate_worksheet, evaluate_worksheet_with_editor,
     load_document,
@@ -954,7 +954,7 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
         .region_size(plot_id)
         .unwrap()
         .height;
-    let handle = egui::pos2(region_rect.max.x - 5.0, region_rect.max.y - 5.0);
+    let handle = egui::pos2(region_rect.max.x + 4.0, region_rect.max.y + 4.0);
     drag_at(&mut harness, handle, handle + egui::vec2(48.0, 32.0));
     let resized = harness
         .state()
@@ -970,7 +970,7 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
     );
     // Shrinking below the plot minimum clamps to the documented floor.
     let region_rect = harness.get_by_label_contains("XY plot region").rect();
-    let handle = egui::pos2(region_rect.max.x - 5.0, region_rect.max.y - 5.0);
+    let handle = egui::pos2(region_rect.max.x + 4.0, region_rect.max.y + 4.0);
     drag_at(&mut harness, handle, handle - egui::vec2(600.0, 500.0));
     let floored = harness
         .state()
@@ -1421,11 +1421,13 @@ fn dragging_from_a_plot_field_moves_the_plot_and_clicking_edits_it() {
 
         let before = harness.state().document().worksheet.region(id).unwrap().pos;
         let zoom = harness.state().view_model().view.zoom();
+        // Dropped regions land on the nearest grid point.
+        let snap = |value: f32| (value / GRID_PT).round() * GRID_PT;
         drag_at(&mut harness, start, start + egui::vec2(30.0, 24.0));
         let after = harness.state().document().worksheet.region(id).unwrap().pos;
         assert!(
-            (after.x - before.x - 30.0 / zoom).abs() < 1.0
-                && (after.y - before.y - 24.0 / zoom).abs() < 1.0,
+            (after.x - snap(before.x + 30.0 / zoom)).abs() < 0.01
+                && (after.y - snap(before.y + 24.0 / zoom)).abs() < 0.01,
             "{field:?} drag moves the plot: {before:?} -> {after:?}"
         );
         assert_eq!(harness.state().plot_field_editing(), None, "{field:?}");
@@ -1452,7 +1454,10 @@ fn dragging_from_a_plot_field_moves_the_plot_and_clicking_edits_it() {
         drag_at(&mut harness, target, target + egui::vec2(-20.0, 0.0));
         assert_eq!(harness.state().plot_field_editing(), None, "{field:?}");
         let moved = harness.state().document().worksheet.region(id).unwrap().pos;
-        assert!((moved.x - after.x + 20.0 / zoom).abs() < 1.0, "{moved:?}");
+        assert!(
+            (moved.x - snap(after.x - 20.0 / zoom)).abs() < 0.01,
+            "{moved:?}"
+        );
     }
     let _ = fs::remove_dir_all(&dir);
 }

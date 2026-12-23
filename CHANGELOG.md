@@ -17,7 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a live preview (#173).
 - Left-, center- and right-aligned header/footer items share one line when they
   fit, on the canvas and in PDF, HTML and RTF exports (#173).
-
+- Hovered, selected and edited regions have a move band that reaches 10 screen
+  pixels outside their box at every zoom, with a visible grip, so even a region
+  holding just `x` is easy to grab. The band also moves a region that is being
+  edited. The pointer shape shows whether a press grabs, resizes, places the
+  caret or places the crosshair.
+- Dragging a region that is part of a multi-selection moves the whole selection,
+  and arrow keys, Delete and Backspace act on every selected region, each as one
+  undo step. Shift+click extends the selection like Ctrl+click.
+- `Esc` cancels a region move or resize and puts every region back.
+- Arrow keys move the crosshair on the blank canvas one grid cell and enter the
+  region they reach.
+- Pasting text on the blank canvas creates a text region at the crosshair.
+- Dragging inside a math region being edited selects the expression under the
+  drag.
 - `Home`/`End` move to the start or end of an expression or program line,
   `Ctrl+Left`/`Ctrl+Right` move by whole tokens and structures, and
   `Shift+Left`/`Right`/`Up`/`Home`/`End` extend the selection in the math editor.
@@ -30,6 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Escape` in a math region first drops the selection; a second press leaves the
   region.
 - A letter typed after a number multiplies: both `3m` and `3 m` give `3 * m`.
+- A single click inside a math region edits it with the caret at the click;
+  double-click selects the clicked part. Click the band around a region to
+  select it without editing.
+- Dragged regions land on the worksheet grid. Hold `Alt` to place them freely.
+- The resize handle sits outside the region's corner instead of covering its
+  content.
+- `Enter` on the blank canvas moves the crosshair down one row and pushes the
+  regions below it down, instead of creating an empty math region.
 - In the math editor, `)` places the caret right after the group instead of
   selecting it, and text typed right after a fraction, power, group or call
   multiplies it: `(1/2)x` gives `(1/2) * x`.

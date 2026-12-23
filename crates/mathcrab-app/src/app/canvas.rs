@@ -1,0 +1,883 @@
+//! Worksheet canvas interaction: region chrome, region moves, the blank-canvas
+//! crosshair and pointer placement of the math caret.
+
+use super::*;
+use crate::struct_editor::{EditCursor, NodePath};
+use crate::view_model::{
+    REGION_OUTLINE_OFFSET_PX, RESIZE_HANDLE_PX, RegionChromeCandidate, RegionChromeHit,
+    RegionChromeState, region_chrome_target,
+};
+use crate::worksheet_authoring::{
+    MovedRegion, insert_vertical_space, move_regions_by_shared_delta, moved_regions,
+    nearest_page_for_doc_y, nudge_regions,
+};
+
+/// Pointer travel in screen pixels before a held region starts to follow.
+const DRAG_DEAD_ZONE_PX: f32 = 3.0;
+
+/// Width of the painted region outline in screen pixels.
+const REGION_OUTLINE_PX: f32 = 1.5;
+
+/// Region carried by an active move drag.
+#[derive(Debug, Clone)]
+struct DraggedRegion {
+    moved: MovedRegion,
+    /// Painted box when the drag started, in stacked worksheet points.
+    start_rect: DocRect,
+    /// Body of the parent area when the drag started. The area grows with the
+    /// dragged region, so leaving it is judged against the original box.
+    area_body: Option<DocRect>,
+}
+
+/// Active move drag of one or more regions.
+#[derive(Debug, Clone)]
+pub(super) struct RegionDrag {
+    /// Region under the pointer; its position decides the grid snap.
+    region_id: u64,
+    before: DocumentSnapshot,
+    press_screen: Pos2,
+    press_doc: Point,
+    last_doc: Point,
+    regions: Vec<DraggedRegion>,
+    /// The pointer left the dead zone, so releasing it moves the regions.
+    started: bool,
+    /// The region was being edited when it was grabbed.
+    was_editing: bool,
+    /// New region without content, which goes back to editing after the move.
+    prune_on_exit: Option<u64>,
+}
+
+/// Direction of a crosshair step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CrosshairStep {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// State needed to paint the outline, grip and handle of one region.
+pub(super) struct RegionChromePaint {
+    pub(super) color: Color32,
+    pub(super) background: Color32,
+    pub(super) grip: bool,
+    pub(super) handle: bool,
+}
+
+/// Paint a region's outline slightly outside its box, the grip that marks where
+/// to grab it and its resize handle.
+pub(super) fn paint_region_chrome(
+    painter: &egui::Painter,
+    screen: egui::Rect,
+    chrome: &RegionChromePaint,
+) {
+    let outline = screen.expand(REGION_OUTLINE_OFFSET_PX);
+    let stroke = Stroke::new(REGION_OUTLINE_PX, chrome.color);
+    painter.rect_stroke(outline, 3.0, stroke, StrokeKind::Middle);
+    if chrome.grip {
+        let size = Vec2::new(18.0, 8.0);
+        let left = (outline.left() + 6.0).min(outline.center().x - size.x * 0.5);
+        let grip = egui::Rect::from_min_size(
+            Pos2::new(left.max(outline.left()), outline.top() - size.y * 0.5 - 1.0),
+            size,
+        );
+        painter.rect_filled(grip, 4.0, chrome.background);
+        painter.rect_stroke(
+            grip,
+            4.0,
+            Stroke::new(1.0, chrome.color),
+            StrokeKind::Middle,
+        );
+        for column in -1..=1 {
+            for row in [-1.25_f32, 1.25] {
+                let dot = grip.center() + Vec2::new(column as f32 * 4.0, row);
+                painter.circle_filled(dot, 0.9, chrome.color);
+            }
+        }
+    }
+    if chrome.handle {
+        let handle =
+            egui::Rect::from_center_size(outline.right_bottom(), Vec2::splat(RESIZE_HANDLE_PX));
+        painter.rect_filled(handle, 1.0, chrome.background);
+        painter.rect_stroke(handle, 1.0, stroke, StrokeKind::Inside);
+    }
+}
+
+impl MathcrabApp {
+    /// Painted box of a region in stacked worksheet points.
+    fn region_painted_rect(&self, id: u64, shaper: &EguiShaper<'_>) -> Option<DocRect> {
+        if let Some(region) = self.sheet.regions.iter().find(|region| region.id == id) {
+            return Some(self.math_region_live_doc_rect(region, shaper));
+        }
+        let region = self.sheet.document_region(id)?;
+        Some(self.sheet.document_region_rect(region))
+    }
+
+    /// Whether the pointer can drag a region.
+    pub(super) fn region_is_movable(&self, id: u64) -> bool {
+        self.document.worksheet.region(id).is_some_and(|region| {
+            !matches!(
+                region.kind,
+                RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::PageBreak
+            )
+        }) || document_regions::parent_area_of(&self.document.worksheet, id).is_some()
+    }
+
+    fn region_is_container(&self, id: u64) -> bool {
+        self.document.worksheet.region(id).is_some_and(|region| {
+            matches!(
+                region.kind,
+                RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::PageBreak
+            )
+        })
+    }
+
+    /// Whether clicking a region's content places a text caret.
+    pub(super) fn region_takes_text(&self, id: u64) -> bool {
+        document_regions::find_region(&self.document.worksheet, id).is_some_and(|region| {
+            matches!(
+                region.kind,
+                RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::RichText(_)
+            )
+        })
+    }
+
+    /// Region part under a worksheet point, judged by the painted boxes.
+    pub(super) fn region_target_at(
+        &self,
+        point: Point,
+        shaper: &EguiShaper<'_>,
+    ) -> Option<(u64, RegionChromeHit)> {
+        let zoom = self.model.view.zoom();
+        let state = |id: u64| {
+            if self.editor.active_region() == Some(id) {
+                RegionChromeState::Editing
+            } else if self.is_region_selected(id) {
+                RegionChromeState::Selected
+            } else {
+                RegionChromeState::Idle
+            }
+        };
+        // Measuring live math is costly, so only regions near the pointer are.
+        let near = |rect: DocRect| {
+            let pad = 48.0 + 24.0 / zoom;
+            DocRect::new(
+                rect.x - pad,
+                rect.y - pad,
+                rect.width * 1.5 + 2.0 * pad,
+                rect.height * 1.5 + 2.0 * pad,
+            )
+            .contains(point)
+        };
+        let mut candidates = Vec::new();
+        for region in self.sheet.regions.iter().rev() {
+            if near(self.sheet.region_rect(region)) {
+                candidates.push(RegionChromeCandidate {
+                    id: region.id,
+                    rect: self.math_region_live_doc_rect(region, shaper),
+                    state: state(region.id),
+                    movable: self.region_is_movable(region.id),
+                    container: false,
+                });
+            }
+        }
+        for region in self.sheet.document_regions.iter().rev() {
+            candidates.push(RegionChromeCandidate {
+                id: region.id,
+                rect: self.sheet.document_region_rect(region),
+                state: state(region.id),
+                movable: self.region_is_movable(region.id),
+                container: self.region_is_container(region.id),
+            });
+        }
+        region_chrome_target(&candidates, point, zoom)
+    }
+
+    /// Pointer shape for the region part under the pointer.
+    pub(super) fn canvas_cursor(
+        &self,
+        target: Option<(u64, RegionChromeHit)>,
+        over_page: bool,
+    ) -> Option<egui::CursorIcon> {
+        if self.region_drag.is_some() {
+            return Some(egui::CursorIcon::Grabbing);
+        }
+        if self.resize_drag.is_some() {
+            return Some(egui::CursorIcon::ResizeNwSe);
+        }
+        if self.placement.is_some() {
+            return over_page.then_some(egui::CursorIcon::Crosshair);
+        }
+        match target {
+            Some((_, RegionChromeHit::Resize)) => Some(egui::CursorIcon::ResizeNwSe),
+            Some((_, RegionChromeHit::Move)) => Some(egui::CursorIcon::Grab),
+            Some((id, _)) if self.region_takes_text(id) => Some(egui::CursorIcon::Text),
+            // The body of an area is blank space for new regions.
+            Some((id, _))
+                if self
+                    .sheet
+                    .layout
+                    .area(id)
+                    .is_some_and(|area| !area.collapsed) =>
+            {
+                Some(egui::CursorIcon::Crosshair)
+            }
+            Some(_) => None,
+            None => over_page.then_some(egui::CursorIcon::Crosshair),
+        }
+    }
+
+    /// Select the region under a drag, keeping a multi-selection it belongs to.
+    fn select_for_drag(&mut self, id: u64) {
+        if self.is_region_selected(id) {
+            self.model.selected_region = Some(id);
+        } else {
+            self.model.set_selection(Some(id));
+        }
+        if let Some(page) = document_regions::top_level_region_id(&self.document.worksheet, id)
+            .and_then(|top| self.document.worksheet.region_page(top))
+        {
+            self.current_page = page;
+        }
+    }
+
+    /// Leave edit mode because a drag started, returning whether `grabbed` was
+    /// being edited and the region to prune if it is still empty.
+    pub(super) fn commit_edit_for_drag(&mut self, grabbed: Option<u64>) -> (bool, Option<u64>) {
+        if !self.editor.is_editing() {
+            return (false, None);
+        }
+        let was_editing = grabbed.is_some() && self.editor.active_region() == grabbed;
+        let is_empty = was_editing
+            && self
+                .editor
+                .active_source()
+                .is_none_or(|source| source.trim().is_empty());
+        // Dragging a region that was just created must not delete it.
+        let prune = if is_empty {
+            self.prune_empty_region_on_exit.take()
+        } else {
+            None
+        };
+        self.finish_editing();
+        self.flush_editor_journal();
+        self.sync_sheet_if_needed();
+        (was_editing, prune)
+    }
+
+    /// Start moving the selection by dragging region `id`. Returns `false` when
+    /// the region cannot be dragged.
+    pub(super) fn begin_region_drag(
+        &mut self,
+        id: u64,
+        press_screen: Pos2,
+        press_doc: Point,
+        (was_editing, prune_on_exit): (bool, Option<u64>),
+        shaper: &EguiShaper<'_>,
+    ) -> bool {
+        self.select_for_drag(id);
+        if !self.region_is_movable(id) {
+            return false;
+        }
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        let worksheet = &self.document.worksheet;
+        let bounds = |id| self.selected_region_bounds(id);
+        let mut moved = moved_regions(worksheet, &self.selected_ids(), bounds);
+        if !moved.iter().any(|region| region.id == id) {
+            moved = moved_regions(worksheet, &[id], bounds);
+        }
+        let regions: Vec<DraggedRegion> = moved
+            .into_iter()
+            .filter_map(|moved| {
+                let area_body = moved.parent_area.and_then(|area_id| {
+                    let area = self.sheet.layout.area(area_id)?;
+                    let origin = self.sheet.page_origin(area.page);
+                    Some(DocRect::new(
+                        origin.x + area.pos.x,
+                        origin.y + area.pos.y + area.collapsed_height,
+                        area.width,
+                        area.height - area.collapsed_height,
+                    ))
+                });
+                Some(DraggedRegion {
+                    start_rect: self.region_painted_rect(moved.id, shaper)?,
+                    moved,
+                    area_body,
+                })
+            })
+            .collect();
+        if !regions.iter().any(|region| region.moved.id == id) {
+            return false;
+        }
+        self.region_drag = Some(RegionDrag {
+            region_id: id,
+            before,
+            press_screen,
+            press_doc,
+            last_doc: press_doc,
+            regions,
+            started: false,
+            was_editing,
+            prune_on_exit,
+        });
+        true
+    }
+
+    /// Let the dragged regions follow the pointer.
+    pub(super) fn update_region_drag(&mut self, pointer: Pos2, doc_point: Point) {
+        let Some(drag) = self.region_drag.as_mut() else {
+            return;
+        };
+        if !drag.started && pointer.distance(drag.press_screen) < DRAG_DEAD_ZONE_PX {
+            return;
+        }
+        drag.started = true;
+        drag.last_doc = doc_point;
+        let delta = Point {
+            x: doc_point.x - drag.press_doc.x,
+            y: doc_point.y - drag.press_doc.y,
+        };
+        let id = drag.region_id;
+        let regions: Vec<MovedRegion> = drag.regions.iter().map(|region| region.moved).collect();
+        self.apply_region_moves(&regions, delta);
+        if let Some(page) = self.document.worksheet.region_page(id) {
+            self.current_page = page;
+        }
+    }
+
+    fn apply_region_moves(&mut self, regions: &[MovedRegion], delta: Point) {
+        if move_regions_by_shared_delta(&mut self.document.worksheet, regions, delta) {
+            self.structure_revision = self.structure_revision.wrapping_add(1);
+            self.sync_sheet_if_needed();
+        }
+    }
+
+    /// Correction that puts a dragged region on the worksheet grid.
+    fn grid_snap_correction(&self, region: &DraggedRegion, delta: Point) -> Point {
+        let spacing =
+            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
+        let target = if region.moved.parent_area.is_some() {
+            Point {
+                x: region.start_rect.x + delta.x,
+                y: region.start_rect.y + delta.y,
+            }
+        } else {
+            let origin = self.sheet.page_origin(region.moved.page);
+            Point {
+                x: origin.x + region.moved.start.x + delta.x,
+                y: origin.y + region.moved.start.y + delta.y,
+            }
+        };
+        let page = if region.moved.parent_area.is_some() {
+            region.moved.page
+        } else {
+            nearest_page_for_doc_y(&self.document.worksheet, target.y)
+        };
+        let origin = self.sheet.page_origin(page);
+        let correction = |value: f32| (value / spacing).round() * spacing - value;
+        Point {
+            x: correction(target.x - origin.x),
+            y: correction(target.y - origin.y),
+        }
+    }
+
+    /// Drop the dragged regions as one undo step. The dragged region lands on
+    /// the grid unless `freehand` is set and the others keep their distance.
+    pub(super) fn finish_region_drag(&mut self, freehand: bool) {
+        let Some(drag) = self.region_drag.take() else {
+            return;
+        };
+        if !drag.started {
+            // Held without moving: nothing changes, not even edit mode.
+            if drag.was_editing {
+                self.start_editing_region(drag.region_id);
+                self.prune_empty_region_on_exit = drag.prune_on_exit;
+            }
+            return;
+        }
+        let mut delta = Point {
+            x: drag.last_doc.x - drag.press_doc.x,
+            y: drag.last_doc.y - drag.press_doc.y,
+        };
+        if !freehand
+            && let Some(anchor) = drag.regions.iter().find(|r| r.moved.id == drag.region_id)
+        {
+            let correction = self.grid_snap_correction(anchor, delta);
+            delta.x += correction.x;
+            delta.y += correction.y;
+        }
+        let moved: Vec<MovedRegion> = drag.regions.iter().map(|region| region.moved).collect();
+        self.apply_region_moves(&moved, delta);
+
+        let mut anchor_id = drag.region_id;
+        let mut ids = self.selected_ids();
+        for region in &drag.regions {
+            let id = region.moved.id;
+            let pointer = (id == drag.region_id).then_some(drag.last_doc);
+            let corner = Point {
+                x: region.start_rect.x + delta.x,
+                y: region.start_rect.y + delta.y,
+            };
+            let new_id = if region.moved.parent_area.is_some() {
+                self.detach_dropped_child(region, corner, pointer)
+            } else {
+                self.adopt_dropped_region(id, corner, region.start_rect, pointer);
+                None
+            };
+            if let Some(new_id) = new_id {
+                for selected in &mut ids {
+                    if *selected == id {
+                        *selected = new_id;
+                    }
+                }
+                if anchor_id == id {
+                    anchor_id = new_id;
+                    self.pending_region_focus = Some(new_id);
+                }
+            }
+        }
+        self.model.set_selection_many(ids);
+        self.select_for_drag(anchor_id);
+        self.finish_structural(
+            if drag.regions.len() > 1 {
+                "move regions"
+            } else {
+                "move region"
+            },
+            drag.before,
+        );
+        if drag.prune_on_exit.is_some() {
+            self.start_editing_region(anchor_id);
+            self.prune_empty_region_on_exit = Some(anchor_id);
+        }
+    }
+
+    /// Turn an area child dropped outside its area into a top-level region,
+    /// returning its new id.
+    fn detach_dropped_child(
+        &mut self,
+        region: &DraggedRegion,
+        corner: Point,
+        pointer: Option<Point>,
+    ) -> Option<u64> {
+        let id = region.moved.id;
+        let probe = pointer.unwrap_or(Point {
+            x: corner.x + region.start_rect.width * 0.5,
+            y: corner.y + region.start_rect.height * 0.5,
+        });
+        if region.area_body.is_none_or(|body| body.contains(probe)) {
+            return None;
+        }
+        let page = page_at_doc_point(&self.document.worksheet, probe).unwrap_or(region.moved.page);
+        let origin = self.sheet.page_origin(page);
+        let raw = mathcrab_document::Position {
+            x: (corner.x - origin.x).max(0.0),
+            y: (corner.y - origin.y).max(0.0),
+        };
+        let pos = clamp_moved_position(&self.document.worksheet, page, raw, region.moved.bounds);
+        let new_id =
+            document_regions::detach_area_child(&mut self.document.worksheet, id, page, pos, None)?;
+        if !self.editor.duplicate_region_source(id, new_id) {
+            self.editor
+                .ensure_region_from_worksheet(&self.document.worksheet, new_id);
+        }
+        self.editor.remove_region_source(id);
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+        self.sync_sheet_if_needed();
+        Some(new_id)
+    }
+
+    /// Move a top-level region dropped on an expanded area into that area.
+    fn adopt_dropped_region(
+        &mut self,
+        id: u64,
+        corner: Point,
+        rect: DocRect,
+        pointer: Option<Point>,
+    ) {
+        if !self.region_is_movable(id) {
+            return;
+        }
+        let center = Point {
+            x: corner.x + rect.width * 0.5,
+            y: corner.y + rect.height * 0.5,
+        };
+        let Some((page, area_id, area_pos, _)) = pointer
+            .and_then(|pointer| self.area_body_under_doc_point(pointer))
+            .or_else(|| self.area_body_under_doc_point(center))
+        else {
+            return;
+        };
+        let locked =
+            self.document.worksheet.region(area_id).is_some_and(
+                |region| matches!(&region.kind, RegionKind::Area(area) if area.locked),
+            );
+        if locked {
+            self.status_notice = Some("Area is locked".to_string());
+            return;
+        }
+        let origin = self.sheet.page_origin(page);
+        let local = mathcrab_document::Position {
+            x: (corner.x - origin.x - area_pos.x).max(document_regions::AREA_CHILD_INDENT_PT),
+            y: (corner.y - origin.y - area_pos.y).max(AREA_HEADER_HEIGHT_PT + 2.0),
+        };
+        if document_regions::adopt_region_into_area(
+            &mut self.document.worksheet,
+            area_id,
+            id,
+            local,
+        ) {
+            self.current_page = page;
+            self.structure_revision = self.structure_revision.wrapping_add(1);
+            self.sync_sheet_if_needed();
+        }
+    }
+
+    /// Abort a running move or resize and put every region back.
+    pub(super) fn cancel_region_drag(&mut self) -> bool {
+        let (before, resume) = if let Some(drag) = self.region_drag.take() {
+            (drag.before, drag.prune_on_exit)
+        } else if let Some(drag) = self.resize_drag.take() {
+            (drag.before, drag.prune_on_exit)
+        } else {
+            return false;
+        };
+        self.document.worksheet = before.worksheet;
+        self.current_page = before.current_page;
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+        self.sync_sheet_if_needed();
+        if let Some(id) = resume {
+            self.start_editing_region(id);
+            self.prune_empty_region_on_exit = Some(id);
+        }
+        true
+    }
+
+    /// Move several selected regions by one shared step as one undo step.
+    pub(super) fn move_selection_by(&mut self, ids: &[u64], dx: f32, dy: f32) -> bool {
+        self.finish_editing();
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        let regions = moved_regions(&self.document.worksheet, ids, |id| {
+            self.selected_region_bounds(id)
+        });
+        if !nudge_regions(&mut self.document.worksheet, &regions, dx, dy) {
+            return false;
+        }
+        self.finish_structural("move regions", before)
+    }
+
+    /// Place the caret of the edited math region at a worksheet point.
+    pub(super) fn place_math_cursor(&mut self, point: Point, shaper: &EguiShaper<'_>) -> bool {
+        let Some(region_id) = self.editor.active_region() else {
+            return false;
+        };
+        let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id) else {
+            return false;
+        };
+        let origin = self.sheet.page_origin(region.page);
+        let local = Point {
+            x: point.x - origin.x - region.pos.x - REGION_PADDING,
+            y: point.y - origin.y - region.pos.y - REGION_PADDING,
+        };
+        let eval_text = match &region.kind {
+            RegionDisplayKind::Math { outcome, .. } => {
+                self.active_eval_embedded_text(region_id, outcome.as_ref())
+            }
+            _ => None,
+        };
+        let defined_names = self.defined_names_up_to(region_id);
+        let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
+        let Some((_, se)) = &mut self.struct_editor else {
+            return false;
+        };
+        let (_, slot_map) = se.to_layout_box_with_eval_and_units(
+            &LayoutStyle::new(MATH_FONT_SIZE),
+            shaper,
+            eval_text.as_deref(),
+            Some(&unit_pred),
+        );
+        se.place_cursor_at_point(local, &slot_map, shaper)
+    }
+
+    /// Start selecting math by dragging from a worksheet point.
+    pub(super) fn begin_math_drag_selection(&mut self, point: Point, shaper: &EguiShaper<'_>) {
+        if self.place_math_cursor(point, shaper)
+            && let Some((region_id, se)) = &self.struct_editor
+        {
+            self.math_drag_anchor = Some((*region_id, se.cursor().clone()));
+            self.history.break_coalescing();
+        }
+    }
+
+    /// Select the smallest expression holding both ends of a drag.
+    pub(super) fn update_math_drag_selection(&mut self, point: Point, shaper: &EguiShaper<'_>) {
+        let Some((region_id, anchor)) = self.math_drag_anchor.clone() else {
+            return;
+        };
+        if self.editor.active_region() != Some(region_id) || !self.place_math_cursor(point, shaper)
+        {
+            return;
+        }
+        if let Some((_, se)) = &mut self.struct_editor {
+            let cursor = math_drag_cursor(&anchor, se.cursor());
+            se.set_cursor(cursor);
+        }
+    }
+
+    /// Move the crosshair one grid step, entering the region it lands on.
+    pub(super) fn step_crosshair(&mut self, step: CrosshairStep) -> bool {
+        let Some(point) = self.insertion_point() else {
+            return false;
+        };
+        let spacing =
+            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
+        let (dx, dy) = match step {
+            CrosshairStep::Left => (-1.0, 0.0),
+            CrosshairStep::Right => (1.0, 0.0),
+            CrosshairStep::Up => (0.0, -1.0),
+            CrosshairStep::Down => (0.0, 1.0),
+        };
+        let target = mathcrab_document::Position {
+            x: ((point.pos.x / spacing).round() + dx) * spacing,
+            y: ((point.pos.y / spacing).round() + dy) * spacing,
+        };
+        let Some((page, pos)) = self.crosshair_on_page(point.page, target) else {
+            return false;
+        };
+        let origin = self.sheet.page_origin(page);
+        let doc = Point {
+            x: origin.x + pos.x,
+            y: origin.y + pos.y,
+        };
+        let mut parent_area = None;
+        if let Some(id) = self.sheet.hit_test(doc) {
+            let kind = document_regions::find_region(&self.document.worksheet, id)
+                .map(|region| &region.kind);
+            let area_body = self
+                .sheet
+                .layout
+                .area_body_at(page, pos)
+                .filter(|area| *area == id);
+            if area_body.is_some() {
+                parent_area = area_body;
+            } else if !matches!(kind, Some(RegionKind::PageBreak)) {
+                self.enter_region_from_crosshair(id, step);
+                self.current_page = page;
+                return true;
+            }
+        }
+        self.set_crosshair(InsertionPoint {
+            page,
+            pos,
+            parent_area,
+            parent_band: None,
+        });
+        true
+    }
+
+    /// Keep a crosshair position on the page stack: stepping over the top or
+    /// bottom edge continues on the neighboring page.
+    fn crosshair_on_page(
+        &self,
+        page: usize,
+        target: mathcrab_document::Position,
+    ) -> Option<(usize, mathcrab_document::Position)> {
+        let worksheet = &self.document.worksheet;
+        let height = worksheet.pages.get(page)?.height;
+        let (page, y) = if target.y < 0.0 {
+            (page.checked_sub(1)?, f32::MAX)
+        } else if target.y + INSERTION_BOX.height > height && page + 1 < worksheet.pages.len() {
+            (page + 1, 0.0)
+        } else {
+            (page, target.y)
+        };
+        let pos = snap_to_grid(
+            worksheet,
+            page,
+            mathcrab_document::Position { x: target.x, y },
+        );
+        Some((page, pos))
+    }
+
+    fn set_crosshair(&mut self, point: InsertionPoint) {
+        self.insertion = Some(point);
+        self.current_page = point.page;
+        let origin = self.sheet.page_origin(point.page);
+        let top_left = self.model.view.doc_to_screen(Point {
+            x: origin.x + point.pos.x,
+            y: origin.y + point.pos.y,
+        });
+        let zoom = self.model.view.zoom();
+        // Scroll just far enough to keep the crosshair in view.
+        let scroll = |start: f32, size: f32, viewport: f32| {
+            if start < 0.0 || viewport <= size {
+                -start
+            } else {
+                (viewport - size - start).min(0.0)
+            }
+        };
+        let dx = scroll(
+            top_left.x,
+            INSERTION_BOX.width * zoom,
+            self.last_canvas_size.x,
+        );
+        let dy = scroll(
+            top_left.y,
+            INSERTION_BOX.height * zoom,
+            self.last_canvas_size.y,
+        );
+        self.model.view.pan_by(dx, dy);
+    }
+
+    /// Activate the region the crosshair ran into, with the caret on the side
+    /// it was entered from. Regions without a caret are selected.
+    fn enter_region_from_crosshair(&mut self, id: u64, step: CrosshairStep) {
+        self.insertion = None;
+        self.model.set_selection(Some(id));
+        self.pending_region_focus = Some(id);
+        if !self.region_takes_text(id) || !self.start_editing_region(id) {
+            return;
+        }
+        let at_start = matches!(step, CrosshairStep::Right | CrosshairStep::Down);
+        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+            if at_start {
+                editor.move_document_start(false);
+            } else {
+                editor.move_document_end(false);
+            }
+        } else if self.active_math_editing() {
+            self.place_math_cursor_at_edge(id, at_start);
+        } else if at_start {
+            self.editor.move_document_start(false);
+        } else {
+            self.editor.move_document_end(false);
+        }
+    }
+
+    fn place_math_cursor_at_edge(&mut self, region_id: u64, at_start: bool) {
+        let Some((id, se)) = &mut self.struct_editor else {
+            return;
+        };
+        if *id != region_id {
+            return;
+        }
+        let action = if at_start {
+            MathEditAction::MoveLeft
+        } else {
+            MathEditAction::MoveRight
+        };
+        // The caret of a freshly opened region sits at one end; walk to the
+        // other. The bound only guards against a cursor that never settles.
+        for _ in 0..4096 {
+            let before = se.cursor().clone();
+            se.apply(action.clone());
+            if *se.cursor() == before {
+                break;
+            }
+        }
+    }
+
+    /// `Enter` on the blank canvas: insert one grid row at the crosshair and
+    /// move the crosshair below it, like Prime's `InsertSpaceCommand`.
+    pub(super) fn insert_line_at_crosshair(&mut self) -> bool {
+        let Some(point) = self.insertion_point() else {
+            return false;
+        };
+        let spacing =
+            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
+        let below: Vec<u64> = self
+            .sheet
+            .layout
+            .placements
+            .values()
+            .filter(|placement| {
+                placement.page == point.page
+                    && placement.parent == point.parent_area
+                    && placement.pos.y > point.pos.y + 0.5
+            })
+            .map(|placement| placement.id)
+            .collect();
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        let bounds = self.sheet.bounds_map();
+        if insert_vertical_space(&mut self.document.worksheet, &below, spacing, |id| {
+            bounds.get(&id).copied().unwrap_or_default()
+        }) {
+            self.finish_structural("insert space", before);
+        }
+        let target = mathcrab_document::Position {
+            x: point.pos.x,
+            y: point.pos.y + spacing,
+        };
+        let Some((page, pos)) = self.crosshair_on_page(point.page, target) else {
+            return false;
+        };
+        // The crosshair stays inside the area it is in.
+        if point.parent_area.is_some()
+            && self.sheet.layout.area_body_at(page, pos) != point.parent_area
+        {
+            return true;
+        }
+        self.set_crosshair(InsertionPoint { page, pos, ..point });
+        true
+    }
+
+    /// Paste clipboard text on the canvas: copied regions when the text came
+    /// from them, otherwise a new text region at the crosshair.
+    pub(super) fn paste_on_canvas(&mut self, text: &str) -> bool {
+        let is_region_copy =
+            !self.region_clipboard.is_empty() && self.region_clipboard_summary == text;
+        if is_region_copy || self.insertion_point().is_none() || text.trim().is_empty() {
+            return self.paste_region_clipboard();
+        }
+        if self
+            .create_region_on_current_page(RegionTool::RichText)
+            .is_none()
+        {
+            return false;
+        }
+        let text = text.replace("\r\n", "\n");
+        self.apply_rich_edit("paste", |editor| editor.paste(&text))
+    }
+}
+
+/// Cursor that selects the smallest expression containing the leaves of both
+/// cursors, or a plain caret while the pointer has not left its start.
+fn math_drag_cursor(anchor: &EditCursor, head: &EditCursor) -> EditCursor {
+    let NodePath(from) = &anchor.path;
+    let NodePath(to) = &head.path;
+    let mut cursor = EditCursor::new(anchor.path.clone(), anchor.caret);
+    if from == to {
+        cursor.leaf_selected = anchor.caret != head.caret;
+    } else {
+        let shared = from.iter().zip(to).take_while(|(a, b)| a == b).count();
+        // A selection stays on one side of a definition.
+        cursor.selection_depth = from.len() - shared.max(1).min(from.len());
+        cursor.leaf_selected = cursor.selection_depth == 0;
+    }
+    cursor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn math_drag_selects_the_smallest_shared_expression() {
+        let root = NodePath::single(PathStep::StmtBare);
+        let num = root.with(PathStep::FractionNum);
+        let den = root.with(PathStep::FractionDen);
+        let anchor = EditCursor::new(num.clone(), 1);
+        assert!(!math_drag_cursor(&anchor, &anchor).has_selection());
+        let within = math_drag_cursor(&anchor, &EditCursor::new(num.clone(), 0));
+        assert!(within.leaf_selected);
+        assert_eq!(within.selected_path(), num);
+        let across = math_drag_cursor(&anchor, &EditCursor::new(den, 0));
+        assert_eq!(across.selected_path(), root);
+        let other_side = NodePath::single(PathStep::StmtDefineRhs);
+        let bounded = math_drag_cursor(&anchor, &EditCursor::new(other_side, 0));
+        assert_eq!(bounded.selected_path(), root);
+    }
+}

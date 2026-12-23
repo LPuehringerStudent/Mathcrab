@@ -31,11 +31,13 @@
 //!   `Ctrl/Cmd+Shift+T` a text region at the insertion point, or on the
 //!   active page at the default cascading position when there is none.
 //!   Clicking empty page space sets a grid-snapped insertion point (dashed
-//!   box); typing there starts a math region, a leading `"` a text region,
-//!   and `Enter` an empty math region. Click a region to select it; toolbar
+//!   box); typing there starts a math region and a leading `"` a text region,
+//!   pasted text becomes a text region, arrows move the point by one grid cell
+//!   and `Enter` inserts a blank row. Click math to place the caret in it and
+//!   other regions to select them; toolbar
 //!   placement mode creates a region on click (snapped to the grid) or by
-//!   pressing `Enter`; `Enter` or `F2` edits
-//!   math or plain text regions; double-click also starts editing. Text
+//!   pressing `Enter`; `Enter` edits the selected
+//!   math or text region; double-click also starts editing. Text
 //!   regions are plain multiline wrapped text (no inline math yet).
 //! - `Ctrl/Cmd+2` inserts an interactive XY plot and `Ctrl/Cmd+7` a polar
 //!   plot at the insertion point (or on the active page); inline plot
@@ -48,9 +50,12 @@
 //!   the caret and commits as one transaction.
 //! - Outside edit mode: `Esc` cancels placement, then clears the insertion
 //!   point, then clears the selection. Arrow
-//!   keys move the selected region by 10 pt with page-boundary crossing;
+//!   keys move the selected regions by 10 pt, a single one across pages;
 //!   `Shift+Arrow` resizes by 10 pt; `Ctrl/Cmd+D` duplicates; `Delete` or
-//!   `Backspace` deletes. Drag a region body to move it across pages; drag the
+//!   `Backspace` deletes. `Ctrl/Cmd`- or `Shift`-click extends the selection.
+//!   Drag the band around a region, also while editing it, or the body of a
+//!   region that is not being edited to move it with the rest of the selection;
+//!   it lands on the grid unless `Alt` is held and `Esc` cancels. Drag the
 //!   bottom-right handle to resize. `PageUp`/`PageDown` switch the active page;
 //!   toolbar buttons add/remove pages using the current page setup.
 //! - Zoom/pan: `Ctrl/Cmd+Plus`/`Minus`/`0`, wheel/pinch zoom, primary/middle
@@ -175,35 +180,30 @@ use crate::session::{
 };
 use crate::startup::StartupOptions;
 use crate::struct_editor::{
-    InfixKind, MathEditAction, MathEditNode, MathEditOutcome, MathEditStmt, PathStep, PostfixKind,
-    ProgramStatementKind, SlotMap, StructEditor,
+    EditCursor, InfixKind, MathEditAction, MathEditNode, MathEditOutcome, MathEditStmt, PathStep,
+    PostfixKind, ProgramStatementKind, SlotMap, StructEditor,
 };
 use crate::symbolic_bridge::{
     SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS, is_known_symbolic_name, symbolic_keyword_suggestions,
 };
 use crate::system_fonts::{DEFAULT_TEXT_FAMILY, SYNTHETIC_BOLD_EM, system_fonts};
 use crate::text_layout::{TextGeometry, TextMeasurer};
-use crate::view_model::{DEFAULT_PAN, ViewState, ViewportModel, WorksheetView};
+use crate::view_model::{DEFAULT_PAN, RegionChromeHit, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
     MIN_CONTENT_HEIGHT, MIN_CONTENT_WIDTH, MOVE_STEP_PT, RESIZE_STEP_PT, RegionTool,
     add_page_with_geometry, clamp_moved_position, clamp_position_to_page, create_region_at,
-    duplicate_region, move_region_by_paged, move_region_to_doc_point, page_at_doc_point,
-    remove_page,
+    duplicate_region, move_region_by_paged, page_at_doc_point, remove_page,
 };
 use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 
+mod canvas;
 mod chrome;
 mod header_footer_images;
 mod ribbon;
 
+use canvas::{CrosshairStep, RegionChromePaint, RegionDrag, paint_region_chrome};
 use chrome::{DocumentTab, MenuRow, TabStripAction, Tool};
 use ribbon::{RibbonOutput, RibbonView};
-
-/// Document size of the bottom-right resize handle in points.
-const RESIZE_HANDLE_SIZE: f32 = 8.0;
-
-/// Maximum search radius for hit-testing the resize handle in points.
-const RESIZE_HANDLE_GRAB_PAD: f32 = 3.0;
 
 /// Real proportional font-metric shaper backed by `egui::Painter::layout_job`.
 ///
@@ -1109,20 +1109,13 @@ fn embedded_eval_text_for_struct(
 }
 
 #[derive(Debug, Clone)]
-struct RegionDrag {
-    region_id: u64,
-    before: DocumentSnapshot,
-    grab_offset: Point,
-    last_doc: Option<Point>,
-    area_bounds: Option<(usize, mathcrab_document::Position, f32, f32, f32)>,
-}
-
-#[derive(Debug, Clone)]
 struct ResizeDrag {
     region_id: u64,
     before: DocumentSnapshot,
     start_doc: Point,
     start_bounds: crate::domain::Size,
+    /// New region without content, which goes back to editing afterwards.
+    prune_on_exit: Option<u64>,
 }
 
 /// Active camera-orbit drag inside a 3D plot region.
@@ -1299,6 +1292,7 @@ pub struct MathcrabApp {
     active_rich_geometry: Option<ActiveRichGeometry>,
     drag_selection_anchor: Option<(u64, usize)>,
     rich_drag_anchor: Option<(u64, RichTextPosition)>,
+    math_drag_anchor: Option<(u64, EditCursor)>,
     find_open: bool,
     find_text: String,
     find_replace_text: String,
@@ -1450,6 +1444,7 @@ impl MathcrabApp {
             active_rich_geometry: None,
             drag_selection_anchor: None,
             rich_drag_anchor: None,
+            math_drag_anchor: None,
             find_open: false,
             find_text: String::new(),
             find_replace_text: String::new(),
@@ -2424,6 +2419,7 @@ impl MathcrabApp {
         self.active_slot_map = None;
         self.drag_selection_anchor = None;
         self.rich_drag_anchor = None;
+        self.math_drag_anchor = None;
         self.region_drag = None;
         self.resize_drag = None;
         self.plot3d_drag = None;
@@ -3188,7 +3184,17 @@ impl MathcrabApp {
     fn restore_snapshot(&mut self, snapshot: &DocumentSnapshot) {
         self.document.worksheet = snapshot.worksheet.clone();
         self.editor.restore_content(snapshot.editor.clone());
-        self.model.set_selection(snapshot.selected_region);
+        let keeps_selection =
+            self.model.selected_regions.len() > 1
+                && snapshot
+                    .selected_region
+                    .is_some_and(|id| self.model.selected_regions.contains(&id))
+                && self.model.selected_regions.iter().all(|&id| {
+                    document_regions::find_region(&self.document.worksheet, id).is_some()
+                });
+        if !keeps_selection {
+            self.model.set_selection(snapshot.selected_region);
+        }
         self.current_page = snapshot
             .current_page
             .min(self.document.worksheet.pages.len().saturating_sub(1));
@@ -3198,6 +3204,7 @@ impl MathcrabApp {
         self.active_rich_geometry = None;
         self.drag_selection_anchor = None;
         self.rich_drag_anchor = None;
+        self.math_drag_anchor = None;
         self.region_drag = None;
         self.resize_drag = None;
         self.plot3d_drag = None;
@@ -5983,6 +5990,7 @@ impl MathcrabApp {
         self.active_rich_geometry = None;
         self.drag_selection_anchor = None;
         self.rich_drag_anchor = None;
+        self.math_drag_anchor = None;
         self.history.break_coalescing();
     }
 
@@ -7034,32 +7042,55 @@ impl MathcrabApp {
         Some(new_id)
     }
 
-    /// Delete the selected region and record one structural undo transaction.
+    /// Delete every selected region and record one structural undo transaction.
     pub fn delete_selected_region(&mut self) -> bool {
-        let Some(id) = self.model.selected_region else {
-            return false;
-        };
         self.finish_editing();
         self.flush_editor_journal();
+        let ids = self.selected_ids();
         let before = self.capture_snapshot();
-        if document_regions::remove_region_anywhere(&mut self.document.worksheet, id).is_none() {
+        let mut removed_any = false;
+        for id in &ids {
+            // A region inside a selected container is already gone with it.
+            if let Some(removed) =
+                document_regions::remove_region_anywhere(&mut self.document.worksheet, *id)
+            {
+                let mut removed_ids = vec![removed.id];
+                collect_nested_region_ids(&removed.kind, &mut removed_ids);
+                for removed_id in removed_ids {
+                    self.editor.remove_region_source(removed_id);
+                }
+                removed_any = true;
+            }
+        }
+        if !removed_any {
             return false;
         }
-        self.editor.remove_region_source(id);
         self.model.clear_selection();
         self.current_page = self
             .current_page
             .min(self.document.worksheet.pages.len().saturating_sub(1));
-        self.finish_structural("delete region", before)
+        self.finish_structural(
+            if ids.len() > 1 {
+                "delete regions"
+            } else {
+                "delete region"
+            },
+            before,
+        )
     }
 
     fn selected_region_bounds(&self, id: u64) -> crate::domain::Size {
         self.sheet.bounds_for_id(id).unwrap_or_default()
     }
 
-    /// Move the selected region by a delta in points with page-boundary
-    /// handling; records one structural undo transaction.
+    /// Move the selected regions by a delta in points; records one structural
+    /// undo transaction. A single region crosses page boundaries, while a group
+    /// keeps its arrangement and stops at the page edge.
     pub fn move_selected_by(&mut self, dx: f32, dy: f32) -> bool {
+        let ids = self.selected_ids();
+        if ids.len() > 1 {
+            return self.move_selection_by(&ids, dx, dy);
+        }
         let Some(id) = self.model.selected_region else {
             return false;
         };
@@ -8726,6 +8757,13 @@ impl MathcrabApp {
             return;
         }
         let events = ctx.input(|input| input.events.clone());
+        if self.region_drag.is_some() || self.resize_drag.is_some() {
+            // A drag owns the keyboard: Esc puts the regions back.
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.cancel_region_drag();
+            }
+            return;
+        }
         let has_space_key = events.iter().any(|event| {
             matches!(
                 event,
@@ -8810,8 +8848,8 @@ impl MathcrabApp {
                         self.paste_math_text(&text);
                     } else if self.editor.is_editing() {
                         self.editor.paste(&text);
-                    } else if !self.region_clipboard.is_empty() {
-                        self.paste_region_clipboard();
+                    } else {
+                        self.paste_on_canvas(&text);
                     }
                 }
                 egui::Event::Text(text) => {
@@ -9740,14 +9778,26 @@ impl MathcrabApp {
             egui::Key::Delete | egui::Key::Backspace => {
                 self.delete_selected_region();
             }
+            egui::Key::ArrowLeft if self.insertion_point().is_some() => {
+                self.step_crosshair(CrosshairStep::Left);
+            }
             egui::Key::ArrowLeft => {
                 self.move_selected_by(-MOVE_STEP_PT, 0.0);
+            }
+            egui::Key::ArrowRight if self.insertion_point().is_some() => {
+                self.step_crosshair(CrosshairStep::Right);
             }
             egui::Key::ArrowRight => {
                 self.move_selected_by(MOVE_STEP_PT, 0.0);
             }
+            egui::Key::ArrowUp if self.insertion_point().is_some() => {
+                self.step_crosshair(CrosshairStep::Up);
+            }
             egui::Key::ArrowUp => {
                 self.move_selected_by(0.0, -MOVE_STEP_PT);
+            }
+            egui::Key::ArrowDown if self.insertion_point().is_some() => {
+                self.step_crosshair(CrosshairStep::Down);
             }
             egui::Key::ArrowDown => {
                 self.move_selected_by(0.0, MOVE_STEP_PT);
@@ -9762,7 +9812,15 @@ impl MathcrabApp {
                 }
             }
             egui::Key::Enter if self.insertion_point().is_some() => {
-                self.create_region_on_current_page(RegionTool::Math);
+                // Solve block bands stack equations and have no blank rows.
+                if self
+                    .insertion_point()
+                    .is_some_and(|point| point.parent_band.is_some())
+                {
+                    self.create_region_on_current_page(RegionTool::Math);
+                } else {
+                    self.insert_line_at_crosshair();
+                }
             }
             egui::Key::Enter => {
                 self.start_editing_selected();
@@ -11016,21 +11074,6 @@ impl MathcrabApp {
         self.sync_zoom_preference();
     }
 
-    fn active_region_contains_doc(&self, doc_point: Point) -> bool {
-        let Some(region_id) = self.editor.active_region() else {
-            return false;
-        };
-        let Some(region) = self
-            .sheet
-            .regions
-            .iter()
-            .find(|region| region.id == region_id)
-        else {
-            return false;
-        };
-        self.sheet.region_rect(region).contains(doc_point)
-    }
-
     fn pointer_source_offset_at(&self, doc_point: Point) -> Option<usize> {
         if let Some(geometry) = &self.active_geometry
             && self.editor.active_region() == Some(geometry.region_id)
@@ -11229,15 +11272,17 @@ impl MathcrabApp {
         editor.place_embedded_cursor_at_point(local_math_point, &slot_map, shaper)
     }
 
-    /// Double-click entry into a text, rich-text, or table region: open the
+    /// Pointer entry into a math, text, rich-text, or table region: open the
     /// editor and immediately place the caret at the clicked character (or
     /// inside an embedded math box) instead of at the start of the region.
-    fn enter_region_from_double_click(
+    /// `expand` selects the clicked math token instead (double-click).
+    fn enter_region_at_point(
         &mut self,
         region_id: u64,
         doc_point: Point,
         painter: &egui::Painter,
         shaper: &EguiShaper<'_>,
+        expand: bool,
     ) -> bool {
         let is_table = self
             .document
@@ -11300,40 +11345,11 @@ impl MathcrabApp {
             let offset = geometry.hit_test(text, local);
             self.editor.set_caret(offset);
         } else if self.active_math_editing()
-            && let Some(region_id) = self.editor.active_region()
-            && let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id)
+            && self.place_math_cursor(doc_point, shaper)
+            && expand
+            && let Some((_, se)) = &mut self.struct_editor
         {
-            let page_origin = self.sheet.page_origin(region.page);
-            let content_origin = Point {
-                x: page_origin.x + region.pos.x + REGION_PADDING,
-                y: page_origin.y + region.pos.y + REGION_PADDING,
-            };
-            let local = Point {
-                x: doc_point.x - content_origin.x,
-                y: doc_point.y - content_origin.y,
-            };
-            let style = LayoutStyle::new(MATH_FONT_SIZE);
-            let eval_text = match &region.kind {
-                RegionDisplayKind::Math { outcome, .. } => {
-                    self.active_eval_embedded_text(region_id, outcome.as_ref())
-                }
-                RegionDisplayKind::Text { .. }
-                | RegionDisplayKind::RichText { .. }
-                | RegionDisplayKind::Plot { .. } => None,
-            };
-            let defined_names = self.defined_names_up_to(region_id);
-            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
-            if let Some((_, se)) = &mut self.struct_editor {
-                let (_, slot_map) = se.to_layout_box_with_eval_and_units(
-                    &style,
-                    shaper,
-                    eval_text.as_deref(),
-                    Some(&unit_pred),
-                );
-                if se.place_cursor_at_point(local, &slot_map, shaper) {
-                    se.apply(MathEditAction::ExpandSelection);
-                }
-            }
+            se.apply(MathEditAction::ExpandSelection);
         }
         true
     }
@@ -11587,7 +11603,7 @@ impl MathcrabApp {
         });
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_description(
-                "Tab and Shift+Tab move focus through the toolbar, canvas and regions. Arrow keys move the selected region by 10 points, Shift+Arrow resizes, Enter edits, Delete removes and PageUp/PageDown change pages.",
+                "Tab and Shift+Tab move focus through the toolbar, canvas and regions. Arrow keys move the selected regions by 10 points or the insertion point by one grid cell, Shift+Arrow resizes, Enter edits, Delete removes and PageUp/PageDown change pages.",
             );
         });
         ui.memory_mut(|memory| {
@@ -11790,54 +11806,71 @@ impl MathcrabApp {
         let primary_down = ui.input(|input| input.pointer.primary_down());
         let mut handled_region_drag = false;
 
-        // Editing drag-selection takes precedence inside the active region.
-        if self.editor.is_editing()
-            && !self.active_math_editing()
-            && !self.active_rich_text_editing()
-            && response.drag_started_by(egui::PointerButton::Primary)
-            && let Some(position) = response.interact_pointer_pos()
+        // Region part under the press that started a drag this frame.
+        let space_pan = ui.input(|input| input.key_down(egui::Key::Space));
+        let press = response
+            .drag_started_by(egui::PointerButton::Primary)
+            .then(|| {
+                let screen = ui
+                    .input(|input| input.pointer.press_origin())
+                    .or_else(|| response.interact_pointer_pos())
+                    .unwrap_or(canvas_min);
+                let doc = self.model.view.screen_to_doc(Point {
+                    x: screen.x - canvas_min.x,
+                    y: screen.y - canvas_min.y,
+                });
+                let target = if space_pan {
+                    None
+                } else {
+                    self.region_target_at(doc, &shaper)
+                };
+                (screen, doc, target)
+            });
+
+        // Dragging inside the content being edited selects; the band around it
+        // moves the region.
+        let mut selecting = false;
+        if let Some((_, press_doc, Some((region_id, RegionChromeHit::Content)))) = press
+            && self.placement.is_none()
+            && self.editor.active_region() == Some(region_id)
         {
-            let canvas_point = Point {
-                x: position.x - canvas_min.x,
-                y: position.y - canvas_min.y,
-            };
-            let doc_point = self.model.view.screen_to_doc(canvas_point);
-            if self.active_region_contains_doc(doc_point)
-                && let Some(offset) = self.pointer_source_offset_at(doc_point)
-                && let Some(region_id) = self.editor.active_region()
-            {
+            selecting = true;
+            handled_region_drag = true;
+            if self.active_math_editing() {
+                self.begin_math_drag_selection(press_doc, &shaper);
+            } else if self.active_rich_text_editing() {
+                if let Some(rich_pos) = self.pointer_rich_position_at(press_doc) {
+                    self.commit_active_embedded_edit();
+                    if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+                        editor.set_caret(rich_pos);
+                    }
+                    self.rich_drag_anchor = Some((region_id, rich_pos));
+                    self.history.break_coalescing();
+                }
+            } else if let Some(offset) = self.pointer_source_offset_at(press_doc) {
                 self.drag_selection_anchor = Some((region_id, offset));
                 self.editor.set_caret(offset);
                 self.history.break_coalescing();
-                handled_region_drag = true;
             }
         }
-        if self.editor.is_editing()
-            && self.active_rich_text_editing()
-            && response.drag_started_by(egui::PointerButton::Primary)
-            && let Some(position) = response.interact_pointer_pos()
-        {
-            let canvas_point = Point {
-                x: position.x - canvas_min.x,
-                y: position.y - canvas_min.y,
-            };
-            let doc_point = self.model.view.screen_to_doc(canvas_point);
-            if self.active_region_contains_doc(doc_point)
-                && let Some(rich_pos) = self.pointer_rich_position_at(doc_point)
-                && let Some(region_id) = self.editor.active_region()
+        if self.math_drag_anchor.is_some() {
+            handled_region_drag = true;
+            if !primary_down {
+                self.math_drag_anchor = None;
+            } else if response.dragged_by(egui::PointerButton::Primary)
+                && let Some(position) = response.interact_pointer_pos()
             {
-                self.commit_active_embedded_edit();
-                if let Some(editor) = self.editor.active_rich_text_editor_mut() {
-                    editor.set_caret(rich_pos);
-                }
-                self.rich_drag_anchor = Some((region_id, rich_pos));
-                self.history.break_coalescing();
-                handled_region_drag = true;
+                let doc_point = self.model.view.screen_to_doc(Point {
+                    x: position.x - canvas_min.x,
+                    y: position.y - canvas_min.y,
+                });
+                self.update_math_drag_selection(doc_point, &shaper);
             }
         }
         if let Some((region_id, anchor)) = self.rich_drag_anchor {
             if !primary_down {
                 self.rich_drag_anchor = None;
+                self.math_drag_anchor = None;
                 handled_region_drag = true;
             } else if response.dragged_by(egui::PointerButton::Primary) {
                 let position = response
@@ -11884,70 +11917,39 @@ impl MathcrabApp {
             }
         }
 
-        // Start a region move or resize drag when not editing or placing.
-        if self.placement.is_none()
-            && !self.editor.is_editing()
-            && self.drag_selection_anchor.is_none()
-            && self.rich_drag_anchor.is_none()
-            && self.region_drag.is_none()
-            && self.resize_drag.is_none()
-            && response.drag_started_by(egui::PointerButton::Primary)
+        // Start a region move, resize or marquee drag. Leaving the content being
+        // edited commits it first.
+        if let Some((press_screen, press_doc, press_target)) = press
+            && !selecting
+            && self.placement.is_none()
+            && !(space_pan && self.editor.is_editing())
         {
-            let press_screen = ui
-                .input(|input| input.pointer.press_origin())
-                .or_else(|| response.interact_pointer_pos())
-                .unwrap_or(canvas_min);
-            let press_canvas = Point {
-                x: press_screen.x - canvas_min.x,
-                y: press_screen.y - canvas_min.y,
-            };
-            let press_doc = self.model.view.screen_to_doc(press_canvas);
             let press_on_plot_field = self.plot_field_at_doc(press_doc).is_some();
             // A click edits the field; a drag from it moves the whole plot.
             if self.plot_field_edit.is_some() {
                 self.finish_plot_field_edit();
             }
+            let grabbed = self.commit_edit_for_drag(press_target.map(|(id, _)| id));
             let mut started = false;
-            let space_pan = ui.input(|input| input.key_down(egui::Key::Space));
-
-            let selected_handle = if press_on_plot_field || space_pan {
-                None
-            } else {
-                self.model.selected_region.and_then(|selected_id| {
-                    let bounds = self.sheet.bounds_for_id(selected_id)?;
-                    let rect = if let Some(region) = self
-                        .sheet
-                        .regions
-                        .iter()
-                        .find(|region| region.id == selected_id)
-                    {
-                        if matches!(region.kind, RegionDisplayKind::Math { .. }) {
-                            self.math_region_live_doc_rect(region, &shaper)
-                        } else {
-                            self.sheet.region_rect(region)
-                        }
-                    } else {
-                        let region = self.sheet.document_region(selected_id)?;
-                        self.sheet.document_region_rect(region)
-                    };
-                    Some((selected_id, resize_handle_grab_doc_rect(rect), bounds))
-                })
-            };
-            if let Some((selected_id, handle, bounds)) = selected_handle
-                && handle.contains(press_doc)
+            if let Some((region_id, RegionChromeHit::Resize)) = press_target
+                && let Some(start_bounds) = self.sheet.bounds_for_id(region_id)
             {
+                self.model.set_selection(Some(region_id));
                 self.flush_editor_journal();
                 let before = self.capture_snapshot();
                 self.resize_drag = Some(ResizeDrag {
-                    region_id: selected_id,
+                    region_id,
                     before,
                     start_doc: press_doc,
-                    start_bounds: bounds,
+                    start_bounds,
+                    prune_on_exit: grabbed.1,
                 });
                 started = true;
             }
 
-            let press_on_plot3d = if !started && !press_on_plot_field && !space_pan {
+            let press_on_plot3d = if !press_on_plot_field
+                && matches!(press_target, Some((_, RegionChromeHit::Content)))
+            {
                 self.plot3d_hit_at_doc(press_doc)
             } else {
                 None
@@ -11972,63 +11974,8 @@ impl MathcrabApp {
                 started = true;
             }
 
-            let hit_info = if started || space_pan {
-                None
-            } else {
-                self.sheet.hit_test(press_doc).and_then(|hit| {
-                    if let Some(region) = self.sheet.regions.iter().find(|region| region.id == hit)
-                    {
-                        Some((hit, region.page, self.sheet.region_rect(region)))
-                    } else {
-                        self.sheet.document_region(hit).map(|region| {
-                            (hit, region.page, self.sheet.document_region_rect(region))
-                        })
-                    }
-                })
-            };
-            if !started && let Some((hit, page, rect)) = hit_info {
-                self.model.set_selection(Some(hit));
-                self.current_page = page;
-                let draggable =
-                    self.document.worksheet.region(hit).is_some_and(|region| {
-                        !matches!(
-                            region.kind,
-                            RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::PageBreak
-                        )
-                    }) || document_regions::parent_area_of(&self.document.worksheet, hit).is_some();
-                if draggable {
-                    self.flush_editor_journal();
-                    let before = self.capture_snapshot();
-                    let area_bounds =
-                        document_regions::parent_area_of(&self.document.worksheet, hit).and_then(
-                            |area_id| {
-                                let page = document_regions::top_level_region_id(
-                                    &self.document.worksheet,
-                                    area_id,
-                                )
-                                .and_then(|top| self.document.worksheet.region_page(top))
-                                .unwrap_or(page);
-                                let visual = self.sheet.layout.area(area_id)?;
-                                Some((
-                                    page,
-                                    visual.pos,
-                                    visual.width,
-                                    visual.height,
-                                    visual.collapsed_height,
-                                ))
-                            },
-                        );
-                    self.region_drag = Some(RegionDrag {
-                        region_id: hit,
-                        before,
-                        grab_offset: Point {
-                            x: press_doc.x - rect.x,
-                            y: press_doc.y - rect.y,
-                        },
-                        last_doc: Some(press_doc),
-                        area_bounds,
-                    });
-                }
+            if !started && let Some((region_id, _)) = press_target {
+                self.begin_region_drag(region_id, press_screen, press_doc, grabbed, &shaper);
                 started = true;
             }
             if !started
@@ -12153,216 +12100,27 @@ impl MathcrabApp {
         if self.region_drag.is_some() {
             handled_region_drag = true;
             if !primary_down {
-                let drag = self.region_drag.take().expect("checked region drag");
-                let region_id = drag.region_id;
-                let parent_area =
-                    document_regions::parent_area_of(&self.document.worksheet, region_id);
-                if let Some(area_id) = parent_area {
-                    let stays_inside =
-                        if let Some((drag_page, drag_pos, drag_width, drag_height, drag_header)) =
-                            drag.area_bounds
-                        {
-                            drag.last_doc
-                                .and_then(|pointer| {
-                                    let page =
-                                        page_at_doc_point(&self.document.worksheet, pointer)?;
-                                    if page != drag_page {
-                                        return Some(false);
-                                    }
-                                    let origin = self.sheet.page_origin(page);
-                                    let local_x = pointer.x - origin.x;
-                                    let local_y = pointer.y - origin.y;
-                                    Some(
-                                        local_x >= drag_pos.x
-                                            && local_x <= drag_pos.x + drag_width
-                                            && local_y >= drag_pos.y + drag_header
-                                            && local_y <= drag_pos.y + drag_height,
-                                    )
-                                })
-                                .unwrap_or(false)
-                        } else {
-                            drag.last_doc.is_some_and(|pointer_doc| {
-                                self.area_body_under_doc_point(pointer_doc)
-                                    .is_some_and(|(_, target_area, _, _)| target_area == area_id)
-                            })
-                        };
-                    if !stays_inside
-                        && let Some(new_id) = {
-                            let page = drag
-                                .last_doc
-                                .and_then(|pointer| {
-                                    page_at_doc_point(&self.document.worksheet, pointer)
-                                })
-                                .or_else(|| {
-                                    document_regions::top_level_region_id(
-                                        &self.document.worksheet,
-                                        area_id,
-                                    )
-                                    .and_then(|top| self.document.worksheet.region_page(top))
-                                })
-                                .unwrap_or(self.current_page);
-                            let origin = self.sheet.page_origin(page);
-                            let raw_pos = drag.last_doc.map_or(
-                                mathcrab_document::Position::default(),
-                                |pointer| mathcrab_document::Position {
-                                    x: (pointer.x - drag.grab_offset.x - origin.x).max(0.0),
-                                    y: (pointer.y - drag.grab_offset.y - origin.y).max(0.0),
-                                },
-                            );
-                            let bounds = self.selected_region_bounds(region_id);
-                            let pos = clamp_moved_position(
-                                &self.document.worksheet,
-                                page,
-                                raw_pos,
-                                bounds,
-                            );
-                            let detached = document_regions::detach_area_child(
-                                &mut self.document.worksheet,
-                                region_id,
-                                page,
-                                pos,
-                                None,
-                            );
-                            if let Some(new_id) = detached {
-                                if !self.editor.duplicate_region_source(region_id, new_id) {
-                                    self.editor.ensure_region_from_worksheet(
-                                        &self.document.worksheet,
-                                        new_id,
-                                    );
-                                }
-                                self.editor.remove_region_source(region_id);
-                                self.model.set_selection(Some(new_id));
-                                self.pending_region_focus = Some(new_id);
-                                self.current_page = page;
-                                self.structure_revision = self.structure_revision.wrapping_add(1);
-                                self.sync_sheet_if_needed();
-                            }
-                            detached
-                        }
-                    {
-                        let _ = new_id;
-                    }
-                } else if self.document.worksheet.region(region_id).is_some() {
-                    let bounds = self.selected_region_bounds(region_id);
-                    let pointer_target_area = drag
-                        .last_doc
-                        .and_then(|pointer| self.area_body_under_doc_point(pointer));
-                    let center_target_area = drag.last_doc.and_then(|pointer| {
-                        let target = Point {
-                            x: pointer.x - drag.grab_offset.x,
-                            y: pointer.y - drag.grab_offset.y,
-                        };
-                        let center = Point {
-                            x: target.x + bounds.width * 0.5,
-                            y: target.y + bounds.height * 0.5,
-                        };
-                        self.area_body_under_doc_point(center)
-                    });
-                    let target_area = pointer_target_area.or(center_target_area);
-                    if let Some((page, area_id, area_visual_pos, _)) = target_area {
-                        let locked = self.document.worksheet.region(area_id).is_some_and(
-                            |region| matches!(&region.kind, RegionKind::Area(area) if area.locked),
-                        );
-                        if locked {
-                            self.status_notice = Some("Area is locked".to_string());
-                        } else {
-                            let page_origin = self.sheet.page_origin(page);
-                            let target_doc = drag.last_doc.map_or(
-                                Point {
-                                    x: page_origin.x
-                                        + area_visual_pos.x
-                                        + document_regions::AREA_CHILD_INDENT_PT,
-                                    y: page_origin.y
-                                        + area_visual_pos.y
-                                        + AREA_HEADER_HEIGHT_PT
-                                        + 4.0,
-                                },
-                                |pointer| Point {
-                                    x: pointer.x - drag.grab_offset.x,
-                                    y: pointer.y - drag.grab_offset.y,
-                                },
-                            );
-                            let local_pos = mathcrab_document::Position {
-                                x: (target_doc.x - page_origin.x - area_visual_pos.x)
-                                    .max(document_regions::AREA_CHILD_INDENT_PT),
-                                y: (target_doc.y - page_origin.y - area_visual_pos.y)
-                                    .max(AREA_HEADER_HEIGHT_PT + 2.0),
-                            };
-                            if document_regions::adopt_region_into_area(
-                                &mut self.document.worksheet,
-                                area_id,
-                                region_id,
-                                local_pos,
-                            ) {
-                                self.model.set_selection(Some(region_id));
-                                self.current_page = page;
-                                self.structure_revision = self.structure_revision.wrapping_add(1);
-                                self.sync_sheet_if_needed();
-                            }
-                        }
-                    }
-                }
-                self.finish_structural("move region", drag.before);
-            } else if response.dragged_by(egui::PointerButton::Primary) {
-                let (region_id, grab_offset) = {
-                    let drag = self.region_drag.as_ref().expect("checked region drag");
-                    (drag.region_id, drag.grab_offset)
-                };
-                let position = response
+                let freehand = ui.input(|input| {
+                    input.modifiers.alt
+                        || input.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::PointerButton { pressed: false, modifiers, .. }
+                                    if modifiers.alt
+                            )
+                        })
+                });
+                self.finish_region_drag(freehand);
+            } else if response.dragged_by(egui::PointerButton::Primary)
+                && let Some(position) = response
                     .interact_pointer_pos()
-                    .or_else(|| ui.input(|input| input.pointer.interact_pos()));
-                if let Some(position) = position {
-                    let canvas_point = Point {
-                        x: position.x - canvas_min.x,
-                        y: position.y - canvas_min.y,
-                    };
-                    let doc_point = self.model.view.screen_to_doc(canvas_point);
-                    if let Some(drag) = self.region_drag.as_mut() {
-                        drag.last_doc = Some(doc_point);
-                    }
-                    let target = Point {
-                        x: doc_point.x - grab_offset.x,
-                        y: doc_point.y - grab_offset.y,
-                    };
-                    let bounds = self.selected_region_bounds(region_id);
-                    if let Some(area_id) =
-                        document_regions::parent_area_of(&self.document.worksheet, region_id)
-                    {
-                        let page = document_regions::top_level_region_id(
-                            &self.document.worksheet,
-                            area_id,
-                        )
-                        .and_then(|top| self.document.worksheet.region_page(top))
-                        .unwrap_or(self.current_page);
-                        let page_origin = self.sheet.page_origin(page);
-                        if let Some(visual) = self.sheet.layout.area(area_id) {
-                            let local = mathcrab_document::Position {
-                                x: (target.x - page_origin.x - visual.pos.x).max(0.0),
-                                y: (target.y - page_origin.y - visual.pos.y)
-                                    .max(AREA_HEADER_HEIGHT_PT + 2.0),
-                            };
-                            if document_regions::set_area_child_position(
-                                &mut self.document.worksheet,
-                                region_id,
-                                local,
-                            ) {
-                                self.structure_revision = self.structure_revision.wrapping_add(1);
-                                self.sync_sheet_if_needed();
-                            }
-                        }
-                    } else if move_region_to_doc_point(
-                        &mut self.document.worksheet,
-                        region_id,
-                        target,
-                        bounds,
-                    ) {
-                        if let Some(page) = self.document.worksheet.region_page(region_id) {
-                            self.current_page = page;
-                        }
-                        self.structure_revision = self.structure_revision.wrapping_add(1);
-                        self.sync_sheet_if_needed();
-                    }
-                }
+                    .or_else(|| ui.input(|input| input.pointer.interact_pos()))
+            {
+                let doc_point = self.model.view.screen_to_doc(Point {
+                    x: position.x - canvas_min.x,
+                    y: position.y - canvas_min.y,
+                });
+                self.update_region_drag(position, doc_point);
             }
         }
 
@@ -12372,6 +12130,10 @@ impl MathcrabApp {
             if !primary_down {
                 let drag = self.resize_drag.take().expect("checked resize drag");
                 self.finish_structural("resize region", drag.before);
+                if let Some(id) = drag.prune_on_exit {
+                    self.start_editing_region(id);
+                    self.prune_empty_region_on_exit = Some(id);
+                }
             } else if response.dragged_by(egui::PointerButton::Primary) {
                 let (region_id, start_doc, start_bounds) = {
                     let drag = self.resize_drag.as_ref().expect("checked resize drag");
@@ -12470,7 +12232,9 @@ impl MathcrabApp {
                     })
                     .unwrap_or(input.modifiers)
             });
-            let ctrl = click_modifiers.command || click_modifiers.ctrl;
+            // Ctrl+click and Shift+click extend the selection.
+            let extend = click_modifiers.command || click_modifiers.ctrl || click_modifiers.shift;
+            let target = self.region_target_at(doc_point, &shaper);
             let mut handled = false;
             let clicked_plot_field = self.plot_field_at_doc(doc_point);
             let current_plot_field = self
@@ -12495,7 +12259,7 @@ impl MathcrabApp {
                 && self.placement.is_none()
                 && !self.editor.is_editing()
             {
-                let hit = self.sheet.hit_test(doc_point);
+                let hit = target.map(|(id, _)| id);
                 if hit.is_none()
                     && let Some((page_index, band)) = page_presentation::header_footer_hit_test(
                         &self.sheet.pages,
@@ -12511,7 +12275,7 @@ impl MathcrabApp {
                 }
             }
             if !handled
-                && !ctrl
+                && !extend
                 && self.placement.is_none()
                 && !self.editor.is_editing()
                 && let Some(page) = page_at_doc_point(&self.document.worksheet, doc_point)
@@ -12529,7 +12293,7 @@ impl MathcrabApp {
                 }
             }
             if !handled
-                && !ctrl
+                && !extend
                 && self.placement.is_none()
                 && let Some(page) = page_at_doc_point(&self.document.worksheet, doc_point)
             {
@@ -12538,7 +12302,7 @@ impl MathcrabApp {
                     x: doc_point.x - origin.x,
                     y: doc_point.y - origin.y,
                 };
-                let hit = self.sheet.hit_test(doc_point);
+                let hit = target.map(|(id, _)| id);
                 let hit_solve_block = hit.is_some_and(|id| {
                     self.sheet.document_region(id).is_some_and(|region| {
                         matches!(region.kind, DocumentRegionKind::SolveBlock { .. })
@@ -12604,59 +12368,17 @@ impl MathcrabApp {
                         self.status_error =
                             Some("Click inside a page to place a region".to_string());
                     }
-                } else if self.editor.is_editing() {
-                    let inside_active = if self.active_math_editing() {
-                        self.editor
-                            .active_region()
-                            .and_then(|id| self.sheet.regions.iter().find(|r| r.id == id))
-                            .is_some_and(|region| {
-                                self.math_region_live_doc_rect(region, &shaper)
-                                    .contains(doc_point)
-                                    || self.sheet.region_rect(region).contains(doc_point)
-                            })
-                    } else {
-                        self.active_region_contains_doc(doc_point)
-                    };
-                    if inside_active {
+                } else if let Some((id, hit)) = target
+                    && self.editor.active_region() == Some(id)
+                {
+                    // The chrome of the edited region leaves the caret alone.
+                    if hit == RegionChromeHit::Content {
                         if self.active_math_editing() {
-                            if let Some(region_id) = self.editor.active_region()
-                                && let Some(region) =
-                                    self.sheet.regions.iter().find(|r| r.id == region_id)
+                            if self.place_math_cursor(doc_point, &shaper)
+                                && response.double_clicked()
+                                && let Some((_, se)) = &mut self.struct_editor
                             {
-                                let page_origin = self.sheet.page_origin(region.page);
-                                let content_origin = Point {
-                                    x: page_origin.x + region.pos.x + REGION_PADDING,
-                                    y: page_origin.y + region.pos.y + REGION_PADDING,
-                                };
-                                let local = Point {
-                                    x: doc_point.x - content_origin.x,
-                                    y: doc_point.y - content_origin.y,
-                                };
-                                let style = LayoutStyle::new(MATH_FONT_SIZE);
-                                let eval_text = match &region.kind {
-                                    RegionDisplayKind::Math { outcome, .. } => {
-                                        self.active_eval_embedded_text(region_id, outcome.as_ref())
-                                    }
-                                    RegionDisplayKind::Text { .. }
-                                    | RegionDisplayKind::RichText { .. }
-                                    | RegionDisplayKind::Plot { .. } => None,
-                                };
-                                let defined_names = self.defined_names_up_to(region_id);
-                                let unit_pred =
-                                    |name: &str| is_unit_symbol_in_scope(name, &defined_names);
-                                if let Some((_, se)) = &mut self.struct_editor {
-                                    let (_, slot_map) = se.to_layout_box_with_eval_and_units(
-                                        &style,
-                                        &shaper,
-                                        eval_text.as_deref(),
-                                        Some(&unit_pred),
-                                    );
-                                    if se.place_cursor_at_point(local, &slot_map, &shaper)
-                                        && response.double_clicked()
-                                    {
-                                        se.apply(MathEditAction::ExpandSelection);
-                                    }
-                                }
+                                se.apply(MathEditAction::ExpandSelection);
                             }
                         } else if self.active_rich_text_editing() {
                             if let Some(embedded_id) = self.pointer_rich_embedded_at(doc_point) {
@@ -12723,33 +12445,19 @@ impl MathcrabApp {
                             }
                             self.history.break_coalescing();
                         }
-                    } else {
-                        self.finish_editing();
-                        let hit = self.sheet.hit_test(doc_point);
-                        if let Some(id) = hit {
-                            self.model.set_selection(Some(id));
-                            if let Some(region) = self.sheet.regions.iter().find(|r| r.id == id) {
-                                self.current_page = region.page;
-                            } else if let Some(region) = self.sheet.document_region(id) {
-                                self.current_page = region.page;
-                            }
-                            if response.double_clicked() {
-                                self.enter_region_from_double_click(
-                                    id,
-                                    doc_point,
-                                    &shaper_painter,
-                                    &shaper,
-                                );
-                            }
-                        } else {
-                            self.model.clear_selection();
-                            self.set_insertion_at_doc_point(doc_point);
-                        }
                     }
                 } else {
-                    let hit = self.sheet.hit_test(doc_point);
-                    if let Some(id) = hit {
-                        if ctrl {
+                    let was_editing = self.editor.is_editing();
+                    let target = if was_editing {
+                        self.finish_editing();
+                        self.sync_sheet_if_needed();
+                        self.region_target_at(doc_point, &shaper)
+                    } else {
+                        target
+                    };
+                    if let Some((id, hit)) = target {
+                        let was_selected = !was_editing && self.selected_ids() == [id];
+                        if extend {
                             self.model.toggle_selection(id);
                         } else {
                             self.model.set_selection(Some(id));
@@ -12759,16 +12467,36 @@ impl MathcrabApp {
                         } else if let Some(region) = self.sheet.document_region(id) {
                             self.current_page = region.page;
                         }
-                        if response.double_clicked() {
-                            self.enter_region_from_double_click(
+                        let is_math = self
+                            .sheet
+                            .regions
+                            .iter()
+                            .find(|region| region.id == id)
+                            .is_some_and(|region| {
+                                matches!(region.kind, RegionDisplayKind::Math { .. })
+                            });
+                        if extend || hit == RegionChromeHit::Resize {
+                            // Selection only.
+                        } else if response.double_clicked()
+                            || (is_math && hit == RegionChromeHit::Content)
+                        {
+                            self.enter_region_at_point(
                                 id,
                                 doc_point,
                                 &shaper_painter,
                                 &shaper,
+                                response.double_clicked(),
                             );
+                        } else if hit == RegionChromeHit::Move
+                            && was_selected
+                            && self.region_takes_text(id)
+                        {
+                            // Clicking the band of a selected region without
+                            // dragging activates it, as in Prime.
+                            self.start_editing_region(id);
                         }
                     } else {
-                        if !ctrl {
+                        if !extend {
                             self.model.clear_selection();
                         }
                         self.set_insertion_at_doc_point(doc_point);
@@ -12825,17 +12553,19 @@ impl MathcrabApp {
         let dragging = self.region_drag.is_some()
             || self.resize_drag.is_some()
             || self.drag_selection_anchor.is_some()
+            || self.rich_drag_anchor.is_some()
+            || self.math_drag_anchor.is_some()
             || self.marquee.is_some();
-        let hovered_region = pointer
+        let hovered_target = pointer
             .filter(|pointer| canvas_rect.contains(*pointer) && !dragging)
             .and_then(|pointer| {
                 let canvas_point = Point {
                     x: pointer.x - canvas_min.x,
                     y: pointer.y - canvas_min.y,
                 };
-                self.sheet
-                    .hit_test(self.model.view.screen_to_doc(canvas_point))
+                self.region_target_at(self.model.view.screen_to_doc(canvas_point), &paint_shaper)
             });
+        let hovered_region = hovered_target.map(|(id, _)| id);
 
         let mode = presentation.view_mode;
         let grid_size = presentation.grid_size;
@@ -13038,19 +12768,30 @@ impl MathcrabApp {
                 }
                 let persistent_border =
                     show_border && !matches!(region.kind, DocumentRegionKind::Area { .. });
-                if selected {
-                    painter.rect_stroke(
-                        screen,
-                        2.0,
-                        Stroke::new(1.5, palette.selection_border),
-                        StrokeKind::Inside,
-                    );
-                } else if hovered_region == Some(region.id) || persistent_border {
+                let hovered = hovered_region == Some(region.id);
+                if persistent_border && !selected && !hovered {
                     painter.rect_stroke(
                         screen,
                         2.0,
                         Stroke::new(1.0, palette.region_border),
                         StrokeKind::Inside,
+                    );
+                }
+                if selected || hovered {
+                    let movable = self.region_is_movable(region.id);
+                    paint_region_chrome(
+                        &painter,
+                        screen,
+                        &RegionChromePaint {
+                            color: if selected {
+                                palette.selection_border
+                            } else {
+                                palette.region_border
+                            },
+                            background: palette.page,
+                            grip: movable,
+                            handle: selected && movable,
+                        },
                     );
                 }
             }
@@ -13185,16 +12926,25 @@ impl MathcrabApp {
                     painter.rect_filled(screen, 2.0, palette.selection_fill);
                 }
                 let outline = if editing_region && is_math {
-                    Some((palette.active_math_border, 1.5))
+                    Some(palette.active_math_border)
                 } else if selected || editing_region {
-                    Some((palette.selection_border, 1.0))
-                } else if hovered_region == Some(region.id) || show_border {
-                    Some((palette.region_border, 1.0))
+                    Some(palette.selection_border)
+                } else if hovered_region == Some(region.id) {
+                    Some(if region_has_focus {
+                        palette.focus
+                    } else {
+                        palette.region_border
+                    })
                 } else {
                     None
                 };
-                if let Some((color, width)) = outline {
-                    painter.rect_stroke(screen, 2.0, Stroke::new(width, color), StrokeKind::Inside);
+                if show_border && outline.is_none() {
+                    painter.rect_stroke(
+                        screen,
+                        2.0,
+                        Stroke::new(1.0, palette.region_border),
+                        StrokeKind::Inside,
+                    );
                 }
                 if error_message.is_some() {
                     painter.rect_stroke(
@@ -13204,7 +12954,8 @@ impl MathcrabApp {
                         StrokeKind::Inside,
                     );
                 }
-                if region_has_focus && !editing_region {
+                // The selection outline already marks a selected region.
+                if region_has_focus && !editing_region && !selected {
                     painter.rect_stroke(
                         screen.expand(2.0),
                         4.0,
@@ -13244,16 +12995,16 @@ impl MathcrabApp {
                     );
                 }
 
-                if selected && !editing_region {
-                    let handle_doc = resize_handle_doc_rect(doc_rect);
-                    let handle_screen =
-                        doc_rect_to_screen(&self.model.view, handle_doc, canvas_min);
-                    painter.rect_filled(handle_screen, 1.0, palette.page);
-                    painter.rect_stroke(
-                        handle_screen,
-                        1.0,
-                        Stroke::new(1.5, palette.selection_border),
-                        StrokeKind::Inside,
+                if let Some(color) = outline {
+                    paint_region_chrome(
+                        &painter,
+                        screen,
+                        &RegionChromePaint {
+                            color,
+                            background: palette.page,
+                            grip: self.region_is_movable(region.id),
+                            handle: selected || editing_region,
+                        },
                     );
                 }
             }
@@ -13440,10 +13191,9 @@ impl MathcrabApp {
                 );
             }
         }
-        // Empty page space reads as "click to place": crosshair cursor.
-        if hovered_region.is_none()
-            && !dragging
-            && !self.editor.is_editing()
+        // The pointer shape tells what a press would do: grab, resize, place a
+        // caret or, on empty page space, place the crosshair.
+        if (response.hovered() || response.dragged())
             && let Some(pointer) = pointer
             && canvas_rect.contains(pointer)
         {
@@ -13451,8 +13201,17 @@ impl MathcrabApp {
                 x: pointer.x - canvas_min.x,
                 y: pointer.y - canvas_min.y,
             });
-            if page_at_doc_point(&self.document.worksheet, doc_point).is_some() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            let over_page = page_at_doc_point(&self.document.worksheet, doc_point).is_some();
+            let selecting = self.math_drag_anchor.is_some()
+                || self.rich_drag_anchor.is_some()
+                || self.drag_selection_anchor.is_some();
+            let cursor = if selecting {
+                Some(egui::CursorIcon::Text)
+            } else {
+                self.canvas_cursor(hovered_target, over_page)
+            };
+            if let Some(cursor) = cursor {
+                ui.ctx().set_cursor_icon(cursor);
             }
         }
         // Live symbolic keyword autocomplete while the `→` keyword slot is
@@ -16741,27 +16500,6 @@ fn snap_to_grid(
             width: INSERTION_BOX.width,
             height: INSERTION_BOX.height,
         },
-    )
-}
-
-fn resize_handle_doc_rect(rect: DocRect) -> DocRect {
-    // Sit at the outer bottom-right corner of the padded selection border so
-    // the handle never overlaps trailing characters like `= 25 m`.
-    DocRect::new(
-        rect.right() - RESIZE_HANDLE_SIZE * 0.25,
-        rect.bottom() - RESIZE_HANDLE_SIZE * 0.25,
-        RESIZE_HANDLE_SIZE,
-        RESIZE_HANDLE_SIZE,
-    )
-}
-
-fn resize_handle_grab_doc_rect(rect: DocRect) -> DocRect {
-    let handle = resize_handle_doc_rect(rect);
-    DocRect::new(
-        handle.x - RESIZE_HANDLE_GRAB_PAD,
-        handle.y - RESIZE_HANDLE_GRAB_PAD,
-        handle.width + 2.0 * RESIZE_HANDLE_GRAB_PAD,
-        handle.height + 2.0 * RESIZE_HANDLE_GRAB_PAD,
     )
 }
 
