@@ -1,5 +1,9 @@
 //! Deterministic document-point geometry, text metrics, and rectangle clipping.
 
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
+
 /// A point in document points with the origin at the top-left corner of the
 /// canvas (x grows right, y grows down).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -14,6 +18,82 @@ impl Point {
     /// Construct a point.
     pub const fn new(x: f64, y: f64) -> Self {
         Self { x, y }
+    }
+}
+
+/// Corners of one polygon, stored in a buffer that many polygons share.
+///
+/// Contour and surface plots consist of thousands of tiny polygons; one shared
+/// buffer spares an allocation for each. Dereferences to a slice of points.
+#[derive(Clone)]
+pub struct PolygonPoints {
+    buffer: Arc<Vec<Point>>,
+    start: usize,
+    end: usize,
+}
+
+impl PolygonPoints {
+    /// Split `buffer` into consecutive polygons that stop at the given `ends`.
+    pub(crate) fn split(
+        buffer: Vec<Point>,
+        ends: impl IntoIterator<Item = usize>,
+    ) -> impl Iterator<Item = Self> {
+        let buffer = Arc::new(buffer);
+        let mut start = 0;
+        ends.into_iter().map(move |end| {
+            let polygon = Self {
+                buffer: Arc::clone(&buffer),
+                start,
+                end,
+            };
+            start = end;
+            polygon
+        })
+    }
+}
+
+impl Deref for PolygonPoints {
+    type Target = [Point];
+
+    fn deref(&self) -> &[Point] {
+        &self.buffer[self.start..self.end]
+    }
+}
+
+impl<'a> IntoIterator for &'a PolygonPoints {
+    type Item = &'a Point;
+    type IntoIter = std::slice::Iter<'a, Point>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl From<Vec<Point>> for PolygonPoints {
+    fn from(points: Vec<Point>) -> Self {
+        Self {
+            start: 0,
+            end: points.len(),
+            buffer: Arc::new(points),
+        }
+    }
+}
+
+impl FromIterator<Point> for PolygonPoints {
+    fn from_iter<I: IntoIterator<Item = Point>>(points: I) -> Self {
+        points.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl PartialEq for PolygonPoints {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl fmt::Debug for PolygonPoints {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
     }
 }
 
@@ -83,15 +163,18 @@ impl Rect {
             && self.height > 0.0
     }
 
-    /// True when the point lies inside or on the boundary of the rectangle.
-    pub fn contains(self, point: Point) -> bool {
-        self.is_valid()
-            && point.x.is_finite()
-            && point.y.is_finite()
-            && point.x >= self.left()
+    /// [`Self::contains`] for a rectangle already known to be valid.
+    #[inline]
+    pub(crate) fn surrounds(self, point: Point) -> bool {
+        point.x >= self.left()
             && point.x <= self.right()
             && point.y >= self.top()
             && point.y <= self.bottom()
+    }
+
+    /// True when the point lies inside or on the boundary of the rectangle.
+    pub fn contains(self, point: Point) -> bool {
+        self.is_valid() && self.surrounds(point)
     }
 
     /// Intersection of two rectangles, or `None` when they do not overlap with
@@ -246,11 +329,17 @@ pub fn clip_polyline(points: &[Point], rect: Rect) -> Vec<Vec<Point>> {
         return Vec::new();
     }
     let mut out: Vec<Vec<Point>> = Vec::new();
-    let mut current: Vec<Point> = Vec::new();
+    let mut current: Vec<Point> = Vec::with_capacity(points.len());
     for pair in points.windows(2) {
         let a = pair[0];
         let b = pair[1];
-        let Some((ca, cb)) = clip_segment(a, b, rect) else {
+        // Segments inside the rectangle come back unchanged.
+        let clipped = if rect.surrounds(a) && rect.surrounds(b) {
+            Some((a, b))
+        } else {
+            clip_segment(a, b, rect)
+        };
+        let Some((ca, cb)) = clipped else {
             if current.len() >= 2 {
                 out.push(std::mem::take(&mut current));
             } else {
@@ -281,7 +370,7 @@ pub fn clip_polyline(points: &[Point], rect: Rect) -> Vec<Vec<Point>> {
     out
 }
 
-fn points_close(a: Point, b: Point) -> bool {
+pub(crate) fn points_close(a: Point, b: Point) -> bool {
     (a.x - b.x).abs() <= 1.0e-9 && (a.y - b.y).abs() <= 1.0e-9
 }
 
@@ -301,27 +390,31 @@ pub(crate) fn rects_overlap(a: Rect, b: Rect) -> bool {
 /// the rectangle is invalid, any vertex is non-finite, or no area remains
 /// after clipping.
 pub fn clip_polygon(points: &[Point], rect: Rect) -> Vec<Point> {
+    let mut out = Vec::with_capacity(points.len());
+    clip_polygon_into(points, rect, &mut out);
+    out
+}
+
+/// Append the result of [`clip_polygon`] to `out`.
+pub(crate) fn clip_polygon_into(points: &[Point], rect: Rect, out: &mut Vec<Point>) {
     if points.len() < 3
         || !rect.is_valid()
         || points
             .iter()
             .any(|point| !point.x.is_finite() || !point.y.is_finite())
     {
-        return Vec::new();
+        return;
     }
     // Polygons are rarely cut at all; those come back unchanged.
     let mut previous = points[points.len() - 1];
     let untouched = points.iter().all(|&point| {
         let distinct = !points_close(previous, point);
         previous = point;
-        distinct
-            && point.x >= rect.left()
-            && point.x <= rect.right()
-            && point.y >= rect.top()
-            && point.y <= rect.bottom()
+        distinct && rect.surrounds(point)
     });
     if untouched {
-        return points.to_vec();
+        out.extend_from_slice(points);
+        return;
     }
     let mut polygon: Vec<Point> = points.to_vec();
     // Half-plane tests and intersections for each rectangle edge.
@@ -373,7 +466,7 @@ pub fn clip_polygon(points: &[Point], rect: Rect) -> Vec<Point> {
     };
     for (edge_index, inside) in edges.iter().enumerate() {
         if polygon.is_empty() {
-            return Vec::new();
+            return;
         }
         let input = std::mem::take(&mut polygon);
         let mut output = Vec::with_capacity(input.len() + 2);
@@ -415,7 +508,7 @@ pub fn clip_polygon(points: &[Point], rect: Rect) -> Vec<Point> {
             .iter()
             .any(|point| !point.x.is_finite() || !point.y.is_finite())
     {
-        return Vec::new();
+        return;
     }
-    polygon
+    out.append(&mut polygon);
 }

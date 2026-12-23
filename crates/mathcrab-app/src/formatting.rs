@@ -981,7 +981,7 @@ impl FormattedMatrix {
             let width = bracket_row.width().0;
             let height = bracket_row.height().0;
             let baseline = grid_metrics.baseline.0.clamp(0.0, height);
-            return LayoutBox::Matrix(Matrix {
+            return LayoutBox::Matrix(Box::new(Matrix {
                 metrics: Metrics::new(Width(width), Height(height), Baseline(baseline)),
                 rows: vec![vec![bracket_row]],
                 column_widths: vec![Width(width)],
@@ -989,7 +989,7 @@ impl FormattedMatrix {
                 row_baselines: vec![grid_metrics.baseline],
                 column_gap: Width::ZERO,
                 row_gap: Height::ZERO,
-            });
+            }));
         }
 
         // Mathcad Prime `VisualMatrixNode` headings: `font.Size - 2`, panel
@@ -1040,7 +1040,7 @@ impl FormattedMatrix {
             row_heading_rows.push(vec![cell]);
             row_heading_baselines.push(Baseline(row_baseline));
         }
-        let row_heading = LayoutBox::Matrix(Matrix {
+        let row_heading = LayoutBox::Matrix(Box::new(Matrix {
             metrics: Metrics::new(
                 Width(row_heading_width),
                 grid_metrics.height,
@@ -1052,7 +1052,7 @@ impl FormattedMatrix {
             row_baselines: row_heading_baselines,
             column_gap: Width::ZERO,
             row_gap: grid_row_gap,
-        });
+        }));
 
         let column_label_boxes: Vec<LayoutBox> = column_labels
             .iter()
@@ -1077,7 +1077,7 @@ impl FormattedMatrix {
                 gap: Width::ZERO,
             }));
         }
-        let column_heading = LayoutBox::Matrix(Matrix {
+        let column_heading = LayoutBox::Matrix(Box::new(Matrix {
             metrics: Metrics::new(
                 grid_metrics.width,
                 Height(column_heading_height),
@@ -1089,7 +1089,7 @@ impl FormattedMatrix {
             row_baselines: vec![Baseline(column_heading_height / 2.0)],
             column_gap: grid_column_gap,
             row_gap: Height::ZERO,
-        });
+        }));
 
         let main_children = vec![row_heading, bracket_row];
         let main_metrics = row_metrics(
@@ -1119,7 +1119,7 @@ impl FormattedMatrix {
         let total_height = column_heading_height + HEADING_GAP_BELOW + grid_metrics.height.0;
         let grid_offset = column_heading_height + HEADING_GAP_BELOW;
         let baseline = (grid_offset + grid_metrics.baseline.0).clamp(0.0, total_height);
-        LayoutBox::Matrix(Matrix {
+        LayoutBox::Matrix(Box::new(Matrix {
             metrics: Metrics::new(
                 Width(total_width.max(column_offset + grid_metrics.width.0)),
                 Height(total_height),
@@ -1131,14 +1131,14 @@ impl FormattedMatrix {
             row_baselines: vec![Baseline(column_heading_height / 2.0), grid_metrics.baseline],
             column_gap: Width::ZERO,
             row_gap: Height(HEADING_GAP_BELOW),
-        })
+        }))
     }
 }
 
 fn spacer_box(width: f32) -> LayoutBox {
     LayoutBox::Text(Text {
         metrics: Metrics::new(Width(width.max(0.0)), Height::ZERO, Baseline::ZERO),
-        text: String::new(),
+        text: "".into(),
         font_size: 0.0,
         style: TextStyle::NORMAL,
         muted: false,
@@ -1185,7 +1185,7 @@ fn heading_text_box(
             Height(height.max(0.0)),
             Baseline(baseline.clamp(0.0, height.max(0.0))),
         ),
-        text: text.to_string(),
+        text: text.into(),
         font_size,
         style: TextStyle::NORMAL,
         muted: true,
@@ -1298,7 +1298,7 @@ fn delimiter_box(
             Height(height.max(0.0)),
             Baseline(baseline.max(0.0)),
         ),
-        text: glyph.to_string(),
+        text: glyph.into(),
         font_size: style.font_size.max(0.0),
         style: TextStyle::NORMAL,
         muted: false,
@@ -1331,7 +1331,7 @@ fn text_box(text: &str, font_size: f32, style: TextStyle, shaper: &dyn TextShape
     };
     LayoutBox::Text(Text {
         metrics: Metrics::new(Width(width), Height(height), Baseline(baseline)),
-        text: text.to_string(),
+        text: text.into(),
         font_size,
         style,
         muted: false,
@@ -2465,7 +2465,7 @@ mod tests {
             match node {
                 LayoutBox::Text(text) if text.muted => {
                     out.push((
-                        text.text.clone(),
+                        text.text.to_string(),
                         text.font_size,
                         text.muted,
                         text.rotation_deg,

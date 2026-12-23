@@ -128,7 +128,7 @@ fn assert_invariants(node: &LayoutBox) {
 
 fn collect_texts(node: &LayoutBox, out: &mut Vec<String>) {
     match node {
-        LayoutBox::Text(t) => out.push(t.text.clone()),
+        LayoutBox::Text(t) => out.push(t.text.to_string()),
         LayoutBox::Row(r) => {
             for child in &r.children {
                 collect_texts(child, out);
@@ -519,7 +519,7 @@ fn program_block_renders_vertical_bar_upright_keywords_indentation_and_arrow() {
     // Keyword text runs are bold.
     fn collect_bold(node: &LayoutBox, out: &mut Vec<String>) {
         match node {
-            LayoutBox::Text(t) if t.style.bold => out.push(t.text.clone()),
+            LayoutBox::Text(t) if t.style.bold => out.push(t.text.to_string()),
             LayoutBox::Row(r) => {
                 for c in &r.children {
                     collect_bold(c, out);
