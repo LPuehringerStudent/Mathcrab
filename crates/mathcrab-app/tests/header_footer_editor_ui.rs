@@ -732,3 +732,22 @@ fn canvas_draws_title_and_page_number_on_one_line() {
     );
     assert!(title[0].right() < number[0].left());
 }
+
+#[test]
+fn entering_populated_band_from_ribbon_places_crosshair_clear_of_existing_content() {
+    let mut harness = build_harness(blank_app());
+    begin(&mut harness, HeaderFooterBand::Footer);
+    type_text(&mut harness, "First");
+    assert!(harness.state_mut().close_header_footer_edit());
+    harness.run();
+
+    // Re-entering from the ribbon must not drop the crosshair on top of "First".
+    begin(&mut harness, HeaderFooterBand::Footer);
+    type_text(&mut harness, "Second");
+    let rects = harness.state().header_footer_item_rects();
+    assert_eq!(rects.len(), 2, "{rects:?}");
+    assert!(
+        rects[0].1.right() <= rects[1].1.x,
+        "new text should not overlap existing item at default crosshair: {rects:?}"
+    );
+}

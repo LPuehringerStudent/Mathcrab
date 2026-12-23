@@ -268,6 +268,28 @@ impl MathcrabApp {
         self.sync_sheet_if_needed();
         if let Some(point) = at {
             self.click_header_footer(point, 1, None);
+        } else if let Some(layout) = self.active_band_layout() {
+            let start = default_insertion_point();
+            let start_doc = Point {
+                x: layout.band.x + start.x,
+                y: layout.band.y + start.y,
+            };
+            if let Some(blocking) = layout
+                .entries
+                .iter()
+                .filter(|entry| {
+                    start_doc.x >= entry.rect.x - 2.0
+                        && start_doc.x <= entry.rect.right() + 2.0
+                        && start_doc.y >= entry.rect.y - 2.0
+                        && start_doc.y <= entry.rect.bottom() + 2.0
+                })
+                .max_by(|a, b| a.rect.right().total_cmp(&b.rect.right()))
+            {
+                let next = Self::position_after(blocking, &layout.band);
+                if let Some(mode) = &mut self.header_footer_editor {
+                    mode.crosshair = Some(next);
+                }
+            }
         }
         true
     }
