@@ -17,7 +17,7 @@ use crate::controls::DataImportKind;
 use crate::error_tracing::ErrorNavigation;
 use crate::formatting::{IdentifierLabel, ResultFormatEdit};
 use crate::region_arrange::{AlignmentEdge, SeparationAxis};
-use crate::struct_editor::{InfixKind, PostfixKind, ProgramStatementKind};
+use crate::struct_editor::{MathEditAction, ProgramStatementKind};
 
 /// Minimum display precision (significant digits or fixed decimal places).
 pub const MIN_PRECISION: usize = 1;
@@ -513,56 +513,6 @@ impl NumberFormatStyle {
     }
 }
 
-/// Structural math operators available in the Ribbon operator palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OperatorPaletteKind {
-    /// Variable or function definition (`:=`).
-    Define,
-    /// Symbolic/numeric evaluation (`=`).
-    Evaluate,
-    /// Vertical stacked fraction (`a/b`).
-    Fraction,
-    /// Superscript exponent (`xⁿ`).
-    Power,
-    /// Square root radical (`√x`).
-    Sqrt,
-    /// General nth-root radical (`ⁿ√x`).
-    NthRoot,
-    /// Absolute value bars (`|x|`).
-    Abs,
-    /// Grouping parentheses (`(x)`).
-    Parens,
-    /// Two-dimensional matrix template (`[ ]`).
-    Matrix,
-    /// Column vector template.
-    Vector,
-    /// Array/matrix subscript index (`xᵢ`).
-    Index,
-    /// Range variable operator (`a..b`).
-    Range,
-    /// Boolean equality comparison (`=`).
-    Equal,
-    /// Boolean inequality comparison (`≠`).
-    NotEqual,
-    /// Less-than-or-equal comparison (`≤`).
-    LessEqual,
-    /// Greater-than-or-equal comparison (`≥`).
-    GreaterEqual,
-}
-
-/// Metadata for a single entry in [`OPERATOR_PALETTE`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct OperatorPaletteItem {
-    /// Operator variant emitted in [`RibbonAction::InsertOperator`].
-    pub kind: OperatorPaletteKind,
-    /// Short visual glyph displayed on the palette button.
-    pub glyph: &'static str,
-    /// Descriptive tooltip/menu label.
-    pub label: &'static str,
-    /// Mathcad-style keyboard shortcut hint.
-    pub shortcut: &'static str,
-}
-
 /// Metadata for a single entry in [`GREEK_PALETTE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GreekSymbolItem {
@@ -712,8 +662,9 @@ pub enum RibbonAction {
     DuplicateRegion,
     /// Delete the currently selected region.
     DeleteRegion,
-    /// Insert a structural math operator at the active caret.
-    InsertOperator(OperatorPaletteKind),
+    /// Apply a structural math edit at the caret, starting a math region if none
+    /// is being edited.
+    EditMath(MathEditAction),
     /// Insert a Greek symbol at the active caret.
     InsertGreek(char),
     /// Insert a unit symbol at the active caret.
@@ -804,7 +755,7 @@ pub enum RibbonAction {
     ToggleDisableRegion,
     /// Stop/cancel all pending calculations.
     StopAllCalculations,
-    /// Set worksheet array ORIGIN (0 or 1).
+    /// Set the index of the first array element (`ORIGIN`).
     SetOrigin(i32),
     /// Set convergence tolerance TOL.
     SetTol(f64),
@@ -875,36 +826,8 @@ pub enum RibbonAction {
     ReloadIncludes,
     /// Insert an interactive input control bound to a worksheet variable.
     InsertInputControl(InputControlTool),
-    /// Insert a definite integral template.
-    InsertIntegral,
-    /// Insert a derivative or partial derivative template.
-    InsertDerivative {
-        /// True for a partial derivative.
-        partial: bool,
-    },
-    /// Insert a summation template.
-    InsertSummation,
-    /// Insert a product template.
-    InsertProduct,
-    /// Insert a limit template.
-    InsertLimit,
-    /// Insert a gradient template.
-    InsertGradient,
-    /// Wrap the active expression with a postfix/accent operator.
-    InsertPostfix(PostfixKind),
-    /// Insert an infix operator with the active expression on the left.
-    InsertInfix(InfixKind),
-    /// Convert the current statement into a global definition (`≡`).
-    InsertGlobalDefine,
-    /// Insert a bold equality comparison (`=`).
-    InsertBoldEqual,
-    /// Toggle an equation line break (`Ctrl+Shift+Enter`) on the active
-    /// binary operator.
-    ToggleEquationBreak,
     /// Insert a symbolic evaluation arrow (`→`).
     InsertSymbolicEval,
-    /// Prime the function name at the caret, `f′(x)`.
-    InsertPrime,
     /// Insert a vertical-bar program block.
     InsertProgram,
     /// Insert a programming construct inside the program block.
@@ -1033,106 +956,6 @@ impl RibbonState {
         }
     }
 }
-
-/// Complete catalog of 16 structural math operators shown in the Math tab.
-pub const OPERATOR_PALETTE: &[OperatorPaletteItem] = &[
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Define,
-        glyph: ":=",
-        label: "Define",
-        shortcut: ":",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Evaluate,
-        glyph: "=",
-        label: "Evaluate",
-        shortcut: "=",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Fraction,
-        glyph: "a/b",
-        label: "Fraction",
-        shortcut: "/",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Power,
-        glyph: "xⁿ",
-        label: "Power",
-        shortcut: "^",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Sqrt,
-        glyph: "√x",
-        label: "Square Root",
-        shortcut: "\\",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::NthRoot,
-        glyph: "ⁿ√x",
-        label: "Nth Root",
-        shortcut: "Ctrl+\\",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Abs,
-        glyph: "|x|",
-        label: "Absolute Value",
-        shortcut: "|",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Parens,
-        glyph: "(x)",
-        label: "Parentheses",
-        shortcut: "(",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Matrix,
-        glyph: "[ ]",
-        label: "Matrix",
-        shortcut: "Ctrl+M",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Vector,
-        glyph: "[v]",
-        label: "Vector",
-        shortcut: "[a, b]",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Index,
-        glyph: "xᵢ",
-        label: "Index",
-        shortcut: "[",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Range,
-        glyph: "a..b",
-        label: "Range",
-        shortcut: ";",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::Equal,
-        glyph: "=",
-        label: "Equal",
-        shortcut: "Ctrl+=",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::NotEqual,
-        glyph: "≠",
-        label: "Not Equal",
-        shortcut: "!=",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::LessEqual,
-        glyph: "≤",
-        label: "Less or Equal",
-        shortcut: "<=",
-    },
-    OperatorPaletteItem {
-        kind: OperatorPaletteKind::GreaterEqual,
-        glyph: "≥",
-        label: "Greater or Equal",
-        shortcut: ">=",
-    },
-];
 
 /// Greek letter palette: all 24 lowercase letters (`α`..`ω`) plus the 10
 /// distinct engineering uppercase letters (`Γ`, `Δ`, `Θ`, `Λ`, `Ξ`, `Π`, `Σ`,
@@ -1942,22 +1765,6 @@ mod tests {
             assert!(!style.label().is_empty());
         }
         assert_eq!(NumberFormatStyle::default(), NumberFormatStyle::General);
-    }
-
-    #[test]
-    fn operator_palette_covers_all_sixteen_operators_uniquely() {
-        assert_eq!(OPERATOR_PALETTE.len(), 16);
-        let mut seen = HashSet::new();
-        for item in OPERATOR_PALETTE {
-            assert!(
-                seen.insert(item.kind),
-                "duplicate operator kind in OPERATOR_PALETTE: {:?}",
-                item.kind
-            );
-            assert!(!item.glyph.is_empty());
-            assert!(!item.label.is_empty());
-            assert!(!item.shortcut.is_empty());
-        }
     }
 
     #[test]

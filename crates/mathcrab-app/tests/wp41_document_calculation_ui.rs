@@ -1109,8 +1109,8 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     harness.run();
     assert_eq!(harness.state().view_model().selected_region, Some(1));
 
-    // Click ORIGIN=1 button and verify the setting is applied.
-    harness.get_by_label("1").click();
+    // Step ORIGIN from 0 to 1 and verify the setting is applied.
+    harness.get_by_label("Increase ORIGIN").click();
     harness.run();
     assert_eq!(harness.state().document().worksheet.calculation.origin, 1);
     let _ = fs::remove_dir_all(dir);

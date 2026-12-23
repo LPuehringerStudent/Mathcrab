@@ -2963,7 +2963,7 @@ impl EditCursor {
 }
 
 /// High-level editing action dispatched to [`StructEditor::apply`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MathEditAction {
     /// Insert a typed character (handles Mathcad structural triggers `:`, `=`, `/`, `^`, `\`, `[`, `(`, `)`, `,`, `|`, `+`, `-`, `*`, `!`, and normal token characters).
     InsertChar(char),
@@ -13679,7 +13679,7 @@ mod tests {
         ] {
             let mut ed = StructEditor::new_empty();
             type_chars(&mut ed, "5");
-            assert_eq!(ed.apply(action.clone()), MathEditOutcome::Changed);
+            assert_eq!(ed.apply(action), MathEditOutcome::Changed);
             assert!(ed.has_placeholders(), "{action:?}");
             assert_eq!(
                 ed.apply(MathEditAction::Backspace),
@@ -14228,7 +14228,7 @@ mod tests {
                     let mut ed = base.clone();
                     ed.cursor = EditCursor::new(leaf.clone(), 0);
                     let context = format!("{key:?} at {leaf:?} in {}", base.to_canonical_source());
-                    let first = ed.apply(key.clone());
+                    let first = ed.apply(key);
                     // Nothing precedes an empty expression whose keywords are
                     // filled, so only Backspace there has nothing to remove.
                     if key == MathEditAction::Backspace
@@ -14257,7 +14257,7 @@ mod tests {
                     // Holding the key edits the tree within a few presses.
                     let mut presses = 1;
                     while ed.stmt == base.stmt && presses < 8 {
-                        assert_eq!(ed.apply(key.clone()), MathEditOutcome::Changed, "{context}");
+                        assert_eq!(ed.apply(key), MathEditOutcome::Changed, "{context}");
                         assert_caret_valid(&ed, &context);
                         presses += 1;
                     }
@@ -14324,7 +14324,7 @@ mod tests {
             for key in DELETE_KEYS {
                 let mut ed = base.clone();
                 ed.set_cursor(EditCursor::new(NodePath(vec![StmtBare, slot.clone()]), 0));
-                assert_eq!(ed.apply(key.clone()), MathEditOutcome::Changed);
+                assert_eq!(ed.apply(key), MathEditOutcome::Changed);
                 assert_eq!(ed.stmt(), base.stmt());
                 assert!(ed.cursor().has_selection());
                 assert_eq!(ed.selected_path(), NodePath::single(StmtBare));
@@ -14446,7 +14446,7 @@ mod tests {
                     NodePath(program_slot(PathStep::StmtDefineRhs, segments)),
                     0,
                 ));
-                assert_eq!(ed.apply(key.clone()), MathEditOutcome::Changed, "{source}");
+                assert_eq!(ed.apply(key), MathEditOutcome::Changed, "{source}");
                 assert_eq!(
                     ed.to_canonical_source(),
                     format!("f() := {expected}"),
@@ -14552,11 +14552,7 @@ mod tests {
             ),
         ] {
             let mut ed = fraction();
-            assert_eq!(
-                ed.apply(action.clone()),
-                MathEditOutcome::Changed,
-                "{action:?}"
-            );
+            assert_eq!(ed.apply(action), MathEditOutcome::Changed, "{action:?}");
             assert_eq!(ed.cursor().path.0, path, "{action:?}");
             assert!(!ed.cursor().after_structure, "{action:?}");
         }
