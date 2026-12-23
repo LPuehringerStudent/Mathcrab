@@ -2327,36 +2327,64 @@ fn unwrap_parens<'a, 'input>(mut node: Node<'a, 'input>) -> Result<Node<'a, 'inp
 
 fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     if depth > MAX_EXPR_DEPTH {
-        return Err(McdxError::Invalid(
-            "math expression nesting is too deep".to_string(),
-        ));
+        return expr_too_deep_err();
     }
     match local_name(node) {
         "real" => parse_real(node),
         "imag" => parse_imag(node),
         "complex" => parse_complex(node, depth),
-        "str" => Ok(Expr::String(element_text(node))),
+        "str" => parse_str_expr(node),
         "parens" => parse_parens(node, depth),
         "range" => parse_range(node, depth),
         "unitedValue" => parse_united_value(node, depth),
         "eval" => parse_eval(node, depth),
         "provenance" => parse_provenance(node, depth),
-        "id" => Ok(ident_expr(&parse_id(node)?)),
+        "id" => parse_id_expr(node),
         "apply" => parse_apply(node, depth),
         "matrix" => parse_matrix(node, depth),
         "mixed" => parse_mixed(node, depth),
         "program" => parse_program_expr(node, depth),
-        "if" => Ok(Expr::Program(vec![parse_if_step(node, depth)?])),
+        "if" => parse_single_if_expr(node, depth),
         "for" | "while" | "tryCatch" | "return" | "break" | "continue" | "localDefine" => {
-            Ok(Expr::Program(vec![parse_program_step(node, depth)?]))
+            parse_single_program_step_expr(node, depth)
         }
         "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
-            parse_solver_call(node, &collect_element_children(node), depth)
+            parse_solver_expr(node, depth)
         }
-        other => Err(McdxError::Unsupported {
-            element: other.to_string(),
-        }),
+        other => unsupported_element_err(other),
     }
+}
+
+#[inline(never)]
+fn expr_too_deep_err() -> Result<Expr, McdxError> {
+    Err(McdxError::Invalid(
+        "math expression nesting is too deep".to_string(),
+    ))
+}
+
+#[inline(never)]
+fn parse_str_expr(node: Node<'_, '_>) -> Result<Expr, McdxError> {
+    Ok(Expr::String(element_text(node)))
+}
+
+#[inline(never)]
+fn parse_id_expr(node: Node<'_, '_>) -> Result<Expr, McdxError> {
+    Ok(ident_expr(&parse_id(node)?))
+}
+
+#[inline(never)]
+fn parse_single_if_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    Ok(Expr::Program(vec![parse_if_step(node, depth)?]))
+}
+
+#[inline(never)]
+fn parse_single_program_step_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    Ok(Expr::Program(vec![parse_program_step(node, depth)?]))
+}
+
+#[inline(never)]
+fn parse_solver_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    parse_solver_call(node, &collect_element_children(node), depth)
 }
 
 fn collect_element_children<'a, 'input>(node: Node<'a, 'input>) -> Vec<Node<'a, 'input>> {
@@ -2768,17 +2796,7 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         }
         "scale" => parse_scale_apply(&operands, depth),
         "nthRoot" => parse_nth_root_apply(&operands, depth),
-        "log" => {
-            let args = operands
-                .iter()
-                .filter(|operand| local_name(**operand) != "placeholder")
-                .map(|operand| parse_expr(*operand, depth + 1))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Expr::Call {
-                name: "log".to_string(),
-                args,
-            })
-        }
+        "log" => parse_log_apply(&operands, depth),
         "indexer" => parse_indexer_apply(&operands, depth),
         "matrow" | "matcol" | "crossProduct" | "polar" | "elementOf" | "xor" => {
             parse_named_binary_apply(operator, &operands, depth)
@@ -2789,30 +2807,61 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "limit" => parse_limit_op(operator_node, &operands, depth),
         "gradient" => parse_gradient_op(&operands, depth),
         "id" => parse_id_apply(operator_node, &operands, depth),
-        "functionDerivative" => match prime_function_name(operator_node.parent_element()) {
-            Some(name) => Ok(Expr::Ident(name)),
-            None => Err(McdxError::Unsupported {
-                element: operator.to_string(),
-            }),
-        },
-        "apply" if let Some(name) = prime_function_name(Some(operator_node)) => Ok(Expr::Call {
-            name,
-            args: operands
-                .iter()
-                .map(|operand| parse_expr(*operand, depth + 1))
-                .collect::<Result<Vec<_>, _>>()?,
-        }),
+        "functionDerivative" => parse_function_derivative_apply(operator_node, operator),
+        "apply" => parse_nested_apply(operator_node, operator, &operands, depth),
         "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
             parse_solver_call(operator_node, &operands, depth)
         }
-        "real" | "imag" | "complex" | "str" | "parens" | "range" | "unitedValue" | "sequence"
-        | "apply" | "define" | "eval" | "function" => Err(McdxError::Unsupported {
-            element: operator.to_string(),
-        }),
-        other => Err(McdxError::Unsupported {
-            element: other.to_string(),
-        }),
+        other => unsupported_element_err(other),
     }
+}
+
+#[inline(never)]
+fn unsupported_element_err(element: &str) -> Result<Expr, McdxError> {
+    Err(McdxError::Unsupported {
+        element: element.to_string(),
+    })
+}
+
+#[inline(never)]
+fn parse_log_apply(operands: &[Node<'_, '_>], depth: usize) -> Result<Expr, McdxError> {
+    let args = operands
+        .iter()
+        .filter(|operand| local_name(**operand) != "placeholder")
+        .map(|operand| parse_expr(*operand, depth + 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Expr::Call {
+        name: "log".to_string(),
+        args,
+    })
+}
+
+#[inline(never)]
+fn parse_function_derivative_apply(
+    operator_node: Node<'_, '_>,
+    operator: &str,
+) -> Result<Expr, McdxError> {
+    match prime_function_name(operator_node.parent_element()) {
+        Some(name) => Ok(Expr::Ident(name)),
+        None => unsupported_element_err(operator),
+    }
+}
+
+#[inline(never)]
+fn parse_nested_apply(
+    operator_node: Node<'_, '_>,
+    operator: &str,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    let Some(name) = prime_function_name(Some(operator_node)) else {
+        return unsupported_element_err(operator);
+    };
+    let args = operands
+        .iter()
+        .map(|operand| parse_expr(*operand, depth + 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Expr::Call { name, args })
 }
 
 /// Name `f′` of a prime operator applied to a function name, possibly several
@@ -2901,12 +2950,21 @@ fn parse_unary_apply(
     depth: usize,
 ) -> Result<Expr, McdxError> {
     if operands.len() != 1 {
-        return Err(McdxError::Invalid(format!(
-            "unary operator <{operator}> expects 1 operand, got {}",
-            operands.len()
-        )));
+        return unary_arity_err(operator, operands.len());
     }
     let argument = parse_expr(operands[0], depth + 1)?;
+    wrap_unary_expr(operator, argument)
+}
+
+#[inline(never)]
+fn unary_arity_err(operator: &str, got: usize) -> Result<Expr, McdxError> {
+    Err(McdxError::Invalid(format!(
+        "unary operator <{operator}> expects 1 operand, got {got}"
+    )))
+}
+
+#[inline(never)]
+fn wrap_unary_expr(operator: &str, argument: Expr) -> Result<Expr, McdxError> {
     Ok(match operator {
         "neg" => Expr::Neg(Box::new(argument)),
         "not" => Expr::Not(Box::new(argument)),
