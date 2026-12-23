@@ -169,6 +169,7 @@ pub(super) struct Tool<'a> {
     text: Option<Cow<'a, str>>,
     icon: Option<Icon>,
     icon_accent: Option<Color32>,
+    ink: Option<Color32>,
     show_text: bool,
     selected: bool,
     enabled: bool,
@@ -188,6 +189,7 @@ impl<'a> Tool<'a> {
             text: None,
             icon: None,
             icon_accent: None,
+            ink: None,
             show_text: true,
             selected: false,
             enabled: true,
@@ -277,6 +279,12 @@ impl<'a> Tool<'a> {
     /// Override the accent colour of the icon (e.g. to preview a colour).
     pub(super) fn icon_accent(mut self, color: Option<Color32>) -> Self {
         self.icon_accent = color;
+        self
+    }
+
+    /// Paint the label in `color`, for a state that needs attention.
+    pub(super) fn ink(mut self, color: Color32) -> Self {
+        self.ink = Some(color);
         self
     }
 
@@ -459,7 +467,7 @@ impl<'a> Tool<'a> {
         } else if self.selected || open {
             palette.accent_text
         } else {
-            palette.chrome_ink
+            self.ink.unwrap_or(palette.chrome_ink)
         };
         let accent = if primary {
             ink
@@ -954,7 +962,10 @@ pub(super) fn document_tab_strip(
                     let new_tab = Tool::new(Icon::Plus, "+").icon_only();
                     if ui
                         .add(new_tab)
-                        .on_hover_text("New document tab (Ctrl+Shift+N)")
+                        .on_hover_text(super::shortcuts::with_keys(
+                            "New document tab",
+                            super::shortcuts::keys_of(&super::shortcuts::Run::NewTab),
+                        ))
                         .clicked()
                     {
                         action = Some(TabStripAction::New);
@@ -1052,7 +1063,10 @@ fn document_tab(
     }
     paint_focus_ring(ui, &response, body, palette);
 
-    let close = close.on_hover_text(format!("Close {} (Ctrl+W)", tab.title));
+    let close = close.on_hover_text(super::shortcuts::with_keys(
+        &format!("Close {}", tab.title),
+        super::shortcuts::keys_of(&super::shortcuts::Run::CloseTab),
+    ));
     let hint = if tab.dirty {
         format!("Switch to {} (unsaved changes)", tab.title)
     } else {

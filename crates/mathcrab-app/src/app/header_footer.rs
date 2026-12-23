@@ -1,13 +1,12 @@
 //! Editing headers and footers in place on the page: entering and leaving the
-//! mode, pointer and keyboard input, painting and the contextual toolbar.
+//! mode, pointer and keyboard input, and painting.
 //!
 //! Every change goes straight into the worksheet as one undo step, so all pages
 //! sharing the header or footer follow while it is edited.
 
 use mathcrab_document::{
     HeaderFooterField, HeaderFooterItem, HeaderFooterRichText, HeaderFooterRun,
-    HeaderFooterRunContent, MAX_HEADER_FOOTER_ITEMS, MAX_HEADER_FOOTER_TEXT_BYTES, MAX_PAGE_NUMBER,
-    MAX_TOTAL_PAGES_OFFSET, Position,
+    HeaderFooterRunContent, MAX_HEADER_FOOTER_ITEMS, MAX_HEADER_FOOTER_TEXT_BYTES, Position,
 };
 
 use super::*;
@@ -202,7 +201,7 @@ impl MathcrabApp {
             .find(|entry| entry.items.contains(&item))
     }
 
-    fn selected_entry(&self) -> Option<(HeaderFooterEntry, DocRect)> {
+    pub(super) fn selected_entry(&self) -> Option<(HeaderFooterEntry, DocRect)> {
         let selected = self.header_footer_editor.as_ref()?.selected;
         let layout = self.active_band_layout()?;
         let entry = Self::entry_of_item(&layout, selected)?.clone();
@@ -257,12 +256,14 @@ impl MathcrabApp {
         }
         self.finish_editing();
         self.flush_editor_journal();
-        self.commit_header_footer_settings();
         self.model.clear_selection();
         self.insertion = None;
         self.placement = None;
         self.current_page = page;
         self.header_footer_gesture = None;
+        if self.header_footer_editor.is_none() {
+            self.ribbon_state.select_tab(RibbonTab::HeaderFooter);
+        }
         self.header_footer_editor = Some(HeaderFooterEditor::new(band, first_page, page));
         self.art.header_footer_images.forget_files();
         self.sync_sheet_if_needed();
@@ -302,7 +303,6 @@ impl MathcrabApp {
             return false;
         }
         self.finish_header_footer_item(true);
-        self.commit_header_footer_settings();
         self.header_footer_gesture = None;
         self.header_footer_editor = None;
         self.history.break_coalescing();
@@ -478,7 +478,7 @@ impl MathcrabApp {
 
     /// Finish the current item so another action can start; `false` while its
     /// math is incomplete.
-    fn leave_header_footer_item(&mut self) -> bool {
+    pub(super) fn leave_header_footer_item(&mut self) -> bool {
         self.finish_header_footer_item(false)
     }
 
@@ -644,7 +644,7 @@ impl MathcrabApp {
         self.insert_header_footer_item(HeaderFooterContent::Image(image))
     }
 
-    fn insert_header_footer_image_with_dialog(&mut self) {
+    pub(super) fn insert_header_footer_image_with_dialog(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Image", &["png", "jpg", "jpeg"])
             .pick_file()
@@ -667,7 +667,7 @@ impl MathcrabApp {
     }
 
     /// Open an empty item at the insertion point for typing.
-    fn begin_header_footer_item(&mut self, editor: HeaderFooterItemEditor) -> bool {
+    pub(super) fn begin_header_footer_item(&mut self, editor: HeaderFooterItemEditor) -> bool {
         if !self.leave_header_footer_item() || !self.header_footer_has_room() {
             return false;
         }
@@ -1143,8 +1143,6 @@ impl MathcrabApp {
             | A::CycleTheme
             | A::EditHeader
             | A::EditFooter
-            | A::EditFirstPageHeader
-            | A::EditFirstPageFooter
             | A::ToggleFunctionsBrowser => false,
             _ => {
                 self.close_header_footer_edit();
@@ -2407,7 +2405,17 @@ fn math_key_action(
             (Key::ArrowDown | Key::Space, false) => Some(MathEditAction::ShrinkSelection),
             (Key::G, false) => Some(MathEditAction::ToggleGreek),
             (Key::M, false) => Some(MathEditAction::InsertMatrix { rows: 1, cols: 1 }),
-            _ => prime_math_shortcut(key, shift, in_program),
+            _ => {
+                let press = Press::new(key, modifiers);
+                let program = in_program.then(|| shortcuts::find(Scope::Program, press));
+                match program
+                    .flatten()
+                    .or_else(|| shortcuts::find(Scope::Math, press))
+                {
+                    Some(Run::Math(action)) => Some(*action),
+                    _ => None,
+                }
+            }
         };
     }
     if modifiers.alt {
@@ -2683,31 +2691,7 @@ impl BandTextPainter<'_> {
     }
 }
 
-// ----- Toolbar -------------------------------------------------------------
-
-/// Command of the header/footer toolbar, run after the widgets are laid out.
-enum ToolbarAction {
-    Field(HeaderFooterField),
-    PageXOfY,
-    Text,
-    Math,
-    Image,
-    Format(TextFormatAction),
-    Slot(HeaderFooterBand, bool),
-    DifferentFirstPage(bool),
-    StartingPage(u32),
-    TotalPagesOffset(i32),
-    Close,
-}
-
 impl MathcrabApp {
-    /// Record a finished change of the page numbering settings.
-    pub(super) fn commit_header_footer_settings(&mut self) {
-        if let Some(before) = self.header_footer_settings_before.take() {
-            self.finish_structural("header/footer page numbering", before);
-        }
-    }
-
     /// Turn the separate first-page header and footer on or off.
     pub fn set_different_first_page(&mut self, different: bool) -> bool {
         if self.document.worksheet.header_footer.different_first_page == different
@@ -2728,267 +2712,6 @@ impl MathcrabApp {
             self.enter_header_footer(band, different, 0, None);
         }
         true
-    }
-
-    /// Contextual toolbar shown under the Ribbon while a header or footer is
-    /// edited.
-    pub(super) fn show_header_footer_toolbar(&mut self, ui: &mut egui::Ui) {
-        let Some(mode) = &self.header_footer_editor else {
-            return;
-        };
-        let (band, first_page) = (mode.band, mode.first_page);
-        let set = &self.document.worksheet.header_footer;
-        let mut different = set.different_first_page;
-        let mut starting_page = set.starting_page_number;
-        let mut offset = set.total_pages_offset;
-        let text_target = match &mode.edit {
-            Some(edit) => !edit.editor.editing_math(),
-            None => self
-                .selected_entry()
-                .is_some_and(|(entry, _)| entry.kind == HeaderFooterEntryKind::Text),
-        };
-        let format = self
-            .header_footer_text_format()
-            .filter(|_| text_target)
-            .unwrap_or_else(|| RichTextEditor::new(RichTextDocument::default()).current_format());
-        let can_align = text_target || mode.selected.is_some();
-        let mut actions = Vec::new();
-        let mut settings_active = false;
-        let button = |ui: &mut egui::Ui, tool: Tool<'_>, hint: &str| {
-            ui.add(tool).on_hover_text(hint).clicked()
-        };
-        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-        ui.horizontal_wrapped(|ui| {
-            chrome::segmented(ui, |ui| {
-                for (label, target, first) in [
-                    ("Header", HeaderFooterBand::Header, false),
-                    ("Footer", HeaderFooterBand::Footer, false),
-                    ("1st Header", HeaderFooterBand::Header, true),
-                    ("1st Footer", HeaderFooterBand::Footer, true),
-                ] {
-                    let current = band == target && first_page == first;
-                    if button(
-                        ui,
-                        Tool::text(label).selected(current),
-                        "Edit this header or footer on the page",
-                    ) && !current
-                    {
-                        actions.push(ToolbarAction::Slot(target, first));
-                    }
-                }
-            });
-            if chrome::tool_check(ui, true, &mut different, "Different First Page")
-                .on_hover_text("Give page 1 its own header and footer")
-                .changed()
-            {
-                actions.push(ToolbarAction::DifferentFirstPage(different));
-            }
-            chrome::bar_divider(ui);
-            let start_label = chrome::tool_label(ui, "Start Page #").id;
-            let start = ui
-                .add(egui::DragValue::new(&mut starting_page).range(0..=MAX_PAGE_NUMBER))
-                .labelled_by(start_label)
-                .on_hover_text("Number of the first page");
-            if start.changed() {
-                actions.push(ToolbarAction::StartingPage(starting_page));
-            }
-            let total_label = chrome::tool_label(ui, "Total Pages Offset").id;
-            let total = ui
-                .add(
-                    egui::DragValue::new(&mut offset)
-                        .range(-MAX_TOTAL_PAGES_OFFSET..=MAX_TOTAL_PAGES_OFFSET),
-                )
-                .labelled_by(total_label)
-                .on_hover_text("Added to the page count shown by Total Pages");
-            if total.changed() {
-                actions.push(ToolbarAction::TotalPagesOffset(offset));
-            }
-            settings_active =
-                start.dragged() || start.has_focus() || total.dragged() || total.has_focus();
-            chrome::bar_divider(ui);
-            if button(
-                ui,
-                Tool::text("Close (Esc)").primary(),
-                "Return to the worksheet",
-            ) {
-                actions.push(ToolbarAction::Close);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            for (label, hint, field) in [
-                (
-                    "Page #",
-                    "Insert the page number",
-                    Some(HeaderFooterField::PageNumber),
-                ),
-                (
-                    "Total Pages",
-                    "Insert the number of pages",
-                    Some(HeaderFooterField::TotalPages),
-                ),
-                ("Page X of Y", "Insert page number and page count", None),
-                (
-                    "File Name",
-                    "Insert the file name",
-                    Some(HeaderFooterField::FileName),
-                ),
-                (
-                    "File Path",
-                    "Insert the file path",
-                    Some(HeaderFooterField::FilePath),
-                ),
-                (
-                    "Saved Date",
-                    "Insert the date the file was saved",
-                    Some(HeaderFooterField::SavedDate),
-                ),
-            ] {
-                if button(ui, Tool::text(label), hint) {
-                    actions.push(field.map_or(ToolbarAction::PageXOfY, ToolbarAction::Field));
-                }
-            }
-            chrome::bar_divider(ui);
-            if button(
-                ui,
-                Tool::text("+ Text"),
-                "Type text at the crosshair (Ctrl+T)",
-            ) {
-                actions.push(ToolbarAction::Text);
-            }
-            if button(
-                ui,
-                Tool::text("+ Math"),
-                "Type math at the crosshair (Ctrl+M)",
-            ) {
-                actions.push(ToolbarAction::Math);
-            }
-            if button(
-                ui,
-                Tool::text("+ Image"),
-                "Insert an image at the crosshair",
-            ) {
-                actions.push(ToolbarAction::Image);
-            }
-            chrome::bar_divider(ui);
-            ui.add_enabled_ui(text_target, |ui| {
-                ribbon::font_fields(ui, Some(&format), &mut |action| {
-                    actions.push(ToolbarAction::Format(action));
-                });
-                for (label, selected, hint, action) in [
-                    (
-                        "B",
-                        format.bold,
-                        "Bold (Ctrl+B)",
-                        TextFormatAction::ToggleBold,
-                    ),
-                    (
-                        "I",
-                        format.italic,
-                        "Italic (Ctrl+I)",
-                        TextFormatAction::ToggleItalic,
-                    ),
-                    (
-                        "U",
-                        format.underline,
-                        "Underline (Ctrl+U)",
-                        TextFormatAction::ToggleUnderline,
-                    ),
-                ] {
-                    if button(ui, Tool::text(label).selected(selected), hint) {
-                        actions.push(ToolbarAction::Format(action));
-                    }
-                }
-                ui.menu_button("Color", |ui| {
-                    if let Some(choice) = color_swatch_picker(
-                        ui,
-                        "header_footer_color_grid",
-                        TEXT_COLOR_PALETTE,
-                        "Automatic",
-                        format.color.as_deref(),
-                        "Automatic",
-                        "Automatic (default text color)",
-                    ) {
-                        actions.push(ToolbarAction::Format(TextFormatAction::SetColor(choice)));
-                        ui.close();
-                    }
-                })
-                .response
-                .on_hover_text("Text color");
-            });
-            ui.add_enabled_ui(can_align, |ui| {
-                chrome::segmented(ui, |ui| {
-                    for (icon, label, alignment) in [
-                        (Icon::TextLeft, "Align left", TextAlignment::Left),
-                        (Icon::TextCenter, "Align center", TextAlignment::Center),
-                        (Icon::TextRight, "Align right", TextAlignment::Right),
-                    ] {
-                        let selected = text_target && format.alignment == alignment;
-                        if button(
-                            ui,
-                            Tool::new(icon, label).icon_only().selected(selected),
-                            "Align between the page margins",
-                        ) {
-                            actions.push(ToolbarAction::Format(TextFormatAction::SetAlignment(
-                                alignment,
-                            )));
-                        }
-                    }
-                });
-            });
-        });
-        for action in actions {
-            self.run_header_footer_toolbar(action);
-        }
-        if !settings_active {
-            self.commit_header_footer_settings();
-        }
-    }
-
-    fn run_header_footer_toolbar(&mut self, action: ToolbarAction) {
-        match action {
-            ToolbarAction::Field(field) => {
-                self.insert_header_footer_field(field);
-            }
-            ToolbarAction::PageXOfY => {
-                self.insert_header_footer_page_x_of_y();
-            }
-            ToolbarAction::Text => {
-                self.begin_header_footer_item(HeaderFooterItemEditor::new_text());
-            }
-            ToolbarAction::Math => {
-                self.ensure_header_footer_math();
-            }
-            ToolbarAction::Image => self.insert_header_footer_image_with_dialog(),
-            ToolbarAction::Format(action) => {
-                self.format_header_footer(&action);
-            }
-            ToolbarAction::Slot(band, first_page) => {
-                self.begin_header_footer_edit_for_slot(band, first_page);
-            }
-            ToolbarAction::DifferentFirstPage(different) => {
-                self.set_different_first_page(different);
-            }
-            ToolbarAction::StartingPage(number) => {
-                self.start_header_footer_settings();
-                self.document.worksheet.header_footer.starting_page_number = number;
-            }
-            ToolbarAction::TotalPagesOffset(offset) => {
-                self.start_header_footer_settings();
-                self.document.worksheet.header_footer.total_pages_offset = offset;
-            }
-            ToolbarAction::Close => {
-                if self.leave_header_footer_item() {
-                    self.close_header_footer_edit();
-                }
-            }
-        }
-    }
-
-    fn start_header_footer_settings(&mut self) {
-        if self.header_footer_settings_before.is_none() {
-            self.flush_editor_journal();
-            self.header_footer_settings_before = Some(self.capture_snapshot());
-        }
     }
 
     // ----- Whole slots -------------------------------------------------

@@ -188,12 +188,14 @@ pub fn all_symbolic_names() -> impl Iterator<Item = &'static str> {
 }
 
 /// Return keyword/modifier suggestions matching a typed prefix (case
-/// insensitive), in Mathcad palette order.
+/// insensitive), in alphabetical order.
 pub fn symbolic_keyword_suggestions(prefix: &str) -> Vec<&'static SymbolicPaletteItem> {
     let needle = prefix.trim().to_ascii_lowercase();
-    all_symbolic_palette_items()
-        .filter(|item| needle.is_empty() || item.name.to_ascii_lowercase().starts_with(&needle))
-        .collect()
+    let mut items: Vec<_> = all_symbolic_palette_items()
+        .filter(|item| item.name.to_ascii_lowercase().starts_with(&needle))
+        .collect();
+    items.sort_by_key(|item| item.name.to_ascii_lowercase());
+    items
 }
 
 fn all_symbolic_palette_items() -> impl Iterator<Item = &'static SymbolicPaletteItem> {

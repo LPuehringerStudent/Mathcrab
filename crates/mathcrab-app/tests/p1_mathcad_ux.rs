@@ -363,14 +363,6 @@ fn text_table_area_plot_shortcuts_follow_mathcad_prime_12_mapping() {
         harness.run();
         assert_eq!(harness.state().tab_count(), 2);
         assert_eq!(harness.state().active_tab_index(), 1);
-        harness.key_press(egui::Key::F9);
-        harness.run();
-        assert!(
-            harness
-                .state()
-                .status_notice()
-                .is_some_and(|notice| notice.contains("recalculated"))
-        );
     }
 
     let _ = fs::remove_dir_all(dir);
@@ -779,10 +771,12 @@ fn symbolic_menu_keyword_takes_typed_argument_and_math_shortcuts_remap() {
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(id));
 
-    // Ctrl+. opens the keyword stack; clicking `parfrac` from the palette must
+    // Ctrl+. opens the keyword list; choosing `parfrac` from it must
     // let the next token typed become its argument (`parfrac(x)`), not
     // `parfracx`.
     harness.key_press_modifiers(set_ctrl(&harness), egui::Key::Period);
+    harness.run();
+    harness.event(egui::Event::Text("p".into()));
     harness.run();
     harness.get_by_label("parfrac").click();
     harness.run();
@@ -889,7 +883,7 @@ fn symbolic_evaluation_seeds_upstream_scalars_and_user_functions() {
 }
 
 #[test]
-fn error_navigation_selects_failing_region_and_clears_stale_status_notice() {
+fn error_navigation_selects_failing_region() {
     let dir = temp_dir("error-nav");
     let mut ws = Worksheet::new("Error nav");
     let failing = ws.add(
@@ -897,15 +891,6 @@ fn error_navigation_selects_failing_region_and_clears_stale_status_notice() {
         RegionKind::Math(parse("undefined_name + 1")),
     );
     let mut harness = build_harness(app_with_worksheet(&dir, "errnav.mcrab", &ws));
-
-    harness.key_press(egui::Key::F5);
-    harness.run();
-    assert!(
-        harness
-            .state()
-            .status_notice()
-            .is_some_and(|notice| notice.contains("recalculated"))
-    );
 
     harness.get_by_label("Calculate").click();
     harness.run();

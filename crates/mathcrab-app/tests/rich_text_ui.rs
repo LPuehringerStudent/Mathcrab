@@ -711,7 +711,7 @@ fn hyperlink_dialog_find_replace_panel_and_replace_all_undo() {
     // Escape cancels the dialog and leaves the existing link untouched.
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(harness.query_by_label("Hyperlink").is_none());
+    assert!(harness.query_by_label("Insert link").is_none());
     let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
         panic!("rich text display");
     };
@@ -968,7 +968,7 @@ fn hyperlink_dialog_enter_in_display_field_and_escape_cancel() {
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
-    assert!(harness.query_by_label("Hyperlink").is_none());
+    assert!(harness.query_by_label("Insert link").is_none());
 
     let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
         panic!("rich text display");
@@ -1011,7 +1011,7 @@ fn hyperlink_dialog_enter_in_display_field_and_escape_cancel() {
     harness.run();
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(harness.query_by_label("Hyperlink").is_none());
+    assert!(harness.query_by_label("Insert link").is_none());
     let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
         panic!("rich text display");
     };

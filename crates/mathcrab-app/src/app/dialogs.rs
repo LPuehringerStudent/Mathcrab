@@ -150,3 +150,49 @@ pub(super) fn paint_two_lines(
         muted,
     );
 }
+
+/// Explanation in small, quiet letters.
+pub(super) fn dialog_note(ui: &mut Ui, text: &str) {
+    let palette = Palette::for_theme(ui.visuals().dark_mode);
+    ui.label(
+        egui::RichText::new(text)
+            .font(ui_font(12.0))
+            .color(palette.chrome_muted),
+    );
+}
+
+/// One-line text field with a border, `width` points wide.
+pub(super) fn dialog_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    let palette = Palette::for_theme(ui.visuals().dark_mode);
+    let edit = egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .font(ui_font(13.0))
+        .text_color(palette.chrome_ink)
+        .background_color(palette.field)
+        .margin(egui::Margin::symmetric(8, 5));
+    let size = Vec2::new(width, TOOL_HEIGHT);
+    let response = ui.add_sized(size, edit);
+    let border = if response.has_focus() {
+        Stroke::new(1.5, palette.focus)
+    } else {
+        Stroke::new(1.0, palette.field_border)
+    };
+    let painter = ui.painter();
+    painter.rect_stroke(response.rect, 5.0, border, StrokeKind::Inside);
+    response
+}
+
+/// Last row of a dialog that only shows something. Returns whether Close was
+/// clicked; `focus` puts the keyboard on it.
+pub(super) fn dialog_close(ui: &mut Ui, focus: bool) -> bool {
+    ui.add_space(14.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let close = Tool::text("Close").primary().dialog().min_width(92.0);
+        let close = ui.add(close).on_hover_text("Close (Esc)");
+        if focus {
+            close.request_focus();
+        }
+        close.clicked()
+    })
+    .inner
+}

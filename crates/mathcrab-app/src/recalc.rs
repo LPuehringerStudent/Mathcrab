@@ -972,6 +972,11 @@ impl IncrementalEngine {
         &self.last_report
     }
 
+    /// Whether a manual calculation would bring results up to date.
+    pub fn needs_calculation(&self) -> bool {
+        !self.pending_dirty.is_empty() || !self.outdated.is_empty()
+    }
+
     /// True when dirty regions are waiting for evaluation.
     pub fn has_pending(&self) -> bool {
         !self.pending_dirty.is_empty()

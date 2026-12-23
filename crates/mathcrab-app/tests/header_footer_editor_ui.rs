@@ -200,7 +200,7 @@ fn double_clicking_a_margin_edits_it_in_place_and_the_body_leaves() {
     assert_eq!(editor.page, 0);
     // The band stays on the page: a tab names it and the toolbar is docked.
     assert!(paints(&harness, "Header"));
-    let toolbar = harness.get_by_label("Close (Esc)").rect();
+    let toolbar = harness.get_by_label("Close header and footer").rect();
     let canvas = harness.get_by_label("Worksheet canvas").rect();
     assert!(toolbar.bottom() <= canvas.top() + 1.0, "{toolbar} {canvas}");
 
@@ -280,9 +280,9 @@ fn fields_go_inline_at_the_caret_and_show_live_values_on_every_page() {
     let mut harness = build_harness(app_with_pages(3));
     begin(&mut harness, HeaderFooterBand::Header);
     type_text(&mut harness, "Page ");
-    press(&mut harness, "Page #");
+    press(&mut harness, "Page number");
     type_text(&mut harness, " of ");
-    press(&mut harness, "Total Pages");
+    press(&mut harness, "Page count");
     let [item] = header(&harness) else {
         panic!("fields stay inside the text");
     };
@@ -300,13 +300,15 @@ fn fields_go_inline_at_the_caret_and_show_live_values_on_every_page() {
         ]
     );
     // While typing, the page being edited shows the values too.
-    assert!(paints(&harness, "Page 1 of 3"));
+    // The status bar shows the same words.
+    let shown = |harness: &Ui| painted_text(harness, "Page 1 of 3").len();
+    assert_eq!(shown(&harness), 2);
     // Backspace removes a field as one character.
     harness.key_press(egui::Key::Backspace);
     harness.run();
-    assert!(!paints(&harness, "Page 1 of 3"));
-    press(&mut harness, "Total Pages");
-    press(&mut harness, "Close (Esc)");
+    assert_eq!(shown(&harness), 1);
+    press(&mut harness, "Page count");
+    press(&mut harness, "Close header and footer");
     harness.state_mut().go_to_page(1);
     harness.run();
     assert!(
@@ -320,7 +322,7 @@ fn standalone_fields_are_placed_side_by_side_at_the_crosshair() {
     let mut harness = build_harness(app_with_pages(3));
     begin(&mut harness, HeaderFooterBand::Footer);
     press(&mut harness, "Page X of Y");
-    press(&mut harness, "Saved Date");
+    press(&mut harness, "Date saved");
     let footer = &set(&harness).footer;
     assert_eq!(footer.len(), 2);
     assert_eq!(
@@ -335,7 +337,7 @@ fn standalone_fields_are_placed_side_by_side_at_the_crosshair() {
 fn math_is_typeset_in_the_band_and_incomplete_math_is_never_dropped_silently() {
     let mut harness = build_harness(blank_app());
     begin(&mut harness, HeaderFooterBand::Header);
-    press(&mut harness, "+ Math");
+    press(&mut harness, "Insert math");
     type_text(&mut harness, "a/b");
     assert!(matches!(
         header(&harness)[0].content,
@@ -361,7 +363,7 @@ fn math_is_typeset_in_the_band_and_incomplete_math_is_never_dropped_silently() {
             .is_some_and(|text| text.contains("not complete"))
     );
     assert!(paints(&harness, "not complete"));
-    press(&mut harness, "Close (Esc)");
+    press(&mut harness, "Close header and footer");
     assert!(harness.state().header_footer_editor_open());
     type_text(&mut harness, "1");
     assert!(
@@ -584,7 +586,7 @@ fn formatting_applies_to_the_selected_item_and_alignment_follows_the_margins() {
     click(&mut harness, at, 1);
     press(&mut harness, "B");
     press(&mut harness, "U");
-    press(&mut harness, "Align right");
+    press(&mut harness, "Right");
     let item = &header(&harness)[0];
     let HeaderFooterContent::RichText(rich) = &item.content else {
         panic!("formatted text expected");
@@ -598,19 +600,21 @@ fn formatting_applies_to_the_selected_item_and_alignment_follows_the_margins() {
 #[test]
 fn first_page_slots_change_the_option_only_when_content_is_added() {
     let mut harness = build_harness(app_with_pages(2));
-    press(&mut harness, "Page");
-    press(&mut harness, "First page header");
+    harness
+        .state_mut()
+        .begin_header_footer_edit_for_slot(HeaderFooterBand::Header, true);
+    harness.run();
     let editor = harness.state().header_footer_editor().unwrap();
     assert!(editor.first_page && editor.label() == "First page header");
     assert!(!set(&harness).different_first_page);
-    press(&mut harness, "1st Footer");
+    press(&mut harness, "Footer");
     assert!(!set(&harness).different_first_page);
     type_text(&mut harness, "Cover");
     assert!(set(&harness).different_first_page);
     assert_eq!(set(&harness).first_page_footer.len(), 1);
 
     // The other pages keep their own header, reached by double-clicking there.
-    press(&mut harness, "Close (Esc)");
+    press(&mut harness, "Close header and footer");
     harness.state_mut().go_to_page(1);
     harness.run();
     double_click_page(&mut harness, 1, 200.0, 30.0);
@@ -622,7 +626,7 @@ fn first_page_slots_change_the_option_only_when_content_is_added() {
 fn page_numbering_settings_are_one_undo_step_each() {
     let mut harness = build_harness(blank_app());
     begin(&mut harness, HeaderFooterBand::Header);
-    press(&mut harness, "Different First Page");
+    press(&mut harness, "Different first page");
     assert!(set(&harness).different_first_page);
     assert!(harness.state().header_footer_editor().unwrap().first_page);
     assert!(harness.state_mut().undo());
@@ -630,10 +634,10 @@ fn page_numbering_settings_are_one_undo_step_each() {
     assert!(!set(&harness).different_first_page);
 
     // Numbers typed into the toolbar do not end up in the band.
-    press(&mut harness, "Close (Esc)");
+    press(&mut harness, "Close header and footer");
     begin(&mut harness, HeaderFooterBand::Header);
-    for (name, digits) in [("Start Page #", "15"), ("Total Pages Offset", "3")] {
-        let field = harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, name);
+    for (name, digits) in [("Start at", "15"), ("Add to count", "3")] {
+        let field = harness.get_by_role_and_label(egui::accesskit::Role::TextInput, name);
         let center = field.rect().center();
         for _ in 0..40 {
             harness.step();

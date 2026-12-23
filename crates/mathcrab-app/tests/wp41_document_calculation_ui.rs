@@ -255,7 +255,7 @@ fn headless_tab_shortcuts_and_close_confirmation_work() {
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
     harness.run();
     assert!(harness.state().close_tab_dialog_open());
-    harness.get_by_label("Don't Save").click();
+    harness.get_by_label("Don't save").click();
     harness.run();
     assert!(!harness.state().close_tab_dialog_open());
     assert_eq!(harness.state().tab_count(), 1);
@@ -1028,9 +1028,9 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     harness.get_by_label("Header").click();
     harness.run();
     assert!(harness.state().header_footer_editor_open());
-    harness.get_by_label("Page #").click();
+    harness.get_by_label("Page number").click();
     harness.run();
-    harness.get_by_label("Close (Esc)").click();
+    harness.get_by_label("Close header and footer").click();
     harness.run();
     assert!(!harness.state().header_footer_editor_open());
     assert!(
