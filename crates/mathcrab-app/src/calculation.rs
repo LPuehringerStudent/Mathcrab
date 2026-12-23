@@ -246,16 +246,6 @@ pub fn same_evaluation_settings(left: &CalculationSettings, right: &CalculationS
         && left.zero_over_zero == right.zero_over_zero
 }
 
-/// Parse a tolerance value for UI entry, returning `None` for non-finite or
-/// non-numeric text.
-pub fn parse_tolerance(text: &str) -> Option<f64> {
-    text.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
-        .map(|value| value.clamp(0.0, 1.0))
-}
-
 /// Clamp a user-entered tolerance to the Prime settings bounds `0..=1`.
 pub fn clamp_tolerance_ui(value: f64) -> f64 {
     if value.is_finite() {
@@ -263,37 +253,6 @@ pub fn clamp_tolerance_ui(value: f64) -> f64 {
     } else {
         mathcrab_document::DEFAULT_TOL
     }
-}
-
-/// Format a tolerance for compact ribbon display (`0.001` etc.).
-pub fn format_tolerance(value: f64) -> String {
-    if !value.is_finite() {
-        return "0.001".to_string();
-    }
-    let mut text = format!("{value:.6}");
-    while text.contains('.') && text.ends_with('0') {
-        text.pop();
-    }
-    if text.ends_with('.') {
-        text.pop();
-    }
-    text
-}
-
-/// Short human-readable summary of the calculation settings for tooltips.
-pub fn settings_summary(settings: &CalculationSettings) -> String {
-    format!(
-        "ORIGIN={} · TOL={} · CTOL={} · seed={} · auto={}",
-        settings.origin,
-        format_tolerance(settings.tol),
-        format_tolerance(settings.ctol),
-        settings.random_seed,
-        if settings.auto_recalculate {
-            "on"
-        } else {
-            "off"
-        }
-    )
 }
 
 /// Human-readable label for an `ORIGIN` value.
@@ -467,17 +426,10 @@ mod tests {
     }
 
     #[test]
-    fn tolerances_parse_clamp_and_format() {
-        assert_eq!(parse_tolerance(" 0.001 "), Some(0.001));
-        assert_eq!(parse_tolerance("-1"), Some(0.0));
-        assert_eq!(parse_tolerance("5"), Some(1.0));
-        assert_eq!(parse_tolerance("NaN"), None);
-        assert_eq!(parse_tolerance("abc"), None);
-        assert_eq!(format_tolerance(0.001), "0.001");
-        assert_eq!(format_tolerance(1.0), "1");
+    fn tolerances_clamp_to_the_prime_bounds() {
+        assert_eq!(clamp_tolerance_ui(1e-20), 1e-20);
+        assert_eq!(clamp_tolerance_ui(-1.0), 0.0);
+        assert_eq!(clamp_tolerance_ui(5.0), 1.0);
         assert_eq!(clamp_tolerance_ui(f64::NAN), mathcrab_document::DEFAULT_TOL);
-        let summary = settings_summary(&CalculationSettings::default());
-        assert!(summary.contains("ORIGIN=0"));
-        assert!(summary.contains("auto=on"));
     }
 }

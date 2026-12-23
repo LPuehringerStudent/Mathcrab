@@ -764,7 +764,7 @@ impl MathcrabApp {
         // other. The bound only guards against a cursor that never settles.
         for _ in 0..4096 {
             let before = se.cursor().clone();
-            se.apply(action.clone());
+            se.apply(action);
             if *se.cursor() == before {
                 break;
             }

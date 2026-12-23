@@ -3020,7 +3020,7 @@ impl RichTextEditor {
             MathEditAction::MoveRight
         };
         let mut changed = false;
-        while edit.editor.apply(action.clone()) != MathEditOutcome::NoOp {
+        while edit.editor.apply(action) != MathEditOutcome::NoOp {
             changed = true;
         }
         changed

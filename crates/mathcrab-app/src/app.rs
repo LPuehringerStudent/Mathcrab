@@ -104,7 +104,7 @@ use mathcrab_render::{
 };
 
 use crate::branding::{self, APP_ICON_PNG};
-use crate::calculation::{UnitSystemSetting, clamp_tolerance_ui, settings_summary};
+use crate::calculation::{UnitSystemSetting, clamp_tolerance_ui};
 use crate::controls::{self, DataImportKind};
 use crate::document_history::{
     DocumentHistory, DocumentSnapshot, HistoryEntry, StructuralTransaction,
@@ -160,10 +160,9 @@ use crate::render_bridge::{
 };
 use crate::ribbon_model::{
     CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, MATRIX_OPERATORS,
-    MatrixOperatorKind, OPERATOR_PALETTE, OperatorPaletteKind, PLOT_COLORMAPS, PLOT_COLORS,
-    PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState,
-    RibbonTab, TEXT_COLOR_PALETTE, TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE,
-    UnitCategory,
+    MatrixOperatorKind, PLOT_COLORMAPS, PLOT_COLORS, PLOT_LINE_STYLES, PLOT_SYMBOLS,
+    PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab, TEXT_COLOR_PALETTE,
+    TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE, UnitCategory,
 };
 use crate::rich_text_editor::{
     ActiveEmbeddedMath, CurrentTextFormat, DEFAULT_RICH_TEXT_FONT_SIZE, EMBEDDED_MATH_PAD_X,
@@ -196,6 +195,7 @@ mod canvas;
 mod chrome;
 mod header_footer;
 mod header_footer_images;
+mod menus;
 mod ribbon;
 
 use canvas::{CrosshairStep, RegionChromePaint, RegionDrag, paint_region_chrome};
@@ -4795,7 +4795,7 @@ impl MathcrabApp {
     /// Set worksheet convergence tolerance `TOL` (clamped to `0..=1`).
     pub fn set_tol(&mut self, tol: f64) -> bool {
         let tol = clamp_tolerance_ui(tol);
-        if (self.document.worksheet.calculation.tol - tol).abs() <= f64::EPSILON {
+        if self.document.worksheet.calculation.tol == tol {
             return false;
         }
         self.mutate_document("worksheet TOL", |worksheet| {
@@ -4807,7 +4807,7 @@ impl MathcrabApp {
     /// Set worksheet constraint tolerance `CTOL` (clamped to `0..=1`).
     pub fn set_ctol(&mut self, ctol: f64) -> bool {
         let ctol = clamp_tolerance_ui(ctol);
-        if (self.document.worksheet.calculation.ctol - ctol).abs() <= f64::EPSILON {
+        if self.document.worksheet.calculation.ctol == ctol {
             return false;
         }
         self.mutate_document("worksheet CTOL", |worksheet| {
@@ -5101,7 +5101,7 @@ impl MathcrabApp {
 
     fn apply_embedded_math_edit_action(&mut self, action: MathEditAction) -> bool {
         self.apply_rich_edit("edit embedded math", |editor| {
-            editor.apply_embedded_math_action(action.clone())
+            editor.apply_embedded_math_action(action)
         })
     }
 
@@ -7523,8 +7523,10 @@ impl MathcrabApp {
             RibbonAction::DeleteRegion => {
                 self.delete_selected_region();
             }
-            RibbonAction::InsertOperator(kind) => {
-                self.insert_ribbon_operator(kind);
+            RibbonAction::EditMath(edit) => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(edit);
+                }
             }
             RibbonAction::InsertGreek(glyph) => {
                 self.insert_ribbon_greek(glyph);
@@ -7755,66 +7757,6 @@ impl MathcrabApp {
             }
             RibbonAction::InsertInputControl(tool) => {
                 self.insert_input_control(tool);
-            }
-            RibbonAction::InsertIntegral => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertIntegral);
-                }
-            }
-            RibbonAction::InsertDerivative { partial } => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertDerivative { partial });
-                }
-            }
-            RibbonAction::InsertSummation => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertSummation);
-                }
-            }
-            RibbonAction::InsertProduct => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertProduct);
-                }
-            }
-            RibbonAction::InsertLimit => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertLimit);
-                }
-            }
-            RibbonAction::InsertGradient => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertGradient);
-                }
-            }
-            RibbonAction::InsertPostfix(kind) => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertPostfix(kind));
-                }
-            }
-            RibbonAction::InsertInfix(kind) => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertInfix(kind));
-                }
-            }
-            RibbonAction::InsertGlobalDefine => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertGlobalDefine);
-                }
-            }
-            RibbonAction::InsertBoldEqual => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertBoldEqual);
-                }
-            }
-            RibbonAction::ToggleEquationBreak => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::ToggleEquationBreak);
-                }
-            }
-            RibbonAction::InsertPrime => {
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertPrime);
-                }
             }
             RibbonAction::InsertSymbolicEval => {
                 if self.ensure_math_editing() {
@@ -8068,62 +8010,6 @@ impl MathcrabApp {
             }
         } else if self.ensure_active_math_region() {
             self.apply_math_text(symbol);
-        }
-    }
-
-    fn insert_ribbon_operator(&mut self, kind: OperatorPaletteKind) {
-        if !self.ensure_active_math_region() {
-            return;
-        }
-        match kind {
-            OperatorPaletteKind::Define => {
-                self.apply_math_action(MathEditAction::InsertChar(':'));
-            }
-            OperatorPaletteKind::Evaluate => {
-                self.apply_math_action(MathEditAction::InsertChar('='));
-            }
-            OperatorPaletteKind::Fraction => {
-                self.apply_math_action(MathEditAction::InsertChar('/'));
-            }
-            OperatorPaletteKind::Power => {
-                self.apply_math_action(MathEditAction::InsertChar('^'));
-            }
-            OperatorPaletteKind::Sqrt => {
-                self.apply_math_action(MathEditAction::InsertChar('\\'));
-            }
-            OperatorPaletteKind::NthRoot => {
-                self.apply_math_action(MathEditAction::NthRoot);
-            }
-            OperatorPaletteKind::Abs => {
-                self.apply_math_action(MathEditAction::InsertChar('|'));
-            }
-            OperatorPaletteKind::Parens => {
-                self.apply_math_action(MathEditAction::InsertChar('('));
-            }
-            OperatorPaletteKind::Matrix => {
-                self.apply_math_action(MathEditAction::InsertMatrix { rows: 2, cols: 2 });
-            }
-            OperatorPaletteKind::Vector => {
-                self.apply_math_action(MathEditAction::InsertVector);
-            }
-            OperatorPaletteKind::Index => {
-                self.apply_math_action(MathEditAction::InsertChar('['));
-            }
-            OperatorPaletteKind::Range => {
-                self.apply_math_action(MathEditAction::InsertRange);
-            }
-            OperatorPaletteKind::Equal => {
-                self.apply_math_action(MathEditAction::InsertCompare(CompareOp::Eq));
-            }
-            OperatorPaletteKind::NotEqual => {
-                self.apply_math_action(MathEditAction::InsertCompare(CompareOp::Ne));
-            }
-            OperatorPaletteKind::LessEqual => {
-                self.apply_math_action(MathEditAction::InsertCompare(CompareOp::Le));
-            }
-            OperatorPaletteKind::GreaterEqual => {
-                self.apply_math_action(MathEditAction::InsertCompare(CompareOp::Ge));
-            }
         }
     }
 
@@ -9498,7 +9384,7 @@ impl MathcrabApp {
                 egui::Key::Y => {
                     self.perform_redo();
                 }
-                egui::Key::D => {
+                egui::Key::D if self.model.selected_region.is_some() => {
                     self.duplicate_selected_region();
                 }
                 egui::Key::A => {
@@ -10129,7 +10015,7 @@ impl MathcrabApp {
                 "Symbolics & operators: Ctrl+. symbolic → · Ctrl+' prime f′ · Ctrl+Shift+T transpose · Ctrl+8 cross · Ctrl+Shift+~ global define · Ctrl+= bold equal · Ctrl+Shift+Enter equation break",
                 "Plots: Ctrl+2 XY · Ctrl+4 polar · Ctrl+5 contour · Ctrl+3 3D · drag 3D to orbit · scroll over 3D to zoom",
                 "Math nav: Space expand selection · Tab/Shift+Tab next/prev slot · Arrows 2D navigate · Enter commit & advance below",
-                "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Ctrl+Y or Ctrl+Shift+Z redo (Shift+Z inserts ∞ in math edit) · Ctrl+D duplicate",
+                "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Ctrl+Y or Ctrl+Shift+Z redo (Shift+Z inserts ∞ in math edit) · Ctrl+D duplicate the selected region",
                 "Canvas: Tab/Shift+Tab focus · Enter edit · F2 functions browser · Esc leave edit/clear · Backspace/Delete in an empty block removes it · Ctrl+A select all regions · Ctrl+C/X/V copy/cut/paste regions · plain drag marquee · middle/Space drag pan · Arrows move 10 pt · Shift+Arrows resize · Delete removes",
                 "Pages & View: PageUp/PageDown pages · Ctrl/Cmd+Plus/Minus/0 zoom the page (in math edit: = equality, - subscript, 0 ≥) · wheel or middle/Space drag pans",
             ] {
@@ -10864,8 +10750,10 @@ impl MathcrabApp {
         let pointer = ui.input(|input| input.pointer.hover_pos());
         let (scroll_delta, zoom_delta) =
             ui.input(|input| (input.smooth_scroll_delta, input.zoom_delta()));
+        // `rect_contains_pointer` is false while a menu or dialog covers the
+        // canvas, so scrolling such a menu does not move the page behind it.
         if let Some(pointer) = pointer
-            && canvas_rect.contains(pointer)
+            && ui.rect_contains_pointer(canvas_rect)
         {
             let anchor = Point {
                 x: pointer.x - canvas_min.x,
@@ -15883,6 +15771,7 @@ fn prime_math_shortcut(key: egui::Key, shift: bool, in_program: bool) -> Option<
             Key::Num5 => MathEditAction::InsertInfix(InfixKind::Xor),
             Key::Num7 => MathEditAction::InsertLogical(LogicalOp::And),
             Key::Enter => MathEditAction::ToggleEquationBreak,
+            Key::Num9 => MathEditAction::InsertPostfix(PostfixKind::Conjugate),
             Key::Num0 => statement(ProgramStatementKind::AlsoIf),
             Key::Quote => statement(ProgramStatementKind::For),
             Key::CloseBracket | Key::CloseCurlyBracket => statement(ProgramStatementKind::Else),
@@ -15896,6 +15785,8 @@ fn prime_math_shortcut(key: egui::Key, shift: bool, in_program: bool) -> Option<
         Key::Backslash => MathEditAction::NthRoot,
         Key::Period => MathEditAction::InsertSymbolicEval,
         Key::Quote => MathEditAction::InsertPrime,
+        Key::D => MathEditAction::InsertDerivative { partial: true },
+        Key::L => MathEditAction::InsertLimit,
         Key::Equals => MathEditAction::InsertBoldEqual,
         Key::Minus => MathEditAction::ToggleSubscript,
         Key::Num8 => MathEditAction::InsertInfix(InfixKind::Cross),
@@ -15907,6 +15798,10 @@ fn prime_math_shortcut(key: egui::Key, shift: bool, in_program: bool) -> Option<
         _ => return None,
     })
 }
+
+/// Placeholder slots narrower than this get a solid outline: dashes would
+/// leave only fragments of the box.
+const SMALLEST_DASHED_SLOT: f32 = 10.0;
 
 struct DrawOpPaintStyle<'a> {
     override_color: Option<Color32>,
@@ -15969,12 +15864,13 @@ fn paint_draw_ops(
                         1.0,
                         palette.struct_selection_fill.gamma_multiply(0.35),
                     );
-                    paint_dashed_rect(
-                        painter,
-                        rect,
-                        Stroke::new(1.0, override_color.unwrap_or(palette.placeholder_border)),
-                        (2.0 * zoom).clamp(1.5, 3.5),
-                    );
+                    let stroke =
+                        Stroke::new(1.0, override_color.unwrap_or(palette.placeholder_border));
+                    if side < SMALLEST_DASHED_SLOT {
+                        painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
+                    } else {
+                        paint_dashed_rect(painter, rect, stroke, (2.0 * zoom).clamp(1.5, 3.5));
+                    }
                     continue;
                 }
                 let is_embedded_eval_run = if seen_eval_eq

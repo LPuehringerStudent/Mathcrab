@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Operators and Calculus are picture menus: large icons typeset by Mathcrab
+  itself, with the name and the keyboard shortcut below, five per row and in
+  alphabetical order. An icon is drawn from the same edit the tile performs, so
+  it always shows what will be inserted. Operators has a search field; Enter
+  inserts the first match (#182).
+- Addition, subtraction, multiplication, logic operators, `<` and `>` are in the
+  Operators menu. `Ctrl+D` inserts a partial derivative, `Ctrl+L` a limit and
+  `Ctrl+Shift+9` a complex conjugate while editing math. With a region selected,
+  `Ctrl+D` still duplicates it (#182).
+- `TOL`, `CTOL`, `ORIGIN` and the random seed take exact typed values such as
+  `1e-5`, with a stepper and a reset button. Invalid text is refused with a
+  reason and the old value stays (#182).
 - `Ctrl+.` and the Symbolics keywords work on definitions: `f(x) := x^2 →`,
   `a := (x+1)^2 → expand` and `x ≡ 2 + 3 →` show the symbolic result and define
   the name as that result for the regions below. The caret may be anywhere in
