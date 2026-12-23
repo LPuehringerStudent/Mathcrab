@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::assume::AssumptionSet;
-use crate::canonical::normalize_budgeted_cancel;
+use crate::canonical::normalize_budgeted_cancel_ref;
 use crate::command::SeriesResult;
 use crate::error::{CancelFlag, DomainError, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
@@ -1067,8 +1067,8 @@ pub(crate) fn series_expression(
             budget.max_series_order as usize,
         )
     })?;
-    let canonical = normalize_budgeted_cancel(expr, budget, cancel)?;
-    let point_canonical = normalize_budgeted_cancel(point, budget, cancel)?;
+    let canonical = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
+    let point_canonical = normalize_budgeted_cancel_ref(point, budget, cancel)?;
     let series = laurent_around(
         &canonical,
         variable,

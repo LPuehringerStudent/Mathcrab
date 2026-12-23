@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::assume::{AssumptionSet, Condition};
-use crate::canonical::normalize_budgeted_cancel;
+use crate::canonical::normalize_budgeted_cancel_ref;
 use crate::command::{Solution, SolveResult};
 use crate::error::{CancelFlag, DomainError, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
@@ -107,7 +107,7 @@ impl<'a> SolveCtx<'a> {
     }
 
     fn norm(&self, expr: &SymbolicExpr) -> Result<SymbolicExpr, SymbolicError> {
-        normalize_budgeted_cancel(expr, self.budget, self.cancel)
+        normalize_budgeted_cancel_ref(expr, self.budget, self.cancel)
     }
 
     fn add_condition(&mut self, condition: Condition) -> Result<(), SymbolicError> {
@@ -149,8 +149,8 @@ pub(crate) fn solve_equation(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SolveResult, SymbolicError> {
-    let lhs = normalize_budgeted_cancel(&equation.lhs, budget, cancel)?;
-    let rhs = normalize_budgeted_cancel(&equation.rhs, budget, cancel)?;
+    let lhs = normalize_budgeted_cancel_ref(&equation.lhs, budget, cancel)?;
+    let rhs = normalize_budgeted_cancel_ref(&equation.rhs, budget, cancel)?;
     let residual = util::sub(lhs, rhs, budget, cancel)?;
     if residual.is_zero() {
         return Ok(SolveResult::Identity {
@@ -1461,8 +1461,8 @@ pub(crate) fn solve_system_equations(
     }
     let mut residuals = Vec::with_capacity(equations.len());
     for equation in equations {
-        let lhs = normalize_budgeted_cancel(&equation.lhs, budget, cancel)?;
-        let rhs = normalize_budgeted_cancel(&equation.rhs, budget, cancel)?;
+        let lhs = normalize_budgeted_cancel_ref(&equation.lhs, budget, cancel)?;
+        let rhs = normalize_budgeted_cancel_ref(&equation.rhs, budget, cancel)?;
         let residual = util::sub(lhs, rhs, budget, cancel)?;
         if !residual.is_zero() {
             residuals.push(residual);

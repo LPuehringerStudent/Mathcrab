@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::assume::Condition;
-use crate::canonical::normalize_budgeted_cancel;
+use crate::canonical::normalize_budgeted_cancel_ref;
 use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
@@ -57,7 +57,7 @@ impl<'a> DiffCtx<'a> {
     }
 
     fn norm(&self, expr: &SymbolicExpr) -> Result<SymbolicExpr, SymbolicError> {
-        normalize_budgeted_cancel(expr, self.budget, self.cancel)
+        normalize_budgeted_cancel_ref(expr, self.budget, self.cancel)
     }
 
     fn diff(
@@ -467,7 +467,7 @@ pub(crate) fn differentiate_expression(
             budget.max_derivative_order as usize,
         ));
     }
-    let mut current = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let mut current = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     let mut ctx = DiffCtx::new(budget, cancel);
     for _ in 0..order {
         checkpoint(cancel)?;
@@ -521,7 +521,7 @@ impl<'a> IntCtx<'a> {
     }
 
     fn norm(&self, expr: &SymbolicExpr) -> Result<SymbolicExpr, SymbolicError> {
-        normalize_budgeted_cancel(expr, self.budget, self.cancel)
+        normalize_budgeted_cancel_ref(expr, self.budget, self.cancel)
     }
 
     fn diff_once(
@@ -1994,7 +1994,7 @@ pub(crate) fn integrate_expression(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<CalculusResult, SymbolicError> {
-    let normalized = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let normalized = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     match (lower, upper) {
         (None, None) => {
             let mut ctx = IntCtx::new(budget, cancel);
