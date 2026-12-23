@@ -488,3 +488,37 @@ fn compact_order(key: u64, coefficient: i64) -> Option<u128> {
             | factors,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terms(source: &str) -> Vec<SymbolicExpr> {
+        match crate::parse_symbolic(source).unwrap() {
+            SymbolicExpr::Add(terms) => terms,
+            other => vec![other],
+        }
+    }
+
+    #[test]
+    fn packed_terms_come_out_in_expression_order() {
+        let budget = SymbolicBudget::default();
+        // Integer, fractional and many-variable sums take different paths.
+        for (source, power) in [
+            ("x + y + 1", 6),
+            ("2*x - 3*y^2 + z*x - 1", 4),
+            ("x/2 + y - 3", 5),
+            ("a + b + c + d + g + h - 2", 2),
+            ("x^600 + y", 2),
+            ("9000000000*x + 1", 3),
+        ] {
+            let base = terms(source);
+            let packing = Packing::new(&[&base], &budget).unwrap();
+            let expanded = packing.power(&base, power, &budget).unwrap();
+            assert!(expanded.is_sorted(), "{source}");
+            let packed = packing.pack(&base, &budget).unwrap();
+            let general = packing.unpack(&packed.power(power, &budget).unwrap());
+            assert_eq!(expanded, general, "{source}");
+        }
+    }
+}
