@@ -209,11 +209,7 @@ fn multiply_monomials(
     rhs: &[SymbolicExpr],
     budget: &SymbolicBudget,
 ) -> Option<Vec<SymbolicExpr>> {
-    let packing = Packing::new(&[lhs, rhs], budget)?;
-    let product = packing
-        .pack(lhs, budget)?
-        .multiply(&packing.pack(rhs, budget)?, budget)?;
-    Some(packing.unpack(&product))
+    Packing::new(&[lhs, rhs], budget)?.product(lhs, rhs, budget)
 }
 
 /// Power of a sum of monomials, or `None` when a term is not one.
@@ -222,9 +218,7 @@ fn expand_monomial_power(
     exponent: u32,
     budget: &SymbolicBudget,
 ) -> Option<Vec<SymbolicExpr>> {
-    let packing = Packing::new(&[base], budget)?;
-    let power = packing.pack(base, budget)?.power(exponent, budget)?;
-    Some(packing.unpack(&power))
+    Packing::new(&[base], budget)?.power(base, exponent, budget)
 }
 
 fn expand_power(

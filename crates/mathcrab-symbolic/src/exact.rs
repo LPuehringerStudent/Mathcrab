@@ -223,6 +223,13 @@ impl ExactRational {
         }
     }
 
+    pub(crate) const fn from_i64(value: i64) -> Self {
+        Self {
+            numerator: value as i128,
+            denominator: 1,
+        }
+    }
+
     /// Construct a canonical rational, reducing and normalizing the sign.
     ///
     /// Construction validates against the default integer-bit budget so an
