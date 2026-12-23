@@ -86,7 +86,7 @@ use crate::page_presentation::HeaderFooterCellContent;
 use crate::render_bridge::{DrawOp, Point, Rect, layout_to_draw_ops, math_layout_to_draw_ops};
 use crate::rich_text_editor::{
     EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, RichTextLayoutOptions,
-    RichTextSegmentKind, layout_rich_text, parse_html_color,
+    RichTextSegmentKind, layout_rich_text, parse_html_color, readable_ink,
 };
 use crate::session::EditorSession;
 use crate::system_fonts::{FaceMetrics, SYNTHETIC_BOLD_EM, SYNTHETIC_ITALIC_SHEAR};
@@ -493,10 +493,6 @@ fn page_selected(selection: PageSelection, page: usize, total_pages: usize) -> b
     }
 }
 
-fn draw_rule(surface: &mut Surface<'_>, rect: Rect) {
-    draw_colored_rect(surface, rect, rgb::Color::new(0, 0, 0), 1.0);
-}
-
 fn draw_colored_rect(surface: &mut Surface<'_>, rect: Rect, color: rgb::Color, opacity: f32) {
     let x = finite_or_zero(rect.x);
     let y = finite_or_zero(rect.y);
@@ -549,6 +545,16 @@ fn draw_colored_line(
 }
 
 fn draw_polyline(surface: &mut Surface<'_>, points: &[Point], closed: bool, width: f32) {
+    draw_colored_polyline(surface, points, closed, width, rgb::Color::new(0, 0, 0));
+}
+
+fn draw_colored_polyline(
+    surface: &mut Surface<'_>,
+    points: &[Point],
+    closed: bool,
+    width: f32,
+    color: rgb::Color,
+) {
     if points.len() < 2 {
         return;
     }
@@ -567,7 +573,10 @@ fn draw_polyline(surface: &mut Surface<'_>, points: &[Point], closed: bool, widt
     }
     if let Some(path) = builder.finish() {
         surface.set_fill(None);
-        surface.set_stroke(Some(black_stroke(width)));
+        surface.set_stroke(Some(Stroke {
+            paint: color.into(),
+            ..black_stroke(width)
+        }));
         surface.draw_path(&path);
     }
 }
@@ -675,6 +684,18 @@ fn draw_draw_op(
     op: &DrawOp,
     budget: &mut ExportBudget,
 ) -> Result<(), ExportError> {
+    draw_draw_op_in(surface, fonts, op, None, budget)
+}
+
+/// Draw one operation completely in `ink`, or in its usual colors.
+fn draw_draw_op_in(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    op: &DrawOp,
+    ink: Option<rgb::Color>,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    let line_ink = ink.unwrap_or(rgb::Color::new(0, 0, 0));
     match op {
         DrawOp::TextRun {
             origin,
@@ -687,7 +708,9 @@ fn draw_draw_op(
             rotation_deg,
             ..
         } => {
-            let color = if *muted {
+            let color = if ink.is_some() {
+                ink
+            } else if *muted {
                 None
             } else if *italic && *bold {
                 Some(rgb::Color::new(0x00, 0x00, 0x8b))
@@ -716,12 +739,12 @@ fn draw_draw_op(
         }
         DrawOp::Rule { rect } => {
             budget.record_op()?;
-            draw_rule(surface, *rect);
+            draw_colored_rect(surface, *rect, line_ink, 1.0);
             Ok(())
         }
         DrawOp::Line { from, to, width } => {
             budget.record_op()?;
-            draw_polyline(surface, &[*from, *to], false, *width);
+            draw_colored_polyline(surface, &[*from, *to], false, *width, line_ink);
             Ok(())
         }
         DrawOp::Polyline {
@@ -730,7 +753,7 @@ fn draw_draw_op(
             width,
         } => {
             budget.record_op()?;
-            draw_polyline(surface, points, *closed, *width);
+            draw_colored_polyline(surface, points, *closed, *width, line_ink);
             Ok(())
         }
     }
@@ -763,6 +786,8 @@ struct RichTextViewport<'a> {
     outcomes: &'a std::collections::BTreeMap<u64, Option<EvalOutcome>>,
     wrap_width: f32,
     content_origin: Point,
+    /// The whole region, which the background fills.
+    block: Rect,
 }
 
 fn draw_rich_text_region(
@@ -773,6 +798,23 @@ fn draw_rich_text_region(
     links: &mut Vec<ExportLink>,
 ) -> Result<(), ExportError> {
     let content_origin = viewport.content_origin;
+    let background = viewport.document.background.as_deref();
+    if let Some([r, g, b, a]) = background.and_then(parse_html_color)
+        && a > 0
+    {
+        budget.record_op()?;
+        let fill = rgb::Color::new(r, g, b);
+        draw_colored_rect(surface, viewport.block, fill, f32::from(a) / 255.0);
+    }
+    let black = rgb::Color::new(0, 0, 0);
+    let automatic = |background: Option<&str>, otherwise: rgb::Color| {
+        background
+            .and_then(readable_ink)
+            .map_or(otherwise, |[r, g, b]| rgb::Color::new(r, g, b))
+    };
+    let block_ink = automatic(background, black);
+    // Math keeps its own colors unless they would vanish on a dark block.
+    let math_ink = (block_ink != black).then_some(block_ink);
     let mut embedded_results = std::collections::BTreeMap::new();
     for (id, outcome) in viewport.outcomes {
         if let Some(outcome) = outcome {
@@ -790,11 +832,12 @@ fn draw_rich_text_region(
             skip_caret_stops: true,
         },
     );
-    let link_color = rgb::Color::new(0x05, 0x63, 0xC1);
+    // On a dark block only the underline marks a link.
+    let link_color = math_ink.unwrap_or(rgb::Color::new(0x05, 0x63, 0xC1));
     for line in &layout.lines {
         let baseline = content_origin.y + line.baseline;
         if let Some(marker) = &line.marker {
-            let marker_color = rgb::Color::new(0, 0, 0);
+            let marker_color = block_ink;
             draw_styled_pdf_text(
                 surface,
                 fonts,
@@ -850,7 +893,7 @@ fn draw_rich_text_region(
                         if url.is_some() {
                             link_color
                         } else {
-                            rgb::Color::new(0, 0, 0)
+                            automatic(style.highlight.as_deref(), block_ink)
                         },
                     );
                     if url.is_some() && style.color.is_none() {
@@ -944,7 +987,7 @@ fn draw_rich_text_region(
                     };
                     let ops = layout_to_draw_ops(&layout_box, math_origin);
                     for op in &ops {
-                        draw_draw_op(surface, fonts, op, budget)?;
+                        draw_draw_op_in(surface, fonts, op, math_ink, budget)?;
                     }
                     if let Some(result) = result_text {
                         let math_width = layout_box.width().0.max(0.0);
@@ -976,7 +1019,7 @@ fn draw_rich_text_region(
                                 y: baseline - combined.baseline().0,
                             };
                             for op in layout_to_draw_ops(&combined, origin) {
-                                draw_draw_op(surface, fonts, &op, budget)?;
+                                draw_draw_op_in(surface, fonts, &op, math_ink, budget)?;
                             }
                         }
                     }
@@ -1597,6 +1640,12 @@ fn draw_region(
                     outcomes,
                     wrap_width,
                     content_origin,
+                    block: Rect::new(
+                        content_origin.x - REGION_PADDING,
+                        content_origin.y - REGION_PADDING,
+                        finite_or_zero(region.bounds.width),
+                        finite_or_zero(region.bounds.height),
+                    ),
                 },
                 budget,
                 links,

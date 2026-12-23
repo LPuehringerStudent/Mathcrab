@@ -111,14 +111,14 @@ use crate::render_bridge::{
 use crate::ribbon_model::{
     CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, PLOT_COLORMAPS, PLOT_COLORS,
     PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState,
-    RibbonTab, TEXT_COLOR_PALETTE, TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE,
-    UnitCategory,
+    RibbonTab, TEXT_BACKGROUND_PALETTE, TEXT_COLOR_PALETTE, TEXT_FONT_SIZES,
+    TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE, UnitCategory,
 };
 use crate::rich_text_editor::{
     ActiveEmbeddedMath, CurrentTextFormat, DEFAULT_RICH_TEXT_FONT_SIZE, EMBEDDED_MATH_PAD_X,
     EMBEDDED_MATH_PAD_Y, EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, HyperlinkDialog,
     RichTextEditor, RichTextLayout, RichTextLayoutOptions, RichTextPosition, RichTextSegmentKind,
-    RunFont, TextFormatAction, layout_rich_text, parse_html_color,
+    RunFont, TextFormatAction, layout_rich_text, parse_html_color, readable_ink,
 };
 use crate::session::{
     EditorSession, ParseState, linear_source_for_statement, materialize_worksheet_for_save,
@@ -157,6 +157,7 @@ mod ribbon;
 mod shortcuts;
 mod small_dialogs;
 mod status_bar;
+mod text_format;
 
 use canvas::{CrosshairStep, RegionChromePaint, RegionDrag, paint_region_chrome};
 use chrome::{DocumentTab, MenuRow, TabStripAction, Tool};
@@ -789,6 +790,14 @@ struct LiveMath {
     /// The expression, its slots while it is being edited, and whether the
     /// result is already part of it. `None` falls back to the sheet's layout.
     layout: Option<(mathcrab_render::LayoutBox, Option<SlotMap>, bool)>,
+}
+
+/// Automatic text color on top of `background`, which is `ink` as long as
+/// there is no color behind the text.
+fn ink_on_color(background: Option<&str>, ink: Color32) -> Color32 {
+    background
+        .and_then(readable_ink)
+        .map_or(ink, |[r, g, b]| Color32::from_rgb(r, g, b))
 }
 
 fn color32_from_html(value: &str) -> Option<Color32> {
@@ -3636,7 +3645,8 @@ impl MathcrabApp {
     fn convert_math_region_to_text(&mut self, region_id: u64, text: &str) -> bool {
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        let document = RichTextDocument::from_plain_text(text);
+        let defaults = self.document.worksheet.text_defaults.clone();
+        let document = defaults.document(text);
         let Some(region) =
             document_regions::find_region_mut(&mut self.document.worksheet, region_id)
         else {
@@ -4067,12 +4077,7 @@ impl MathcrabApp {
                 self.prune_empty_region_on_exit = None;
             }
             RegionTool::RichText => {
-                let document = RichTextDocument::from_plain_text("");
-                self.editor.register_rich_text_region(id, &document);
-                self.editor
-                    .open_rich_text_region(&self.document.worksheet, id);
-                self.struct_editor = None;
-                self.active_slot_map = None;
+                self.open_new_text_block(id);
                 self.prune_empty_region_on_exit = None;
             }
         }
@@ -4981,10 +4986,7 @@ impl MathcrabApp {
                 false
             }
             RegionKind::RichText(_) => {
-                if self
-                    .editor
-                    .open_rich_text_region(&self.document.worksheet, region_id)
-                {
+                if self.open_text_block(region_id) {
                     self.struct_editor = None;
                     self.active_slot_map = None;
                     self.history.break_coalescing();
@@ -5092,19 +5094,6 @@ impl MathcrabApp {
         self.apply_rich_edit("edit embedded math", |editor| {
             editor.apply_embedded_math_text(text)
         })
-    }
-
-    fn apply_text_format_action(&mut self, action: TextFormatAction) -> bool {
-        if self.header_footer_editor.is_some() {
-            return self.format_header_footer(&action);
-        }
-        if !self.active_rich_text_editing() {
-            self.status_error =
-                Some("Select or edit a rich text box to apply text formatting".to_string());
-            return false;
-        }
-        let label = action.label();
-        self.apply_rich_edit(label, |editor| editor.apply_action(&action))
     }
 
     fn next_region_or_embedded_id(&self) -> u64 {
@@ -5747,12 +5736,7 @@ impl MathcrabApp {
                 self.prune_empty_region_on_exit = None;
             }
             RegionTool::RichText => {
-                let document = RichTextDocument::from_plain_text("");
-                self.editor.register_rich_text_region(id, &document);
-                self.editor
-                    .open_rich_text_region(&self.document.worksheet, id);
-                self.struct_editor = None;
-                self.active_slot_map = None;
+                self.open_new_text_block(id);
                 self.prune_empty_region_on_exit = None;
             }
         }
@@ -5798,12 +5782,7 @@ impl MathcrabApp {
                 height: TEXT_LINE_HEIGHT,
             }),
         );
-        let document = RichTextDocument::from_plain_text("");
-        self.editor.register_rich_text_region(id, &document);
-        self.editor
-            .open_rich_text_region(&self.document.worksheet, id);
-        self.struct_editor = None;
-        self.active_slot_map = None;
+        self.open_new_text_block(id);
         self.model.set_selection(Some(id));
         self.current_page = page;
         self.placement = None;
@@ -6708,12 +6687,7 @@ impl MathcrabApp {
                 _ => (false, false),
             }
         });
-        let text = self
-            .active_rich_text_editing()
-            .then(|| self.editor.active_rich_text_editor())
-            .flatten()
-            .map(RichTextEditor::current_format)
-            .or_else(|| self.header_footer_text_format());
+        let text_target = self.text_target();
         RibbonView {
             tab: self.ribbon_tab(),
             editing: self.editor.is_editing(),
@@ -6740,7 +6714,8 @@ impl MathcrabApp {
             calculation: worksheet.calculation,
             error_count,
             functions_open: self.functions_browser.is_open(),
-            text,
+            text: self.text_format(text_target),
+            text_target,
             header_footer: self.header_footer_view(),
         }
     }
@@ -7732,6 +7707,18 @@ impl MathcrabApp {
             .find_map(|(_, scope)| shortcuts::find(scope, press));
             if let Some(run) = run {
                 self.run_shortcut(run, ctx);
+                continue;
+            }
+            // Bold and the like also work on selected blocks, on plain text
+            // and on the look of new blocks; rich text handles its own keys.
+            let plain_text = self
+                .editor
+                .active_region()
+                .is_some_and(|id| self.editor.region_is_text(id));
+            if (page || plain_text)
+                && let Some(Run::Format(action)) = shortcuts::find(Scope::Text, press)
+            {
+                self.apply_text_format_action(action.clone());
             }
         }
     }
@@ -11466,6 +11453,21 @@ impl MathcrabApp {
                     x: page_origin.x + region.pos.x + REGION_PADDING,
                     y: page_origin.y + region.pos.y + REGION_PADDING,
                 };
+                let page_ink = palette.ink;
+                let mut palette = palette;
+                if let Some(fill) = document.background.as_deref().and_then(color32_from_html)
+                    && fill.a() > 0
+                {
+                    let block = DocRect::new(
+                        page_origin.x + region.pos.x,
+                        page_origin.y + region.pos.y,
+                        region.bounds.width,
+                        region.bounds.height,
+                    );
+                    let screen = doc_rect_to_screen(&self.model.view, block, canvas_min);
+                    painter.rect_filled(screen, 0.0, fill);
+                    palette.ink = ink_on_color(document.background.as_deref(), page_ink);
+                }
                 let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
                 let active_editing = *editing && self.editor.active_region() == Some(region.id);
                 let active_embedded_id = if active_editing {
@@ -11514,7 +11516,12 @@ impl MathcrabApp {
                         painter.rect_filled(screen, 0.0, palette.editor_selection);
                     }
                 }
-                let link_color = Color32::from_rgb(0x05, 0x63, 0xC1);
+                // On a dark block only the underline marks a link.
+                let link_color = if palette.ink == Color32::WHITE {
+                    palette.ink
+                } else {
+                    Color32::from_rgb(0x05, 0x63, 0xC1)
+                };
                 let defined_names = self.defined_names_up_to(region.id);
                 let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
                 for line in &layout.lines {
@@ -11596,7 +11603,7 @@ impl MathcrabApp {
                                     .unwrap_or(if url.is_some() {
                                         link_color
                                     } else {
-                                        palette.ink
+                                        ink_on_color(style.highlight.as_deref(), palette.ink)
                                     });
                                 let font = RunFont {
                                     family: style.font_family.as_deref(),

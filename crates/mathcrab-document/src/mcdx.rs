@@ -88,7 +88,7 @@ use zip::ZipArchive;
 use crate::richtext::{
     InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, MAX_RICH_TEXT_INLINES_PER_PARAGRAPH,
     MAX_RICH_TEXT_PARAGRAPHS, NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument,
-    TextAlignment, TextRun, TextRunStyle, TextScript,
+    TextAlignment, TextDefaults, TextRun, TextRunStyle, TextScript,
 };
 use crate::settings::{
     ComplexDisplay, MatrixFormatOverride, NumberStyle, Radix, ResultFormat, ResultFormatOverride,
@@ -931,6 +931,8 @@ impl Default for XamlContext {
 
 #[derive(Default)]
 struct XamlCollector {
+    /// `Background` of the outermost `FlowDocument`/`Section`.
+    background: Option<String>,
     paragraphs: Vec<Paragraph>,
     current: Option<Paragraph>,
     /// Paragraph/character positions of one-space `Run` placeholders that
@@ -982,8 +984,10 @@ impl XamlCollector {
 
     fn finish(mut self) -> ParsedText {
         self.flush();
+        let mut document = RichTextDocument::new(self.paragraphs);
+        document.background = self.background;
         ParsedText {
-            document: RichTextDocument::new(self.paragraphs),
+            document,
             placeholders: self.placeholders,
         }
     }
@@ -1150,6 +1154,10 @@ fn parse_xaml_block(
             collector.flush();
             let mut block_ctx = ctx.clone();
             apply_xaml_style_attrs(node, &mut block_ctx.style);
+            if depth == 0 {
+                // The color of the block itself, not of its letters.
+                collector.background = block_ctx.style.highlight.take();
+            }
             if let Some(raw) = attr_ci(node, "TextAlignment")
                 && let Some(alignment) = parse_text_alignment(raw)
                 && alignment != TextAlignment::Left
@@ -1706,7 +1714,7 @@ fn extract_xaml_package_rich(package: &[u8], target: &str) -> Result<ParsedText,
 /// or embedded math and can therefore be represented losslessly as plain
 /// [`RegionKind::Text`] for backwards-compatible v0 output.
 fn rich_document_is_plain(document: &RichTextDocument) -> bool {
-    if !document.has_no_embedded_math() {
+    if document.background.is_some() || !document.has_no_embedded_math() {
         return false;
     }
     document.paragraphs.iter().all(|paragraph| {
@@ -4333,6 +4341,55 @@ fn import_calculation_settings<R: Read + Seek>(
     Ok(())
 }
 
+/// Name of the style Prime keeps the look of new text blocks in.
+const CONTENT_TEXT_STYLE: &str = "areaLayoutStyle";
+
+/// Read the look of new text blocks from its `textStyle` element, whose font
+/// size is in points.
+fn parse_text_defaults(node: Node<'_, '_>) -> TextDefaults {
+    let is = |name: &str, value: &str| {
+        attr_local(node, name).is_some_and(|raw| raw.trim().eq_ignore_ascii_case(value))
+    };
+    let decorated = |name: &str| {
+        node.descendants()
+            .any(|part| parse_bool_attr(part, name) == Some(true))
+    };
+    // Prime stores its automatic text color as opaque black.
+    let color = attr_local(node, "foreground")
+        .and_then(normalize_color)
+        .filter(|color| !matches!(color.to_ascii_lowercase().as_str(), "#ff000000" | "#000000"));
+    let font_family = attr_local(node, "font-family")
+        .map(|raw| raw.rsplit('#').next().unwrap_or(raw).trim())
+        .filter(|family| {
+            !family.is_empty()
+                && !family.eq_ignore_ascii_case("inherit")
+                && family.len() <= MAX_FONT_FAMILY_BYTES_CAP
+                && !family.chars().any(char::is_control)
+        })
+        .map(str::to_string);
+    let weight = attr_local(node, "font-weight")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    TextDefaults {
+        style: TextRunStyle {
+            font_family,
+            font_size: attr_local(node, "font-size")
+                .and_then(|raw| raw.trim().parse::<f32>().ok())
+                .filter(|size| size.is_finite() && *size > 0.0 && *size <= MAX_FONT_SIZE_PT),
+            bold: ["bold", "heavy", "black"]
+                .iter()
+                .any(|name| weight.contains(name)),
+            italic: is("font-style", "Italic") || is("font-style", "Oblique"),
+            underline: decorated("underline"),
+            strikethrough: decorated("strikethrough"),
+            script: TextScript::Normal,
+            color,
+            highlight: None,
+        },
+        background: attr_local(node, "background").and_then(normalize_color),
+    }
+}
+
 fn import_presentation_settings<R: Read + Seek>(
     worksheet: &mut Worksheet,
     parts: &mut McdxParts<'_, R>,
@@ -4464,6 +4521,15 @@ fn import_presentation_settings<R: Read + Seek>(
                             JsonValue::String(value.to_string()),
                         );
                     }
+                }
+            }
+            "textRendering" => {
+                if let Some(style) = child.descendants().find(|node| {
+                    local_name(*node) == "textStyle"
+                        && attr_local(*node, "style-key").or_else(|| attr_local(*node, "name"))
+                            == Some(CONTENT_TEXT_STYLE)
+                }) {
+                    worksheet.text_defaults = parse_text_defaults(style);
                 }
             }
             "mathRendering" => {
@@ -4908,6 +4974,15 @@ fn parse_field_text<R: Read + Seek>(
 fn header_footer_contents_from_text_document(
     document: &RichTextDocument,
 ) -> Vec<HeaderFooterContent> {
+    // Header and footer items have no background of their own.
+    let mut document = document.clone();
+    if let Some(background) = document.background.take() {
+        for inline in document.paragraphs.iter_mut().flat_map(|p| &mut p.inlines) {
+            if let InlineNode::Run { style, .. } = inline {
+                style.highlight.get_or_insert_with(|| background.clone());
+            }
+        }
+    }
     let paragraph_formatted = |paragraph: &Paragraph| -> bool {
         if paragraph.style.alignment != TextAlignment::Left
             || paragraph.style.list_kind != ListKind::None
@@ -5941,9 +6016,19 @@ fn parse_text_document_from_node<R: Read + Seek>(
 ) -> Result<ParsedText, McdxError> {
     if let Some(item_idref) = attr_local(text_node, "item-idref")
         && !item_idref.trim().is_empty()
-        && let Some(document) = parts.flow_document_rich(part, item_idref.trim())?
+        && let Some(mut parsed) = parts.flow_document_rich(part, item_idref.trim())?
     {
-        return Ok(document);
+        // Prime writes the look of the whole block to an empty `FlowDocument`
+        // beside the packaged content, which cannot hold a background.
+        if let Some(background) = text_node
+            .children()
+            .find(|child| child.is_element() && local_name(*child) == "FlowDocument")
+            .and_then(|flow| attr_ci(flow, "Background"))
+            .and_then(normalize_color)
+        {
+            parsed.document.background = Some(background);
+        }
+        return Ok(parsed);
     }
     let mut collector = XamlCollector::default();
     let ctx = XamlContext::default();

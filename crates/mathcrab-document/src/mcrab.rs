@@ -19,7 +19,7 @@
 //!   `show_border`, `optimize`, `display_unit`, `result_format`; each omitted
 //!   when at its default/absent), `kind`, then the kind payload (`statement`
 //!   for math, `text` for plain text, `rich_text` for styled rich text
-//!   (`{"paragraphs":[...]}` with paragraph styles, runs, hyperlinks, and
+//!   (`{"background":...?,"paragraphs":[...]}` with paragraph styles, runs, hyperlinks, and
 //!   embedded math statements), `collapsed`/`height`/`locked`/`children` for
 //!   areas, `source`/`display_*` for images, `columns`/`rows` for tables,
 //!   `children` for solve blocks, `path` for includes, and the full plot model
@@ -31,7 +31,8 @@
 //!   `page_presentation` objects carry [`CalculationSettings`],
 //!   [`crate::ResultFormat`], and [`crate::PagePresentation`]; they are
 //!   omitted when equal to their defaults so existing v0 files keep
-//!   byte-identical canonical output. When present, missing subfields default
+//!   byte-identical canonical output, and so is `text_defaults`
+//!   ([`crate::TextDefaults`], with `style` and `background`). When present, missing subfields default
 //!   to those same values.
 //! - `header_footer` is omitted when equal to [`crate::HeaderFooterSet`]'s
 //!   default; when present it stores the four item collections, pagination
@@ -149,8 +150,8 @@ use crate::richtext::{
     InlineNode, ListKind, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE_PT, MAX_HYPERLINK_URL_BYTES,
     MAX_INDENT_LEVEL, MAX_RICH_TEXT_EMBEDDED_MATH, MAX_RICH_TEXT_HYPERLINK_RUNS,
     MAX_RICH_TEXT_INLINES_PER_PARAGRAPH, MAX_RICH_TEXT_PARAGRAPHS, MAX_RICH_TEXT_TEXT_BYTES,
-    NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument, TextAlignment, TextRun,
-    TextRunStyle, TextScript,
+    NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument, TextAlignment, TextDefaults,
+    TextRun, TextRunStyle, TextScript,
 };
 use crate::settings::{
     CalculationSettings, ComplexDisplay, MatrixFormat, MatrixFormatOverride, NumberStyle, Radix,
@@ -1669,8 +1670,14 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         require_field(object, "regions", &JsonPath::DOCUMENT)?,
         pages.len(),
     )?;
-    let (settings, calculation, result_format, page_presentation, page_margins) =
-        parse_worksheet_settings(require_field(object, "settings", &JsonPath::DOCUMENT)?)?;
+    let WorksheetSettings {
+        settings,
+        calculation,
+        result_format,
+        page_presentation,
+        page_margins,
+        text_defaults,
+    } = parse_worksheet_settings(require_field(object, "settings", &JsonPath::DOCUMENT)?)?;
     let header_footer = match object.get("header_footer") {
         Some(value) => parse_header_footer(value)?,
         None => HeaderFooterSet::default(),
@@ -1722,6 +1729,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         header_footer,
         page_presentation,
         page_margins,
+        text_defaults,
         metadata,
         region_sizes,
         region_pages,
@@ -1822,18 +1830,17 @@ fn parse_pages(value: &JsonValue) -> Result<Vec<Page>, McrabError> {
     Ok(pages)
 }
 
-fn parse_worksheet_settings(
-    value: &JsonValue,
-) -> Result<
-    (
-        Settings,
-        CalculationSettings,
-        ResultFormat,
-        PagePresentation,
-        Option<PageMargins>,
-    ),
-    McrabError,
-> {
+/// Everything stored in the `settings` object.
+struct WorksheetSettings {
+    settings: Settings,
+    calculation: CalculationSettings,
+    result_format: ResultFormat,
+    page_presentation: PagePresentation,
+    page_margins: Option<PageMargins>,
+    text_defaults: TextDefaults,
+}
+
+fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, McrabError> {
     let object = expect_object(value, &JsonPath::Root("settings"))?;
     check_unknown_fields(
         object,
@@ -1845,6 +1852,7 @@ fn parse_worksheet_settings(
             "result_format",
             "page_presentation",
             "page_margins",
+            "text_defaults",
         ],
         &JsonPath::Root("settings"),
     )?;
@@ -1885,8 +1893,12 @@ fn parse_worksheet_settings(
         .get("page_margins")
         .map(|value| parse_page_margins(value, &JsonPath::Root("settings.page_margins")))
         .transpose()?;
-    Ok((
-        Settings {
+    let text_defaults = match object.get("text_defaults") {
+        Some(value) => parse_text_defaults(value, &JsonPath::Root("settings.text_defaults"))?,
+        None => TextDefaults::default(),
+    };
+    Ok(WorksheetSettings {
+        settings: Settings {
             unit_system,
             show_units,
             precision: precision_value as u8,
@@ -1895,7 +1907,21 @@ fn parse_worksheet_settings(
         result_format,
         page_presentation,
         page_margins,
-    ))
+        text_defaults,
+    })
+}
+
+fn parse_text_defaults(value: &JsonValue, path: &JsonPath<'_>) -> Result<TextDefaults, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["style", "background"], path)?;
+    let style = match object.get("style") {
+        Some(value) => parse_text_run_style(value, &child_path(path, "style"))?,
+        None => TextRunStyle::default(),
+    };
+    Ok(TextDefaults {
+        style,
+        background: optional_hex_color(object, "background", path)?,
+    })
 }
 
 fn parse_page_margins(value: &JsonValue, path: &JsonPath<'_>) -> Result<PageMargins, McrabError> {
@@ -4474,6 +4500,23 @@ fn validate_hex_color(color: &str, path: &JsonPath<'_>) -> Result<(), McrabError
     }
 }
 
+/// Read the color stored under `key`, if there is one.
+fn optional_hex_color(
+    object: &JsonObject,
+    key: &str,
+    path: &JsonPath<'_>,
+) -> Result<Option<String>, McrabError> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    let path = child_path(path, key);
+    let color = value
+        .as_str()
+        .ok_or_else(|| validation(path, "expected a string"))?;
+    validate_hex_color(color, &path)?;
+    Ok(Some(color.to_string()))
+}
+
 fn validate_percent_escapes(url: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     let bytes = url.as_bytes();
     let mut index = 0;
@@ -4608,6 +4651,9 @@ fn validate_rich_text_document(
     document: &RichTextDocument,
     path: &JsonPath<'_>,
 ) -> Result<(), McrabError> {
+    if let Some(background) = &document.background {
+        validate_hex_color(background, &child_path(path, "background"))?;
+    }
     let paragraphs_path = child_path(path, "paragraphs");
     if document.paragraphs.len() > MAX_RICH_TEXT_PARAGRAPHS {
         return Err(validation(
@@ -4712,7 +4758,7 @@ fn parse_rich_text_document(
     path: &JsonPath<'_>,
 ) -> Result<RichTextDocument, McrabError> {
     let object = expect_object(value, path)?;
-    check_unknown_fields(object, &["paragraphs"], path)?;
+    check_unknown_fields(object, &["background", "paragraphs"], path)?;
     let paragraphs_path = child_path(path, "paragraphs");
     let paragraphs_array = require_field(object, "paragraphs", path)?
         .as_array()
@@ -4738,7 +4784,10 @@ fn parse_rich_text_document(
             &mut state,
         )?);
     }
-    Ok(RichTextDocument { paragraphs })
+    Ok(RichTextDocument {
+        paragraphs,
+        background: optional_hex_color(object, "background", path)?,
+    })
 }
 
 fn parse_paragraph(
@@ -6684,6 +6733,16 @@ impl CanonicalWriter {
             self.push_indent(2);
             self.out.push('}');
         }
+        if !worksheet.text_defaults.is_default() {
+            self.out.push_str(",\n");
+            self.push_indent(2);
+            self.out.push_str("\"text_defaults\": ");
+            self.write_text_defaults(
+                &worksheet.text_defaults,
+                2,
+                &JsonPath::Root("settings.text_defaults"),
+            )?;
+        }
         self.out.push('\n');
         self.push_indent(1);
         self.out.push('}');
@@ -6708,6 +6767,36 @@ impl CanonicalWriter {
             self.write_metadata_value(&metadata, 1, 2, &JsonPath::Root("metadata"))?;
         }
         self.out.push_str("\n}");
+        Ok(())
+    }
+
+    fn write_text_defaults(
+        &mut self,
+        defaults: &TextDefaults,
+        indent: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        let mut first = true;
+        if !defaults.style.is_default() {
+            let style_path = child_path(path, "style");
+            validate_text_run_style(&defaults.style, &style_path)?;
+            self.push_indent(field_indent);
+            self.out.push_str("\"style\": ");
+            self.write_text_run_style(&defaults.style, field_indent, 4, &style_path)?;
+            first = false;
+        }
+        if let Some(background) = &defaults.background {
+            let background_path = child_path(path, "background");
+            validate_hex_color(background, &background_path)?;
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"background\": ");
+            self.push_json_string(background, &background_path)?;
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
         Ok(())
     }
 
@@ -7310,6 +7399,12 @@ impl CanonicalWriter {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
         self.out.push_str("{\n");
+        if let Some(background) = &document.background {
+            self.push_indent(field_indent);
+            self.out.push_str("\"background\": ");
+            self.push_json_string(background, &child_path(path, "background"))?;
+            self.out.push_str(",\n");
+        }
         self.push_indent(field_indent);
         self.out.push_str("\"paragraphs\": ");
         let paragraphs_path = child_path(path, "paragraphs");

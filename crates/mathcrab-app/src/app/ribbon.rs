@@ -24,6 +24,7 @@ use super::menus::{
     ListEntry, NumberField, Tile, TileArt, TileSection, TileShape, list_menu, matrix_size_picker,
     menu_heading, picture_menu, tile_menu,
 };
+use super::text_format::TextTarget;
 use super::*;
 use crate::math_palette::{CALCULUS_TILES, MATRIX_TILES, MathTileSection, OPERATOR_TILES};
 use crate::number_entry::NumberRule;
@@ -62,6 +63,8 @@ pub(super) struct RibbonView {
     pub(super) error_count: usize,
     pub(super) functions_open: bool,
     pub(super) text: Option<CurrentTextFormat>,
+    /// What the Text tab changes.
+    pub(super) text_target: TextTarget,
     pub(super) header_footer: Option<HeaderFooterView>,
 }
 
@@ -325,13 +328,17 @@ fn field_menu(
 }
 
 /// Icon and two lines of text in the size of a large button, for a state that
-/// cannot be clicked.
-fn large_note(ui: &mut egui::Ui, icon: Icon, caption: &str, hint: &str) {
+/// cannot be clicked. `marked` makes an unusual state stand out.
+fn large_note(ui: &mut egui::Ui, icon: Icon, caption: &str, hint: &str, marked: bool) {
     let palette = Palette::for_theme(ui.visuals().dark_mode);
     let size = Vec2::new(72.0, LARGE_TOOL_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     let name = caption.replace('\n', " ");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+    if marked {
+        let fill = palette.icon_accent.gamma_multiply(0.16);
+        ui.painter().rect_filled(rect.shrink(1.0), 5.0, fill);
+    }
     let center = Pos2::new(rect.center().x, rect.top() + 20.0);
     paint_large_icon(
         ui.painter(),
@@ -1176,7 +1183,7 @@ fn results_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             )
         };
         // Shows a state; there is nothing to click.
-        large_note(ui, icon, caption, hint);
+        large_note(ui, icon, caption, hint, false);
         let tool = Tool::new(Icon::Clear, "Clear override")
             .caption("Reset\nformat")
             .large()
@@ -1367,7 +1374,12 @@ fn complex_name(display: ComplexDisplay) -> &'static str {
 }
 fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
     let fmt = view.text.as_ref();
-    let enabled = fmt.is_some();
+    // New blocks start with one look for all text, not with paragraphs.
+    let paragraphs = fmt.is_some() && view.text_target != TextTarget::NewBlocks;
+    let editing = fmt.is_some() && view.text_target == TextTarget::Editing;
+    group(ui, "Applies to", |ui| {
+        text_target_note(ui, view.text_target)
+    });
     group(ui, "Style", |ui| {
         const STYLES: [(NamedTextStyle, &str); 5] = [
             (NamedTextStyle::Normal, "Normal"),
@@ -1381,7 +1393,7 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         let tool = Tool::new(Icon::Paragraph, format!("Styles: {current}"))
             .caption(current)
             .large()
-            .enabled(enabled);
+            .enabled(paragraphs);
         tool_menu(ui, tool, "Look of the whole paragraph", |ui| {
             ui.set_min_width(180.0);
             for (choice, label) in STYLES {
@@ -1395,29 +1407,30 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         let tool = Tool::new(Icon::Clear, "Clear formatting")
             .caption("Clear\nformat")
             .large()
-            .enabled(enabled);
-        let hint = "Remove all formatting from the selected text";
+            .enabled(fmt.is_some());
+        let hint = "Back to plain text without colors";
         out.text_tool(ui, tool, hint, TextFormatAction::ClearFormatting);
     });
     group(ui, "Font", |ui| {
         two_rows(ui, |ui, index| {
             if index == 1 {
-                character_tools(ui, fmt, out);
+                character_tools(ui, fmt, paragraphs, out);
                 return;
             }
             ui.add_space(4.0);
-            ui.add_enabled_ui(enabled, |ui| {
+            ui.add_enabled_ui(fmt.is_some(), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 font_fields(ui, fmt, &mut |action| out.text_actions.push(action));
             });
         });
-        text_color_menu(ui, fmt, false, out);
-        text_color_menu(ui, fmt, true, out);
+        text_color_menu(ui, fmt, TextColor::Letters, out);
+        text_color_menu(ui, fmt, TextColor::Highlight, out);
+        text_color_menu(ui, fmt, TextColor::Background, out);
     });
     group(ui, "Paragraph", |ui| {
         two_rows(ui, |ui, index| {
             if index == 0 {
-                alignment_tools(ui, fmt, enabled, true, out);
+                alignment_tools(ui, fmt, paragraphs, true, out);
                 return;
             }
             for (icon, name, caption, hint, action) in [
@@ -1436,7 +1449,7 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                     TextFormatAction::IncreaseIndent,
                 ),
             ] {
-                let tool = Tool::new(icon, name).caption(caption).enabled(enabled);
+                let tool = Tool::new(icon, name).caption(caption).enabled(paragraphs);
                 out.text_tool(ui, tool, hint, action);
             }
         });
@@ -1460,7 +1473,7 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                 .caption(caption)
                 .large()
                 .selected(fmt.is_some_and(|f| f.list_kind == kind))
-                .enabled(enabled);
+                .enabled(paragraphs);
             out.text_tool(ui, tool, hint, TextFormatAction::ToggleList(kind));
         }
     });
@@ -1470,7 +1483,7 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             "Link the selected text",
             shortcuts::keys_of(&Run::Hyperlink),
         );
-        out.open_hyperlink |= hinted(ui, tool.enabled(enabled), &hint);
+        out.open_hyperlink |= hinted(ui, tool.enabled(editing), &hint);
         let tool = Tool::new(Icon::InlineMath, "Embedded math")
             .caption("Inline\nmath")
             .large();
@@ -1478,30 +1491,58 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             "Calculate inside the text",
             shortcuts::keys_of(&Run::InlineMath),
         );
-        out.insert_inline_math |= hinted(ui, tool.enabled(enabled), &hint);
+        out.insert_inline_math |= hinted(ui, tool.enabled(editing), &hint);
     });
 }
 
-/// Menu with the colors for the letters or, with `highlight`, for the marker
-/// behind them.
+/// What a color menu of the Text tab changes.
+#[derive(Clone, Copy)]
+pub(super) enum TextColor {
+    Letters,
+    Highlight,
+    Background,
+}
+
+/// Menu with the colors for the letters, for the marker behind them or for
+/// the whole block.
 pub(super) fn text_color_menu(
     ui: &mut egui::Ui,
     fmt: Option<&CurrentTextFormat>,
-    highlight: bool,
+    part: TextColor,
     out: &mut RibbonOutput,
 ) {
-    let (icon, name, caption, hint) = if highlight {
-        (
+    let (icon, name, caption, hint, palette, none) = match part {
+        TextColor::Letters => (
+            Icon::TextColor,
+            "Text color",
+            "Color",
+            "Font color",
+            TEXT_COLOR_PALETTE,
+            "Automatic",
+        ),
+        TextColor::Highlight => (
             Icon::Highlight,
             "Highlight",
             "Highlight",
             "Text highlight color",
-        )
-    } else {
-        (Icon::TextColor, "A color", "Color", "Font color")
+            TEXT_HIGHLIGHT_PALETTE,
+            "No highlight",
+        ),
+        TextColor::Background => (
+            Icon::TextBackground,
+            "Background",
+            "Background",
+            "Color behind the whole text block",
+            TEXT_BACKGROUND_PALETTE,
+            "No background",
+        ),
     };
     let current = fmt.and_then(|f| {
-        let color = if highlight { &f.highlight } else { &f.color };
+        let color = match part {
+            TextColor::Letters => &f.color,
+            TextColor::Highlight => &f.highlight,
+            TextColor::Background => &f.background,
+        };
         color.as_deref()
     });
     let tool = Tool::new(icon, name)
@@ -1512,42 +1553,62 @@ pub(super) fn text_color_menu(
     tool_menu(ui, tool, hint, |ui| {
         ui.set_min_width(172.0);
         menu_heading(ui, hint);
-        let choice = if highlight {
-            color_swatch_picker(
-                ui,
-                "text_highlight_grid",
-                TEXT_HIGHLIGHT_PALETTE,
-                "No highlight",
-                current,
-                "No highlight",
-                "Remove text highlight",
-            )
-        } else {
-            color_swatch_picker(
-                ui,
-                "text_color_grid",
-                TEXT_COLOR_PALETTE,
-                "Automatic",
-                current,
-                "Automatic",
-                "Automatic (default text color)",
-            )
-        };
+        let choice = color_swatch_picker(ui, name, palette, none, current, none, none);
         if let Some(choice) = choice {
-            out.text_actions.push(if highlight {
-                TextFormatAction::SetHighlight(choice)
-            } else {
-                TextFormatAction::SetColor(choice)
+            out.text_actions.push(match part {
+                TextColor::Letters => TextFormatAction::SetColor(choice),
+                TextColor::Highlight => TextFormatAction::SetHighlight(choice),
+                TextColor::Background => TextFormatAction::SetBackground(choice),
             });
             ui.close();
         }
     });
 }
 
-/// Bold, italic and the other toggles for single characters.
+/// Says what the controls of the Text tab change right now.
+fn text_target_note(ui: &mut egui::Ui, target: TextTarget) {
+    let (icon, caption, hint) = match target {
+        TextTarget::Editing => (
+            Icon::TextBox,
+            "Text at the\ncursor".to_owned(),
+            "Changes the marked text, or what you type next",
+        ),
+        TextTarget::Blocks(1) => (
+            Icon::SelectAll,
+            "Selected\nblock".to_owned(),
+            "Changes all text in the selected block",
+        ),
+        TextTarget::Blocks(count) => (
+            Icon::SelectAll,
+            format!("{count} selected\nblocks"),
+            "Changes all text in the selected blocks",
+        ),
+        TextTarget::HeaderFooter => (
+            Icon::Header,
+            "Header or\nfooter".to_owned(),
+            "Changes the header or footer text",
+        ),
+        TextTarget::NewBlocks => (
+            Icon::TextBlock,
+            "New text\nblocks".to_owned(),
+            "Nothing is selected: this sets how text blocks you add to this worksheet from now \
+             on look. Existing ones stay as they are.",
+        ),
+        TextTarget::Nothing => (
+            Icon::TextBox,
+            "No text\nselected".to_owned(),
+            "Click into text to format it, or on an empty spot to choose how new text looks",
+        ),
+    };
+    large_note(ui, icon, &caption, hint, target == TextTarget::NewBlocks);
+}
+
+/// Bold, italic and the other toggles for single characters. `scripts` tells
+/// whether raising and lowering text makes sense.
 pub(super) fn character_tools(
     ui: &mut egui::Ui,
     fmt: Option<&CurrentTextFormat>,
+    scripts: bool,
     out: &mut RibbonOutput,
 ) {
     let on = |test: fn(&CurrentTextFormat) -> bool| fmt.is_some_and(test);
@@ -1598,9 +1659,16 @@ pub(super) fn character_tools(
         let tool = Tool::new(icon, name)
             .icon_only()
             .selected(selected)
-            .enabled(fmt.is_some());
+            .enabled(fmt.is_some() && (scripts || !is_script(&action)));
         out.text_tool(ui, tool, hint, action);
     }
+}
+
+fn is_script(action: &TextFormatAction) -> bool {
+    matches!(
+        action,
+        TextFormatAction::ToggleSubscript | TextFormatAction::ToggleSuperscript
+    )
 }
 
 pub(super) fn alignment_tools(

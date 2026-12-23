@@ -5,8 +5,8 @@ use mathcrab_document::{HeaderFooterField, MAX_PAGE_NUMBER, MAX_TOTAL_PAGES_OFFS
 use super::chrome::{TOOL_HEIGHT, Tool, segmented, tool_check};
 use super::menus::NumberField;
 use super::ribbon::{
-    RibbonOutput, alignment_tools, character_tools, column, font_fields, group, text_color_menu,
-    two_rows,
+    RibbonOutput, TextColor, alignment_tools, character_tools, column, font_fields, group,
+    text_color_menu, two_rows,
 };
 use super::*;
 use crate::header_footer_editor::HeaderFooterItemEditor;
@@ -195,11 +195,11 @@ pub(super) fn header_footer_tab(
                     font_fields(ui, fmt, &mut |action| text.text_actions.push(action));
                 });
             } else {
-                character_tools(ui, fmt, &mut text);
+                character_tools(ui, fmt, true, &mut text);
                 alignment_tools(ui, fmt, view.can_align, false, &mut text);
             }
         });
-        text_color_menu(ui, fmt, false, &mut text);
+        text_color_menu(ui, fmt, TextColor::Letters, &mut text);
     });
     let formats = text.text_actions.into_iter();
     actions.extend(formats.map(HeaderFooterAction::Format));
