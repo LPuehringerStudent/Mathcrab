@@ -128,7 +128,9 @@ use crate::struct_editor::{
     EditCursor, MathEditAction, MathEditNode, MathEditOutcome, MathEditStmt, PathStep,
     ProgramStatementKind, SlotMap, StructEditor,
 };
-use crate::symbolic_bridge::{SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS};
+use crate::symbolic_bridge::{
+    SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS, is_known_symbolic_name, symbolic_keyword_suggestions,
+};
 use crate::system_fonts::{DEFAULT_TEXT_FAMILY, SYNTHETIC_BOLD_EM, system_fonts};
 use crate::text_layout::{TextGeometry, TextMeasurer};
 use crate::view_model::{DEFAULT_PAN, RegionChromeHit, ViewState, ViewportModel, WorksheetView};
@@ -950,10 +952,26 @@ struct Plot3DDrag {
     last_screen: Pos2,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct MarqueeDrag {
     start_doc: Point,
     current_doc: Point,
+    /// Selection before the drag, for `Esc`.
+    before: BTreeSet<u64>,
+    /// Blocks that stay selected because `Ctrl` or `Shift` was held.
+    kept: BTreeSet<u64>,
+}
+
+impl MarqueeDrag {
+    fn rect(&self) -> DocRect {
+        let (start, current) = (self.start_doc, self.current_doc);
+        DocRect::new(
+            start.x.min(current.x),
+            start.y.min(current.y),
+            (start.x - current.x).abs(),
+            (start.y - current.y).abs(),
+        )
+    }
 }
 
 /// One top-level region copied to the internal region clipboard.
@@ -3259,6 +3277,7 @@ impl MathcrabApp {
         {
             se.set_unit_slot(Some(unit));
         }
+        se.open_keyword_slot();
         se.show_hidden_parts();
         self.struct_editor = Some((region_id, se));
         self.struct_select_all = false;
@@ -7950,6 +7969,12 @@ impl MathcrabApp {
             return;
         }
         let events = ctx.input(|input| input.events.clone());
+        if self.marquee.is_some() {
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.cancel_marquee();
+            }
+            return;
+        }
         if self.region_drag.is_some() || self.resize_drag.is_some() {
             // A drag owns the keyboard: Esc puts the regions back.
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -9891,9 +9916,25 @@ impl MathcrabApp {
                 && self.placement.is_none()
                 && page_at_doc_point(&self.document.worksheet, press_doc).is_some()
             {
+                let before: BTreeSet<u64> = self.model.selection_ids().into_iter().collect();
+                let extend = ui.input(|input| {
+                    input.modifiers.command || input.modifiers.ctrl || input.modifiers.shift
+                });
+                // The block used before is no longer where the keyboard is.
+                ui.memory_mut(|memory| {
+                    if let Some(focused) = memory.focused() {
+                        memory.surrender_focus(focused);
+                    }
+                });
                 self.marquee = Some(MarqueeDrag {
                     start_doc: press_doc,
                     current_doc: press_doc,
+                    kept: if extend {
+                        before.clone()
+                    } else {
+                        BTreeSet::new()
+                    },
+                    before,
                 });
                 started = true;
             }
@@ -9936,71 +9977,20 @@ impl MathcrabApp {
         }
 
         // Continue an active rubber-band marquee selection drag.
-        if let Some(mut marquee) = self.marquee {
+        if self.marquee.is_some() {
             handled_region_drag = true;
-            if !primary_down {
-                let marquee = self.marquee.take().expect("checked marquee drag");
-                if let Some(page) = page_at_doc_point(&self.document.worksheet, marquee.start_doc) {
-                    let origin = self.sheet.page_origin(page);
-                    let start_local = Point {
-                        x: marquee.start_doc.x - origin.x,
-                        y: marquee.start_doc.y - origin.y,
-                    };
-                    let current_local = Point {
-                        x: marquee.current_doc.x - origin.x,
-                        y: marquee.current_doc.y - origin.y,
-                    };
-                    let local = DocRect::new(
-                        start_local.x.min(current_local.x),
-                        start_local.y.min(current_local.y),
-                        (start_local.x - current_local.x).abs(),
-                        (start_local.y - current_local.y).abs(),
-                    );
-                    let mut candidates = Vec::new();
-                    for region in &self.sheet.regions {
-                        if region.page == page {
-                            candidates.push((
-                                region.id,
-                                region.page,
-                                DocRect::new(
-                                    region.pos.x,
-                                    region.pos.y,
-                                    region.bounds.width,
-                                    region.bounds.height,
-                                ),
-                            ));
-                        }
-                    }
-                    for region in &self.sheet.document_regions {
-                        if region.page == page
-                            && !matches!(region.kind, DocumentRegionKind::Area { .. })
-                        {
-                            candidates.push((
-                                region.id,
-                                region.page,
-                                DocRect::new(
-                                    region.pos.x,
-                                    region.pos.y,
-                                    region.bounds.width,
-                                    region.bounds.height,
-                                ),
-                            ));
-                        }
-                    }
-                    let ids = document_regions::regions_in_marquee(candidates, page, local);
-                    self.model.set_selection_many(ids);
-                }
-            } else if response.dragged_by(egui::PointerButton::Primary)
-                && let Some(position) = response
-                    .interact_pointer_pos()
-                    .or_else(|| ui.input(|input| input.pointer.interact_pos()))
-            {
-                let canvas_point = Point {
+            let position = response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|input| input.pointer.interact_pos()));
+            if let (Some(marquee), Some(position)) = (&mut self.marquee, position) {
+                marquee.current_doc = self.model.view.screen_to_doc(Point {
                     x: position.x - canvas_min.x,
                     y: position.y - canvas_min.y,
-                };
-                marquee.current_doc = self.model.view.screen_to_doc(canvas_point);
-                self.marquee = Some(marquee);
+                });
+            }
+            self.select_in_marquee();
+            if !primary_down {
+                self.marquee = None;
             }
         }
 
@@ -10713,13 +10703,8 @@ impl MathcrabApp {
         }
         let pointer_down = ui.input(|input| input.pointer.primary_down());
         self.apply_control_changes(control_changes, pointer_down);
-        if let Some(marquee) = self.marquee {
-            let rect = DocRect::new(
-                marquee.start_doc.x.min(marquee.current_doc.x),
-                marquee.start_doc.y.min(marquee.current_doc.y),
-                (marquee.start_doc.x - marquee.current_doc.x).abs(),
-                (marquee.start_doc.y - marquee.current_doc.y).abs(),
-            );
+        if let Some(marquee) = &self.marquee {
+            let rect = marquee.rect();
             let screen = doc_rect_to_screen(&self.model.view, rect, canvas_min);
             painter.rect_filled(screen, 0.0, palette.selection_fill);
             painter.rect_stroke(
@@ -10820,7 +10805,7 @@ impl MathcrabApp {
                         StrokeKind::Inside,
                     );
                 }
-                if error_message.is_some() {
+                if error_message.is_some() && !self.is_unfinished(region.id) {
                     painter.rect_stroke(
                         screen,
                         2.0,
@@ -10828,8 +10813,14 @@ impl MathcrabApp {
                         StrokeKind::Inside,
                     );
                 }
-                // The selection outline already marks a selected region.
-                if region_has_focus && !editing_region && !selected {
+                // A selection or an insertion mark already shows where the
+                // keyboard is.
+                let marked = selected
+                    || editing_region
+                    || self.marquee.is_some()
+                    || self.insertion.is_some()
+                    || self.model.selected_region.is_some();
+                if region_has_focus && !marked {
                     painter.rect_stroke(
                         screen.expand(2.0),
                         4.0,
@@ -11414,11 +11405,8 @@ impl MathcrabApp {
         else {
             return;
         };
-        // An unfinished expression is not an error yet.
-        let unfinished = self.struct_editor.as_ref().is_some_and(|(id, se)| {
-            *id == region.id && self.editor.active_region() == Some(*id) && se.has_placeholders()
-        });
-        if unfinished {
+        // A strip that comes and goes while dragging only covers other blocks.
+        if self.marquee.is_some() || self.is_unfinished(region.id) {
             return;
         }
         let Some(message) = region_error_message(region) else {
@@ -11445,6 +11433,21 @@ impl MathcrabApp {
         );
         painter.rect_filled(strip, 2.0, palette.error_fill);
         painter.galley(strip.min + pad, galley, palette.error);
+    }
+
+    /// Whether a region is still being typed: it has empty boxes or the start
+    /// of a symbolic keyword. That is not an error yet.
+    fn is_unfinished(&self, region_id: u64) -> bool {
+        self.struct_editor.as_ref().is_some_and(|(id, editor)| {
+            let keyword_begun = || {
+                editor.symbolic_keyword_prefix().is_some_and(|name| {
+                    !is_known_symbolic_name(name) && !symbolic_keyword_suggestions(name).is_empty()
+                })
+            };
+            *id == region_id
+                && self.editor.active_region() == Some(region_id)
+                && (editor.has_placeholders() || keyword_begun())
+        })
     }
 
     fn inline_result_text(&self, region_id: u64, outcome: &crate::domain::EvalOutcome) -> String {
@@ -11646,6 +11649,14 @@ impl MathcrabApp {
                     let view = &self.model.view;
                     let rect = local_rect_to_screen(view, rect, content_origin, canvas_min);
                     keyword_list::set_keyword_slot_rect(painter.ctx(), rect);
+                }
+
+                if let (Some(se), Some(smap)) = (active_struct, slot_map)
+                    && let Some(marked) = se.marked_result_rect(smap)
+                {
+                    let view = &self.model.view;
+                    let rect = local_rect_to_screen(view, marked, content_origin, canvas_min);
+                    painter.rect_filled(rect, 3.0, palette.error.gamma_multiply(0.28));
                 }
 
                 // Paint ONE crisp structural caret (and IME preedit if any) directly on the 2D layout.

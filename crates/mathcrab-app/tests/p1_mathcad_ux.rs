@@ -472,6 +472,37 @@ fn plain_drag_marquee_selects_regions_and_space_or_middle_drag_pans() {
         modifiers: egui::Modifiers::NONE,
     });
     harness.step();
+    let selection =
+        |harness: &Harness<'_, MathcrabApp>| harness.state().view_model().selection_ids();
+    // The selection follows the rubber band both ways while it is dragged.
+    harness.hover_at(first_rect.max);
+    harness.step();
+    assert_eq!(selection(&harness), vec![first]);
+    harness.hover_at(end);
+    harness.step();
+    assert_eq!(selection(&harness), vec![first, second]);
+    harness.hover_at(start);
+    harness.step();
+    assert!(selection(&harness).is_empty());
+    harness.hover_at(end);
+    harness.step();
+    // Esc gives the selection up, and letting go afterwards changes nothing.
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    assert!(selection(&harness).is_empty());
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    harness.event(button(end, false));
+    harness.step();
+    assert!(selection(&harness).is_empty());
+    harness.hover_at(start);
+    harness.step();
+    harness.event(button(start, true));
+    harness.step();
     harness.hover_at(end);
     harness.step();
     harness.event(egui::Event::PointerButton {

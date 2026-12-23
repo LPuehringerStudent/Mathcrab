@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The caret can go behind the result of `→` with `Right`, `End` or a click.
+  `Backspace` there removes the arrow with its result, and so does `Delete` in
+  front of it; `=` works the same way. If keywords were typed, the first press
+  marks them red and the second removes them (#194).
+- Blocks are shown as selected while the selection rectangle is dragged over
+  them, not only after letting go. `Esc` gives the rectangle up and brings the
+  earlier selection back; `Ctrl` or `Shift` adds to it.
 - The shortcuts window (`F1`) is grouped, in two columns, and has a search field
   that finds names, keys and groups. It is made from the same table that runs
   the keys, and the hints and menus take their keys from it too (#187).
@@ -163,6 +170,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- A symbolic expression that is entered again always shows the empty keyword box
+  above its arrow, not only the first time (#194).
+- The beginning of a symbolic keyword is no longer reported as an error while it
+  is typed (#194).
+- Errors for files that cannot be opened or saved name the file only once.
 - The right-click menu shows the shortcuts of Math (`Ctrl+Shift+M`), Text box
   (`Ctrl+T`) and Table (`Ctrl+6`), and the tooltip of the new tab button names
   the right one, `Ctrl+Shift+N` (#196).

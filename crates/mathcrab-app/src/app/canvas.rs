@@ -104,6 +104,47 @@ pub(super) fn paint_region_chrome(
 }
 
 impl MathcrabApp {
+    /// Select every block the rubber band touches right now, so that it shows
+    /// what letting go would select.
+    pub(super) fn select_in_marquee(&mut self) {
+        let Some(marquee) = &self.marquee else {
+            return;
+        };
+        let Some(page) = page_at_doc_point(&self.document.worksheet, marquee.start_doc) else {
+            return;
+        };
+        let origin = self.sheet.page_origin(page);
+        let band = marquee.rect();
+        let local = DocRect::new(
+            band.x - origin.x,
+            band.y - origin.y,
+            band.width,
+            band.height,
+        );
+        let blocks = (self.sheet.regions.iter())
+            .map(|region| (region.id, region.page, region.pos, region.bounds));
+        let others = (self.sheet.document_regions.iter())
+            .filter(|region| !matches!(region.kind, DocumentRegionKind::Area { .. }))
+            .map(|region| (region.id, region.page, region.pos, region.bounds));
+        let candidates = blocks.chain(others).map(|(id, page, pos, bounds)| {
+            let rect = DocRect::new(pos.x, pos.y, bounds.width, bounds.height);
+            (id, page, rect)
+        });
+        let touched = document_regions::regions_in_marquee(candidates, page, local);
+        let kept = marquee.kept.iter().copied();
+        let selection: Vec<u64> = kept.chain(touched).collect();
+        self.model.set_selection_many(selection);
+    }
+
+    /// Give up a running rubber-band selection. Returns whether there was one.
+    pub(super) fn cancel_marquee(&mut self) -> bool {
+        let Some(marquee) = self.marquee.take() else {
+            return false;
+        };
+        self.model.set_selection_many(marquee.before);
+        true
+    }
+
     /// Painted box of a region in stacked worksheet points.
     fn region_painted_rect(&self, id: u64, shaper: &EguiShaper<'_>) -> Option<DocRect> {
         if let Some(region) = self.sheet.regions.iter().find(|region| region.id == id) {

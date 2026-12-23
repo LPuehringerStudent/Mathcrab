@@ -163,6 +163,9 @@ impl GroupedSlot {
 /// Default maximum number of undo snapshots retained by [`StructEditor`].
 pub const DEFAULT_MAX_HISTORY: usize = 200;
 
+/// Points between a result and the caret behind it.
+const RESULT_CARET_GAP: f32 = 1.5;
+
 /// Postfix or accent operator applied to a single operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PostfixKind {
@@ -2937,6 +2940,12 @@ pub struct EditCursor {
     /// Caret sits immediately after the structure at `path` (for example after a
     /// fraction, power, parenthesis group, or call) without selecting it.
     pub after_structure: bool,
+    /// Caret sits behind the result of `→`. `path` is then the last leaf in
+    /// front of the result, where the caret goes back to.
+    pub at_result: bool,
+    /// `→` or `=` and its result are marked red: pressing `Backspace` or
+    /// `Delete` once more removes them, anything else drops the mark.
+    pub result_marked: bool,
 }
 
 impl EditCursor {
@@ -2948,6 +2957,8 @@ impl EditCursor {
             selection_depth: 0,
             leaf_selected: false,
             after_structure: false,
+            at_result: false,
+            result_marked: false,
         }
     }
 
@@ -2959,6 +2970,8 @@ impl EditCursor {
             selection_depth: 0,
             leaf_selected: false,
             after_structure: true,
+            at_result: false,
+            result_marked: false,
         }
     }
 
@@ -3161,6 +3174,8 @@ pub struct SlotEntry {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlotMap {
     entries: Vec<SlotEntry>,
+    /// Box of the whole statement with its result.
+    extent: Rect,
 }
 
 impl SlotMap {
@@ -3517,6 +3532,8 @@ impl StructEditor {
                 after_structure: cursor.after_structure
                     && cursor.selection_depth == 0
                     && !cursor.leaf_selected,
+                at_result: cursor.at_result && self.has_symbolic_result(),
+                result_marked: false,
             };
         }
     }
@@ -3803,7 +3820,9 @@ impl StructEditor {
         );
         let mut entries = Vec::new();
         collect_slots(Point { x: 0.0, y: 0.0 }, &annotated, &mut entries);
-        (annotated.layout, SlotMap { entries })
+        let metrics = annotated.layout.metrics();
+        let extent = Rect::new(0.0, 0.0, metrics.width.0, metrics.height.0);
+        (annotated.layout, SlotMap { entries, extent })
     }
 
     /// Compute the vertical caret rectangle in layout-local document points for
@@ -3815,6 +3834,16 @@ impl StructEditor {
         caret_width: f32,
     ) -> Option<Rect> {
         let entry = slot_map.entry_for(&self.cursor.path)?;
+        if self.cursor.at_result {
+            let expr = NodePath::single(self.stmt.expression_step());
+            let line = slot_map.rect_for(&expr).unwrap_or(entry.rect);
+            return Some(Rect::new(
+                slot_map.extent.right() + RESULT_CARET_GAP,
+                line.y,
+                caret_width.max(0.5),
+                line.height.max(entry.font_size),
+            ));
+        }
         if self.cursor.after_structure {
             return Some(Rect::new(
                 entry.rect.right(),
@@ -3850,6 +3879,22 @@ impl StructEditor {
         ))
     }
 
+    /// Area of `→` or `=` with everything behind it, while it is marked to be
+    /// removed.
+    pub fn marked_result_rect(&self, slot_map: &SlotMap) -> Option<Rect> {
+        if !self.cursor.result_marked {
+            return None;
+        }
+        let from = if self.has_symbolic_result() {
+            NodePath::single(self.stmt.expression_step())
+        } else {
+            self.cursor.path.clone()
+        };
+        let left = slot_map.rect_for(&from)?.right();
+        let all = slot_map.extent;
+        Some(Rect::new(left, all.y, all.right() - left, all.height))
+    }
+
     /// Place the cursor at a clicked point in layout-local document points.
     ///
     /// Returns `true` if a slot was found and the cursor was updated.
@@ -3862,6 +3907,14 @@ impl StructEditor {
         let Some(entry) = slot_map.hit_test(point) else {
             return false;
         };
+        if self.has_symbolic_result() && !entry.rect.contains(point) {
+            // Right of the arrow is the result, which has no slots.
+            let front = slot_map.entries.iter().map(|entry| entry.rect.right());
+            if point.x > front.fold(0.0, f32::max) + entry.font_size * 0.3 {
+                self.place_caret_behind_result();
+                return true;
+            }
+        }
         let target_path = if entry.is_leaf {
             entry.path.clone()
         } else {
@@ -4041,7 +4094,51 @@ impl StructEditor {
         ) {
             self.symbolic_keyword_menu_open = false;
         }
+        let marked = std::mem::take(&mut self.cursor.result_marked);
+        if self.cursor.at_result {
+            match action {
+                MathEditAction::Backspace => return self.delete_result(marked),
+                // Nothing is to the right, and nothing can be typed into a
+                // result.
+                MathEditAction::Delete
+                | MathEditAction::MoveRight
+                | MathEditAction::MoveTermRight
+                | MathEditAction::MoveToEnd => {
+                    return if marked {
+                        MathEditOutcome::Changed
+                    } else {
+                        MathEditOutcome::NoOp
+                    };
+                }
+                MathEditAction::InsertChar(ch) if ch != '=' => return MathEditOutcome::NoOp,
+                MathEditAction::MoveLeft => {
+                    self.cursor.at_result = false;
+                    return MathEditOutcome::Changed;
+                }
+                _ => self.cursor.at_result = false,
+            }
+        }
         match action {
+            MathEditAction::Delete if self.caret_before_result() => self.delete_result(marked),
+            MathEditAction::MoveToEnd if self.has_symbolic_result() => {
+                self.place_caret_behind_result();
+                MathEditOutcome::Changed
+            }
+            MathEditAction::MoveRight | MathEditAction::MoveTermRight
+                if self.has_symbolic_result() =>
+            {
+                let selected = self.cursor.has_selection();
+                let outcome = if action == MathEditAction::MoveRight {
+                    self.move_right()
+                } else {
+                    self.move_term_right()
+                };
+                if outcome == MathEditOutcome::NoOp && !selected {
+                    self.cursor.at_result = true;
+                    return MathEditOutcome::Changed;
+                }
+                outcome
+            }
             MathEditAction::Commit => {
                 if self.cursor_in_program() {
                     self.program_commit()
@@ -4229,6 +4326,8 @@ impl StructEditor {
             selection_depth,
             leaf_selected: selection_depth == 0,
             after_structure: false,
+            at_result: false,
+            result_marked: false,
         };
     }
 
@@ -5372,7 +5471,7 @@ impl StructEditor {
     /// Prefix currently being typed in the active symbolic keyword slot, if
     /// the cursor sits on the keyword stack (empty for a placeholder slot).
     pub fn symbolic_keyword_prefix(&self) -> Option<&str> {
-        if self.cursor.selection_depth > 0 {
+        if self.cursor.selection_depth > 0 || self.cursor.at_result {
             return None;
         }
         let PathStep::StmtSymbolicKeyword(index) = self.cursor.path.0.first()? else {
@@ -8038,6 +8137,7 @@ impl StructEditor {
                     *unit_slot = None;
                 }
                 self.focus_symbolic_keyword_end(last);
+                self.cursor.at_result = !forward;
                 MathEditOutcome::Changed
             }
             PathStep::StmtSymbolicExpr | PathStep::StmtBare => {
@@ -8117,6 +8217,101 @@ impl StructEditor {
             _ => self.stmt.expression_step(),
         };
         self.place_caret(&NodePath::single(step), CaretAt::End);
+    }
+
+    /// Whether the statement ends with the result of `→`.
+    fn has_symbolic_result(&self) -> bool {
+        self.stmt.is_symbolic() && self.stmt.slot(&PathStep::StmtEvalUnit).is_none()
+    }
+
+    /// Put the caret behind the result of `→`.
+    fn place_caret_behind_result(&mut self) {
+        let last = self
+            .stmt
+            .symbolic_keywords()
+            .and_then(|keywords| keywords.len().checked_sub(1));
+        self.focus_symbolic_keyword_end(last);
+        self.cursor.selection_depth = 0;
+        self.cursor.leaf_selected = false;
+        self.cursor.at_result = true;
+    }
+
+    /// Whether `→` or `=` is what comes right behind the caret.
+    fn caret_before_result(&self) -> bool {
+        if self.cursor.has_selection() || self.cursor.at_result {
+            return false;
+        }
+        let path = &self.cursor.path;
+        let next = match self.node_at(path) {
+            Some(MathEditNode::Placeholder) | None => return false,
+            _ if self.cursor.after_structure => self.next_leaf_after_subtree(path),
+            Some(node) if self.cursor.caret < node.leaf_char_len() => return false,
+            _ => {
+                let leaves = self.leaf_paths();
+                let here = leaves.iter().position(|leaf| leaf == path);
+                here.and_then(|index| leaves.get(index + 1).cloned())
+            }
+        };
+        next.is_some_and(|next| {
+            matches!(
+                next.0.first(),
+                Some(PathStep::StmtSymbolicKeyword(0) | PathStep::StmtEvalUnit)
+            )
+        })
+    }
+
+    /// Remove `→` or `=` next to the caret with its result. What was typed
+    /// behind the operator is lost with it, so it is only `marked` first.
+    fn delete_result(&mut self, marked: bool) -> MathEditOutcome {
+        let blank = |node: &MathEditNode| matches!(node, MathEditNode::Placeholder);
+        let unit = self.stmt.slot(&PathStep::StmtEvalUnit);
+        // Behind `… → keyword` the next operator is the `=`, if there is one.
+        let numeric = unit.is_some() && (!self.stmt.is_symbolic() || !self.cursor_in_chain_base());
+        let typed = if numeric {
+            unit.is_some_and(|unit| !blank(unit))
+        } else {
+            self.stmt.symbolic_keywords().is_some_and(|keywords| {
+                (keywords.iter())
+                    .any(|keyword| !blank(&keyword.name) || !keyword.args.iter().all(blank))
+            })
+        };
+        if typed && !marked {
+            self.cursor.result_marked = true;
+            return MathEditOutcome::Changed;
+        }
+        if !numeric {
+            return self.remove_symbolic_eval();
+        }
+        self.push_undo();
+        match &mut self.stmt {
+            MathEditStmt::SymbolicChain {
+                numeric, unit_slot, ..
+            } => {
+                *numeric = false;
+                *unit_slot = None;
+            }
+            stmt => {
+                if let MathEditStmt::Evaluate { expr, .. } = stmt {
+                    *stmt = MathEditStmt::Bare(expr.clone());
+                    let expression = NodePath::single(PathStep::StmtBare);
+                    self.place_caret(&expression, CaretAt::End);
+                }
+            }
+        }
+        MathEditOutcome::Changed
+    }
+
+    /// Give `→` without a keyword its empty field back. It is not part of the
+    /// worksheet, so it is missing when the math is opened again.
+    pub fn open_keyword_slot(&mut self) {
+        if let Some(keywords) = self.stmt.symbolic_keywords_mut()
+            && keywords.is_empty()
+        {
+            keywords.push(SymbolicKeywordEdit {
+                name: MathEditNode::Placeholder,
+                args: Vec::new(),
+            });
+        }
     }
 
     /// Drop the arrow with its keywords, keeping what is left of it. A chained
@@ -13460,6 +13655,127 @@ mod tests {
         ed.apply(MathEditAction::AddSymbolicKeyword("expand"));
         assert_eq!(ed.to_canonical_source(), "(x + 1)^3 → expand");
         assert_eq!(ed.symbolic_keyword_prefix(), Some("expand"));
+    }
+
+    /// `x+1` with `typed` behind it.
+    fn with_result(typed: &str) -> StructEditor {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "x+1");
+        ed.apply(MathEditAction::InsertSymbolicEval);
+        type_chars(&mut ed, typed);
+        ed
+    }
+
+    #[test]
+    fn caret_goes_behind_a_symbolic_result_and_back() {
+        for forward in [MathEditAction::MoveToEnd, MathEditAction::MoveRight] {
+            let mut ed = with_result("");
+            assert_eq!(ed.symbolic_keyword_prefix(), Some(""));
+            assert_eq!(ed.apply(forward), MathEditOutcome::Changed);
+            assert!(ed.cursor().at_result);
+            assert_eq!(ed.symbolic_keyword_prefix(), None);
+            assert_eq!(ed.apply(forward), MathEditOutcome::NoOp);
+            // Nothing can be typed into the result.
+            type_chars(&mut ed, "y");
+            assert_eq!(
+                ed.to_canonical_source(),
+                with_result("").to_canonical_source()
+            );
+            ed.apply(MathEditAction::MoveLeft);
+            assert_eq!(ed.symbolic_keyword_prefix(), Some(""));
+        }
+        let shaper = DeterministicShaper::default();
+        let mut ed = with_result("");
+        ed.apply(MathEditAction::MoveToEnd);
+        let (layout, slots) =
+            ed.to_layout_box_with_eval(&LayoutStyle::default(), &shaper, Some("x + 1"));
+        let caret = ed.caret_rect(&slots, &shaper, 1.0).expect("caret");
+        assert!((caret.x - layout.width().0 - RESULT_CARET_GAP).abs() < 0.01);
+    }
+
+    #[test]
+    fn one_backspace_removes_an_arrow_without_keywords() {
+        let mut ed = with_result("");
+        ed.apply(MathEditAction::MoveToEnd);
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.to_canonical_source(), "x + 1");
+        type_chars(&mut ed, "2");
+        assert_eq!(ed.to_canonical_source(), "x + 12", "caret is at the end");
+        ed.apply(MathEditAction::Undo);
+        ed.apply(MathEditAction::Undo);
+        assert!(ed.stmt().is_symbolic());
+    }
+
+    #[test]
+    fn typed_keywords_are_marked_before_they_are_removed() {
+        let mut ed = with_result("expand");
+        let source = ed.to_canonical_source();
+        ed.apply(MathEditAction::MoveToEnd);
+        ed.apply(MathEditAction::Backspace);
+        assert!(ed.cursor().result_marked);
+        assert_eq!(ed.to_canonical_source(), source);
+        // Moving the caret drops the mark.
+        ed.apply(MathEditAction::MoveLeft);
+        assert!(!ed.cursor().result_marked);
+        ed.apply(MathEditAction::MoveToEnd);
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.to_canonical_source(), source);
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.to_canonical_source(), "x + 1");
+    }
+
+    #[test]
+    fn delete_in_front_of_an_operator_removes_it_the_same_way() {
+        let to_front = |ed: &mut StructEditor| {
+            ed.apply(MathEditAction::MoveToStart);
+            for _ in 0.."x+1".len() {
+                ed.apply(MathEditAction::MoveRight);
+            }
+        };
+        let mut ed = with_result("");
+        to_front(&mut ed);
+        ed.apply(MathEditAction::Delete);
+        assert_eq!(ed.to_canonical_source(), "x + 1");
+
+        let mut ed = with_result("expand");
+        to_front(&mut ed);
+        ed.apply(MathEditAction::Delete);
+        assert!(ed.cursor().result_marked);
+        ed.apply(MathEditAction::Delete);
+        assert_eq!(ed.to_canonical_source(), "x + 1");
+
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "x+1=mm");
+        let source = ed.to_canonical_source();
+        to_front(&mut ed);
+        ed.apply(MathEditAction::Delete);
+        assert_eq!(ed.to_canonical_source(), source);
+        assert!(ed.cursor().result_marked);
+        ed.apply(MathEditAction::Delete);
+        assert_eq!(ed.to_canonical_source(), "x + 1");
+    }
+
+    #[test]
+    fn backspace_behind_a_numeric_result_removes_the_equals_sign() {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "x+1=");
+        ed.apply(MathEditAction::MoveToStart);
+        ed.apply(MathEditAction::MoveToEnd);
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.to_canonical_source(), "x + 1");
+        type_chars(&mut ed, "2");
+        assert_eq!(ed.to_canonical_source(), "x + 12");
+    }
+
+    #[test]
+    fn chained_operators_go_one_by_one() {
+        let mut ed = with_result("");
+        ed.apply(MathEditAction::MoveToEnd);
+        type_chars(&mut ed, "=");
+        ed.apply(MathEditAction::Backspace);
+        assert!(ed.cursor().at_result, "behind the symbolic result");
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.to_canonical_source(), "x + 1");
     }
 
     #[test]
