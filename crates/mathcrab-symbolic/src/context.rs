@@ -366,7 +366,7 @@ impl SymbolicContext {
         cancel: &dyn CancelFlag,
     ) -> Result<SymbolicExpr, SymbolicError> {
         let canonical = self.canonicalize(expr, cancel)?;
-        keywords::substitute_expression(&canonical, replacements, &self.limits, cancel)
+        keywords::substitute_expression(canonical, replacements, &self.limits, cancel)
     }
 
     /// Partial fraction decomposition over the rationals.
@@ -412,7 +412,7 @@ impl SymbolicContext {
     ) -> Result<ExplicitResult, SymbolicError> {
         let canonical = self.canonicalize(expr, cancel)?;
         keywords::explicit_expression(
-            &canonical,
+            canonical,
             variables,
             &self.definitions,
             &self.limits,
@@ -434,7 +434,7 @@ impl SymbolicContext {
             normalized_definitions.insert(symbol.clone(), self.canonicalize(definition, cancel)?);
         }
         keywords::explicit_expression(
-            &canonical,
+            canonical,
             variables,
             &normalized_definitions,
             &self.limits,

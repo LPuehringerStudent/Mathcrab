@@ -452,6 +452,34 @@ fn normalize_inner(
     }
 }
 
+/// Restore the canonical form of `expr` after canonical children replaced some
+/// of its own. Limits on the whole tree are left to the caller.
+pub(crate) fn normalize_root(
+    expr: &mut SymbolicExpr,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+    depth: usize,
+) -> Result<(), SymbolicError> {
+    let owned = std::mem::replace(expr, SymbolicExpr::Constant(Constant::Pi));
+    *expr = match owned {
+        SymbolicExpr::Add(children) => normalize_add(children, budget, cancel, depth)?,
+        SymbolicExpr::Mul(children) => normalize_mul(children, budget, cancel, depth)?,
+        SymbolicExpr::Pow { base, exponent } => {
+            normalize_pow(*base, *exponent, budget, cancel, depth)?
+        }
+        SymbolicExpr::Call { function, args } => {
+            validate_call(&function, &args)?;
+            normalize_call(&function, args, budget, cancel, depth)?
+        }
+        SymbolicExpr::Quantity {
+            magnitude,
+            dimension,
+        } => normalize_quantity(*magnitude, dimension, budget, cancel, depth)?,
+        leaf => leaf,
+    };
+    Ok(())
+}
+
 /// Canonicalize every child in place.
 fn normalize_children(
     mut children: Vec<SymbolicExpr>,
