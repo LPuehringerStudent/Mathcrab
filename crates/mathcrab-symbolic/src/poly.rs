@@ -639,8 +639,11 @@ impl Poly {
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
-        if exponent == 0 {
-            return Ok(Self::one());
+        match exponent {
+            0 => return Ok(Self::one()),
+            1 => return Ok(self.clone()),
+            _ if self.is_one() => return Ok(Self::one()),
+            _ => {}
         }
         let mut result = Self::one();
         let mut base = self.clone();
@@ -1638,11 +1641,15 @@ fn is_square_free_modulo_prime(coefficients: &[ExactRational]) -> bool {
         .collect();
     trim(&mut b);
     while b.len() > 1 {
-        let reciprocal = inverse(b[b.len() - 1]);
+        // Scaling the dividend by the leading coefficient saves an inversion.
+        let leading = b[b.len() - 1];
         while a.len() >= b.len() {
             let shift = a.len() - b.len();
             let Some(top) = a.pop() else { return false };
-            let factor = PRIME - top * reciprocal % PRIME;
+            for value in &mut a {
+                *value = *value * leading % PRIME;
+            }
+            let factor = PRIME - top;
             for (target, value) in a[shift..].iter_mut().zip(&b) {
                 *target = (*target + factor * value) % PRIME;
             }
@@ -2027,6 +2034,10 @@ pub(crate) fn factor_univariate_dense(
     if coeffs.is_empty() {
         return Ok((ExactRational::zero(), Vec::new()));
     }
+    if let [constant, leading] = coeffs[..] {
+        let monic = vec![constant.div(leading, budget)?, ExactRational::one()];
+        return Ok((leading, vec![(monic, 1)]));
+    }
     let (mut content, primitive) = primitive_integer_form(&coeffs, budget)?;
     if primitive.len() <= 1 {
         return Ok((content, Vec::new()));
@@ -2345,15 +2356,18 @@ impl RationalFunction {
                 Ok(Some(accumulator))
             }
             SymbolicExpr::Mul(factors) => {
-                let mut accumulator = Self::constant(ExactRational::one());
+                let mut accumulator: Option<Self> = None;
                 for factor in factors {
                     checkpoint(cancel)?;
                     let Some(factor_rf) = Self::from_expr(factor, budget, cancel)? else {
                         return Ok(None);
                     };
-                    accumulator = accumulator.mul(&factor_rf, budget, cancel)?;
+                    accumulator = Some(match accumulator {
+                        Some(product) => product.mul(&factor_rf, budget, cancel)?,
+                        None => factor_rf,
+                    });
                 }
-                Ok(Some(accumulator))
+                Ok(accumulator.or_else(|| Some(Self::constant(ExactRational::one()))))
             }
             SymbolicExpr::Pow { base, exponent } => {
                 let SymbolicExpr::Exact(exponent_value) = exponent.as_ref() else {
@@ -2375,6 +2389,10 @@ impl RationalFunction {
                 let Some(base_rf) = Self::from_expr(base, budget, cancel)? else {
                     return Ok(None);
                 };
+                if exponent_i32 == -1 && !base_rf.numerator.is_zero() {
+                    let (numerator, denominator) = (base_rf.denominator, base_rf.numerator);
+                    return Self::from_parts_unreduced(numerator, denominator, budget).map(Some);
+                }
                 Ok(Some(base_rf.pow(exponent_i32, budget, cancel)?))
             }
             SymbolicExpr::Approx(_)
