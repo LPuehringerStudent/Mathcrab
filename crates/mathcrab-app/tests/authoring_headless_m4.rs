@@ -431,7 +431,7 @@ fn dragging_region_and_resize_handle_move_resize_with_undo_redo() {
     assert!(saved.region_size(0).is_some());
     assert_eq!(
         saved.region(0).unwrap().kind,
-        RegionKind::Text(String::new())
+        RegionKind::Text("note".into())
     );
 
     let _ = fs::remove_dir_all(&dir);
