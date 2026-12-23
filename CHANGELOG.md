@@ -7,14 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-23
+## [0.1.0-alpha] - 2026-12-23
 
-First full 1.0 release of Mathcrab (`mathcrab-app` desktop worksheet app and
-`mathcrab` CLI) for Linux, Windows and macOS — delivering live 2D structural
-math editing, dimensional analysis with physical units, symbolic algebra,
-numerical calculus and ODE/optimization solvers, XY/polar/contour/3D plotting,
-rich text with inline math, direct `.mcdx` import, PDF/HTML/RTF export, real
-system font discovery, and major evaluation and UI performance improvements.
+First alpha release (`0.1.0-alpha`) of Mathcrab (`mathcrab-app` desktop
+worksheet app and `mathcrab` CLI) for Linux, Windows and macOS — delivering
+live 2D structural math editing, dimensional analysis with physical units,
+symbolic algebra and calculus (including derivatives, integrals, limits,
+series, exact quartic and higher-degree solving, assumptions, and Laplace/
+Fourier/Z transforms with step and impulse functions), numerical calculus and
+ODE/optimization solvers, XY/polar/contour/3D plotting, rich text with inline
+math, direct `.mcdx` import, PDF/HTML/RTF export, real system font discovery,
+and major evaluation and UI performance improvements. This is early alpha
+software: verify results before relying on them for real engineering work.
 
 ### Performance
 - Typesetting, contour and 3D surface plotting, HTML export, and `.mcrab`
@@ -504,6 +508,6 @@ results before relying on them for real engineering work.
 - Release binaries are unsigned and have no installers. See
   [`docs/release.md`](docs/release.md#limitations).
 
-[Unreleased]: https://github.com/LPuehringerStudent/Mathcrab/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/LPuehringerStudent/Mathcrab/releases/tag/v1.0.0
+[Unreleased]: https://github.com/LPuehringerStudent/Mathcrab/compare/v0.1.0-alpha...HEAD
+[0.1.0-alpha]: https://github.com/LPuehringerStudent/Mathcrab/releases/tag/v0.1.0-alpha
 [0.1.0]: https://github.com/LPuehringerStudent/Mathcrab/releases/tag/v0.1.0
