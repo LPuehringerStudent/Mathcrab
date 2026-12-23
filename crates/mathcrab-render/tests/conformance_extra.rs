@@ -197,7 +197,7 @@ fn assert_invariants(node: &LayoutBox) {
 
 fn collect_texts(node: &LayoutBox, out: &mut Vec<String>) {
     match node {
-        LayoutBox::Text(text) => out.push(text.text.clone()),
+        LayoutBox::Text(text) => out.push(text.text.to_string()),
         LayoutBox::Row(row) => {
             for child in &row.children {
                 collect_texts(child, out);
@@ -267,7 +267,7 @@ fn is_paren_row(node: &LayoutBox) -> bool {
 fn make_box(width: f32, height: f32, baseline: f32) -> LayoutBox {
     LayoutBox::Text(Text {
         metrics: Metrics::new(Width(width), Height(height), Baseline(baseline)),
-        text: "box".to_string(),
+        text: "box".into(),
         font_size: height.max(0.0),
         style: TextStyle::NORMAL,
         muted: false,
@@ -774,7 +774,7 @@ fn italic_identifiers_affects_only_ident_nodes() {
 
     fn collect_styled(node: &LayoutBox, out: &mut Vec<(String, TextStyle)>) {
         match node {
-            LayoutBox::Text(t) => out.push((t.text.clone(), t.style)),
+            LayoutBox::Text(t) => out.push((t.text.to_string(), t.style)),
             LayoutBox::Row(r) => {
                 for c in &r.children {
                     collect_styled(c, out);
