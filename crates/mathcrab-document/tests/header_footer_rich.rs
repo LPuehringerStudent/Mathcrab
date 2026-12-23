@@ -189,3 +189,52 @@ fn formatted_header_footer_html_and_rtf_honor_alignment_styles_and_slots() {
     assert!(rtf.contains("{\\headerf "), "{rtf}");
     assert!(rtf.contains("{\\header "), "{rtf}");
 }
+
+#[test]
+fn different_alignments_share_one_row_in_html_and_rtf() {
+    let zone = |alignment, text: &str| {
+        HeaderFooterItem::RichText(HeaderFooterRichText::new(
+            alignment,
+            vec![styled_text(text, TextRunStyle::default())],
+        ))
+    };
+    let mut ws = Worksheet::new("Zones");
+    ws.header_footer = HeaderFooterSet {
+        // An unformatted title shares the row with a formatted page number.
+        header: vec![
+            HeaderFooterItem::Text("Title".into()),
+            zone(TextAlignment::Right, "Page 1"),
+        ],
+        footer: vec![
+            zone(TextAlignment::Left, "L"),
+            zone(TextAlignment::Center, "C"),
+            zone(TextAlignment::Right, "R"),
+            zone(TextAlignment::Right, "next"),
+            zone(TextAlignment::Left, &"long ".repeat(60)),
+        ],
+        ..HeaderFooterSet::default()
+    };
+    let context = ExportContext::for_worksheet(&ws);
+    let html = worksheet_to_html_with_context(&ws, &context);
+    assert!(
+        html.contains(
+            "<div class=\"hf-row\"><div class=\"hf-paragraph hf-left\" style=\"text-align:left\">Title</div><div class=\"hf-paragraph hf-right\" style=\"text-align:right\">Page 1</div></div>"
+        ),
+        "{html}"
+    );
+    assert_eq!(html.matches("<div class=\"hf-row").count(), 2, "{html}");
+    assert_eq!(html.matches("hf-row hf-row-centered\">").count(), 1);
+    assert!(html.contains("<div class=\"hf-paragraph\" style=\"text-align:right\">next</div>"));
+
+    // 612 pt page with 72 pt margins: tab stops at 234 pt and 468 pt.
+    let rtf = worksheet_to_rtf_with_context(&ws, &context);
+    assert!(
+        rtf.contains("\\ql\\tqr\\tx9360 Title\\tab Page 1\\par "),
+        "{rtf}"
+    );
+    assert!(
+        rtf.contains("\\ql\\tqc\\tx4680\\tqr\\tx9360 L\\tab C\\tab R\\par "),
+        "{rtf}"
+    );
+    assert!(rtf.contains("\\qr next\\par "), "{rtf}");
+}

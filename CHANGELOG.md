@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The header/footer editor has separate first-page slots, page numbering
+  options, reordering, alignment, fonts, colors, inline fields and math, images
+  and a live preview (#173).
+- Left-, center- and right-aligned header/footer items share one line when they
+  fit, on the canvas and in PDF, HTML and RTF exports (#173).
+
+### Fixed
+- Header and footer images in PDF exports sit inside their band instead of being
+  shifted up and clipped (#173).
+- Header and footer images are loaded once instead of being read again for every
+  frame, and resizing one no longer keeps the old textures in memory (#173).
+- In the header/footer editor, font names may contain spaces, Done stays in the
+  dialog while a math item is invalid, viewing a first-page slot no longer turns
+  on "Different first page", and Esc or a click outside asks before discarding
+  changes (#173).
+
 ## [0.1.0-alpha] - 2026-12-23
 
 First alpha release (`0.1.0-alpha`) of Mathcrab (`mathcrab-app` desktop

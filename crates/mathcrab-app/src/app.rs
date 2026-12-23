@@ -138,8 +138,8 @@ use crate::functions_browser::{self, FunctionBrowser, FunctionBrowserGroup};
 use crate::icons::Icon;
 use crate::layout_map::MathGeometry;
 use crate::page_presentation::{
-    self, HEADER_FOOTER_FONT_SIZE_PT, HeaderFooterBand, HeaderFooterContext, HeaderFooterEditor,
-    ResolvedHeaderFooterParagraph, ResolvedHeaderFooterRun,
+    self, HEADER_FOOTER_FONT_SIZE_PT, HeaderFooterBand, HeaderFooterCellContent,
+    HeaderFooterContext, HeaderFooterEditor, ResolvedHeaderFooterParagraph,
 };
 use crate::page_setup::{MAX_MARGIN_PT, Margins, PageOrientation, PageSetup, PageSize};
 use crate::plot_ui::{
@@ -193,6 +193,7 @@ use crate::worksheet_authoring::{
 use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 
 mod chrome;
+mod header_footer_images;
 mod ribbon;
 
 use chrome::{DocumentTab, MenuRow, TabStripAction, Tool};
@@ -984,6 +985,29 @@ fn header_footer_item_kind_label(item: &HeaderFooterItem) -> &'static str {
     }
 }
 
+fn show_header_footer_inline_buttons(
+    ui: &mut egui::Ui,
+    index: usize,
+    actions: &mut Vec<HeaderFooterEditorAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.menu_button("Insert inline field", |ui| {
+            for field in page_presentation::HEADER_FOOTER_FIELDS {
+                if ui
+                    .button(page_presentation::header_footer_field_label(field))
+                    .clicked()
+                {
+                    actions.push(HeaderFooterEditorAction::InsertInlineField(index, field));
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("Insert inline math").clicked() {
+            actions.push(HeaderFooterEditorAction::InsertInlineMath(index));
+        }
+    });
+}
+
 fn show_header_footer_format_controls(
     ui: &mut egui::Ui,
     index: usize,
@@ -1054,15 +1078,9 @@ fn show_header_footer_format_controls(
             .on_hover_text("Font family name (empty inherits the default sans face)")
             .accessible_name("Font family");
         if family_response.changed() {
-            let clean: String = family
-                .trim()
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(mathcrab_document::MAX_FONT_FAMILY_BYTES)
-                .collect();
             actions.push(HeaderFooterEditorAction::SetFontFamily(
                 index,
-                (!clean.is_empty()).then_some(clean),
+                page_presentation::font_family_input(&family),
             ));
         }
         ui.menu_button("Color", |ui| {
@@ -3926,6 +3944,7 @@ impl MathcrabApp {
             HeaderFooterEditor::begin(&self.document.worksheet.header_footer, band, first_page);
         self.header_footer_editor = Some(editor);
         self.header_footer_before = Some(before);
+        self.art.header_footer_images.forget_files();
         true
     }
 
@@ -3975,7 +3994,16 @@ impl MathcrabApp {
     }
 
     /// Commit the active header/footer draft as one structural undo step.
+    ///
+    /// The editor stays open, unchanged, while a math item does not parse.
     pub fn commit_header_footer_edit(&mut self) -> bool {
+        let Some(editor) = &mut self.header_footer_editor else {
+            return false;
+        };
+        if editor.first_math_error().is_some() {
+            return false;
+        }
+        editor.sync_first_page_flag();
         let Some(editor) = self.header_footer_editor.take() else {
             return false;
         };
@@ -7694,15 +7722,9 @@ impl MathcrabApp {
             }
             RibbonAction::EditFirstPageHeader => {
                 self.begin_header_footer_edit_for_slot(HeaderFooterBand::Header, true);
-                if let Some(editor) = &mut self.header_footer_editor {
-                    editor.working.different_first_page = true;
-                }
             }
             RibbonAction::EditFirstPageFooter => {
                 self.begin_header_footer_edit_for_slot(HeaderFooterBand::Footer, true);
-                if let Some(editor) = &mut self.header_footer_editor {
-                    editor.working.different_first_page = true;
-                }
             }
             RibbonAction::InsertCollapsibleArea => {
                 self.insert_collapsible_area();
@@ -8364,7 +8386,10 @@ impl MathcrabApp {
 
     fn process_global_events(&mut self, ctx: &egui::Context) {
         if self.any_dialog_open() {
-            let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            // The header/footer editor handles Esc itself, because it asks
+            // before discarding changes.
+            let escape = self.header_footer_editor.is_none()
+                && ctx.input(|input| input.key_pressed(egui::Key::Escape));
             if escape {
                 ctx.input_mut(|input| {
                     input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
@@ -9771,6 +9796,21 @@ impl MathcrabApp {
         };
         let mut commit = false;
         let mut cancel = false;
+        let page = self
+            .document
+            .worksheet
+            .pages
+            .first()
+            .copied()
+            .unwrap_or_default();
+        let margins = self
+            .effective_margins()
+            .sanitized_for(page.width, page.height);
+        let images = &self.art.header_footer_images;
+        // Leave room for the fixed rows so Done and Cancel stay on screen.
+        let screen_height = ctx.content_rect().height();
+        let preview_height = (screen_height * 0.15).clamp(48.0, 120.0);
+        let items_height = (screen_height - preview_height - 400.0).clamp(72.0, 300.0);
         let file_name = page_presentation::file_name_display(
             self.document.path.as_deref(),
             &self.document.worksheet.title,
@@ -9800,21 +9840,20 @@ impl MathcrabApp {
                     ];
                     let mut selected_slot = None;
                     for (band, first_page, label) in choices {
+                        let selected = editor.band == band && editor.first_page == first_page;
                         if ui
-                            .selectable_label(
-                                editor.band == band && editor.first_page == first_page,
-                                label,
+                            .add_enabled(
+                                selected || editor.math_errors.is_empty(),
+                                egui::Button::selectable(selected, label),
                             )
+                            .on_disabled_hover_text("Fix the invalid math in this slot first")
                             .clicked()
                         {
                             selected_slot = Some((band, first_page));
                         }
                     }
-                    if let Some((band, first_page)) = selected_slot
-                        && editor.switch_slot(band, first_page)
-                        && first_page
-                    {
-                        editor.working.different_first_page = true;
+                    if let Some((band, first_page)) = selected_slot {
+                        editor.switch_slot(band, first_page);
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -9857,13 +9896,15 @@ impl MathcrabApp {
                         editor.set_total_pages_offset(offset);
                     }
                 });
-                ui.label(
-                    "Dynamic fields expand inline on each page: PageNumber, TotalPages, FileName, FilePath, SavedDate.",
-                );
+                ui.label(if editor.first_page && !editor.working.different_first_page {
+                    "Shown on page 1 while \"Different first page\" is on. Adding content here turns it on."
+                } else {
+                    "Dynamic fields expand inline on each page: PageNumber, TotalPages, FileName, FilePath, SavedDate."
+                });
                 ui.separator();
                 let preview_context = HeaderFooterContext::new(
                     &editor.working,
-                    if editor.first_page { 0 } else { 1 },
+                    usize::from(!editor.first_page && total_pages > 1),
                     total_pages,
                     file_name.clone(),
                     file_path.clone(),
@@ -9883,66 +9924,19 @@ impl MathcrabApp {
                                 .italics(),
                         );
                     } else {
-                        for paragraph in &preview_items {
-                            let align = match paragraph.alignment {
-                                TextAlignment::Center => egui::Align::Center,
-                                TextAlignment::Right => egui::Align::Max,
-                                TextAlignment::Left | TextAlignment::Justify => egui::Align::Min,
-                            };
-                            ui.with_layout(
-                                egui::Layout::top_down(align).with_cross_justify(false),
-                                |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for run in &paragraph.runs {
-                                            let fallback;
-                                            let (text, style) = match run {
-                                                ResolvedHeaderFooterRun::Text { text, style }
-                                                | ResolvedHeaderFooterRun::Field {
-                                                    value: text,
-                                                    style,
-                                                    ..
-                                                }
-                                                | ResolvedHeaderFooterRun::Math {
-                                                    source: text,
-                                                    style,
-                                                    ..
-                                                } => (text.as_str(), Some(style)),
-                                                ResolvedHeaderFooterRun::Image { image } => {
-                                                    fallback = format!(
-                                                        "[Image {:.0}x{:.0} pt]",
-                                                        image.display_width, image.display_height
-                                                    );
-                                                    (fallback.as_str(), None)
-                                                }
-                                            };
-                                            let mut rich = egui::RichText::new(text);
-                                            if let Some(style) = style {
-                                                if let Some(size) = style.font_size {
-                                                    rich = rich.size(size);
-                                                }
-                                                if style.bold {
-                                                    rich = rich.strong();
-                                                }
-                                                if style.italic {
-                                                    rich = rich.italics();
-                                                }
-                                                if style.underline {
-                                                    rich = rich.underline();
-                                                }
-                                                if let Some(color) = style
-                                                    .color
-                                                    .as_deref()
-                                                    .and_then(color32_from_html)
-                                                {
-                                                    rich = rich.color(color);
-                                                }
-                                            }
-                                            ui.label(rich);
-                                        }
-                                    });
-                                },
-                            );
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("mathcrab-header-footer-preview")
+                            .max_height(preview_height)
+                            .show(ui, |ui| {
+                                show_header_footer_preview(
+                                    ui,
+                                    &preview_items,
+                                    editor.band,
+                                    page.width,
+                                    margins,
+                                    images,
+                                );
+                            });
                     }
                 });
                 ui.separator();
@@ -9958,7 +9952,8 @@ impl MathcrabApp {
                 let mut actions: Vec<HeaderFooterEditorAction> = Vec::new();
                 egui::ScrollArea::vertical()
                     .id_salt("mathcrab-header-footer-items")
-                    .max_height(300.0)
+                    .min_scrolled_height(72.0)
+                    .max_height(items_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let ids = editor.item_ids.clone();
@@ -10025,6 +10020,7 @@ impl MathcrabApp {
                                                     "Item {} text",
                                                     index + 1
                                                 ));
+                                                show_header_footer_inline_buttons(ui, index, &mut actions);
                                                 let style = TextRunStyle::default();
                                                 show_header_footer_format_controls(
                                                     ui,
@@ -10067,6 +10063,7 @@ impl MathcrabApp {
                                                         index + 1
                                                     ));
                                                 });
+                                                show_header_footer_inline_buttons(ui, index, &mut actions);
                                                 let style = TextRunStyle::default();
                                                 show_header_footer_format_controls(
                                                     ui,
@@ -10078,7 +10075,7 @@ impl MathcrabApp {
                                                 );
                                             }
                                             HeaderFooterItem::Math(statement) => {
-                                                let key = format!("item-{item_id}");
+                                                let key = page_presentation::math_item_key(item_id);
                                                 let current =
                                                     mathcrab_render::to_text(statement);
                                                 let source = math_drafts
@@ -10134,6 +10131,7 @@ impl MathcrabApp {
                                                         format!("Math error: {error}"),
                                                     );
                                                 }
+                                                show_header_footer_inline_buttons(ui, index, &mut actions);
                                                 let style = TextRunStyle::default();
                                                 show_header_footer_format_controls(
                                                     ui,
@@ -10262,9 +10260,7 @@ impl MathcrabApp {
                                                             ));
                                                         }
                                                         HeaderFooterRunContent::Math(statement) => {
-                                                            let key = format!(
-                                                                "run-{item_id}-{run_index}"
-                                                            );
+                                                            let key = page_presentation::math_run_key(item_id, run_index);
                                                             let current = mathcrab_render::to_text(
                                                                 statement,
                                                             );
@@ -10329,37 +10325,7 @@ impl MathcrabApp {
                                                         }
                                                     });
                                                 }
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.menu_button(
-                                                        "Insert inline field",
-                                                        |ui| {
-                                                            for field in page_presentation::HEADER_FOOTER_FIELDS {
-                                                                if ui
-                                                                    .button(page_presentation::header_footer_field_label(field))
-                                                                    .clicked()
-                                                                {
-                                                                    actions.push(
-                                                                        HeaderFooterEditorAction::InsertInlineField(
-                                                                            index,
-                                                                            field,
-                                                                        ),
-                                                                    );
-                                                                    ui.close();
-                                                                }
-                                                            }
-                                                        },
-                                                    );
-                                                    if ui
-                                                        .button("Insert inline math")
-                                                        .clicked()
-                                                    {
-                                                        actions.push(
-                                                            HeaderFooterEditorAction::InsertInlineMath(
-                                                                index,
-                                                            ),
-                                                        );
-                                                    }
-                                                });
+                                                show_header_footer_inline_buttons(ui, index, &mut actions);
                                                 let alignment = rich.alignment;
                                                 let style = rich
                                                     .runs
@@ -10469,7 +10435,25 @@ impl MathcrabApp {
                         editor.insert_image(content);
                     }
                 });
+                editor.sync_first_page_flag();
                 ui.separator();
+                if let Some((index, error)) = editor.first_math_error() {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("Item {} is not valid math, fix it to apply: {error}", index + 1),
+                    );
+                }
+                if editor.confirm_discard {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Discard unsaved changes?").strong());
+                        if ui.button("Discard changes").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("Keep editing").clicked() {
+                            editor.confirm_discard = false;
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .button("Done")
@@ -10480,7 +10464,7 @@ impl MathcrabApp {
                     }
                     if ui
                         .button("Cancel")
-                        .on_hover_text("Discard header/footer edits (Esc)")
+                        .on_hover_text("Discard header/footer edits")
                         .clicked()
                     {
                         cancel = true;
@@ -10488,13 +10472,23 @@ impl MathcrabApp {
                 });
             },
         );
-        if commit {
-            self.header_footer_editor = Some(editor);
-            self.commit_header_footer_edit();
-        } else if cancel || modal.should_close() {
+        if !commit && !cancel && modal.should_close() {
+            // Esc and the backdrop close at once when nothing would be lost.
+            // Otherwise they ask, and a second Esc returns to editing.
+            if editor.is_dirty() {
+                editor.confirm_discard =
+                    !editor.confirm_discard || modal.backdrop_response.clicked();
+            } else {
+                cancel = true;
+            }
+        }
+        if cancel {
             self.header_footer_before = None;
-        } else {
-            self.header_footer_editor = Some(editor);
+            return;
+        }
+        self.header_footer_editor = Some(editor);
+        if commit {
+            self.commit_header_footer_edit();
         }
     }
 
@@ -11375,65 +11369,32 @@ impl MathcrabApp {
         out
     }
 
-    fn prepare_header_footer_image_textures(
+    /// Load textures for every header/footer image of the document and draft.
+    fn prepare_header_footer_images(
         &mut self,
         ctx: &egui::Context,
         preview: Option<&HeaderFooterSet>,
-    ) -> HashMap<u64, egui::TextureHandle> {
-        let mut entries: Vec<(u64, ImageContent)> = Vec::new();
-        let mut collect = |set: &HeaderFooterSet| {
-            for items in [
-                &set.header,
-                &set.footer,
-                &set.first_page_header,
-                &set.first_page_footer,
-            ] {
-                for item in items {
-                    if let HeaderFooterItem::Image(image) = item {
-                        entries.push((
-                            page_presentation::header_footer_image_key(image),
-                            image.clone(),
-                        ));
-                    }
-                }
-            }
-        };
-        collect(&self.document.worksheet.header_footer);
-        if let Some(preview) = preview {
-            collect(preview);
-        }
+    ) {
+        let sources = [Some(&self.document.worksheet.header_footer), preview]
+            .into_iter()
+            .flatten()
+            .flat_map(|set| {
+                [
+                    &set.header,
+                    &set.footer,
+                    &set.first_page_header,
+                    &set.first_page_footer,
+                ]
+            })
+            .flatten()
+            .filter_map(|item| match item {
+                HeaderFooterItem::Image(image) => Some(&image.source),
+                _ => None,
+            });
         let base_dir = self.document.path.as_deref().and_then(Path::parent);
-        let mut out = HashMap::new();
-        for (key, content) in entries {
-            let Ok(bytes) = document_regions::image_content_bytes(&content, base_dir) else {
-                continue;
-            };
-            let mut hash = 1_469_598_103_934_665_603_u64;
-            for byte in &bytes {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(1_099_511_628_211);
-            }
-            hash ^= bytes.len() as u64;
-            let cache_key = (u64::MAX, key ^ hash);
-            if !self.art.images.contains_key(&cache_key)
-                && let Ok(decoded) = document_regions::decode_image_bytes(&bytes)
-            {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [decoded.width as usize, decoded.height as usize],
-                    &decoded.rgba,
-                );
-                let handle = ctx.load_texture(
-                    format!("mathcrab-hf-image-{key}-{hash}"),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.art.images.insert(cache_key, handle);
-            }
-            if let Some(handle) = self.art.images.get(&cache_key) {
-                out.insert(key, handle.clone());
-            }
-        }
-        out
+        self.art
+            .header_footer_images
+            .retain_and_load(ctx, base_dir, sources);
     }
 
     fn paint_canvas(&mut self, ui: &mut egui::Ui) {
@@ -11554,8 +11515,7 @@ impl MathcrabApp {
             editor.apply_to_set(&mut set);
             set
         });
-        let header_footer_images =
-            self.prepare_header_footer_image_textures(ui.ctx(), header_footer_preview.as_ref());
+        self.prepare_header_footer_images(ui.ctx(), header_footer_preview.as_ref());
 
         // Keep active text geometry synchronized with real proportional font metrics
         // for exact pointer hit-testing and drag selection.
@@ -12859,16 +12819,14 @@ impl MathcrabApp {
             );
             paint_header_footer_items(
                 &painter,
-                &self.model.view,
-                canvas_min,
+                doc_point_to_screen(&self.model.view, Point { x: 0.0, y: 0.0 }, canvas_min),
+                zoom,
                 &geometry.header_band,
                 &header_items,
                 true,
-                margins.left,
-                margins.right,
-                &paint_shaper,
+                margins,
                 palette,
-                &header_footer_images,
+                &self.art.header_footer_images,
             );
             let footer_items = page_presentation::resolve_header_footer_items(
                 page_presentation::footer_items_for_page(header_footer, page.index),
@@ -12876,16 +12834,14 @@ impl MathcrabApp {
             );
             paint_header_footer_items(
                 &painter,
-                &self.model.view,
-                canvas_min,
+                doc_point_to_screen(&self.model.view, Point { x: 0.0, y: 0.0 }, canvas_min),
+                zoom,
                 &geometry.footer_band,
                 &footer_items,
                 false,
-                margins.left,
-                margins.right,
-                &paint_shaper,
+                margins,
                 palette,
-                &header_footer_images,
+                &self.art.header_footer_images,
             );
         }
 
@@ -14968,215 +14924,190 @@ fn clipboard_region_summary(kind: &RegionKind) -> String {
     }
 }
 
+/// Paint resolved header/footer paragraphs inside their band.
+///
+/// `origin` is the screen position of document point (0, 0). Content is
+/// clipped to the band.
 #[allow(clippy::too_many_arguments)]
 fn paint_header_footer_items(
     painter: &egui::Painter,
-    view: &ViewState,
-    canvas_min: Pos2,
+    origin: Pos2,
+    zoom: f32,
     band: &DocRect,
     items: &[ResolvedHeaderFooterParagraph],
     header: bool,
-    padding_left: f32,
-    padding_right: f32,
-    shaper: &EguiShaper<'_>,
+    margins: Margins,
     palette: Palette,
-    header_footer_images: &HashMap<u64, egui::TextureHandle>,
+    images: &header_footer_images::HeaderFooterImages,
 ) {
-    if items.is_empty() {
-        return;
-    }
-    let zoom = view.zoom();
-    let font_size = HEADER_FOOTER_FONT_SIZE_PT;
-    let content_x = band.x + padding_left;
-    let wrap_width = (band.width - padding_left - padding_right).max(1.0);
-    let measurer = CanvasRichTextMeasurer { painter, zoom };
-    let mut prepared: Vec<(Option<RichTextLayout>, f32)> = Vec::with_capacity(items.len());
-    for paragraph in items {
-        if paragraph.has_image() {
-            let image_height = paragraph
-                .runs
-                .iter()
-                .filter_map(ResolvedHeaderFooterRun::image)
-                .map(|image| {
-                    let (_, height) = page_presentation::header_footer_image_size(image, band);
-                    height
-                })
-                .fold(font_size, f32::max);
-            prepared.push((None, image_height.max(font_size)));
-        } else {
-            let document = page_presentation::resolved_paragraph_to_rich_text(paragraph);
-            let layout = layout_rich_text(
-                &document,
-                wrap_width,
-                font_size,
-                &measurer,
-                &RichTextLayoutOptions {
-                    skip_caret_stops: true,
-                    ..RichTextLayoutOptions::default()
-                },
-            );
-            let height = layout.height.max(font_size);
-            prepared.push((Some(layout), height));
-        }
-    }
-    let total_height: f32 = prepared.iter().map(|(_, height)| *height).sum();
-    let mut cursor_y = if header {
-        band.y + page_presentation::HEADER_FOOTER_PADDING_PT
-    } else {
-        (band.bottom() - page_presentation::HEADER_FOOTER_PADDING_PT - total_height)
-            .max(band.y + page_presentation::HEADER_FOOTER_PADDING_PT)
+    let to_screen = |x: f32, y: f32| origin + Vec2::new(x, y) * zoom;
+    let rect_to_screen = |rect: &DocRect| {
+        egui::Rect::from_min_size(
+            to_screen(rect.x, rect.y),
+            Vec2::new(rect.width, rect.height) * zoom,
+        )
     };
-    let band_screen = doc_rect_to_screen(view, *band, canvas_min);
-    let clipped = painter.with_clip_rect(band_screen);
-    for (index, (layout, height)) in prepared.into_iter().enumerate() {
-        let paragraph = &items[index];
-        if let Some(layout) = layout {
-            let link_color = Color32::from_rgb(0x05, 0x63, 0xC1);
-            for line in &layout.lines {
-                let baseline_doc = cursor_y + line.baseline;
-                for segment in &line.segments {
-                    let RichTextSegmentKind::Text {
-                        text, style, url, ..
-                    } = &segment.kind
-                    else {
-                        continue;
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let x_doc = content_x + segment.x;
-                    let segment_screen = doc_point_to_screen(
-                        view,
-                        Point {
-                            x: x_doc,
-                            y: baseline_doc,
-                        },
-                        canvas_min,
-                    );
-                    let visual_width = segment.visual_width();
-                    let size = (segment.font_size * zoom).max(1.0);
-                    let color = style
-                        .color
-                        .as_deref()
-                        .and_then(color32_from_html)
-                        .unwrap_or(if url.is_some() {
-                            link_color
-                        } else {
-                            palette.ink
-                        });
-                    if let Some(highlight) = style.highlight.as_deref().and_then(color32_from_html)
-                        && highlight.a() > 0
-                    {
-                        let rect = doc_rect_to_screen(
-                            view,
-                            DocRect::new(
+    let font_size = HEADER_FOOTER_FONT_SIZE_PT;
+    let content_x = band.x + margins.left;
+    let measurer = CanvasRichTextMeasurer { painter, zoom };
+    let placed = page_presentation::layout_header_footer_band(
+        items,
+        band,
+        header,
+        margins.left,
+        margins.right,
+        &measurer,
+    );
+    let clipped = painter.with_clip_rect(rect_to_screen(band).intersect(painter.clip_rect()));
+    let link_color = Color32::from_rgb(0x05, 0x63, 0xC1);
+    for cell in &placed {
+        match &cell.content {
+            HeaderFooterCellContent::Text(layout) => {
+                for line in &layout.lines {
+                    let baseline_doc = cell.y + line.baseline;
+                    for segment in &line.segments {
+                        let RichTextSegmentKind::Text {
+                            text, style, url, ..
+                        } = &segment.kind
+                        else {
+                            continue;
+                        };
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let x_doc = content_x + segment.x;
+                        let segment_screen = to_screen(x_doc, baseline_doc);
+                        let visual_width = segment.visual_width();
+                        let size = (segment.font_size * zoom).max(1.0);
+                        let color = style
+                            .color
+                            .as_deref()
+                            .and_then(color32_from_html)
+                            .unwrap_or(if url.is_some() {
+                                link_color
+                            } else {
+                                palette.ink
+                            });
+                        if let Some(highlight) =
+                            style.highlight.as_deref().and_then(color32_from_html)
+                            && highlight.a() > 0
+                        {
+                            let rect = rect_to_screen(&DocRect::new(
                                 x_doc,
                                 baseline_doc - segment.font_size * 0.95,
                                 visual_width,
                                 segment.font_size * 1.25,
-                            ),
-                            canvas_min,
-                        );
-                        clipped.rect_filled(rect, 0.0, highlight);
-                    }
-                    let font = RunFont {
-                        family: style.font_family.as_deref(),
-                        size_pt: segment.font_size,
-                        bold: style.bold,
-                        italic: style.italic,
-                    };
-                    for (chunk_dx, chunk) in segment.justified_chunks() {
-                        paint_rich_text(
-                            &clipped,
-                            Pos2::new(segment_screen.x + chunk_dx * zoom, segment_screen.y),
-                            chunk,
-                            size,
-                            &font,
-                            color,
-                        );
-                    }
-                    let line_color = if url.is_some() && style.color.is_none() {
-                        link_color
-                    } else {
-                        color
-                    };
-                    let width = (segment.font_size * 0.06 * zoom).max(1.0);
-                    if style.underline || url.is_some() {
-                        let y = segment_screen.y + segment.font_size * 0.13 * zoom;
-                        clipped.line_segment(
-                            [
-                                Pos2::new(segment_screen.x, y),
-                                Pos2::new(segment_screen.x + visual_width * zoom, y),
-                            ],
-                            Stroke::new(width, line_color),
-                        );
-                    }
-                    if style.strikethrough {
-                        let y = segment_screen.y - segment.font_size * 0.28 * zoom;
-                        clipped.line_segment(
-                            [
-                                Pos2::new(segment_screen.x, y),
-                                Pos2::new(segment_screen.x + visual_width * zoom, y),
-                            ],
-                            Stroke::new(width, line_color),
-                        );
+                            ));
+                            clipped.rect_filled(rect, 0.0, highlight);
+                        }
+                        let font = RunFont {
+                            family: style.font_family.as_deref(),
+                            size_pt: segment.font_size,
+                            bold: style.bold,
+                            italic: style.italic,
+                        };
+                        for (chunk_dx, chunk) in segment.justified_chunks() {
+                            paint_rich_text(
+                                &clipped,
+                                Pos2::new(segment_screen.x + chunk_dx * zoom, segment_screen.y),
+                                chunk,
+                                size,
+                                &font,
+                                color,
+                            );
+                        }
+                        let line_color = if url.is_some() && style.color.is_none() {
+                            link_color
+                        } else {
+                            color
+                        };
+                        let width = (segment.font_size * 0.06 * zoom).max(1.0);
+                        if style.underline || url.is_some() {
+                            let y = segment_screen.y + segment.font_size * 0.13 * zoom;
+                            clipped.line_segment(
+                                [
+                                    Pos2::new(segment_screen.x, y),
+                                    Pos2::new(segment_screen.x + visual_width * zoom, y),
+                                ],
+                                Stroke::new(width, line_color),
+                            );
+                        }
+                        if style.strikethrough {
+                            let y = segment_screen.y - segment.font_size * 0.28 * zoom;
+                            clipped.line_segment(
+                                [
+                                    Pos2::new(segment_screen.x, y),
+                                    Pos2::new(segment_screen.x + visual_width * zoom, y),
+                                ],
+                                Stroke::new(width, line_color),
+                            );
+                        }
                     }
                 }
             }
-        } else {
-            let font = FontId::new(
-                (font_size * zoom).max(1.0),
-                rich_text_font_family(None, false, false),
-            );
-            let mut cursor_x = content_x;
-            for run in &paragraph.runs {
-                match run {
-                    ResolvedHeaderFooterRun::Text { text, .. }
-                    | ResolvedHeaderFooterRun::Field { value: text, .. }
-                    | ResolvedHeaderFooterRun::Math { source: text, .. } => {
-                        let pos = doc_point_to_screen(
-                            view,
-                            Point {
-                                x: cursor_x,
-                                y: cursor_y,
-                            },
-                            canvas_min,
-                        );
-                        clipped.text(pos, egui::Align2::LEFT_TOP, text, font.clone(), palette.ink);
-                        cursor_x += shaper.measure_width(text, font_size);
-                    }
-                    ResolvedHeaderFooterRun::Image { image } => {
-                        if let Some(texture) = header_footer_images
-                            .get(&page_presentation::header_footer_image_key(image))
-                        {
-                            let (width, height) =
-                                page_presentation::header_footer_image_size(image, band);
-                            let rect = DocRect::new(cursor_x, cursor_y, width, height);
-                            let screen = doc_rect_to_screen(view, rect, canvas_min);
+            HeaderFooterCellContent::Inline(rects) => {
+                for (run, rect) in items[cell.paragraph].runs.iter().zip(rects) {
+                    let screen = rect_to_screen(rect);
+                    if let Some(image) = run.image() {
+                        if let Some(texture) = images.get(&image.source) {
                             clipped.image(
                                 texture.id(),
                                 screen,
                                 egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                 Color32::WHITE,
                             );
-                            cursor_x += width + 4.0;
                         } else {
-                            let rect = DocRect::new(cursor_x, cursor_y, 24.0, font_size);
-                            let screen = doc_rect_to_screen(view, rect, canvas_min);
                             clipped.rect_stroke(
                                 screen,
                                 1.0,
                                 Stroke::new(0.8, palette.page_border),
                                 StrokeKind::Inside,
                             );
-                            cursor_x += 28.0;
                         }
+                    } else if let Some(text) = run.display_text() {
+                        let font = FontId::new(
+                            (font_size * zoom).max(1.0),
+                            rich_text_font_family(None, false, false),
+                        );
+                        clipped.text(screen.min, egui::Align2::LEFT_TOP, text, font, palette.ink);
                     }
                 }
             }
         }
-        cursor_y += height;
     }
+}
+
+/// Draw header/footer paragraphs on a strip of the page, scaled to the width.
+fn show_header_footer_preview(
+    ui: &mut egui::Ui,
+    items: &[ResolvedHeaderFooterParagraph],
+    band: HeaderFooterBand,
+    page_width: f32,
+    margins: Margins,
+    images: &header_footer_images::HeaderFooterImages,
+) {
+    let header = band.is_header();
+    let palette = Palette::for_theme(ui.visuals().dark_mode);
+    let width = ui.available_width();
+    let zoom = width / page_width.max(1.0);
+    let margin = if header { margins.top } else { margins.bottom };
+    let band = DocRect::new(0.0, 0.0, page_width, margin);
+    // Show what the page shows: content past the band is clipped there too.
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, margin * zoom), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, palette.page);
+    paint_header_footer_items(
+        &painter, rect.min, zoom, &band, items, header, margins, palette, images,
+    );
+    let text = page_presentation::resolved_items_text(items);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Label,
+            true,
+            format!("Header/footer preview: {text}"),
+        )
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16139,6 +16070,7 @@ fn install_ui_font(ctx: &egui::Context) {
 /// GPU textures for the bundled art and worksheet images, created lazily.
 #[derive(Default)]
 struct Art {
+    header_footer_images: header_footer_images::HeaderFooterImages,
     images: HashMap<(u64, u64), egui::TextureHandle>,
     app_icon: Option<egui::TextureHandle>,
 }
