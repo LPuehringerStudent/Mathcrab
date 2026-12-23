@@ -1347,7 +1347,7 @@ impl RichTextEditor {
         if document.paragraphs.is_empty() {
             document.paragraphs.push(Paragraph::default());
         }
-        Self {
+        let mut editor = Self {
             document,
             incomplete_embedded: BTreeMap::new(),
             selection: RichTextSelection::caret(RichTextPosition::default()),
@@ -1356,7 +1356,9 @@ impl RichTextEditor {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             coalesce_typing: false,
-        }
+        };
+        editor.sync_typing_style_from_caret();
+        editor
     }
 
     /// Borrow the underlying document.
@@ -4261,6 +4263,19 @@ mod tests {
                 baseline: base_font_size * 1.1,
             }
         }
+    }
+
+    #[test]
+    fn a_new_editor_reports_and_types_the_font_at_its_caret() {
+        let mut document = RichTextDocument::from_plain_text("text");
+        if let InlineNode::Run { style, .. } = &mut document.paragraphs[0].inlines[0] {
+            style.font_family = Some("Calibri".to_string());
+        }
+        let editor = RichTextEditor::new(document);
+        assert_eq!(
+            editor.current_format().font_family.as_deref(),
+            Some("Calibri")
+        );
     }
 
     #[test]

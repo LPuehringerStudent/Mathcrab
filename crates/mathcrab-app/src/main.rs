@@ -53,7 +53,7 @@ fn main() -> ExitCode {
     let result = eframe::run_native(
         "Mathcrab",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(MathcrabApp::new(startup).with_splash()))),
+        Box::new(move |_cc| Ok(Box::new(MathcrabApp::new(startup)))),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,
