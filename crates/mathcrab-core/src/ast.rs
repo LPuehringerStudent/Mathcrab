@@ -365,7 +365,8 @@ pub enum LogicalOp {
 /// lexer for function and parameter names.
 ///
 /// Identifiers start with a letter, `_`, or `°` and continue with
-/// alphanumeric characters, `_`, or `°`.
+/// alphanumeric characters, `_`, `°`, or a prime mark (`'` or `′`), so `f'` and
+/// `y''` are names of their own.
 pub fn is_valid_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -374,7 +375,7 @@ pub fn is_valid_identifier(name: &str) -> bool {
     if !(first.is_alphabetic() || matches!(first, '_' | '°' | '℃' | '℉')) {
         return false;
     }
-    chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉'))
+    chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉' | '\'' | '′'))
 }
 
 /// True for language keywords and operator spellings that cannot be used as

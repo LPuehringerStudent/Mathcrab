@@ -3882,8 +3882,9 @@ fn definition_name(raw: &str) -> String {
     for ch in raw.chars() {
         match ch {
             '/' => name.push_str("_per_"),
-            _ if ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉') => name.push(ch),
-            '\'' | '′' => name.push_str("_prime"),
+            _ if ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉' | '\'' | '′') => {
+                name.push(ch);
+            }
             _ => name.push('_'),
         }
     }

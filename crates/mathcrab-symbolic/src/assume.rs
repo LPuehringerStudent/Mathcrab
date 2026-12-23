@@ -1351,7 +1351,7 @@ fn is_valid_symbol_name(name: &str) -> bool {
     if !(first == '_' || first.is_alphabetic()) {
         return false;
     }
-    chars.all(|ch| ch == '_' || ch.is_alphanumeric())
+    chars.all(|ch| matches!(ch, '_' | '\'' | '′') || ch.is_alphanumeric())
 }
 
 impl BuiltinFunction {

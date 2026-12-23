@@ -1939,3 +1939,47 @@ fn compound_unit_names_import_and_serialize_without_warnings_or_errors() {
             .any(|warning| warning.kind == McdxWarningKind::Approximated)
     );
 }
+
+#[test]
+fn prime_marks_in_names_import_evaluate_and_round_trip() {
+    let regions = [
+        math_region(
+            0.0,
+            "<ml:define><ml:id>f'</ml:id><ml:real>2</ml:real></ml:define>",
+        ),
+        math_region(10.0, "<ml:eval><ml:id>f'</ml:id></ml:eval>"),
+    ]
+    .concat();
+    let archive = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        (
+            "mathcad/worksheet.xml",
+            worksheet_xml(&regions).into_bytes(),
+        ),
+    ]);
+    let report = read_mcdx_bytes_with_report(&archive).expect("import prime names");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(matches!(
+        &report.worksheet.regions()[0].kind,
+        RegionKind::Math(Statement::Define { name, .. }) if name == "f'"
+    ));
+    let saved = to_mcrab_string(&report.worksheet).expect("save");
+    let reloaded = from_mcrab_str(&saved).expect("reload");
+    assert_eq!(reloaded, report.worksheet);
+
+    let mut env = Environment::new();
+    for (source, expected) in [
+        ("f' := 2", None),
+        ("f' =", Some(2.0)),
+        ("g'(x') := x'^2", None),
+        ("g'(3) =", Some(9.0)),
+        ("h'' := g'(f') + 1", None),
+        ("h'' =", Some(5.0)),
+    ] {
+        let statement = mathcrab_parser::parse_statement(source).expect(source);
+        let value = env.exec(&statement).expect(source);
+        if let Some(expected) = expected {
+            assert_eq!(value, Value::Number(Number::Real(expected)), "{source}");
+        }
+    }
+}

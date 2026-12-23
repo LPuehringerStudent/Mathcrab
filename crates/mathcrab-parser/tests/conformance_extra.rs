@@ -1338,6 +1338,39 @@ fn parse_error_character_positions_with_multibyte_prefix() {
 }
 
 #[test]
+fn prime_marks_continue_identifiers_but_do_not_start_them() {
+    for name in ["f'", "x'", "y''", "x′", "f'_1"] {
+        assert_eq!(
+            parse_statement(name).expect(name),
+            Statement::Evaluate(Expr::Ident(name.into()))
+        );
+        assert!(matches!(
+            parse_statement(&format!("{name} := 2")).expect(name),
+            Statement::Define { name: parsed, .. } if parsed == name
+        ));
+        assert!(matches!(
+            parse_statement(&format!("{name}(x) := x^2")).expect(name),
+            Statement::DefineFunction { name: parsed, .. } if parsed == name
+        ));
+        assert!(matches!(
+            parse_statement(&format!("{name}(3) =")).expect(name),
+            Statement::Evaluate(Expr::Call { name: parsed, .. }) if parsed == name
+        ));
+    }
+    for (source, pos, message) in [
+        ("'", 0, "unexpected character: '"),
+        ("'x", 0, "unexpected character: '"),
+        ("3'", 1, "unexpected character: '"),
+        ("(x)'", 3, "unexpected character: '"),
+        ("′x", 0, "unexpected character: ′"),
+        ("f'@", 2, "unexpected character: @"),
+    ] {
+        let error = parse_error(source);
+        assert_eq!((error.pos, error.message.as_str()), (pos, message));
+    }
+}
+
+#[test]
 fn parse_error_character_messages_are_plain_and_escape_only_nonprintable() {
     let apostrophe = parse_error("1 + '");
     assert_eq!(apostrophe.pos, 4, "{apostrophe}");

@@ -580,3 +580,85 @@ fn invalid_apostrophe_preserves_math_source_on_reopen_and_history() {
             .is_some_and(|source| source == valid_source)
     );
 }
+
+#[test]
+fn prime_names_define_and_evaluate_in_the_app() {
+    for (typed, source) in [
+        ("f' := 2", "f' := 2"),
+        ("f'(x):=2*x", "f'(x) := 2 * x"),
+        ("y'' := 4", "y'' := 4"),
+    ] {
+        let mut harness = build_harness(app_with_sample());
+        select_and_edit(&mut harness, "Math region 1:");
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness.run();
+        for ch in typed.chars().filter(|ch| *ch != ' ') {
+            harness.event(egui::Event::Text(ch.to_string()));
+            harness.run();
+        }
+        assert_eq!(harness.state().editor().active_source(), Some(source));
+        assert!(matches!(
+            harness.state().editor().active_parse_state(),
+            Some(mathcrab_app::session::ParseState::Valid(_))
+        ));
+    }
+}
+
+#[test]
+fn removing_the_invalid_character_after_reopen_restores_structure() {
+    // Typing `+` behind a fraction continues its denominator, so there the
+    // stored source closes a group after the invalid character.
+    for (typed, invalid, steps_left, repaired_and_extended) in [
+        ("u := 2 + 3@", "u := 2 + 3@", 0, "u := 2 + 3 + 1"),
+        (
+            "u := 1/2 + 3@",
+            "u := 1 / (2 + 3@)",
+            1,
+            "u := 1/(2 + 3 + 1)",
+        ),
+    ] {
+        let mut harness = build_harness(app_with_sample());
+        select_and_edit(&mut harness, "Math region 1:");
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness.run();
+        harness.event(egui::Event::Text(typed.into()));
+        harness.run();
+        let RegionDisplayKind::Math { parse_error, .. } = math_region(&harness, 1) else {
+            panic!("expected math region");
+        };
+        let parse_error = parse_error.as_ref().expect("parse error").to_string();
+        assert!(
+            parse_error.contains("unexpected character: @"),
+            "{parse_error}"
+        );
+
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        let reopened = harness.state().struct_editor().expect("struct editor");
+        assert_eq!(reopened.to_canonical_source(), invalid);
+        assert!(reopened.to_statement().is_none());
+
+        for _ in 0..steps_left {
+            harness.key_press(egui::Key::ArrowLeft);
+            harness.run();
+        }
+        harness.key_press(egui::Key::Backspace);
+        harness.run();
+        let repaired = harness.state().struct_editor().expect("struct editor");
+        assert!(repaired.to_statement().is_some());
+        assert!(matches!(
+            harness.state().editor().active_parse_state(),
+            Some(mathcrab_app::session::ParseState::Valid(_))
+        ));
+
+        harness.event(egui::Event::Text("+ 1".into()));
+        harness.run();
+        let extended = harness.state().struct_editor().expect("struct editor");
+        assert_eq!(
+            extended.to_statement(),
+            mathcrab_parser::parse_statement(repaired_and_extended).ok()
+        );
+    }
+}

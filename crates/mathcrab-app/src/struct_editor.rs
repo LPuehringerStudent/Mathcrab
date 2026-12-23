@@ -80,7 +80,7 @@ fn mark_grouping_parens(src: &str) -> String {
                 None => true,
                 Some(c)
                     if c.is_alphanumeric()
-                        || c == '_'
+                        || matches!(c, '_' | '\'' | '′')
                         || matches!(c, ')' | ']' | '}' | '∫' | '∑' | '∏' | '√') =>
                 {
                     false
@@ -2760,6 +2760,7 @@ struct EditorSnapshot {
     stmt: MathEditStmt,
     cursor: EditCursor,
     labels: Vec<(NodePath, IdentifierLabel)>,
+    raw_source: bool,
 }
 
 /// Pure 2D structural math editor state with undo/redo history.
@@ -2775,6 +2776,9 @@ pub struct StructEditor {
     /// next token typed becomes an argument (or next keyword) instead of
     /// gluing onto the keyword name (`parfracx`).
     symbolic_keyword_menu_open: bool,
+    /// Set while the tree holds stored source that does not parse. Characters
+    /// are then edited literally, and each edit retries the structural parse.
+    raw_source: bool,
 }
 
 impl Default for StructEditor {
@@ -2828,6 +2832,7 @@ impl StructEditor {
             redo_stack: Vec::new(),
             max_history: DEFAULT_MAX_HISTORY,
             symbolic_keyword_menu_open: false,
+            raw_source: false,
         }
     }
 
@@ -2888,6 +2893,7 @@ impl StructEditor {
             redo_stack: Vec::new(),
             max_history: DEFAULT_MAX_HISTORY,
             symbolic_keyword_menu_open: false,
+            raw_source: false,
         };
         if let Some(last_leaf) = editor.leaf_paths().pop() {
             let caret = editor
@@ -2950,8 +2956,8 @@ impl StructEditor {
     /// [`Self::from_source`]. Any other stored source is kept verbatim in a
     /// single leaf token positioned at the end so reopening an invalid region
     /// never falls back to an empty placeholder editor or discards the
-    /// expression the user typed. Once the text becomes valid again the next
-    /// reopen (or history restore) rebuilds the structural tree.
+    /// expression the user typed. The first edit that makes the text valid
+    /// again rebuilds the structural tree with the caret at the same place.
     pub fn from_stored_source(src: &str) -> Self {
         if let Ok(editor) = Self::from_source(src) {
             return editor;
@@ -2962,6 +2968,7 @@ impl StructEditor {
         }
         editor.stmt = MathEditStmt::Bare(MathEditNode::Token(src.to_string()));
         editor.cursor = EditCursor::new(NodePath::single(PathStep::StmtBare), src.chars().count());
+        editor.raw_source = true;
         editor
     }
 
@@ -3387,6 +3394,132 @@ impl StructEditor {
 
     /// Apply an editing action to the structural editor.
     pub fn apply(&mut self, action: MathEditAction) -> MathEditOutcome {
+        // Undo and redo restore the raw-source state along with the tree.
+        if !self.raw_source || matches!(action, MathEditAction::Undo | MathEditAction::Redo) {
+            return self.apply_action(action);
+        }
+        let had_selection = self.cursor.has_selection();
+        let source = self.to_canonical_source();
+        let outcome = match action {
+            MathEditAction::InsertChar(ch)
+                if !had_selection
+                    && matches!(self.stmt, MathEditStmt::Bare(MathEditNode::Token(_))) =>
+            {
+                self.insert_raw_char(ch)
+            }
+            action => self.apply_action(action),
+        };
+        if outcome == MathEditOutcome::Changed && self.to_canonical_source() != source {
+            if had_selection && matches!(self.stmt, MathEditStmt::Bare(MathEditNode::Token(_))) {
+                // The invalid source was selected and typed over.
+                self.raw_source = false;
+            } else {
+                self.rebuild_from_raw_source();
+            }
+        }
+        outcome
+    }
+
+    /// Insert `ch` literally into the flat token holding invalid source.
+    fn insert_raw_char(&mut self, ch: char) -> MathEditOutcome {
+        if ch.is_control() {
+            return MathEditOutcome::NoOp;
+        }
+        self.push_undo();
+        let caret = self.cursor.caret;
+        if let MathEditStmt::Bare(MathEditNode::Token(text)) = &mut self.stmt {
+            insert_char_at(text, caret, ch);
+            self.cursor.caret += 1;
+        }
+        MathEditOutcome::Changed
+    }
+
+    /// Replace invalid source by its structural tree once it parses, keeping
+    /// the undo history and the caret's place in the text.
+    fn rebuild_from_raw_source(&mut self) {
+        let Ok(mut rebuilt) = Self::from_source(&self.to_canonical_source()) else {
+            return;
+        };
+        if let Some(prefix) = self.source_before(&self.cursor.path, self.cursor.caret) {
+            rebuilt.move_caret_to_source(&prefix);
+        }
+        self.stmt = rebuilt.stmt;
+        self.cursor = rebuilt.cursor;
+        self.labels.clear();
+        self.raw_source = false;
+    }
+
+    /// Canonical source left of the caret position `caret` in the leaf `path`.
+    fn source_before(&self, path: &NodePath, caret: usize) -> Option<String> {
+        // A private-use character that cannot be part of valid source.
+        const MARK: char = '\u{F8FE}';
+        let mut marked = Self {
+            stmt: self.stmt.clone(),
+            ..Self::new_empty()
+        };
+        match marked.node_at_mut(path)? {
+            MathEditNode::Token(text) | MathEditNode::StringLit(text) => {
+                insert_char_at(text, caret, MARK);
+            }
+            slot @ MathEditNode::Placeholder => *slot = MathEditNode::Token(MARK.to_string()),
+            _ => return None,
+        }
+        let mut source = marked.to_canonical_source();
+        source.truncate(source.find(MARK)?);
+        Some(source)
+    }
+
+    /// Place the caret where the linear source `prefix` ends.
+    ///
+    /// Parsing may change spacing and grouping, so positions are matched by the
+    /// number of name and number characters before them. Behind a closing
+    /// parenthesis the group is selected, as when `)` is typed.
+    fn move_caret_to_source(&mut self, prefix: &str) {
+        let is_text = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '′' | '.' | '°');
+        let measure = |source: &str| {
+            (
+                source.chars().filter(|ch| is_text(*ch)).count(),
+                source.trim_end().chars().next_back().is_some_and(is_text),
+            )
+        };
+        let closed = prefix
+            .chars()
+            .rev()
+            .filter(|ch| !ch.is_whitespace())
+            .take_while(|ch| *ch == ')')
+            .count();
+        let (count, after_text) = measure(prefix);
+        // Only the end of the last operand lies directly before a `)`.
+        let after_text = after_text || closed > 0;
+        let mut best: Option<((usize, bool), EditCursor)> = None;
+        for path in self.leaf_paths() {
+            let len = self.node_at(&path).map_or(0, MathEditNode::leaf_char_len);
+            for caret in 0..=len {
+                let Some(before) = self.source_before(&path, caret) else {
+                    continue;
+                };
+                let (leaf_count, leaf_after_text) = measure(&before);
+                let distance = (count.abs_diff(leaf_count), after_text != leaf_after_text);
+                if best.as_ref().is_none_or(|(least, _)| distance < *least) {
+                    best = Some((distance, EditCursor::new(path.clone(), caret)));
+                }
+            }
+        }
+        if let Some((_, cursor)) = best {
+            self.cursor = cursor;
+        }
+        let groups = (1..self.cursor.path.len()).rev().filter(|depth| {
+            matches!(
+                self.cursor.path.0[*depth],
+                PathStep::ParensInner | PathStep::CallArg(_)
+            )
+        });
+        if let Some(depth) = groups.take(closed).last() {
+            self.cursor.selection_depth = self.cursor.path.len() - depth;
+        }
+    }
+
+    fn apply_action(&mut self, action: MathEditAction) -> MathEditOutcome {
         if !matches!(
             action,
             MathEditAction::InsertChar(_) | MathEditAction::AddSymbolicKeyword(_)
@@ -3533,6 +3666,7 @@ impl StructEditor {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
             labels: self.labels.clone(),
+            raw_source: self.raw_source,
         });
         if self.undo_stack.len() > self.max_history {
             self.undo_stack.remove(0);
@@ -3548,10 +3682,12 @@ impl StructEditor {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
             labels: self.labels.clone(),
+            raw_source: self.raw_source,
         });
         self.stmt = prev.stmt;
         self.cursor = prev.cursor;
         self.labels = prev.labels;
+        self.raw_source = prev.raw_source;
         MathEditOutcome::Changed
     }
 
@@ -3563,10 +3699,12 @@ impl StructEditor {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
             labels: self.labels.clone(),
+            raw_source: self.raw_source,
         });
         self.stmt = next.stmt;
         self.cursor = next.cursor;
         self.labels = next.labels;
+        self.raw_source = next.raw_source;
         MathEditOutcome::Changed
     }
 
@@ -10765,6 +10903,119 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn type_text(ed: &mut StructEditor, text: &str) {
+        for ch in text.chars() {
+            ed.apply(MathEditAction::InsertChar(ch));
+        }
+    }
+
+    #[test]
+    fn prime_marks_type_into_names_and_function_definitions() {
+        for (typed, name) in [
+            ("f'(x:=x^2", "f'"),
+            ("g′(x:=x^2", "g′"),
+            ("y''(x:=x^2", "y''"),
+        ] {
+            let mut ed = StructEditor::new_empty();
+            type_text(&mut ed, typed);
+            assert!(
+                matches!(
+                    ed.stmt(),
+                    MathEditStmt::Define { lhs: MathEditNode::Call { name: n, args }, .. }
+                        if n == name && *args == [MathEditNode::Token("x".into())]
+                ),
+                "{typed}: {:?}",
+                ed.stmt()
+            );
+            assert!(matches!(
+                ed.to_statement(),
+                Some(Statement::DefineFunction { name: n, .. }) if n == name
+            ));
+            let source = ed.to_canonical_source();
+            let reopened = StructEditor::from_source(&source).expect("reopens");
+            assert_eq!(reopened.stmt(), ed.stmt());
+        }
+        let mut ed = StructEditor::new_empty();
+        type_text(&mut ed, "f'(3");
+        assert_eq!(ed.to_canonical_source(), "f'(3)");
+    }
+
+    #[test]
+    fn raw_source_rebuilds_the_tree_when_an_edit_makes_it_valid() {
+        let expected = StructEditor::from_source("u := 1/2 + 3").expect("valid");
+        let mut ed = StructEditor::from_stored_source("u := 1/2 + 3@");
+        assert!(ed.to_statement().is_none());
+        assert_eq!(
+            ed.apply(MathEditAction::Backspace),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(ed.stmt(), expected.stmt());
+        assert_eq!(ed.cursor(), expected.cursor());
+        assert!(ed.to_statement().is_some());
+
+        // Undo returns to the invalid text, which can be repaired again.
+        assert_eq!(ed.undo(), MathEditOutcome::Changed);
+        assert_eq!(ed.to_canonical_source(), "u := 1/2 + 3@");
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.stmt(), expected.stmt());
+
+        assert_eq!(
+            ed.clone().apply(MathEditAction::InsertChar('=')),
+            MathEditOutcome::RequestEval
+        );
+        type_text(&mut ed, "+1");
+        assert_eq!(
+            ed.to_statement(),
+            mathcrab_parser::parse_statement("u := 1/2 + 3 + 1").ok()
+        );
+    }
+
+    #[test]
+    fn raw_source_rebuild_keeps_the_caret_place() {
+        // `|` marks the caret before and after the edit.
+        for (invalid, delete, typed, expected) in [
+            ("u := 1@|/2 + 3", false, "7", "u := 17/2 + 3"),
+            ("u := 1/2 + |@34", true, "7", "u := 1/2 + 734"),
+            ("u := 1/2 + 3@|4", false, "7", "u := 1/2 + 374"),
+            ("u := (1 + 2)@|", false, "*5", "u := (1 + 2)*5"),
+            ("f'(3)@|", false, "+1", "f'(3) + 1"),
+        ] {
+            let caret = invalid.chars().position(|ch| ch == '|').expect("caret");
+            let mut ed = StructEditor::from_stored_source(&invalid.replace('|', ""));
+            let path = ed.cursor().path.clone();
+            ed.set_cursor(EditCursor::new(path, caret));
+            ed.apply(if delete {
+                MathEditAction::Delete
+            } else {
+                MathEditAction::Backspace
+            });
+            type_text(&mut ed, typed);
+            let expected = StructEditor::from_source(expected).expect("valid");
+            assert_eq!(ed.stmt(), expected.stmt(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn raw_source_takes_typed_operators_literally_until_valid() {
+        let mut ed = StructEditor::from_stored_source("u := (1/2");
+        type_text(&mut ed, " + 3");
+        assert_eq!(ed.to_canonical_source(), "u := (1/2 + 3");
+        assert!(ed.to_statement().is_none());
+        type_text(&mut ed, ")*2");
+        assert_eq!(
+            ed.stmt(),
+            StructEditor::from_source("u := (1/2 + 3)*2")
+                .expect("valid")
+                .stmt()
+        );
+
+        // Typing over the selected invalid text starts a fresh expression.
+        let mut ed = StructEditor::from_stored_source("1 + @");
+        ed.apply(MathEditAction::ExpandSelection);
+        type_text(&mut ed, "x=");
+        assert!(matches!(ed.stmt(), MathEditStmt::Evaluate { .. }));
     }
 
     #[test]

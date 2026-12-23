@@ -130,8 +130,12 @@ fn is_ident_start(c: char) -> bool {
         || (c != 'ᵀ' && (c.is_alphabetic() || matches!(c, '_' | '°' | '℃' | '℉' | '∂')))
 }
 
+/// Prime marks may follow, but not start, a name (`f'`, `y''`, `x′`).
 fn is_ident_continue(c: char) -> bool {
-    c.is_ascii_digit() || is_ident_start(c) || (!c.is_ascii() && c.is_alphanumeric() && c != 'ᵀ')
+    c.is_ascii_digit()
+        || matches!(c, '\'' | '′')
+        || is_ident_start(c)
+        || (!c.is_ascii() && c.is_alphanumeric() && c != 'ᵀ')
 }
 
 /// Coarse role of an ASCII character at the start of a token.
@@ -191,7 +195,7 @@ fn skip_name(src: &str, mut end: usize) -> usize {
             end += 1;
         }
         match char_at(src, end) {
-            Some(next) if !next.is_ascii() && is_ident_continue(next) => end += next.len_utf8(),
+            Some(next) if is_ident_continue(next) => end += next.len_utf8(),
             _ => return end,
         }
     }

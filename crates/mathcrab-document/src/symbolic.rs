@@ -1168,7 +1168,7 @@ fn worksheet_glyphs(text: &str) -> String {
         out.push_str(&rest[..start]);
         let word = &rest[start..];
         let end = word
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'' | '′')))
             .unwrap_or(word.len());
         out.push_str(match &word[..end] {
             "pi" => "π",
