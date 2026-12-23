@@ -132,6 +132,11 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
+            extra_flags=()
+            if [[ "$VERSION" == *-* ]]; then
+              extra_flags+=(--prerelease)
+            fi
             gh release create "$TAG" dist/* --draft --verify-tag \
+              "${extra_flags[@]}" \
               --title "Mathcrab $VERSION" --notes-file notes.md
           fi
