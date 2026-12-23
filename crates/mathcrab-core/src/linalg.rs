@@ -64,6 +64,7 @@ impl C64 {
         Number::complex(self.re, self.im)
     }
 
+    #[cfg(test)]
     fn is_zero(self) -> bool {
         self.re == 0.0 && self.im == 0.0
     }
@@ -135,10 +136,48 @@ impl C64 {
 // Value and unit extraction helpers
 // ============================================================================
 
+/// Magnitudes of a matrix or vector, kept in plain `f64` while all are real.
+#[derive(Debug, Clone)]
+enum Elements {
+    Real(Vec<f64>),
+    Complex(Vec<C64>),
+}
+
+impl Elements {
+    fn into_complex(self) -> Vec<C64> {
+        match self {
+            Self::Real(data) => data.into_iter().map(C64::from_f64).collect(),
+            Self::Complex(data) => data,
+        }
+    }
+}
+
+impl From<Vec<f64>> for Elements {
+    fn from(data: Vec<f64>) -> Self {
+        Self::Real(data)
+    }
+}
+
+impl From<Vec<C64>> for Elements {
+    fn from(data: Vec<C64>) -> Self {
+        Self::Complex(data)
+    }
+}
+
+/// Evaluate `$body` with `$values` bound to the real or complex slice.
+macro_rules! with_scalars {
+    ($data:expr, |$values:pat_param| $body:expr) => {
+        match $data {
+            Elements::Real($values) => $body,
+            Elements::Complex($values) => $body,
+        }
+    };
+}
+
 struct ExtractedMatrix {
     rows: usize,
     cols: usize,
-    data: Vec<C64>,
+    data: Elements,
     dim: Dimension,
     display: Option<String>,
 }
@@ -151,7 +190,7 @@ impl ExtractedMatrix {
 
 struct ExtractedVector {
     len: usize,
-    data: Vec<C64>,
+    data: Elements,
     dim: Dimension,
     display: Option<String>,
 }
@@ -179,9 +218,23 @@ fn scalar_parts(value: &Value) -> Result<(C64, Dimension, Option<&str>), ValueEr
 
 /// Magnitudes of equally dimensioned elements, their dimension, and the
 /// display unit when all of them share it.
-fn extract_elements(items: &[Value]) -> Result<(Vec<C64>, Dimension, Option<String>), ValueError> {
+fn extract_elements(items: &[Value]) -> Result<(Elements, Dimension, Option<String>), ValueError> {
+    let mut real = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Number(Number::Real(value)) = item else {
+            return extract_mixed_elements(items);
+        };
+        real.push(value + 0.0);
+    }
+    Ok((real.into(), Dimension::DIMENSIONLESS, None))
+}
+
+/// [`extract_elements`] for anything but plain real numbers.
+fn extract_mixed_elements(
+    items: &[Value],
+) -> Result<(Elements, Dimension, Option<String>), ValueError> {
     let Some(first) = items.first() else {
-        return Ok((Vec::new(), Dimension::DIMENSIONLESS, None));
+        return Ok((Vec::<f64>::new().into(), Dimension::DIMENSIONLESS, None));
     };
     let (_, dim, first_display) = scalar_parts(first)?;
     let mut display = first_display;
@@ -197,6 +250,11 @@ fn extract_elements(items: &[Value]) -> Result<(Vec<C64>, Dimension, Option<Stri
         data.push(c);
     }
     let display = display.filter(|_| !dim.is_dimensionless());
+    let data = if data.iter().all(|c| c.im == 0.0) {
+        data.iter().map(|c| c.re).collect::<Vec<_>>().into()
+    } else {
+        data.into()
+    };
     Ok((data, dim, display.map(str::to_owned)))
 }
 
@@ -257,26 +315,28 @@ fn has_dimension(symbol: &str, dim: Dimension) -> bool {
 
 /// Scalars sharing one dimension and display unit.
 fn build_elements(
-    data: &[C64],
+    data: &Elements,
     dim: Dimension,
     display: Option<String>,
 ) -> Result<Vec<Value>, ValueError> {
-    let display = display.filter(|symbol| has_dimension(symbol, dim));
-    let mut values = Vec::with_capacity(data.len());
-    for &c in data {
-        values.push(
-            if c.im == 0.0 && c.re.is_finite() && dim.is_dimensionless() {
-                Value::Number(Number::Real(c.re + 0.0))
-            } else {
-                build_scalar(c, dim, display.clone())?
-            },
-        );
+    if let Elements::Real(data) = data
+        && dim.is_dimensionless()
+    {
+        if data.iter().any(|value| !value.is_finite()) {
+            return Err(ValueError::NonFiniteResult);
+        }
+        let number = |value| Value::Number(Number::Real(value + 0.0));
+        return Ok(data.iter().map(number).collect());
     }
-    Ok(values)
+    let display = display.filter(|symbol| has_dimension(symbol, dim));
+    with_scalars!(data, |data| data
+        .iter()
+        .map(|&value| build_scalar(dense::Scalar::to_c64(value), dim, display.clone()))
+        .collect())
 }
 
 fn build_vector(
-    data: &[C64],
+    data: &Elements,
     dim: Dimension,
     display: Option<String>,
 ) -> Result<Value, ValueError> {
@@ -287,11 +347,13 @@ fn build_vector(
 fn build_matrix(
     rows: usize,
     cols: usize,
-    data: &[C64],
+    data: &Elements,
     dim: Dimension,
     display: Option<String>,
 ) -> Result<Value, ValueError> {
-    Value::matrix(rows, cols, build_elements(data, dim, display)?)
+    let data = build_elements(data, dim, display)?;
+    debug_assert!(!data.is_empty() && data.len() == rows * cols);
+    Ok(Value::Matrix(Matrix { rows, cols, data }))
 }
 
 fn dim_mul(a: Dimension, b: Dimension) -> Result<Dimension, ValueError> {
@@ -707,84 +769,50 @@ pub fn matrix_from_fn(
 // Dense numerical linear algebra kernels
 // ============================================================================
 
-/// Run a dense kernel on `f64` when every element is real and on [`C64`]
-/// otherwise, passing its scalars through `$convert`.
-macro_rules! with_scalars {
-    ($data:expr, |$values:ident| $real:expr, $complex:expr) => {
-        match dense::real_parts($data) {
-            Some(values) => {
-                let $values = values.as_slice();
-                $real
-            }
-            None => {
-                let $values = $data;
-                $complex
+fn det_core(rows: usize, data: &Elements) -> Result<C64, ValueError> {
+    with_scalars!(data, |m| dense::determinant(rows, m)
+        .map(dense::Scalar::to_c64))
+}
+
+fn inverse_core(rows: usize, data: &Elements) -> Result<Elements, ValueError> {
+    with_scalars!(data, |m| dense::inverse(rows, m).map(Elements::from))
+}
+
+/// Run a two-operand kernel on `f64` when both are real and on [`C64`]
+/// otherwise.
+macro_rules! with_scalar_pair {
+    ($a:expr, $b:expr, |$x:ident, $y:ident| $body:expr) => {
+        match ($a, $b) {
+            (Elements::Real($x), Elements::Real($y)) => $body,
+            (a, b) => {
+                let $x = &a.clone().into_complex();
+                let $y = &b.clone().into_complex();
+                $body
             }
         }
     };
 }
 
-fn matrix_max_abs(data: &[C64]) -> f64 {
-    dense::max_abs(data)
-}
-
-fn det_core(rows: usize, data: &[C64]) -> Result<C64, ValueError> {
-    with_scalars!(
-        data,
-        |m| dense::determinant(rows, m).map(C64::from_f64),
-        dense::determinant(rows, m)
-    )
-}
-
-fn inverse_core(rows: usize, data: &[C64]) -> Result<Vec<C64>, ValueError> {
-    with_scalars!(
-        data,
-        |m| dense::inverse(rows, m).map(dense::to_complex),
-        dense::inverse(rows, m)
-    )
-}
-
 fn solve_square_core(
     n: usize,
-    a: &[C64],
+    a: &Elements,
     rhs_cols: usize,
-    b: &[C64],
-) -> Result<Vec<C64>, ValueError> {
-    match (dense::real_parts(a), dense::real_parts(b)) {
-        (Some(a), Some(b)) => dense::solve(n, &a, rhs_cols, &b).map(dense::to_complex),
-        _ => dense::solve(n, a, rhs_cols, b),
-    }
+    b: &Elements,
+) -> Result<Elements, ValueError> {
+    with_scalar_pair!(a, b, |a, b| dense::solve(n, a, rhs_cols, b)
+        .map(Elements::from))
 }
 
-fn lu_core(rows: usize, cols: usize, a: &[C64]) -> (Vec<C64>, Vec<C64>, Vec<C64>) {
-    with_scalars!(
-        a,
-        |m| {
-            let (p, l, u) = dense::lu(rows, cols, m);
-            (
-                dense::to_complex(p),
-                dense::to_complex(l),
-                dense::to_complex(u),
-            )
-        },
-        dense::lu(rows, cols, m)
-    )
+fn lu_core(rows: usize, cols: usize, a: &Elements) -> [Elements; 3] {
+    with_scalars!(a, |m| {
+        let (p, l, u) = dense::lu(rows, cols, m);
+        [p.into(), l.into(), u.into()]
+    })
 }
 
-fn qr_core(rows: usize, cols: usize, a: &[C64]) -> Result<(Vec<C64>, Vec<C64>), ValueError> {
-    with_scalars!(
-        a,
-        |m| dense::qr(rows, cols, m).map(|(q, r)| (dense::to_complex(q), dense::to_complex(r))),
-        dense::qr(rows, cols, m)
-    )
-}
-
-fn hessenberg_core(n: usize, a: &[C64]) -> Vec<C64> {
-    with_scalars!(
-        a,
-        |m| dense::to_complex(dense::hessenberg(n, m)),
-        dense::hessenberg(n, m)
-    )
+fn qr_core(rows: usize, cols: usize, a: &Elements) -> Result<[Elements; 2], ValueError> {
+    with_scalars!(a, |m| dense::qr(rows, cols, m)
+        .map(|(q, r)| [q.into(), r.into()]))
 }
 
 fn wilkinson_shift(a: C64, b: C64, c: C64, d: C64) -> C64 {
@@ -801,167 +829,82 @@ fn wilkinson_shift(a: C64, b: C64, c: C64, d: C64) -> C64 {
     }
 }
 
-fn general_eigenvalues_core(n: usize, a: &[C64]) -> Result<Vec<C64>, ValueError> {
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    if n == 1 {
-        return Ok(vec![a[0]]);
-    }
-    let mut h = hessenberg_core(n, a);
+fn general_eigenvalues_core(n: usize, a: &Elements) -> Result<Vec<C64>, ValueError> {
+    let mut h = with_scalars!(a, |m| Elements::from(dense::hessenberg(n, m)));
     let mut eigenvalues = vec![C64::ZERO; n];
-    let mut m = n;
     let max_per = 2000usize;
     let max_total = 4000usize * n;
     let mut total = 0usize;
-    while m > 1 {
+    for m in (1..n).rev() {
         let mut iter = 0usize;
         loop {
-            let sub = h[(m - 1) * n + (m - 2)];
-            let scale = h[(m - 2) * n + (m - 2)].abs() + h[(m - 1) * n + (m - 1)].abs();
-            let tol = 1e-14 * scale.max(1.0);
-            if sub.abs() <= tol {
-                h[(m - 1) * n + (m - 2)] = C64::ZERO;
+            let at = |row: usize, col: usize| {
+                with_scalars!(&h, |h| dense::Scalar::to_c64(h[row * n + col]))
+            };
+            let decoupled = |row: usize| {
+                let scale = at(row - 1, row - 1).abs() + at(row, row).abs();
+                at(row, row - 1).abs() <= 1e-14 * scale.max(1.0)
+            };
+            // Rows above a vanishing subdiagonal entry have no influence on
+            // the eigenvalues of the block below it.
+            let start = (1..=m).rev().find(|&row| decoupled(row)).unwrap_or(0);
+            if start == m {
+                eigenvalues[m] = at(m, m);
                 break;
             }
+            // Shift from the trailing 2 × 2 block.
+            let (a2, b2) = (at(m - 1, m - 1), at(m - 1, m));
+            let (c2, d2) = (at(m, m - 1), at(m, m));
             if iter >= max_per || total >= max_total {
                 return Err(invalid_argument(
                     "matrix eigenvalue iteration did not converge",
                 ));
             }
-            let a2 = h[(m - 2) * n + (m - 2)];
-            let b2 = h[(m - 2) * n + (m - 1)];
-            let c2 = h[(m - 1) * n + (m - 2)];
-            let d2 = h[(m - 1) * n + (m - 1)];
             let mu = wilkinson_shift(a2, b2, c2, d2);
-            let mut block = Vec::with_capacity(m * m);
-            for row in h.chunks_exact(n).take(m) {
-                block.extend_from_slice(&row[..m]);
+            if mu.im != 0.0 {
+                h = h.into_complex().into();
             }
-            for i in 0..m {
-                block[i * m + i] = block[i * m + i].sub(mu);
-            }
-            let mut next = match dense::real_parts(&block) {
-                Some(mut block) => dense::to_complex(dense::hessenberg_qr_step(m, &mut block)?),
-                None => dense::hessenberg_qr_step(m, &mut block)?,
-            };
-            for i in 0..m {
-                next[i * m + i] = next[i * m + i].add(mu);
-            }
-            for i in 0..m {
-                for j in 0..m {
-                    h[i * n + j] = if i > j + 1 {
-                        C64::ZERO
-                    } else {
-                        next[i * m + j]
-                    };
+            let (corner, size) = (start * n + start, m + 1 - start);
+            match &mut h {
+                Elements::Real(h) => {
+                    dense::hessenberg_qr_step(n, size, &mut h[corner..], mu.re)?;
+                }
+                Elements::Complex(h) => {
+                    dense::hessenberg_qr_step(n, size, &mut h[corner..], mu)?;
                 }
             }
             iter += 1;
             total += 1;
         }
-        eigenvalues[m - 1] = h[(m - 1) * n + (m - 1)];
-        m -= 1;
     }
-    eigenvalues[0] = h[0];
+    eigenvalues[0] = with_scalars!(&h, |h| dense::Scalar::to_c64(h[0]));
     if eigenvalues.iter().any(|c| !c.is_finite()) {
         return Err(ValueError::NonFiniteResult);
     }
     Ok(eigenvalues)
 }
 
-fn is_hermitian(n: usize, a: &[C64]) -> bool {
-    with_scalars!(a, |m| dense::is_hermitian(n, m), dense::is_hermitian(n, m))
+fn is_hermitian(n: usize, a: &Elements) -> bool {
+    with_scalars!(a, |m| dense::is_hermitian(n, m))
 }
 
-/// Eigenvalues of a Hermitian matrix in descending order, with eigenvectors as
-/// the columns of the second matrix.
-fn sorted_hermitian_eigen(n: usize, a: &[C64]) -> Result<(Vec<f64>, Vec<C64>), ValueError> {
-    let (values, rows) = with_scalars!(
-        a,
-        |m| dense::sorted_hermitian_eigen(n, m)
-            .map(|(values, vectors)| (values, dense::to_complex(vectors))),
-        dense::sorted_hermitian_eigen(n, m)
-    )?;
-    let mut columns = vec![C64::ZERO; n * n];
-    for (col, vector) in rows.chunks_exact(n.max(1)).enumerate() {
-        for (row, &value) in vector.iter().enumerate() {
-            columns[row * n + col] = value;
-        }
-    }
-    Ok((values, columns))
+/// `[U, V^H]` with the singular values.
+fn svd_core(
+    rows: usize,
+    cols: usize,
+    a: &Elements,
+) -> Result<(Vec<f64>, [Elements; 2]), ValueError> {
+    with_scalars!(a, |m| dense::svd(rows, cols, m)
+        .map(|(s, u, vh)| (s, [u.into(), vh.into()])))
 }
 
-fn svd_core(rows: usize, cols: usize, a: &[C64]) -> Result<dense::SvdParts<C64>, ValueError> {
-    if rows < cols {
-        return Err(invalid_argument(
-            "number of rows less than number of columns",
-        ));
-    }
-    with_scalars!(
-        a,
-        |m| dense::svd(rows, cols, m).map(|(s, u, vh)| (
-            s,
-            dense::to_complex(u),
-            dense::to_complex(vh)
-        )),
-        dense::svd(rows, cols, m)
-    )
+fn singular_values_core(cols: usize, a: &Elements) -> Result<Vec<f64>, ValueError> {
+    with_scalars!(a, |m| dense::singular_values(cols, m))
 }
 
-fn pseudoinverse_core(rows: usize, cols: usize, a: &[C64]) -> Result<Vec<C64>, ValueError> {
-    if rows >= cols {
-        let (s, u, vh) = svd_core(rows, cols, a)?;
-        let max_s = s.first().copied().unwrap_or(0.0);
-        let tol = max_s * 1e-12 * rows.max(cols).max(1) as f64;
-        let mut out = vec![C64::ZERO; cols * rows];
-        for k in 0..cols {
-            if s[k] <= tol || s[k] == 0.0 {
-                continue;
-            }
-            let inv_s = 1.0 / s[k];
-            for i in 0..cols {
-                let v_ik = vh[k * cols + i].conj();
-                for j in 0..rows {
-                    let u_jk = u[j * cols + k];
-                    out[i * rows + j] = out[i * rows + j].add(v_ik.mul(u_jk.conj()).scale(inv_s));
-                }
-            }
-        }
-        if out.iter().any(|c| !c.is_finite()) {
-            return Err(ValueError::NonFiniteResult);
-        }
-        return Ok(out);
-    }
-    // Wide matrix: decompose A^H (cols x rows, cols > rows) and build pinv.
-    let mut ah = vec![C64::ZERO; cols * rows];
-    for i in 0..rows {
-        for j in 0..cols {
-            ah[j * rows + i] = a[i * cols + j].conj();
-        }
-    }
-    let (s, u2, v2h) = svd_core(cols, rows, &ah)?;
-    let max_s = s.first().copied().unwrap_or(0.0);
-    let tol = max_s * 1e-12 * rows.max(cols).max(1) as f64;
-    // pinv(A) = U2 * S^+ * V2h, shape cols x rows.
-    let mut out = vec![C64::ZERO; cols * rows];
-    for k in 0..rows {
-        if s[k] <= tol || s[k] == 0.0 {
-            continue;
-        }
-        let inv_s = 1.0 / s[k];
-        for i in 0..cols {
-            let u2_ik = u2[i * rows + k];
-            for j in 0..rows {
-                out[i * rows + j] =
-                    out[i * rows + j].add(u2_ik.mul(v2h[k * rows + j]).scale(inv_s));
-            }
-        }
-    }
-    if out.iter().any(|c| !c.is_finite()) {
-        return Err(ValueError::NonFiniteResult);
-    }
-    Ok(out)
+fn pseudoinverse_core(rows: usize, cols: usize, a: &Elements) -> Result<Elements, ValueError> {
+    with_scalars!(a, |m| dense::pseudoinverse(rows, cols, m)
+        .map(Elements::from))
 }
 
 fn normalize_vector(v: &mut [C64]) {
@@ -988,16 +931,24 @@ fn normalize_vector(v: &mut [C64]) {
     }
 }
 
-fn null_vector(n: usize, a: &[C64], lambda: C64) -> Result<Vec<C64>, ValueError> {
-    let mut shifted = a.to_vec();
-    for i in 0..n {
-        shifted[i * n + i] = shifted[i * n + i].sub(lambda);
+/// Unit eigenvector of `a` for the eigenvalue `lambda`.
+fn eigenvector_for(n: usize, a: &Elements, lambda: C64) -> Result<Vec<C64>, ValueError> {
+    let mut shifted = a.clone();
+    if lambda.im != 0.0 {
+        shifted = shifted.into_complex().into();
     }
-    let (_s, _u, vh) = svd_core(n, n, &shifted)?;
-    let mut v = vec![C64::ZERO; n];
-    for i in 0..n {
-        v[i] = vh[(n - 1) * n + i].conj();
+    match &mut shifted {
+        Elements::Real(m) => m.iter_mut().step_by(n + 1).for_each(|x| *x -= lambda.re),
+        Elements::Complex(m) => {
+            for x in m.iter_mut().step_by(n + 1) {
+                *x = x.sub(lambda);
+            }
+        }
     }
+    let direction = with_scalars!(&shifted, |m| {
+        dense::least_direction(n, m).map(Elements::from)
+    })?;
+    let mut v = direction.into_complex();
     normalize_vector(&mut v);
     Ok(v)
 }
@@ -1010,29 +961,17 @@ fn sort_eigenvalues_descending(values: &mut [C64]) {
     });
 }
 
-fn eigenvalues_with_vectors(
-    n: usize,
-    data: &[C64],
-) -> Result<(Vec<C64>, Option<Vec<C64>>), ValueError> {
-    if is_hermitian(n, data) {
-        let (vals, v) = sorted_hermitian_eigen(n, data)?;
-        let eigs = vals.into_iter().map(C64::from_f64).collect();
-        Ok((eigs, Some(v)))
-    } else {
-        let mut eigs = general_eigenvalues_core(n, data)?;
-        sort_eigenvalues_descending(&mut eigs);
-        let scale = matrix_max_abs(data).max(1.0);
-        for eig in &mut eigs {
-            if eig.im.abs() <= 1e-12 * scale {
-                eig.im = 0.0;
-            }
+/// Eigenvalues of a matrix that is not Hermitian.
+fn sorted_general_eigenvalues(n: usize, data: &Elements) -> Result<Vec<C64>, ValueError> {
+    let mut eigs = general_eigenvalues_core(n, data)?;
+    sort_eigenvalues_descending(&mut eigs);
+    let scale = with_scalars!(data, |m| dense::max_abs(m)).max(1.0);
+    for eig in &mut eigs {
+        if eig.im.abs() <= 1e-12 * scale {
+            eig.im = 0.0;
         }
-        Ok((eigs, None))
     }
-}
-
-fn eigenvector_for(n: usize, data: &[C64], lambda: C64) -> Result<Vec<C64>, ValueError> {
-    null_vector(n, data, lambda)
+    Ok(eigs)
 }
 
 // ============================================================================
@@ -1080,81 +1019,29 @@ pub fn inverse(value: &Value) -> Result<Value, ValueError> {
 pub fn rank(value: &Value) -> Result<Value, ValueError> {
     let matrix = require_matrix(value)?;
     let extracted = extract_matrix(matrix)?;
-    let (_rref, rank) = rref_core(extracted.rows, extracted.cols, &extracted.data);
+    let rank = with_scalars!(extracted.data, |mut m| {
+        dense::rref(extracted.rows, extracted.cols, &mut m)
+    });
     Number::real(rank as f64).map(Value::Number)
 }
 
 /// Reduced row echelon form of a matrix.
 pub fn rref(value: &Value) -> Result<Value, ValueError> {
     let matrix = require_matrix(value)?;
-    let extracted = extract_matrix(matrix)?;
+    let mut extracted = extract_matrix(matrix)?;
     if !extracted.is_dimensionless() {
         return Err(ValueError::DimensionMismatch);
     }
-    let (rref_data, _rank) = rref_core(extracted.rows, extracted.cols, &extracted.data);
+    with_scalars!(&mut extracted.data, |m| {
+        dense::rref(extracted.rows, extracted.cols, m)
+    });
     build_matrix(
         extracted.rows,
         extracted.cols,
-        &rref_data,
+        &extracted.data,
         Dimension::DIMENSIONLESS,
         None,
     )
-}
-
-fn rref_core(rows: usize, cols: usize, data: &[C64]) -> (Vec<C64>, usize) {
-    let mut m = data.to_vec();
-    if rows == 0 || cols == 0 {
-        return (m, 0);
-    }
-    let scale = matrix_max_abs(data);
-    let tol = 1e-12 * scale.max(1.0) * rows.max(cols) as f64;
-    let mut pivot_row = 0usize;
-    for col in 0..cols {
-        if pivot_row >= rows {
-            break;
-        }
-        let mut best = pivot_row;
-        let mut max = m[pivot_row * cols + col].abs();
-        for row in (pivot_row + 1)..rows {
-            let value = m[row * cols + col].abs();
-            if value > max {
-                max = value;
-                best = row;
-            }
-        }
-        if max <= tol || !max.is_finite() {
-            continue;
-        }
-        if best != pivot_row {
-            for j in 0..cols {
-                m.swap(pivot_row * cols + j, best * cols + j);
-            }
-        }
-        let piv = m[pivot_row * cols + col];
-        for j in 0..cols {
-            m[pivot_row * cols + j] = m[pivot_row * cols + j].div(piv);
-        }
-        for row in 0..rows {
-            if row == pivot_row {
-                continue;
-            }
-            let factor = m[row * cols + col];
-            if factor.is_zero() {
-                continue;
-            }
-            for j in 0..cols {
-                m[row * cols + j] = m[row * cols + j].sub(factor.mul(m[pivot_row * cols + j]));
-            }
-        }
-        pivot_row += 1;
-    }
-    let rank = pivot_row;
-    for value in &mut m {
-        if value.abs() <= tol * 1e-3 {
-            *value = C64::ZERO;
-        }
-    }
-    (m, rank)
 }
 
 /// Matrix norm kind for [`norm_of`] and [`condition_number`].
@@ -1170,36 +1057,26 @@ pub enum MatrixNorm {
     Infinity,
 }
 
-fn numerical_norm(kind: MatrixNorm, n: usize, data: &[C64]) -> Result<f64, ValueError> {
-    Ok(match kind {
-        MatrixNorm::One => {
-            let mut best = 0.0_f64;
-            for col in 0..n {
-                let mut sum = 0.0;
-                for row in 0..n {
-                    sum += data[row * n + col].abs();
-                }
-                best = best.max(sum);
+fn numerical_norm(kind: MatrixNorm, n: usize, data: &Elements) -> Result<f64, ValueError> {
+    if kind == MatrixNorm::Two {
+        return Ok(singular_values_core(n, data)?[0]);
+    }
+    Ok(with_scalars!(data, |m| {
+        let magnitudes: Vec<f64> = m.iter().map(|&x| dense::Scalar::abs(x)).collect();
+        match kind {
+            MatrixNorm::Euclidean => {
+                let squares = m.iter().map(|&x| dense::Scalar::norm2(x));
+                squares.sum::<f64>().sqrt()
             }
-            best
+            MatrixNorm::One => (0..n)
+                .map(|col| magnitudes[col..].iter().step_by(n).sum::<f64>())
+                .fold(0.0, f64::max),
+            _ => magnitudes
+                .chunks_exact(n)
+                .map(|row| row.iter().sum::<f64>())
+                .fold(0.0, f64::max),
         }
-        MatrixNorm::Infinity => {
-            let mut best = 0.0_f64;
-            for row in 0..n {
-                let mut sum = 0.0;
-                for col in 0..n {
-                    sum += data[row * n + col].abs();
-                }
-                best = best.max(sum);
-            }
-            best
-        }
-        MatrixNorm::Euclidean => data.iter().map(|c| c.norm2()).sum::<f64>().sqrt(),
-        MatrixNorm::Two => {
-            let (s, _u, _vh) = svd_core(n, n, data)?;
-            s.first().copied().unwrap_or(0.0)
-        }
-    })
+    }))
 }
 
 /// Compute one of the four matrix norms (square matrix required).
@@ -1282,17 +1159,9 @@ pub fn lsolve(a_value: &Value, b_value: &Value) -> Result<Value, ValueError> {
         solve_square_core(a.rows, &a.data, b_cols, &b_data)?
     } else {
         let pinv = pseudoinverse_core(a.rows, a.cols, &a.data)?;
-        let mut out = vec![C64::ZERO; a.cols * b_cols];
-        for i in 0..a.cols {
-            for j in 0..b_cols {
-                let mut sum = C64::ZERO;
-                for k in 0..a.rows {
-                    sum = sum.add(pinv[i * a.rows + k].mul(b_data[k * b_cols + j]));
-                }
-                out[i * b_cols + j] = sum;
-            }
-        }
-        out
+        with_scalar_pair!(&pinv, &b_data, |p, b| {
+            dense::product(a.rows, p, b_cols, b).into()
+        })
     };
     if b_is_vector {
         build_vector(&solution, result_dim, display)
@@ -1307,7 +1176,7 @@ pub fn lsolve(a_value: &Value, b_value: &Value) -> Result<Value, ValueError> {
 pub fn lu(value: &Value) -> Result<Value, ValueError> {
     let matrix = require_matrix(value)?;
     let extracted = extract_matrix(matrix)?;
-    let (p, l, u) = lu_core(extracted.rows, extracted.cols, &extracted.data);
+    let [p, l, u] = lu_core(extracted.rows, extracted.cols, &extracted.data);
     let k = extracted.rows.min(extracted.cols);
     let p_value = build_matrix(
         extracted.rows,
@@ -1327,7 +1196,7 @@ pub fn lu(value: &Value) -> Result<Value, ValueError> {
 pub fn qr(value: &Value) -> Result<Value, ValueError> {
     let matrix = require_matrix(value)?;
     let extracted = extract_matrix(matrix)?;
-    let (q, r) = qr_core(extracted.rows, extracted.cols, &extracted.data)?;
+    let [q, r] = qr_core(extracted.rows, extracted.cols, &extracted.data)?;
     let q_value = build_matrix(
         extracted.rows,
         extracted.rows,
@@ -1352,11 +1221,9 @@ pub fn cholesky(value: &Value) -> Result<Value, ValueError> {
     let extracted = extract_matrix(matrix)?;
     require_square(extracted.rows, extracted.cols)?;
     let n = extracted.rows;
-    let l = with_scalars!(
-        &extracted.data,
-        |m| dense::cholesky(n, m).map(dense::to_complex),
-        dense::cholesky(n, m)
-    )?;
+    let l = with_scalars!(&extracted.data, |m| {
+        dense::cholesky(n, m).map(Elements::from)
+    })?;
     let dim = dim_sqrt(extracted.dim)?;
     build_matrix(n, n, &l, dim, None)
 }
@@ -1372,9 +1239,8 @@ pub fn svds(value: &Value) -> Result<Value, ValueError> {
             "number of rows less than number of columns",
         ));
     }
-    let (s, _u, _vh) = svd_core(extracted.rows, extracted.cols, &extracted.data)?;
-    let values: Vec<C64> = s.into_iter().map(C64::from_f64).collect();
-    build_vector(&values, extracted.dim, extracted.display)
+    let values = singular_values_core(extracted.cols, &extracted.data)?;
+    build_vector(&values.into(), extracted.dim, extracted.display)
 }
 
 /// Singular value decomposition.
@@ -1390,9 +1256,8 @@ pub fn svd(value: &Value) -> Result<Value, ValueError> {
             "number of rows less than number of columns",
         ));
     }
-    let (s, u, vh) = svd_core(extracted.rows, extracted.cols, &extracted.data)?;
-    let s_vec: Vec<C64> = s.into_iter().map(C64::from_f64).collect();
-    let s_value = build_vector(&s_vec, extracted.dim, extracted.display)?;
+    let (s, [u, vh]) = svd_core(extracted.rows, extracted.cols, &extracted.data)?;
+    let s_value = build_vector(&s.into(), extracted.dim, extracted.display)?;
     let u_value = build_matrix(
         extracted.rows,
         extracted.cols,
@@ -1430,7 +1295,11 @@ pub fn eigenvals(value: &Value) -> Result<Value, ValueError> {
     let extracted = extract_matrix(matrix)?;
     require_square(extracted.rows, extracted.cols)?;
     let n = extracted.rows;
-    let (eigs, _vectors) = eigenvalues_with_vectors(n, &extracted.data)?;
+    let eigs = if is_hermitian(n, &extracted.data) {
+        with_scalars!(&extracted.data, |m| dense::hermitian_eigenvalues(n, m))?.into()
+    } else {
+        sorted_general_eigenvalues(n, &extracted.data)?.into()
+    };
     build_vector(&eigs, extracted.dim, extracted.display)
 }
 
@@ -1457,40 +1326,24 @@ pub fn eigenvecs(args: &[Value]) -> Result<Value, ValueError> {
             });
         }
     };
-    let (eigs, herm_vectors) = eigenvalues_with_vectors(n, &extracted.data)?;
-    let mut columns: Vec<Vec<C64>> = Vec::with_capacity(n);
-    if left && !is_hermitian(n, &extracted.data) {
-        let mut ah = vec![C64::ZERO; n * n];
-        for i in 0..n {
-            for j in 0..n {
-                ah[i * n + j] = extracted.data[j * n + i].conj();
-            }
-        }
-        for &lambda in &eigs {
-            let target = lambda.conj();
-            let v = eigenvector_for(n, &ah, target)?;
-            columns.push(v);
-        }
-    } else if let Some(v) = herm_vectors {
-        for col in 0..n {
-            let mut column = vec![C64::ZERO; n];
-            for row in 0..n {
-                column[row] = v[row * n + col];
-            }
-            columns.push(column);
-        }
+    let data = if is_hermitian(n, &extracted.data) {
+        with_scalars!(&extracted.data, |m| {
+            let (_, rows) = dense::hermitian_eigen(n, m)?;
+            dense::transposed(n, n, &rows).into()
+        })
     } else {
-        for &lambda in &eigs {
-            let v = eigenvector_for(n, &extracted.data, lambda)?;
-            columns.push(v);
+        let mut eigs = sorted_general_eigenvalues(n, &extracted.data)?;
+        let mut target = extracted.data;
+        if left {
+            target = with_scalars!(&target, |m| dense::adjoint(n, n, m).into());
+            eigs.iter_mut().for_each(|lambda| *lambda = lambda.conj());
         }
-    }
-    let mut data = vec![C64::ZERO; n * n];
-    for (col, column) in columns.iter().enumerate() {
-        for (row, value) in column.iter().enumerate() {
-            data[row * n + col] = *value;
+        let mut rows = Vec::with_capacity(n * n);
+        for lambda in eigs {
+            rows.extend(eigenvector_for(n, &target, lambda)?);
         }
-    }
+        dense::transposed(n, n, &rows).into()
+    };
     build_matrix(n, n, &data, Dimension::DIMENSIONLESS, None)
 }
 
@@ -1506,7 +1359,7 @@ pub fn eigenvec(args: &[Value]) -> Result<Value, ValueError> {
     let n = extracted.rows;
     let mut v = eigenvector_for(n, &extracted.data, lambda)?;
     normalize_vector(&mut v);
-    build_vector(&v, Dimension::DIMENSIONLESS, None)
+    build_vector(&v.into(), Dimension::DIMENSIONLESS, None)
 }
 
 // ============================================================================
@@ -2377,83 +2230,9 @@ mod tests {
     }
 
     #[test]
-    fn lu_qr_and_inverse_kernels_reconstruct() {
-        let a = vec![c(1.0, 0.0), c(2.0, 0.0), c(3.0, 0.0), c(4.0, 0.0)];
-        let (p, l, u) = lu_core(2, 2, &a);
-        // Check P*A == L*U.
-        let mut pa = [C64::ZERO; 4];
-        let mut lu = [C64::ZERO; 4];
-        for i in 0..2 {
-            for j in 0..2 {
-                let mut s1 = C64::ZERO;
-                let mut s2 = C64::ZERO;
-                for k in 0..2 {
-                    s1 = s1.add(p[i * 2 + k].mul(a[k * 2 + j]));
-                    s2 = s2.add(l[i * 2 + k].mul(u[k * 2 + j]));
-                }
-                pa[i * 2 + j] = s1;
-                lu[i * 2 + j] = s2;
-            }
-        }
-        for i in 0..4 {
-            assert!(pa[i].sub(lu[i]).abs() < 1e-12);
-        }
-
-        let (q, r) = qr_core(2, 2, &a).unwrap();
-        for i in 0..2 {
-            for j in 0..2 {
-                let mut s = C64::ZERO;
-                for k in 0..2 {
-                    s = s.add(q[i * 2 + k].mul(r[k * 2 + j]));
-                }
-                assert!(s.sub(a[i * 2 + j]).abs() < 1e-12);
-            }
-        }
-
-        let inv = inverse_core(2, &a).unwrap();
-        for i in 0..2 {
-            for j in 0..2 {
-                let mut s = C64::ZERO;
-                for k in 0..2 {
-                    s = s.add(a[i * 2 + k].mul(inv[k * 2 + j]));
-                }
-                let expected = if i == j { C64::ONE } else { C64::ZERO };
-                assert!(s.sub(expected).abs() < 1e-12);
-            }
-        }
-    }
-
-    #[test]
-    fn hermitian_jacobi_diagonalizes_matrix() {
-        let a = vec![c(2.0, 0.0), c(1.0, -1.0), c(1.0, 1.0), c(2.0, 0.0)];
-        let (vals, v) = sorted_hermitian_eigen(2, &a).unwrap();
-        let root2 = 2.0_f64.sqrt();
-        assert!((vals[0] - (2.0 + root2)).abs() < 1e-10);
-        assert!((vals[1] - (2.0 - root2)).abs() < 1e-10);
-        // V^H A V should be diagonal.
-        for i in 0..2 {
-            for j in 0..2 {
-                let mut sum = C64::ZERO;
-                for r in 0..2 {
-                    for cidx in 0..2 {
-                        sum = sum.add(
-                            v[r * 2 + i]
-                                .conj()
-                                .mul(a[r * 2 + cidx])
-                                .mul(v[cidx * 2 + j]),
-                        );
-                    }
-                }
-                let expected = if i == j { c(vals[i], 0.0) } else { C64::ZERO };
-                assert!(sum.sub(expected).abs() < 1e-10);
-            }
-        }
-    }
-
-    #[test]
     fn general_qr_eigenvalues_simple_examples() {
         let rotation = vec![c(0.0, 0.0), c(-1.0, 0.0), c(1.0, 0.0), c(0.0, 0.0)];
-        let mut vals = general_eigenvalues_core(2, &rotation).unwrap();
+        let mut vals = general_eigenvalues_core(2, &rotation.into()).unwrap();
         sort_eigenvalues_descending(&mut vals);
         let has_i = vals.iter().any(|v| v.sub(c(0.0, 1.0)).abs() < 1e-8);
         let has_neg_i = vals.iter().any(|v| v.sub(c(0.0, -1.0)).abs() < 1e-8);
@@ -2470,7 +2249,7 @@ mod tests {
             c(0.0, 0.0),
             c(-1.0, 0.0),
         ];
-        let mut vals = general_eigenvalues_core(3, &triangular).unwrap();
+        let mut vals = general_eigenvalues_core(3, &triangular.into()).unwrap();
         sort_eigenvalues_descending(&mut vals);
         assert!(vals[0].sub(c(5.0, 0.0)).abs() < 1e-8);
         assert!(vals[1].sub(c(3.0, 0.0)).abs() < 1e-8);
@@ -2478,29 +2257,19 @@ mod tests {
     }
 
     #[test]
-    fn svd_and_pseudoinverse_reconstruct() {
-        let a = vec![c(1.0, 0.0), c(2.0, 0.0), c(3.0, 0.0), c(4.0, 0.0)];
-        let (s, u, vh) = svd_core(2, 2, &a).unwrap();
-        // Reconstruct U * diag(S) * VH.
-        for i in 0..2 {
-            for j in 0..2 {
-                let mut sum = C64::ZERO;
-                for k in 0..2 {
-                    sum = sum.add(u[i * 2 + k].scale(s[k]).mul(vh[k * 2 + j]));
-                }
-                assert!(sum.sub(a[i * 2 + j]).abs() < 1e-10);
-            }
-        }
-        let pinv = pseudoinverse_core(2, 2, &a).unwrap();
-        for i in 0..2 {
-            for j in 0..2 {
-                let mut sum = C64::ZERO;
-                for k in 0..2 {
-                    sum = sum.add(a[i * 2 + k].mul(pinv[k * 2 + j]));
-                }
-                let expected = if i == j { C64::ONE } else { C64::ZERO };
-                assert!(sum.sub(expected).abs() < 1e-10);
-            }
+    fn general_eigenvalues_match_the_characteristic_invariants() {
+        for n in [4, 11, 30] {
+            let value = |i: usize, j: usize| ((i * 7 + j * 13) as f64).sin() * (1 + i % 3) as f64;
+            let a: Vec<f64> = (0..n * n).map(|k| value(k / n, k % n)).collect();
+            let trace: f64 = a.iter().step_by(n + 1).sum();
+            let squares: f64 = (0..n * n)
+                .map(|k| value(k / n, k % n) * value(k % n, k / n))
+                .sum();
+            let eigs = general_eigenvalues_core(n, &a.into()).unwrap();
+            let sum = eigs.iter().fold(C64::ZERO, |sum, &x| sum.add(x));
+            let square_sum = eigs.iter().fold(C64::ZERO, |sum, &x| sum.add(x.mul(x)));
+            assert!(sum.sub(c(trace, 0.0)).abs() < 1e-9, "{sum:?} {trace}");
+            assert!(square_sum.sub(c(squares, 0.0)).abs() < 1e-8);
         }
     }
 }

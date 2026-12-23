@@ -2,7 +2,10 @@
 
 mod compiled;
 mod derivative;
+mod lanes;
 mod quick;
+mod variables;
+mod vm;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -27,7 +30,6 @@ use crate::calculus::{
     self, DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_SUM_PRODUCT_ITERATIONS, RealBound,
 };
 pub use crate::error::{EvalError, ValueError};
-use crate::hash::FastHash;
 use crate::linalg::{self, MAX_MATRIX_LEN, MatrixNorm};
 use crate::numeric::{
     Number, RoundMode, checked_atan2, checked_rem, checked_round, is_integer, polar_components,
@@ -40,11 +42,12 @@ use crate::ops::{
 use crate::program::{ConditionalBranch, ConditionalBranchKind, MAX_PROGRAM_STEPS, ProgramStep};
 use crate::solvers::{self, SolveBlockSpec, SolveResult};
 use crate::value::{
-    FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix, QuantityValue, RangeValue, Value,
-    ValueKind, is_scalar_element,
+    FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix, QuantityValue, RangeValue, RealWalk,
+    Value, ValueKind, is_scalar_element,
 };
-use compiled::{CompiledLoop, Flow, Sampler};
+use compiled::{CompiledLoop, LoopEnd, Sampler};
 use derivative::UserDerivative;
+use variables::Variables;
 
 enum EvaluatedSequence {
     Values(Vec<Value>),
@@ -314,7 +317,7 @@ impl<'a> EvalContext<'a> {
 /// left-to-right, so a region only sees definitions above it.
 #[derive(Debug)]
 pub struct Environment {
-    vars: HashMap<String, Value, FastHash>,
+    vars: Variables,
     origin: i64,
     tol: f64,
     ctol: f64,
@@ -340,7 +343,7 @@ impl Clone for Environment {
 impl Default for Environment {
     fn default() -> Self {
         Self {
-            vars: HashMap::default(),
+            vars: Variables::default(),
             origin: 0,
             tol: DEFAULT_TOL,
             ctol: solvers::DEFAULT_CTOL,
@@ -580,7 +583,10 @@ impl Environment {
     fn eval_cold_expr(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
         match expr {
             Expr::Compare { op, lhs, rhs } => self.eval_compare(*op, lhs, rhs, ctx),
-            Expr::Program(steps) => self.eval_program(steps, ctx),
+            Expr::Program(steps) => match compiled::run_program(self, expr, ctx) {
+                Some(value) => Ok(value),
+                None => self.eval_program(steps, ctx),
+            },
             Expr::Bool(flag) => Ok(Value::Bool(*flag)),
             Expr::String(text) => Ok(Value::String(text.clone())),
             Expr::Logical { op, lhs, rhs } => self.eval_logical(*op, lhs, rhs, ctx),
@@ -1274,7 +1280,10 @@ impl Environment {
             && ctx.frame.is_some_and(|caller| !caller.recursive)
             && let Some(result) = compiled::call_recursive(self, function, &args, ctx)
         {
-            return Ok(Value::Number(Number::Real(result)));
+            return Ok(result);
+        }
+        if let Some(result) = compiled::call_looping(self, function, &args, ctx) {
+            return Ok(result);
         }
         let frame = CallFrame {
             function,
@@ -1375,43 +1384,29 @@ impl Environment {
         let op = if is_product { BinOp::Mul } else { BinOp::Add };
 
         let sampler = Sampler::body(self, var, body, &scalar_ctx);
-        let mut step_value = |iter_val: Value| -> Result<Option<Value>, ValueError> {
-            if let Value::Number(Number::Real(x)) = iter_val
-                && let Some(b) = sampler.real(x)
-            {
-                let total = match &acc {
-                    None => Some(b),
-                    Some(Operand::Real(a)) => {
-                        let total = if is_product { a * b } else { a + b };
-                        total.is_finite().then_some(total + 0.0)
+        type Total<'v> = Option<Operand<'v>>;
+        let step_value =
+            |acc: &mut Total<'_>, iter_val: Value| -> Result<Option<Value>, ValueError> {
+                let term = match sampler.sample(iter_val)? {
+                    Value::Number(Number::Real(x)) => Operand::Real(x),
+                    value => {
+                        if let Some(sentinel) = sentinel_single(&value) {
+                            return Ok(Some(sentinel));
+                        }
+                        Operand::Owned(value)
                     }
-                    Some(_) => None,
                 };
-                if let Some(total) = total {
-                    acc = Some(Operand::Real(total));
-                    return Ok(None);
-                }
-            }
-            let term = match sampler.sample(iter_val)? {
-                Value::Number(Number::Real(x)) => Operand::Real(x),
-                value => {
-                    if let Some(sentinel) = sentinel_single(&value) {
-                        return Ok(Some(sentinel));
+                *acc = Some(match (acc.take(), term) {
+                    (None, term) => term,
+                    (Some(Operand::Real(a)), Operand::Real(b)) => {
+                        real_binary_op(op, a, b).map(Operand::number)?
                     }
-                    Operand::Owned(value)
-                }
+                    (Some(prev), term) => {
+                        Operand::Owned(apply_binary_op(op, &prev.into_cow(), &term.into_cow())?)
+                    }
+                });
+                Ok(None)
             };
-            acc = Some(match (acc.take(), term) {
-                (None, term) => term,
-                (Some(Operand::Real(a)), Operand::Real(b)) => {
-                    real_binary_op(op, a, b).map(Operand::number)?
-                }
-                (Some(prev), term) => {
-                    Operand::Owned(apply_binary_op(op, &prev.into_cow(), &term.into_cow())?)
-                }
-            });
-            Ok(None)
-        };
 
         match bounds {
             IterationBounds::Bounds { lower, upper } => {
@@ -1439,8 +1434,13 @@ impl Environment {
                         limit: MAX_SUM_PRODUCT_ITERATIONS,
                     });
                 }
-                for k in lo..=hi {
-                    if let Some(sentinel) = step_value(Value::Number(Number::Real(k as f64)))? {
+                let walk = RealWalk::integers(lo, count as usize);
+                if let Some(total) = sampler.fold(is_product, walk) {
+                    return Ok(total);
+                }
+                for item in walk {
+                    let item = Value::Number(Number::Real(item));
+                    if let Some(sentinel) = step_value(&mut acc, item)? {
                         return Ok(sentinel);
                     }
                 }
@@ -1457,9 +1457,14 @@ impl Environment {
                                 limit: MAX_SUM_PRODUCT_ITERATIONS,
                             });
                         }
+                        if let Some(walk) = range.real_elements()
+                            && let Some(total) = sampler.fold(is_product, walk)
+                        {
+                            return Ok(total);
+                        }
                         for idx in 0..range.len() {
                             let elem = range.element(idx)?;
-                            if let Some(sentinel) = step_value(elem)? {
+                            if let Some(sentinel) = step_value(&mut acc, elem)? {
                                 return Ok(sentinel);
                             }
                         }
@@ -1471,7 +1476,7 @@ impl Environment {
                             });
                         }
                         for item in items {
-                            if let Some(sentinel) = step_value(item)? {
+                            if let Some(sentinel) = step_value(&mut acc, item)? {
                                 return Ok(sentinel);
                             }
                         }
@@ -2358,7 +2363,7 @@ impl Environment {
     fn run_for_items<'p>(
         &self,
         var: &'p str,
-        items: impl Iterator<Item = impl LoopItem>,
+        mut items: impl Iterator<Item = impl LoopItem>,
         body: &'p [ProgramStep],
         scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
@@ -2366,16 +2371,31 @@ impl Environment {
     ) -> ProgramResult<StepFlow> {
         let mut last: Option<Box<Value>> = None;
         let mut fast = FastLoop::new(wanted);
-        for item in items {
-            if let Some(x) = item.real()
-                && let Some(flow) = fast.iterate(self, Some((var, x)), None, body, scope, ctx)
-            {
-                if flow == Flow::Break {
-                    break;
+        // Item loaded by compiled code that cannot use it.
+        let mut pending = None;
+        while let Some(mut item) = pending.take().or_else(|| items.next()) {
+            if let Some(first) = item.real() {
+                let next = || {
+                    let candidate = items.next()?;
+                    match candidate.real() {
+                        Some(real) => {
+                            item = candidate;
+                            Some(real)
+                        }
+                        None => {
+                            pending = Some(candidate);
+                            None
+                        }
+                    }
+                };
+                match fast.run(self, (Some(var), first), next, None, body, scope, ctx) {
+                    LoopEnd::Finished => continue,
+                    LoopEnd::Left => break,
+                    LoopEnd::Return(value) => return Ok(real_return(value)),
+                    // The last item loaded has to be interpreted.
+                    LoopEnd::Unfinished => {}
                 }
-                continue;
             }
-            fast.pause(scope);
             consume_program_budget(ctx)?;
             scope.set(var, item.into_value()?);
             match self.exec_program_steps(body, scope, ctx, wanted)? {
@@ -2389,7 +2409,6 @@ impl Environment {
                 }
             }
         }
-        fast.pause(scope);
         Ok(StepFlow::Normal(last))
     }
 
@@ -2405,13 +2424,12 @@ impl Environment {
         let mut last: Option<Box<Value>> = None;
         let mut fast = FastLoop::new(wanted);
         loop {
-            if let Some(flow) = fast.iterate(self, None, Some(condition), body, scope, ctx) {
-                if flow == Flow::Break {
-                    break;
-                }
-                continue;
+            let next = || Some(0.0);
+            match fast.run(self, (None, 0.0), next, Some(condition), body, scope, ctx) {
+                LoopEnd::Finished | LoopEnd::Left => break,
+                LoopEnd::Return(value) => return Ok(real_return(value)),
+                LoopEnd::Unfinished => {}
             }
-            fast.pause(scope);
             consume_program_budget(ctx)?;
             if !self.eval_program_condition(condition, scope, ctx)? {
                 break;
@@ -2427,7 +2445,6 @@ impl Environment {
                 }
             }
         }
-        fast.pause(scope);
         Ok(StepFlow::Normal(last))
     }
 
@@ -3249,63 +3266,58 @@ impl LoopItem for Result<Value, ValueError> {
 /// keeps very short loops free of compilation. An iteration the compiled body
 /// cannot finish is interpreted as well; after a few of those the loop stays
 /// interpreted.
-struct FastLoop<'k> {
-    compiled: Option<CompiledLoop<'k>>,
+struct FastLoop {
     /// Iterations to interpret before the next attempt to compile.
     warm_up: usize,
     attempts_left: usize,
 }
 
-impl<'k> FastLoop<'k> {
+impl FastLoop {
     /// A loop whose value is `wanted` has to materialise it and is always
     /// interpreted.
     fn new(wanted: bool) -> Self {
         Self {
-            compiled: None,
             warm_up: 2,
             attempts_left: if wanted { 0 } else { 4 },
         }
     }
 
-    /// Run one iteration, or return `None` when it has to be interpreted; the
-    /// caller must then call [`Self::pause`] first.
+    /// Run as many iterations as possible, beginning with the given loop
+    /// variable and value; `next` loads the following values.
     #[inline]
-    fn iterate(
+    #[allow(clippy::too_many_arguments)]
+    fn run(
         &mut self,
-        env: &'k Environment,
-        item: Option<(&str, f64)>,
+        env: &Environment,
+        (variable, first): (Option<&str>, f64),
+        next: impl FnMut() -> Option<f64>,
         condition: Option<&Expr>,
         body: &[ProgramStep],
         scope: &mut ProgramScope<'_>,
-        ctx: &EvalContext<'k>,
-    ) -> Option<Flow> {
-        if self.compiled.is_none() {
-            if self.attempts_left == 0 {
-                return None;
-            }
-            if self.warm_up > 0 {
-                self.warm_up -= 1;
-                return None;
-            }
-            self.attempts_left -= 1;
-            let variable = item.map(|(name, _)| name);
-            self.compiled = CompiledLoop::new(env, variable, condition, body, scope, ctx);
-            if self.compiled.is_none() {
+        ctx: &EvalContext<'_>,
+    ) -> LoopEnd {
+        if self.attempts_left == 0 {
+            return LoopEnd::Unfinished;
+        }
+        if self.warm_up > 0 {
+            self.warm_up -= 1;
+            return LoopEnd::Unfinished;
+        }
+        self.attempts_left -= 1;
+        self.warm_up = 1;
+        match CompiledLoop::new(env, variable, condition, body, scope, ctx) {
+            Some(mut compiled) => compiled.run(first, next, scope, ctx.budget),
+            None => {
                 self.attempts_left = 0;
+                LoopEnd::Unfinished
             }
         }
-        let value = item.map(|(_, value)| value);
-        self.compiled.as_mut()?.iterate(value, scope, ctx.budget)
     }
+}
 
-    /// Hand the current values back to the interpreter.
-    #[inline]
-    fn pause(&mut self, scope: &mut ProgramScope<'_>) {
-        if let Some(compiled) = self.compiled.take() {
-            compiled.store(scope);
-            self.warm_up = 1;
-        }
-    }
+/// Outcome of a `return` with a plain number.
+fn real_return(value: f64) -> StepFlow {
+    StepFlow::Return(Box::new(Value::Number(Number::Real(value))))
 }
 
 enum IfDecision {
@@ -4150,7 +4162,7 @@ fn check_call(
 fn lookup_callable<'v>(
     name: &str,
     ctx: &EvalContext<'v>,
-    globals: &'v HashMap<String, Value, FastHash>,
+    globals: &'v Variables,
 ) -> Option<Binding<'v>> {
     lookup_binding(name, ctx).or_else(|| {
         if ctx.frame.is_some() {
@@ -4220,16 +4232,6 @@ fn lowercase_name(name: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(name)
     }
-}
-
-/// Special functions with a real kernel, under their usual spellings.
-fn fast_real_builtin(name: &str) -> Option<fn(f64) -> Result<f64, ValueError>> {
-    Some(match name {
-        "erf" => crate::stdlib::special::erf_real,
-        "Gamma" | "gamma" | "Γ" => crate::stdlib::special::gamma_real,
-        "J0" | "j0" => crate::stdlib::bessel::j0_real,
-        _ => return None,
-    })
 }
 
 /// Builtin mapping one dimensionless number to another.

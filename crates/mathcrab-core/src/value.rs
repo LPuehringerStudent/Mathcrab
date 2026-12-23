@@ -286,18 +286,28 @@ impl RangeValue {
         false
     }
 
-    /// The elements as plain numbers, when they are dimensionless and walk
-    /// directly from the start.
-    pub(crate) fn real_elements(&self) -> Option<impl Iterator<Item = f64> + use<>> {
-        let len = self.len();
-        let last = self.start + len as f64 * self.step;
-        let direct = self.dim.is_dimensionless()
-            && self.start.is_finite()
-            && last.is_finite()
-            && !range_uses_interpolation(self.start, self.step, self.end, len);
-        let (start, step) = (self.start, self.step);
-        // Adding zero turns a negative zero into the canonical one.
-        direct.then(|| (0..len).map(move |index| start + index as f64 * step + 0.0))
+    /// The elements as plain numbers, when they are dimensionless and finite.
+    pub(crate) fn real_elements(&self) -> Option<RealWalk> {
+        if !self.dim.is_dimensionless() {
+            return None;
+        }
+        let (start, step, end, len) = (self.start, self.step, self.end, self.len());
+        let interpolated = range_uses_interpolation(start, step, end, len);
+        // No element exceeds these magnitudes.
+        let extremes = if interpolated {
+            [start * len as f64, end * len as f64]
+        } else {
+            [start, start + len as f64 * step]
+        };
+        let finite = extremes.iter().all(|x| x.is_finite()) && (end - start).is_finite();
+        finite.then_some(RealWalk {
+            start,
+            step,
+            end,
+            len: len as f64,
+            position: 0.0,
+            interpolated,
+        })
     }
 
     /// Iterate over every element, as [`RangeValue::element`] yields them.
@@ -331,6 +341,67 @@ impl RangeValue {
             QuantityValue::new(Number::real(raw)?, self.dim, self.display.clone())
                 .map(Value::Quantity)
         }
+    }
+}
+
+/// Iterator over the elements of a dimensionless range.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RealWalk {
+    start: f64,
+    step: f64,
+    end: f64,
+    /// Number of elements and of those already visited. Both are far below
+    /// the limit up to which an `f64` counts exactly.
+    len: f64,
+    position: f64,
+    interpolated: bool,
+}
+
+impl RealWalk {
+    /// Walk a valid range from its endpoints and step.
+    pub(crate) fn new(start: f64, step: f64, end: f64) -> Option<Self> {
+        RangeValue::new(start, step, end, Dimension::DIMENSIONLESS, None)
+            .ok()?
+            .real_elements()
+    }
+
+    /// Walk `len` integers from `start` on.
+    pub(crate) fn integers(start: i64, len: usize) -> Self {
+        Self {
+            start: start as f64,
+            step: 1.0,
+            end: start as f64,
+            len: len as f64,
+            position: 0.0,
+            interpolated: false,
+        }
+    }
+
+    /// Number of elements still to come.
+    #[inline]
+    pub(crate) fn remaining(&self) -> usize {
+        (self.len - self.position) as usize
+    }
+}
+
+impl Iterator for RealWalk {
+    type Item = f64;
+
+    #[inline]
+    fn next(&mut self) -> Option<f64> {
+        let position = self.position;
+        if position >= self.len {
+            return None;
+        }
+        self.position = position + 1.0;
+        let raw = if self.interpolated {
+            let intervals = self.len - 1.0;
+            (self.start * (intervals - position) + self.end * position) / intervals
+        } else {
+            self.start + position * self.step
+        };
+        // Adding zero turns a negative zero into the canonical one.
+        Some(raw + 0.0)
     }
 }
 

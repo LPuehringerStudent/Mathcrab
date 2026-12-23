@@ -4,13 +4,14 @@ use mathcrab_core::CompareOp;
 
 use crate::ParseError;
 
-/// One token. Names borrow from the source text, so producing and comparing
-/// them never allocates.
-#[derive(Debug, Clone, PartialEq)]
+/// One token. Names and string literals borrow from the source text, so
+/// producing and comparing tokens never allocates.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Tok<'a> {
     Num(f64),
     Ident(&'a str),
-    Str(String),
+    /// A valid literal with its quotes; see [`string_text`].
+    Str(&'a str),
     Bool(bool),
     Op(char),
     Define,
@@ -100,6 +101,11 @@ fn lex_string(src: &str, start: usize) -> Result<(String, usize), ParseError> {
     }
 }
 
+/// Text of the string literal in a [`Tok::Str`].
+pub(crate) fn string_text(literal: &str) -> Result<String, ParseError> {
+    lex_string(literal, 0).map(|(text, _)| text)
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic()
         || (c != 'ᵀ' && (c.is_alphabetic() || matches!(c, '_' | '°' | '℃' | '℉' | '∂')))
@@ -109,13 +115,67 @@ fn is_ident_continue(c: char) -> bool {
     c.is_ascii_digit() || is_ident_start(c) || (!c.is_ascii() && c.is_alphanumeric() && c != 'ᵀ')
 }
 
+/// Coarse role of an ASCII character at the start of a token.
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    /// Needs a look at what follows, or is not ASCII.
+    Other,
+    Space,
+    /// Letter or underscore.
+    Name,
+    Digit,
+    /// Always an operator of its own.
+    Single,
+}
+
+const CLASSES: [Class; 256] = {
+    let mut classes = [Class::Other; 256];
+    let mut byte = 0;
+    while byte < 128 {
+        classes[byte] = match byte as u8 {
+            // Backslash is the Mathcad equation line-break marker and does not
+            // contribute an operand in linear source.
+            b' ' | b'\\' | b'\t' | b'\n' | b'\r' => Class::Space,
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => Class::Name,
+            b'0'..=b'9' => Class::Digit,
+            b'+' | b'*' | b'/' | b'^' | b'(' | b')' | b',' | b'[' | b']' | b';' | b'{' | b'}'
+            | b'%' => Class::Single,
+            _ => Class::Other,
+        };
+        byte += 1;
+    }
+    classes
+};
+
+#[inline]
+fn class_at(bytes: &[u8], at: usize) -> Class {
+    bytes
+        .get(at)
+        .map_or(Class::Other, |&byte| CLASSES[usize::from(byte)])
+}
+
 /// Byte offset of the first position at or after `from` that is not a digit.
 #[inline]
-fn skip_digits(bytes: &[u8], from: usize) -> usize {
-    from + bytes[from..]
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count()
+fn skip_digits(bytes: &[u8], mut from: usize) -> usize {
+    while class_at(bytes, from) == Class::Digit {
+        from += 1;
+    }
+    from
+}
+
+/// End of the name that continues at byte `end`.
+#[inline]
+fn skip_name(src: &str, mut end: usize) -> usize {
+    let bytes = src.as_bytes();
+    loop {
+        while matches!(class_at(bytes, end), Class::Name | Class::Digit) {
+            end += 1;
+        }
+        match char_at(src, end) {
+            Some(next) if !next.is_ascii() && is_ident_continue(next) => end += next.len_utf8(),
+            _ => return end,
+        }
+    }
 }
 
 /// Lex the number literal at byte `start`, returning its value and end offset.
@@ -172,32 +232,52 @@ pub(crate) fn lex(src: &str) -> Result<Vec<(usize, Tok<'_>)>, ParseError> {
     let bytes = src.as_bytes();
     let mut out = Vec::with_capacity(src.len() / 2 + 1);
     let mut i = 0;
-    while let Some(c) = char_at(src, i) {
+    while i < bytes.len() {
+        match class_at(bytes, i) {
+            Class::Space => {
+                i += 1;
+                continue;
+            }
+            Class::Name => {
+                let end = skip_name(src, i + 1);
+                let tok = match &src[i..end] {
+                    "true" => Tok::Bool(true),
+                    "false" => Tok::Bool(false),
+                    name => Tok::Ident(name),
+                };
+                out.push((i, tok));
+                i = end;
+                continue;
+            }
+            Class::Digit => {
+                let (value, end) = lex_number(src, i)?;
+                out.push((i, Tok::Num(value)));
+                i = end;
+                continue;
+            }
+            Class::Single => {
+                out.push((i, Tok::Op(char::from(bytes[i]))));
+                i += 1;
+                continue;
+            }
+            Class::Other => {}
+        }
+        let Some(c) = char_at(src, i) else {
+            break;
+        };
         let after = i + c.len_utf8();
-        // Backslash is the Mathcad equation line-break marker and does not
-        // contribute an operand in linear source.
-        if c == ' ' || c == '\\' || c.is_whitespace() {
+        if c.is_whitespace() {
             i = after;
             continue;
         }
         if is_ident_start(c) {
-            let mut end = after;
-            while let Some(next) = char_at(src, end)
-                && is_ident_continue(next)
-            {
-                end += next.len_utf8();
-            }
-            let tok = match &src[i..end] {
-                "true" => Tok::Bool(true),
-                "false" => Tok::Bool(false),
-                name => Tok::Ident(name),
-            };
-            out.push((i, tok));
+            let end = skip_name(src, after);
+            out.push((i, Tok::Ident(&src[i..end])));
             i = end;
             continue;
         }
         let next = bytes.get(after).copied();
-        if c.is_ascii_digit() || (c == '.' && next.is_some_and(|n| n.is_ascii_digit())) {
+        if c == '.' && next.is_some_and(|n| n.is_ascii_digit()) {
             let (value, end) = lex_number(src, i)?;
             out.push((i, Tok::Num(value)));
             i = end;
@@ -207,8 +287,8 @@ pub(crate) fn lex(src: &str) -> Result<Vec<(usize, Tok<'_>)>, ParseError> {
         let one = c.len_utf8();
         let (tok, len) = match (c, next) {
             ('"', _) => {
-                let (value, end) = lex_string(src, i)?;
-                (Tok::Str(value), end - i)
+                let (_, end) = lex_string(src, i)?;
+                (Tok::Str(&src[i..end]), end - i)
             }
             (':', Some(b'=')) => (Tok::Define, 2),
             ('=', Some(b'=')) if bytes.get(after + 1) == Some(&b'=') => (Tok::GlobalDefine, 3),
@@ -225,11 +305,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<(usize, Tok<'_>)>, ParseError> {
             ('&', Some(b'&')) => (Tok::And, 2),
             ('|', Some(b'|')) => (Tok::Or, 2),
             ('.', Some(b'.')) => (Tok::DotDot, 2),
-            (
-                '+' | '-' | '*' | '/' | '^' | '(' | ')' | ',' | '[' | ']' | ';' | '{' | '}' | '%'
-                | '=' | '|' | '÷' | '⟨' | '⟩',
-                _,
-            ) => (Tok::Op(c), one),
+            ('-' | '=' | '|' | '÷' | '⟨' | '⟩', _) => (Tok::Op(c), one),
             ('·' | '⋅', _) => (Tok::Op('*'), one),
             ('∞', _) => (Tok::Ident(&src[i..after]), one),
             ('ᵀ', _) => (Tok::Transpose, one),
