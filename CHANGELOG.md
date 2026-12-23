@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   affects. Results, equations, text heights and each plot trace are reused while
   their inputs are unchanged, and expensive plot traces and contour or surface
   grids are sampled on several threads.
+- Performance: rich text wraps lines with a few measurements instead of one per
+  character, on the canvas and in PDF export.
 - Performance: contour and surface plots build with far fewer allocations, the
   first frame no longer lays out equations twice or measures those far outside
   the window, PDF export loads its fonts once, and `.mcrab` files are read
