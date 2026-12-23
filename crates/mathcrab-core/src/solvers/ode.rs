@@ -149,46 +149,6 @@ fn build_values(metas: &[ScalarMeta], values: &[f64]) -> Result<Vec<Value>, Valu
         .collect()
 }
 
-fn parse_derivative_result(
-    value: &Value,
-    state_dim: usize,
-    label: &'static str,
-) -> Result<Vec<f64>, ValueError> {
-    match value {
-        Value::Number(_) | Value::Quantity(_) if state_dim == 1 => Ok(vec![real_si(value, label)?]),
-        Value::Vector(items) => {
-            if items.len() != state_dim {
-                return Err(invalid_argument(format!(
-                    "derivative function must return {state_dim} component(s), got {}",
-                    items.len()
-                )));
-            }
-            items.iter().map(|item| real_si(item, label)).collect()
-        }
-        Value::Matrix(matrix) if matrix.rows == 1 || matrix.cols == 1 => {
-            if matrix.data.len() != state_dim {
-                return Err(invalid_argument(format!(
-                    "derivative function must return {state_dim} component(s), got {}",
-                    matrix.data.len()
-                )));
-            }
-            matrix
-                .data
-                .iter()
-                .map(|item| real_si(item, label))
-                .collect()
-        }
-        other => Err(ValueError::TypeMismatch {
-            expected: if state_dim == 1 {
-                "a real scalar"
-            } else {
-                "a real vector"
-            },
-            found: other.kind(),
-        }),
-    }
-}
-
 fn parse_plain_vector(
     value: &Value,
     expected: &'static str,
@@ -221,149 +181,245 @@ fn parse_plain_vector(
     }
 }
 
-fn build_output_matrix(
-    rows: &[(f64, Vec<f64>)],
-    x_meta: &ScalarMeta,
-    states: &[ScalarMeta],
-) -> Result<Value, ValueError> {
-    let row_count = rows.len();
-    let cols = states.len() + 1;
-    let mut data = Vec::with_capacity(row_count * cols);
-    for (x, y) in rows {
-        if y.len() != states.len() {
-            return Err(invalid_argument(
-                "ODE solver produced an inconsistent state vector length",
-            ));
-        }
-        data.push(x_meta.to_value(*x)?);
-        for (value, meta) in y.iter().zip(states) {
-            data.push(meta.to_value(*value)?);
-        }
-    }
-    Value::matrix(row_count, cols, data)
+/// First-order system `y' = f(x, y)` over plain SI magnitudes.
+///
+/// Implementations write the derivative into `out`, which has one slot per
+/// state, so the integrators can reuse their buffers.
+pub(crate) trait Derivative {
+    fn eval(
+        &mut self,
+        metas: &StateMetas<'_>,
+        x: f64,
+        y: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), ValueError>;
 }
 
-fn call_rhs<F>(rhs: &mut F, x: f64, y: &[f64]) -> Result<Vec<f64>, ValueError>
+/// Unit metadata of the independent variable and every state component.
+pub(crate) struct StateMetas<'a> {
+    pub x: &'a ScalarMeta,
+    pub states: &'a [ScalarMeta],
+}
+
+impl<F> Derivative for F
 where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
+    F: FnMut(Value, &[Value]) -> Result<Value, ValueError>,
 {
-    let out = rhs(x, y)?;
-    if out.len() != y.len() {
+    fn eval(
+        &mut self,
+        metas: &StateMetas<'_>,
+        x: f64,
+        y: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), ValueError> {
+        let x_value = metas.x.to_value(x)?;
+        let y_values = build_values(metas.states, y)?;
+        let result = self(x_value, &y_values)?;
+        store_derivative(&result, out)
+    }
+}
+
+/// Copy a derivative function's result into `out`, checking its shape.
+pub(crate) fn store_derivative(value: &Value, out: &mut [f64]) -> Result<(), ValueError> {
+    let label = "a real derivative value";
+    let items = match value {
+        Value::Number(_) | Value::Quantity(_) if out.len() == 1 => std::slice::from_ref(value),
+        Value::Vector(items) => items.as_slice(),
+        Value::Matrix(matrix) if matrix.rows == 1 || matrix.cols == 1 => matrix.data.as_slice(),
+        other => {
+            return Err(ValueError::TypeMismatch {
+                expected: if out.len() == 1 {
+                    "a real scalar"
+                } else {
+                    "a real vector"
+                },
+                found: other.kind(),
+            });
+        }
+    };
+    if items.len() != out.len() {
         return Err(invalid_argument(format!(
-            "derivative function returned {} component(s), expected {}",
+            "derivative function must return {} component(s), got {}",
             out.len(),
-            y.len()
+            items.len()
         )));
     }
-    if out.iter().any(|v| !v.is_finite()) {
-        return Err(ValueError::NonFiniteResult);
+    for (slot, item) in out.iter_mut().zip(items) {
+        *slot = real_si(item, label)?;
     }
-    Ok(out)
+    Ok(())
 }
 
-fn axpy(y: &[f64], h: f64, ks: &[&[f64]], weights: &[f64]) -> Vec<f64> {
-    let mut out = y.to_vec();
-    for (weight, k) in weights.iter().zip(ks) {
-        let factor = h * weight;
-        for (slot, value) in out.iter_mut().zip(*k) {
-            *slot += factor * value;
+/// A derivative bound to its unit metadata, rejecting non-finite results.
+struct System<'a, D> {
+    derivative: &'a mut D,
+    metas: StateMetas<'a>,
+}
+
+impl<D: Derivative> System<'_, D> {
+    fn eval(&mut self, x: f64, y: &[f64], out: &mut [f64]) -> Result<(), ValueError> {
+        self.derivative.eval(&self.metas, x, y, out)?;
+        if out.iter().any(|v| !v.is_finite()) {
+            return Err(ValueError::NonFiniteResult);
         }
+        Ok(())
     }
-    out
 }
 
-fn rk4_step<F>(rhs: &mut F, x: f64, y: &[f64], h: f64) -> Result<Vec<f64>, ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
-    let k1 = call_rhs(rhs, x, y)?;
-    let y2 = axpy(y, h, &[&k1], &[0.5]);
-    let k2 = call_rhs(rhs, x + 0.5 * h, &y2)?;
-    let y3 = axpy(y, h, &[&k2], &[0.5]);
-    let k3 = call_rhs(rhs, x + 0.5 * h, &y3)?;
-    let y4 = axpy(y, h, &[&k3], &[1.0]);
-    let k4 = call_rhs(rhs, x + h, &y4)?;
-    Ok(axpy(
-        y,
-        h,
-        &[&k1, &k2, &k3, &k4],
-        &[1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0],
-    ))
+/// Row-major solution table: `x` followed by the state in every row.
+struct SolutionRows {
+    width: usize,
+    data: Vec<f64>,
 }
 
-fn rk4_rows<F>(
+impl SolutionRows {
+    fn new(rows: usize, x: f64, y: &[f64]) -> Self {
+        let width = y.len() + 1;
+        let mut table = Self {
+            width,
+            data: Vec::with_capacity(rows * width),
+        };
+        table.push(x, y);
+        table
+    }
+
+    fn push(&mut self, x: f64, y: &[f64]) {
+        self.data.push(x);
+        self.data.extend_from_slice(y);
+    }
+
+    /// State of the last row.
+    fn last_state(&self) -> &[f64] {
+        &self.data[self.data.len() + 1 - self.width..]
+    }
+
+    fn into_value(self, metas: &StateMetas<'_>) -> Result<Value, ValueError> {
+        let mut data = Vec::with_capacity(self.data.len());
+        for row in self.data.chunks_exact(self.width) {
+            data.push(metas.x.to_value(row[0])?);
+            for (value, meta) in row[1..].iter().zip(metas.states) {
+                data.push(meta.to_value(*value)?);
+            }
+        }
+        Value::matrix(self.data.len() / self.width, self.width, data)
+    }
+}
+
+/// `out = y + h * Σ weights[s] * stages[s]`, accumulating stage by stage.
+#[inline]
+fn combine<const S: usize>(
+    out: &mut [f64],
+    y: &[f64],
+    h: f64,
+    stages: [&[f64]; S],
+    weights: [f64; S],
+) {
+    let factors = weights.map(|weight| h * weight);
+    for (j, (slot, &start)) in out.iter_mut().zip(y).enumerate() {
+        let mut sum = start;
+        for (factor, stage) in factors.iter().zip(stages) {
+            sum += factor * stage[j];
+        }
+        *slot = sum;
+    }
+}
+
+/// Split a workspace into `N` vectors of `m` components.
+fn vectors<const N: usize>(buffer: &mut [f64], m: usize) -> [&mut [f64]; N] {
+    let mut chunks = buffer.chunks_exact_mut(m);
+    std::array::from_fn(|_| chunks.next().unwrap_or_default())
+}
+
+/// Vectors of workspace needed by [`rk4_step`].
+const RK4_VECTORS: usize = 5;
+
+/// Advance `y` by one classical Runge-Kutta step.
+fn rk4_step<D: Derivative>(
+    system: &mut System<'_, D>,
+    x: f64,
+    y: &mut [f64],
+    h: f64,
+    work: &mut [f64],
+) -> Result<(), ValueError> {
+    let [k1, k2, k3, k4, state] = vectors::<RK4_VECTORS>(work, y.len());
+    system.eval(x, y, k1)?;
+    combine(state, y, h, [k1], [0.5]);
+    system.eval(x + 0.5 * h, state, k2)?;
+    combine(state, y, h, [k2], [0.5]);
+    system.eval(x + 0.5 * h, state, k3)?;
+    combine(state, y, h, [k3], [1.0]);
+    system.eval(x + h, state, k4)?;
+    let weights = [1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0];
+    combine(state, y, h, [k1, k2, k3, k4], weights);
+    y.copy_from_slice(state);
+    Ok(())
+}
+
+fn rk4_rows<D: Derivative>(
+    system: &mut System<'_, D>,
     y0: &[f64],
     x0: f64,
     x1: f64,
     n: usize,
-    mut rhs: F,
-) -> Result<Vec<(f64, Vec<f64>)>, ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
+) -> Result<SolutionRows, ValueError> {
     let h = (x1 - x0) / (n as f64);
     let mut y = y0.to_vec();
-    let mut rows = Vec::with_capacity(n + 1);
-    rows.push((x0, y.clone()));
+    let mut work = vec![0.0; RK4_VECTORS * y.len()];
+    let mut rows = SolutionRows::new(n + 1, x0, &y);
     let mut x = x0;
     for step in 1..=n {
-        let next = rk4_step(&mut rhs, x, &y, h)?;
-        y = next;
+        rk4_step(system, x, &mut y, h, &mut work)?;
         x = x0 + (x1 - x0) * (step as f64) / (n as f64);
-        rows.push((x, y.clone()));
+        rows.push(x, &y);
     }
     Ok(rows)
 }
 
-fn adams_rows<F>(
+fn adams_rows<D: Derivative>(
+    system: &mut System<'_, D>,
     y0: &[f64],
     x0: f64,
     x1: f64,
     n: usize,
-    mut rhs: F,
-) -> Result<Vec<(f64, Vec<f64>)>, ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
+) -> Result<SolutionRows, ValueError> {
     let h = (x1 - x0) / (n as f64);
+    let m = y0.len();
     let mut y = y0.to_vec();
-    let mut rows = Vec::with_capacity(n + 1);
-    rows.push((x0, y.clone()));
-    let mut derivatives: Vec<Vec<f64>> = Vec::with_capacity(n + 1);
-    derivatives.push(call_rhs(&mut rhs, x0, &y)?);
+    let mut rows = SolutionRows::new(n + 1, x0, &y);
+    // Derivatives at the last four grid points, newest first.
+    let mut history: [Vec<f64>; 4] = std::array::from_fn(|_| vec![0.0; m]);
+    let mut work = vec![0.0; RK4_VECTORS * m];
+    system.eval(x0, &y, &mut history[0])?;
     let startup = n.min(3);
     for step in 0..startup {
         let x = x0 + (x1 - x0) * (step as f64) / (n as f64);
-        y = rk4_step(&mut rhs, x, &y, h)?;
+        rk4_step(system, x, &mut y, h, &mut work)?;
         let x_next = x0 + (x1 - x0) * ((step + 1) as f64) / (n as f64);
-        derivatives.push(call_rhs(&mut rhs, x_next, &y)?);
-        rows.push((x_next, y.clone()));
+        history.rotate_right(1);
+        system.eval(x_next, &y, &mut history[0])?;
+        rows.push(x_next, &y);
     }
-    let m = y.len();
+    let mut trial = vec![0.0; m];
+    let mut f_pred = vec![0.0; m];
     for step in startup..n {
-        let i = step;
-        let f_i = &derivatives[i];
-        let f_i1 = &derivatives[i - 1];
-        let f_i2 = &derivatives[i - 2];
-        let f_i3 = &derivatives[i - 3];
-        let mut predicted = vec![0.0; m];
+        let x_next = x0 + (x1 - x0) * ((step + 1) as f64) / (n as f64);
+        let [f_i, f_i1, f_i2, f_i3] = &history;
         for j in 0..m {
-            predicted[j] =
+            trial[j] =
                 y[j] + h / 24.0 * (55.0 * f_i[j] - 59.0 * f_i1[j] + 37.0 * f_i2[j] - 9.0 * f_i3[j]);
         }
-        let x_next = x0 + (x1 - x0) * ((step + 1) as f64) / (n as f64);
-        let mut f_pred = call_rhs(&mut rhs, x_next, &predicted)?;
-        let mut corrected = vec![0.0; m];
+        system.eval(x_next, &trial, &mut f_pred)?;
         for _ in 0..2 {
             for j in 0..m {
-                corrected[j] =
+                trial[j] =
                     y[j] + h / 24.0 * (9.0 * f_pred[j] + 19.0 * f_i[j] - 5.0 * f_i1[j] + f_i2[j]);
             }
-            f_pred = call_rhs(&mut rhs, x_next, &corrected)?;
+            system.eval(x_next, &trial, &mut f_pred)?;
         }
-        y = corrected;
-        derivatives.push(f_pred);
-        rows.push((x_next, y.clone()));
+        y.copy_from_slice(&trial);
+        history.rotate_right(1);
+        history[0].copy_from_slice(&f_pred);
+        rows.push(x_next, &y);
     }
     Ok(rows)
 }
@@ -396,46 +452,37 @@ const DP_E5: f64 = DP_B5 + 92097.0 / 339200.0;
 const DP_E6: f64 = DP_B6 - 187.0 / 2100.0;
 const DP_E7: f64 = -1.0 / 40.0;
 
-fn dp5_step<F>(
-    rhs: &mut F,
-    x: f64,
-    y: &[f64],
+/// Vectors of workspace needed by [`dp5_step`].
+const DP5_VECTORS: usize = 8;
+
+/// Take one Dormand-Prince step from `y`, leaving the fifth-order solution in
+/// `y_next` and returning the scaled error norm.
+fn dp5_step<D: Derivative>(
+    system: &mut System<'_, D>,
+    (x, y): (f64, &[f64]),
     h: f64,
-    atol: f64,
-    rtol: f64,
-) -> Result<(Vec<f64>, f64), ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
+    (atol, rtol): (f64, f64),
+    y_next: &mut [f64],
+    work: &mut [f64],
+) -> Result<f64, ValueError> {
     let m = y.len();
-    let k1 = call_rhs(rhs, x, y)?;
-    let y2 = axpy(y, h, &[&k1], &[DP_A21]);
-    let k2 = call_rhs(rhs, x + h * 0.2, &y2)?;
-    let y3 = axpy(y, h, &[&k1, &k2], &[DP_A31, DP_A32]);
-    let k3 = call_rhs(rhs, x + h * 0.3, &y3)?;
-    let y4 = axpy(y, h, &[&k1, &k2, &k3], &[DP_A41, DP_A42, DP_A43]);
-    let k4 = call_rhs(rhs, x + h * 0.8, &y4)?;
-    let y5 = axpy(
-        y,
-        h,
-        &[&k1, &k2, &k3, &k4],
-        &[DP_A51, DP_A52, DP_A53, DP_A54],
-    );
-    let k5 = call_rhs(rhs, x + h * (8.0 / 9.0), &y5)?;
-    let y6 = axpy(
-        y,
-        h,
-        &[&k1, &k2, &k3, &k4, &k5],
-        &[DP_A61, DP_A62, DP_A63, DP_A64, DP_A65],
-    );
-    let k6 = call_rhs(rhs, x + h, &y6)?;
-    let y7 = axpy(
-        y,
-        h,
-        &[&k1, &k2, &k3, &k4, &k5, &k6],
-        &[DP_B1, 0.0, DP_B3, DP_B4, DP_B5, DP_B6],
-    );
-    let k7 = call_rhs(rhs, x + h, &y7)?;
+    let [k1, k2, k3, k4, k5, k6, k7, state] = vectors::<DP5_VECTORS>(work, m);
+    system.eval(x, y, k1)?;
+    combine(state, y, h, [k1], [DP_A21]);
+    system.eval(x + h * 0.2, state, k2)?;
+    combine(state, y, h, [k1, k2], [DP_A31, DP_A32]);
+    system.eval(x + h * 0.3, state, k3)?;
+    combine(state, y, h, [k1, k2, k3], [DP_A41, DP_A42, DP_A43]);
+    system.eval(x + h * 0.8, state, k4)?;
+    let weights = [DP_A51, DP_A52, DP_A53, DP_A54];
+    combine(state, y, h, [k1, k2, k3, k4], weights);
+    system.eval(x + h * (8.0 / 9.0), state, k5)?;
+    let weights = [DP_A61, DP_A62, DP_A63, DP_A64, DP_A65];
+    combine(state, y, h, [k1, k2, k3, k4, k5], weights);
+    system.eval(x + h, state, k6)?;
+    let weights = [DP_B1, 0.0, DP_B3, DP_B4, DP_B5, DP_B6];
+    combine(y_next, y, h, [k1, k2, k3, k4, k5, k6], weights);
+    system.eval(x + h, y_next, k7)?;
     let mut err_sq = 0.0;
     for j in 0..m {
         let err = h
@@ -445,27 +492,24 @@ where
                 + DP_E5 * k5[j]
                 + DP_E6 * k6[j]
                 + DP_E7 * k7[j]);
-        let scale = atol + rtol * y[j].abs().max(y7[j].abs());
+        let scale = atol + rtol * y[j].abs().max(y_next[j].abs());
         err_sq += (err / scale) * (err / scale);
     }
     let err_norm = (err_sq / (m as f64)).sqrt();
     if !err_norm.is_finite() {
         return Err(ValueError::NonFiniteResult);
     }
-    Ok((y7, err_norm))
+    Ok(err_norm)
 }
 
-fn dp5_rows<F>(
+fn dp5_rows<D: Derivative>(
+    system: &mut System<'_, D>,
     y0: &[f64],
     x0: f64,
     x1: f64,
     n: usize,
-    mut rhs: F,
     tol: f64,
-) -> Result<Vec<(f64, Vec<f64>)>, ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
+) -> Result<SolutionRows, ValueError> {
     let tol_eff = (tol * 1e-5).clamp(1e-10, 1e-8);
     let atol = tol_eff * 1e-3;
     let rtol = tol_eff;
@@ -474,8 +518,9 @@ where
     let mut h = dir * (span / (n as f64));
     let mut x = x0;
     let mut y = y0.to_vec();
-    let mut rows = Vec::with_capacity(n + 1);
-    rows.push((x0, y.clone()));
+    let mut y_next = y.clone();
+    let mut work = vec![0.0; DP5_VECTORS * y.len()];
+    let mut rows = SolutionRows::new(n + 1, x0, &y);
     let mut total_steps = 0usize;
     for step in 1..=n {
         let target = x0 + (x1 - x0) * (step as f64) / (n as f64);
@@ -497,7 +542,8 @@ where
                     "Rkadapt exceeded the maximum number of integration steps",
                 ));
             }
-            let (y_next, err_norm) = dp5_step(&mut rhs, x, &y, h_try, atol, rtol)?;
+            let start = (x, y.as_slice());
+            let err_norm = dp5_step(system, start, h_try, (atol, rtol), &mut y_next, &mut work)?;
             if err_norm <= 1.0 {
                 let x_next = if clipped { target } else { x + h_try };
                 let x_next = if dir * (x_next - target) >= 0.0 {
@@ -506,7 +552,7 @@ where
                     x_next
                 };
                 x = x_next;
-                y = y_next;
+                std::mem::swap(&mut y, &mut y_next);
                 let factor = if err_norm == 0.0 {
                     5.0
                 } else {
@@ -533,7 +579,7 @@ where
                 }
             }
         }
-        rows.push((target, y.clone()));
+        rows.push(target, &y);
     }
     Ok(rows)
 }
@@ -558,224 +604,285 @@ fn radau_coefficients() -> ([[f64; 3]; 3], [f64; 3]) {
     (a, c)
 }
 
-fn validate_jacobian(rows: Vec<Vec<f64>>, n: usize) -> Result<Vec<Vec<f64>>, ValueError> {
-    if rows.len() != n || rows.iter().any(|row| row.len() != n) {
-        return Err(invalid_argument(format!("Jacobian matrix must be {n}x{n}")));
-    }
-    if rows.iter().flatten().any(|v| !v.is_finite()) {
-        return Err(ValueError::NonFiniteResult);
-    }
-    Ok(rows)
-}
-
-fn finite_difference_jacobian<F>(
-    rhs: &mut F,
+fn finite_difference_jacobian<D: Derivative>(
+    system: &mut System<'_, D>,
     x: f64,
     y: &[f64],
-) -> Result<Vec<Vec<f64>>, ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
+    jacobian: &mut [f64],
+    work: &mut [f64],
+) -> Result<(), ValueError> {
     let n = y.len();
-    let mut jacobian = vec![vec![0.0; n]; n];
-    let mut trial = y.to_vec();
+    let [trial, plus, minus] = vectors::<3>(work, n);
+    trial.copy_from_slice(y);
     for col in 0..n {
         let h = 1e-7 * (1.0 + y[col].abs());
         let original = y[col];
         trial[col] = original + h;
-        let plus = match rhs(x, &trial) {
-            Ok(v) if v.len() == n && v.iter().all(|c| c.is_finite()) => Some(v),
-            _ => None,
-        };
+        let has_plus = system.eval(x, trial, plus).is_ok();
         trial[col] = original - h;
-        let minus = match rhs(x, &trial) {
-            Ok(v) if v.len() == n && v.iter().all(|c| c.is_finite()) => Some(v),
-            _ => None,
-        };
+        let has_minus = system.eval(x, trial, minus).is_ok();
         trial[col] = original;
-        match (plus, minus) {
-            (Some(plus), Some(minus)) => {
-                for row in 0..n {
-                    jacobian[row][col] = (plus[row] - minus[row]) / (2.0 * h);
-                }
+        // Fall back to a one-sided difference where only one side exists.
+        let step = match (has_plus, has_minus) {
+            (true, true) => 2.0 * h,
+            (true, false) => {
+                system.eval(x, y, minus)?;
+                h
             }
-            (Some(plus), None) => {
-                let base = call_rhs(rhs, x, y)?;
-                for row in 0..n {
-                    jacobian[row][col] = (plus[row] - base[row]) / h;
-                }
+            (false, true) => {
+                system.eval(x, y, plus)?;
+                h
             }
-            (None, Some(minus)) => {
-                let base = call_rhs(rhs, x, y)?;
-                for row in 0..n {
-                    jacobian[row][col] = (base[row] - minus[row]) / h;
-                }
-            }
-            (None, None) => {
-                let base = call_rhs(rhs, x, y)?;
-                let _ = base;
+            (false, false) => {
+                system.eval(x, y, plus)?;
                 return Err(ValueError::NonFiniteResult);
             }
+        };
+        for row in 0..n {
+            jacobian[row * n + col] = (plus[row] - minus[row]) / step;
         }
     }
-    Ok(jacobian)
+    Ok(())
 }
 
-type JacobianClosure<'a> = dyn FnMut(f64, &[f64]) -> Result<Vec<Vec<f64>>, ValueError> + 'a;
+/// Caller-supplied Jacobian `∂f/∂y`, written row-major into the last argument.
+type JacobianClosure<'a> = dyn FnMut(f64, &[f64], &mut [f64]) -> Result<(), ValueError> + 'a;
 
-fn step_jacobian<F>(
-    rhs: &mut F,
-    user_jac: &mut Option<&mut JacobianClosure<'_>>,
-    x: f64,
-    y: &[f64],
-) -> Result<Vec<Vec<f64>>, ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
-    let n = y.len();
-    if let Some(jacobian) = user_jac.as_mut() {
-        let rows = jacobian(x, y)?;
-        validate_jacobian(rows, n)
-    } else {
-        let rows = finite_difference_jacobian(rhs, x, y)?;
-        validate_jacobian(rows, n)
+/// Row-major LU factorisation with partial pivoting of the matrix that stays
+/// fixed over the Newton iterations of one step.
+struct NewtonMatrix {
+    n: usize,
+    lu: Vec<f64>,
+    swaps: Vec<usize>,
+}
+
+impl NewtonMatrix {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            lu: vec![0.0; n * n],
+            swaps: vec![0; n],
+        }
     }
-}
 
-fn radau_rhs_step<F>(rhs: &mut F, x: f64, state: &[f64]) -> Result<Option<Vec<f64>>, ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
-    match call_rhs(rhs, x, state) {
-        Ok(values) => Ok(Some(values)),
-        Err(ValueError::NonFiniteResult) => Ok(None),
-        Err(other) => Err(other),
-    }
-}
-
-fn radau_trial_step<F>(
-    rhs: &mut F,
-    jacobian: &[Vec<f64>],
-    x: f64,
-    y: &[f64],
-    h: f64,
-) -> Result<Option<Vec<f64>>, ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
-    let m = y.len();
-    let (a, c) = radau_coefficients();
-    let dim = 3 * m;
-    let mut matrix = vec![vec![0.0; dim]; dim];
-    for i in 0..3 {
-        for k in 0..3 {
-            let coeff = h * a[i][k];
-            for row in 0..m {
-                for col in 0..m {
-                    let delta = if i == k && row == col { 1.0 } else { 0.0 };
-                    matrix[i * m + row][k * m + col] = delta - coeff * jacobian[row][col];
+    /// Factor the matrix stored in `lu`; false when it is singular.
+    fn factor(&mut self) -> bool {
+        let n = self.n;
+        for col in 0..n {
+            let mut pivot_row = col;
+            let mut pivot_abs = self.lu[col * n + col].abs();
+            for row in col + 1..n {
+                let candidate = self.lu[row * n + col].abs();
+                if candidate > pivot_abs {
+                    pivot_abs = candidate;
+                    pivot_row = row;
+                }
+            }
+            if !pivot_abs.is_finite() || pivot_abs <= 1e-300 {
+                return false;
+            }
+            self.swaps[col] = pivot_row;
+            let (upper, lower) = self.lu.split_at_mut((col + 1) * n);
+            let pivot_values = &mut upper[col * n..];
+            if pivot_row != col {
+                let offset = (pivot_row - col - 1) * n;
+                pivot_values.swap_with_slice(&mut lower[offset..offset + n]);
+            }
+            let pivot = pivot_values[col];
+            for row in lower.chunks_exact_mut(n) {
+                let factor = row[col] / pivot;
+                row[col] = factor;
+                if factor != 0.0 {
+                    for (slot, value) in row[col + 1..].iter_mut().zip(&pivot_values[col + 1..]) {
+                        *slot -= factor * value;
+                    }
                 }
             }
         }
+        true
     }
-    let y_scale = y.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
-    let newton_tol = 1e-11 * (1.0 + y_scale);
-    let mut z = vec![0.0_f64; dim];
-    for _ in 0..14 {
-        let mut stage_rhs = Vec::with_capacity(3);
-        for i in 0..3 {
-            let mut state = y.to_vec();
-            for j in 0..m {
-                state[j] += z[i * m + j];
-            }
-            let stage_x = x + c[i] * h;
-            let Some(values) = radau_rhs_step(rhs, stage_x, &state)? else {
-                return Ok(None);
-            };
-            stage_rhs.push(values);
+
+    /// Solve in place; false when the solution is not finite.
+    fn solve(&self, b: &mut [f64]) -> bool {
+        let n = self.n;
+        for (col, &row) in self.swaps.iter().enumerate() {
+            b.swap(col, row);
         }
-        let mut g = vec![0.0_f64; dim];
-        for i in 0..3 {
+        for row in 1..n {
+            let mut sum = b[row];
+            for (factor, value) in self.lu[row * n..row * n + row].iter().zip(b.iter()) {
+                if *factor != 0.0 {
+                    sum -= factor * value;
+                }
+            }
+            b[row] = sum;
+        }
+        for row in (0..n).rev() {
+            let values = &self.lu[row * n..(row + 1) * n];
+            let mut sum = b[row];
+            for (factor, value) in values[row + 1..].iter().zip(&b[row + 1..]) {
+                sum -= factor * value;
+            }
+            let diagonal = values[row];
+            if diagonal.abs() <= 1e-300 || !diagonal.is_finite() {
+                return false;
+            }
+            b[row] = sum / diagonal;
+            if !b[row].is_finite() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn max_abs(values: &[f64]) -> f64 {
+    values.iter().map(|v| v.abs()).fold(0.0, f64::max)
+}
+
+/// Buffers and coefficients shared by every Radau IIA trial step.
+struct RadauStepper {
+    a: [[f64; 3]; 3],
+    c: [f64; 3],
+    matrix: NewtonMatrix,
+    /// Step size `matrix` is factored for, until the Jacobian changes.
+    factored_step: Option<f64>,
+    z: Vec<f64>,
+    residual: Vec<f64>,
+    stages: Vec<f64>,
+    state: Vec<f64>,
+}
+
+impl RadauStepper {
+    fn new(m: usize) -> Self {
+        let (a, c) = radau_coefficients();
+        Self {
+            a,
+            c,
+            matrix: NewtonMatrix::new(3 * m),
+            factored_step: None,
+            z: vec![0.0; 3 * m],
+            residual: vec![0.0; 3 * m],
+            stages: vec![0.0; 3 * m],
+            state: vec![0.0; m],
+        }
+    }
+
+    /// Residual of the collocation equations at the current `z`; false when
+    /// the derivative is not finite there.
+    fn update_residual<D: Derivative>(
+        &mut self,
+        system: &mut System<'_, D>,
+        (x, y): (f64, &[f64]),
+        h: f64,
+    ) -> Result<bool, ValueError> {
+        let m = y.len();
+        for (i, stage) in self.stages.chunks_exact_mut(m).enumerate() {
+            for ((slot, start), offset) in self.state.iter_mut().zip(y).zip(&self.z[i * m..]) {
+                *slot = start + offset;
+            }
+            match system.eval(x + self.c[i] * h, &self.state, stage) {
+                Ok(()) => {}
+                Err(ValueError::NonFiniteResult) => return Ok(false),
+                Err(other) => return Err(other),
+            }
+        }
+        for (i, weights) in self.a.iter().enumerate() {
             for row in 0..m {
                 let mut sum = 0.0;
-                for k in 0..3 {
-                    sum += a[i][k] * stage_rhs[k][row];
+                for (k, weight) in weights.iter().enumerate() {
+                    sum += weight * self.stages[k * m + row];
                 }
-                g[i * m + row] = z[i * m + row] - h * sum;
+                self.residual[i * m + row] = self.z[i * m + row] - h * sum;
             }
         }
-        let residual_norm = g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        if residual_norm <= newton_tol {
-            let mut next = y.to_vec();
-            for j in 0..m {
-                next[j] += z[2 * m + j];
-            }
-            if next.iter().any(|v| !v.is_finite()) {
-                return Ok(None);
-            }
-            return Ok(Some(next));
-        }
-        let rhs_vec: Vec<f64> = g.iter().map(|v| -v).collect();
-        let Some(delta) = solve_linear(matrix.clone(), rhs_vec) else {
-            return Ok(None);
-        };
-        if delta.iter().any(|v| !v.is_finite()) {
-            return Ok(None);
-        }
-        let delta_norm = delta.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        for (slot, step) in z.iter_mut().zip(&delta) {
-            *slot += step;
-        }
-        if delta_norm <= newton_tol {
-            // Recompute residual once on the next iteration or accept now.
-            let mut stage_rhs = Vec::with_capacity(3);
-            for i in 0..3 {
-                let mut state = y.to_vec();
-                for j in 0..m {
-                    state[j] += z[i * m + j];
-                }
-                let Some(values) = radau_rhs_step(rhs, x + c[i] * h, &state)? else {
-                    return Ok(None);
-                };
-                stage_rhs.push(values);
-            }
-            let mut g_norm = 0.0_f64;
-            for i in 0..3 {
-                for row in 0..m {
-                    let mut sum = 0.0;
-                    for k in 0..3 {
-                        sum += a[i][k] * stage_rhs[k][row];
-                    }
-                    g_norm = g_norm.max((z[i * m + row] - h * sum).abs());
-                }
-            }
-            if g_norm <= newton_tol {
-                let mut next = y.to_vec();
-                for j in 0..m {
-                    next[j] += z[2 * m + j];
-                }
-                if next.iter().any(|v| !v.is_finite()) {
-                    return Ok(None);
-                }
-                return Ok(Some(next));
-            }
-        }
+        Ok(true)
     }
-    Ok(None)
+
+    /// Accept the last stage as the step result unless it overflowed.
+    fn accept(&self, y: &[f64], next: &mut [f64]) -> bool {
+        let last = &self.z[2 * y.len()..];
+        for ((slot, start), offset) in next.iter_mut().zip(y).zip(last) {
+            *slot = start + offset;
+        }
+        next.iter().all(|v| v.is_finite())
+    }
+
+    fn factor_matrix(&mut self, jacobian: &[f64], m: usize, h: f64) -> bool {
+        let dim = 3 * m;
+        for (i, weights) in self.a.iter().enumerate() {
+            for (k, weight) in weights.iter().enumerate() {
+                let coeff = h * weight;
+                for row in 0..m {
+                    for col in 0..m {
+                        let delta = if i == k && row == col { 1.0 } else { 0.0 };
+                        self.matrix.lu[(i * m + row) * dim + k * m + col] =
+                            delta - coeff * jacobian[row * m + col];
+                    }
+                }
+            }
+        }
+        self.matrix.factor()
+    }
+
+    /// Integrate from `(x, y)` over `h` into `next`; false when the simplified
+    /// Newton iteration does not converge.
+    fn step<D: Derivative>(
+        &mut self,
+        system: &mut System<'_, D>,
+        jacobian: &[f64],
+        (x, y): (f64, &[f64]),
+        h: f64,
+        next: &mut [f64],
+    ) -> Result<bool, ValueError> {
+        let y_scale = y.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+        let newton_tol = 1e-11 * (1.0 + y_scale);
+        self.z.fill(0.0);
+        for _ in 0..14 {
+            if !self.update_residual(system, (x, y), h)? {
+                return Ok(false);
+            }
+            if max_abs(&self.residual) <= newton_tol {
+                return Ok(self.accept(y, next));
+            }
+            if self.factored_step != Some(h) {
+                self.factored_step = None;
+                if !self.factor_matrix(jacobian, y.len(), h) {
+                    return Ok(false);
+                }
+                self.factored_step = Some(h);
+            }
+            for value in &mut self.residual {
+                *value = -*value;
+            }
+            if !self.matrix.solve(&mut self.residual) {
+                return Ok(false);
+            }
+            let delta_norm = max_abs(&self.residual);
+            for (slot, delta) in self.z.iter_mut().zip(&self.residual) {
+                *slot += delta;
+            }
+            if delta_norm <= newton_tol {
+                if !self.update_residual(system, (x, y), h)? {
+                    return Ok(false);
+                }
+                if max_abs(&self.residual) <= newton_tol {
+                    return Ok(self.accept(y, next));
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
-fn radau_rows<F>(
+fn radau_rows<D: Derivative>(
+    system: &mut System<'_, D>,
     y0: &[f64],
-    x0: f64,
-    x1: f64,
+    (x0, x1): (f64, f64),
     n: usize,
-    mut rhs: F,
-    user_jac: Option<&mut JacobianClosure<'_>>,
+    mut user_jac: Option<&mut JacobianClosure<'_>>,
     tol: f64,
-) -> Result<Vec<(f64, Vec<f64>)>, ValueError>
-where
-    F: FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError>,
-{
+) -> Result<SolutionRows, ValueError> {
     let tol_eff = (tol * 1e-4).clamp(1e-9, 1e-7);
     let atol = tol_eff * 1e-3;
     let rtol = tol_eff;
@@ -784,10 +891,13 @@ where
     let mut h = dir * (span / (n as f64));
     let mut x = x0;
     let mut y = y0.to_vec();
-    let mut rows = Vec::with_capacity(n + 1);
-    rows.push((x0, y.clone()));
+    let m = y.len();
+    let mut rows = SolutionRows::new(n + 1, x0, &y);
     let mut total_steps = 0usize;
-    let mut user_jac = user_jac;
+    let mut stepper = RadauStepper::new(m);
+    let mut jacobian = vec![0.0; m * m];
+    let mut work = vec![0.0; 3 * m];
+    let [mut y_full, mut y_half, mut y_two] = [y.clone(), y.clone(), y.clone()];
     for step in 1..=n {
         let target = x0 + (x1 - x0) * (step as f64) / (n as f64);
         while dir * (target - x) > 0.0 {
@@ -808,93 +918,150 @@ where
                     "Radau/Stiffb exceeded the maximum number of integration steps",
                 ));
             }
-            let jacobian = step_jacobian(&mut rhs, &mut user_jac, x, &y)?;
-            let full = radau_trial_step(&mut rhs, &jacobian, x, &y, h_try)?;
-            let half = if full.is_some() {
-                radau_trial_step(&mut rhs, &jacobian, x, &y, h_try * 0.5)?
-            } else {
-                None
-            };
-            let two = if let Some(y_half) = &half {
-                radau_trial_step(&mut rhs, &jacobian, x + h_try * 0.5, y_half, h_try * 0.5)?
-            } else {
-                None
-            };
-            match (full, two) {
-                (Some(y_full), Some(y_two)) => {
-                    let mut err_sq = 0.0;
-                    for j in 0..y.len() {
-                        let scale = atol + rtol * y[j].abs().max(y_two[j].abs());
-                        let diff = (y_two[j] - y_full[j]) / 31.0;
-                        err_sq += (diff / scale) * (diff / scale);
-                    }
-                    let err_norm = (err_sq / (y.len() as f64)).sqrt();
-                    if !err_norm.is_finite() {
-                        return Err(ValueError::NonFiniteResult);
-                    }
-                    if err_norm <= 1.0 {
-                        let x_next = if clipped { target } else { x + h_try };
-                        let x_next = if dir * (x_next - target) >= 0.0 {
-                            target
-                        } else {
-                            x_next
-                        };
-                        x = x_next;
-                        y = y_two;
-                        let factor = if err_norm == 0.0 {
-                            4.0
-                        } else {
-                            (0.9 * err_norm.powf(-1.0 / 6.0)).clamp(0.2, 4.0)
-                        };
-                        if clipped {
-                            let candidate = h_try.abs() * factor;
-                            if candidate > h.abs() {
-                                h = dir * candidate;
-                            }
-                        } else {
-                            h = dir * h_try.abs() * factor;
-                        }
-                        if h.abs() > span * 2.0 {
-                            h = dir * span * 2.0;
+            match user_jac.as_mut() {
+                Some(user) => user(x, &y, &mut jacobian)?,
+                None => finite_difference_jacobian(system, x, &y, &mut jacobian, &mut work)?,
+            }
+            if jacobian.iter().any(|v| !v.is_finite()) {
+                return Err(ValueError::NonFiniteResult);
+            }
+            stepper.factored_step = None;
+            // Step doubling: one full step against two half steps.
+            let half = h_try * 0.5;
+            let converged = stepper.step(system, &jacobian, (x, &y), h_try, &mut y_full)?
+                && stepper.step(system, &jacobian, (x, &y), half, &mut y_half)?
+                && stepper.step(system, &jacobian, (x + half, &y_half), half, &mut y_two)?;
+            if converged {
+                let mut err_sq = 0.0;
+                for j in 0..y.len() {
+                    let scale = atol + rtol * y[j].abs().max(y_two[j].abs());
+                    let diff = (y_two[j] - y_full[j]) / 31.0;
+                    err_sq += (diff / scale) * (diff / scale);
+                }
+                let err_norm = (err_sq / (y.len() as f64)).sqrt();
+                if !err_norm.is_finite() {
+                    return Err(ValueError::NonFiniteResult);
+                }
+                if err_norm <= 1.0 {
+                    let x_next = if clipped { target } else { x + h_try };
+                    let x_next = if dir * (x_next - target) >= 0.0 {
+                        target
+                    } else {
+                        x_next
+                    };
+                    x = x_next;
+                    std::mem::swap(&mut y, &mut y_two);
+                    let factor = if err_norm == 0.0 {
+                        4.0
+                    } else {
+                        (0.9 * err_norm.powf(-1.0 / 6.0)).clamp(0.2, 4.0)
+                    };
+                    if clipped {
+                        let candidate = h_try.abs() * factor;
+                        if candidate > h.abs() {
+                            h = dir * candidate;
                         }
                     } else {
-                        let factor = (0.9 * err_norm.powf(-1.0 / 6.0)).clamp(0.1, 0.5);
                         h = dir * h_try.abs() * factor;
-                        if h.abs() <= 1e-15 * (1.0 + x.abs()) {
-                            return Err(invalid_argument("Radau/Stiffb step size underflow"));
-                        }
+                    }
+                    if h.abs() > span * 2.0 {
+                        h = dir * span * 2.0;
+                    }
+                } else {
+                    let factor = (0.9 * err_norm.powf(-1.0 / 6.0)).clamp(0.1, 0.5);
+                    h = dir * h_try.abs() * factor;
+                    if h.abs() <= 1e-15 * (1.0 + x.abs()) {
+                        return Err(invalid_argument("Radau/Stiffb step size underflow"));
                     }
                 }
-                _ => {
-                    // Newton failed: reduce step and retry.
-                    h = dir * h_try.abs() * 0.5;
-                    if h.abs() <= 1e-15 * (1.0 + x.abs()) {
-                        return Err(invalid_argument(
-                            "Radau/Stiffb Newton iteration failed at minimum step size",
-                        ));
-                    }
+            } else {
+                // Newton failed: reduce step and retry.
+                h = dir * h_try.abs() * 0.5;
+                if h.abs() <= 1e-15 * (1.0 + x.abs()) {
+                    return Err(invalid_argument(
+                        "Radau/Stiffb Newton iteration failed at minimum step size",
+                    ));
                 }
             }
         }
-        rows.push((target, y.clone()));
+        rows.push(target, &y);
     }
     Ok(rows)
 }
 
-fn parse_derivative_closure<'a, F>(
-    x_meta: &'a ScalarMeta,
-    states: &'a [ScalarMeta],
-    rhs: &'a mut F,
-) -> impl FnMut(f64, &[f64]) -> Result<Vec<f64>, ValueError> + 'a
-where
-    F: FnMut(Value, &[Value]) -> Result<Value, ValueError> + 'a,
-{
-    move |x: f64, y: &[f64]| -> Result<Vec<f64>, ValueError> {
-        let x_value = x_meta.to_value(x)?;
-        let y_values = build_values(states, y)?;
-        let result = rhs(x_value, &y_values)?;
-        parse_derivative_result(&result, states.len(), "a real derivative value")
-    }
+/// Validate the inputs of an initial value problem and integrate it with
+/// `method`, returning the Mathcad solution matrix.
+fn solve_ivp<D: Derivative>(
+    y0: &Value,
+    x0: &Value,
+    x1: &Value,
+    n: usize,
+    derivative: &mut D,
+    method: impl FnOnce(&mut System<'_, D>, &OdeInput) -> Result<SolutionRows, ValueError>,
+) -> Result<Value, ValueError> {
+    let input = parse_ode_input(y0, x0, x1)?;
+    validate_output_size(n, input.states.len())?;
+    let metas = StateMetas {
+        x: &input.x_meta,
+        states: &input.states,
+    };
+    let mut system = System { derivative, metas };
+    let rows = method(&mut system, &input)?;
+    rows.into_value(&system.metas)
+}
+
+/// [`rkfixed_value`] over any [`Derivative`].
+pub(crate) fn rkfixed_with<D: Derivative>(
+    y0: &Value,
+    x0: &Value,
+    x1: &Value,
+    n: usize,
+    mut derivative: D,
+) -> Result<Value, ValueError> {
+    solve_ivp(y0, x0, x1, n, &mut derivative, |system, input| {
+        rk4_rows(system, &input.y0, input.x0, input.x1, n)
+    })
+}
+
+/// [`rkadapt_value`] over any [`Derivative`].
+pub(crate) fn rkadapt_with<D: Derivative>(
+    y0: &Value,
+    x0: &Value,
+    x1: &Value,
+    n: usize,
+    mut derivative: D,
+    tol: f64,
+) -> Result<Value, ValueError> {
+    solve_ivp(y0, x0, x1, n, &mut derivative, |system, input| {
+        dp5_rows(system, &input.y0, input.x0, input.x1, n, tol)
+    })
+}
+
+/// [`adams_value`] over any [`Derivative`].
+pub(crate) fn adams_with<D: Derivative>(
+    y0: &Value,
+    x0: &Value,
+    x1: &Value,
+    n: usize,
+    mut derivative: D,
+) -> Result<Value, ValueError> {
+    solve_ivp(y0, x0, x1, n, &mut derivative, |system, input| {
+        adams_rows(system, &input.y0, input.x0, input.x1, n)
+    })
+}
+
+/// [`radau_value`] over any [`Derivative`].
+pub(crate) fn radau_with<D: Derivative>(
+    y0: &Value,
+    x0: &Value,
+    x1: &Value,
+    n: usize,
+    mut derivative: D,
+    tol: f64,
+) -> Result<Value, ValueError> {
+    solve_ivp(y0, x0, x1, n, &mut derivative, |system, input| {
+        radau_rows(system, &input.y0, (input.x0, input.x1), n, None, tol)
+    })
 }
 
 /// Integrate an initial value problem with the fixed-step 4th-order
@@ -904,18 +1071,12 @@ pub fn rkfixed_value<F>(
     x0: &Value,
     x1: &Value,
     n: usize,
-    mut rhs: F,
+    rhs: F,
 ) -> Result<Value, ValueError>
 where
     F: FnMut(Value, &[Value]) -> Result<Value, ValueError>,
 {
-    let input = parse_ode_input(y0, x0, x1)?;
-    validate_output_size(n, input.states.len())?;
-    let rows = {
-        let mut numeric = parse_derivative_closure(&input.x_meta, &input.states, &mut rhs);
-        rk4_rows(&input.y0, input.x0, input.x1, n, &mut numeric)?
-    };
-    build_output_matrix(&rows, &input.x_meta, &input.states)
+    rkfixed_with(y0, x0, x1, n, rhs)
 }
 
 /// Integrate an initial value problem with the adaptive Dormand-Prince
@@ -925,19 +1086,13 @@ pub fn rkadapt_value<F>(
     x0: &Value,
     x1: &Value,
     n: usize,
-    mut rhs: F,
+    rhs: F,
     tol: f64,
 ) -> Result<Value, ValueError>
 where
     F: FnMut(Value, &[Value]) -> Result<Value, ValueError>,
 {
-    let input = parse_ode_input(y0, x0, x1)?;
-    validate_output_size(n, input.states.len())?;
-    let rows = {
-        let mut numeric = parse_derivative_closure(&input.x_meta, &input.states, &mut rhs);
-        dp5_rows(&input.y0, input.x0, input.x1, n, &mut numeric, tol)?
-    };
-    build_output_matrix(&rows, &input.x_meta, &input.states)
+    rkadapt_with(y0, x0, x1, n, rhs, tol)
 }
 
 /// Integrate an initial value problem with the Adams-Bashforth-Moulton
@@ -947,19 +1102,13 @@ pub fn adams_value<F>(
     x0: &Value,
     x1: &Value,
     n: usize,
-    mut rhs: F,
+    rhs: F,
     _tol: f64,
 ) -> Result<Value, ValueError>
 where
     F: FnMut(Value, &[Value]) -> Result<Value, ValueError>,
 {
-    let input = parse_ode_input(y0, x0, x1)?;
-    validate_output_size(n, input.states.len())?;
-    let rows = {
-        let mut numeric = parse_derivative_closure(&input.x_meta, &input.states, &mut rhs);
-        adams_rows(&input.y0, input.x0, input.x1, n, &mut numeric)?
-    };
-    build_output_matrix(&rows, &input.x_meta, &input.states)
+    adams_with(y0, x0, x1, n, rhs)
 }
 
 /// Integrate an initial value problem with the implicit Radau IIA stiff
@@ -975,36 +1124,7 @@ pub fn radau_value<F>(
 where
     F: FnMut(Value, &[Value]) -> Result<Value, ValueError>,
 {
-    stiff_impl(y0, x0, x1, n, rhs, None, tol)
-}
-
-fn stiff_impl<F>(
-    y0: &Value,
-    x0: &Value,
-    x1: &Value,
-    n: usize,
-    mut rhs: F,
-    jacobian: Option<&mut JacobianClosure<'_>>,
-    tol: f64,
-) -> Result<Value, ValueError>
-where
-    F: FnMut(Value, &[Value]) -> Result<Value, ValueError>,
-{
-    let input = parse_ode_input(y0, x0, x1)?;
-    validate_output_size(n, input.states.len())?;
-    let rows = {
-        let mut numeric = parse_derivative_closure(&input.x_meta, &input.states, &mut rhs);
-        radau_rows(
-            &input.y0,
-            input.x0,
-            input.x1,
-            n,
-            &mut numeric,
-            jacobian,
-            tol,
-        )?
-    };
-    build_output_matrix(&rows, &input.x_meta, &input.states)
+    radau_with(y0, x0, x1, n, rhs, tol)
 }
 
 /// Integrate an initial value problem with the implicit stiff solver using a
@@ -1022,60 +1142,39 @@ where
     F: FnMut(Value, &[Value]) -> Result<Value, ValueError>,
     J: FnMut(Value, &[Value]) -> Result<Value, ValueError>,
 {
-    let input = parse_ode_input(y0, x0, x1)?;
-    validate_output_size(n, input.states.len())?;
-    let states = input.states.clone();
-    let x_meta = input.x_meta.clone();
-    let mut jac_closure = |x: f64, y: &[f64]| -> Result<Vec<Vec<f64>>, ValueError> {
-        let x_value = x_meta.to_value(x)?;
-        let y_values = build_values(&states, y)?;
-        let value = jacobian(x_value, &y_values)?;
-        let matrix = match &value {
-            Value::Matrix(matrix) => {
-                if matrix.rows != states.len() || matrix.cols != states.len() {
-                    return Err(invalid_argument(format!(
-                        "Jacobian matrix must be {}x{}",
-                        states.len(),
-                        states.len()
-                    )));
-                }
-                let mut rows = vec![vec![0.0; states.len()]; states.len()];
-                for row in 0..states.len() {
-                    for col in 0..states.len() {
-                        rows[row][col] = real_si(
-                            &matrix.data[row * states.len() + col],
-                            "a real Jacobian entry",
-                        )?;
+    solve_ivp(y0, x0, x1, n, &mut rhs, |system, input| {
+        let mut jac_closure = |x: f64, y: &[f64], out: &mut [f64]| -> Result<(), ValueError> {
+            let x_value = input.x_meta.to_value(x)?;
+            let y_values = build_values(&input.states, y)?;
+            let value = jacobian(x_value, &y_values)?;
+            let states = input.states.len();
+            let entries = match &value {
+                Value::Matrix(matrix) => {
+                    if matrix.rows != states || matrix.cols != states {
+                        return Err(invalid_argument(format!(
+                            "Jacobian matrix must be {states}x{states}"
+                        )));
                     }
+                    matrix.data.as_slice()
                 }
-                rows
+                Value::Number(_) | Value::Quantity(_) if states == 1 => {
+                    std::slice::from_ref(&value)
+                }
+                other => {
+                    return Err(ValueError::TypeMismatch {
+                        expected: "a matrix Jacobian",
+                        found: other.kind(),
+                    });
+                }
+            };
+            for (slot, entry) in out.iter_mut().zip(entries) {
+                *slot = real_si(entry, "a real Jacobian entry")?;
             }
-            Value::Number(_) | Value::Quantity(_) if states.len() == 1 => {
-                vec![vec![real_si(&value, "a real Jacobian entry")?]]
-            }
-            other => {
-                return Err(ValueError::TypeMismatch {
-                    expected: "a matrix Jacobian",
-                    found: other.kind(),
-                });
-            }
+            Ok(())
         };
-        Ok(matrix)
-    };
-    let rows = {
-        let mut numeric = parse_derivative_closure(&input.x_meta, &input.states, &mut rhs);
-        let dyn_jac: &mut JacobianClosure<'_> = &mut jac_closure;
-        radau_rows(
-            &input.y0,
-            input.x0,
-            input.x1,
-            n,
-            &mut numeric,
-            Some(dyn_jac),
-            tol,
-        )?
-    };
-    build_output_matrix(&rows, &input.x_meta, &input.states)
+        let bounds = (input.x0, input.x1);
+        radau_rows(system, &input.y0, bounds, n, Some(&mut jac_closure), tol)
+    })
 }
 
 /// Solve a two-point boundary value problem with the shooting method
@@ -1140,21 +1239,16 @@ where
             }
         }
         let y_start: Vec<f64> = y_start_pairs.iter().map(|(value, _)| *value).collect();
-        let rows = {
-            let mut numeric = parse_derivative_closure(&x0_meta, &state_metas, &mut rhs);
-            dp5_rows(
-                &y_start,
-                x0_si,
-                x1_si,
-                1,
-                &mut numeric,
-                tol.clamp(1e-12, 1e-8),
-            )?
+        let mut system = System {
+            derivative: &mut rhs,
+            metas: StateMetas {
+                x: &x0_meta,
+                states: &state_metas,
+            },
         };
-        let end = rows
-            .last()
-            .ok_or_else(|| invalid_argument("sbval integration produced no solution"))?;
-        let end_state = build_values(&state_metas, &end.1)?;
+        let tol = tol.clamp(1e-12, 1e-8);
+        let rows = dp5_rows(&mut system, &y_start, x0_si, x1_si, 1, tol)?;
+        let end_state = build_values(&state_metas, rows.last_state())?;
         let end_x_value = x1_meta.to_value(x1_si)?;
         let residual_value = score(end_x_value, &end_state)?;
         let residuals = parse_plain_vector(&residual_value, "a real scalar")?;
@@ -1394,33 +1488,30 @@ pub fn odesolve_function<F>(
     x0: &Value,
     x1: &Value,
     n: usize,
-    mut rhs: F,
+    rhs: F,
     method: OdeMethod,
     tol: f64,
 ) -> Result<Value, ValueError>
 where
     F: FnMut(Value, &[Value]) -> Result<Value, ValueError>,
 {
-    let input = parse_ode_input(y0, x0, x1)?;
-    validate_output_size(n, input.states.len())?;
-    let rows = match method {
-        OdeMethod::RkFixed => {
-            let mut numeric = parse_derivative_closure(&input.x_meta, &input.states, &mut rhs);
-            rk4_rows(&input.y0, input.x0, input.x1, n, &mut numeric)?
-        }
-        OdeMethod::RkAdapt => {
-            let mut numeric = parse_derivative_closure(&input.x_meta, &input.states, &mut rhs);
-            dp5_rows(&input.y0, input.x0, input.x1, n, &mut numeric, tol)?
-        }
-        OdeMethod::Adams => {
-            let mut numeric = parse_derivative_closure(&input.x_meta, &input.states, &mut rhs);
-            adams_rows(&input.y0, input.x0, input.x1, n, &mut numeric)?
-        }
-        OdeMethod::Radau | OdeMethod::Stiffb => {
-            let mut numeric = parse_derivative_closure(&input.x_meta, &input.states, &mut rhs);
-            radau_rows(&input.y0, input.x0, input.x1, n, &mut numeric, None, tol)?
-        }
-    };
-    let table = build_output_matrix(&rows, &input.x_meta, &input.states)?;
-    odesolve_from_table(table)
+    odesolve_with(y0, x0, x1, n, rhs, method, tol)
+}
+
+/// [`odesolve_function`] over any [`Derivative`].
+pub(crate) fn odesolve_with<D: Derivative>(
+    y0: &Value,
+    x0: &Value,
+    x1: &Value,
+    n: usize,
+    derivative: D,
+    method: OdeMethod,
+    tol: f64,
+) -> Result<Value, ValueError> {
+    odesolve_from_table(match method {
+        OdeMethod::RkFixed => rkfixed_with(y0, x0, x1, n, derivative)?,
+        OdeMethod::RkAdapt => rkadapt_with(y0, x0, x1, n, derivative, tol)?,
+        OdeMethod::Adams => adams_with(y0, x0, x1, n, derivative)?,
+        OdeMethod::Radau | OdeMethod::Stiffb => radau_with(y0, x0, x1, n, derivative, tol)?,
+    })
 }

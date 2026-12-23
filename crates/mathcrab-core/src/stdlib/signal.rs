@@ -1,5 +1,6 @@
 //! Fourier transforms, window functions, convolution, and spectral analysis.
 
+use std::cell::RefCell;
 use std::f64::consts::PI;
 
 use crate::error::ValueError;
@@ -96,35 +97,75 @@ pub(crate) fn dispatch(
 // Complex FFT core (radix-2 and Bluestein)
 // ---------------------------------------------------------------------------
 
+/// Longest transform whose twiddle factors are kept for the next call.
+const MAX_CACHED_TWIDDLES: usize = 1 << 16;
+
+thread_local! {
+    /// Factors of the most recent transform length on this thread.
+    static TWIDDLES: RefCell<Vec<C64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Forward twiddle factors `exp(-2πi j / len)` for `j < len / 2`, stage by
+/// stage for `len = 2, 4, …, n`, `n - 1` in total.
+fn twiddle_factors(n: usize) -> Vec<C64> {
+    let half = n / 2;
+    let last: Vec<C64> = (0..half)
+        .map(|j| C64::from_polar(1.0, -2.0 * PI * j as f64 / n as f64))
+        .collect();
+    let mut factors = Vec::with_capacity(n - 1);
+    let mut stride = half;
+    while stride > 0 {
+        factors.extend(last.iter().step_by(stride));
+        stride /= 2;
+    }
+    factors
+}
+
 fn fft_radix2(input: &[C64], sign: f64) -> Vec<C64> {
     let n = input.len();
     if n <= 1 {
         return input.to_vec();
     }
-    let bits = n.trailing_zeros();
-    let mut out = input.to_vec();
-    for i in 0..n {
-        let j = i.reverse_bits() >> (usize::BITS - bits);
-        if i < j {
-            out.swap(i, j);
+    let shift = usize::BITS - n.trailing_zeros();
+    let mut out: Vec<C64> = (0..n)
+        .map(|index| input[index.reverse_bits() >> shift])
+        .collect();
+    TWIDDLES.with_borrow_mut(|cache| {
+        if cache.len() + 1 != n {
+            *cache = twiddle_factors(n);
         }
-    }
-    let mut len = 2;
-    while len <= n {
-        let half = len / 2;
-        for start in (0..n).step_by(len) {
-            for j in 0..half {
-                let angle = sign * 2.0 * PI * j as f64 / len as f64;
-                let w = C64::from_polar(1.0, angle);
-                let u = out[start + j];
-                let v = out[start + j + half].mul(w);
-                out[start + j] = u.add(v);
-                out[start + j + half] = u.sub(v);
+        if sign < 0.0 {
+            butterflies(&mut out, cache, |w| w);
+        } else {
+            butterflies(&mut out, cache, C64::conj);
+        }
+        if n > MAX_CACHED_TWIDDLES {
+            *cache = Vec::new();
+        }
+    });
+    out
+}
+
+/// Combine bit-reversed data stage by stage, applying `direction` to every
+/// forward twiddle factor.
+#[inline]
+fn butterflies(data: &mut [C64], factors: &[C64], direction: impl Fn(C64) -> C64) {
+    let mut half = 1;
+    let mut rest = factors;
+    while 2 * half <= data.len() {
+        let (stage, later) = rest.split_at(half);
+        rest = later;
+        for block in data.chunks_exact_mut(2 * half) {
+            let (low, high) = block.split_at_mut(half);
+            for ((a, b), &w) in low.iter_mut().zip(high).zip(stage) {
+                let u = *a;
+                let v = b.mul(direction(w));
+                *a = u.add(v);
+                *b = u.sub(v);
             }
         }
-        len *= 2;
+        half *= 2;
     }
-    out
 }
 
 fn bluestein_chirp(k: usize, n: usize, sign: f64) -> C64 {

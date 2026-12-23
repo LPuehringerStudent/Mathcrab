@@ -26,6 +26,32 @@ fn finite(x: f64) -> Result<f64, ValueError> {
     }
 }
 
+/// True when `x` is finite without a fractional part. Unlike `fract`, this
+/// needs no library call on baseline x86-64.
+#[inline]
+pub(crate) fn is_integer(x: f64) -> bool {
+    if x.abs() < MAX_EXACT_INT_F64 {
+        x as i64 as f64 == x
+    } else {
+        x.is_finite()
+    }
+}
+
+/// `x.floor()` without a library call for values in the exact integer range.
+#[inline]
+pub(crate) fn fast_floor(x: f64) -> f64 {
+    if x.abs() < MAX_EXACT_INT_F64 {
+        let truncated = x as i64 as f64;
+        if truncated > x {
+            truncated - 1.0
+        } else {
+            truncated
+        }
+    } else {
+        x.floor()
+    }
+}
+
 /// Complex number with finite IEEE-754 binary64 components.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Complex {
@@ -307,7 +333,8 @@ fn pow_real_int(base: f64, exponent: f64) -> Result<f64, ValueError> {
     }
     let negative_exponent = exponent < 0.0;
     let magnitude = exponent.abs();
-    let odd = exponent.rem_euclid(2.0) == 1.0;
+    // Every magnitude past the exact range is even.
+    let odd = magnitude <= MAX_EXACT_INT_F64 && (magnitude as u64) & 1 == 1;
     let working_magnitude = if negative_exponent {
         1.0 / base.abs()
     } else {
@@ -533,7 +560,7 @@ impl Number {
 
     fn checked_pow_unbounded(self, exponent: Self) -> Result<Self, ValueError> {
         match (self, exponent) {
-            (Self::Real(base), Self::Real(exp)) if exp.fract() == 0.0 => {
+            (Self::Real(base), Self::Real(exp)) if is_integer(exp) => {
                 Self::real(pow_real_int(base, exp)?)
             }
             (Self::Real(base), Self::Real(exp)) => {
@@ -556,7 +583,7 @@ impl Number {
                     Complex::new(exp, 0.0),
                 )?)
             }
-            (Self::Complex(z), Self::Real(exp)) if exp.fract() == 0.0 => {
+            (Self::Complex(z), Self::Real(exp)) if is_integer(exp) => {
                 Self::from_complex(pow_complex_int(z, exp)?)
             }
             (base, exp) => Self::from_complex(complex_power(base.to_complex(), exp.to_complex())?),
@@ -797,8 +824,10 @@ pub(crate) fn checked_rem(a: f64, b: f64) -> Result<f64, ValueError> {
         return Ok(0.0);
     }
     let ratio = a / b;
-    let log_ratio = ratio.abs().log10();
-    if !log_ratio.is_finite() || log_ratio.abs() > 32.0 {
+    // Only ratios near the limits need the exact logarithm.
+    let clearly_significant = (1e-31..1e31).contains(&ratio.abs());
+    let log_ratio = || ratio.abs().log10();
+    if !clearly_significant && (!log_ratio().is_finite() || log_ratio().abs() > 32.0) {
         return Err(ValueError::InvalidArgument(
             "modulo arguments lose significance".into(),
         ));
@@ -808,7 +837,7 @@ pub(crate) fn checked_rem(a: f64, b: f64) -> Result<f64, ValueError> {
     let quotient = a / abs_b;
     let quotient_eps = quotient.abs() * f64::EPSILON;
     let a_eps = abs_a * f64::EPSILON;
-    let mut floor_q = quotient.floor();
+    let mut floor_q = fast_floor(quotient);
     let next = floor_q + 1.0;
     if (next - quotient).abs() < quotient_eps {
         floor_q = next;
