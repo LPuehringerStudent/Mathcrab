@@ -5210,6 +5210,15 @@ impl StructEditor {
                     MathEditOutcome::RequestEval
                 }
             }
+            // `series, x = 1` and `substitute, x = 2` name a value.
+            MathEditStmt::SymbolicEval { .. }
+                if matches!(
+                    self.cursor.path.0.first(),
+                    Some(PathStep::StmtSymbolicKeywordArg(..))
+                ) =>
+            {
+                self.insert_compare(CompareOp::Eq)
+            }
             MathEditStmt::SymbolicEval { .. } => MathEditOutcome::NoOp,
             MathEditStmt::Evaluate { unit_slot, .. } => {
                 if unit_slot.is_none() {
@@ -5380,16 +5389,31 @@ impl StructEditor {
                 _ => {}
             }
         }
-        let in_keyword = self.cursor.path.0.iter().any(|step| {
-            matches!(
-                step,
-                PathStep::StmtSymbolicKeyword(_) | PathStep::StmtSymbolicKeywordArg(..)
-            )
-        });
-        if in_keyword {
+        // On the arrow it adds a keyword argument: `solve, x`.
+        let (keyword_index, arg_index) = match self.cursor.path.0.first() {
+            Some(PathStep::StmtSymbolicKeyword(keyword)) => (*keyword, 0),
+            Some(PathStep::StmtSymbolicKeywordArg(keyword, arg)) => (*keyword, arg + 1),
+            _ => return self.insert_range_node(true),
+        };
+        let named = matches!(
+            self.node_at(&NodePath::single(PathStep::StmtSymbolicKeyword(keyword_index))),
+            Some(MathEditNode::Token(name)) if !name.is_empty()
+        );
+        if !named {
             return MathEditOutcome::NoOp;
         }
-        self.insert_range_node(true)
+        self.push_undo();
+        if let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt
+            && let Some(keyword) = keywords.get_mut(keyword_index)
+        {
+            let arg_index = arg_index.min(keyword.args.len());
+            keyword.args.insert(arg_index, MathEditNode::Placeholder);
+            self.cursor = EditCursor::new(
+                NodePath::single(PathStep::StmtSymbolicKeywordArg(keyword_index, arg_index)),
+                0,
+            );
+        }
+        MathEditOutcome::Changed
     }
 
     fn insert_abs(&mut self) -> MathEditOutcome {
@@ -6718,8 +6742,11 @@ fn symbolic_keyword_accepts_arguments(name: &str) -> bool {
             | "rewrite"
             | "confrac"
             | "laplace"
+            | "invlaplace"
             | "fourier"
+            | "invfourier"
             | "ztrans"
+            | "invztrans"
     )
 }
 
@@ -10691,5 +10718,23 @@ mod tests {
         ed.apply(MathEditAction::AddSymbolicKeyword("expand"));
         assert_eq!(ed.to_canonical_source(), "(x + 1)^3 → expand");
         assert_eq!(ed.symbolic_keyword_prefix(), Some("expand"));
+    }
+
+    #[test]
+    fn commas_and_equals_type_symbolic_keyword_arguments() {
+        for (typed, source) in [
+            ("solve,x", "x → solve(x)"),
+            ("solve,x,fully", "x → solve(x, fully)"),
+            ("invlaplace,s,t", "x → invlaplace(s, t)"),
+            ("series,x=1,3", "x → series(x == 1, 3)"),
+        ] {
+            let mut ed = StructEditor::from_source("x").unwrap();
+            // A comma before any keyword is ignored.
+            ed.apply(MathEditAction::InsertSymbolicEval);
+            type_chars(&mut ed, ",");
+            type_chars(&mut ed, typed);
+            assert_eq!(ed.to_canonical_source(), source, "typed {typed}");
+            assert!(ed.to_statement().is_some(), "typed {typed}");
+        }
     }
 }

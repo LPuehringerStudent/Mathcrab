@@ -165,7 +165,12 @@ impl Presenter<'_> {
                 self.product(factors)
             }
             SymbolicExpr::Pow { base, exponent } => {
-                self.power(self.node(base)?, self.node(exponent)?)
+                let base = self.node(base)?;
+                let exponent = self.node(exponent)?;
+                match self.integral_base(&base, &exponent)? {
+                    Some(cleared) => Ok(cleared),
+                    None => self.power(base, exponent),
+                }
             }
             SymbolicExpr::Call { function, args } => {
                 let args = args
@@ -193,6 +198,53 @@ impl Presenter<'_> {
                 )
             }
         }
+    }
+
+    /// `(z/2 - 1)^(-2)` as `4*(z - 2)^(-2)`.
+    fn integral_base(
+        &self,
+        base: &SymbolicExpr,
+        exponent: &SymbolicExpr,
+    ) -> Result<Option<SymbolicExpr>, SymbolicError> {
+        let (SymbolicExpr::Add(terms), SymbolicExpr::Exact(power)) = (base, exponent) else {
+            return Ok(None);
+        };
+        if !power.is_integer() {
+            return Ok(None);
+        }
+        let mut scale = 1i128;
+        for term in terms {
+            let coefficient = match term {
+                SymbolicExpr::Exact(value) => Some(value),
+                SymbolicExpr::Mul(factors) => factors.iter().find_map(|factor| match factor {
+                    SymbolicExpr::Exact(value) => Some(value),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let denominator = coefficient.map_or(1, |value| value.denominator_i128());
+            // Larger factors would not make the result shorter.
+            if scale % denominator != 0 {
+                scale *= denominator;
+            }
+            if scale > 1_000 {
+                return Ok(None);
+            }
+        }
+        if scale == 1 {
+            return Ok(None);
+        }
+        let scale = util::integer(scale, self.budget)?;
+        let terms = terms
+            .iter()
+            .map(|term| self.mul(vec![scale.clone(), term.clone()]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let cleared = util::add(terms, self.budget, self.cancel)?;
+        let inverse = util::div(util::one(), scale, self.budget, self.cancel)?;
+        Ok(Some(self.mul(vec![
+            self.power(inverse, exponent.clone())?,
+            self.power(cleared, exponent.clone())?,
+        ])?))
     }
 
     /// Merge `exp(a)*exp(b)` into `exp(a + b)`.

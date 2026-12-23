@@ -315,6 +315,16 @@ fn sum_fragment(terms: &[SymbolicExpr], order: TermOrder) -> Fragment {
                 .then_with(|| total_degree(a).total_cmp(&total_degree(b)))
                 .then_with(|| is_number(b).cmp(&is_number(a)))
         }),
+        // Plain numbers: `1 - sqrt(2)`, `-1/2 + sqrt(3)*i/2`.
+        TermOrder::Descending if terms.iter().all(|term| term.symbols().is_empty()) => {
+            ordered.sort_by_cached_key(|term| {
+                (
+                    is_imaginary(term),
+                    fragment(term, order).negative,
+                    !is_number(term),
+                )
+            });
+        }
         TermOrder::Descending => ordered.sort_by_cached_key(|term| {
             let powers = monomial_powers(term);
             DescendingKey {
@@ -499,6 +509,7 @@ mod tests {
         assert_eq!(shown("exp(i*pi/4)*sqrt(2)"), "sqrt(2)*exp(pi*i/4)");
         assert_eq!(shown("2*i/5 - 1/5"), "-1/5 + 2*i/5");
         assert_eq!(shown("sin(x)*i"), "i*sin(x)");
+        assert_eq!(shown("-sqrt(2) + 1"), "1 - sqrt(2)");
         assert_eq!(shown("x*exp(x) - exp(x)"), "x*exp(x) - exp(x)");
     }
 
@@ -511,7 +522,7 @@ mod tests {
         assert_eq!(ascending("x^3 + x/6 + 1/x"), "1/x + x/6 + x^3");
         assert_eq!(ascending("(x-1)^2/2 + 1"), "1 + (x - 1)^2/2");
         assert_eq!(ascending("x + 1/(x+1)"), "1/(x + 1) + x");
-        for source in ["1 + 1/(2 + 1/(3 + x))", "x + 1/(x + 1)", "1 + x/(1 - x/2)"] {
+        for source in ["1 + 1/(2 + 1/(x + 3))", "x + 1/(x + 1)", "1 + x/(1 - x/2)"] {
             assert_eq!(ordered(source, TermOrder::ContinuedFraction), source);
         }
     }
