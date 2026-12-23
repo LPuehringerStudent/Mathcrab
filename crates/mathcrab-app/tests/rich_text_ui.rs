@@ -252,7 +252,7 @@ fn rich_text_toolbar_shortcuts_ribbon_formatting_and_live_embedded_math() {
         "S",
         "x₂",
         "x²",
-        "A color",
+        "Text color",
         "Highlight",
         "Left",
         "Center",
@@ -314,7 +314,7 @@ fn rich_text_toolbar_shortcuts_ribbon_formatting_and_live_embedded_math() {
     );
     assert_eq!(document.paragraphs[0].style.indent_level, 1);
 
-    harness.get_by_label("A color").click();
+    harness.get_by_label("Text color").click();
     harness.run();
     harness.get_by_label("Dark Red").click();
     harness.run();
@@ -1063,7 +1063,7 @@ fn color_swatch_grids_work_in_dark_and_light_themes() {
         harness.get_by_label("Text").click();
         harness.run();
 
-        harness.get_by_label("A color").click();
+        harness.get_by_label("Text color").click();
         harness.run();
         assert!(harness.query_by_label("Automatic").is_some());
         let color_name = match theme {
@@ -1084,6 +1084,15 @@ fn color_swatch_grids_work_in_dark_and_light_themes() {
             "color was not applied in {theme}: style={style:?} status={:?} doc={document:?}",
             harness.state().status_error()
         );
+
+        harness.get_by_label("Background").click();
+        harness.run();
+        harness.get_by_label("Light Blue").click();
+        harness.run();
+        let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+            panic!("rich text display");
+        };
+        assert_eq!(document.background.as_deref(), Some("#d9e8f6"));
 
         harness.get_by_label("Highlight").click();
         harness.run();
