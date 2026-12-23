@@ -430,8 +430,8 @@ fn symbolic_statements_parse_keyword_stacks_args_modifiers_and_flags() {
     ));
     assert!(matches!(
         parse_statement("((x + 1)^3) -> expand =").unwrap(),
-        Statement::SymbolicEval { ref keywords, .. }
-            if keywords[0].name == "expand"
+        Statement::SymbolicChain { ref symbolic, numeric: Some(_), .. }
+            if symbolic.keywords[0].name == "expand"
     ));
 }
 

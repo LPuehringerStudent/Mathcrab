@@ -4,8 +4,12 @@
 //! command line and document export. This module adds the keyword and modifier
 //! catalogs used by the Ribbon and the autocomplete palette.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
 use mathcrab_core::{Expr, Statement, SymbolicKeyword};
-use mathcrab_document::symbolic::evaluate_symbolic;
+use mathcrab_document::symbolic::{ResolvedStatement, evaluate_symbolic};
 use mathcrab_symbolic::CombineKind;
 
 pub use mathcrab_document::symbolic::{SymbolicSeeds, expr_to_symbolic_text};
@@ -222,11 +226,82 @@ pub fn evaluate_symbolic_statement_with_seeds(
 pub fn evaluate_symbolic_statement_from_ast(
     statement: &Statement,
 ) -> Option<Result<String, String>> {
-    match statement {
-        Statement::SymbolicEval { expr, keywords, .. } => {
-            Some(evaluate_symbolic_statement(expr, keywords))
+    let parts = statement.symbolic()?;
+    Some(evaluate_symbolic_statement(parts.expr, parts.keywords))
+}
+
+/// Chained symbolic evaluations remembered by [`resolve_statement`].
+const RESOLVED_CAPACITY: usize = 256;
+
+type ResolvedEntry = (Statement, SymbolicSeeds, Rc<ResolvedStatement>);
+
+thread_local! {
+    static RESOLVED: RefCell<VecDeque<ResolvedEntry>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// [`SymbolicSeeds::resolve`], remembering recent results.
+///
+/// The worksheet is walked on every keystroke, both to bind definitions and
+/// to display them, while the symbolic evaluations in it rarely change.
+pub fn resolve_statement(seeds: &SymbolicSeeds, statement: &Statement) -> Rc<ResolvedStatement> {
+    if statement.symbolic().is_none() {
+        return Rc::new(seeds.resolve(statement));
+    }
+    let known = RESOLVED.with_borrow(|entries| {
+        entries
+            .iter()
+            .find(|entry| entry.0 == *statement && entry.1 == *seeds)
+            .map(|entry| Rc::clone(&entry.2))
+    });
+    if let Some(resolved) = known {
+        return resolved;
+    }
+    let resolved = Rc::new(seeds.resolve(statement));
+    RESOLVED.with_borrow_mut(|entries| {
+        if entries.len() >= RESOLVED_CAPACITY {
+            entries.pop_front();
         }
-        _ => None,
+        entries.push_back((statement.clone(), seeds.clone(), Rc::clone(&resolved)));
+    });
+    resolved
+}
+
+/// Carries out the symbolic evaluations of a worksheet in reading order, so
+/// that the statements after a definition use its symbolic result.
+#[derive(Debug, Default)]
+pub struct SymbolicPass {
+    seeds: SymbolicSeeds,
+    active: bool,
+}
+
+impl SymbolicPass {
+    /// Start a pass. An inactive one leaves every statement as it is, which
+    /// spares worksheets without symbolic evaluations the bookkeeping.
+    pub fn new(active: bool) -> Self {
+        Self {
+            seeds: SymbolicSeeds::default(),
+            active,
+        }
+    }
+
+    /// The numeric statement to execute for `statement`, which is recorded for
+    /// the statements after it.
+    pub fn resolve(&mut self, statement: &Statement) -> Statement {
+        if !self.active {
+            return statement.clone();
+        }
+        if matches!(statement, Statement::SymbolicEval { .. }) {
+            // Defines nothing, and its result is only displayed.
+            return statement.clone();
+        }
+        let resolved = resolve_statement(&self.seeds, statement);
+        self.seeds.define_resolved(statement, &resolved);
+        resolved.statement.clone()
+    }
+
+    /// Definitions recorded so far.
+    pub fn seeds(&self) -> &SymbolicSeeds {
+        &self.seeds
     }
 }
 

@@ -121,7 +121,7 @@ use crate::document_regions::{
 use crate::domain::{
     Document, EvalOutcome, MATH_FONT_SIZE, REGION_PADDING, RESULT_GAP, RegionDisplay,
     RegionDisplayKind, ResultPlacement, SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT,
-    load_document, math_lines_for,
+    display_result_layout, load_document, math_lines_for, symbolic_chain_layout,
 };
 use crate::editor::{EditBuffer, Template};
 use crate::error_tracing::{ErrorNavigation, ErrorTrace};
@@ -135,9 +135,8 @@ use crate::find_replace::{
     replace_all,
 };
 use crate::formatting::{
-    FormattedMatrix, IdentifierLabel, ResultFormatEdit, apply_result_format_edit,
-    effective_result_format, formatted_result_layout, layout_equals_result,
-    region_has_custom_format,
+    IdentifierLabel, ResultFormatEdit, apply_result_format_edit, effective_result_format,
+    layout_equals_result, region_has_custom_format,
 };
 use crate::functions_browser::{self, FunctionBrowser, FunctionBrowserGroup};
 use crate::icons::Icon;
@@ -253,36 +252,6 @@ impl TextMeasurer for EguiShaper<'_> {
         // caret placement and headless region bounds share one metric source.
         crate::system_fonts::measure_default_text_width(text, font_size)
     }
-}
-
-/// Build the 2D typeset layout of an inline evaluation outcome.
-///
-/// Handles 2D matrix results, scientific notation with superscript exponents,
-/// stacked fractions/mixed numbers and bold-italic unit suffixes. When
-/// `unit_slot` is present on an actively edited evaluation, the trailing unit
-/// suffix is stripped because the editable unit slot renders it separately.
-fn display_result_layout(
-    outcome: &crate::domain::EvalOutcome,
-    result_matrix: Option<&FormattedMatrix>,
-    unit_slot: Option<&str>,
-    style: &LayoutStyle,
-    shaper: &dyn TextShaper,
-) -> Option<mathcrab_render::LayoutBox> {
-    if outcome.placement() != ResultPlacement::Inline {
-        return None;
-    }
-    if let Some(grid) = result_matrix {
-        return Some(grid.to_layout(style, shaper));
-    }
-    let raw = outcome.sheet_text();
-    let mut text = raw.strip_prefix("= ").unwrap_or(&raw).trim().to_string();
-    if let Some(unit) = unit_slot.map(str::trim).filter(|unit| !unit.is_empty()) {
-        let suffix = format!(" {unit}");
-        if let Some(stripped) = text.strip_suffix(&suffix) {
-            text = stripped.trim_end().to_string();
-        }
-    }
-    Some(formatted_result_layout(&text, style, shaper))
 }
 
 fn is_unit_symbol_in_scope(name: &str, defined: &HashSet<String>) -> bool {
@@ -603,6 +572,12 @@ fn collect_edit_node_program_names(node: &MathEditNode, out: &mut HashSet<String
 
 fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
     match stmt {
+        Statement::SymbolicChain { base, symbolic, .. } => {
+            collect_statement_local_names(base, out);
+            for arg in symbolic.keywords.iter().flat_map(|item| &item.arguments) {
+                collect_expr_program_names(arg, out);
+            }
+        }
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
             collect_expr_program_names(expr, out);
         }
@@ -627,6 +602,12 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
 
 fn collect_edit_stmt_local_names(stmt: &MathEditStmt, out: &mut HashSet<String>) {
     match stmt {
+        MathEditStmt::SymbolicChain { base, keywords, .. } => {
+            collect_edit_stmt_local_names(base, out);
+            for arg in keywords.iter().flat_map(|item| &item.args) {
+                collect_edit_node_program_names(arg, out);
+            }
+        }
         MathEditStmt::Bare(node) => collect_edit_node_program_names(node, out),
         MathEditStmt::Define { lhs, rhs } | MathEditStmt::GlobalDefine { lhs, rhs } => {
             if let MathEditNode::Call { args, .. } = lhs {
@@ -1065,9 +1046,8 @@ fn layout_rich_region(
     let active_metrics = active_embedded.map(|(id, editor)| {
         let shaper = EguiShaper::new(painter, zoom);
         let style = LayoutStyle::new(TEXT_FONT_SIZE);
-        let eval_text = embedded_eval_text_for_struct(editor, outcomes.get(&id));
         let (layout_box, _) =
-            editor.to_layout_box_with_eval_and_units(&style, &shaper, eval_text.as_deref(), None);
+            embedded_math_layout(editor, outcomes.get(&id), &style, &shaper, None);
         let math_width = layout_box.width().0.max(0.0);
         let math_height = layout_box.height().0.max(TEXT_FONT_SIZE * 0.8);
         let math_baseline = layout_box.baseline().0.max(TEXT_FONT_SIZE * 0.8);
@@ -1093,19 +1073,34 @@ fn layout_rich_region(
     )
 }
 
-/// Raw inline evaluation text (without the leading `= `) for an actively
-/// edited embedded math structural editor when its statement is an evaluation.
-fn embedded_eval_text_for_struct(
+/// Layout of inline math being edited, with its numeric result behind the `=`.
+fn embedded_math_layout(
     editor: &StructEditor,
-    outcome: Option<&Option<crate::domain::EvalOutcome>>,
+    outcome: Option<&Option<EvalOutcome>>,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    is_unit: Option<&dyn Fn(&str) -> bool>,
+) -> (mathcrab_render::LayoutBox, SlotMap) {
+    if let MathEditStmt::SymbolicChain { .. } = editor.stmt() {
+        let outcome = outcome.and_then(Option::as_ref);
+        let is_unit = is_unit.unwrap_or(&|_| false);
+        return symbolic_chain_layout(editor, None, outcome, None, style, shaper, is_unit);
+    }
+    let text = embedded_eval_text(editor, outcome);
+    editor.to_layout_box_with_eval_and_units(style, shaper, text.as_deref(), is_unit)
+}
+
+/// Numeric result of inline math being edited, without the leading `= `.
+fn embedded_eval_text(
+    editor: &StructEditor,
+    outcome: Option<&Option<EvalOutcome>>,
 ) -> Option<String> {
-    if !matches!(editor.stmt(), MathEditStmt::Evaluate { .. }) {
+    if !editor.stmt().shows_value() {
         return None;
     }
-    let outcome = outcome.and_then(|outcome| outcome.as_ref())?;
-    let raw = outcome.embedded_text();
-    let value = raw.strip_prefix("= ").unwrap_or(&raw);
-    (!value.trim().is_empty()).then(|| value.trim().to_string())
+    let raw = outcome?.as_ref()?.embedded_text();
+    let text = raw.strip_prefix("= ").unwrap_or(&raw).trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -3257,7 +3252,7 @@ impl MathcrabApp {
                     && self.editor.active_region() == Some(region.id)
                 {
                     if let MathEditStmt::Define { lhs, .. }
-                    | MathEditStmt::GlobalDefine { lhs, .. } = se.stmt()
+                    | MathEditStmt::GlobalDefine { lhs, .. } = se.stmt().base()
                     {
                         match lhs {
                             MathEditNode::Token(name) => {
@@ -3291,7 +3286,7 @@ impl MathcrabApp {
                                     collect_edit_stmt_local_names(se.stmt(), &mut defined);
                                 }
                                 if let MathEditStmt::Define { lhs, .. }
-                                | MathEditStmt::GlobalDefine { lhs, .. } = se.stmt()
+                                | MathEditStmt::GlobalDefine { lhs, .. } = se.stmt().base()
                                     && let MathEditNode::Token(name)
                                     | MathEditNode::Call { name, .. } = lhs
                                 {
@@ -3305,14 +3300,7 @@ impl MathcrabApp {
                         None => Some(ws_stmt),
                     };
                     if let Some(stmt) = stmt {
-                        match stmt {
-                            Statement::Define { name, .. }
-                            | Statement::GlobalDefine { name, .. }
-                            | Statement::DefineFunction { name, .. } => {
-                                defined.insert(name.clone());
-                            }
-                            Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
-                        }
+                        defined.extend(stmt.defined_name().map(str::to_string));
                         if is_target {
                             let mut locals = HashSet::new();
                             collect_statement_local_names(stmt, &mut locals);
@@ -7972,6 +7960,11 @@ impl MathcrabApp {
                     self.apply_math_action(MathEditAction::ToggleEquationBreak);
                 }
             }
+            RibbonAction::InsertPrime => {
+                if self.ensure_math_editing() {
+                    self.apply_math_action(MathEditAction::InsertPrime);
+                }
+            }
             RibbonAction::InsertSymbolicEval => {
                 if self.ensure_math_editing() {
                     self.apply_math_action(MathEditAction::InsertSymbolicEval);
@@ -7989,10 +7982,11 @@ impl MathcrabApp {
             }
             RibbonAction::AddSymbolicKeyword(name) => {
                 if self.ensure_math_editing() {
-                    if matches!(
-                        self.struct_editor.as_ref().map(|(_, se)| se.stmt()),
-                        Some(MathEditStmt::SymbolicEval { .. })
-                    ) {
+                    if self
+                        .struct_editor
+                        .as_ref()
+                        .is_some_and(|(_, se)| se.stmt().is_symbolic())
+                    {
                         self.apply_math_action(MathEditAction::AddSymbolicKeyword(name));
                     } else {
                         self.apply_math_action(MathEditAction::InsertSymbolicEval);
@@ -8197,6 +8191,7 @@ impl MathcrabApp {
             Key::Backslash if in_program => statement(ProgramStatementKind::Return),
             Key::Backslash => MathEditAction::NthRoot,
             Key::Period => MathEditAction::InsertSymbolicEval,
+            Key::Quote => MathEditAction::InsertPrime,
             Key::Equals => MathEditAction::InsertBoldEqual,
             Key::Minus => MathEditAction::ToggleSubscript,
             Key::Num8 => MathEditAction::InsertInfix(InfixKind::Cross),
@@ -10996,7 +10991,7 @@ impl MathcrabApp {
                 "Calculus: Ctrl+Shift+I integral · Ctrl+Shift+D derivative · Ctrl+Shift+4 summation · Ctrl+Shift+3 product · Ctrl+Shift+P π · Ctrl+Shift+Z ∞",
                 "Programming: ] program block · Enter adds step · { local assign ← · } if · Ctrl+; else if · Ctrl+Shift+) also if · Ctrl+Shift+} else · Ctrl+Shift+\" for · Ctrl+] while · Ctrl+\\ return · Ctrl+Shift+{ break · Ctrl+Shift+: continue · Ctrl+[ try",
                 "Comparisons & logic: < > strict · <= or Ctrl+9 ≤ · >= or Ctrl+0 ≥ · <> ≠ · Ctrl+Shift+& and · Ctrl+Shift+@ or · Ctrl+Shift+! not · Ctrl+Shift+% xor · .. range · , step range",
-                "Symbolics & operators: Ctrl+. symbolic → · Ctrl+Shift+T transpose · Ctrl+8 cross · Ctrl+Shift+~ global define · Ctrl+= bold equal · Ctrl+Shift+Enter equation break",
+                "Symbolics & operators: Ctrl+. symbolic → · Ctrl+' prime f′ · Ctrl+Shift+T transpose · Ctrl+8 cross · Ctrl+Shift+~ global define · Ctrl+= bold equal · Ctrl+Shift+Enter equation break",
                 "Plots: Ctrl+2 XY · Ctrl+4 polar · Ctrl+5 contour · Ctrl+3 3D · drag 3D to orbit · scroll over 3D to zoom",
                 "Math nav: Space expand selection · Tab/Shift+Tab next/prev slot · Arrows 2D navigate · Enter commit & advance below",
                 "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Ctrl+Y or Ctrl+Shift+Z redo (Shift+Z inserts ∞ in math edit) · Ctrl+D duplicate",
@@ -11239,15 +11234,6 @@ impl MathcrabApp {
             x: doc_point.x - math_origin.x,
             y: doc_point.y - math_origin.y,
         };
-        let eval_text = self
-            .editor
-            .active_rich_text_editor()
-            .and_then(|editor| {
-                editor
-                    .embedded_edit()
-                    .map(|edit| embedded_eval_text_for_struct(&edit.editor, outcomes.get(&id)))
-            })
-            .flatten();
         let defined_names = self.defined_names_up_to(region_id);
         let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
         let style = LayoutStyle::new(TEXT_FONT_SIZE);
@@ -11258,10 +11244,11 @@ impl MathcrabApp {
             let Some(edit) = editor.embedded_edit() else {
                 return false;
             };
-            let (_, slot_map) = edit.editor.to_layout_box_with_eval_and_units(
+            let (_, slot_map) = embedded_math_layout(
+                &edit.editor,
+                outcomes.get(&id),
                 &style,
                 shaper,
-                eval_text.as_deref(),
                 Some(&unit_pred),
             );
             slot_map
@@ -13367,6 +13354,25 @@ impl MathcrabApp {
             && self.editor.active_region() == Some(region.id)
         {
             let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
+            if let MathEditStmt::SymbolicChain { .. } = se.stmt()
+                && let RegionDisplayKind::Math {
+                    outcome,
+                    result_matrix,
+                    symbolic_result,
+                    ..
+                } = &region.kind
+            {
+                let (layout_box, slot_map) = symbolic_chain_layout(
+                    se,
+                    symbolic_result.as_deref(),
+                    outcome.as_ref(),
+                    result_matrix.as_ref(),
+                    &style,
+                    shaper,
+                    &unit_pred,
+                );
+                return Some((layout_box, Some(slot_map), true));
+            }
             let (eval_layout, eval_text, result_included) = match &region.kind {
                 RegionDisplayKind::Math {
                     outcome,
@@ -13415,6 +13421,7 @@ impl MathcrabApp {
             source,
             outcome,
             result_matrix,
+            symbolic_result,
             ..
         } = &region.kind
         else {
@@ -13425,6 +13432,39 @@ impl MathcrabApp {
             .editor
             .region_source_is_synthetic(region.id)
             .unwrap_or(true);
+        // Generated source is fully parenthesized; its statement is not.
+        let chain = if synthetic_source {
+            match self.editor.region_parse_state(region.id) {
+                Some(ParseState::Valid(statement)) => Some(statement),
+                Some(_) => None,
+                None => self
+                    .document
+                    .worksheet
+                    .region(region.id)
+                    .and_then(|region| match &region.kind {
+                        mathcrab_document::RegionKind::Math(statement) => Some(statement),
+                        _ => None,
+                    }),
+            }
+            .filter(|statement| matches!(statement, Statement::SymbolicChain { .. }))
+            .map(StructEditor::from_statement)
+        } else {
+            StructEditor::from_source(source)
+                .ok()
+                .filter(|se| matches!(se.stmt(), MathEditStmt::SymbolicChain { .. }))
+        };
+        if let Some(se) = chain {
+            let (layout_box, _) = symbolic_chain_layout(
+                &se,
+                symbolic_result.as_deref(),
+                outcome.as_ref(),
+                result_matrix.as_ref(),
+                &style,
+                shaper,
+                &unit_pred,
+            );
+            return Some((layout_box, None, true));
+        }
         if !synthetic_source && let Ok(se) = StructEditor::from_source(source) {
             let mut eval_layout: Option<mathcrab_render::LayoutBox> = None;
             let mut eval_text: Option<String> = None;
@@ -14082,17 +14122,13 @@ impl MathcrabApp {
                                 };
                                 if let Some(edit) = active_edit {
                                     let style = LayoutStyle::new(TEXT_FONT_SIZE);
-                                    let eval_text = embedded_eval_text_for_struct(
+                                    let (layout_box, slot_map) = embedded_math_layout(
                                         &edit.editor,
                                         outcomes.get(id),
+                                        &style,
+                                        shaper,
+                                        Some(&unit_pred),
                                     );
-                                    let (layout_box, slot_map) =
-                                        edit.editor.to_layout_box_with_eval_and_units(
-                                            &style,
-                                            shaper,
-                                            eval_text.as_deref(),
-                                            Some(&unit_pred),
-                                        );
                                     let math_origin = Point {
                                         x: x_doc + EMBEDDED_MATH_PAD_X,
                                         y: content_origin.y + segment.baseline - metrics.baseline
@@ -14133,6 +14169,8 @@ impl MathcrabApp {
                                         _ => palette.result,
                                     };
                                     let ops = layout_to_draw_ops(&layout_box, math_origin);
+                                    let eval_text =
+                                        embedded_eval_text(&edit.editor, outcomes.get(id));
                                     paint_draw_ops(
                                         painter,
                                         canvas_min,
@@ -17642,5 +17680,40 @@ mod tests {
         app.perform_undo();
         assert_ne!(app.editor.active_source(), Some(edited_source.as_str()));
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn ribbon_keyword_attaches_an_arrow_to_a_definition() {
+        let ctx = egui::Context::default();
+        let statement = |source: &str| mathcrab_parser::parse_statement(source).unwrap();
+        for (source, once, twice) in [
+            (
+                "g(x) := (x+1)^2",
+                "g(x) := (x+1)^2 → expand",
+                "g(x) := (x+1)^2 → expand → factor",
+            ),
+            ("2 + 3 =", "2 + 3 → expand =", "2 + 3 → expand → factor ="),
+        ] {
+            let mut app = MathcrabApp::with_paths(StartupOptions::default(), None, None);
+            let id = app.document.worksheet.add(
+                Position { x: 72.0, y: 72.0 },
+                mathcrab_document::RegionKind::Math(statement(source)),
+            );
+            app.refresh_sheet();
+            app.model.selected_region = Some(id);
+            assert!(app.ensure_math_editing());
+            assert_eq!(app.editor.active_region(), Some(id));
+            app.apply_math_action(MathEditAction::MoveLeft);
+            app.handle_ribbon_action(RibbonAction::AddSymbolicKeyword("expand"), &ctx);
+            assert_eq!(
+                statement(app.editor.active_source().unwrap()),
+                statement(once)
+            );
+            app.handle_ribbon_action(RibbonAction::AddSymbolicKeyword("factor"), &ctx);
+            assert_eq!(
+                statement(app.editor.active_source().unwrap()),
+                statement(twice)
+            );
+        }
     }
 }

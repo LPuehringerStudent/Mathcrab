@@ -18,8 +18,8 @@ use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranchKind, Environment, Expr, FormatOptions, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, Number, ProgramStep, Statement, Value,
-    format_value, is_valid_identifier,
+    IterationBounds, LimitDirection, LogicalOp, Number, NumericEval, ProgramStep, Statement,
+    SymbolicKeyword, Value, format_value, format_value_in_unit, is_valid_identifier,
 };
 use mathcrab_plot::{
     AxisOverrideExpressions, Color as PlotColor, PlotDrawOp, PlotLayoutOptions, PlotLimits,
@@ -30,7 +30,7 @@ use mathcrab_plot::{
 use crate::richtext::{
     InlineNode, ListKind, Paragraph, RichTextDocument, TextAlignment, TextRunStyle,
 };
-use crate::symbolic::{SymbolicSeeds, evaluate_symbolic};
+use crate::symbolic::{SymbolicSeeds, symbolic_result_expr};
 use crate::{
     Area, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent, ImageContent, ImageFormat,
     ImageSource, PlotRegion, Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
@@ -256,7 +256,6 @@ pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportCont
             0,
             total_pages,
             context,
-            &options,
             &colors,
             &mut out,
         );
@@ -267,7 +266,6 @@ pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportCont
             0,
             total_pages,
             context,
-            &options,
             &colors,
             &mut out,
         );
@@ -279,7 +277,6 @@ pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportCont
         0,
         total_pages,
         context,
-        &options,
         &colors,
         &mut out,
     );
@@ -290,7 +287,6 @@ pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportCont
         0,
         total_pages,
         context,
-        &options,
         &colors,
         &mut out,
     );
@@ -387,21 +383,32 @@ fn evaluate_worksheet(worksheet: &Worksheet, render_plots: bool) -> Evaluation {
     let mut seeds = worksheet
         .evaluation_order_math()
         .iter()
-        .any(|item| matches!(item.statement(), Statement::SymbolicEval { .. }))
+        .any(|item| item.statement().symbolic().is_some())
         .then(SymbolicSeeds::default);
     let mut run = |env: &mut Environment, id: u64, statement: &Statement| {
-        if let Statement::SymbolicEval { expr, keywords, .. } = statement {
-            let seeds = seeds.get_or_insert_with(SymbolicSeeds::default);
-            let outcome =
-                evaluate_symbolic(expr, keywords, seeds).map(|value| value.worksheet_text());
-            symbolic.insert(id, outcome);
+        let resolved = match &seeds {
+            Some(seeds) => seeds.resolve(statement),
+            None => SymbolicSeeds::default().resolve(statement),
+        };
+        let symbolic_ok = match resolved.symbolic_text() {
+            Some(text) => {
+                let ok = text.is_ok();
+                symbolic.insert(id, text);
+                ok
+            }
+            None => false,
+        };
+        if matches!(statement, Statement::SymbolicEval { .. }) {
             return;
         }
-        let outcome = env.exec(statement).map_err(|error| error.to_string());
+        let outcome = env
+            .exec(&resolved.statement)
+            .map_err(|error| error.to_string());
+        // `a := (x + 1)^2 → expand` has a meaning without a value for `x`.
         if let Some(seeds) = &mut seeds
-            && outcome.is_ok()
+            && (outcome.is_ok() || symbolic_ok)
         {
-            seeds.define(statement);
+            seeds.define_resolved(statement, &resolved);
         }
         results.insert(id, outcome);
     };
@@ -704,7 +711,7 @@ fn render_header_footer_html(
             };
             html.push_str(&mathml_statement(statement));
             html.push_str("</span>");
-            let source = statement_linear(statement, None, &export_format_options(worksheet));
+            let source = statement_linear(statement);
             (html, source)
         }
         HeaderFooterPiece::Image(image) => (image_html(image), String::new()),
@@ -771,7 +778,6 @@ fn render_header_footer_rtf_group(
     page_index: usize,
     total_pages: usize,
     context: &ExportContext,
-    options: &FormatOptions,
     colors: &[(u8, u8, u8)],
     out: &mut String,
 ) {
@@ -802,7 +808,7 @@ fn render_header_footer_rtf_group(
             (markup, value)
         }
         HeaderFooterPiece::Math(statement, style) => {
-            let source = statement_linear(statement, None, options);
+            let source = statement_linear(statement);
             (run(&source, style), source)
         }
         HeaderFooterPiece::Image(image) => {
@@ -910,14 +916,7 @@ fn render_region_html_at(
                 style_attr
             );
             out.push_str(&mathml_statement(statement));
-            if matches!(statement, Statement::Evaluate(_))
-                && let Some(result) = evaluation.results.get(&region.id)
-            {
-                append_html_result(result, options, out);
-            }
-            if let Some(result) = evaluation.symbolic.get(&region.id) {
-                append_html_symbolic_result(statement, result, out);
-            }
+            append_html_statement_results(statement, region.id, evaluation, options, out);
             out.push_str("</div>\n");
         }
         RegionKind::Text(text) => {
@@ -1062,7 +1061,39 @@ fn render_solve_block_html(
 
 /// Without keywords the statement already ends in the arrow.
 fn needs_result_arrow(statement: &Statement) -> bool {
-    matches!(statement, Statement::SymbolicEval { keywords, .. } if !keywords.is_empty())
+    statement
+        .symbolic()
+        .is_some_and(|symbolic| !symbolic.keywords.is_empty())
+}
+
+/// Append the symbolic and then the numeric result of a statement.
+fn append_html_statement_results(
+    statement: &Statement,
+    id: u64,
+    evaluation: &Evaluation,
+    options: &FormatOptions,
+    out: &mut String,
+) {
+    let symbolic = evaluation.symbolic.get(&id);
+    if let Some(result) = symbolic {
+        append_html_symbolic_result(statement, result, out);
+    }
+    // One message is enough when the symbolic evaluation failed.
+    if statement.shows_value()
+        && !matches!(symbolic, Some(Err(_)))
+        && let Some(result) = evaluation.results.get(&id)
+    {
+        append_html_result(statement, result, options, out);
+    }
+}
+
+/// Value text in the unit chained behind a symbolic evaluation, if any.
+fn result_text(statement: &Statement, value: &Value, options: &FormatOptions) -> String {
+    statement
+        .chained_numeric()
+        .and_then(NumericEval::unit_symbol)
+        .and_then(|unit| format_value_in_unit(value, unit, options).ok())
+        .unwrap_or_else(|| format_value(value, options))
 }
 
 /// Typeset a symbolic result behind the arrow of its keyword stack.
@@ -1078,9 +1109,9 @@ fn append_html_symbolic_result(
     };
     match result {
         Ok(text) => {
-            let body = match mathcrab_parser::parse_statement(text) {
-                Ok(Statement::Evaluate(expr)) => mathml_expr(&expr),
-                _ => format!("<mtext>{}</mtext>", escape_xml(text)),
+            let body = match symbolic_result_expr(text) {
+                Some(expr) => mathml_expr(&expr),
+                None => format!("<mtext>{}</mtext>", escape_xml(text)),
             };
             let _ = write!(
                 out,
@@ -1097,13 +1128,18 @@ fn append_html_symbolic_result(
     }
 }
 
-fn append_html_result(result: &Result<Value, String>, options: &FormatOptions, out: &mut String) {
+fn append_html_result(
+    statement: &Statement,
+    result: &Result<Value, String>,
+    options: &FormatOptions,
+    out: &mut String,
+) {
     match result {
         Ok(value) => {
             let _ = write!(
                 out,
                 "<span class=\"result\"> = {}</span>",
-                escape_html(&format_value(value, options))
+                escape_html(&result_text(statement, value, options))
             );
         }
         Err(error) => {
@@ -1170,14 +1206,7 @@ fn render_rich_text_html(
                 InlineNode::EmbeddedMath { id, statement } => {
                     out.push_str("<span class=\"inline-math\">");
                     out.push_str(&mathml_statement(statement));
-                    if matches!(statement, Statement::Evaluate(_))
-                        && let Some(result) = evaluation.results.get(id)
-                    {
-                        append_html_result(result, options, out);
-                    }
-                    if let Some(result) = evaluation.symbolic.get(id) {
-                        append_html_symbolic_result(statement, result, out);
-                    }
+                    append_html_statement_results(statement, *id, evaluation, options, out);
                     out.push_str("</span>");
                 }
             }
@@ -1735,60 +1764,87 @@ fn escape_attr(text: &str) -> Cow<'_, str> {
     escape_xml(text)
 }
 
-fn mathml_statement(statement: &Statement) -> String {
-    let body = match statement {
-        Statement::Define { name, expr } => format!(
-            "<mrow><mi>{}</mi><mo>:=</mo>{}</mrow>",
-            escape_xml(name),
-            mathml_expr(expr)
-        ),
-        Statement::GlobalDefine { name, expr } => format!(
-            "<mrow><mi>{}</mi><mo>≡</mo>{}</mrow>",
-            escape_xml(name),
-            mathml_expr(expr)
-        ),
-        Statement::DefineFunction { name, params, body } => {
+/// Defined name and `:=` or `≡`; empty for an evaluation.
+fn mathml_definition_head(statement: &Statement) -> String {
+    match statement {
+        Statement::Define { name, .. } => format!("<mi>{}</mi><mo>:=</mo>", escape_xml(name)),
+        Statement::GlobalDefine { name, .. } => format!("<mi>{}</mi><mo>≡</mo>", escape_xml(name)),
+        Statement::DefineFunction { name, params, .. } => {
             let params = params
                 .iter()
                 .map(|param| format!("<mi>{}</mi>", escape_xml(param)))
                 .collect::<Vec<_>>()
                 .join("<mo>,</mo>");
             format!(
-                "<mrow><mrow><mi>{}</mi><mo>(</mo>{params}<mo>)</mo></mrow><mo>:=</mo>{}</mrow>",
-                escape_xml(name),
-                mathml_expr(body)
+                "<mrow><mi>{}</mi><mo>(</mo>{params}<mo>)</mo></mrow><mo>:=</mo>",
+                escape_xml(name)
             )
         }
+        _ => String::new(),
+    }
+}
+
+/// Expression, arrow and keyword stack of a symbolic evaluation.
+fn mathml_symbolic(
+    expr: &Expr,
+    keywords: &[SymbolicKeyword],
+    hide_lhs: bool,
+    hide_keywords: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if !hide_lhs {
+        parts.push(mathml_expr(expr));
+    }
+    if !hide_keywords {
+        parts.push("<mo>→</mo>".to_string());
+        for keyword in keywords {
+            let args = if keyword.arguments.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<mrow><mo>(</mo>{}<mo>)</mo></mrow>",
+                    keyword
+                        .arguments
+                        .iter()
+                        .map(mathml_expr)
+                        .collect::<Vec<_>>()
+                        .join("<mo>,</mo>")
+                )
+            };
+            parts.push(format!("<mi>{}</mi>{args}", escape_xml(&keyword.name)));
+        }
+    }
+    parts.concat()
+}
+
+fn mathml_statement(statement: &Statement) -> String {
+    let body = match statement {
+        Statement::Define { expr, .. }
+        | Statement::GlobalDefine { expr, .. }
+        | Statement::DefineFunction { body: expr, .. } => format!(
+            "<mrow>{}{}</mrow>",
+            mathml_definition_head(statement),
+            mathml_expr(expr)
+        ),
         Statement::SymbolicEval {
             expr,
             keywords,
             hide_lhs,
             hide_keywords,
         } => {
-            let mut parts = Vec::new();
-            if !hide_lhs {
-                parts.push(mathml_expr(expr));
-            }
-            if !hide_keywords {
-                parts.push("<mo>→</mo>".to_string());
-                for keyword in keywords {
-                    let args = if keyword.arguments.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "<mrow><mo>(</mo>{}<mo>)</mo></mrow>",
-                            keyword
-                                .arguments
-                                .iter()
-                                .map(mathml_expr)
-                                .collect::<Vec<_>>()
-                                .join("<mo>,</mo>")
-                        )
-                    };
-                    parts.push(format!("<mi>{}</mi>{args}", escape_xml(&keyword.name)));
-                }
-            }
-            format!("<mrow>{}</mrow>", parts.join(""))
+            format!(
+                "<mrow>{}</mrow>",
+                mathml_symbolic(expr, keywords, *hide_lhs, *hide_keywords)
+            )
+        }
+        Statement::SymbolicChain { base, symbolic, .. } => {
+            let tail = mathml_symbolic(
+                base.expr(),
+                &symbolic.keywords,
+                symbolic.hide_lhs,
+                symbolic.hide_keywords,
+            );
+            format!("<mrow>{}{tail}</mrow>", mathml_definition_head(base))
         }
         Statement::Evaluate(expr) => mathml_expr(expr),
     };
@@ -2314,26 +2370,7 @@ fn render_region_rtf(
     }
     match &region.kind {
         RegionKind::Math(statement) => {
-            let result = if matches!(statement, Statement::Evaluate(_)) {
-                evaluation.results.get(&region.id)
-            } else {
-                None
-            };
-            let mut text = statement_linear(statement, result, options);
-            match evaluation.symbolic.get(&region.id) {
-                Some(Ok(result)) => {
-                    let arrow = if needs_result_arrow(statement) {
-                        " →"
-                    } else {
-                        ""
-                    };
-                    let _ = write!(text, "{arrow} {result}");
-                }
-                Some(Err(error)) => {
-                    let _ = write!(text, " (error: {error})");
-                }
-                None => {}
-            }
+            let text = statement_with_results(statement, region.id, evaluation, options);
             let _ = writeln!(out, "\\pard\\plain\\f0\\fs22 {}\\par", rtf_escape(&text));
         }
         RegionKind::Text(text) => {
@@ -2611,58 +2648,82 @@ fn rtf_run(text: &str, style: &TextRunStyle, colors: &[(u8, u8, u8)]) -> String 
     }
 }
 
-fn statement_linear(
+/// Linear text of a statement followed by its symbolic and numeric results.
+fn statement_with_results(
     statement: &Statement,
-    result: Option<&Result<Value, String>>,
+    id: u64,
+    evaluation: &Evaluation,
     options: &FormatOptions,
 ) -> String {
-    let mut text = match statement {
-        Statement::Define { name, expr } => format!("{name} := {}", expr_linear(expr)),
-        Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", expr_linear(expr)),
-        Statement::DefineFunction { name, params, body } => {
-            format!("{name}({}) := {}", params.join(", "), expr_linear(body))
+    let mut text = statement_linear(statement);
+    match evaluation.symbolic.get(&id) {
+        Some(Ok(result)) => {
+            let arrow = if needs_result_arrow(statement) {
+                " →"
+            } else {
+                ""
+            };
+            let _ = write!(text, "{arrow} {result}");
         }
-        Statement::SymbolicEval { expr, keywords, .. } => {
-            let mut out = format!("{} →", expr_linear(expr));
-            for (index, keyword) in keywords.iter().enumerate() {
-                if index == 0 {
-                    out.push(' ');
-                } else {
-                    out.push_str(" -> ");
-                }
-                out.push_str(&keyword.name);
-                if !keyword.arguments.is_empty() {
-                    out.push('(');
-                    out.push_str(
-                        &keyword
-                            .arguments
-                            .iter()
-                            .map(expr_linear)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    );
-                    out.push(')');
-                }
-            }
-            out
+        Some(Err(error)) => {
+            let _ = write!(text, " (error: {error})");
+            return text;
         }
-        Statement::Evaluate(expr) => expr_linear(expr),
-    };
-    if let Some(result) = result {
-        match result {
-            Ok(value) => {
-                let _ = write!(text, " = {}", format_value(value, options));
+        None => {}
+    }
+    if statement.shows_value() {
+        match evaluation.results.get(&id) {
+            Some(Ok(value)) => {
+                let _ = write!(text, " = {}", result_text(statement, value, options));
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 let _ = write!(text, " (error: {error})");
             }
+            None => {}
         }
     }
     text
 }
 
+/// `expr → keyword(arguments) -> keyword` in linear text.
+fn symbolic_linear(expr: &Expr, keywords: &[SymbolicKeyword]) -> String {
+    let mut out = format!("{} →", expr_linear(expr));
+    for (index, keyword) in keywords.iter().enumerate() {
+        out.push_str(if index == 0 { " " } else { " -> " });
+        out.push_str(&keyword.name);
+        if !keyword.arguments.is_empty() {
+            let arguments: Vec<String> = keyword.arguments.iter().map(expr_linear).collect();
+            let _ = write!(out, "({})", arguments.join(", "));
+        }
+    }
+    out
+}
+
+fn statement_linear(statement: &Statement) -> String {
+    match statement {
+        Statement::Define { name, expr } => format!("{name} := {}", expr_linear(expr)),
+        Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", expr_linear(expr)),
+        Statement::DefineFunction { name, params, body } => {
+            format!("{name}({}) := {}", params.join(", "), expr_linear(body))
+        }
+        Statement::SymbolicEval { expr, keywords, .. } => symbolic_linear(expr, keywords),
+        Statement::SymbolicChain { base, symbolic, .. } => {
+            let head = match &**base {
+                Statement::Define { name, .. } => format!("{name} := "),
+                Statement::GlobalDefine { name, .. } => format!("{name} ≡ "),
+                Statement::DefineFunction { name, params, .. } => {
+                    format!("{name}({}) := ", params.join(", "))
+                }
+                _ => String::new(),
+            };
+            head + &symbolic_linear(base.expr(), &symbolic.keywords)
+        }
+        Statement::Evaluate(expr) => expr_linear(expr),
+    }
+}
+
 fn mathml_plain_fallback(statement: &Statement) -> String {
-    statement_linear(statement, None, &FormatOptions::default())
+    statement_linear(statement)
 }
 
 fn linear_precedence(expr: &Expr) -> u8 {

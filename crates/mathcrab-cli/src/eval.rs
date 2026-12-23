@@ -2,8 +2,10 @@
 
 use std::path::Path;
 
-use mathcrab_core::{Environment, FormatOptions, Statement, Value, format_value};
-use mathcrab_document::symbolic::{SymbolicSeeds, evaluate_symbolic};
+use mathcrab_core::{
+    Environment, FormatOptions, Statement, Value, format_value, format_value_in_unit,
+};
+use mathcrab_document::symbolic::SymbolicSeeds;
 use mathcrab_document::{
     ImportReport, McrabError, Worksheet, environment_for_settings, read_mcdx_bytes_with_report,
     read_mcrab_path,
@@ -166,10 +168,8 @@ impl Session {
     /// Execute one statement. The second value is the display text of a
     /// symbolic result.
     fn exec(&mut self, statement: &Statement) -> Result<(Value, Option<String>), String> {
-        if let Statement::SymbolicEval { expr, keywords, .. } = statement {
-            let seeds = self.seeds.get_or_insert_with(SymbolicSeeds::default);
-            let result = evaluate_symbolic(expr, keywords, seeds)?.canonical_text();
-            return Ok((Value::String(result.clone()), Some(result)));
+        if statement.symbolic().is_some() {
+            return self.exec_symbolic(statement);
         }
         let value = self
             .env
@@ -179,6 +179,41 @@ impl Session {
             seeds.define(statement);
         }
         Ok((value, None))
+    }
+
+    /// Execute a statement with a symbolic evaluation, using its result for the
+    /// definition and the chained numeric evaluation.
+    fn exec_symbolic(&mut self, statement: &Statement) -> Result<(Value, Option<String>), String> {
+        let seeds = self.seeds.get_or_insert_with(SymbolicSeeds::default);
+        let resolved = seeds.resolve(statement);
+        seeds.define_resolved(statement, &resolved);
+        let symbolic = match &resolved.symbolic {
+            Some(Ok(value)) => Ok(value.canonical_text()),
+            Some(Err(error)) => Err(error.clone()),
+            None => Ok(String::new()),
+        };
+        if matches!(statement, Statement::SymbolicEval { .. }) {
+            let text = symbolic?;
+            return Ok((Value::String(text.clone()), Some(text)));
+        }
+        let value = self.env.exec(&resolved.statement);
+        let text = symbolic?;
+        let Some(numeric) = statement.chained_numeric() else {
+            // Without a value for its variables the definition stays symbolic.
+            return Ok((value.unwrap_or(Value::Undefined), Some(text)));
+        };
+        let value = value.map_err(|error| error.to_string())?;
+        let options = FormatOptions::default();
+        let shown = match numeric.unit_symbol() {
+            Some(unit) => {
+                format_value_in_unit(&value, unit, &options).map_err(|error| error.to_string())?
+            }
+            None if numeric.unit.is_some() => {
+                return Err("the result unit must be a single unit symbol".to_string());
+            }
+            None => format_value(&value, &options),
+        };
+        Ok((value, Some(format!("{text} = {shown}"))))
     }
 
     /// Parse and execute one text line.
@@ -243,7 +278,7 @@ pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalRepo
     let items = worksheet.evaluation_order_math();
     let symbolic = items
         .iter()
-        .any(|item| matches!(item.statement(), Statement::SymbolicEval { .. }));
+        .any(|item| item.statement().symbolic().is_some());
     let mut session = Session::new(env, symbolic);
     let mut report = EvalReport {
         options: worksheet_format_options(worksheet),

@@ -102,7 +102,8 @@ fn parse_constraint(region: &Region) -> Result<ParsedConstraint, String> {
         Statement::Define { .. }
         | Statement::GlobalDefine { .. }
         | Statement::DefineFunction { .. }
-        | Statement::SymbolicEval { .. } => {
+        | Statement::SymbolicEval { .. }
+        | Statement::SymbolicChain { .. } => {
             return Err(format!(
                 "constraint region {} must be an equation or inequality",
                 region.id
@@ -270,7 +271,13 @@ pub fn evaluate_solve_block(
                         child.region.id
                     ));
                 };
-                match statement {
+                match statement.base() {
+                    base @ Statement::DefineFunction { .. } => {
+                        // Function definitions are accepted in the guess band
+                        // (for example an ODE state definition); they are
+                        // bound when evaluating ODE solver calls.
+                        guess_functions.push(base.clone());
+                    }
                     Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
                         let value = env
                             .eval(expr)
@@ -281,13 +288,9 @@ pub fn evaluate_solve_block(
                             guess_map.push((name.clone(), value));
                         }
                     }
-                    Statement::DefineFunction { .. } => {
-                        // Function definitions are accepted in the guess band
-                        // (for example an ODE state definition); they are
-                        // bound when evaluating ODE solver calls.
-                        guess_functions.push(statement.clone());
-                    }
-                    Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {
+                    Statement::Evaluate(_)
+                    | Statement::SymbolicEval { .. }
+                    | Statement::SymbolicChain { .. } => {
                         return Err(format!(
                             "guess region {} must define a variable (`x := value`)",
                             child.region.id

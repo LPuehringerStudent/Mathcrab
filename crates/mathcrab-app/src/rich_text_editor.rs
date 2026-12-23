@@ -3700,6 +3700,13 @@ pub fn layout_rich_text(
                 }
                 InlineNode::EmbeddedMath { id, statement } => {
                     let result_text = options.embedded_results.get(id).cloned();
+                    // The result text brings its own equals sign.
+                    let statement = &match statement {
+                        Statement::SymbolicChain { base, symbolic, .. } => {
+                            base.as_ref().clone().with_symbolic(symbolic.clone(), None)
+                        }
+                        other => other.clone(),
+                    };
                     let mut metrics = measurer.measure_embedded_math(
                         statement,
                         result_text.as_deref(),

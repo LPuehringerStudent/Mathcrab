@@ -15,6 +15,7 @@ use mathcrab_document::{McrabError, Region, RegionKind, Worksheet, read_mcrab_pa
 use crate::controls::control_definition;
 use crate::document_regions::table_column_statements;
 use crate::session::linear_source_for_statement;
+use crate::symbolic_bridge::SymbolicPass;
 
 /// Maximum recursive include nesting depth (matches the document bound).
 pub const MAX_INCLUDE_DEPTH: usize = 64;
@@ -338,13 +339,15 @@ fn collect_worksheet_definitions(
     files: &mut usize,
     warnings: &mut Vec<String>,
 ) -> Result<(), IncludeFailure> {
+    let mut symbolic = SymbolicPass::new(true);
     for region in worksheet.evaluation_order() {
         if region.disable_calc {
             continue;
         }
         match &region.kind {
             RegionKind::Math(statement) => {
-                definitions.push((linear_source_for_statement(statement), statement.clone()));
+                let resolved = symbolic.resolve(statement);
+                definitions.push((linear_source_for_statement(statement), resolved));
             }
             RegionKind::Table(table) => {
                 for statement in table_column_statements(table) {
@@ -364,7 +367,7 @@ fn collect_worksheet_definitions(
                     }
                     definitions.push((
                         linear_source_for_statement(embedded.statement),
-                        embedded.statement.clone(),
+                        symbolic.resolve(embedded.statement),
                     ));
                 }
             }

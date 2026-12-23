@@ -7,14 +7,14 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
-use mathcrab_core::{Environment, Expr, Statement, SymbolicKeyword};
+use mathcrab_core::{Environment, Statement};
 use mathcrab_document::{PlotRegion, RichTextDocument};
 use mathcrab_plot::{Bindings, TraceCache};
 
-use crate::domain::{MathLayout, Size};
+use crate::domain::{EvalOutcome, MathLayout, Size};
 use crate::formatting::FormattedMatrix;
 use crate::plot_ui::{PlotRenderData, evaluate_plot_region_cached, plot_region_expressions};
-use crate::symbolic_bridge::{SymbolicSeeds, evaluate_symbolic_statement_with_seeds};
+use crate::symbolic_bridge::{SymbolicSeeds, resolve_statement};
 
 /// Display results of one worksheet's regions.
 #[derive(Debug, Default)]
@@ -40,6 +40,8 @@ pub(crate) struct MathInputs {
     pub(crate) source: Option<String>,
     pub(crate) symbolic_result: Option<String>,
     pub(crate) matrix_result: Option<FormattedMatrix>,
+    /// Numeric outcome chained behind a symbolic evaluation.
+    pub(crate) chained_outcome: Option<EvalOutcome>,
 }
 
 #[derive(Debug)]
@@ -52,8 +54,7 @@ struct MathEntry {
 
 #[derive(Debug)]
 struct SymbolicEntry {
-    expr: Expr,
-    keywords: Vec<SymbolicKeyword>,
+    statement: Statement,
     seeds: SymbolicSeeds,
     result: Result<String, String>,
 }
@@ -128,21 +129,20 @@ impl DisplayCache {
     pub(crate) fn symbolic(
         &mut self,
         id: u64,
-        expr: &Expr,
-        keywords: &[SymbolicKeyword],
+        statement: &Statement,
         seeds: &SymbolicSeeds,
     ) -> Result<String, String> {
         if let Some(entry) = self.symbolic.get(&id)
-            && entry.expr == *expr
-            && entry.keywords == keywords
+            && entry.statement == *statement
             && entry.seeds == *seeds
         {
             return entry.result.clone();
         }
-        let result = evaluate_symbolic_statement_with_seeds(expr, keywords, seeds);
+        let result = resolve_statement(seeds, statement)
+            .symbolic_text()
+            .unwrap_or_else(|| Err("no symbolic evaluation".to_string()));
         let entry = SymbolicEntry {
-            expr: expr.clone(),
-            keywords: keywords.to_vec(),
+            statement: statement.clone(),
             seeds: seeds.clone(),
             result: result.clone(),
         };

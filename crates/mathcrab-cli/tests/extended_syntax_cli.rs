@@ -213,3 +213,23 @@ fn symbolic_calculus_uses_earlier_definitions() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("unsupported"), "{}", stderr(&out));
 }
+
+#[test]
+fn symbolic_definitions_chains_and_prime_derivatives() {
+    let scratch = Scratch::new();
+    let path = scratch.write(
+        "chains.txt",
+        "f(x) := x^3\nf′(2)\ng(x) := f′(x) ->\ng(3)\n1/2 + 1/4 -> =\n",
+    );
+    let out = mathcrab(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    for (input, display) in [
+        ("f′(2)", "12"),
+        ("g(x) := f′(x) ->", "3*x^2"),
+        ("g(3)", "27"),
+        ("1/2 + 1/4 -> =", "3/4 = 0.75"),
+    ] {
+        assert!(text.contains(&line_output(input, display)), "{text}");
+    }
+}
