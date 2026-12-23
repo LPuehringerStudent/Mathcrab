@@ -828,6 +828,16 @@ fn paint_rich_text(
     painter.galley(top_left, galley, color);
 }
 
+/// The live typeset form of one math region, shared by its outline and its
+/// painted content so that each frame lays a visible region out only once.
+struct LiveMath {
+    /// Names defined up to the region; they shadow unit symbols.
+    defined_names: HashSet<String>,
+    /// The expression, its slots while it is being edited, and whether the
+    /// result is already part of it. `None` falls back to the sheet's layout.
+    layout: Option<(mathcrab_render::LayoutBox, Option<SlotMap>, bool)>,
+}
+
 /// Real font-metric measurer for rich text canvas layout.
 struct CanvasRichTextMeasurer<'a> {
     painter: &'a egui::Painter,
@@ -970,6 +980,7 @@ fn layout_rich_region(
     painter: &egui::Painter,
     zoom: f32,
     active_embedded: Option<(u64, &StructEditor)>,
+    caret_stops: bool,
 ) -> RichTextLayout {
     let mut embedded_results = std::collections::BTreeMap::new();
     for (id, outcome) in outcomes {
@@ -1004,6 +1015,7 @@ fn layout_rich_region(
         &RichTextLayoutOptions {
             embedded_results,
             active_embedded: active_metrics,
+            skip_caret_stops: !caret_stops,
         },
     )
 }
@@ -1403,8 +1415,7 @@ impl MathcrabApp {
         };
         app.model.view = ViewState::new(app.preferences.zoom, DEFAULT_PAN);
         app.last_sheet_revision = app.editor.revision();
-        let initial_state = app.build_workspace_tab(1, app.document.clone());
-        app.workspace = WorkspaceTabs::new(initial_state);
+        app.workspace = WorkspaceTabs::new(app.current_tab_state());
         if let Some(dir) = &app.autosave_dir {
             app.recovery_pending = list_recovery_snapshots(dir);
         }
@@ -1466,6 +1477,10 @@ impl MathcrabApp {
         }
     }
 
+    /// Copy the live state into the active tab's slot.
+    ///
+    /// The slot is only read after switching or closing tabs, so it is updated
+    /// right before those instead of after every change.
     fn store_active_tab(&mut self) {
         if self.workspace.is_empty() {
             return;
@@ -1680,6 +1695,14 @@ impl MathcrabApp {
 
     /// Discard unsaved changes and close the pending tab.
     pub fn confirm_close_pending_discard(&mut self) -> bool {
+        let active = self.workspace.active_index();
+        if self
+            .workspace
+            .pending_close()
+            .is_some_and(|pending| pending.index != active)
+        {
+            self.store_active_tab();
+        }
         let outcome = self.workspace.confirm_pending_close();
         if let Some(outcome) = outcome {
             self.handle_close_outcome(outcome);
@@ -2343,10 +2366,6 @@ impl MathcrabApp {
         self.find_last_revision = u64::MAX;
         self.find_last_structure_revision = u64::MAX;
         self.hyperlink_dialog = None;
-        if !self.workspace.is_empty() {
-            let state = self.current_tab_state();
-            self.workspace.replace_active(state);
-        }
     }
 
     /// Open a `.mcrab` path, keeping the previous document on failure.
@@ -10141,6 +10160,7 @@ impl MathcrabApp {
             painter,
             self.model.view.zoom(),
             active_embedded,
+            true,
         );
         let local = Point {
             x: doc_point.x - content_origin.x,
@@ -10191,6 +10211,7 @@ impl MathcrabApp {
                 painter,
                 self.model.view.zoom(),
                 active_embedded,
+                false,
             )
         };
         let mut math_origin = None;
@@ -10403,6 +10424,7 @@ impl MathcrabApp {
                         painter,
                         zoom,
                         active_embedded,
+                        true,
                     );
                     layout.selection_rects(
                         document,
@@ -10424,6 +10446,7 @@ impl MathcrabApp {
                         painter,
                         zoom,
                         active_embedded,
+                        false,
                     );
                     layout
                         .lines
@@ -10677,6 +10700,7 @@ impl MathcrabApp {
                 &shaper_painter,
                 self.model.view.zoom(),
                 active_embedded,
+                true,
             );
             self.active_rich_geometry = Some(ActiveRichGeometry {
                 region_id,
@@ -12089,11 +12113,17 @@ impl MathcrabApp {
             None
         };
         for region in &self.sheet.regions {
-            let doc_rect = if matches!(region.kind, RegionDisplayKind::Math { .. }) {
-                self.math_region_live_doc_rect(region, &paint_shaper)
-            } else {
-                self.sheet.region_rect(region)
-            };
+            // Measuring with the canvas font rasterizes every glyph, so regions
+            // well outside the canvas keep the bounds of the sheet layout.
+            let sheet_rect = self.sheet.region_rect(region);
+            let live_math = (matches!(region.kind, RegionDisplayKind::Math { .. })
+                && doc_rect_to_screen(&self.model.view, sheet_rect, canvas_min)
+                    .expand2(canvas_rect.size() * 0.5)
+                    .intersects(canvas_rect))
+            .then(|| self.live_math(region, &paint_shaper));
+            let doc_rect = live_math.as_ref().map_or(sheet_rect, |live| {
+                self.live_math_doc_rect(region, live, &paint_shaper)
+            });
             let screen = doc_rect_to_screen(&self.model.view, doc_rect, canvas_min);
             let selected = self.is_region_selected(region.id);
             let disabled = self.sheet.disabled.contains(&region.id);
@@ -12152,6 +12182,7 @@ impl MathcrabApp {
                     self.paint_region(
                         &region_painter,
                         region,
+                        live_math.as_ref(),
                         canvas_min,
                         palette,
                         &paint_shaper,
@@ -12491,6 +12522,15 @@ impl MathcrabApp {
         Some(val_str.to_string())
     }
 
+    fn live_math(&self, region: &RegionDisplay, shaper: &EguiShaper<'_>) -> LiveMath {
+        let defined_names = self.defined_names_up_to(region.id);
+        let layout = self.math_region_live_layout(region, shaper, &defined_names);
+        LiveMath {
+            defined_names,
+            layout,
+        }
+    }
+
     fn math_region_live_layout(
         &self,
         region: &RegionDisplay,
@@ -12712,6 +12752,19 @@ impl MathcrabApp {
         region: &RegionDisplay,
         shaper: &EguiShaper<'_>,
     ) -> DocRect {
+        if matches!(region.kind, RegionDisplayKind::Math { .. }) {
+            self.live_math_doc_rect(region, &self.live_math(region, shaper), shaper)
+        } else {
+            self.sheet.region_rect(region)
+        }
+    }
+
+    fn live_math_doc_rect(
+        &self,
+        region: &RegionDisplay,
+        live: &LiveMath,
+        shaper: &EguiShaper<'_>,
+    ) -> DocRect {
         let page_origin = self.sheet.page_origin(region.page);
         let RegionDisplayKind::Math {
             outcome,
@@ -12722,10 +12775,7 @@ impl MathcrabApp {
         else {
             return self.sheet.region_rect(region);
         };
-        let defined = self.defined_names_up_to(region.id);
-        let Some((layout_box, _, eval_embedded)) =
-            self.math_region_live_layout(region, shaper, &defined)
-        else {
+        let Some((layout_box, _, eval_embedded)) = &live.layout else {
             return self.sheet.region_rect(region);
         };
         let mut content_w = layout_box.width().0.max(0.0);
@@ -12734,7 +12784,7 @@ impl MathcrabApp {
         if let Some(outcome) = outcome
             && outcome.placement() == ResultPlacement::Inline
         {
-            if !eval_embedded && !*result_embedded {
+            if !*eval_embedded && !*result_embedded {
                 if let Some(grid) = result_matrix {
                     let grid_style = LayoutStyle::new(MATH_FONT_SIZE);
                     let grid_layout = grid.to_layout(&grid_style, shaper);
@@ -12769,6 +12819,7 @@ impl MathcrabApp {
         &self,
         painter: &egui::Painter,
         region: &RegionDisplay,
+        live_math: Option<&LiveMath>,
         canvas_min: Pos2,
         palette: Palette,
         shaper: &EguiShaper<'_>,
@@ -12801,14 +12852,14 @@ impl MathcrabApp {
                 let suppress_parse_error =
                     active_struct.is_some_and(StructEditor::has_placeholders);
 
-                let defined_names = self.defined_names_up_to(region.id);
-                let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
+                let Some(live) = live_math else {
+                    return;
+                };
+                let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &live.defined_names);
                 let (expr_width, expr_baseline, slot_map, eval_embedded) =
-                    if let Some((layout_box, slot_map, eval_embedded)) =
-                        self.math_region_live_layout(region, shaper, &defined_names)
-                    {
+                    if let Some((layout_box, slot_map, eval_embedded)) = &live.layout {
                         // Paint structural selection highlight behind the selected sub-expression.
-                        if let (Some(se), Some(smap)) = (active_struct, &slot_map)
+                        if let (Some(se), Some(smap)) = (active_struct, slot_map)
                             && se.cursor().has_selection()
                             && let Some(sel_rect) = smap.rect_for(&se.selected_path())
                         {
@@ -12821,7 +12872,7 @@ impl MathcrabApp {
                             painter.rect_filled(screen, 2.0, palette.struct_selection_fill);
                         }
 
-                        let ops = layout_to_draw_ops(&layout_box, content_origin);
+                        let ops = layout_to_draw_ops(layout_box, content_origin);
                         let override_color = if disabled {
                             Some(palette.disabled_ink)
                         } else if !suppress_parse_error && parse_error.is_some() {
@@ -12844,8 +12895,8 @@ impl MathcrabApp {
                         (
                             layout_box.width().0.max(0.0),
                             layout_box.baseline().0.max(MATH_FONT_SIZE * 0.8),
-                            slot_map,
-                            eval_embedded,
+                            slot_map.as_ref(),
+                            *eval_embedded,
                         )
                     } else {
                         let ops = math_layout_to_draw_ops(layout, &style, content_origin);
@@ -12877,7 +12928,7 @@ impl MathcrabApp {
                     };
 
                 // Paint ONE crisp structural caret (and IME preedit if any) directly on the 2D layout.
-                if let (Some(se), Some(smap)) = (active_struct, &slot_map)
+                if let (Some(se), Some(smap)) = (active_struct, slot_map)
                     && let Some(caret) = se.caret_rect(smap, shaper, 1.5)
                 {
                     let caret_top = doc_point_to_screen(
@@ -13001,6 +13052,7 @@ impl MathcrabApp {
                         painter,
                         zoom,
                         active_embedded,
+                        active_editing,
                     )
                 };
                 let selection = active_editing

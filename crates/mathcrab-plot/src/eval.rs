@@ -2,17 +2,21 @@
 //! deterministic tick generation.
 
 use std::f64::consts::TAU;
+use std::sync::Arc;
+use std::time::Instant;
 
 use mathcrab_core::{
     Dimension, Environment, Expr, Number, Statement, UnitInfo, Value, ValueError, lookup_unit_info,
 };
 use mathcrab_parser::parse_statement;
 
+use crate::bindings::{Bindings, draws_random};
 use crate::error::PlotError;
 use crate::model::{
     AxisScale, AxisSpec, BackgroundSpec, GridSpec, LegendSpec, MarkerOrientation, MarkerSpec, Plot,
     PlotKind, PlotLimits, SamplingConfig, TraceDomain, TraceSpec, TraceStyle,
 };
+use crate::parallel;
 use crate::ticks::{
     auto_range_for_axis, format_tick, format_tick_with_step, linear_ticks_with_step, log10_ticks,
     nice_linear_step,
@@ -285,6 +289,28 @@ pub fn evaluate_plot_with_env(
     env: &Environment,
     limits: &PlotLimits,
 ) -> Result<EvaluatedPlot, PlotError> {
+    evaluate(plot, env, limits, None)
+}
+
+/// Evaluate a plot, reusing the samples of every trace whose inputs did not
+/// change since the previous call with the same `cache`.
+///
+/// The result always equals [`evaluate_plot_with_env`].
+pub fn evaluate_plot_cached(
+    plot: &Plot,
+    env: &Environment,
+    limits: &PlotLimits,
+    cache: &mut TraceCache,
+) -> Result<EvaluatedPlot, PlotError> {
+    evaluate(plot, env, limits, Some(cache))
+}
+
+fn evaluate(
+    plot: &Plot,
+    env: &Environment,
+    limits: &PlotLimits,
+    mut cache: Option<&mut TraceCache>,
+) -> Result<EvaluatedPlot, PlotError> {
     validate_plot_config(plot, limits)?;
     match plot.kind {
         PlotKind::Contour => {
@@ -375,7 +401,17 @@ pub fn evaluate_plot_with_env(
                 "polar trace {index} must use primary axes (0, 0)"
             )));
         }
-        let segments = evaluate_trace_raw(plot, index, trace, env, limits, &mut budget)?;
+        let segments = match cache.as_deref_mut() {
+            Some(cache) => cache.segments(plot, index, trace, env, limits, &mut budget)?,
+            None => Arc::new(evaluate_trace_raw(
+                plot,
+                index,
+                trace,
+                env,
+                limits,
+                &mut budget,
+            )?),
+        };
         let count: usize = segments.iter().map(Vec::len).sum();
         if count == 0 {
             return Err(PlotError::NoValidSamples { trace: index });
@@ -389,6 +425,9 @@ pub fn evaluate_plot_with_env(
             });
         }
         raw_traces.push(segments);
+    }
+    if let Some(cache) = cache {
+        cache.traces.truncate(plot.traces.len());
     }
 
     let mut x_dims: Vec<Option<Dimension>> = x_units
@@ -416,7 +455,7 @@ pub fn evaluate_plot_with_env(
                 check_coordinate_dimensions(segments, index, "y", trace.y_axis, &mut y_dims, 1)?;
             }
             PlotKind::Polar => {
-                for segment in segments {
+                for segment in segments.iter() {
                     for point in segment {
                         if point.1.dim != Dimension::DIMENSIONLESS {
                             return Err(PlotError::DimensionMismatch {
@@ -452,8 +491,8 @@ pub fn evaluate_plot_with_env(
                 let x_log = plot.x_axes[trace.x_axis].scale == AxisScale::Log10;
                 let y_log = plot.y_axes[trace.y_axis].scale == AxisScale::Log10;
                 let mut out_segments = Vec::new();
-                for segment in segments {
-                    let mut current = Vec::new();
+                for segment in segments.iter() {
+                    let mut current = Vec::with_capacity(segment.len());
                     for (x_raw, y_raw) in segment {
                         let x_disp = to_display(*x_raw, x_unit, index, "x", trace.x_axis)?;
                         let y_disp = to_display(*y_raw, y_unit, index, "y", trace.y_axis)?;
@@ -501,8 +540,8 @@ pub fn evaluate_plot_with_env(
                 let r_unit = y_units[trace.y_axis].as_ref();
                 let r_log = plot.y_axes[trace.y_axis].scale == AxisScale::Log10;
                 let mut out_segments = Vec::new();
-                for segment in segments {
-                    let mut current = Vec::new();
+                for segment in segments.iter() {
+                    let mut current = Vec::with_capacity(segment.len());
                     for (r_raw, theta_raw) in segment {
                         let r_disp = to_display(*r_raw, r_unit, index, "r", trace.y_axis)?;
                         let Some(r) = r_disp else {
@@ -1135,6 +1174,90 @@ fn validate_plot_config(plot: &Plot, limits: &PlotLimits) -> Result<(), PlotErro
     Ok(())
 }
 
+/// Raw samples of one trace, split at gaps.
+type RawSegments = Vec<Vec<(Scalar, Scalar)>>;
+
+/// Samples of each trace of one plot, kept between evaluations.
+///
+/// Holds the latest samples only, so its size is bounded by the plot itself.
+#[derive(Debug, Clone, Default)]
+pub struct TraceCache {
+    traces: Vec<Option<CachedTrace>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTrace {
+    kind: PlotKind,
+    /// Sampled trace; only its expressions, parameter, and domain matter.
+    trace: TraceSpec,
+    x_axis: AxisSpec,
+    sampling: SamplingConfig,
+    bindings: Bindings,
+    /// Evaluation calls the samples cost, still charged to the plot budget.
+    cost: usize,
+    segments: Arc<RawSegments>,
+}
+
+impl CachedTrace {
+    fn samples_same(&self, plot: &Plot, trace: &TraceSpec, limits: &PlotLimits) -> bool {
+        let old = &self.trace;
+        self.kind == plot.kind
+            && old.x_expr == trace.x_expr
+            && old.y_expr == trace.y_expr
+            && old.r_expr == trace.r_expr
+            && old.theta_expr == trace.theta_expr
+            && old.parameter == trace.parameter
+            && old.domain == trace.domain
+            && self.x_axis == plot.x_axes[trace.x_axis]
+            && self.sampling == limits.sampling
+    }
+}
+
+impl TraceCache {
+    fn segments(
+        &mut self,
+        plot: &Plot,
+        index: usize,
+        trace: &TraceSpec,
+        env: &Environment,
+        limits: &PlotLimits,
+        budget: &mut EvalBudget,
+    ) -> Result<Arc<RawSegments>, PlotError> {
+        if self.traces.len() <= index {
+            self.traces.resize(index + 1, None);
+        }
+        let slot = &mut self.traces[index];
+        let sources = [
+            &trace.x_expr,
+            &trace.y_expr,
+            &trace.r_expr,
+            &trace.theta_expr,
+        ];
+        let bindings = Bindings::of_sources(sources.into_iter().flatten().map(String::as_str), env);
+        if let (Some(cached), Some(bindings)) = (&*slot, &bindings)
+            && cached.bindings == *bindings
+            && cached.samples_same(plot, trace, limits)
+            && budget.used.saturating_add(cached.cost) <= budget.max
+        {
+            budget.used += cached.cost;
+            return Ok(Arc::clone(&cached.segments));
+        }
+        *slot = None;
+        let used = budget.used;
+        let segments = Arc::new(evaluate_trace_raw(plot, index, trace, env, limits, budget)?);
+        *slot = bindings.map(|bindings| CachedTrace {
+            kind: plot.kind,
+            trace: trace.clone(),
+            x_axis: plot.x_axes[trace.x_axis].clone(),
+            sampling: limits.sampling.clone(),
+            bindings,
+            cost: budget.used - used,
+            segments: Arc::clone(&segments),
+        });
+        Ok(segments)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Scalar {
     value: f64,
@@ -1500,25 +1623,33 @@ fn evaluate_xy_trace_raw(
                     max: end,
                 });
             }
-            let mut local = env.clone();
             let eval_params = AdaptiveParams::from_limits(limits)?;
-            adaptive_sample(start, end, &eval_params, |t_display| {
-                let x_si = match &unit {
-                    Some(info) => info.scale.to_si(t_display),
-                    None => t_display,
-                };
-                if !x_si.is_finite() {
-                    return Ok(None);
-                }
-                let x_scalar = Scalar {
-                    value: x_si,
-                    dim: x_dim,
-                };
-                let bound = scalar_to_value(x_scalar, index, "x parameter")?;
-                local.define(param_name.clone(), bound);
-                let y = eval_scalar_expr(&local, &y_expr, index, "y", budget)?;
-                Ok(y.map(|y| (x_scalar, y)))
-            })
+            let exprs = [&y_expr];
+            adaptive_sample(
+                start,
+                end,
+                &eval_params,
+                env,
+                &exprs,
+                budget,
+                |local, budget, t_display| {
+                    let x_si = match &unit {
+                        Some(info) => info.scale.to_si(t_display),
+                        None => t_display,
+                    };
+                    if !x_si.is_finite() {
+                        return Ok(None);
+                    }
+                    let x_scalar = Scalar {
+                        value: x_si,
+                        dim: x_dim,
+                    };
+                    let bound = scalar_to_value(x_scalar, index, "x parameter")?;
+                    local.define(param_name.clone(), bound);
+                    let y = eval_scalar_expr(local, &y_expr, index, "y", budget)?;
+                    Ok(y.map(|y| (x_scalar, y)))
+                },
+            )
         }
         (Some(x_source), None) => {
             let _ = x_source;
@@ -1711,24 +1842,32 @@ fn parametric_sample(
         })
         .unwrap_or_else(|| parameter.to_string());
     let eval_params = AdaptiveParams::from_limits(limits)?;
-    let mut local = env.clone();
-    adaptive_sample(min, max, &eval_params, |t| {
-        let bound = scalar_to_value(
-            Scalar {
-                value: t,
-                dim: Dimension::DIMENSIONLESS,
-            },
-            trace_index,
-            "parameter",
-        )?;
-        local.define(param_name.clone(), bound);
-        let x = eval_scalar_expr(&local, x_expr, trace_index, "x", budget)?;
-        let y = eval_scalar_expr(&local, y_expr, trace_index, "y", budget)?;
-        match (x, y) {
-            (Some(x), Some(y)) => Ok(Some((x, y))),
-            _ => Ok(None),
-        }
-    })
+    let exprs = [x_expr, y_expr];
+    adaptive_sample(
+        min,
+        max,
+        &eval_params,
+        env,
+        &exprs,
+        budget,
+        |local, budget, t| {
+            let bound = scalar_to_value(
+                Scalar {
+                    value: t,
+                    dim: Dimension::DIMENSIONLESS,
+                },
+                trace_index,
+                "parameter",
+            )?;
+            local.define(param_name.clone(), bound);
+            let x = eval_scalar_expr(local, x_expr, trace_index, "x", budget)?;
+            let y = eval_scalar_expr(local, y_expr, trace_index, "y", budget)?;
+            match (x, y) {
+                (Some(x), Some(y)) => Ok(Some((x, y))),
+                _ => Ok(None),
+            }
+        },
+    )
 }
 
 fn evaluate_polar_trace_raw(
@@ -1749,18 +1888,26 @@ fn evaluate_polar_trace_raw(
             let r_expr = parse_expression(r_source)?;
             let axis = &plot.x_axes[trace.x_axis];
             let (param_name, start, end) = polar_theta_domain(axis, trace, index)?;
-            let mut local = env.clone();
             let eval_params = AdaptiveParams::from_limits(limits)?;
-            adaptive_sample(start, end, &eval_params, |theta| {
-                let theta_scalar = Scalar {
-                    value: theta,
-                    dim: Dimension::DIMENSIONLESS,
-                };
-                let bound = scalar_to_value(theta_scalar, index, "theta")?;
-                bind_polar_theta_alias(&mut local, &param_name, &bound);
-                let r = eval_scalar_expr(&local, &r_expr, index, "r", budget)?;
-                Ok(r.map(|r| (r, theta_scalar)))
-            })
+            let exprs = [&r_expr];
+            adaptive_sample(
+                start,
+                end,
+                &eval_params,
+                env,
+                &exprs,
+                budget,
+                |local, budget, theta| {
+                    let theta_scalar = Scalar {
+                        value: theta,
+                        dim: Dimension::DIMENSIONLESS,
+                    };
+                    let bound = scalar_to_value(theta_scalar, index, "theta")?;
+                    bind_polar_theta_alias(local, &param_name, &bound);
+                    let r = eval_scalar_expr(local, &r_expr, index, "r", budget)?;
+                    Ok(r.map(|r| (r, theta_scalar)))
+                },
+            )
         }
         (Some(r_source), Some(theta_source)) => {
             let r_expr = parse_expression(r_source)?;
@@ -1976,24 +2123,32 @@ fn parametric_polar_sample(
         })
         .unwrap_or_else(|| parameter.to_string());
     let eval_params = AdaptiveParams::from_limits(limits)?;
-    let mut local = env.clone();
-    adaptive_sample(min, max, &eval_params, |t| {
-        let bound = scalar_to_value(
-            Scalar {
-                value: t,
-                dim: Dimension::DIMENSIONLESS,
-            },
-            trace_index,
-            "parameter",
-        )?;
-        bind_polar_theta_alias(&mut local, &param_name, &bound);
-        let r = eval_scalar_expr(&local, r_expr, trace_index, "r", budget)?;
-        let theta = eval_scalar_expr(&local, theta_expr, trace_index, "theta", budget)?;
-        match (r, theta) {
-            (Some(r), Some(theta)) => Ok(Some((r, theta))),
-            _ => Ok(None),
-        }
-    })
+    let exprs = [r_expr, theta_expr];
+    adaptive_sample(
+        min,
+        max,
+        &eval_params,
+        env,
+        &exprs,
+        budget,
+        |local, budget, t| {
+            let bound = scalar_to_value(
+                Scalar {
+                    value: t,
+                    dim: Dimension::DIMENSIONLESS,
+                },
+                trace_index,
+                "parameter",
+            )?;
+            bind_polar_theta_alias(local, &param_name, &bound);
+            let r = eval_scalar_expr(local, r_expr, trace_index, "r", budget)?;
+            let theta = eval_scalar_expr(local, theta_expr, trace_index, "theta", budget)?;
+            match (r, theta) {
+                (Some(r), Some(theta)) => Ok(Some((r, theta))),
+                _ => Ok(None),
+            }
+        },
+    )
 }
 
 struct AdaptiveParams {
@@ -2017,144 +2172,116 @@ impl AdaptiveParams {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Event {
-    Point(Scalar, Scalar),
-    Gap,
+/// One plotted sample; `None` where the expression has no real value.
+type Sample = Option<(Scalar, Scalar)>;
+
+/// A refined point, or `None` for a gap.
+type Event = Option<(Scalar, Scalar)>;
+
+/// Recursive bisection of the intervals between initial samples.
+struct Refiner<'a, F> {
+    params: &'a AdaptiveParams,
+    scale_x: f64,
+    scale_y: f64,
+    /// Points emitted so far, including the initial samples.
+    emitted: usize,
+    events: Vec<Event>,
+    eval: F,
 }
 
-struct Refiner<'a, F>
-where
-    F: FnMut(f64) -> Result<Option<(Scalar, Scalar)>, PlotError>,
-{
-    eval: &'a mut F,
-    emitted: usize,
-    max_points: usize,
-    max_depth: usize,
-    tolerance: f64,
-    discontinuity_factor: f64,
-    span_x: f64,
-    span_y: f64,
+/// Positive finite spans scale errors; anything else leaves them absolute.
+fn span_scale(min: f64, max: f64) -> f64 {
+    let span = max - min;
+    if min.is_finite() && max.is_finite() && span > 0.0 && span.is_finite() {
+        span
+    } else {
+        1.0
+    }
 }
 
 impl<F> Refiner<'_, F>
 where
-    F: FnMut(f64) -> Result<Option<(Scalar, Scalar)>, PlotError>,
+    F: FnMut(f64) -> Result<Sample, PlotError>,
 {
-    fn scale_x(&self) -> f64 {
-        if self.span_x > 0.0 && self.span_x.is_finite() {
-            self.span_x
-        } else {
-            1.0
-        }
-    }
-
-    fn scale_y(&self) -> f64 {
-        if self.span_y > 0.0 && self.span_y.is_finite() {
-            self.span_y
-        } else {
-            1.0
-        }
-    }
-
     fn error_norm(&self, m: (Scalar, Scalar), a: (Scalar, Scalar), b: (Scalar, Scalar)) -> f64 {
         let mid_x = a.0.value + (b.0.value - a.0.value) * 0.5;
         let mid_y = a.1.value + (b.1.value - a.1.value) * 0.5;
-        let dx = (m.0.value - mid_x).abs() / self.scale_x();
-        let dy = (m.1.value - mid_y).abs() / self.scale_y();
+        let dx = (m.0.value - mid_x).abs() / self.scale_x;
+        let dy = (m.1.value - mid_y).abs() / self.scale_y;
         dx.max(dy)
     }
 
     fn jump_norm(&self, a: (Scalar, Scalar), b: (Scalar, Scalar)) -> f64 {
-        let dx = (b.0.value - a.0.value).abs() / self.scale_x();
-        let dy = (b.1.value - a.1.value).abs() / self.scale_y();
+        let dx = (b.0.value - a.0.value).abs() / self.scale_x;
+        let dy = (b.1.value - a.1.value).abs() / self.scale_y;
         dx.max(dy)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Append the points strictly between two samples to `events`.
     fn refine(
         &mut self,
-        t0: f64,
-        p0: Option<(Scalar, Scalar)>,
-        t1: f64,
-        p1: Option<(Scalar, Scalar)>,
+        (t0, p0): (f64, Sample),
+        (t1, p1): (f64, Sample),
         depth: usize,
-    ) -> Result<Vec<Event>, PlotError> {
-        if p0.is_none() && p1.is_none() {
-            return Ok(Vec::new());
+    ) -> Result<(), PlotError> {
+        if (p0.is_none() && p1.is_none()) || self.emitted >= self.params.max_points {
+            return Ok(());
         }
-        if self.emitted >= self.max_points {
-            return Ok(Vec::new());
-        }
-        if depth >= self.max_depth {
+        if depth >= self.params.max_depth {
             if let (Some(a), Some(b)) = (p0, p1)
-                && self.jump_norm(a, b) > self.discontinuity_factor
+                && self.jump_norm(a, b) > self.params.discontinuity_factor
             {
-                return Ok(vec![Event::Gap]);
+                self.events.push(None);
             }
-            return Ok(Vec::new());
+            return Ok(());
         }
         let tm = t0 + (t1 - t0) * 0.5;
         let pm = (self.eval)(tm)?;
-        match (p0, p1, pm) {
-            (None, None, _) => Ok(Vec::new()),
-            (None, Some(b), Some(m)) => {
-                let mut out = self.refine(t0, None, tm, Some(m), depth + 1)?;
-                if self.emitted < self.max_points {
-                    self.emitted += 1;
-                    out.push(Event::Point(m.0, m.1));
-                }
-                let right = self.refine(tm, Some(m), t1, Some(b), depth + 1)?;
-                out.extend(right);
-                Ok(out)
+        let Some(m) = pm else {
+            // Search for the edge of the gap on each valid side.
+            if p0.is_some() {
+                self.refine((t0, p0), (tm, None), depth + 1)?;
             }
-            (None, Some(b), None) => self.refine(tm, None, t1, Some(b), depth + 1),
-            (Some(a), None, Some(m)) => {
-                let mut out = self.refine(t0, Some(a), tm, Some(m), depth + 1)?;
-                if self.emitted < self.max_points {
-                    self.emitted += 1;
-                    out.push(Event::Point(m.0, m.1));
-                }
-                let right = self.refine(tm, Some(m), t1, None, depth + 1)?;
-                out.extend(right);
-                Ok(out)
+            if p0.is_some() && p1.is_some() {
+                self.events.push(None);
             }
-            (Some(a), None, None) => self.refine(t0, Some(a), tm, None, depth + 1),
-            (Some(a), Some(b), None) => {
-                let mut out = self.refine(t0, Some(a), tm, None, depth + 1)?;
-                out.push(Event::Gap);
-                let right = self.refine(tm, None, t1, Some(b), depth + 1)?;
-                out.extend(right);
-                Ok(out)
+            if p1.is_some() {
+                self.refine((tm, None), (t1, p1), depth + 1)?;
             }
-            (Some(a), Some(b), Some(m)) => {
-                let need = self.error_norm(m, a, b) > self.tolerance
-                    || self.jump_norm(a, b) > self.discontinuity_factor;
-                if !need {
-                    return Ok(Vec::new());
-                }
-                let mut out = self.refine(t0, Some(a), tm, Some(m), depth + 1)?;
-                if self.emitted < self.max_points {
-                    self.emitted += 1;
-                    out.push(Event::Point(m.0, m.1));
-                }
-                let right = self.refine(tm, Some(m), t1, Some(b), depth + 1)?;
-                out.extend(right);
-                Ok(out)
+            return Ok(());
+        };
+        if let (Some(a), Some(b)) = (p0, p1) {
+            let needed = self.error_norm(m, a, b) > self.params.tolerance
+                || self.jump_norm(a, b) > self.params.discontinuity_factor;
+            if !needed {
+                return Ok(());
             }
         }
+        self.refine((t0, p0), (tm, pm), depth + 1)?;
+        if self.emitted < self.params.max_points {
+            self.emitted += 1;
+            self.events.push(pm);
+        }
+        self.refine((tm, pm), (t1, p1), depth + 1)
     }
 }
 
-fn adaptive_sample<F>(
+/// Samples timed on the calling thread before considering worker threads.
+const PROBE_SAMPLES: usize = 8;
+
+/// Sample `start..=end` on a uniform grid and refine between grid points.
+///
+/// `sample` receives a scratch copy of `env`; `exprs` are the expressions it
+/// evaluates.
+fn adaptive_sample(
     start: f64,
     end: f64,
     params: &AdaptiveParams,
-    mut eval: F,
-) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError>
-where
-    F: FnMut(f64) -> Result<Option<(Scalar, Scalar)>, PlotError>,
-{
+    env: &Environment,
+    exprs: &[&Expr],
+    budget: &mut EvalBudget,
+    sample: impl Fn(&mut Environment, &mut EvalBudget, f64) -> Result<Sample, PlotError> + Sync,
+) -> Result<RawSegments, PlotError> {
     if !start.is_finite() || !end.is_finite() || start >= end {
         return Err(PlotError::InvalidDomain {
             trace: 0,
@@ -2171,72 +2298,151 @@ where
             requested: initial_points,
         });
     }
-    let mut ts = Vec::with_capacity(initial_points);
-    let mut ps = Vec::with_capacity(initial_points);
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut valid_initial = 0usize;
-    for i in 0..initial_points {
-        let t = if i == intervals {
+    let position = |index: usize| {
+        if index == intervals {
             end
         } else {
-            start + (end - start) * (i as f64) / (intervals as f64)
-        };
-        let point = eval(t)?;
-        ts.push(t);
-        ps.push(point);
-        if let Some((x, y)) = point {
-            valid_initial += 1;
-            min_x = min_x.min(x.value);
-            max_x = max_x.max(x.value);
-            min_y = min_y.min(y.value);
-            max_y = max_y.max(y.value);
+            start + (end - start) * (index as f64) / (intervals as f64)
         }
-    }
-    if valid_initial == 0 {
-        return Ok(Vec::new());
-    }
-    let span_x = if min_x.is_finite() && max_x.is_finite() {
-        max_x - min_x
-    } else {
-        0.0
     };
-    let span_y = if min_y.is_finite() && max_y.is_finite() {
-        max_y - min_y
-    } else {
-        0.0
+    let mut local = env.clone();
+    let mut samples = Vec::with_capacity(initial_points);
+    let probe = PROBE_SAMPLES.min(initial_points);
+    let clock = Instant::now();
+    for index in 0..probe {
+        samples.push(sample(&mut local, budget, position(index))?);
+    }
+    // Refinement evaluates at least once per interval as well.
+    let remaining = initial_points - probe + intervals;
+    if parallel::is_worthwhile(parallel::TRACE_WORK, clock.elapsed(), probe, remaining)
+        && !draws_random(exprs, env)
+        && let Some(segments) =
+            sample_in_parallel(&samples, &position, params, env, budget, &sample)
+    {
+        return Ok(segments);
+    }
+    for index in probe..initial_points {
+        samples.push(sample(&mut local, budget, position(index))?);
+    }
+    let Some(spans) = SampleSpans::of(&samples) else {
+        return Ok(Vec::new());
     };
     let mut refiner = Refiner {
-        eval: &mut eval,
-        emitted: valid_initial,
-        max_points: params.max_points,
-        max_depth: params.max_depth,
-        tolerance: params.tolerance,
-        discontinuity_factor: params.discontinuity_factor,
-        span_x,
-        span_y,
+        params,
+        scale_x: spans.x,
+        scale_y: spans.y,
+        emitted: spans.valid,
+        events: Vec::with_capacity(initial_points * 2),
+        eval: |t| sample(&mut local, budget, t),
     };
-    let mut events = Vec::new();
-    match ps[0] {
-        Some((x, y)) => events.push(Event::Point(x, y)),
-        None => events.push(Event::Gap),
+    refiner.events.push(samples[0]);
+    for index in 0..intervals {
+        refiner.refine(
+            (position(index), samples[index]),
+            (position(index + 1), samples[index + 1]),
+            0,
+        )?;
+        refiner.events.push(samples[index + 1]);
     }
-    for i in 0..intervals {
-        let interior = refiner.refine(ts[i], ps[i], ts[i + 1], ps[i + 1], 0)?;
-        events.extend(interior);
-        match ps[i + 1] {
-            Some((x, y)) => events.push(Event::Point(x, y)),
-            None => events.push(Event::Gap),
+    Ok(split_at_gaps(refiner.events))
+}
+
+/// Coordinate scales and number of valid initial samples.
+struct SampleSpans {
+    x: f64,
+    y: f64,
+    valid: usize,
+}
+
+impl SampleSpans {
+    /// `None` when no sample is valid.
+    fn of(samples: &[Sample]) -> Option<Self> {
+        let mut min = (f64::INFINITY, f64::INFINITY);
+        let mut max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut valid = 0;
+        for (x, y) in samples.iter().flatten() {
+            valid += 1;
+            min = (min.0.min(x.value), min.1.min(y.value));
+            max = (max.0.max(x.value), max.1.max(y.value));
         }
+        (valid > 0).then(|| Self {
+            x: span_scale(min.0, max.0),
+            y: span_scale(min.1, max.1),
+            valid,
+        })
     }
+}
+
+/// Continue after the `probed` samples on worker threads.
+///
+/// Returns `None`, leaving `budget` untouched, when any sample fails or a
+/// limit is reached: the sequential pass then reports exactly which one.
+fn sample_in_parallel(
+    probed: &[Sample],
+    position: &(impl Fn(usize) -> f64 + Sync),
+    params: &AdaptiveParams,
+    env: &Environment,
+    budget: &mut EvalBudget,
+    sample: &(impl Fn(&mut Environment, &mut EvalBudget, f64) -> Result<Sample, PlotError> + Sync),
+) -> Option<RawSegments> {
+    let intervals = params.initial_intervals;
+    let allowance = budget.max.saturating_sub(budget.used);
+    let first = probed.len();
+    let rest = parallel::map(intervals + 1 - first, env, |local, offset| {
+        let mut budget = EvalBudget::new(allowance);
+        let value = sample(local, &mut budget, position(first + offset))?;
+        Ok::<_, PlotError>((value, budget.used))
+    });
+    let mut samples = probed.to_vec();
+    let mut used = 0usize;
+    for result in rest {
+        let (value, calls) = result.ok()?;
+        samples.push(value);
+        used = used.saturating_add(calls);
+    }
+    let spans = SampleSpans::of(&samples)?;
+    let refined = parallel::map(intervals, env, |local, index| {
+        let mut budget = EvalBudget::new(allowance);
+        let mut refiner = Refiner {
+            params,
+            scale_x: spans.x,
+            scale_y: spans.y,
+            emitted: spans.valid,
+            events: Vec::new(),
+            eval: |t| sample(local, &mut budget, t),
+        };
+        refiner.refine(
+            (position(index), samples[index]),
+            (position(index + 1), samples[index + 1]),
+            0,
+        )?;
+        let (events, emitted) = (refiner.events, refiner.emitted - spans.valid);
+        Ok::<_, PlotError>((events, emitted, budget.used))
+    });
+    let mut emitted = spans.valid;
+    let mut events = Vec::with_capacity(samples.len() * 2);
+    events.push(samples[0]);
+    for (index, result) in refined.into_iter().enumerate() {
+        let (interior, points, calls) = result.ok()?;
+        emitted += points;
+        used = used.saturating_add(calls);
+        events.extend(interior);
+        events.push(samples[index + 1]);
+    }
+    if emitted >= params.max_points || used > allowance {
+        return None;
+    }
+    budget.used += used;
+    Some(split_at_gaps(events))
+}
+
+fn split_at_gaps(events: Vec<Event>) -> RawSegments {
     let mut segments = Vec::new();
-    let mut current = Vec::new();
+    let mut current = Vec::with_capacity(events.len());
     for event in events {
         match event {
-            Event::Point(x, y) => current.push((x, y)),
-            Event::Gap => {
+            Some(point) => current.push(point),
+            None => {
                 if !current.is_empty() {
                     segments.push(std::mem::take(&mut current));
                 }
@@ -2246,5 +2452,5 @@ where
     if !current.is_empty() {
         segments.push(current);
     }
-    Ok(segments)
+    segments
 }

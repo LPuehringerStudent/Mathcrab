@@ -12,6 +12,7 @@
 //! a full reading-order pass. Clean regions reconstruct their cached bindings
 //! into the environment before later dirty regions are evaluated.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mathcrab_core::{EvalError, Statement, Value};
@@ -19,7 +20,8 @@ use mathcrab_document::{CalculationSettings, TableData};
 use mathcrab_io::IoPolicy;
 
 use crate::calculation::environment_for_settings;
-use crate::dependency::{DependencyIndex, RegionId};
+use crate::dependency::{DependencyIndex, RegionId, RegionInput};
+use crate::display_cache::DisplayCache;
 use crate::document_regions::table_column_statements;
 
 /// Lifecycle state of one region's evaluation result.
@@ -357,6 +359,8 @@ pub struct IncrementalEngine {
     last_report: SyncReport,
     calculation: CalculationSettings,
     io_policy: Option<IoPolicy>,
+    /// Display results matching the cached evaluations.
+    pub(crate) display: DisplayCache,
 }
 
 impl IncrementalEngine {
@@ -474,7 +478,7 @@ impl IncrementalEngine {
     pub fn prepare_snapshot(&mut self, specs: &[RegionSpec]) -> SyncReport {
         let normalized = normalize_specs(specs);
         self.order.clear();
-        let old_graph = self.graph.clone();
+        let old_graph = std::mem::take(&mut self.graph);
         let old_pending = std::mem::take(&mut self.pending_dirty);
         let old_outdated = std::mem::take(&mut self.outdated);
         let old_ids: BTreeSet<RegionId> = self.entries.keys().copied().collect();
@@ -537,29 +541,25 @@ impl IncrementalEngine {
         }
         self.order = new_order;
 
-        let graph_inputs: Vec<(RegionId, Vec<Statement>, Vec<String>)> = self
+        let graph_inputs: Vec<RegionInput<'_>> = self
             .order
             .iter()
             .filter_map(|id| {
                 let entry = self.entries.get(id)?;
-                if entry.spec.is_text {
-                    Some((*id, Vec::new(), Vec::new()))
-                } else if let Some(table) = &entry.spec.table {
-                    Some((*id, table_column_statements(table), Vec::new()))
-                } else if entry.spec.is_plot {
-                    Some((*id, Vec::new(), entry.spec.plot_expressions.clone()))
+                let spec = &entry.spec;
+                let statements = if spec.is_text || spec.is_plot {
+                    Cow::default()
+                } else if let Some(table) = &spec.table {
+                    Cow::Owned(table_column_statements(table))
                 } else {
-                    Some((
-                        *id,
-                        entry
-                            .spec
-                            .statement
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<Statement>>(),
-                        entry.spec.plot_expressions.clone(),
-                    ))
-                }
+                    Cow::Borrowed(spec.statement.as_slice())
+                };
+                let plot_expressions = if spec.is_text || spec.table.is_some() {
+                    &[][..]
+                } else {
+                    &spec.plot_expressions[..]
+                };
+                Some((*id, statements, plot_expressions))
             })
             .collect();
         let new_graph = DependencyIndex::build_combined(&graph_inputs);
@@ -621,13 +621,17 @@ impl IncrementalEngine {
         // if the latest redefinition errors. Include those earlier definitions
         // in dirty propagation without changing the public latest-binding graph.
         let propagation_graph = {
-            let mut graph = new_graph.clone();
-            let mut definitions_by_name: BTreeMap<String, Vec<RegionId>> = BTreeMap::new();
+            let mut graph = DependencyIndex {
+                order: new_graph.order.clone(),
+                dependents: new_graph.dependents.clone(),
+                ..DependencyIndex::default()
+            };
+            let mut definitions_by_name: BTreeMap<&str, Vec<RegionId>> = BTreeMap::new();
             for id in &new_graph.order {
                 if let Some(symbols) = new_graph.statements.get(id) {
                     for definition in &symbols.defines {
                         definitions_by_name
-                            .entry(definition.name.clone())
+                            .entry(definition.name.as_str())
                             .or_default()
                             .push(*id);
                     }
@@ -644,18 +648,13 @@ impl IncrementalEngine {
                     if !latest_failing && !dirty_roots.contains(&latest) {
                         continue;
                     }
-                    let Some(definitions) = definitions_by_name.get(name) else {
+                    let Some(definitions) = definitions_by_name.get(name.as_str()) else {
                         continue;
                     };
                     for &fallback in definitions.iter().take_while(|&&id| id != latest) {
                         if fallback == consumer {
                             continue;
                         }
-                        graph
-                            .dependencies
-                            .entry(consumer)
-                            .or_default()
-                            .insert(fallback);
                         graph
                             .dependents
                             .entry(fallback)
@@ -792,7 +791,7 @@ impl IncrementalEngine {
                 }
                 continue;
             }
-            let Some(statement) = entry.spec.statement.clone() else {
+            let Some(statement) = &entry.spec.statement else {
                 continue;
             };
             if pending.contains(&id) {
@@ -801,7 +800,7 @@ impl IncrementalEngine {
                         "dependency cycle involving region {id}"
                     )))
                 } else {
-                    env.exec(&statement)
+                    env.exec(statement)
                 };
                 if let Some(entry) = self.entries.get_mut(&id) {
                     entry.result = Some(result);
@@ -810,7 +809,7 @@ impl IncrementalEngine {
                 *count = count.saturating_add(1);
                 evaluated.push(id);
             } else if let Some(Ok(value)) = &entry.result {
-                match &statement {
+                match statement {
                     Statement::Define { name, .. }
                     | Statement::GlobalDefine { name, .. }
                     | Statement::DefineFunction { name, .. } => {
@@ -894,6 +893,7 @@ impl IncrementalEngine {
         self.outdated.clear();
         self.eval_counts.clear();
         self.last_report = SyncReport::default();
+        self.display = DisplayCache::default();
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.generation = 1;
