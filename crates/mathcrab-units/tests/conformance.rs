@@ -631,10 +631,10 @@ fn symbol_lookup_is_case_sensitive() {
 
     // Wrong-case canonical and prefixed spellings must be rejected.
     for wrong_case in [
-        "KM", "Km", "kM", "pa", "hz", "HZ", "btu", "Btu", "KG", "Kg", "MIN", "Min", "HR", "Hr",
+        "KM", "Km", "kM", "pa", "hz", "HZ", "btu", "bTU", "KG", "Kg", "MIN", "Min", "HR", "Hr",
         "DEGC", "degc", "DEGF", "degf", "DEGR", "degr", "OHM", "Ohm", "RAD", "DEG", "PSI", "LBF",
         "NMI", "GAL", "DYN", "ERG", "ST", "BA", "DAm", "Dam", "dAm", "kPA", "mhz", "mHZ", "°c",
-        "°f", "°r", "k", "p", "t", "a", "c", "f", "h", "G",
+        "°f", "°r", "k", "p", "t", "a", "f", "h",
     ] {
         assert!(
             lookup_unit_info(wrong_case).is_none(),

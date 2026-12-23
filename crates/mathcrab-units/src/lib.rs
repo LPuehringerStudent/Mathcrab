@@ -418,6 +418,46 @@ const PREFIXES: &[PrefixDef] = &[
     },
 ];
 
+/// Standard gravity in m/s², exact.
+const STANDARD_GRAVITY: f64 = 9.806_65;
+/// One inch in metres, exact.
+const INCH: f64 = 0.0254;
+/// One foot in metres, exact.
+const FOOT: f64 = 0.3048;
+/// One avoirdupois ounce in kilograms, exact.
+const OUNCE: f64 = 0.028_349_523_125;
+/// One pound-force in newtons, exact.
+const POUND_FORCE: f64 = 4.448_221_615_260_5;
+/// One kip (1000 pound-force) in newtons, exact.
+const KIP: f64 = 1000.0 * POUND_FORCE;
+/// One US liquid gallon in cubic metres, exact.
+const GALLON: f64 = 0.003_785_411_784;
+
+const AREA: Dimension = dim(2, 0, 0, 0, 0, 0, 0);
+const FREQUENCY: Dimension = dim(0, 0, -1, 0, 0, 0, 0);
+const VOLUME_FLOW: Dimension = dim(3, 0, -1, 0, 0, 0, 0);
+const SPEED: Dimension = dim(1, 0, -1, 0, 0, 0, 0);
+const FORCE: Dimension = dim(1, 1, -2, 0, 0, 0, 0);
+const FORCE_PER_LENGTH: Dimension = dim(0, 1, -2, 0, 0, 0, 0);
+const FORCE_PER_VOLUME: Dimension = dim(-2, 1, -2, 0, 0, 0, 0);
+const PRESSURE: Dimension = dim(-1, 1, -2, 0, 0, 0, 0);
+const ENERGY: Dimension = dim(2, 1, -2, 0, 0, 0, 0);
+const POWER: Dimension = dim(2, 1, -3, 0, 0, 0, 0);
+const PERMEABILITY: Dimension = dim(1, 1, -2, -2, 0, 0, 0);
+const PERMITTIVITY: Dimension = dim(-3, -1, 4, 2, 0, 0, 0);
+
+/// A linear unit that takes no metric prefix.
+const fn linear(symbol: &'static str, name: &'static str, factor: f64, dim: Dimension) -> UnitDef {
+    UnitDef {
+        symbol,
+        name,
+        factor,
+        dim,
+        prefixable: false,
+        affine: false,
+    }
+}
+
 const UNITS: &[UnitDef] = &[
     // --- SI base units -------------------------------------------------
     UnitDef {
@@ -1179,13 +1219,300 @@ const UNITS: &[UnitDef] = &[
         prefixable: true,
         affine: false,
     },
+    // --- Length and area -------------------------------------------------
+    linear("Angstrom", "angstrom", 1e-10, Dimension::LENGTH),
+    linear("a₀", "Bohr radius", 5.291_772_108e-11, Dimension::LENGTH),
+    linear("cubit", "cubit", 18.0 * INCH, Dimension::LENGTH),
+    linear("furlong", "furlong", 660.0 * FOOT, Dimension::LENGTH),
+    linear("Smoot", "smoot", 67.0 * INCH, Dimension::LENGTH),
+    linear("barn", "barn", 1e-28, AREA),
+    // --- Mass, time, frequency, amount and money -------------------------
+    linear("gm", "gram", 1e-3, Dimension::MASS),
+    linear("fortnight", "fortnight", 14.0 * 86_400.0, Dimension::TIME),
+    linear("Hza", "angular hertz", std::f64::consts::TAU, FREQUENCY),
+    linear("katal", "katal", 1.0, dim(0, 0, -1, 0, 0, 1, 0)),
+    // `Dimension` has no money axis, so currency is a plain count, like `rad`.
+    linear("¤", "base currency", 1.0, Dimension::DIMENSIONLESS),
+    // --- Mixed formats: the scale of their leading field -----------------
+    linear(
+        "DMS",
+        "degrees, minutes, seconds",
+        std::f64::consts::PI / 180.0,
+        Dimension::DIMENSIONLESS,
+    ),
+    linear("FIF", "feet, inches, fractions", FOOT, Dimension::LENGTH),
+    linear("hhmmss", "hours, minutes, seconds", 3600.0, Dimension::TIME),
+    // --- Force and force per length, area or volume ----------------------
+    linear("dyne", "dyne", 1e-5, FORCE),
+    linear("kgf", "kilogram-force", STANDARD_GRAVITY, FORCE),
+    linear(
+        "tonnef",
+        "metric tonne-force",
+        1000.0 * STANDARD_GRAVITY,
+        FORCE,
+    ),
+    linear("kip", "kip", KIP, FORCE),
+    linear("ozf", "ounce-force", STANDARD_GRAVITY * OUNCE, FORCE),
+    linear("tonf", "short ton-force", 2000.0 * POUND_FORCE, FORCE),
+    linear(
+        "plf",
+        "pound per linear foot",
+        POUND_FORCE / FOOT,
+        FORCE_PER_LENGTH,
+    ),
+    linear("klf", "kip per linear foot", KIP / FOOT, FORCE_PER_LENGTH),
+    linear("kpi", "kip per linear inch", KIP / INCH, FORCE_PER_LENGTH),
+    linear(
+        "pcf",
+        "pound per cubic foot",
+        POUND_FORCE / (FOOT * FOOT * FOOT),
+        FORCE_PER_VOLUME,
+    ),
+    linear(
+        "pci",
+        "pound per cubic inch",
+        POUND_FORCE / (INCH * INCH * INCH),
+        FORCE_PER_VOLUME,
+    ),
+    linear("ksf", "kip per square foot", KIP / (FOOT * FOOT), PRESSURE),
+    linear("in_Hg", "inch of mercury", 3386.38, PRESSURE),
+    // --- Energy and torque -----------------------------------------------
+    linear("Btu", "British thermal unit", 1_055.055_852_62, ENERGY),
+    linear("BTU15", "British thermal unit (15 °C)", 1054.8, ENERGY),
+    linear("CBTU", "British thermal unit (Canadian)", 1054.615, ENERGY),
+    linear("IBTU", "British thermal unit (ISO)", 1054.5, ENERGY),
+    linear("mBTU", "British thermal unit (mean)", 1055.87, ENERGY),
+    linear(
+        "tBTU",
+        "British thermal unit (thermochemical)",
+        1054.35,
+        ENERGY,
+    ),
+    linear("cal15", "calorie (15 °C)", 4.1858, ENERGY),
+    linear("cal20", "calorie (20 °C)", 4.1819, ENERGY),
+    linear("dcal", "dietary calorie", 4185.5, ENERGY),
+    linear("mcal", "calorie (mean)", 4.190_02, ENERGY),
+    linear("tcal", "calorie (thermochemical)", 4.184, ENERGY),
+    linear("ft·kip", "foot kip", FOOT * KIP, ENERGY),
+    linear("in·kip", "inch kip", INCH * KIP, ENERGY),
+    linear("in·lbf", "inch pound-force", INCH * POUND_FORCE, ENERGY),
+    linear(
+        "in·ozf",
+        "inch ounce-force",
+        INCH * STANDARD_GRAVITY * OUNCE,
+        ENERGY,
+    ),
+    // --- Power -------------------------------------------------------------
+    linear("bhp", "boiler horsepower", 9809.5, POWER),
+    linear("ehp", "electric horsepower", 746.0, POWER),
+    linear("hhp", "water horsepower", 746.043, POWER),
+    linear("hpUK", "UK horsepower", 745.7, POWER),
+    linear("mhp", "metric horsepower", 735.498_75, POWER),
+    // --- Volume flow ---------------------------------------------------------
+    linear("gpm", "gallon per minute", GALLON / 60.0, VOLUME_FLOW),
+    linear(
+        "cfm",
+        "cubic foot per minute",
+        FOOT * FOOT * FOOT / 60.0,
+        VOLUME_FLOW,
+    ),
+    linear(
+        "mgd",
+        "million gallons per day",
+        1e6 * GALLON / 86_400.0,
+        VOLUME_FLOW,
+    ),
+    // --- Viscosity -------------------------------------------------------------
+    linear("poise", "poise", 0.1, dim(-1, 1, -1, 0, 0, 0, 0)),
+    linear("stokes", "stokes", 1e-4, dim(2, 0, -1, 0, 0, 0, 0)),
+    // --- Electromagnetic units and natural constants used as units ---------
+    linear("G", "gauss", 1e-4, dim(0, 1, -2, -1, 0, 0, 0)),
+    linear(
+        "Oe",
+        "oersted",
+        1000.0 / (4.0 * std::f64::consts::PI),
+        dim(-1, 0, 0, 1, 0, 0, 0),
+    ),
+    linear("c", "speed of light", SPEED_OF_LIGHT, SPEED),
+    linear(
+        "μ₀",
+        "vacuum permeability",
+        VACUUM_PERMEABILITY,
+        PERMEABILITY,
+    ),
+    linear(
+        "ε₀",
+        "vacuum permittivity",
+        VACUUM_PERMITTIVITY,
+        PERMITTIVITY,
+    ),
 ];
+
+/// Speed of light in vacuum in m/s, exact.
+const SPEED_OF_LIGHT: f64 = 299_792_458.0;
+/// Vacuum permeability in H/m (CODATA 2022).
+const VACUUM_PERMEABILITY: f64 = 1.256_637_061_27e-6;
+/// Vacuum permittivity in F/m (CODATA 2022).
+const VACUUM_PERMITTIVITY: f64 = 8.854_187_818_8e-12;
+
+/// A physical constant that evaluates to its SI value.
+///
+/// Constants are not units: results are never displayed in terms of them. The
+/// speed of light, `μ₀` and `ε₀` are in both tables, so they can also be named
+/// as a target unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicalConstant {
+    /// Name used in a worksheet, with `_` marking a literal subscript.
+    pub symbol: &'static str,
+    /// Human-readable name.
+    pub name: &'static str,
+    /// Value in SI base units.
+    pub value: f64,
+    /// Physical dimension.
+    pub dim: Dimension,
+}
+
+const fn constant(
+    symbol: &'static str,
+    name: &'static str,
+    value: f64,
+    dim: Dimension,
+) -> PhysicalConstant {
+    PhysicalConstant {
+        symbol,
+        name,
+        value,
+        dim,
+    }
+}
+
+const CONSTANTS: &[PhysicalConstant] = &[
+    constant("c", "speed of light", SPEED_OF_LIGHT, SPEED),
+    constant(
+        "ℏ",
+        "reduced Planck constant",
+        1.054_571_817e-34,
+        dim(2, 1, -1, 0, 0, 0, 0),
+    ),
+    constant(
+        "e_c",
+        "elementary charge",
+        1.602_176_634e-19,
+        dim(0, 0, 1, 1, 0, 0, 0),
+    ),
+    constant(
+        "μ_0",
+        "vacuum permeability",
+        VACUUM_PERMEABILITY,
+        PERMEABILITY,
+    ),
+    constant(
+        "ε_0",
+        "vacuum permittivity",
+        VACUUM_PERMITTIVITY,
+        PERMITTIVITY,
+    ),
+    constant(
+        "m_u",
+        "atomic mass unit",
+        1.660_539_068_92e-27,
+        Dimension::MASS,
+    ),
+    constant(
+        "N_A",
+        "Avogadro constant",
+        6.022_140_76e23,
+        dim(0, 0, 0, 0, 0, -1, 0),
+    ),
+    constant(
+        "σ",
+        "Stefan–Boltzmann constant",
+        5.670_374_419e-8,
+        dim(0, 1, -3, 0, -4, 0, 0),
+    ),
+    constant(
+        "R_∞",
+        "Rydberg constant",
+        10_973_731.568_157,
+        dim(-1, 0, 0, 0, 0, 0, 0),
+    ),
+    constant(
+        "Φ_0",
+        "magnetic flux quantum",
+        2.067_833_848e-15,
+        dim(2, 1, -2, -1, 0, 0, 0),
+    ),
+];
+
+/// Other spellings of units and constants: `(alias, table symbol)`.
+///
+/// `μ` (Greek letter) and `µ` (micro sign) look the same, so both are accepted.
+const ALIASES: &[(&str, &str)] = &[
+    ("a_0", "a₀"),
+    ("μ_0", "μ₀"),
+    ("µ_0", "μ₀"),
+    ("µ₀", "μ₀"),
+    ("ε_0", "ε₀"),
+    ("μ₀", "μ_0"),
+    ("µ₀", "μ_0"),
+    ("µ_0", "μ_0"),
+    ("ε₀", "ε_0"),
+    ("Φ₀", "Φ_0"),
+];
+
+/// Mathcad's dotted literal subscripts and the names they stand for here.
+const DOTTED_NAMES: &[(&str, &str)] = &[
+    ("N.A", "N_A"),
+    ("a.0", "a_0"),
+    ("e.c", "e_c"),
+    ("m.u", "m_u"),
+    ("ε.0", "ε_0"),
+    ("μ.0", "μ_0"),
+    ("µ.0", "μ_0"),
+    ("Φ.0", "Φ_0"),
+    ("R.∞", "R_∞"),
+];
+
+/// Constant definitions keyed by symbol and alias.
+static CONSTANT_INDEX: LazyLock<HashMap<&'static str, &'static PhysicalConstant>> =
+    LazyLock::new(|| {
+        let mut index: HashMap<_, _> = CONSTANTS.iter().map(|c| (c.symbol, c)).collect();
+        for (alias, symbol) in ALIASES {
+            if let Some(&constant) = index.get(symbol) {
+                index.entry(alias).or_insert(constant);
+            }
+        }
+        index
+    });
+
+/// Look up a physical constant by symbol, for example `N_A` or `ℏ`.
+pub fn lookup_constant(symbol: &str) -> Option<&'static PhysicalConstant> {
+    CONSTANT_INDEX.get(symbol).copied()
+}
+
+/// All built-in physical constants.
+pub fn physical_constants() -> &'static [PhysicalConstant] {
+    CONSTANTS
+}
+
+/// Resolve Mathcad's dotted spelling of a built-in constant (`N.A`, `μ.0`) to
+/// the identifier used here (`N_A`, `μ_0`).
+pub fn dotted_constant_name(name: &str) -> Option<&'static str> {
+    DOTTED_NAMES
+        .iter()
+        .find_map(|&(dotted, symbol)| (dotted == name).then_some(symbol))
+}
 
 /// Unit definitions keyed by exact symbol; earlier table entries win.
 static UNIT_INDEX: LazyLock<HashMap<&'static str, &'static UnitDef>> = LazyLock::new(|| {
     let mut index = HashMap::with_capacity(UNITS.len());
     for unit in UNITS {
         index.entry(unit.symbol).or_insert(unit);
+    }
+    for (alias, symbol) in ALIASES {
+        if let Some(&unit) = index.get(symbol) {
+            index.entry(alias).or_insert(unit);
+        }
     }
     index
 });

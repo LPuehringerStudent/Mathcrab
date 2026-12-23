@@ -61,6 +61,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selects everything, as in Mathcad Prime.
 - `Space` after the first word of a new math region turns the region into text,
   so notes can be typed directly on the page. Undo brings the math region back.
+- The rest of Mathcad's unit catalogue, 57 units: customary force, pressure, load,
+  torque, flow and power units (`kip`, `ksf`, `plf`, `in·lbf`, `gpm`, `bhp`, …),
+  the BTU and calorie variants, `G`, `Oe`, `Angstrom`, `furlong`, `fortnight` and
+  more. They are in the Units menu, which has new groups for area, line load, unit
+  weight, torque, flow, viscosity and magnetic units (#212).
+- `DMS`, `FIF` and `hhmmss` scale a number by degrees, feet and hours; `¤` counts
+  currency and has no dimension (#212).
+- Physical constants `c`, `ℏ`, `e_c`, `μ_0`, `ε_0`, `m_u`, `N_A`, `σ`, `R_∞` and
+  `Φ_0`, also in Mathcad's dotted spelling (`N.A`, `μ.0`, `R.∞`) (#212).
 
 ### Changed
 - `Escape` in a math region first drops the selection; a second press leaves the
@@ -82,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- `1 in` and `12 in + 1 ft` are lengths in inches instead of a parse error;
+  `for i in …` and `sum(…, i in …)` still read `in` as a keyword (#212).
+- The Constants menu no longer offers `G` as the gravitational constant and `N` as
+  the Avogadro constant: they are the gauss and the newton. It inserts `N_A` and
+  the other new constants instead (#212).
 - `2(x+1)` and `(a+b)(c+d)` multiply instead of pulling the first factor into
   the new group.
 - Operators typed inside a name or number split it at the caret: `+` in `ab|cd`

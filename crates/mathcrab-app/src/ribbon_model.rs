@@ -375,10 +375,6 @@ pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
         label: "Imaginary unit",
     },
     ConstantPaletteItem {
-        symbol: "G",
-        label: "Gravitational constant",
-    },
-    ConstantPaletteItem {
         symbol: "h",
         label: "Planck constant",
     },
@@ -387,8 +383,40 @@ pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
         label: "Boltzmann constant",
     },
     ConstantPaletteItem {
-        symbol: "N",
+        symbol: "N_A",
         label: "Avogadro constant",
+    },
+    ConstantPaletteItem {
+        symbol: "ℏ",
+        label: "Reduced Planck constant",
+    },
+    ConstantPaletteItem {
+        symbol: "e_c",
+        label: "Elementary charge",
+    },
+    ConstantPaletteItem {
+        symbol: "m_u",
+        label: "Atomic mass unit",
+    },
+    ConstantPaletteItem {
+        symbol: "μ_0",
+        label: "Vacuum permeability",
+    },
+    ConstantPaletteItem {
+        symbol: "ε_0",
+        label: "Vacuum permittivity",
+    },
+    ConstantPaletteItem {
+        symbol: "σ",
+        label: "Stefan–Boltzmann constant",
+    },
+    ConstantPaletteItem {
+        symbol: "R_∞",
+        label: "Rydberg constant",
+    },
+    ConstantPaletteItem {
+        symbol: "Φ_0",
+        label: "Magnetic flux quantum",
     },
     ConstantPaletteItem {
         symbol: "R",
@@ -572,6 +600,22 @@ pub enum UnitCategory {
     Electrical,
     /// Plane angle units.
     Angle,
+    /// Area units.
+    Area,
+    /// Distributed line load and stiffness units.
+    ForcePerLength,
+    /// Force per volume (specific weight) units.
+    UnitWeight,
+    /// Moment and torque units.
+    Torque,
+    /// Volumetric flow rate units.
+    FlowRate,
+    /// Dynamic and kinematic viscosity units.
+    Viscosity,
+    /// Magnetic field units.
+    Magnetic,
+    /// Currency, catalytic activity and natural-constant units.
+    Other,
 }
 
 impl UnitCategory {
@@ -587,6 +631,14 @@ impl UnitCategory {
         Self::Temperature,
         Self::Electrical,
         Self::Angle,
+        Self::Area,
+        Self::ForcePerLength,
+        Self::UnitWeight,
+        Self::Torque,
+        Self::FlowRate,
+        Self::Viscosity,
+        Self::Magnetic,
+        Self::Other,
     ];
 
     /// Human-readable category heading.
@@ -602,6 +654,14 @@ impl UnitCategory {
             Self::Temperature => "Temperature",
             Self::Electrical => "Electrical",
             Self::Angle => "Angle",
+            Self::Area => "Area",
+            Self::ForcePerLength => "Force per Length",
+            Self::UnitWeight => "Unit Weight",
+            Self::Torque => "Torque",
+            Self::FlowRate => "Volume Flow",
+            Self::Viscosity => "Viscosity",
+            Self::Magnetic => "Magnetic",
+            Self::Other => "Other",
         }
     }
 }
@@ -1332,6 +1392,36 @@ pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
         label: "mile",
         category: UnitCategory::Length,
     },
+    UnitPaletteItem {
+        symbol: "Angstrom",
+        label: "angstrom",
+        category: UnitCategory::Length,
+    },
+    UnitPaletteItem {
+        symbol: "a₀",
+        label: "Bohr radius",
+        category: UnitCategory::Length,
+    },
+    UnitPaletteItem {
+        symbol: "cubit",
+        label: "cubit",
+        category: UnitCategory::Length,
+    },
+    UnitPaletteItem {
+        symbol: "furlong",
+        label: "furlong",
+        category: UnitCategory::Length,
+    },
+    UnitPaletteItem {
+        symbol: "Smoot",
+        label: "smoot",
+        category: UnitCategory::Length,
+    },
+    UnitPaletteItem {
+        symbol: "FIF",
+        label: "feet, inches, fractions",
+        category: UnitCategory::Length,
+    },
     // Mass
     UnitPaletteItem {
         symbol: "kg",
@@ -1358,6 +1448,11 @@ pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
         label: "ounce",
         category: UnitCategory::Mass,
     },
+    UnitPaletteItem {
+        symbol: "gm",
+        label: "gram",
+        category: UnitCategory::Mass,
+    },
     // Time
     UnitPaletteItem {
         symbol: "s",
@@ -1379,6 +1474,16 @@ pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
         label: "hour",
         category: UnitCategory::Time,
     },
+    UnitPaletteItem {
+        symbol: "fortnight",
+        label: "fortnight",
+        category: UnitCategory::Time,
+    },
+    UnitPaletteItem {
+        symbol: "hhmmss",
+        label: "hours, minutes, seconds",
+        category: UnitCategory::Time,
+    },
     // Force
     UnitPaletteItem {
         symbol: "N",
@@ -1393,6 +1498,36 @@ pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
     UnitPaletteItem {
         symbol: "lbf",
         label: "pound-force",
+        category: UnitCategory::Force,
+    },
+    UnitPaletteItem {
+        symbol: "dyne",
+        label: "dyne",
+        category: UnitCategory::Force,
+    },
+    UnitPaletteItem {
+        symbol: "kgf",
+        label: "kilogram-force",
+        category: UnitCategory::Force,
+    },
+    UnitPaletteItem {
+        symbol: "tonnef",
+        label: "metric tonne-force",
+        category: UnitCategory::Force,
+    },
+    UnitPaletteItem {
+        symbol: "kip",
+        label: "kip",
+        category: UnitCategory::Force,
+    },
+    UnitPaletteItem {
+        symbol: "ozf",
+        label: "ounce-force",
+        category: UnitCategory::Force,
+    },
+    UnitPaletteItem {
+        symbol: "tonf",
+        label: "short ton-force",
         category: UnitCategory::Force,
     },
     // Energy
@@ -1416,6 +1551,61 @@ pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
         label: "British thermal unit",
         category: UnitCategory::Energy,
     },
+    UnitPaletteItem {
+        symbol: "Btu",
+        label: "British thermal unit",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "BTU15",
+        label: "British thermal unit (15 °C)",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "CBTU",
+        label: "British thermal unit (Canadian)",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "IBTU",
+        label: "British thermal unit (ISO)",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "mBTU",
+        label: "British thermal unit (mean)",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "tBTU",
+        label: "British thermal unit (thermochemical)",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "cal15",
+        label: "calorie (15 °C)",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "cal20",
+        label: "calorie (20 °C)",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "dcal",
+        label: "dietary calorie",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "mcal",
+        label: "calorie (mean)",
+        category: UnitCategory::Energy,
+    },
+    UnitPaletteItem {
+        symbol: "tcal",
+        label: "calorie (thermochemical)",
+        category: UnitCategory::Energy,
+    },
     // Power
     UnitPaletteItem {
         symbol: "W",
@@ -1435,6 +1625,31 @@ pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
     UnitPaletteItem {
         symbol: "hp",
         label: "horsepower",
+        category: UnitCategory::Power,
+    },
+    UnitPaletteItem {
+        symbol: "bhp",
+        label: "boiler horsepower",
+        category: UnitCategory::Power,
+    },
+    UnitPaletteItem {
+        symbol: "ehp",
+        label: "electric horsepower",
+        category: UnitCategory::Power,
+    },
+    UnitPaletteItem {
+        symbol: "hhp",
+        label: "water horsepower",
+        category: UnitCategory::Power,
+    },
+    UnitPaletteItem {
+        symbol: "hpUK",
+        label: "UK horsepower",
+        category: UnitCategory::Power,
+    },
+    UnitPaletteItem {
+        symbol: "mhp",
+        label: "metric horsepower",
         category: UnitCategory::Power,
     },
     // Pressure
@@ -1461,6 +1676,16 @@ pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
     UnitPaletteItem {
         symbol: "psi",
         label: "pound per square inch",
+        category: UnitCategory::Pressure,
+    },
+    UnitPaletteItem {
+        symbol: "ksf",
+        label: "kip per square foot",
+        category: UnitCategory::Pressure,
+    },
+    UnitPaletteItem {
+        symbol: "in_Hg",
+        label: "inch of mercury",
         category: UnitCategory::Pressure,
     },
     // Temperature
@@ -1510,6 +1735,16 @@ pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
         label: "henry",
         category: UnitCategory::Electrical,
     },
+    UnitPaletteItem {
+        symbol: "Hza",
+        label: "angular hertz",
+        category: UnitCategory::Electrical,
+    },
+    UnitPaletteItem {
+        symbol: "ε₀",
+        label: "vacuum permittivity",
+        category: UnitCategory::Electrical,
+    },
     // Angle
     UnitPaletteItem {
         symbol: "rad",
@@ -1520,6 +1755,124 @@ pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
         symbol: "deg",
         label: "degree",
         category: UnitCategory::Angle,
+    },
+    UnitPaletteItem {
+        symbol: "DMS",
+        label: "degrees, minutes, seconds",
+        category: UnitCategory::Angle,
+    },
+    // Area
+    UnitPaletteItem {
+        symbol: "barn",
+        label: "barn",
+        category: UnitCategory::Area,
+    },
+    // ForcePerLength
+    UnitPaletteItem {
+        symbol: "plf",
+        label: "pound per linear foot",
+        category: UnitCategory::ForcePerLength,
+    },
+    UnitPaletteItem {
+        symbol: "klf",
+        label: "kip per linear foot",
+        category: UnitCategory::ForcePerLength,
+    },
+    UnitPaletteItem {
+        symbol: "kpi",
+        label: "kip per linear inch",
+        category: UnitCategory::ForcePerLength,
+    },
+    // UnitWeight
+    UnitPaletteItem {
+        symbol: "pcf",
+        label: "pound per cubic foot",
+        category: UnitCategory::UnitWeight,
+    },
+    UnitPaletteItem {
+        symbol: "pci",
+        label: "pound per cubic inch",
+        category: UnitCategory::UnitWeight,
+    },
+    // Torque
+    UnitPaletteItem {
+        symbol: "ft·kip",
+        label: "foot kip",
+        category: UnitCategory::Torque,
+    },
+    UnitPaletteItem {
+        symbol: "in·kip",
+        label: "inch kip",
+        category: UnitCategory::Torque,
+    },
+    UnitPaletteItem {
+        symbol: "in·lbf",
+        label: "inch pound-force",
+        category: UnitCategory::Torque,
+    },
+    UnitPaletteItem {
+        symbol: "in·ozf",
+        label: "inch ounce-force",
+        category: UnitCategory::Torque,
+    },
+    // FlowRate
+    UnitPaletteItem {
+        symbol: "gpm",
+        label: "gallon per minute",
+        category: UnitCategory::FlowRate,
+    },
+    UnitPaletteItem {
+        symbol: "cfm",
+        label: "cubic foot per minute",
+        category: UnitCategory::FlowRate,
+    },
+    UnitPaletteItem {
+        symbol: "mgd",
+        label: "million gallons per day",
+        category: UnitCategory::FlowRate,
+    },
+    // Viscosity
+    UnitPaletteItem {
+        symbol: "poise",
+        label: "poise",
+        category: UnitCategory::Viscosity,
+    },
+    UnitPaletteItem {
+        symbol: "stokes",
+        label: "stokes",
+        category: UnitCategory::Viscosity,
+    },
+    // Magnetic
+    UnitPaletteItem {
+        symbol: "G",
+        label: "gauss",
+        category: UnitCategory::Magnetic,
+    },
+    UnitPaletteItem {
+        symbol: "Oe",
+        label: "oersted",
+        category: UnitCategory::Magnetic,
+    },
+    UnitPaletteItem {
+        symbol: "μ₀",
+        label: "vacuum permeability",
+        category: UnitCategory::Magnetic,
+    },
+    // Other
+    UnitPaletteItem {
+        symbol: "c",
+        label: "speed of light",
+        category: UnitCategory::Other,
+    },
+    UnitPaletteItem {
+        symbol: "katal",
+        label: "katal",
+        category: UnitCategory::Other,
+    },
+    UnitPaletteItem {
+        symbol: "¤",
+        label: "base currency",
+        category: UnitCategory::Other,
     },
 ];
 
@@ -1673,6 +2026,114 @@ mod tests {
                 category
             );
         }
+    }
+
+    #[test]
+    fn units_menu_offers_every_catalogue_unit_added_for_issue_212() {
+        for symbol in [
+            "DMS",
+            "barn",
+            "katal",
+            "BTU15",
+            "cal15",
+            "cal20",
+            "CBTU",
+            "dcal",
+            "Btu",
+            "IBTU",
+            "mBTU",
+            "mcal",
+            "tBTU",
+            "tcal",
+            "gpm",
+            "cfm",
+            "mgd",
+            "dyne",
+            "kgf",
+            "tonnef",
+            "kip",
+            "ozf",
+            "tonf",
+            "pcf",
+            "pci",
+            "klf",
+            "kpi",
+            "plf",
+            "Hza",
+            "Angstrom",
+            "a₀",
+            "cubit",
+            "FIF",
+            "furlong",
+            "in",
+            "Smoot",
+            "Oe",
+            "G",
+            "gm",
+            "¤",
+            "μ₀",
+            "ε₀",
+            "bhp",
+            "ehp",
+            "mhp",
+            "hpUK",
+            "hhp",
+            "in_Hg",
+            "ksf",
+            "fortnight",
+            "hhmmss",
+            "ft·kip",
+            "in·kip",
+            "in·lbf",
+            "in·ozf",
+            "c",
+            "poise",
+            "stokes",
+        ] {
+            assert!(
+                UNIT_PALETTE.iter().any(|item| item.symbol == symbol),
+                "{symbol} is missing from the Units menu"
+            );
+        }
+    }
+
+    #[test]
+    fn units_menu_symbols_can_be_typed_behind_a_number() {
+        use crate::struct_editor::{MathEditAction, StructEditor};
+
+        for item in UNIT_PALETTE {
+            let mut editor = StructEditor::new_empty();
+            for ch in format!("2*{}", item.symbol).chars() {
+                editor.apply(MathEditAction::InsertChar(ch));
+            }
+            let source = editor.to_canonical_source();
+            let expected = mathcrab_parser::parse_statement(&format!("2*{}", item.symbol));
+            assert_eq!(
+                mathcrab_parser::parse_statement(&source),
+                expected,
+                "{} became {source:?}",
+                item.symbol
+            );
+        }
+    }
+
+    #[test]
+    fn constants_menu_lists_every_physical_constant() {
+        for constant in mathcrab_core::physical_constants() {
+            assert!(
+                CONSTANTS_PALETTE
+                    .iter()
+                    .any(|item| item.symbol == constant.symbol),
+                "{} is missing from the Constants menu",
+                constant.symbol
+            );
+        }
+        // `G` is the gauss and `N` the newton, not natural constants.
+        assert!(
+            !CONSTANTS_PALETTE
+                .iter()
+                .any(|item| matches!(item.symbol, "G" | "N"))
+        );
     }
 
     #[test]

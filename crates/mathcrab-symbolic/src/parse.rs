@@ -109,11 +109,14 @@ fn lex(
             });
             continue;
         }
-        if ch.is_alphabetic() || ch == '_' {
+        if ch.is_alphabetic() || matches!(ch, '_' | '¤') {
             let mut text = String::new();
             while pos < bytes.len() {
                 let current = input[pos..].chars().next().unwrap_or('\0');
-                if current.is_alphanumeric() || matches!(current, '_' | '\'' | '′') {
+                if current.is_alphanumeric()
+                    || matches!(current, '_' | '\'' | '′' | '¤')
+                    || (current == '∞' && text.ends_with('_'))
+                {
                     text.push(current);
                     pos += current.len_utf8();
                 } else {

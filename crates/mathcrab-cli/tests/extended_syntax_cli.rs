@@ -233,3 +233,127 @@ fn symbolic_definitions_chains_and_prime_derivatives() {
         assert!(text.contains(&line_output(input, display)), "{text}");
     }
 }
+
+#[test]
+fn inches_and_compound_lengths_evaluate() {
+    for (input, display) in [
+        ("1 in", "1 in"),
+        ("12 in + 1 ft", "24 in"),
+        ("1 ft + 12 in", "2 ft"),
+        ("12 in + 1 ft == 2 ft", "true"),
+    ] {
+        let out = mathcrab(&["-e", input]);
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        assert_eq!(stdout(&out), line_output(input, display));
+    }
+
+    let scratch = Scratch::new();
+    let path = scratch.write(
+        "inches.txt",
+        "f(n) := { s <- 0 ft; for i in 1..n { s <- s + i in }; s }\nf(3)\n",
+    );
+    let out = mathcrab(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(stdout(&out).contains(&line_output("f(3)", "0.5 ft")));
+}
+
+#[test]
+fn every_unit_and_constant_of_issue_212_evaluates() {
+    let units = [
+        "DMS",
+        "barn",
+        "katal",
+        "BTU15",
+        "cal15",
+        "cal20",
+        "CBTU",
+        "dcal",
+        "Btu",
+        "IBTU",
+        "mBTU",
+        "mcal",
+        "tBTU",
+        "tcal",
+        "gpm",
+        "cfm",
+        "mgd",
+        "dyne",
+        "kgf",
+        "tonnef",
+        "kip",
+        "ozf",
+        "tonf",
+        "pcf",
+        "pci",
+        "klf",
+        "kpi",
+        "plf",
+        "Hza",
+        "Angstrom",
+        "a₀",
+        "cubit",
+        "FIF",
+        "furlong",
+        "in",
+        "Smoot",
+        "Oe",
+        "G",
+        "gm",
+        "¤",
+        "μ₀",
+        "ε₀",
+        "bhp",
+        "ehp",
+        "mhp",
+        "hpUK",
+        "hhp",
+        "in_Hg",
+        "ksf",
+        "fortnight",
+        "hhmmss",
+        "ft·kip",
+        "in·kip",
+        "in·lbf",
+        "in·ozf",
+        "c",
+        "poise",
+        "stokes",
+    ];
+    let constants = [
+        "ℏ", "e.c", "μ.0", "ε.0", "m.u", "N.A", "σ", "R.∞", "Φ.0", "e_c", "μ_0", "ε_0", "m_u",
+        "N_A", "R_∞", "Φ_0",
+    ];
+    let mut worksheet = String::new();
+    for unit in units {
+        worksheet.push_str(&format!("2 {unit}\n"));
+    }
+    for constant in constants {
+        worksheet.push_str(&format!("{constant}\n"));
+    }
+    let scratch = Scratch::new();
+    let path = scratch.write("names.txt", &worksheet);
+    let out = mathcrab(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(text.lines().count(), units.len() + constants.len());
+    assert!(text.contains(&line_output("2 kip", "2 kip")), "{text}");
+    assert!(
+        text.contains(&line_output("N.A", "6.02214076e23 mol^-1")),
+        "{text}"
+    );
+}
+
+#[test]
+fn currency_and_subscripted_names_stay_symbols_in_symbolic_results() {
+    for (input, display) in [("x*¤ -> simplify", "x*¤"), ("R.∞*x -> simplify", "R_∞*x")] {
+        let out = mathcrab(&["-e", input]);
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let text = stdout(&out);
+        let shown = text.rsplit('→').next().unwrap().trim();
+        let mut factors: Vec<_> = shown.split('*').collect();
+        let mut expected: Vec<_> = display.split('*').collect();
+        factors.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(factors, expected, "{text}");
+    }
+}

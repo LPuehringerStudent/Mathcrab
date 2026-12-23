@@ -3779,17 +3779,9 @@ fn unit_power_expr(symbol: &str, numerator: i64, denominator: i64) -> Result<Exp
     })
 }
 
-/// Resolve Mathcad's unit canonical names to Mathcrab unit symbols.
-fn canonical_unit_symbol(canonical: &str) -> Option<String> {
-    let name = canonical.trim();
-    if name.is_empty() {
-        return None;
-    }
-    if lookup_unit_info(name).is_some() {
-        return Some(name.to_string());
-    }
-    let lower = name.to_ascii_lowercase();
-    let direct = match lower.as_str() {
+/// Symbol of a unit written out as a lowercase word (`newton`, `poise`).
+fn spelled_out_unit_symbol(lower: &str) -> Option<&'static str> {
+    match lower {
         "meter" | "metre" => Some("m"),
         "kilogram" => Some("kg"),
         "gram" => Some("g"),
@@ -3816,6 +3808,14 @@ fn canonical_unit_symbol(canonical: &str) -> Option<String> {
         "becquerel" => Some("Bq"),
         "gray" => Some("Gy"),
         "sievert" => Some("Sv"),
+        "angstrom" => Some("Angstrom"),
+        "gauss" => Some("G"),
+        "oersted" => Some("Oe"),
+        "smoot" => Some("Smoot"),
+        "kilogram_force" => Some("kgf"),
+        "ounce_force" => Some("ozf"),
+        "tonne_force" => Some("tonnef"),
+        "inches_mercury" => Some("in_Hg"),
         "katal" => Some("kat"),
         "liter" | "litre" => Some("L"),
         "bar" => Some("bar"),
@@ -3855,8 +3855,20 @@ fn canonical_unit_symbol(canonical: &str) -> Option<String> {
         "delta_celsius" | "deltacelsius" | "celsius_delta" => Some("Δ°C"),
         "delta_fahrenheit" | "deltafahrenheit" | "fahrenheit_delta" => Some("Δ°F"),
         _ => None,
-    };
-    if let Some(symbol) = direct {
+    }
+}
+
+/// Resolve Mathcad's unit canonical names to Mathcrab unit symbols.
+fn canonical_unit_symbol(canonical: &str) -> Option<String> {
+    let name = canonical.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if lookup_unit_info(name).is_some() {
+        return Some(name.to_string());
+    }
+    let lower = name.to_ascii_lowercase();
+    if let Some(symbol) = spelled_out_unit_symbol(&lower) {
         return Some(symbol.to_string());
     }
     const PREFIX_NAMES: &[(&str, &str)] = &[
@@ -3889,7 +3901,9 @@ fn canonical_unit_symbol(canonical: &str) -> Option<String> {
         if rest.is_empty() {
             continue;
         }
-        let Some(base_symbol) = canonical_unit_symbol(rest) else {
+        // Prefer the prefixable symbol: `centipoise` is `cP`, not `cpoise`.
+        let base_symbol = spelled_out_unit_symbol(rest).map(str::to_string);
+        let Some(base_symbol) = base_symbol.or_else(|| canonical_unit_symbol(rest)) else {
             continue;
         };
         let Some(base_info) = lookup_unit_info(&base_symbol) else {
@@ -4042,6 +4056,9 @@ const UNIT_PRODUCT_CHARS: [char; 4] = ['·', '⋅', '*', '×'];
 fn definition_name(raw: &str) -> String {
     if mathcrab_core::is_valid_identifier(raw) {
         return raw.to_string();
+    }
+    if let Some(name) = mathcrab_core::dotted_constant_name(raw) {
+        return name.to_string();
     }
     let mut name = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -7584,4 +7601,29 @@ fn parse_plot_legend(kind_node: Node<'_, '_>) -> LegendSpec {
         };
     }
     legend
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_names_of_issue_212_resolve_without_changing_prefixed_names() {
+        for (canonical, symbol) in [
+            ("poise", "poise"),
+            ("centipoise", "cP"),
+            ("centistokes", "cSt"),
+            ("millikatal", "mkat"),
+            ("gauss", "G"),
+            ("oersted", "Oe"),
+            ("inches_mercury", "in_Hg"),
+            ("kilogram_force", "kgf"),
+            ("inch", "in"),
+        ] {
+            assert_eq!(canonical_unit_symbol(canonical).as_deref(), Some(symbol));
+        }
+        assert_eq!(definition_name("N.A"), "N_A");
+        assert_eq!(definition_name("R.∞"), "R_∞");
+        assert_eq!(definition_name("R.x"), "R_x");
+    }
 }

@@ -64,7 +64,7 @@
   returns that function value.
 - Name lookup order for identifiers: current call frame params → captured
   closure → global vars/functions → builtin constants (`pi`/`π`, `e`, `i`/`j`)
-  → linear units. Standalone affine unit symbols (`°C`, `degF`, etc.) return
+  → physical constants (`N_A`, `ℏ`, …) → linear units. Standalone affine unit symbols (`°C`, `degF`, etc.) return
   `InvalidArgument("affine unit requires a temperature value")`.
 - Variables and functions share one namespace; a variable binding shadows a
   function for later calls. Redefinition replaces the binding for later

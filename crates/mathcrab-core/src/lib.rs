@@ -26,8 +26,9 @@ pub use error::{EvalError, ValueError};
 pub use eval::Environment;
 pub use linalg::MAX_MATRIX_LEN;
 pub use mathcrab_units::{
-    Dimension, Quantity, UnitError, UnitInfo, UnitScale, canonical_si_unit_for_dimension, convert,
-    lookup_unit, lookup_unit_info,
+    Dimension, PhysicalConstant, Quantity, UnitError, UnitInfo, UnitScale,
+    canonical_si_unit_for_dimension, convert, dotted_constant_name, lookup_constant, lookup_unit,
+    lookup_unit_info, physical_constants,
 };
 pub use program::{ConditionalBranch, ConditionalBranchKind, MAX_PROGRAM_STEPS, ProgramStep};
 pub use solvers::{

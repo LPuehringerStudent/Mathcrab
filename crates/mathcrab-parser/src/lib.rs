@@ -427,7 +427,9 @@ impl<'a> Parser<'a> {
     fn is_implicit_mul_start(&self) -> bool {
         match self.peek() {
             Some(Tok::Num(_) | Tok::Op('(')) => true,
-            Some(Tok::Ident(name)) => !matches!(*name, "in" | "xor"),
+            // `in` is the inch here: the `in` of `for i in …` and `sum(…, i in …)`
+            // is consumed right after its variable, never after an operand.
+            Some(Tok::Ident(name)) => *name != "xor",
             _ => false,
         }
     }

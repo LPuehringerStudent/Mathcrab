@@ -19,7 +19,7 @@ use mathcrab_io::{
     Matrix as IoMatrix,
 };
 use mathcrab_units::{
-    Dimension, Quantity, UnitError, UnitScale, lookup_unit_info, lookup_unit_scale,
+    Dimension, Quantity, UnitError, UnitScale, lookup_constant, lookup_unit_info, lookup_unit_scale,
 };
 
 use crate::ast::{
@@ -4373,6 +4373,13 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
         "ℂ" => return Ok(Value::String("the complex numbers".into())),
         _ => {}
     }
+    if let Some(constant) = lookup_constant(name) {
+        return Ok(Value::linear_quantity(
+            Number::real(constant.value)?,
+            constant.dim,
+            None,
+        ));
+    }
     if let Some((scale, dim)) = lookup_unit_scale(name) {
         if scale.is_affine() {
             return Err(ValueError::InvalidArgument(
@@ -4398,6 +4405,7 @@ fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {
             Some(ValueKind::Number)
         }
         "ℤ" | "ℝ" | "ℚ" | "ℂ" => Some(ValueKind::String),
+        _ if lookup_constant(name).is_some() => Some(ValueKind::Quantity),
         _ => lookup_unit_scale(name).map(|(_, dim)| {
             if dim.is_dimensionless() {
                 ValueKind::Number
