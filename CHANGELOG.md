@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- In the math editor, `)` places the caret right after the group instead of
+  selecting it, and text typed right after a fraction, power, group or call
+  multiplies it: `(1/2)x` gives `(1/2) * x`.
+- Backspace or Delete in an empty slot of an integral, sum, product or limit
+  whose other bounds are filled now selects the template first; a second press
+  deletes it. Filled bounds are no longer dropped silently.
+
+### Fixed
+- Delete at the end of a name or number removes the next character of the
+  expression, and no longer eats into the other side of `:=`, `≡`, `=`, `→` or
+  `←` or into the next program line (#165).
+- Up and Down move between the parts of a fraction, power, broken equation or
+  program and keep the caret column (#166).
+- Arrow keys stay in the math field being edited, also for math inside text
+  regions (#168).
+- The Right arrow leaves fractions, powers, groups and calls without selecting
+  them. Space, Tab, Up, Down, `)`, Backspace and typed operators all work from
+  that position (#170).
+- Backspace and Delete remove every template from any of its empty slots:
+  derivatives, matrices, comparisons, ranges, postfix and infix operators,
+  symbolic keywords, program statements and both sides of definitions.
+  Backspace right after an operator removes it and joins the operands, so
+  `a + |b` becomes `ab` (#174).
+- Deleting an empty `else`, `else if` or `on error` body keeps the filled
+  bodies next to it.
+
 ## [0.1.0-alpha] - 2026-12-23
 
 First alpha release (`0.1.0-alpha`) of Mathcrab (`mathcrab-app` desktop

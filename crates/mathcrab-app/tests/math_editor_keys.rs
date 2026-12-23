@@ -333,3 +333,29 @@ fn math_region_arrow_up_down_does_not_alter_other_region_or_focus() {
     assert_eq!(editing_ids, vec![first]);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn space_and_backspace_after_a_fraction_delete_the_selected_fraction() {
+    let dir = temp_dir("space-fraction");
+    let (worksheet, first, second) = two_regions_worksheet(parse("y := 3 + 1/2"));
+    let mut harness = build_harness(app_for_worksheet(&dir, &worksheet));
+    enter_edit(&mut harness, first);
+
+    for key in [
+        egui::Key::ArrowRight,
+        egui::Key::Space,
+        egui::Key::Backspace,
+    ] {
+        harness.key_press(key);
+        harness.run();
+    }
+    assert_eq!(harness.state().editor().active_source(), Some("y := 3 + ▯"));
+    // The empty operand goes next, then the caret deletes the `3`.
+    for expected in ["y := 3", "y := ▯", "y"] {
+        harness.key_press(egui::Key::Backspace);
+        harness.run();
+        assert_eq!(harness.state().editor().active_source(), Some(expected));
+    }
+    assert_focus_stays(&harness, first, second);
+    let _ = fs::remove_dir_all(dir);
+}
