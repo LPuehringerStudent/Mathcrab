@@ -7,12 +7,30 @@ use crate::value::Value;
 /// Names of up to seven bytes fit into the key of a slot, so finding one takes
 /// a multiplication and usually a single comparison, without touching the
 /// stored string. Iteration follows the order of first definition.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(super) struct Variables {
     entries: Vec<(String, Value)>,
     /// Open-addressing index into `entries`; empty or a power of two long, and
     /// at most half full.
     slots: Vec<Slot>,
+}
+
+/// Entries a clone can take before it has to reallocate. Solvers clone the
+/// worksheet once per evaluation to bind their unknowns.
+const CLONE_HEADROOM: usize = 4;
+
+/// Smallest index, so that small worksheets are not indexed again and again.
+const MIN_SLOTS: usize = 16;
+
+impl Clone for Variables {
+    fn clone(&self) -> Self {
+        let mut entries = Vec::with_capacity(self.entries.len() + CLONE_HEADROOM);
+        entries.extend(self.entries.iter().cloned());
+        Self {
+            entries,
+            slots: self.slots.clone(),
+        }
+    }
 }
 
 /// Key and position of an entry; key zero marks a free slot.
@@ -124,7 +142,7 @@ impl Variables {
         }
         self.entries.push((name, value));
         if self.entries.len() * 2 > self.slots.len() {
-            let capacity = (self.entries.len() * 4).next_power_of_two();
+            let capacity = (self.entries.len() * 4).next_power_of_two().max(MIN_SLOTS);
             self.slots.clear();
             self.slots.resize(capacity, Slot::default());
             for index in 0..self.entries.len() {
