@@ -6,7 +6,7 @@
 //!             | ident "≡" expr
 //!             | ident "(" [param ("," param)*] ")" ":=" expr
 //!             | expr ["="]
-//!             | expr ("->" | "→") keyword_stack
+//!             | statement ("->" | "→") [keyword_stack] ["=" [unit-expr]]
 //! expr       := logical_or
 //! logical_or := logical_xor ("||" logical_xor)*
 //! logical_xor := logical_and (("⊕" | "xor") logical_and)*
@@ -62,7 +62,8 @@ use std::vec::IntoIter;
 use mathcrab_core::program::{ConditionalBranch, ProgramStep};
 use mathcrab_core::{
     BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
-    Statement, SymbolicKeyword, is_affine_unit, is_reserved_name, is_valid_identifier,
+    NumericEval, Statement, SymbolicKeyword, SymbolicSpec, is_affine_unit, is_reserved_name,
+    is_valid_identifier,
 };
 
 use lexer::{Tok, lex, string_text};
@@ -1120,7 +1121,8 @@ impl<'a> Parser<'a> {
 
     fn parse_symbolic_arg(&mut self) -> Result<Expr, ParseError> {
         let lhs = self.expr()?;
-        if self.eat_op('=') {
+        // A `=` ending the line evaluates the result numerically.
+        if self.peek_at(1).is_some() && self.eat_op('=') {
             let rhs = self.expr()?;
             return Ok(Expr::Compare {
                 op: CompareOp::Eq,
@@ -1591,71 +1593,70 @@ fn parse_tokens(src: &str) -> Result<Statement, ParseError> {
         let mut p = Parser::new(toks, end);
         p.i = after_define;
         let body = p.expr()?;
-        if p.i != p.toks.len() {
-            return p.err("unexpected input after expression");
-        }
-        return Ok(Statement::DefineFunction { name, params, body });
+        return p.finish_statement(Statement::DefineFunction { name, params, body });
     }
     let mut p = Parser::new(toks, end);
 
-    if let (Some(Tok::Ident(name)), Some(Tok::Define)) =
+    if let (Some(Tok::Ident(name)), Some(define @ (Tok::Define | Tok::GlobalDefine))) =
         (p.toks.first().map(|t| &t.1), p.toks.get(1).map(|t| &t.1))
     {
         let name = (*name).to_string();
+        let global = *define == Tok::GlobalDefine;
         p.i = 2;
         let expr = p.expr()?;
-        if p.i != p.toks.len() {
-            return p.err("unexpected input after expression");
-        }
-        return Ok(Statement::Define { name, expr });
-    }
-    if let (Some(Tok::Ident(name)), Some(Tok::GlobalDefine)) =
-        (p.toks.first().map(|t| &t.1), p.toks.get(1).map(|t| &t.1))
-    {
-        let name = (*name).to_string();
-        p.i = 2;
-        let expr = p.expr()?;
-        if p.i != p.toks.len() {
-            return p.err("unexpected input after expression");
-        }
-        return Ok(Statement::GlobalDefine { name, expr });
+        return p.finish_statement(if global {
+            Statement::GlobalDefine { name, expr }
+        } else {
+            Statement::Define { name, expr }
+        });
     }
 
     let expr = p.expr()?;
-    if p.eat_tok(&Tok::SymbolicArrow) {
-        let (mut keywords, hide_lhs, hide_keywords) = p.parse_symbolic_tail()?;
+    if p.peek() != Some(&Tok::SymbolicArrow) {
         p.eat_op('=');
-        if p.i != p.toks.len() {
-            return p.err("unexpected input after expression");
-        }
-        if keywords.is_empty()
-            && let Expr::Call { name, args } = &expr
-            && is_symbolic_function_keyword(name)
-            && let Some((first, rest)) = args.split_first()
-        {
-            keywords.push(SymbolicKeyword {
-                name: name.clone(),
-                arguments: rest.to_vec(),
-            });
-            return Ok(Statement::SymbolicEval {
-                expr: first.clone(),
+    }
+    p.finish_statement(Statement::Evaluate(expr))
+}
+
+impl Parser<'_> {
+    /// Parse the optional `→ keywords [= [unit]]` behind a statement.
+    fn finish_statement(&mut self, mut base: Statement) -> Result<Statement, ParseError> {
+        let mut chain = None;
+        if self.eat_tok(&Tok::SymbolicArrow) {
+            let (mut keywords, hide_lhs, hide_keywords) = self.parse_symbolic_tail()?;
+            // `expand(x) →` names its keyword in function form.
+            if keywords.is_empty()
+                && let Expr::Call { name, args } = base.expr()
+                && is_symbolic_function_keyword(name)
+                && let Some((first, rest)) = args.split_first()
+            {
+                keywords.push(SymbolicKeyword {
+                    name: name.clone(),
+                    arguments: rest.to_vec(),
+                });
+                base = base.base_with_expr(first.clone());
+            }
+            let numeric = if self.eat_op('=') {
+                let unit = self.peek().is_some().then(|| self.expr()).transpose()?;
+                Some(NumericEval { unit })
+            } else {
+                None
+            };
+            let symbolic = SymbolicSpec {
                 keywords,
                 hide_lhs,
                 hide_keywords,
-            });
+            };
+            chain = Some((symbolic, numeric));
         }
-        return Ok(Statement::SymbolicEval {
-            expr,
-            keywords,
-            hide_lhs,
-            hide_keywords,
-        });
+        if self.i != self.toks.len() {
+            return self.err("unexpected input after expression");
+        }
+        Ok(match chain {
+            Some((symbolic, numeric)) => base.with_symbolic(symbolic, numeric),
+            None => base,
+        })
     }
-    p.eat_op('=');
-    if p.i != p.toks.len() {
-        return p.err("unexpected input after expression");
-    }
-    Ok(Statement::Evaluate(expr))
 }
 
 #[cfg(test)]

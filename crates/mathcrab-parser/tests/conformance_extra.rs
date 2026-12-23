@@ -1633,6 +1633,7 @@ fn format_statement(statement: &Statement) -> String {
             format!("{name}({}) := {}", params.join(", "), format_expr(body))
         }
         Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", format_expr(expr)),
+        Statement::SymbolicChain { .. } => format!("{statement:?}"),
         Statement::SymbolicEval {
             expr,
             keywords,

@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mathcrab_core::{Expr, Statement, function_doc, lookup_unit_info};
+use mathcrab_core::{Expr, Statement, function_doc, lookup_unit_info, prime_derivative_bases};
 
 /// Stable identifier for a worksheet region.
 pub type RegionId = u64;
@@ -111,6 +111,7 @@ pub type DependencyGraph = DependencyIndex;
 /// from local or recursive use.
 pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> StatementSymbols {
     let _ = region;
+    let statement = statement.base();
     let mut symbols = StatementSymbols::default();
     let body = match statement {
         Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
@@ -143,7 +144,7 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
             }
             Some(expr)
         }
-        Statement::SymbolicEval { expr, .. } | Statement::Evaluate(expr) => Some(expr),
+        other => Some(other.expr()),
     };
 
     if let Some(expr) = body {
@@ -154,10 +155,7 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
     let defines_function = matches!(statement, Statement::DefineFunction { .. });
     let own_name = match statement {
         Statement::DefineFunction { name, .. } => Some(name.as_str()),
-        Statement::Define { .. }
-        | Statement::GlobalDefine { .. }
-        | Statement::Evaluate(_)
-        | Statement::SymbolicEval { .. } => None,
+        _ => None,
     };
     let params: BTreeSet<&str> = symbols.params.iter().map(String::as_str).collect();
 
@@ -422,7 +420,10 @@ fn is_resolved_builtin(reference: &SymbolRef) -> bool {
     match reference.kind {
         SymbolKind::Variable => is_builtin_constant_or_unit(&reference.name),
         SymbolKind::Function => {
-            is_builtin_function(&reference.name) || is_builtin_constant_or_unit(&reference.name)
+            is_builtin_function(&reference.name)
+                || is_builtin_constant_or_unit(&reference.name)
+                || prime_derivative_bases(&reference.name)
+                    .any(|(base, _)| is_builtin_function(base))
         }
     }
 }
@@ -446,13 +447,7 @@ pub fn extract_plot_symbols(region: RegionId, expressions: &[String]) -> Stateme
         let Ok(statement) = mathcrab_parser::parse_statement(source) else {
             continue;
         };
-        let expr = match &statement {
-            Statement::Evaluate(expr) | Statement::SymbolicEval { expr, .. } => expr,
-            Statement::Define { expr, .. }
-            | Statement::GlobalDefine { expr, .. }
-            | Statement::DefineFunction { body: expr, .. } => expr,
-        };
-        let collected = collect_references(expr, &mut truncated);
+        let collected = collect_references(statement.expr(), &mut truncated);
         for reference in collected {
             if matches!(reference.name.as_str(), "x" | "t" | "theta" | "θ") {
                 continue;
@@ -540,7 +535,11 @@ impl DependencyIndex {
             let mut unresolved_for_region: BTreeSet<SymbolRef> = BTreeSet::new();
 
             for reference in &symbols.free_references {
-                if let Some(defining_region) = current.get(&reference.name).copied() {
+                // An undefined `f′` is the derivative of `f`.
+                let defining_region = current.get(&reference.name).or_else(|| {
+                    prime_derivative_bases(&reference.name).find_map(|(base, _)| current.get(base))
+                });
+                if let Some(defining_region) = defining_region.copied() {
                     resolved_for_region.insert(reference.name.clone(), defining_region);
                     if defining_region != *region_id {
                         index

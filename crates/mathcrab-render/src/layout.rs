@@ -390,6 +390,49 @@ pub fn layout_statement_with_options(
             options,
             0,
         ),
+        Statement::SymbolicChain {
+            base,
+            symbolic,
+            numeric,
+        } => {
+            let arrow = layout_symbolic_box(
+                base.expr(),
+                &symbolic.keywords,
+                None,
+                symbolic.hide_lhs,
+                symbolic.hide_keywords,
+                &style,
+                shaper,
+                options,
+                0,
+            );
+            // The arrow and its expression take the place of the plain
+            // expression at the end of the definition.
+            let mut items = match layout_statement_with_options(base, &style, shaper, options) {
+                LayoutBox::Row(row) if base.defined_name().is_some() => row.children,
+                _ => vec![arrow.clone()],
+            };
+            if let Some(last) = items.last_mut() {
+                *last = arrow;
+            }
+            if let Some(numeric) = numeric {
+                items.push(text_box(
+                    "=",
+                    style.font_size,
+                    TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+                    shaper,
+                    None,
+                ));
+                if let Some(unit) = &numeric.unit {
+                    items.push(layout_expr(unit, &style, shaper, &options, 0));
+                }
+            }
+            if items.len() == 1 {
+                items.remove(0)
+            } else {
+                row_box(items, op_gap)
+            }
+        }
         Statement::Evaluate(expr) => layout_expr(expr, &style, shaper, &options, 0),
     }
 }

@@ -185,7 +185,8 @@ pub fn parse_expression(source: &str) -> Result<Expr, PlotError> {
         Statement::Define { .. }
         | Statement::GlobalDefine { .. }
         | Statement::DefineFunction { .. }
-        | Statement::SymbolicEval { .. } => Err(PlotError::Parse {
+        | Statement::SymbolicEval { .. }
+        | Statement::SymbolicChain { .. } => Err(PlotError::Parse {
             expression: source.to_string(),
             message: "expected an expression, found a definition".to_string(),
         }),

@@ -14,8 +14,8 @@
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, ProgramStep, Statement, SymbolicKeyword,
-    is_reserved_name, is_valid_identifier,
+    IterationBounds, LimitDirection, LogicalOp, NumericEval, PRIME_OPERATOR, ProgramStep,
+    Statement, SymbolicKeyword, SymbolicSpec, is_reserved_name, is_valid_identifier,
 };
 use mathcrab_render::{
     Accent, AccentKind, Baseline, BigOperatorBox, DerivativeBox, Height, IntegralBox, LayoutBox,
@@ -1739,13 +1739,112 @@ fn normalize_placeholder_stmt(stmt: &mut MathEditStmt) {
         }
         MathEditStmt::SymbolicEval { expr, keywords, .. } => {
             normalize_placeholder_node(expr);
-            for keyword in keywords {
-                normalize_placeholder_node(&mut keyword.name);
-                for arg in &mut keyword.args {
-                    normalize_placeholder_node(arg);
-                }
+            normalize_placeholder_keywords(keywords);
+        }
+        MathEditStmt::SymbolicChain {
+            base,
+            keywords,
+            unit_slot,
+            ..
+        } => {
+            normalize_placeholder_stmt(base);
+            normalize_placeholder_keywords(keywords);
+            if let Some(unit) = unit_slot {
+                normalize_placeholder_node(unit);
             }
         }
+    }
+}
+
+fn normalize_placeholder_keywords(keywords: &mut [SymbolicKeywordEdit]) {
+    for keyword in keywords {
+        normalize_placeholder_node(&mut keyword.name);
+        for arg in &mut keyword.args {
+            normalize_placeholder_node(arg);
+        }
+    }
+}
+
+/// Editable keyword stack of a symbolic evaluation.
+fn keywords_from_core(keywords: &[SymbolicKeyword]) -> Vec<SymbolicKeywordEdit> {
+    keywords
+        .iter()
+        .map(|keyword| SymbolicKeywordEdit {
+            name: MathEditNode::Token(keyword.name.clone()),
+            args: keyword
+                .arguments
+                .iter()
+                .map(MathEditNode::from_expr)
+                .collect(),
+        })
+        .collect()
+}
+
+/// Keyword stack without its empty slots, or `None` with an unfilled argument.
+fn keywords_to_core(keywords: &[SymbolicKeywordEdit]) -> Option<Vec<SymbolicKeyword>> {
+    let mut out = Vec::with_capacity(keywords.len());
+    for keyword in keywords {
+        let MathEditNode::Token(name) = &keyword.name else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let arguments = keyword
+            .args
+            .iter()
+            .map(MathEditNode::to_expr)
+            .collect::<Option<Vec<_>>>()?;
+        out.push(SymbolicKeyword {
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    Some(out)
+}
+
+/// Canonical source of the arrow, its keywords and display flags.
+fn symbolic_tail_source(
+    keywords: &[SymbolicKeywordEdit],
+    hide_lhs: bool,
+    hide_keywords: bool,
+) -> String {
+    let mut out = String::from(" →");
+    let mut first = true;
+    for keyword in keywords {
+        let name = keyword.name.to_canonical_source();
+        if name == PLACEHOLDER_GLYPH || name.trim().is_empty() {
+            continue;
+        }
+        out.push_str(if first { " " } else { " → " });
+        first = false;
+        out.push_str(&name);
+        if !keyword.args.is_empty() {
+            let args: Vec<String> = keyword
+                .args
+                .iter()
+                .map(MathEditNode::to_canonical_source)
+                .collect();
+            out.push_str(&format!("({})", args.join(", ")));
+        }
+    }
+    if hide_lhs {
+        out.push_str(" hide_lhs");
+    }
+    if hide_keywords {
+        out.push_str(" hide_keywords");
+    }
+    out
+}
+
+/// Canonical source of `=` and its unit slot.
+fn numeric_tail_source(unit: Option<&MathEditNode>) -> String {
+    match unit {
+        Some(unit) if !matches!(unit, MathEditNode::Placeholder) => {
+            format!(" = {}", unit.to_canonical_source())
+        }
+        _ => " =".to_string(),
     }
 }
 
@@ -2483,6 +2582,151 @@ pub enum MathEditStmt {
         /// Hide the keyword stack (`hide-keywords`).
         hide_keywords: bool,
     },
+    /// A symbolic evaluation of a definition (`lhs := rhs → keyword ...`), or
+    /// any symbolic evaluation with a numeric one behind it (`… = [unit]`).
+    SymbolicChain {
+        /// Statement left of the arrow: [`Bare`](Self::Bare),
+        /// [`Define`](Self::Define) or [`GlobalDefine`](Self::GlobalDefine).
+        /// Its slots keep the paths they have without the arrow.
+        base: Box<MathEditStmt>,
+        /// Stacked symbolic keyword commands.
+        keywords: Vec<SymbolicKeywordEdit>,
+        /// Hide the expression left of the arrow (`hide-lhs`).
+        hide_lhs: bool,
+        /// Hide the keyword stack (`hide-keywords`).
+        hide_keywords: bool,
+        /// True with a numeric evaluation `=` behind the symbolic one.
+        numeric: bool,
+        /// Display-unit slot of that `=`.
+        unit_slot: Option<MathEditNode>,
+    },
+}
+
+impl MathEditStmt {
+    /// The statement without a chained symbolic evaluation.
+    pub fn base(&self) -> &MathEditStmt {
+        match self {
+            Self::SymbolicChain { base, .. } => base.base(),
+            other => other,
+        }
+    }
+
+    /// True when the statement carries a symbolic evaluation arrow.
+    pub fn is_symbolic(&self) -> bool {
+        self.symbolic_keywords().is_some()
+    }
+
+    /// True when a numeric result follows the statement (`expr =`).
+    pub fn shows_value(&self) -> bool {
+        matches!(
+            self,
+            Self::Evaluate { .. } | Self::SymbolicChain { numeric: true, .. }
+        )
+    }
+
+    /// Keyword stack of the symbolic evaluation arrow, if there is one.
+    pub fn symbolic_keywords(&self) -> Option<&[SymbolicKeywordEdit]> {
+        match self {
+            Self::SymbolicEval { keywords, .. } | Self::SymbolicChain { keywords, .. } => {
+                Some(keywords)
+            }
+            _ => None,
+        }
+    }
+
+    fn symbolic_keywords_mut(&mut self) -> Option<&mut Vec<SymbolicKeywordEdit>> {
+        match self {
+            Self::SymbolicEval { keywords, .. } | Self::SymbolicChain { keywords, .. } => {
+                Some(keywords)
+            }
+            _ => None,
+        }
+    }
+
+    /// Slot of the expression that is defined or evaluated.
+    fn expression_step(&self) -> PathStep {
+        match self {
+            Self::Bare(_) => PathStep::StmtBare,
+            Self::Define { .. } => PathStep::StmtDefineRhs,
+            Self::GlobalDefine { .. } => PathStep::StmtGlobalRhs,
+            Self::Evaluate { .. } => PathStep::StmtEvalExpr,
+            Self::SymbolicEval { .. } => PathStep::StmtSymbolicExpr,
+            Self::SymbolicChain { base, .. } => base.expression_step(),
+        }
+    }
+
+    /// Node in the statement slot `step`.
+    fn slot(&self, step: &PathStep) -> Option<&MathEditNode> {
+        Some(match (self, step) {
+            (Self::Bare(node), PathStep::StmtBare) => node,
+            (Self::Define { lhs, .. }, PathStep::StmtDefineLhs) => lhs,
+            (Self::Define { rhs, .. }, PathStep::StmtDefineRhs) => rhs,
+            (Self::GlobalDefine { lhs, .. }, PathStep::StmtGlobalLhs) => lhs,
+            (Self::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
+            (Self::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
+            (
+                Self::Evaluate { unit_slot, .. } | Self::SymbolicChain { unit_slot, .. },
+                PathStep::StmtEvalUnit,
+            ) => unit_slot.as_ref()?,
+            (Self::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
+            (_, PathStep::StmtSymbolicKeyword(index)) => {
+                &self.symbolic_keywords()?.get(*index)?.name
+            }
+            (_, PathStep::StmtSymbolicKeywordArg(keyword, arg)) => {
+                self.symbolic_keywords()?.get(*keyword)?.args.get(*arg)?
+            }
+            (Self::SymbolicChain { base, .. }, _) => return base.slot(step),
+            _ => return None,
+        })
+    }
+
+    fn slot_mut(&mut self, step: &PathStep) -> Option<&mut MathEditNode> {
+        Some(match (self, step) {
+            (Self::Bare(node), PathStep::StmtBare) => node,
+            (Self::Define { lhs, .. }, PathStep::StmtDefineLhs) => lhs,
+            (Self::Define { rhs, .. }, PathStep::StmtDefineRhs) => rhs,
+            (Self::GlobalDefine { lhs, .. }, PathStep::StmtGlobalLhs) => lhs,
+            (Self::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
+            (Self::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
+            (
+                Self::Evaluate { unit_slot, .. } | Self::SymbolicChain { unit_slot, .. },
+                PathStep::StmtEvalUnit,
+            ) => unit_slot.as_mut()?,
+            (Self::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
+            (stmt, PathStep::StmtSymbolicKeyword(index)) => {
+                &mut stmt.symbolic_keywords_mut()?.get_mut(*index)?.name
+            }
+            (stmt, PathStep::StmtSymbolicKeywordArg(keyword, arg)) => stmt
+                .symbolic_keywords_mut()?
+                .get_mut(*keyword)?
+                .args
+                .get_mut(*arg)?,
+            (Self::SymbolicChain { base, .. }, _) => return base.slot_mut(step),
+            _ => return None,
+        })
+    }
+
+    /// Statement slots in reading order.
+    fn slot_steps(&self) -> Vec<PathStep> {
+        let mut steps = match self {
+            Self::Bare(_) => vec![PathStep::StmtBare],
+            Self::Define { .. } => vec![PathStep::StmtDefineLhs, PathStep::StmtDefineRhs],
+            Self::GlobalDefine { .. } => vec![PathStep::StmtGlobalLhs, PathStep::StmtGlobalRhs],
+            Self::Evaluate { .. } => vec![PathStep::StmtEvalExpr],
+            Self::SymbolicEval { .. } => vec![PathStep::StmtSymbolicExpr],
+            Self::SymbolicChain { base, .. } => base.slot_steps(),
+        };
+        for (index, keyword) in self.symbolic_keywords().into_iter().flatten().enumerate() {
+            steps.push(PathStep::StmtSymbolicKeyword(index));
+            for arg in 0..keyword.args.len() {
+                steps.push(PathStep::StmtSymbolicKeywordArg(index, arg));
+            }
+        }
+        if self.slot(&PathStep::StmtEvalUnit).is_some() {
+            steps.push(PathStep::StmtEvalUnit);
+        }
+        steps
+    }
 }
 
 /// One navigation step along a [`NodePath`].
@@ -2796,7 +3040,11 @@ pub enum MathEditAction {
     /// Leave the current loop/if/try body and add a new outer program line
     /// after the enclosing control-flow block (`Shift+Enter`).
     ProgramExitBody,
-    /// Convert the current expression into a symbolic evaluation (`→`).
+    /// Append the prime operator to the function name at the cursor
+    /// (`Ctrl+'`), `f′(x)`. Repeating it raises the derivative order.
+    InsertPrime,
+    /// Append a symbolic evaluation (`→`) to the statement, wherever the cursor
+    /// is, or move to the keyword stack of the one already there.
     InsertSymbolicEval,
     /// Append a symbolic keyword or modifier to the `→` stack.
     AddSymbolicKeyword(&'static str),
@@ -3042,19 +3290,27 @@ impl StructEditor {
                 hide_keywords,
             } => MathEditStmt::SymbolicEval {
                 expr: MathEditNode::from_expr(expr),
-                keywords: keywords
-                    .iter()
-                    .map(|keyword| SymbolicKeywordEdit {
-                        name: MathEditNode::Token(keyword.name.clone()),
-                        args: keyword
-                            .arguments
-                            .iter()
-                            .map(MathEditNode::from_expr)
-                            .collect(),
-                    })
-                    .collect(),
+                keywords: keywords_from_core(keywords),
                 hide_lhs: *hide_lhs,
                 hide_keywords: *hide_keywords,
+            },
+            Statement::SymbolicChain {
+                base,
+                symbolic,
+                numeric,
+            } => MathEditStmt::SymbolicChain {
+                base: Box::new(match Self::from_statement(base).stmt {
+                    MathEditStmt::Evaluate { expr, .. } => MathEditStmt::Bare(expr),
+                    definition => definition,
+                }),
+                keywords: keywords_from_core(&symbolic.keywords),
+                hide_lhs: symbolic.hide_lhs,
+                hide_keywords: symbolic.hide_keywords,
+                numeric: numeric.is_some(),
+                unit_slot: numeric
+                    .as_ref()
+                    .and_then(|numeric| numeric.unit.as_ref())
+                    .map(MathEditNode::from_expr),
             },
             Statement::Evaluate(expr) => MathEditStmt::Evaluate {
                 expr: MathEditNode::from_expr(expr),
@@ -3250,25 +3506,25 @@ impl StructEditor {
     /// does not prevent evaluation (just like Mathcad's `F =`), so it is not
     /// counted as an unfinished placeholder here.
     pub fn has_placeholders(&self) -> bool {
-        match &self.stmt {
-            MathEditStmt::Bare(node) => node.has_placeholders(),
-            MathEditStmt::Define { lhs, rhs } | MathEditStmt::GlobalDefine { lhs, rhs } => {
-                lhs.has_placeholders() || rhs.has_placeholders()
-            }
-            MathEditStmt::Evaluate { expr, .. } => expr.has_placeholders(),
-            MathEditStmt::SymbolicEval { expr, keywords, .. } => {
-                expr.has_placeholders()
-                    || keywords
-                        .iter()
-                        .any(|keyword| keyword.args.iter().any(MathEditNode::has_placeholders))
-            }
-        }
+        self.stmt.slot_steps().iter().any(|step| {
+            !matches!(
+                step,
+                PathStep::StmtEvalUnit | PathStep::StmtSymbolicKeyword(_)
+            ) && self
+                .stmt
+                .slot(step)
+                .is_some_and(MathEditNode::has_placeholders)
+        })
     }
 
     /// Return the canonical source of the optional evaluation unit slot when filled.
     pub fn unit_slot_source(&self) -> Option<String> {
         match &self.stmt {
             MathEditStmt::Evaluate {
+                unit_slot: Some(node),
+                ..
+            }
+            | MathEditStmt::SymbolicChain {
                 unit_slot: Some(node),
                 ..
             } if !node.has_placeholders() => Some(node.to_canonical_source()),
@@ -3292,7 +3548,11 @@ impl StructEditor {
     /// Returns `None` cleanly whenever unfinished placeholders or incomplete
     /// tokens exist, so callers never surface noisy syntax errors mid-edit.
     pub fn to_statement(&self) -> Option<Statement> {
-        match &self.stmt {
+        Self::stmt_to_core(&self.stmt)
+    }
+
+    fn stmt_to_core(stmt: &MathEditStmt) -> Option<Statement> {
+        match stmt {
             MathEditStmt::Bare(node) => Some(Statement::Evaluate(node.to_expr()?)),
             MathEditStmt::Evaluate { expr, .. } => Some(Statement::Evaluate(expr.to_expr()?)),
             MathEditStmt::Define { lhs, rhs } => {
@@ -3308,32 +3568,29 @@ impl StructEditor {
                 keywords,
                 hide_lhs,
                 hide_keywords,
+            } => Some(Statement::SymbolicEval {
+                expr: expr.to_expr()?,
+                keywords: keywords_to_core(keywords)?,
+                hide_lhs: *hide_lhs,
+                hide_keywords: *hide_keywords,
+            }),
+            MathEditStmt::SymbolicChain {
+                base,
+                keywords,
+                hide_lhs,
+                hide_keywords,
+                numeric,
+                unit_slot,
             } => {
-                let expr = expr.to_expr()?;
-                let mut out = Vec::with_capacity(keywords.len());
-                for keyword in keywords {
-                    let MathEditNode::Token(name) = &keyword.name else {
-                        continue;
-                    };
-                    let name = name.trim();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let mut arguments = Vec::with_capacity(keyword.args.len());
-                    for arg in &keyword.args {
-                        arguments.push(arg.to_expr()?);
-                    }
-                    out.push(SymbolicKeyword {
-                        name: name.to_string(),
-                        arguments,
-                    });
-                }
-                Some(Statement::SymbolicEval {
-                    expr,
-                    keywords: out,
+                let symbolic = SymbolicSpec {
+                    keywords: keywords_to_core(keywords)?,
                     hide_lhs: *hide_lhs,
                     hide_keywords: *hide_keywords,
-                })
+                };
+                let numeric = numeric.then(|| NumericEval {
+                    unit: unit_slot.as_ref().and_then(MathEditNode::to_expr),
+                });
+                Some(Self::stmt_to_core(base)?.with_symbolic(symbolic, numeric))
             }
         }
     }
@@ -3360,20 +3617,16 @@ impl StructEditor {
     /// Convert the primary expression into a core [`Expr`] suitable for
     /// [`mathcrab_render::layout()`], returning `None` if incomplete.
     pub fn to_render_expr(&self) -> Option<Expr> {
-        match &self.stmt {
-            MathEditStmt::Bare(node) => node.to_expr(),
-            MathEditStmt::Define { rhs, .. } | MathEditStmt::GlobalDefine { rhs, .. } => {
-                rhs.to_expr()
-            }
-            MathEditStmt::Evaluate { expr, .. } | MathEditStmt::SymbolicEval { expr, .. } => {
-                expr.to_expr()
-            }
-        }
+        self.stmt.slot(&self.stmt.expression_step())?.to_expr()
     }
 
     /// Serialize the current editing tree to canonical linear Mathcrab source.
     pub fn to_canonical_source(&self) -> String {
-        match &self.stmt {
+        Self::stmt_source(&self.stmt)
+    }
+
+    fn stmt_source(stmt: &MathEditStmt) -> String {
+        match stmt {
             MathEditStmt::Bare(node) => node.to_canonical_source(),
             MathEditStmt::Define { lhs, rhs } => {
                 format!(
@@ -3389,50 +3642,30 @@ impl StructEditor {
                     rhs.to_canonical_source()
                 )
             }
-            MathEditStmt::Evaluate { expr, unit_slot } => match unit_slot {
-                Some(unit) if !matches!(unit, MathEditNode::Placeholder) => {
-                    format!(
-                        "{} = {}",
-                        expr.to_canonical_source(),
-                        unit.to_canonical_source()
-                    )
-                }
-                _ => format!("{} =", expr.to_canonical_source()),
-            },
+            MathEditStmt::Evaluate { expr, unit_slot } => {
+                expr.to_canonical_source() + &numeric_tail_source(unit_slot.as_ref())
+            }
             MathEditStmt::SymbolicEval {
                 expr,
                 keywords,
                 hide_lhs,
                 hide_keywords,
             } => {
-                let mut out = format!("{} →", expr.to_canonical_source());
-                let mut first = true;
-                for keyword in keywords {
-                    let name = keyword.name.to_canonical_source();
-                    if name == PLACEHOLDER_GLYPH || name.trim().is_empty() {
-                        continue;
-                    }
-                    if first {
-                        out.push(' ');
-                        first = false;
-                    } else {
-                        out.push_str(" → ");
-                    }
-                    out.push_str(&name);
-                    if !keyword.args.is_empty() {
-                        let args: Vec<String> = keyword
-                            .args
-                            .iter()
-                            .map(MathEditNode::to_canonical_source)
-                            .collect();
-                        out.push_str(&format!("({})", args.join(", ")));
-                    }
-                }
-                if *hide_lhs {
-                    out.push_str(" hide_lhs");
-                }
-                if *hide_keywords {
-                    out.push_str(" hide_keywords");
+                expr.to_canonical_source()
+                    + &symbolic_tail_source(keywords, *hide_lhs, *hide_keywords)
+            }
+            MathEditStmt::SymbolicChain {
+                base,
+                keywords,
+                hide_lhs,
+                hide_keywords,
+                numeric,
+                unit_slot,
+            } => {
+                let mut out = Self::stmt_source(base);
+                out.push_str(&symbolic_tail_source(keywords, *hide_lhs, *hide_keywords));
+                if *numeric {
+                    out.push_str(&numeric_tail_source(unit_slot.as_ref()));
                 }
                 out
             }
@@ -3759,6 +3992,7 @@ impl StructEditor {
             MathEditAction::InsertProgramStatement(kind) => self.insert_program_statement(kind),
             MathEditAction::ProgramAddStep => self.program_add_step(),
             MathEditAction::ProgramExitBody => self.program_exit_body(false),
+            MathEditAction::InsertPrime => self.insert_prime(),
             MathEditAction::InsertSymbolicEval => self.insert_symbolic_eval(),
             MathEditAction::AddSymbolicKeyword(name) => self.add_symbolic_keyword(name),
             MathEditAction::RemoveSymbolicKeyword => self.remove_symbolic_keyword(),
@@ -3780,59 +4014,13 @@ impl StructEditor {
     /// Borrow the node at `path`, if valid.
     pub fn node_at(&self, path: &NodePath) -> Option<&MathEditNode> {
         let (first, rest) = path.0.split_first()?;
-        let root = match (&self.stmt, first) {
-            (MathEditStmt::Bare(node), PathStep::StmtBare) => node,
-            (MathEditStmt::Define { lhs, .. }, PathStep::StmtDefineLhs) => lhs,
-            (MathEditStmt::Define { rhs, .. }, PathStep::StmtDefineRhs) => rhs,
-            (MathEditStmt::GlobalDefine { lhs, .. }, PathStep::StmtGlobalLhs) => lhs,
-            (MathEditStmt::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
-            (MathEditStmt::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
-            (
-                MathEditStmt::Evaluate {
-                    unit_slot: Some(unit),
-                    ..
-                },
-                PathStep::StmtEvalUnit,
-            ) => unit,
-            (MathEditStmt::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
-            (MathEditStmt::SymbolicEval { keywords, .. }, PathStep::StmtSymbolicKeyword(index)) => {
-                &keywords.get(*index)?.name
-            }
-            (
-                MathEditStmt::SymbolicEval { keywords, .. },
-                PathStep::StmtSymbolicKeywordArg(keyword, arg),
-            ) => keywords.get(*keyword)?.args.get(*arg)?,
-            _ => return None,
-        };
+        let root = self.stmt.slot(first)?;
         get_node_rel(root, rest)
     }
 
     fn node_at_mut(&mut self, path: &NodePath) -> Option<&mut MathEditNode> {
         let (first, rest) = path.0.split_first()?;
-        let root = match (&mut self.stmt, first) {
-            (MathEditStmt::Bare(node), PathStep::StmtBare) => node,
-            (MathEditStmt::Define { lhs, .. }, PathStep::StmtDefineLhs) => lhs,
-            (MathEditStmt::Define { rhs, .. }, PathStep::StmtDefineRhs) => rhs,
-            (MathEditStmt::GlobalDefine { lhs, .. }, PathStep::StmtGlobalLhs) => lhs,
-            (MathEditStmt::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
-            (MathEditStmt::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
-            (
-                MathEditStmt::Evaluate {
-                    unit_slot: Some(unit),
-                    ..
-                },
-                PathStep::StmtEvalUnit,
-            ) => unit,
-            (MathEditStmt::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
-            (MathEditStmt::SymbolicEval { keywords, .. }, PathStep::StmtSymbolicKeyword(index)) => {
-                &mut keywords.get_mut(*index)?.name
-            }
-            (
-                MathEditStmt::SymbolicEval { keywords, .. },
-                PathStep::StmtSymbolicKeywordArg(keyword, arg),
-            ) => keywords.get_mut(*keyword)?.args.get_mut(*arg)?,
-            _ => return None,
-        };
+        let root = self.stmt.slot_mut(first)?;
         get_node_rel_mut(root, rest)
     }
 
@@ -3941,44 +4129,9 @@ impl StructEditor {
 
     fn leaf_paths(&self) -> Vec<NodePath> {
         let mut out = Vec::new();
-        match &self.stmt {
-            MathEditStmt::Bare(node) => {
-                collect_leaves(node, &NodePath::single(PathStep::StmtBare), &mut out);
-            }
-            MathEditStmt::Define { lhs, rhs } => {
-                collect_leaves(lhs, &NodePath::single(PathStep::StmtDefineLhs), &mut out);
-                collect_leaves(rhs, &NodePath::single(PathStep::StmtDefineRhs), &mut out);
-            }
-            MathEditStmt::GlobalDefine { lhs, rhs } => {
-                collect_leaves(lhs, &NodePath::single(PathStep::StmtGlobalLhs), &mut out);
-                collect_leaves(rhs, &NodePath::single(PathStep::StmtGlobalRhs), &mut out);
-            }
-            MathEditStmt::Evaluate { expr, unit_slot } => {
-                collect_leaves(expr, &NodePath::single(PathStep::StmtEvalExpr), &mut out);
-                if let Some(unit) = unit_slot {
-                    collect_leaves(unit, &NodePath::single(PathStep::StmtEvalUnit), &mut out);
-                }
-            }
-            MathEditStmt::SymbolicEval { expr, keywords, .. } => {
-                collect_leaves(
-                    expr,
-                    &NodePath::single(PathStep::StmtSymbolicExpr),
-                    &mut out,
-                );
-                for (index, keyword) in keywords.iter().enumerate() {
-                    collect_leaves(
-                        &keyword.name,
-                        &NodePath::single(PathStep::StmtSymbolicKeyword(index)),
-                        &mut out,
-                    );
-                    for (arg_index, arg) in keyword.args.iter().enumerate() {
-                        collect_leaves(
-                            arg,
-                            &NodePath::single(PathStep::StmtSymbolicKeywordArg(index, arg_index)),
-                            &mut out,
-                        );
-                    }
-                }
+        for step in self.stmt.slot_steps() {
+            if let Some(node) = self.stmt.slot(&step) {
+                collect_leaves(node, &NodePath::single(step), &mut out);
             }
         }
         out
@@ -4591,7 +4744,26 @@ impl StructEditor {
                 let rhs = rhs.clone();
                 self.push_undo();
                 self.stmt = MathEditStmt::GlobalDefine { lhs, rhs };
+                for path in self
+                    .labels
+                    .iter_mut()
+                    .map(|(path, _)| path)
+                    .chain([&mut self.cursor.path])
+                {
+                    if let Some(first) = path.0.first_mut() {
+                        match first {
+                            PathStep::StmtDefineLhs => *first = PathStep::StmtGlobalLhs,
+                            PathStep::StmtDefineRhs => *first = PathStep::StmtGlobalRhs,
+                            _ => {}
+                        }
+                    }
+                }
                 MathEditOutcome::Changed
+            }
+            MathEditStmt::SymbolicChain { base, .. }
+                if matches!(**base, MathEditStmt::Define { .. }) =>
+            {
+                self.edit_chain_base(Self::insert_global_define)
             }
             _ => MathEditOutcome::NoOp,
         }
@@ -4617,50 +4789,179 @@ impl StructEditor {
         }
     }
 
+    /// Append `→` at the right end of the statement and focus its keyword slot.
+    /// The numeric evaluation of `expr =` stays behind it.
     fn insert_symbolic_eval(&mut self) -> MathEditOutcome {
-        match &self.stmt {
-            MathEditStmt::Bare(node) | MathEditStmt::Evaluate { expr: node, .. } => {
-                let expr = node.clone();
+        let blank = SymbolicKeywordEdit {
+            name: MathEditNode::Placeholder,
+            args: Vec::new(),
+        };
+        if self.stmt.is_symbolic() {
+            if self.stmt.symbolic_keywords().is_some_and(<[_]>::is_empty) {
                 self.push_undo();
-                self.stmt = MathEditStmt::SymbolicEval {
-                    expr,
-                    keywords: vec![SymbolicKeywordEdit {
-                        name: MathEditNode::Placeholder,
-                        args: Vec::new(),
-                    }],
+                if let Some(keywords) = self.stmt.symbolic_keywords_mut() {
+                    keywords.push(blank);
+                }
+            }
+            let last = self
+                .stmt
+                .symbolic_keywords()
+                .map_or(0, |keywords| keywords.len().saturating_sub(1));
+            self.place_caret(
+                &NodePath::single(PathStep::StmtSymbolicKeyword(last)),
+                CaretAt::End,
+            );
+            return MathEditOutcome::Changed;
+        }
+        self.push_undo();
+        let keywords = vec![blank];
+        let stmt = std::mem::replace(
+            &mut self.stmt,
+            MathEditStmt::Bare(MathEditNode::Placeholder),
+        );
+        self.stmt = match stmt {
+            MathEditStmt::Bare(expr) => MathEditStmt::SymbolicEval {
+                expr,
+                keywords,
+                hide_lhs: false,
+                hide_keywords: false,
+            },
+            stmt => {
+                let (base, numeric, unit_slot) = match stmt {
+                    MathEditStmt::Evaluate { expr, unit_slot } => {
+                        (MathEditStmt::Bare(expr), true, unit_slot)
+                    }
+                    definition => (definition, false, None),
+                };
+                MathEditStmt::SymbolicChain {
+                    base: Box::new(base),
+                    keywords,
                     hide_lhs: false,
                     hide_keywords: false,
-                };
-                self.cursor =
-                    EditCursor::new(NodePath::single(PathStep::StmtSymbolicKeyword(0)), 0);
-                MathEditOutcome::Changed
+                    numeric,
+                    unit_slot,
+                }
             }
-            MathEditStmt::SymbolicEval { .. } => {
-                // Move the cursor to the keyword stack if already symbolic.
-                let cursor = match &self.stmt {
-                    MathEditStmt::SymbolicEval { keywords, .. } => {
-                        let index = keywords.len().saturating_sub(1);
-                        NodePath::single(PathStep::StmtSymbolicKeyword(index))
-                    }
-                    _ => unreachable!(),
-                };
-                self.cursor = EditCursor::new(cursor, 0);
-                MathEditOutcome::Changed
-            }
-            MathEditStmt::Define { .. } | MathEditStmt::GlobalDefine { .. } => {
-                MathEditOutcome::NoOp
+        };
+        self.cursor = EditCursor::new(NodePath::single(PathStep::StmtSymbolicKeyword(0)), 0);
+        MathEditOutcome::Changed
+    }
+
+    /// Append `=` behind the symbolic evaluation and focus its unit slot.
+    fn append_numeric_eval(&mut self) -> MathEditOutcome {
+        if self.stmt.slot(&PathStep::StmtEvalUnit).is_none() {
+            self.push_undo();
+            let stmt = std::mem::replace(
+                &mut self.stmt,
+                MathEditStmt::Bare(MathEditNode::Placeholder),
+            );
+            let unit_slot = Some(MathEditNode::Placeholder);
+            self.stmt = match stmt {
+                MathEditStmt::SymbolicEval {
+                    expr,
+                    keywords,
+                    hide_lhs,
+                    hide_keywords,
+                } => MathEditStmt::SymbolicChain {
+                    base: Box::new(MathEditStmt::Bare(expr)),
+                    keywords,
+                    hide_lhs,
+                    hide_keywords,
+                    numeric: true,
+                    unit_slot,
+                },
+                MathEditStmt::SymbolicChain {
+                    base,
+                    keywords,
+                    hide_lhs,
+                    hide_keywords,
+                    ..
+                } => MathEditStmt::SymbolicChain {
+                    base,
+                    keywords,
+                    hide_lhs,
+                    hide_keywords,
+                    numeric: true,
+                    unit_slot,
+                },
+                other => other,
+            };
+        }
+        self.place_caret(&NodePath::single(PathStep::StmtEvalUnit), CaretAt::End);
+        MathEditOutcome::Changed
+    }
+
+    /// Apply `edit` to the statement left of a chained arrow, keeping the arrow
+    /// and everything behind it.
+    fn edit_chain_base(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> MathEditOutcome,
+    ) -> MathEditOutcome {
+        let MathEditStmt::SymbolicChain { base, .. } = &self.stmt else {
+            return edit(self);
+        };
+        let base = (**base).clone();
+        let whole = std::mem::replace(&mut self.stmt, base);
+        let undo_steps = self.undo_stack.len();
+        let outcome = edit(self);
+        // Undo must bring back the arrow too.
+        for snapshot in self.undo_stack.iter_mut().skip(undo_steps) {
+            snapshot.stmt = whole.clone();
+        }
+        let edited = std::mem::replace(&mut self.stmt, whole);
+        if let MathEditStmt::SymbolicChain { base, .. } = &mut self.stmt {
+            **base = edited;
+        }
+        outcome
+    }
+
+    /// Prime the function name at the cursor: `f` becomes `f′`, `f(x)` becomes
+    /// `f′(x)` and `f′(x)` becomes `f″(x)`.
+    fn insert_prime(&mut self) -> MathEditOutcome {
+        let is_name = |node: &MathEditNode| {
+            matches!(node, MathEditNode::Token(name)
+                if is_valid_identifier(name.trim()) && !is_reserved_name(name.trim()))
+        };
+        // From an argument that is not a name, the call itself is meant.
+        let mut target = Some(self.cursor.selected_path());
+        while let Some(path) = &target {
+            match self.node_at(path) {
+                Some(MathEditNode::Call { .. }) => break,
+                Some(node) if is_name(node) => break,
+                Some(_) if !self.cursor.has_selection() && !self.cursor.after_structure => {
+                    target = path.parent();
+                }
+                _ => return MathEditOutcome::NoOp,
             }
         }
+        let Some(path) = target else {
+            return MathEditOutcome::NoOp;
+        };
+        self.push_undo();
+        let mut caret = None;
+        match self.node_at_mut(&path) {
+            Some(MathEditNode::Token(name)) => {
+                name.truncate(name.trim_end().len());
+                name.push(PRIME_OPERATOR);
+                caret = Some(name.chars().count());
+            }
+            Some(MathEditNode::Call { name, .. }) => name.push(PRIME_OPERATOR),
+            _ => {}
+        }
+        if let Some(caret) = caret {
+            self.cursor = EditCursor::new(path, caret);
+        }
+        MathEditOutcome::Changed
     }
 
     fn add_symbolic_keyword(&mut self, name: &'static str) -> MathEditOutcome {
-        if !matches!(self.stmt, MathEditStmt::SymbolicEval { .. }) {
+        if !self.stmt.is_symbolic() {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
         let cursor = self.cursor.path.clone();
         let mut target_path = None;
-        if let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt {
+        if let Some(keywords) = self.stmt.symbolic_keywords_mut() {
             if let Some(PathStep::StmtSymbolicKeyword(index)) = cursor.0.first()
                 && let Some(keyword) = keywords.get_mut(*index)
             {
@@ -4700,12 +5001,10 @@ impl StructEditor {
         if self.cursor.selection_depth > 0 {
             return None;
         }
-        let (MathEditStmt::SymbolicEval { keywords, .. }, PathStep::StmtSymbolicKeyword(index)) =
-            (&self.stmt, self.cursor.path.0.first()?)
-        else {
+        let PathStep::StmtSymbolicKeyword(index) = self.cursor.path.0.first()? else {
             return None;
         };
-        match &keywords.get(*index)?.name {
+        match &self.stmt.symbolic_keywords()?.get(*index)?.name {
             MathEditNode::Token(text) => Some(text.as_str()),
             MathEditNode::Placeholder => Some(""),
             _ => None,
@@ -4713,15 +5012,11 @@ impl StructEditor {
     }
 
     fn remove_symbolic_keyword(&mut self) -> MathEditOutcome {
-        let empty = match &self.stmt {
-            MathEditStmt::SymbolicEval { keywords, .. } => keywords.is_empty(),
-            _ => return MathEditOutcome::NoOp,
-        };
-        if empty {
+        if self.stmt.symbolic_keywords().is_none_or(<[_]>::is_empty) {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
-        let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt else {
+        let Some(keywords) = self.stmt.symbolic_keywords_mut() else {
             return MathEditOutcome::NoOp;
         };
         let remove_index = self
@@ -4737,11 +5032,7 @@ impl StructEditor {
             .min(keywords.len() - 1);
         keywords.remove(remove_index);
         if keywords.is_empty() {
-            self.cursor = EditCursor::new(
-                NodePath::single(PathStep::StmtSymbolicExpr),
-                self.node_at(&NodePath::single(PathStep::StmtSymbolicExpr))
-                    .map_or(0, MathEditNode::leaf_char_len),
-            );
+            self.focus_symbolic_keyword_end(None);
         } else {
             let index = remove_index.min(keywords.len() - 1);
             let caret = keywords
@@ -4756,15 +5047,20 @@ impl StructEditor {
     }
 
     fn toggle_symbolic_flag(&mut self, lhs: bool) -> MathEditOutcome {
-        if !matches!(self.stmt, MathEditStmt::SymbolicEval { .. }) {
+        if !self.stmt.is_symbolic() {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
-        let MathEditStmt::SymbolicEval {
+        let (MathEditStmt::SymbolicEval {
             hide_lhs,
             hide_keywords,
             ..
-        } = &mut self.stmt
+        }
+        | MathEditStmt::SymbolicChain {
+            hide_lhs,
+            hide_keywords,
+            ..
+        }) = &mut self.stmt
         else {
             return MathEditOutcome::NoOp;
         };
@@ -5712,7 +6008,8 @@ impl StructEditor {
             MathEditStmt::Define { .. }
             | MathEditStmt::GlobalDefine { .. }
             | MathEditStmt::Evaluate { .. }
-            | MathEditStmt::SymbolicEval { .. } => MathEditOutcome::NoOp,
+            | MathEditStmt::SymbolicEval { .. }
+            | MathEditStmt::SymbolicChain { .. } => MathEditOutcome::NoOp,
         }
     }
 
@@ -5766,7 +6063,7 @@ impl StructEditor {
                 }
             }
             // `series, x = 1` and `substitute, x = 2` name a value.
-            MathEditStmt::SymbolicEval { .. }
+            MathEditStmt::SymbolicEval { .. } | MathEditStmt::SymbolicChain { .. }
                 if matches!(
                     self.cursor.path.0.first(),
                     Some(PathStep::StmtSymbolicKeywordArg(..))
@@ -5774,7 +6071,20 @@ impl StructEditor {
             {
                 self.insert_compare(CompareOp::Eq)
             }
-            MathEditStmt::SymbolicEval { .. } => MathEditOutcome::NoOp,
+            // The `=` of `:=` typed into a definition that already has `→`.
+            MathEditStmt::SymbolicChain { base, .. }
+                if !matches!(**base, MathEditStmt::Bare(_))
+                    && self.cursor.path == NodePath::single(base.expression_step())
+                    && matches!(
+                        self.node_at(&self.cursor.path),
+                        Some(MathEditNode::Placeholder)
+                    ) =>
+            {
+                MathEditOutcome::NoOp
+            }
+            MathEditStmt::SymbolicEval { .. } | MathEditStmt::SymbolicChain { .. } => {
+                self.append_numeric_eval()
+            }
             MathEditStmt::Evaluate { unit_slot, .. } => {
                 if unit_slot.is_none() {
                     self.push_undo();
@@ -5959,7 +6269,7 @@ impl StructEditor {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
-        if let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt
+        if let Some(keywords) = self.stmt.symbolic_keywords_mut()
             && let Some(keyword) = keywords.get_mut(keyword_index)
         {
             let arg_index = arg_index.min(keyword.args.len());
@@ -6248,7 +6558,7 @@ impl StructEditor {
                 _ => None,
             };
             if let Some(index) = keyword_index
-                && let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt
+                && let Some(keywords) = self.stmt.symbolic_keywords_mut()
                 && let Some(keyword) = keywords.get_mut(index)
                 && let MathEditNode::Token(name) = &keyword.name
             {
@@ -6641,12 +6951,29 @@ impl StructEditor {
         MathEditOutcome::Changed
     }
 
+    /// True when the cursor is left of a chained arrow.
+    fn cursor_in_chain_base(&self) -> bool {
+        !matches!(
+            self.cursor.path.0.first(),
+            Some(
+                PathStep::StmtSymbolicKeyword(_)
+                    | PathStep::StmtSymbolicKeywordArg(..)
+                    | PathStep::StmtEvalUnit
+            )
+        )
+    }
+
     /// Remove the `:=` or `≡` of the statement, joining both sides. `NoOp`
     /// when the statement has none or its sides cannot share one expression.
     fn remove_definition_operator(&mut self) -> MathEditOutcome {
         let (lhs, rhs, on_rhs) = match &self.stmt {
             MathEditStmt::Define { lhs, rhs } => (lhs, rhs, PathStep::StmtDefineRhs),
             MathEditStmt::GlobalDefine { lhs, rhs } => (lhs, rhs, PathStep::StmtGlobalRhs),
+            MathEditStmt::SymbolicChain { base, .. }
+                if !matches!(**base, MathEditStmt::Bare(_)) && self.cursor_in_chain_base() =>
+            {
+                return self.edit_chain_base(Self::remove_definition_operator);
+            }
             _ => return MathEditOutcome::NoOp,
         };
         // Backspace at the very start of the left side has nothing to remove.
@@ -6674,7 +7001,17 @@ impl StructEditor {
             .take_while(|(left, right)| left == right)
             .count();
         if split == 0 {
-            if self.remove_definition_operator() == MathEditOutcome::Changed {
+            let next_slot = next.0.first();
+            // Behind the expression comes the arrow, not the definition.
+            let at_arrow = matches!(
+                next_slot,
+                Some(
+                    PathStep::StmtSymbolicKeyword(_)
+                        | PathStep::StmtSymbolicKeywordArg(..)
+                        | PathStep::StmtEvalUnit
+                )
+            );
+            if !at_arrow && self.remove_definition_operator() == MathEditOutcome::Changed {
                 return MathEditOutcome::Changed;
             }
             self.cursor = EditCursor::new(next, 0);
@@ -6878,7 +7215,13 @@ impl StructEditor {
                 unit_slot.clone().unwrap_or(MathEditNode::Placeholder),
                 CaretAt::Start,
             ),
-            (MathEditStmt::SymbolicEval { .. }, _) => {
+            (MathEditStmt::SymbolicChain { base, .. }, _)
+                if self.cursor_in_chain_base() && !matches!(**base, MathEditStmt::Bare(_)) =>
+            {
+                return self
+                    .edit_chain_base(|editor| editor.unwrap_empty_statement_slot(step, forward));
+            }
+            (MathEditStmt::SymbolicEval { .. } | MathEditStmt::SymbolicChain { .. }, _) => {
                 return self.unwrap_empty_symbolic_slot(step, forward);
             }
             _ => return MathEditOutcome::NoOp,
@@ -6887,14 +7230,27 @@ impl StructEditor {
     }
 
     fn unwrap_empty_symbolic_slot(&mut self, step: &PathStep, forward: bool) -> MathEditOutcome {
-        let MathEditStmt::SymbolicEval { expr, keywords, .. } = &self.stmt else {
+        let Some(keywords) = self.stmt.symbolic_keywords() else {
             return MathEditOutcome::NoOp;
         };
         let blank = |node: &MathEditNode| matches!(node, MathEditNode::Placeholder);
         let keyword_blank =
             |keyword: &SymbolicKeywordEdit| blank(&keyword.name) && keyword.args.iter().all(blank);
         match step {
-            PathStep::StmtSymbolicExpr => {
+            PathStep::StmtEvalUnit => {
+                let last = keywords.len().checked_sub(1);
+                self.push_undo();
+                if let MathEditStmt::SymbolicChain {
+                    numeric, unit_slot, ..
+                } = &mut self.stmt
+                {
+                    *numeric = false;
+                    *unit_slot = None;
+                }
+                self.focus_symbolic_keyword_end(last);
+                MathEditOutcome::Changed
+            }
+            PathStep::StmtSymbolicExpr | PathStep::StmtBare => {
                 if keywords.iter().all(keyword_blank) {
                     return self.replace_statement(
                         MathEditNode::Placeholder,
@@ -6929,11 +7285,10 @@ impl StructEditor {
                     return MathEditOutcome::Changed;
                 }
                 if keywords.len() == 1 {
-                    let expr = expr.clone();
-                    return self.replace_statement(expr, Vec::new(), CaretAt::End);
+                    return self.remove_symbolic_eval();
                 }
                 self.push_undo();
-                if let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt {
+                if let Some(keywords) = self.stmt.symbolic_keywords_mut() {
                     keywords.remove(index);
                 }
                 self.focus_symbolic_keyword_end(index.checked_sub(1));
@@ -6942,7 +7297,7 @@ impl StructEditor {
             PathStep::StmtSymbolicKeywordArg(index, arg) => {
                 let (index, arg) = (*index, *arg);
                 self.push_undo();
-                if let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt
+                if let Some(keywords) = self.stmt.symbolic_keywords_mut()
                     && let Some(keyword) = keywords.get_mut(index)
                     && arg < keyword.args.len()
                 {
@@ -6962,16 +7317,38 @@ impl StructEditor {
     /// Caret at the end of keyword `index` and its arguments, or of the
     /// expression left of the arrow for `None`.
     fn focus_symbolic_keyword_end(&mut self, index: Option<usize>) {
-        let step = match (&self.stmt, index) {
-            (MathEditStmt::SymbolicEval { keywords, .. }, Some(index)) => {
+        let step = match (self.stmt.symbolic_keywords(), index) {
+            (Some(keywords), Some(index)) => {
                 match keywords.get(index).map_or(0, |keyword| keyword.args.len()) {
                     0 => PathStep::StmtSymbolicKeyword(index),
                     args => PathStep::StmtSymbolicKeywordArg(index, args - 1),
                 }
             }
-            _ => PathStep::StmtSymbolicExpr,
+            _ => self.stmt.expression_step(),
         };
         self.place_caret(&NodePath::single(step), CaretAt::End);
+    }
+
+    /// Drop the arrow with its keywords, keeping what is left of it. A chained
+    /// `=` survives behind a plain expression.
+    fn remove_symbolic_eval(&mut self) -> MathEditOutcome {
+        let stmt = match self.stmt.clone() {
+            MathEditStmt::SymbolicEval { expr, .. } => MathEditStmt::Bare(expr),
+            MathEditStmt::SymbolicChain {
+                base,
+                numeric,
+                unit_slot,
+                ..
+            } => match *base {
+                MathEditStmt::Bare(expr) if numeric => MathEditStmt::Evaluate { expr, unit_slot },
+                base => base,
+            },
+            _ => return MathEditOutcome::NoOp,
+        };
+        self.push_undo();
+        self.stmt = stmt;
+        self.place_caret(&NodePath::single(self.stmt.expression_step()), CaretAt::End);
+        MathEditOutcome::Changed
     }
 
     fn unwrap_empty_program_slot(
@@ -8853,9 +9230,8 @@ fn layout_symbolic_keyword(
 }
 
 fn layout_symbolic_stmt(
-    expr: &MathEditNode,
+    lhs_box: Option<AnnotatedBox>,
     keywords: &[SymbolicKeywordEdit],
-    hide_lhs: bool,
     hide_keywords: bool,
     eval_text: Option<&str>,
     ctx: &LayoutCtx<'_>,
@@ -8879,15 +9255,7 @@ fn layout_symbolic_stmt(
         arrow.layout =
             mathcrab_render::compact_symbolic_arrow(arrow.layout.clone(), style.font_size);
     }
-    let lhs_box = if hide_lhs {
-        None
-    } else {
-        Some(layout_node(
-            expr,
-            &NodePath::single(PathStep::StmtSymbolicExpr),
-            ctx,
-        ))
-    };
+    let hide_lhs = lhs_box.is_none();
     let result_box = eval_text
         .map(str::trim)
         .filter(|text| !text.is_empty())
@@ -9086,40 +9454,8 @@ fn layout_stmt(
         }
         MathEditStmt::Evaluate { expr, unit_slot } => {
             let expr_box = layout_node(expr, &NodePath::single(PathStep::StmtEvalExpr), &ctx);
-            let eq_box =
-                make_text_annotated("=", style.font_size, TextStyle::NORMAL, shaper, None, false);
-            let mut items = vec![expr_box, eq_box];
-            if let Some(layout) = eval_layout {
-                items.push(AnnotatedBox {
-                    layout: layout.clone(),
-                    path: None,
-                    font_size: style.font_size,
-                    is_leaf: false,
-                    children: Vec::new(),
-                });
-            } else if let Some(eval) = eval_text.filter(|s| !s.is_empty()) {
-                items.push(make_text_annotated(
-                    eval,
-                    style.font_size,
-                    TextStyle::NORMAL,
-                    shaper,
-                    None,
-                    false,
-                ));
-            }
-            if let Some(unit) = unit_slot {
-                let unit_slot_pred = |s: &str| !s.trim().is_empty();
-                items.push(layout_node(
-                    unit,
-                    &NodePath::single(PathStep::StmtEvalUnit),
-                    &LayoutCtx {
-                        style,
-                        shaper,
-                        is_unit: Some(&unit_slot_pred),
-                        labels,
-                    },
-                ));
-            }
+            let mut items = vec![expr_box];
+            push_numeric_tail(&mut items, eval_layout, eval_text, unit_slot.as_ref(), &ctx);
             make_row_annotated(
                 items,
                 style.font_size * style.operator_gap,
@@ -9132,7 +9468,97 @@ fn layout_stmt(
             keywords,
             hide_lhs,
             hide_keywords,
-        } => layout_symbolic_stmt(expr, keywords, *hide_lhs, *hide_keywords, eval_text, &ctx),
+        } => {
+            let expr = (!hide_lhs)
+                .then(|| layout_node(expr, &NodePath::single(PathStep::StmtSymbolicExpr), &ctx));
+            layout_symbolic_stmt(expr, keywords, *hide_keywords, eval_text, &ctx)
+        }
+        MathEditStmt::SymbolicChain {
+            base,
+            keywords,
+            hide_lhs,
+            hide_keywords,
+            numeric,
+            unit_slot,
+        } => {
+            let slot = |step: PathStep| {
+                base.slot(&step)
+                    .map(|node| layout_node(node, &NodePath::single(step), &ctx))
+            };
+            let head = match **base {
+                MathEditStmt::Define { .. } => Some((PathStep::StmtDefineLhs, ":=")),
+                MathEditStmt::GlobalDefine { .. } => Some((PathStep::StmtGlobalLhs, "≡")),
+                _ => None,
+            };
+            let mut items = Vec::new();
+            if let Some((step, operator)) = head {
+                items.extend(slot(step));
+                items.push(make_text_annotated(
+                    operator,
+                    style.font_size,
+                    TextStyle::NORMAL,
+                    shaper,
+                    None,
+                    false,
+                ));
+            }
+            let expr = (!hide_lhs).then(|| slot(base.expression_step())).flatten();
+            items.push(layout_symbolic_stmt(
+                expr,
+                keywords,
+                *hide_keywords,
+                eval_text,
+                &ctx,
+            ));
+            if *numeric {
+                push_numeric_tail(&mut items, eval_layout, None, unit_slot.as_ref(), &ctx);
+            }
+            make_row_annotated(
+                items,
+                style.font_size * style.operator_gap,
+                style.font_size,
+                None,
+            )
+        }
+    }
+}
+
+/// Lay out `=`, the numeric result and the unit slot.
+fn push_numeric_tail(
+    items: &mut Vec<AnnotatedBox>,
+    eval_layout: Option<&LayoutBox>,
+    eval_text: Option<&str>,
+    unit_slot: Option<&MathEditNode>,
+    ctx: &LayoutCtx<'_>,
+) {
+    let font_size = ctx.style.font_size;
+    let text = |text: &str| {
+        make_text_annotated(text, font_size, TextStyle::NORMAL, ctx.shaper, None, false)
+    };
+    items.push(text("="));
+    if let Some(layout) = eval_layout {
+        items.push(AnnotatedBox {
+            layout: layout.clone(),
+            path: None,
+            font_size,
+            is_leaf: false,
+            children: Vec::new(),
+        });
+    } else if let Some(eval) = eval_text.filter(|text| !text.is_empty()) {
+        items.push(text(eval));
+    }
+    if let Some(unit) = unit_slot {
+        let is_unit = |name: &str| !name.trim().is_empty();
+        items.push(layout_node(
+            unit,
+            &NodePath::single(PathStep::StmtEvalUnit),
+            &LayoutCtx {
+                style: ctx.style,
+                shaper: ctx.shaper,
+                is_unit: Some(&is_unit),
+                labels: ctx.labels,
+            },
+        ));
     }
 }
 

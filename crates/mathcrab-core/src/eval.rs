@@ -24,7 +24,7 @@ use mathcrab_units::{
 
 use crate::ast::{
     BinOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp, Statement,
-    is_reserved_name, is_valid_identifier,
+    is_reserved_name, is_valid_identifier, prime_derivative_bases,
 };
 use crate::calculus::{
     self, DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_SUM_PRODUCT_ITERATIONS, RealBound,
@@ -41,6 +41,7 @@ use crate::ops::{
 };
 use crate::program::{ConditionalBranch, ConditionalBranchKind, MAX_PROGRAM_STEPS, ProgramStep};
 use crate::solvers::{self, SolveBlockSpec, SolveResult};
+use crate::stdlib::function_doc;
 use crate::value::{
     FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix, QuantityValue, RangeValue, RealWalk,
     Value, ValueKind, is_scalar_element,
@@ -530,6 +531,9 @@ impl Environment {
             // (for example the CLI); the numeric core keeps it inert so worksheet
             // layout and mixed numeric worksheets continue evaluating cleanly.
             Statement::SymbolicEval { .. } => Ok(Value::Bool(true)),
+            // Those callers execute the result; without them the expression
+            // left of the arrow stands for it.
+            Statement::SymbolicChain { base, .. } => self.exec(base),
             Statement::Evaluate(expr) => self.eval(expr),
         }
     }
@@ -743,6 +747,12 @@ impl Environment {
                 }
             };
         }
+        if let Some(derivative) = self.prime_derivative(name, ctx) {
+            let function = derivative?;
+            return map_over_value_args(&values, |scalar_args| {
+                self.call_function(name, &function, scalar_args, &ctx.scalar())
+            });
+        }
         if values.iter().any(is_array_value) {
             map_over_value_args(&values, |scalar_args| {
                 self.dispatch_builtin(name, &lowered, &scalar_args, ctx)
@@ -846,7 +856,12 @@ impl Environment {
     ) -> Result<Operand<'v>, ValueError> {
         match self.lookup_variable(name, ctx) {
             Some(operand) => Ok(operand),
-            None => lookup_constant_or_unit(name).map(Operand::Owned),
+            None => match self.prime_derivative(name, ctx) {
+                Some(derivative) => {
+                    derivative.map(|function| Operand::Owned(Value::Function(function)))
+                }
+                None => lookup_constant_or_unit(name).map(Operand::Owned),
+            },
         }
     }
 
@@ -1175,7 +1190,64 @@ impl Environment {
         {
             return self.eval_unary_builtin(name, function, arg, ctx);
         }
+        if let Some(derivative) = self.prime_derivative(name, ctx) {
+            let derivative = derivative?;
+            return match self.eval_call_args(args, ctx)? {
+                EvaluatedSequence::Sentinel(sentinel) => Ok(Operand::Owned(*sentinel)),
+                EvaluatedSequence::Values(values) => self
+                    .call_function(name, &derivative, values, ctx)
+                    .map(Operand::Owned),
+            };
+        }
         self.eval_builtin_call(name, args, ctx).map(Operand::Owned)
+    }
+
+    /// Function denoted by an undefined name with the prime operator: `f′′` is
+    /// the second derivative of the one-argument function `f`.
+    ///
+    /// `None` without the operator or without a function before it.
+    #[inline(never)]
+    fn prime_derivative(
+        &self,
+        name: &str,
+        ctx: &EvalContext<'_>,
+    ) -> Option<Result<Arc<FunctionValue>, ValueError>> {
+        let (base, order, function) = prime_derivative_bases(name).find_map(|(base, order)| {
+            match lookup_callable(base, ctx, &self.vars) {
+                Some(bound) => match bound_callable(bound) {
+                    Ok(BoundCallable::Function(function)) => Some((base, order, Some(function))),
+                    // A variable: `x′` is simply not defined.
+                    _ => None,
+                },
+                None => (fast_unary_builtin(base).is_some() || function_doc(base).is_some())
+                    .then_some((base, order, None)),
+            }
+        })?;
+        let mut captured = HashMap::new();
+        if let Some(function) = function {
+            if function.params.len() != 1 {
+                return Some(Err(ValueError::InvalidArgument(format!(
+                    "{name} needs a function of one argument"
+                ))));
+            }
+            captured.insert(base.to_string(), Value::Function(Arc::clone(function)));
+        }
+        // The body calls `base`, so the parameter needs another name.
+        let param = if base == "x" { "t" } else { "x" }.to_string();
+        let body = Expr::Derivative {
+            var: param.clone(),
+            order: Some(Box::new(Expr::Number(f64::from(order)))),
+            body: Box::new(Expr::Call {
+                name: base.to_string(),
+                args: vec![Expr::Ident(param.clone())],
+            }),
+        };
+        Some(Ok(Arc::new(FunctionValue::new(
+            Some(name.to_string()),
+            vec![param],
+            Arc::new(body),
+            Arc::new(captured),
+        ))))
     }
 
     #[inline(never)]

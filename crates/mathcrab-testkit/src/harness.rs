@@ -325,6 +325,18 @@ fn statement_exprs(statement: &Statement) -> Vec<&Expr> {
             }
             out
         }
+        Statement::SymbolicChain {
+            base,
+            symbolic,
+            numeric,
+        } => {
+            let mut out = statement_exprs(base);
+            for keyword in &symbolic.keywords {
+                out.extend(&keyword.arguments);
+            }
+            out.extend(numeric.iter().filter_map(|numeric| numeric.unit.as_ref()));
+            out
+        }
         Statement::Evaluate(expr) => vec![expr],
     }
 }

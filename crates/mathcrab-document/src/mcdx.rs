@@ -74,8 +74,8 @@ use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, ProgramStep, Statement, SymbolicKeyword,
-    lookup_unit_info,
+    IterationBounds, LimitDirection, LogicalOp, NumericEval, PRIME_OPERATOR, ProgramStep,
+    Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info,
 };
 use mathcrab_plot::{
     AxisScale, AxisSpec, BackgroundSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
@@ -1950,8 +1950,10 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
     let statement = match local_name(expression_node) {
         "define" | "localDefine" => parse_define(expression_node, 0)?,
         "globalDefine" => parse_global_define(expression_node, 0)?,
-        "symEval" => parse_sym_eval_statement(expression_node)?,
-        "eval" => Statement::Evaluate(parse_eval(expression_node, 0)?),
+        "symEval" | "eval" => {
+            let (expr, tail) = parse_evaluation(expression_node, 0)?;
+            with_tail(Statement::Evaluate(expr), tail)
+        }
         _ => Statement::Evaluate(parse_expr(expression_node, 0)?),
     };
     let meta = MathRegionMeta {
@@ -2004,8 +2006,8 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
     match local_name(target) {
         "id" => {
             let name = definition_name(&parse_id(target)?);
-            let expr = parse_expr(value, depth + 1)?;
-            Ok(Statement::Define { name, expr })
+            let (expr, tail) = parse_evaluation(value, depth + 1)?;
+            Ok(with_tail(Statement::Define { name, expr }, tail))
         }
         "apply" => {
             let mut parts = target.children().filter(Node::is_element);
@@ -2036,8 +2038,11 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
                 }
                 params.push(param_name);
             }
-            let body = parse_expr(value, depth + 1)?;
-            Ok(Statement::DefineFunction { name, params, body })
+            let (body, tail) = parse_evaluation(value, depth + 1)?;
+            Ok(with_tail(
+                Statement::DefineFunction { name, params, body },
+                tail,
+            ))
         }
         "function" => parse_function_define(target, value, depth),
         other => Err(McdxError::Unsupported {
@@ -2061,8 +2066,8 @@ fn parse_global_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, Mc
         });
     }
     let name = definition_name(&parse_id(target)?);
-    let expr = parse_expr(children[1], depth + 1)?;
-    Ok(Statement::GlobalDefine { name, expr })
+    let (expr, tail) = parse_evaluation(children[1], depth + 1)?;
+    Ok(with_tail(Statement::GlobalDefine { name, expr }, tail))
 }
 
 fn parse_function_define(
@@ -2112,11 +2117,58 @@ fn parse_function_define(
         }
         params.push(param_name);
     }
-    let body = parse_expr(value, depth + 1)?;
-    Ok(Statement::DefineFunction { name, params, body })
+    let (body, tail) = parse_evaluation(value, depth + 1)?;
+    Ok(with_tail(
+        Statement::DefineFunction { name, params, body },
+        tail,
+    ))
 }
 
-fn parse_sym_eval_statement(node: Node<'_, '_>) -> Result<Statement, McdxError> {
+/// Symbolic evaluation behind an expression, with the numeric one chained to it.
+type EvaluationTail = Option<(SymbolicSpec, Option<NumericEval>)>;
+
+fn with_tail(base: Statement, tail: EvaluationTail) -> Statement {
+    match tail {
+        Some((symbolic, numeric)) => base.with_symbolic(symbolic, numeric),
+        None => base,
+    }
+}
+
+/// Parse the expression of a definition or evaluation together with the
+/// `symEval` and `eval` elements wrapped around it.
+fn parse_evaluation(node: Node<'_, '_>, depth: usize) -> Result<(Expr, EvaluationTail), McdxError> {
+    match local_name(node) {
+        "symEval" => {
+            let (expr, symbolic) = parse_sym_eval(node, depth)?;
+            Ok((expr, Some((symbolic, None))))
+        }
+        "eval" => {
+            let mut children = node.children().filter(Node::is_element);
+            let Some(inner) = children
+                .clone()
+                .find(|child| local_name(*child) == "symEval")
+            else {
+                return Ok((parse_eval(node, depth)?, None));
+            };
+            let unit = children
+                .find(|child| local_name(*child) == "unitOverride")
+                .and_then(|unit| unit.children().find(Node::is_element))
+                .filter(|unit| local_name(*unit) != "placeholder")
+                .map(|unit| parse_expr(unit, depth + 1))
+                .transpose()?;
+            let (expr, symbolic) = parse_sym_eval(inner, depth + 1)?;
+            Ok((expr, Some((symbolic, Some(NumericEval { unit })))))
+        }
+        _ => Ok((parse_expr(node, depth)?, None)),
+    }
+}
+
+fn parse_sym_eval(node: Node<'_, '_>, depth: usize) -> Result<(Expr, SymbolicSpec), McdxError> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(McdxError::Invalid(
+            "symEval is nested too deeply".to_string(),
+        ));
+    }
     let mut expression_node = None;
     let mut keywords = Vec::new();
     for child in node.children().filter(Node::is_element) {
@@ -2138,15 +2190,20 @@ fn parse_sym_eval_statement(node: Node<'_, '_>) -> Result<Statement, McdxError> 
     }
     let expression_node = expression_node
         .ok_or_else(|| McdxError::Invalid("symEval has no expression".to_string()))?;
-    let expr = parse_expr(expression_node, 1)?;
-    let hide_lhs = parse_bool_attr(node, "hide-lhs").unwrap_or(false);
-    let hide_keywords = parse_bool_attr(node, "hide-keywords").unwrap_or(false);
-    Ok(Statement::SymbolicEval {
-        expr,
+    // `expr → a → b` applies the keywords one after the other, like a stack.
+    let expr = if local_name(expression_node) == "symEval" {
+        let (expr, inner) = parse_sym_eval(expression_node, depth + 1)?;
+        keywords.splice(0..0, inner.keywords);
+        expr
+    } else {
+        parse_expr(expression_node, depth + 1)?
+    };
+    let symbolic = SymbolicSpec {
         keywords,
-        hide_lhs,
-        hide_keywords,
-    })
+        hide_lhs: parse_bool_attr(node, "hide-lhs").unwrap_or(false),
+        hide_keywords: parse_bool_attr(node, "hide-keywords").unwrap_or(false),
+    };
+    Ok((expr, symbolic))
 }
 
 fn parse_command_keyword(node: Node<'_, '_>) -> Result<Option<SymbolicKeyword>, McdxError> {
@@ -2716,6 +2773,19 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "limit" => parse_limit_op(operator_node, &operands, depth),
         "gradient" => parse_gradient_op(&operands, depth),
         "id" => parse_id_apply(operator_node, &operands, depth),
+        "functionDerivative" => match prime_function_name(operator_node.parent_element()) {
+            Some(name) => Ok(Expr::Ident(name)),
+            None => Err(McdxError::Unsupported {
+                element: operator.to_string(),
+            }),
+        },
+        "apply" if let Some(name) = prime_function_name(Some(operator_node)) => Ok(Expr::Call {
+            name,
+            args: operands
+                .iter()
+                .map(|operand| parse_expr(*operand, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
         "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
             parse_solver_call(operator_node, &operands, depth)
         }
@@ -2727,6 +2797,27 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
             element: other.to_string(),
         }),
     }
+}
+
+/// Name `f′` of a prime operator applied to a function name, possibly several
+/// times: `<apply><functionDerivative/><id>f</id></apply>`.
+fn prime_function_name(node: Option<Node<'_, '_>>) -> Option<String> {
+    let mut node = node?;
+    let mut order = 0;
+    while local_name(node) == "apply" {
+        let mut children = node.children().filter(Node::is_element);
+        if local_name(children.next()?) != "functionDerivative" {
+            return None;
+        }
+        node = children.next()?;
+        order += 1;
+    }
+    if order == 0 || local_name(node) != "id" {
+        return None;
+    }
+    let mut name = parse_id(node).ok()?;
+    name.extend(std::iter::repeat_n(PRIME_OPERATOR, order));
+    Some(name)
 }
 
 #[inline(never)]
@@ -6810,6 +6901,7 @@ fn statement_to_source(statement: &Statement) -> Option<String> {
             expr_to_source(body)
         )),
         Statement::SymbolicEval { expr, .. } => Some(expr_to_source(expr)),
+        Statement::SymbolicChain { base, .. } => statement_to_source(base),
     }
 }
 

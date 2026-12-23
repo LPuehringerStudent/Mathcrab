@@ -455,6 +455,7 @@ fn calculus_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
             let postfix = RibbonAction::InsertPostfix;
             for (index, (label, action)) in [
                 ("n!", postfix(PostfixKind::Factorial)),
+                ("f′ Prime (Ctrl+')", RibbonAction::InsertPrime),
                 ("%", postfix(PostfixKind::Percent)),
                 ("Mᵀ (Ctrl+Shift+T)", postfix(PostfixKind::Transpose)),
                 ("M⁻¹", postfix(PostfixKind::Inverse)),

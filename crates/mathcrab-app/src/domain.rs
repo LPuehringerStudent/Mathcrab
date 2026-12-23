@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use mathcrab_core::{EvalError, Expr, FormatOptions, Statement, Value};
+use mathcrab_core::{
+    EvalError, Expr, FormatOptions, NumericEval, Statement, SymbolicKeyword, Value,
+};
 use mathcrab_document::{
     McdxError, McdxWarning, McrabError, Page, PageViewMode, PlotRegion, Position, Region,
     RegionKind, ResultFormat, RichTextDocument, SolveBlock, SolveBlockRole, TextAlignment,
@@ -16,7 +18,7 @@ use mathcrab_document::{
 };
 use mathcrab_plot::PlotKind;
 use mathcrab_render::{
-    DeterministicShaper, LayoutBox, LayoutOptions, LayoutStyle, layout,
+    DeterministicShaper, LayoutBox, LayoutOptions, LayoutStyle, TextShaper, layout,
     layout_statement_with_options, layout_symbolic_eval, layout_with_options, to_text,
 };
 
@@ -32,7 +34,8 @@ use crate::document_regions::{
 use crate::export::MathFontShaper;
 use crate::formatting::{
     FormattedMatrix, combine_with_result, effective_result_format,
-    format_value_in_unit_with_result_format, format_value_with_result_format, symbolic_result_expr,
+    format_value_in_unit_with_result_format, format_value_with_result_format,
+    formatted_result_layout, symbolic_result_expr,
 };
 use crate::include_sheets::{self, IncludeStatus};
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
@@ -45,8 +48,8 @@ use crate::recalc::{
 use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
 use crate::solve_block_ui::{self, SolveBlockEvaluation};
-use crate::struct_editor::StructEditor;
-use crate::symbolic_bridge::SymbolicSeeds;
+use crate::struct_editor::{SlotMap, StructEditor};
+use crate::symbolic_bridge::{SymbolicPass, SymbolicSeeds};
 
 /// Base font size for laid-out math regions, in points.
 pub const MATH_FONT_SIZE: f32 = 12.0;
@@ -529,6 +532,8 @@ pub enum RegionDisplayKind {
         /// True when the evaluation result is already embedded in `layout`
         /// (a symbolic result box or a 2D matrix grid).
         result_embedded: bool,
+        /// Result text of the region's symbolic evaluation, if it has one.
+        symbolic_result: Option<String>,
         /// True when the region is an explicit evaluation (`expr =`).
         evaluating: bool,
     },
@@ -800,6 +805,7 @@ fn math_layout(
     source: Option<&str>,
     symbolic_result: Option<&str>,
     matrix_result: Option<&FormattedMatrix>,
+    chained_outcome: Option<&EvalOutcome>,
     is_unit: &dyn Fn(&str) -> bool,
 ) -> MathLayout {
     let style = layout_style();
@@ -823,6 +829,21 @@ fn math_layout(
                 &shaper,
                 options,
             )
+        }
+        Statement::SymbolicChain { .. } => {
+            let editor = source
+                .and_then(|source| StructEditor::from_source(source).ok())
+                .unwrap_or_else(|| StructEditor::from_statement(statement));
+            symbolic_chain_layout(
+                &editor,
+                symbolic_result,
+                chained_outcome,
+                matrix_result,
+                &style,
+                &shaper,
+                is_unit,
+            )
+            .0
         }
         Statement::Evaluate(expr) => {
             let expr_layout = source
@@ -862,6 +883,57 @@ fn math_layout(
     MathLayout { head: None, body }
 }
 
+/// Layout of an inline numeric result, without the unit already shown in
+/// `unit_slot`.
+pub(crate) fn display_result_layout(
+    outcome: &EvalOutcome,
+    result_matrix: Option<&FormattedMatrix>,
+    unit_slot: Option<&str>,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> Option<LayoutBox> {
+    if outcome.placement() != ResultPlacement::Inline {
+        return None;
+    }
+    if let Some(grid) = result_matrix {
+        return Some(grid.to_layout(style, shaper));
+    }
+    let raw = outcome.sheet_text();
+    let mut text = raw.strip_prefix("= ").unwrap_or(&raw).trim().to_string();
+    if let Some(unit) = unit_slot.map(str::trim).filter(|unit| !unit.is_empty()) {
+        let suffix = format!(" {unit}");
+        if let Some(stripped) = text.strip_suffix(&suffix) {
+            text = stripped.trim_end().to_string();
+        }
+    }
+    Some(formatted_result_layout(&text, style, shaper))
+}
+
+/// Layout of a chained symbolic evaluation with both of its results.
+pub(crate) fn symbolic_chain_layout(
+    editor: &StructEditor,
+    symbolic_result: Option<&str>,
+    outcome: Option<&EvalOutcome>,
+    result_matrix: Option<&FormattedMatrix>,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+    is_unit: &dyn Fn(&str) -> bool,
+) -> (LayoutBox, SlotMap) {
+    let numeric = outcome
+        .filter(|_| editor.stmt().shows_value())
+        .and_then(|outcome| {
+            let unit = editor.unit_slot_source();
+            display_result_layout(outcome, result_matrix, unit.as_deref(), style, shaper)
+        });
+    editor.to_layout_box_with_eval_layout_and_units(
+        style,
+        shaper,
+        numeric.as_ref(),
+        symbolic_result,
+        Some(is_unit),
+    )
+}
+
 /// Facts gathered in one reading-order pass and shared by all region displays.
 struct ReadingOrder<'a> {
     /// Reading position of each region.
@@ -878,14 +950,14 @@ struct ReadingOrder<'a> {
 impl<'a> ReadingOrder<'a> {
     fn new(worksheet: &'a Worksheet, editor: Option<&'a EditorSession>) -> Self {
         let order = worksheet.evaluation_order();
-        let has_symbolic = order.iter().any(|region| {
-            region_statement(region, editor)
-                .is_some_and(|statement| matches!(statement, Statement::SymbolicEval { .. }))
-        });
+        let mut symbolic = SymbolicPass::new(has_statement(&order, editor, |statement| {
+            statement.symbolic().is_some()
+        }));
+        let mut unbound = disabled_region_ids(worksheet);
+        unbound.extend(solve_block_child_ids(worksheet));
         let mut positions = HashMap::with_capacity(order.len());
         let mut definitions = HashMap::new();
         let mut seeds = HashMap::new();
-        let mut current = SymbolicSeeds::default();
         for (position, region) in order.into_iter().enumerate() {
             positions.entry(region.id).or_insert(position);
             let mut define = |name: &'a str| {
@@ -898,29 +970,35 @@ impl<'a> ReadingOrder<'a> {
                         define(&column.name);
                     }
                 }
+                RegionKind::RichText(document) if !unbound.contains(&region.id) => {
+                    for statement in embedded_statements(region.id, document, editor) {
+                        symbolic.resolve(statement);
+                    }
+                }
                 _ => {}
             }
             let Some(statement) = region_statement(region, editor) else {
                 continue;
             };
-            match statement {
-                Statement::Define { name, .. }
-                | Statement::GlobalDefine { name, .. }
-                | Statement::DefineFunction { name, .. } => define(name),
-                Statement::Evaluate(_) => {}
-                Statement::SymbolicEval { .. } => {
-                    seeds.entry(region.id).or_insert_with(|| current.clone());
-                }
+            if let Some(name) = statement.defined_name() {
+                define(name);
             }
-            if has_symbolic && let Some(statement) = effective_statement(region, editor) {
-                current.define(&statement);
+            if statement.symbolic().is_some() {
+                seeds
+                    .entry(region.id)
+                    .or_insert_with(|| symbolic.seeds().clone());
+            }
+            if !unbound.contains(&region.id)
+                && let Some(statement) = effective_statement(region, editor)
+            {
+                symbolic.resolve(&statement);
             }
         }
         Self {
             positions,
             definitions,
             seeds,
-            final_seeds: current,
+            final_seeds: symbolic.seeds().clone(),
         }
     }
 
@@ -977,8 +1055,49 @@ fn region_statement<'a>(
     Some(live.unwrap_or(persisted))
 }
 
+/// Whether any math of the worksheet satisfies `test`, inline math included.
+fn has_statement(
+    order: &[&Region],
+    editor: Option<&EditorSession>,
+    test: impl Fn(&Statement) -> bool,
+) -> bool {
+    order.iter().any(|region| match &region.kind {
+        RegionKind::RichText(document) => {
+            embedded_statements(region.id, document, editor).any(&test)
+        }
+        _ => region_statement(region, editor).is_some_and(&test),
+    })
+}
+
+/// Complete inline math of a rich text region, live where it is edited.
+fn embedded_statements<'a>(
+    region_id: u64,
+    document: &'a RichTextDocument,
+    editor: Option<&'a EditorSession>,
+) -> impl Iterator<Item = &'a Statement> {
+    editor
+        .and_then(|editor| editor.region_rich_text_document(region_id))
+        .unwrap_or(document)
+        .embedded_math()
+        .map(|embedded| embedded.statement)
+        .filter(|statement| !crate::struct_editor::statement_has_placeholders(statement))
+}
+
+/// Pass that binds chained definitions to their symbolic results.
+fn binding_pass(order: &[&Region], editor: Option<&EditorSession>) -> SymbolicPass {
+    SymbolicPass::new(has_statement(order, editor, |statement| {
+        matches!(statement, Statement::SymbolicChain { .. })
+    }))
+}
+
 fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
     match stmt {
+        Statement::SymbolicChain { base, .. } => {
+            collect_statement_local_names(base, out);
+            if let Some(parts) = stmt.symbolic() {
+                collect_keyword_names(parts.keywords, out);
+            }
+        }
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
             collect_expr_local_names(expr, out);
         }
@@ -991,23 +1110,28 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
         Statement::Evaluate(expr) => collect_expr_local_names(expr, out),
         Statement::SymbolicEval { expr, keywords, .. } => {
             collect_expr_local_names(expr, out);
-            for keyword in keywords {
-                for arg in &keyword.arguments {
-                    // `laplace, t, s` makes `s` a variable, not seconds.
-                    match arg {
-                        Expr::Ident(name) => {
-                            out.insert(name.clone());
-                        }
-                        Expr::Compare { lhs, .. } => {
-                            if let Expr::Ident(name) = lhs.as_ref() {
-                                out.insert(name.clone());
-                            }
-                        }
-                        _ => {}
-                    }
-                    collect_expr_local_names(arg, out);
+            collect_keyword_names(keywords, out);
+        }
+    }
+}
+
+/// Names introduced by symbolic keyword arguments.
+fn collect_keyword_names(keywords: &[SymbolicKeyword], out: &mut HashSet<String>) {
+    for keyword in keywords {
+        for arg in &keyword.arguments {
+            // `laplace, t, s` makes `s` a variable, not seconds.
+            match arg {
+                Expr::Ident(name) => {
+                    out.insert(name.clone());
                 }
+                Expr::Compare { lhs, .. } => {
+                    if let Expr::Ident(name) = lhs.as_ref() {
+                        out.insert(name.clone());
+                    }
+                }
+                _ => {}
             }
+            collect_expr_local_names(arg, out);
         }
     }
 }
@@ -1422,6 +1546,7 @@ pub fn region_specs_with_base(
             }
         }
     }
+    let mut symbolic = binding_pass(&evaluation_order, editor);
     let mut next_synthetic = max_id.saturating_add(1);
     let mut used_ids = BTreeSet::new();
     let mut specs = Vec::with_capacity(worksheet.regions().len());
@@ -1445,7 +1570,7 @@ pub fn region_specs_with_base(
                                 // expression only (Mathcad Prime behaviour).
                                 RegionSpec::empty_math(region.id, source)
                             } else {
-                                RegionSpec::math(region.id, source, parsed.clone())
+                                RegionSpec::math(region.id, source, symbolic.resolve(parsed))
                             }
                         }
                         ParseState::Invalid(_) => {
@@ -1455,13 +1580,15 @@ pub fn region_specs_with_base(
                                 RegionSpec::invalid_math(
                                     region.id,
                                     source,
-                                    editor.region_last_valid_statement(region.id).cloned(),
+                                    editor
+                                        .region_last_valid_statement(region.id)
+                                        .map(|statement| symbolic.resolve(statement)),
                                 )
                             }
                         }
                     }
                 } else {
-                    RegionSpec::math(region.id, to_text(statement), statement.clone())
+                    RegionSpec::math(region.id, to_text(statement), symbolic.resolve(statement))
                 };
                 used_ids.insert(region.id);
                 specs.push(spec);
@@ -1501,7 +1628,7 @@ pub fn region_specs_with_base(
                     specs.push(RegionSpec::embedded_math(
                         embedded_id,
                         to_text(embedded.statement),
-                        embedded.statement.clone(),
+                        symbolic.resolve(embedded.statement),
                     ));
                 }
             }
@@ -1686,6 +1813,7 @@ fn evaluate_solve_blocks(
     let solve_children = solve_block_child_ids(worksheet);
     let mut env = environment_for_settings(&worksheet.calculation);
     env.set_io_policy(io_policy_for_base_dir(base_dir));
+    let mut symbolic = binding_pass(&order, editor);
     for region in order.into_iter().take(last + 1) {
         if disabled.contains(&region.id) || solve_children.contains(&region.id) {
             continue;
@@ -1693,7 +1821,7 @@ fn evaluate_solve_blocks(
         match &region.kind {
             RegionKind::Math(_) => {
                 if let Some(statement) = effective_statement(region, editor) {
-                    let _ = env.exec(&statement);
+                    let _ = env.exec(&symbolic.resolve(&statement));
                 }
             }
             RegionKind::Table(table) => {
@@ -1717,14 +1845,8 @@ fn evaluate_solve_blocks(
                 }
             }
             RegionKind::RichText(document) => {
-                let live = editor
-                    .and_then(|editor| editor.region_rich_text_document(region.id))
-                    .unwrap_or(document);
-                for embedded in live.embedded_math() {
-                    if crate::struct_editor::statement_has_placeholders(embedded.statement) {
-                        continue;
-                    }
-                    let _ = env.exec(embedded.statement);
+                for statement in embedded_statements(region.id, document, editor) {
+                    let _ = env.exec(&symbolic.resolve(statement));
                 }
             }
             RegionKind::SolveBlock(block) => {
@@ -1828,7 +1950,9 @@ fn build_region_display(
             if incomplete_editor.is_some() {
                 eval_state = RegionState::Empty;
             }
-            let evaluating = matches!(effective_statement, Some(Statement::Evaluate(_)));
+            let evaluating = effective_statement
+                .as_ref()
+                .is_some_and(Statement::shows_value);
             let display_unit = display_units.get(&region.id).map(String::as_str);
             let active_format = effective_region_result_format(worksheet, region.id, opts);
             let explicit_eval = editor
@@ -1840,9 +1964,57 @@ fn build_region_display(
             let mut symbolic_result = None;
             if !is_disabled {
                 match &effective_statement {
-                    Some(Statement::SymbolicEval { expr, keywords, .. }) => {
+                    Some(statement @ Statement::SymbolicChain { .. }) => {
                         let seeds = order.seeds.get(&region.id).unwrap_or(&order.final_seeds);
-                        match cache.symbolic(region.id, expr, keywords, seeds) {
+                        match cache.symbolic(region.id, statement, seeds) {
+                            Ok(text) => {
+                                symbolic_result = Some(text.clone());
+                                if let Some(numeric) = statement.chained_numeric() {
+                                    (outcome, result_matrix) = outcome_from_evaluation_with_format(
+                                        true,
+                                        evaluation,
+                                        numeric.unit_symbol(),
+                                        unit_system,
+                                        &active_format,
+                                    );
+                                } else if evaluation.is_none_or(|evaluation| {
+                                    matches!(
+                                        evaluation.result,
+                                        None | Some(
+                                            Ok(_)
+                                                | Err(EvalError::UndefinedVariable(_)
+                                                    | EvalError::UnknownFunction(_))
+                                        )
+                                    )
+                                }) {
+                                    // `a := (x + 1)^2 → expand` is complete
+                                    // without a number for `x`.
+                                    outcome = Some(EvalOutcome::Value(text));
+                                    if eval_state == RegionState::Error {
+                                        eval_state = RegionState::Ok;
+                                    }
+                                } else {
+                                    (outcome, _) = outcome_from_evaluation_with_format(
+                                        false,
+                                        evaluation,
+                                        None,
+                                        unit_system,
+                                        &active_format,
+                                    );
+                                }
+                                result_embedded = !outcome.as_ref().is_some_and(|outcome| {
+                                    outcome.is_error() || outcome.stale_was_error()
+                                });
+                            }
+                            Err(message) => {
+                                outcome = Some(EvalOutcome::Error(format!("error: {message}")));
+                                eval_state = RegionState::Error;
+                            }
+                        }
+                    }
+                    Some(statement @ Statement::SymbolicEval { .. }) => {
+                        let seeds = order.seeds.get(&region.id).unwrap_or(&order.final_seeds);
+                        match cache.symbolic(region.id, statement, seeds) {
                             Ok(text) => {
                                 let parseable = symbolic_result_expr(&text).is_some();
                                 symbolic_result = Some(text.clone());
@@ -1894,17 +2066,20 @@ fn build_region_display(
                 placeholder_math_layout()
             } else {
                 let defined = order.names_at(region.id, region_statement(region, editor));
+                let statement = effective_statement
+                    .take()
+                    .unwrap_or_else(|| statement.clone());
+                let chained = statement.chained_numeric().is_some();
                 let inputs = MathInputs {
-                    statement: effective_statement
-                        .take()
-                        .unwrap_or_else(|| statement.clone()),
+                    statement,
                     source: editor
                         .filter(|editor| {
                             editor.region_source_is_synthetic(region.id) == Some(false)
                         })
                         .map(|_| source.clone()),
-                    symbolic_result,
+                    symbolic_result: symbolic_result.clone(),
                     matrix_result: result_matrix.clone(),
+                    chained_outcome: outcome.clone().filter(|_| chained),
                 };
                 let is_unit = |name: &str| {
                     mathcrab_core::lookup_unit_info(name).is_some() && !defined.contains(name)
@@ -1915,6 +2090,7 @@ fn build_region_display(
                         inputs.source.as_deref(),
                         inputs.symbolic_result.as_deref(),
                         inputs.matrix_result.as_ref(),
+                        inputs.chained_outcome.as_ref(),
                         is_unit,
                     )
                 })
@@ -1944,6 +2120,7 @@ fn build_region_display(
                         eval_state,
                         result_matrix,
                         result_embedded,
+                        symbolic_result,
                         evaluating,
                     },
                 },
@@ -2022,7 +2199,11 @@ fn build_region_display(
             let mut embedded_results = BTreeMap::new();
             let active_format = effective_region_result_format(worksheet, region.id, opts);
             for embedded in live_document.embedded_math() {
-                let shows_result = matches!(embedded.statement, Statement::Evaluate(_));
+                let shows_result = embedded.statement.shows_value();
+                let unit = embedded
+                    .statement
+                    .chained_numeric()
+                    .and_then(NumericEval::unit_symbol);
                 let outcome = if is_disabled
                     || crate::struct_editor::statement_has_placeholders(embedded.statement)
                 {
@@ -2031,7 +2212,7 @@ fn build_region_display(
                     outcome_from_evaluation_with_format(
                         shows_result,
                         evaluations.get(&embedded.id),
-                        None,
+                        unit,
                         unit_system,
                         &active_format,
                     )

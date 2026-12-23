@@ -986,16 +986,12 @@ pub fn walk_plot_scopes(
                     Some(Some(crate::session::ParseState::Empty)) => None,
                     Some(None) | None => Some(statement),
                 };
-                if let Some(
-                    Statement::Define { name, .. }
-                    | Statement::GlobalDefine { name, .. }
-                    | Statement::DefineFunction { name, .. },
-                ) = effective
+                if let Some(name) = effective.and_then(Statement::defined_name)
                     && let Some(Ok(value)) = evaluations
                         .get(&region.id)
                         .and_then(|eval| eval.result.as_ref())
                 {
-                    env.define(name.clone(), value.clone());
+                    env.define(name, value.clone());
                 }
             }
             RegionKind::Control(control) => {

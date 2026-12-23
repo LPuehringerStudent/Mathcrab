@@ -86,25 +86,53 @@ impl RenderText for Statement {
                 hide_lhs,
                 hide_keywords,
             } => {
-                let mut out = format!("{} ->", render_expr(expr));
-                for (index, keyword) in keywords.iter().enumerate() {
-                    if index == 0 {
+                let mut out = render_expr(expr);
+                push_symbolic_tail(&mut out, keywords, *hide_lhs, *hide_keywords);
+                out
+            }
+            Statement::SymbolicChain {
+                base,
+                symbolic,
+                numeric,
+            } => {
+                let mut out = base.render_text();
+                push_symbolic_tail(
+                    &mut out,
+                    &symbolic.keywords,
+                    symbolic.hide_lhs,
+                    symbolic.hide_keywords,
+                );
+                if let Some(numeric) = numeric {
+                    out.push_str(" =");
+                    if let Some(unit) = &numeric.unit {
                         out.push(' ');
-                    } else {
-                        out.push_str(" -> ");
+                        out.push_str(&render_expr(unit));
                     }
-                    out.push_str(&render_symbolic_keyword(keyword));
-                }
-                if *hide_lhs {
-                    out.push_str(" hide_lhs");
-                }
-                if *hide_keywords {
-                    out.push_str(" hide_keywords");
                 }
                 out
             }
             Statement::Evaluate(expr) => render_expr(expr),
         }
+    }
+}
+
+/// Append ` -> keywords` with its display flags in linear syntax.
+fn push_symbolic_tail(
+    out: &mut String,
+    keywords: &[SymbolicKeyword],
+    hide_lhs: bool,
+    hide_keywords: bool,
+) {
+    out.push_str(" ->");
+    for (index, keyword) in keywords.iter().enumerate() {
+        out.push_str(if index == 0 { " " } else { " -> " });
+        out.push_str(&render_symbolic_keyword(keyword));
+    }
+    if hide_lhs {
+        out.push_str(" hide_lhs");
+    }
+    if hide_keywords {
+        out.push_str(" hide_keywords");
     }
 }
 

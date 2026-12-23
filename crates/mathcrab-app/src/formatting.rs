@@ -10,6 +10,7 @@
 use mathcrab_core::{
     BinOp, ComplexForm, Expr, FormatOptions, Number, Value, format_value, lookup_unit_info,
 };
+pub use mathcrab_document::symbolic::symbolic_result_expr;
 use mathcrab_document::{
     ComplexDisplay, MatrixFormat, MatrixFormatOverride, NumberStyle, Radix, ResultFormat,
     ResultFormatOverride, TableCoordinate, TableSize, UnitFormatOverride, Worksheet,
@@ -1675,14 +1676,6 @@ pub fn symbolic_result_layout(
         return mathcrab_render::layout_with_options(&expr, style, shaper, options);
     }
     text_box(result_text, style.font_size, TextStyle::NORMAL, shaper)
-}
-
-/// Parse a symbolic result string into a core [`Expr`] for embeddable layout.
-pub fn symbolic_result_expr(result_text: &str) -> Option<Expr> {
-    match mathcrab_parser::parse_statement(result_text) {
-        Ok(mathcrab_core::Statement::Evaluate(expr)) => Some(expr),
-        _ => None,
-    }
 }
 
 /// Build a worksheet-compatible [`ResultFormat`] from legacy core

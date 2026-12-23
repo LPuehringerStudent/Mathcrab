@@ -843,6 +843,8 @@ pub enum RibbonAction {
     ToggleEquationBreak,
     /// Insert a symbolic evaluation arrow (`→`).
     InsertSymbolicEval,
+    /// Prime the function name at the caret, `f′(x)`.
+    InsertPrime,
     /// Insert a vertical-bar program block.
     InsertProgram,
     /// Insert a programming construct inside the program block.

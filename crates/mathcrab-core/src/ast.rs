@@ -473,6 +473,201 @@ pub enum Statement {
         /// Hide the keyword stack (`hide_keywords` / `hide-keywords`).
         hide_keywords: bool,
     },
+    /// A statement followed by a symbolic evaluation: `a := expr → keywords`,
+    /// `f(x) := expr → keywords`, `a ≡ expr → keywords`, or any of these and
+    /// `expr → keywords` chained with a numeric evaluation (`… =`).
+    ///
+    /// A plain `expr → keywords` is [`Statement::SymbolicEval`]. Build values
+    /// with [`Statement::with_symbolic`], which keeps the two forms apart.
+    SymbolicChain {
+        /// Definition or evaluation whose expression stands left of the arrow.
+        base: Box<Statement>,
+        /// The arrow with its keyword stack.
+        symbolic: SymbolicSpec,
+        /// Numeric evaluation of the symbolic result, if chained.
+        numeric: Option<NumericEval>,
+    },
     /// Evaluate an expression without changing the environment.
     Evaluate(Expr),
 }
+
+/// The arrow of a symbolic evaluation: its keyword stack and display flags.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SymbolicSpec {
+    /// Keyword commands in source order (the Mathcad keyword stack).
+    pub keywords: Vec<SymbolicKeyword>,
+    /// Hide the expression left of the arrow (`hide_lhs`).
+    pub hide_lhs: bool,
+    /// Hide the keyword stack (`hide_keywords`).
+    pub hide_keywords: bool,
+}
+
+/// A numeric evaluation `= [unit]` chained behind a symbolic one.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NumericEval {
+    /// Unit the value is displayed in, if one was entered.
+    pub unit: Option<Expr>,
+}
+
+impl NumericEval {
+    /// Unit symbol such as `km`; `None` without a unit or for a compound one.
+    pub fn unit_symbol(&self) -> Option<&str> {
+        match &self.unit {
+            Some(Expr::Ident(name)) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+/// Borrowed parts of a symbolic evaluation, whichever statement holds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SymbolicParts<'a> {
+    /// Expression left of the arrow.
+    pub expr: &'a Expr,
+    /// Keyword commands in source order.
+    pub keywords: &'a [SymbolicKeyword],
+    /// Whether the expression left of the arrow is hidden.
+    pub hide_lhs: bool,
+    /// Whether the keyword stack is hidden.
+    pub hide_keywords: bool,
+}
+
+impl Statement {
+    /// Append a symbolic evaluation, and optionally a numeric one, to a
+    /// definition or evaluation. An arrow already present is replaced.
+    pub fn with_symbolic(self, symbolic: SymbolicSpec, numeric: Option<NumericEval>) -> Self {
+        match (self, numeric) {
+            (Statement::SymbolicChain { base, .. }, numeric) => {
+                base.with_symbolic(symbolic, numeric)
+            }
+            (Statement::Evaluate(expr) | Statement::SymbolicEval { expr, .. }, None) => {
+                Statement::SymbolicEval {
+                    expr,
+                    keywords: symbolic.keywords,
+                    hide_lhs: symbolic.hide_lhs,
+                    hide_keywords: symbolic.hide_keywords,
+                }
+            }
+            (Statement::SymbolicEval { expr, .. }, numeric) => Statement::SymbolicChain {
+                base: Box::new(Statement::Evaluate(expr)),
+                symbolic,
+                numeric,
+            },
+            (base, numeric) => Statement::SymbolicChain {
+                base: Box::new(base),
+                symbolic,
+                numeric,
+            },
+        }
+    }
+
+    /// The statement without a chained symbolic evaluation.
+    pub fn base(&self) -> &Statement {
+        match self {
+            Statement::SymbolicChain { base, .. } => base.base(),
+            other => other,
+        }
+    }
+
+    /// Expression that is defined or evaluated.
+    pub fn expr(&self) -> &Expr {
+        match self {
+            Statement::Define { expr, .. }
+            | Statement::GlobalDefine { expr, .. }
+            | Statement::DefineFunction { body: expr, .. }
+            | Statement::SymbolicEval { expr, .. }
+            | Statement::Evaluate(expr) => expr,
+            Statement::SymbolicChain { base, .. } => base.expr(),
+        }
+    }
+
+    /// Copy of the [base](Self::base) statement with another expression.
+    pub fn base_with_expr(&self, expr: Expr) -> Statement {
+        match self.base() {
+            Statement::Define { name, .. } => Statement::Define {
+                name: name.clone(),
+                expr,
+            },
+            Statement::GlobalDefine { name, .. } => Statement::GlobalDefine {
+                name: name.clone(),
+                expr,
+            },
+            Statement::DefineFunction { name, params, .. } => Statement::DefineFunction {
+                name: name.clone(),
+                params: params.clone(),
+                body: expr,
+            },
+            _ => Statement::Evaluate(expr),
+        }
+    }
+
+    /// Name bound by a definition.
+    pub fn defined_name(&self) -> Option<&str> {
+        match self.base() {
+            Statement::Define { name, .. }
+            | Statement::GlobalDefine { name, .. }
+            | Statement::DefineFunction { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The symbolic evaluation of this statement, if it has one.
+    pub fn symbolic(&self) -> Option<SymbolicParts<'_>> {
+        match self {
+            Statement::SymbolicEval {
+                expr,
+                keywords,
+                hide_lhs,
+                hide_keywords,
+            } => Some(SymbolicParts {
+                expr,
+                keywords,
+                hide_lhs: *hide_lhs,
+                hide_keywords: *hide_keywords,
+            }),
+            Statement::SymbolicChain { base, symbolic, .. } => Some(SymbolicParts {
+                expr: base.expr(),
+                keywords: &symbolic.keywords,
+                hide_lhs: symbolic.hide_lhs,
+                hide_keywords: symbolic.hide_keywords,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The numeric evaluation chained behind a symbolic one, if any.
+    pub fn chained_numeric(&self) -> Option<&NumericEval> {
+        match self {
+            Statement::SymbolicChain { numeric, .. } => numeric.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether the statement displays a numeric value (`expr =`).
+    pub fn shows_value(&self) -> bool {
+        matches!(self, Statement::Evaluate(_)) || self.chained_numeric().is_some()
+    }
+}
+
+/// Names that a name carrying the [prime operator](PRIME_OPERATOR) may be a
+/// derivative of, with the derivative order: `f′′` yields `("f′", 1)` and
+/// `("f", 2)`.
+///
+/// Such a name, unless it is itself defined, denotes the derivative of the
+/// first of these that is a function. A typed apostrophe is a character like
+/// any other: `f'` yields nothing.
+pub fn prime_derivative_bases(name: &str) -> impl Iterator<Item = (&str, u32)> {
+    let mut rest = name;
+    let mut order = 0;
+    std::iter::from_fn(move || {
+        rest = rest.strip_suffix(PRIME_OPERATOR)?;
+        order += 1;
+        (!rest.is_empty()).then_some((rest, order))
+    })
+}
+
+/// Mark written by the prime operator (`Ctrl+'`), `f′(x)`.
+///
+/// It differs from the apostrophe of a typed name: `f'` is only a name, which
+/// has no meaning until the worksheet defines it.
+pub const PRIME_OPERATOR: char = '′';

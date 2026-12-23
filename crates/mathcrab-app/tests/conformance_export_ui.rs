@@ -244,6 +244,7 @@ fn math_region_with_style(
             eval_state: RegionState::Empty,
             result_matrix: None,
             result_embedded: false,
+            symbolic_result: None,
             evaluating: false,
         },
     }

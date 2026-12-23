@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Ctrl+.` and the Symbolics keywords work on definitions: `f(x) := x^2 →`,
+  `a := (x+1)^2 → expand` and `x ≡ 2 + 3 →` show the symbolic result and define
+  the name as that result for the regions below. The caret may be anywhere in
+  the statement; the arrow always goes to its right end.
+- Symbolic and numeric evaluation can be chained, `1/2 + 1/4 → =`, with an
+  optional display unit. `Ctrl+.` on `expr =` keeps the `=`, and `=` behind an
+  arrow adds it. Chains are imported from `.mcdx`, saved in `.mcrab` and exported
+  to PDF, HTML and RTF.
+- `Ctrl+'` inserts the prime operator: `f′(x)` is the derivative of a defined
+  function of one argument, `f″(x)` the second, numerically and symbolically. A
+  typed apostrophe is still an ordinary character of a name: `f'` means only
+  what the worksheet defines it as.
 - Names may contain prime marks (`'` and `′`) after their first character, as in
   Mathcad Prime, so `f'`, `y''` and `f'(x) := x^2` can be typed, evaluated and
   saved. Names such as `f'` imported from `.mcdx` keep their spelling instead of
@@ -27,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Backspace or Delete in the empty keyword slot of `→` removes only the arrow
+  and keeps the statement before it.
 - Text regions without an explicit size keep their line breaks when moved, and
   their box fits the text, so short labels can be placed anywhere across the
   page. Moved regions may extend past the right page edge, as in Prime (#167).

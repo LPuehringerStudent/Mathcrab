@@ -808,15 +808,10 @@ impl IncrementalEngine {
                 let count = self.eval_counts.entry(id).or_insert(0);
                 *count = count.saturating_add(1);
                 evaluated.push(id);
-            } else if let Some(Ok(value)) = &entry.result {
-                match statement {
-                    Statement::Define { name, .. }
-                    | Statement::GlobalDefine { name, .. }
-                    | Statement::DefineFunction { name, .. } => {
-                        env.define(name.clone(), value.clone());
-                    }
-                    Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
-                }
+            } else if let Some(Ok(value)) = &entry.result
+                && let Some(name) = statement.defined_name()
+            {
+                env.define(name, value.clone());
             }
         }
         self.pending_dirty.clear();

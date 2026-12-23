@@ -49,7 +49,9 @@
 //!   `{"kind":"define_function","name":...,"params":[...],"body":...}`,
 //!   `Statement::SymbolicEval` is
 //!   `{"kind":"symbolic_eval","expr":...,"keywords":[{"name":...,"arguments":[...]}],"hide_lhs":true?,"hide_keywords":true?}`
-//!   (the hide flags are omitted when false), and `Statement::Evaluate` is
+//!   (the hide flags are omitted when false), `Statement::SymbolicChain` is
+//!   `{"kind":"symbolic_chain","base":...,"keywords":[...],"hide_lhs":true?,"hide_keywords":true?,"numeric":true?,"unit":...?}`
+//!   with a definition or evaluation as `base`, and `Statement::Evaluate` is
 //!   `{"kind":"evaluate","expr":...}`.
 //! - Expressions are tagged with `kind`: `number`, `bool`, `string`,
 //!   `affine_quantity`, `ident`, `neg`, `not`, `binary` (`op` one of `add`,
@@ -127,8 +129,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bumpalo::Bump;
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, ProgramStep, Statement, SymbolicKeyword,
-    is_valid_identifier,
+    IterationBounds, LimitDirection, LogicalOp, NumericEval, ProgramStep, Statement,
+    SymbolicKeyword, SymbolicSpec, is_valid_identifier,
 };
 use mathcrab_plot::{
     AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, ColorMap, ContourLevels, ContourSpec,
@@ -5090,36 +5092,79 @@ fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, 
                 &child_path(path, "expr"),
                 1,
             )?;
-            let keywords_path = child_path(path, "keywords");
-            let keywords_value = require_field(object, "keywords", path)?;
-            let keywords_array = keywords_value.as_array().ok_or_else(|| {
-                validation(
-                    keywords_path,
-                    "expected an array of symbolic keyword objects",
-                )
-            })?;
-            let mut keywords = Vec::with_capacity(keywords_array.len());
-            for (index, value) in keywords_array.iter().enumerate() {
-                keywords.push(parse_symbolic_keyword(
-                    value,
-                    &index_path(&keywords_path, index),
-                    1,
-                )?);
+            let symbolic = parse_symbolic_spec(object, path)?;
+            Ok(Statement::Evaluate(expr).with_symbolic(symbolic, None))
+        }
+        "symbolic_chain" => {
+            check_unknown_fields(
+                object,
+                &[
+                    "kind",
+                    "base",
+                    "keywords",
+                    "hide_lhs",
+                    "hide_keywords",
+                    "numeric",
+                    "unit",
+                ],
+                path,
+            )?;
+            let base_path = child_path(path, "base");
+            let base = parse_statement(require_field(object, "base", path)?, &base_path)?;
+            if base.symbolic().is_some() {
+                return Err(validation(
+                    base_path,
+                    "expected a definition or an evaluation",
+                ));
             }
-            let hide_lhs = optional_bool(object, "hide_lhs", path)?.unwrap_or(false);
-            let hide_keywords = optional_bool(object, "hide_keywords", path)?.unwrap_or(false);
-            Ok(Statement::SymbolicEval {
-                expr,
-                keywords,
-                hide_lhs,
-                hide_keywords,
-            })
+            let symbolic = parse_symbolic_spec(object, path)?;
+            let unit = object
+                .get("unit")
+                .map(|unit| parse_expr(unit, &child_path(path, "unit"), 1))
+                .transpose()?;
+            let numeric = optional_bool(object, "numeric", path)?.unwrap_or(false);
+            if unit.is_some() && !numeric {
+                return Err(validation(
+                    child_path(path, "unit"),
+                    "a unit needs a numeric evaluation",
+                ));
+            }
+            Ok(base.with_symbolic(symbolic, numeric.then_some(NumericEval { unit })))
         }
         other => Err(unsupported_feature(
             kind_path,
             format!("unknown or reserved statement kind {other:?}"),
         )),
     }
+}
+
+/// Parse the keyword stack and display flags of a symbolic evaluation.
+fn parse_symbolic_spec(
+    object: &JsonObject,
+    path: &JsonPath<'_>,
+) -> Result<SymbolicSpec, McrabError> {
+    let keywords_path = child_path(path, "keywords");
+    let keywords_array = require_field(object, "keywords", path)?
+        .as_array()
+        .ok_or_else(|| {
+            validation(
+                keywords_path,
+                "expected an array of symbolic keyword objects",
+            )
+        })?;
+    let mut keywords = Vec::with_capacity(keywords_array.len());
+    for (index, value) in keywords_array.iter().enumerate() {
+        keywords.push(parse_symbolic_keyword(
+            value,
+            &index_path(&keywords_path, index),
+            1,
+        )?);
+    }
+    Ok(SymbolicSpec {
+        keywords,
+        hide_lhs: optional_bool(object, "hide_lhs", path)?.unwrap_or(false),
+        hide_keywords: optional_bool(object, "hide_keywords", path)?.unwrap_or(false),
+    })
 }
 
 fn parse_symbolic_keyword(
@@ -8773,47 +8818,113 @@ impl CanonicalWriter {
                     1,
                     &child_path(path, "expr"),
                 )?;
-                self.out.push_str(",\n");
+                self.write_symbolic_spec(
+                    keywords,
+                    *hide_lhs,
+                    *hide_keywords,
+                    field_indent,
+                    json_depth,
+                    path,
+                )?;
+                self.out.push('\n');
+            }
+            Statement::SymbolicChain {
+                base,
+                symbolic,
+                numeric,
+            } => {
+                let base_path = child_path(path, "base");
+                if base.symbolic().is_some() {
+                    return Err(validation(
+                        base_path,
+                        "expected a definition or an evaluation",
+                    ));
+                }
                 self.push_indent(field_indent);
-                self.out.push_str("\"keywords\": ");
-                let keywords_path = child_path(path, "keywords");
-                let keywords_list_depth = json_depth + 1;
-                check_json_depth(keywords_list_depth, &keywords_path)?;
-                if keywords.is_empty() {
-                    self.out.push_str("[]");
-                } else {
-                    self.out.push_str("[\n");
-                    for (index, keyword) in keywords.iter().enumerate() {
-                        if index > 0 {
-                            self.out.push_str(",\n");
-                        }
-                        self.push_indent(field_indent + 1);
-                        self.write_symbolic_keyword(
-                            keyword,
-                            field_indent + 1,
-                            json_depth + 2,
-                            &index_path(&keywords_path, index),
+                self.out.push_str("\"kind\": \"symbolic_chain\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"base\": ");
+                self.write_statement(base, field_indent, json_depth + 1, &base_path)?;
+                self.write_symbolic_spec(
+                    &symbolic.keywords,
+                    symbolic.hide_lhs,
+                    symbolic.hide_keywords,
+                    field_indent,
+                    json_depth,
+                    path,
+                )?;
+                if let Some(numeric) = numeric {
+                    self.out.push_str(",\n");
+                    self.push_indent(field_indent);
+                    self.out.push_str("\"numeric\": true");
+                    if let Some(unit) = &numeric.unit {
+                        self.out.push_str(",\n");
+                        self.push_indent(field_indent);
+                        self.out.push_str("\"unit\": ");
+                        self.write_expr(
+                            unit,
+                            field_indent,
+                            json_depth + 1,
+                            1,
+                            &child_path(path, "unit"),
                         )?;
                     }
-                    self.out.push('\n');
-                    self.push_indent(field_indent);
-                    self.out.push(']');
-                }
-                if *hide_lhs {
-                    self.out.push_str(",\n");
-                    self.push_indent(field_indent);
-                    self.out.push_str("\"hide_lhs\": true");
-                }
-                if *hide_keywords {
-                    self.out.push_str(",\n");
-                    self.push_indent(field_indent);
-                    self.out.push_str("\"hide_keywords\": true");
                 }
                 self.out.push('\n');
             }
         }
         self.push_indent(indent);
         self.out.push('}');
+        Ok(())
+    }
+
+    /// Write the keyword stack and the set display flags, each as a further
+    /// field of the current object.
+    fn write_symbolic_spec(
+        &mut self,
+        keywords: &[SymbolicKeyword],
+        hide_lhs: bool,
+        hide_keywords: bool,
+        field_indent: usize,
+        json_depth: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"keywords\": ");
+        let keywords_path = child_path(path, "keywords");
+        let keywords_list_depth = json_depth + 1;
+        check_json_depth(keywords_list_depth, &keywords_path)?;
+        if keywords.is_empty() {
+            self.out.push_str("[]");
+        } else {
+            self.out.push_str("[\n");
+            for (index, keyword) in keywords.iter().enumerate() {
+                if index > 0 {
+                    self.out.push_str(",\n");
+                }
+                self.push_indent(field_indent + 1);
+                self.write_symbolic_keyword(
+                    keyword,
+                    field_indent + 1,
+                    json_depth + 2,
+                    &index_path(&keywords_path, index),
+                )?;
+            }
+            self.out.push('\n');
+            self.push_indent(field_indent);
+            self.out.push(']');
+        }
+        if hide_lhs {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"hide_lhs\": true");
+        }
+        if hide_keywords {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"hide_keywords\": true");
+        }
         Ok(())
     }
 
