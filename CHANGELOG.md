@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- An Edit menu beside File: cut, copy, paste, select all, duplicate, delete,
+  find and replace, each with its shortcut (#186).
+- Tabs that only appear when they apply: Plot while a plot is selected, Matrix
+  while the cursor is in a matrix, Area while an area is selected (#184, #186).
+- The matrix size picker is used by pointing, with the arrow keys or by typing
+  up to 50 rows and columns. It starts empty each time and inserts on the first
+  click (#184).
+- Zero, complex and scientific thresholds take exact typed values (#186).
+- The Functions panel has one searchable, alphabetical list with a line of
+  explanation per function. A click inserts the function (#185).
+- Previous and next page, with the page number, are in the status bar (#186).
 - Operators and Calculus are picture menus: large icons typeset by Mathcrab
   itself, with the name and the keyboard shortcut below, five per row and in
   alphabetical order. An icon is drawn from the same edit the tile performs, so
@@ -75,6 +86,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so notes can be typed directly on the page. Undo brings the math region back.
 
 ### Changed
+- The Ribbon is reorganised by task instead of following Mathcad Prime's nine
+  tabs: Insert, Math, Text, Results, Calculate and Page. Main commands are large
+  icons with a name, details are small labelled buttons, a choice between many
+  shows the current one, and every command is in one place (#183, #184, #185,
+  #186).
+- Symbols, units, programming, symbolics and functions use the same menus as
+  Operators and Calculus, in alphabetical order with the shortcut in grey
+  (#183).
+- The Functions panel no longer lists alternative spellings of operators such as
+  `op_matrow`. Worksheets that use them still work (#185).
+- Remove Last Keyword, Hide LHS and Hide Keywords are gone from the Symbolics
+  menu (#183).
+- A menu stays open when a text field in it is clicked, and the arrow keys and
+  Escape act on an open menu instead of the worksheet behind it (#183).
 - `Escape` in a math region first drops the selection; a second press leaves the
   region.
 - A letter typed after a number multiplies: both `3m` and `3 m` give `3 * m`.

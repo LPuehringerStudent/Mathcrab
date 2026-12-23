@@ -907,7 +907,7 @@ fn error_navigation_selects_failing_region_and_clears_stale_status_notice() {
             .is_some_and(|notice| notice.contains("recalculated"))
     );
 
-    harness.get_by_label("Calculation").click();
+    harness.get_by_label("Calculate").click();
     harness.run();
     harness.get_by_label("Next Error").click();
     harness.run();
@@ -929,7 +929,7 @@ fn error_navigation_selects_failing_region_and_clears_stale_status_notice() {
 }
 
 #[test]
-fn unit_system_none_is_available_in_math_and_calculation_menus() {
+fn unit_system_none_can_be_chosen_and_is_saved() {
     let dir = temp_dir("unit-none");
     let mut ws = Worksheet::new("Units none");
     ws.add(
@@ -945,16 +945,8 @@ fn unit_system_none_is_available_in_math_and_calculation_menus() {
     );
     let mut harness = build_harness(app);
 
-    harness.get_by_label("Math").click();
+    harness.get_by_label("Calculate").click();
     harness.run();
-    harness.get_by_label("Units").click();
-    harness.run();
-    for label in ["SI", "USCS", "CGS", "None", "Custom"] {
-        assert!(
-            harness.query_by_label(label).is_some(),
-            "Math Units menu missing {label}"
-        );
-    }
     harness.get_by_label("None").click();
     harness.run();
     assert_eq!(harness.state().unit_system(), UnitSystemSetting::None);
@@ -969,13 +961,13 @@ fn unit_system_none_is_available_in_math_and_calculation_menus() {
         Some("none")
     );
 
-    harness.get_by_label("Calculation").click();
+    harness.get_by_label("Calculate").click();
     harness.run();
-    assert!(harness.query_by_label("Unit System").is_some());
+    assert!(harness.query_by_label("Unit system group").is_some());
     for label in ["SI", "USCS", "CGS", "None", "Custom"] {
         assert!(
             harness.query_by_label(label).is_some(),
-            "Calculation Units menu missing {label}"
+            "Unit System group is missing {label}"
         );
     }
     harness.get_by_label("SI").click();
@@ -1016,11 +1008,11 @@ fn chrome_keeps_primary_actions_reachable_in_narrow_windows() {
         let calculate = harness.get_by_label("F5 Calculate").rect();
         let shortcuts = harness.get_by_label("? Shortcuts (F1)").rect();
         assert!(calculate.max.x <= shortcuts.min.x && shortcuts.max.x <= width);
-        // The Document tab drops labels rather than overflowing from 1000 px on.
-        let last_group = harness.get_by_label("Align Bottom").rect();
+        // Every tab fits from 1200 px on; narrower windows scroll sideways.
+        let last_control = harness.get_by_label("Show border").rect();
         assert!(
-            width < 1000.0 || last_group.max.x <= width,
-            "Arrange group clips at {width}px: {last_group:?}"
+            width < 1200.0 || last_control.max.x <= width,
+            "Page tab clips at {width}px: {last_control:?}"
         );
     }
     assert!(

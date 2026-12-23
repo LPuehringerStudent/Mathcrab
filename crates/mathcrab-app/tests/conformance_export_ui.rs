@@ -2729,7 +2729,7 @@ fn toolbar_buttons_expose_roles_descriptions_and_enabled_state() {
         );
     }
     // Document tab buttons.
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     for label in [
         "Add page",
@@ -2793,7 +2793,7 @@ fn toolbar_theme_button_cycles_system_light_dark_and_persists_each_step() {
     harness.run();
     assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
 
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     for (label, next, theme) in [
         ("Theme: system", ThemePreference::Light, egui::Theme::Light),
@@ -2824,7 +2824,7 @@ fn page_setup_dialog_cancel_reset_and_slider_clamping() {
     let mut harness = build_harness(app_in(&dir, None));
 
     // Cancel discards a changed draft.
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Page setup…").click();
     harness.run();

@@ -1121,8 +1121,10 @@ impl MathcrabApp {
             | A::InsertGreek(_)
             | A::InsertUnit(_)
             | A::InsertConstant(_)
-            | A::InsertMatrixOperator(_)
-            | A::MatrixSetSize { .. }
+            | A::Cut
+            | A::Copy
+            | A::Paste
+            | A::SelectAll
             | A::InsertSymbolicEval
             | A::InsertProgram
             | A::InsertProgramStatement(_)

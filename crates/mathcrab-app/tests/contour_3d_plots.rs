@@ -395,13 +395,17 @@ fn ribbon_insert_toggles_and_shortcuts_create_contour_and_3d_plots() {
     assert_eq!(spec.colormap, ColorMap::Topographical);
     assert_eq!(spec.projection, Projection::Orthographic);
 
-    // Plots Ribbon tab exposes the insert buttons and 3D/contour controls.
-    harness.get_by_label("Plots").click();
+    // Insert tab offers the plots, the Plot tab the 3D controls.
+    harness.get_by_label("Insert").click();
     harness.run();
     assert!(harness.query_by_label("Contour").is_some());
-    assert!(harness.query_by_label("3D Plot").is_some());
+    assert!(harness.query_by_label("3D plot").is_some());
+    assert!(harness.state_mut().select_region(1));
+    harness.run();
+    harness.get_by_label("Plot").click();
+    harness.run();
     assert!(harness.query_by_label("Wireframe").is_some());
-    assert!(harness.query_by_label("Surface Fill").is_some());
+    assert!(harness.query_by_label("Surface fill").is_some());
     assert!(harness.query_by_label("Colormap").is_some());
     assert!(harness.query_by_label("Palette").is_some());
     harness.get_by_label("Wireframe").click();

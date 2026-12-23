@@ -1,4 +1,4 @@
-//! WP-41 acceptance tests: multi-document tabs, Document/Calculation ribbon
+//! WP-41 acceptance tests: multi-document tabs, Document/Calculate tab
 //! behavior, collapsible areas, Draft View, headers/footers, image/table/solve
 //! block regions, multi-select arrangement, worksheet settings, error tracing
 //! and presentation PDF export.
@@ -953,23 +953,26 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     let path = write_worksheet(&dir, "ribbon.mcrab", &ws);
     let mut harness = build_harness(app_with_path(&path));
 
-    // Document ribbon tab exposes all region/view/header/footer/arrange controls.
-    harness.get_by_label("Document").click();
+    // The Insert tab offers the blocks, the Page tab paper, view and arrangement.
+    for label in [
+        "Collapsible area",
+        "Page break",
+        "Image…",
+        "Input table",
+        "Solve block",
+    ] {
+        assert!(harness.query_by_label(label).is_some(), "missing {label}");
+    }
+    harness.get_by_label("Page").click();
     harness.run();
     for label in [
-        "Page View",
-        "Draft View",
-        "Standard",
-        "Fine",
-        "Page Frame",
+        "Page view",
+        "Draft view",
+        "Fine grid",
+        "Page frame",
         "Header",
         "Footer",
-        "Collapsible Area",
-        "Page Break",
-        "Image…",
-        "Input Table",
-        "Solve Block",
-        "Show Border",
+        "Show border",
         "Align Left",
         "Align Right",
         "Align Top",
@@ -979,21 +982,23 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
-            "Document ribbon missing control {label}"
+            "Page tab missing control {label}"
         );
     }
-    harness.get_by_label("Draft View").click();
+    harness.get_by_label("Draft view").click();
     harness.run();
     assert_eq!(harness.state().page_view_mode(), PageViewMode::Draft);
-    harness.get_by_label("Fine").click();
+    harness.get_by_label("Fine grid").click();
     harness.run();
     assert_eq!(harness.state().grid_size(), GridSize::Fine);
-    let page_frame = harness.get_by_label("Page Frame");
+    let page_frame = harness.get_by_label("Page frame");
     assert_eq!(
         page_frame.accesskit_node().role(),
         egui::accesskit::Role::CheckBox
     );
-    harness.get_by_label("Collapsible Area").click();
+    harness.get_by_label("Insert").click();
+    harness.run();
+    harness.get_by_label("Collapsible area").click();
     harness.run();
     assert!(
         harness
@@ -1006,7 +1011,7 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
                 mathcrab_app::document_regions::DocumentRegionKind::Area { .. }
             ))
     );
-    harness.get_by_label("Solve Block").click();
+    harness.get_by_label("Solve block").click();
     harness.run();
     assert!(
         harness
@@ -1021,6 +1026,8 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     );
 
     // The header is edited in place; its toolbar inserts dynamic fields.
+    harness.get_by_label("Page").click();
+    harness.run();
     harness.get_by_label("Header").click();
     harness.run();
     assert!(harness.state().header_footer_editor_open());
@@ -1040,26 +1047,25 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
             .any(|item| item.content == HeaderFooterContent::Field(HeaderFooterField::PageNumber))
     );
 
-    // Calculation ribbon tab exposes settings + error tracing and wires them.
-    harness.get_by_label("Calculation").click();
+    // Calculate tab tab exposes settings + error tracing and wires them.
+    harness.get_by_label("Calculate").click();
     harness.run();
     for label in [
-        "Calculate Now (F5)",
-        "Auto Calculation",
-        "Disable Region",
-        "Stop All Calculations",
+        "Auto calculation",
+        "Disable region",
+        "Stop all calculations",
         "ORIGIN",
         "TOL",
         "CTOL",
-        "Random Seed",
-        "Strict Singularity",
-        "Units/Constants in Symbolics",
-        "Unit System",
+        "Random seed",
+        "Strict singularity",
+        "Units/constants in symbolics",
+        "Unit system group",
         "SI",
         "USCS",
         "CGS",
         "Custom",
-        "Error Tracing",
+        "1 error group",
         "First Error",
         "Previous Error",
         "Next Error",
@@ -1067,13 +1073,13 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
-            "Calculation ribbon missing control {label}"
+            "Calculate tab missing control {label}"
         );
     }
     harness.get_by_label("USCS").click();
     harness.run();
     assert_eq!(harness.state().unit_system(), UnitSystemSetting::Us);
-    harness.get_by_label("Auto Calculation").click();
+    harness.get_by_label("Auto calculation").click();
     harness.run();
     assert!(
         !harness
@@ -1083,7 +1089,7 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
             .calculation
             .auto_recalculate
     );
-    harness.get_by_label("Auto Calculation").click();
+    harness.get_by_label("Auto calculation").click();
     harness.run();
     assert!(
         harness

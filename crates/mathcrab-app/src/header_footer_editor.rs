@@ -561,8 +561,8 @@ impl HeaderFooterEditor {
         match (self.first_page, self.band) {
             (false, HeaderFooterBand::Header) => "Header",
             (false, HeaderFooterBand::Footer) => "Footer",
-            (true, HeaderFooterBand::Header) => "First Page Header",
-            (true, HeaderFooterBand::Footer) => "First Page Footer",
+            (true, HeaderFooterBand::Header) => "First page header",
+            (true, HeaderFooterBand::Footer) => "First page footer",
         }
     }
 
@@ -944,7 +944,7 @@ mod tests {
         mode.sync_edit(&mut set);
         assert!(set.different_first_page);
         assert_eq!(set.first_page_header.len(), 1);
-        assert_eq!(mode.label(), "First Page Header");
+        assert_eq!(mode.label(), "First page header");
     }
 
     #[test]

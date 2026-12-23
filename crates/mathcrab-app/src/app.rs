@@ -137,7 +137,7 @@ use crate::formatting::{
     IdentifierLabel, ResultFormatEdit, apply_result_format_edit, effective_result_format,
     layout_equals_result, region_has_custom_format,
 };
-use crate::functions_browser::{self, FunctionBrowser, FunctionBrowserGroup};
+use crate::functions_browser::{self, FunctionBrowser};
 use crate::header_footer_editor::HeaderFooterEditor;
 use crate::icons::Icon;
 use crate::layout_map::MathGeometry;
@@ -159,10 +159,10 @@ use crate::render_bridge::{
     DrawOp, Point, Rect as DocRect, layout_to_draw_ops, math_layout_to_draw_ops,
 };
 use crate::ribbon_model::{
-    CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, MATRIX_OPERATORS,
-    MatrixOperatorKind, PLOT_COLORMAPS, PLOT_COLORS, PLOT_LINE_STYLES, PLOT_SYMBOLS,
-    PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState, RibbonTab, TEXT_COLOR_PALETTE,
-    TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE, UnitCategory,
+    CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, PLOT_COLORMAPS, PLOT_COLORS,
+    PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState,
+    RibbonTab, TEXT_COLOR_PALETTE, TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE,
+    UnitCategory,
 };
 use crate::rich_text_editor::{
     ActiveEmbeddedMath, CurrentTextFormat, DEFAULT_RICH_TEXT_FONT_SIZE, EMBEDDED_MATH_PAD_X,
@@ -193,6 +193,7 @@ use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 
 mod canvas;
 mod chrome;
+mod functions_panel;
 mod header_footer;
 mod header_footer_images;
 mod menus;
@@ -1128,6 +1129,8 @@ pub struct MathcrabApp {
     struct_select_all: bool,
     active_slot_map: Option<(u64, SlotMap)>,
     ribbon_state: RibbonState,
+    /// Edit → Select all was chosen; handled at the start of the next frame.
+    select_all_requested: bool,
     display_units: HashMap<u64, String>,
     evaluator: IncrementalEngine,
     last_sheet_revision: u64,
@@ -1183,8 +1186,6 @@ pub struct MathcrabApp {
     plot_active_trace: usize,
     plot_crosshair: bool,
     plot_hover: Option<(u64, PlotHover)>,
-    matrix_picker_rows: usize,
-    matrix_picker_cols: usize,
     active_label: IdentifierLabel,
     functions_browser: FunctionBrowser,
     /// Focus the function search field on the next frame (`F2`).
@@ -1281,6 +1282,7 @@ impl MathcrabApp {
             struct_select_all: false,
             active_slot_map: None,
             ribbon_state: RibbonState::default(),
+            select_all_requested: false,
             display_units: HashMap::new(),
             evaluator,
             last_sheet_revision: 0,
@@ -1336,8 +1338,6 @@ impl MathcrabApp {
             plot_active_trace: 0,
             plot_crosshair: true,
             plot_hover: None,
-            matrix_picker_rows: 2,
-            matrix_picker_cols: 2,
             active_label: IdentifierLabel::Auto,
             functions_browser: FunctionBrowser::new(),
             functions_browser_focus_pending: false,
@@ -4229,7 +4229,36 @@ impl MathcrabApp {
 
     /// Current active Ribbon tab.
     pub fn ribbon_tab(&self) -> RibbonTab {
-        self.ribbon_state.active_tab
+        self.ribbon_state.visible_tab(&self.contextual_tabs())
+    }
+
+    /// The contextual Ribbon tabs for what the user is working on.
+    pub fn contextual_tabs(&self) -> Vec<RibbonTab> {
+        let plot_selected = self
+            .model
+            .selected_region
+            .is_some_and(|id| self.active_plot_region_id() == Some(id));
+        [
+            (RibbonTab::Plot, plot_selected),
+            (RibbonTab::Matrix, self.cursor_in_matrix()),
+            (RibbonTab::Area, self.selected_area_id().is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(tab, available)| available.then_some(tab))
+        .collect()
+    }
+
+    /// Whether the math cursor is inside a matrix cell.
+    fn cursor_in_matrix(&self) -> bool {
+        self.active_math_editing()
+            && self.struct_editor.as_ref().is_some_and(|(_, editor)| {
+                editor
+                    .cursor()
+                    .path
+                    .0
+                    .iter()
+                    .any(|step| matches!(step, PathStep::MatrixCell { .. }))
+            })
     }
 
     /// Switch the active Ribbon tab programmatically.
@@ -4255,6 +4284,7 @@ impl MathcrabApp {
     /// Open the All Functions side panel.
     pub fn open_functions_browser(&mut self) {
         self.functions_browser.open();
+        self.functions_browser_focus_pending = true;
     }
 
     /// Close the All Functions side panel.
@@ -4265,6 +4295,7 @@ impl MathcrabApp {
     /// Toggle the All Functions side panel.
     pub fn toggle_functions_browser(&mut self) {
         self.functions_browser.toggle();
+        self.functions_browser_focus_pending = self.functions_browser.is_open();
     }
 
     /// Insert a registered built-in function call template into the active
@@ -6081,6 +6112,8 @@ impl MathcrabApp {
         self.insertion = None;
         self.plot_active_trace = 0;
         self.finish_structural("create plot", before);
+        // The tools for the new plot are one glance away.
+        self.ribbon_state.select_tab(RibbonTab::Plot);
         let _ = self.begin_plot_field_edit(id, PlotFieldId::TraceY(0));
         Some(id)
     }
@@ -6978,7 +7011,7 @@ impl MathcrabApp {
             .map(RichTextEditor::current_format)
             .or_else(|| self.header_footer_text_format());
         RibbonView {
-            tab: self.ribbon_state.active_tab,
+            tab: self.ribbon_tab(),
             editing: self.editor.is_editing(),
             placement: self.placement,
             has_selection: selected.is_some(),
@@ -6990,13 +7023,11 @@ impl MathcrabApp {
             area,
             label: self.active_label,
             unit_system: UnitSystemSetting::from_worksheet(worksheet),
-            picker: (self.matrix_picker_rows, self.matrix_picker_cols),
             format_region: format_target.is_some(),
             format_override,
             result_format: effective_result_format(worksheet, format_target),
             plot: self.active_plot_info(),
             crosshair: self.plot_crosshair,
-            page: self.current_page,
             page_count: worksheet.pages.len(),
             page_presentation: worksheet.page_presentation,
             page_setup_summary: self.preferences.page_setup.summary(),
@@ -7005,9 +7036,6 @@ impl MathcrabApp {
             calculation: worksheet.calculation,
             error_count,
             functions_open: self.functions_browser.is_open(),
-            sandbox: controls::worksheet_base_dir(self.document.path.as_deref())
-                .display()
-                .to_string(),
             text,
         }
     }
@@ -7026,6 +7054,18 @@ impl MathcrabApp {
             .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
             .unwrap_or(0);
         self.editor.set_now_ms(now_ms);
+        if std::mem::take(&mut self.select_all_requested) {
+            // Same path as the keys, so the menu acts on whatever is edited.
+            ctx.input_mut(|input| {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                });
+            });
+        }
         self.process_global_events(&ctx);
         self.process_editor_events(&ctx);
         self.sync_sheet_if_needed();
@@ -7108,7 +7148,8 @@ impl MathcrabApp {
             .show(ui, |ui| {
                 let clicked_tab = show_command_bar(
                     ui,
-                    view.tab,
+                    &view,
+                    &self.contextual_tabs(),
                     (can_undo, can_redo),
                     &recent_files,
                     &mut open_recent,
@@ -7227,11 +7268,11 @@ impl MathcrabApp {
             "{} ok · {} stale · {} pending · {} error(s)",
             state_summary.ok, state_summary.stale, state_summary.pending, state_summary.errors
         );
-        let page_status = format!("Page {}/{}", self.current_page + 1, self.page_count());
         let placement_status = self
             .placement
             .map(|tool| format!(" · {}", tool.placement_hint()));
         let mut status_actions: Vec<RibbonAction> = Vec::new();
+        let (page, pages) = (self.current_page, self.page_count());
 
         egui::Panel::bottom("mathcrab_status").show(ui, |ui| {
             let status_palette = Palette::for_theme(ui.visuals().dark_mode);
@@ -7243,6 +7284,7 @@ impl MathcrabApp {
                     egui::accesskit::Live::Assertive,
                     "Error notification. Activate Dismiss to clear the message.",
                     "Dismiss the error message",
+                    |ui| page_navigation(ui, page, pages, &mut status_actions),
                 );
                 return;
             }
@@ -7254,6 +7296,7 @@ impl MathcrabApp {
                     egui::accesskit::Live::Polite,
                     "Status notification.",
                     "Dismiss the status notice",
+                    |ui| page_navigation(ui, page, pages, &mut status_actions),
                 );
                 return;
             }
@@ -7264,17 +7307,17 @@ impl MathcrabApp {
             ui.horizontal(|ui| {
                 let status_text = if let Some(label) = header_footer_label {
                     format!(
-                        "{document_name}{dirty_marker} · Editing {label} (Esc to finish) · {page_status}"
+                        "{document_name}{dirty_marker} · Editing {label} (Esc to finish)"
                     )
                 } else if let Some(region_id) = active_region {
                     format!(
-                        "{document_name}{dirty_marker} · {region_count} region(s) · Editing region {region_id} (Esc to finish) · {page_status} · {eval_status}"
+                        "{document_name}{dirty_marker} · {region_count} region(s) · Editing region {region_id} (Esc to finish) · {eval_status}"
                     )
                 } else {
                     let selection = selected
                         .map_or_else(|| "No selection".to_string(), |id| format!("Region {id}"));
                     format!(
-                        "{document_name}{dirty_marker} · {region_count} region(s) · {selection} · {page_status} · {eval_status}{}",
+                        "{document_name}{dirty_marker} · {region_count} region(s) · {selection} · {eval_status}{}",
                         placement_status.as_deref().unwrap_or("")
                     )
                 };
@@ -7319,6 +7362,8 @@ impl MathcrabApp {
                     {
                         status_actions.push(RibbonAction::ZoomOut);
                     }
+                    chrome::bar_divider(ui);
+                    page_navigation(ui, page, pages, &mut status_actions);
                 });
             });
         });
@@ -7338,7 +7383,7 @@ impl MathcrabApp {
                 .resizable(true)
                 .default_size(360.0)
                 .show(ui, |ui| {
-                    self.show_functions_browser_panel(ui, &mut browser_actions);
+                    self.show_functions_panel(ui, &mut browser_actions);
                 });
         }
         for action in browser_actions {
@@ -7419,6 +7464,10 @@ impl MathcrabApp {
             RibbonAction::InsertTextBlock => {
                 self.create_text_block_on_current_page();
             }
+            RibbonAction::Cut => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCut),
+            RibbonAction::Copy => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy),
+            RibbonAction::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+            RibbonAction::SelectAll => self.select_all_requested = true,
             RibbonAction::DuplicateRegion => {
                 self.duplicate_selected_region();
             }
@@ -7571,9 +7620,6 @@ impl MathcrabApp {
             RibbonAction::SeparateSelection(axis) => {
                 self.separate_selected(axis);
             }
-            RibbonAction::CalculateNow => {
-                self.force_recalculate();
-            }
             RibbonAction::ToggleAutoCalculation => {
                 self.toggle_auto_calculation();
             }
@@ -7689,15 +7735,6 @@ impl MathcrabApp {
                     }
                 }
             }
-            RibbonAction::RemoveSymbolicKeyword => {
-                self.apply_math_action(MathEditAction::RemoveSymbolicKeyword);
-            }
-            RibbonAction::ToggleHideSymbolicLhs => {
-                self.apply_math_action(MathEditAction::ToggleHideSymbolicLhs);
-            }
-            RibbonAction::ToggleHideSymbolicKeywords => {
-                self.apply_math_action(MathEditAction::ToggleHideSymbolicKeywords);
-            }
             RibbonAction::SetLabel(label) => {
                 self.active_label = label;
                 if self.ensure_math_editing() {
@@ -7735,42 +7772,6 @@ impl MathcrabApp {
             RibbonAction::MatrixDeleteCol => {
                 if self.ensure_math_editing() {
                     self.apply_math_action(MathEditAction::MatrixDeleteCol);
-                }
-            }
-            RibbonAction::MatrixSetSize { rows, cols } => {
-                self.matrix_picker_rows = rows.clamp(1, 6);
-                self.matrix_picker_cols = cols.clamp(1, 8);
-                if self.ensure_math_editing() {
-                    self.apply_math_action(MathEditAction::InsertMatrix { rows, cols });
-                }
-            }
-            RibbonAction::InsertMatrixOperator(kind) => {
-                if self.ensure_math_editing() {
-                    let edit_action = match kind {
-                        MatrixOperatorKind::Transpose => {
-                            MathEditAction::InsertPostfix(PostfixKind::Transpose)
-                        }
-                        MatrixOperatorKind::Determinant => {
-                            MathEditAction::InsertPostfix(PostfixKind::Determinant)
-                        }
-                        MatrixOperatorKind::Inverse => {
-                            MathEditAction::InsertPostfix(PostfixKind::Inverse)
-                        }
-                        MatrixOperatorKind::Cross => MathEditAction::InsertInfix(InfixKind::Cross),
-                        MatrixOperatorKind::Vectorize => {
-                            MathEditAction::InsertPostfix(PostfixKind::Vectorize)
-                        }
-                        MatrixOperatorKind::MatrixRow => {
-                            MathEditAction::InsertInfix(InfixKind::MatrixRow)
-                        }
-                        MatrixOperatorKind::MatrixColumn => {
-                            MathEditAction::InsertInfix(InfixKind::MatrixColumn)
-                        }
-                        MatrixOperatorKind::VectorSum => {
-                            MathEditAction::InsertPostfix(PostfixKind::VectorSum)
-                        }
-                    };
-                    self.apply_math_action(edit_action);
                 }
             }
             RibbonAction::InsertConstant(symbol) => {
@@ -8092,6 +8093,10 @@ impl MathcrabApp {
         for path in dropped_paths {
             self.drop_path(&path);
         }
+        // An open menu has the keyboard: arrows choose in it, Escape closes it.
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
 
         // Shortcuts that act on the worksheet body rest while a header or
         // footer is being edited, as they do inside a region.
@@ -8120,8 +8125,7 @@ impl MathcrabApp {
                 continue;
             }
             if !command && !alt && !shift && key == egui::Key::F2 {
-                self.functions_browser.toggle();
-                self.functions_browser_focus_pending = self.functions_browser.is_open();
+                self.toggle_functions_browser();
                 continue;
             }
             if !alt && !shift && key == egui::Key::F5 {
@@ -8308,7 +8312,7 @@ impl MathcrabApp {
     }
 
     fn process_editor_events(&mut self, ctx: &egui::Context) {
-        if self.any_dialog_open() {
+        if self.any_dialog_open() || egui::Popup::is_any_open(ctx) {
             return;
         }
         if self.find_open && self.find_field_focused {
@@ -8848,14 +8852,7 @@ impl MathcrabApp {
                 }
                 egui::Key::Space => {
                     if modifiers.shift {
-                        let in_matrix = self.struct_editor.as_ref().is_some_and(|(_, se)| {
-                            se.cursor()
-                                .path
-                                .0
-                                .iter()
-                                .any(|step| matches!(step, PathStep::MatrixCell { .. }))
-                        });
-                        if in_matrix {
+                        if self.cursor_in_matrix() {
                             self.apply_math_action(MathEditAction::MatrixAddCol);
                         } else {
                             self.apply_math_action(MathEditAction::ShrinkSelection);
@@ -9442,136 +9439,6 @@ impl MathcrabApp {
             }
             _ => {}
         }
-    }
-
-    fn show_functions_browser_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<RibbonAction>) {
-        ui.horizontal(|ui| {
-            ui.heading("All Functions");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Close")
-                    .on_hover_text("Close the All Functions side panel")
-                    .clicked()
-                {
-                    self.functions_browser.close();
-                }
-            });
-        });
-        ui.label("Search the built-in function library and insert a template into the active math region.");
-        ui.separator();
-        let mut query = self.functions_browser.query().to_string();
-        let search = ui
-            .add(
-                egui::TextEdit::singleline(&mut query)
-                    .hint_text("Search name, signature, description, category…")
-                    .desired_width(f32::INFINITY),
-            )
-            .accessible_name("Search functions");
-        if self.functions_browser_focus_pending {
-            search.request_focus();
-            self.functions_browser_focus_pending = false;
-        }
-        if search.changed() {
-            self.functions_browser.set_query(query);
-        }
-        // Typing a name and pressing Enter inserts the best match, so F2 works
-        // without leaving the keyboard.
-        if search.lost_focus()
-            && ui.input(|input| input.key_pressed(egui::Key::Enter))
-            && !self.functions_browser.query().trim().is_empty()
-            && let Some(doc) = self.functions_browser.best_match()
-        {
-            actions.push(RibbonAction::InsertFunction(doc.name));
-        }
-        let current_group = self.functions_browser.group();
-        let combo = egui::ComboBox::from_id_salt("functions-browser-category-filter")
-            .selected_text(current_group.map_or("All categories", |group| group.label()))
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(current_group.is_none(), "All categories")
-                    .clicked()
-                {
-                    self.functions_browser.set_group(None);
-                }
-                for &group in FunctionBrowserGroup::ALL {
-                    if ui
-                        .selectable_label(current_group == Some(group), group.label())
-                        .clicked()
-                    {
-                        self.functions_browser.set_group(Some(group));
-                    }
-                }
-            });
-        combo.response.accessible_name("Function category filter");
-        let results = self.functions_browser.results();
-        ui.horizontal(|ui| {
-            ui.label(format!("{} function(s)", results.len()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Clear")
-                    .on_hover_text("Clear search query and category filter")
-                    .clicked()
-                {
-                    self.functions_browser.set_query("");
-                    self.functions_browser.set_group(None);
-                }
-            });
-        });
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for doc in &results {
-                    let doc = *doc;
-                    ui.push_id(doc.name, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                let title = ui
-                                    .add(
-                                        egui::Label::new(egui::RichText::new(doc.name).strong())
-                                            .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text(format!(
-                                        "{} — {}\nDouble-click or press Insert",
-                                        doc.signature,
-                                        doc.category.as_str()
-                                    ));
-                                if title.double_clicked() {
-                                    actions.push(RibbonAction::InsertFunction(doc.name));
-                                }
-                                ui.label(egui::RichText::new(doc.signature).small().monospace());
-                                ui.label(
-                                    egui::RichText::new(doc.summary)
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                if ui
-                                    .small_button("Insert")
-                                    .on_hover_text(format!(
-                                        "Insert {} into the active math region",
-                                        functions_browser::insertion_text(doc)
-                                    ))
-                                    .clicked()
-                                {
-                                    actions.push(RibbonAction::InsertFunction(doc.name));
-                                }
-                                ui.label(
-                                    egui::RichText::new(doc.category.as_str())
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            });
-                        });
-                    });
-                    ui.separator();
-                }
-                if results.is_empty() {
-                    ui.label("No functions match the current search and category filter.");
-                }
-            });
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
@@ -13529,8 +13396,27 @@ impl eframe::App for MathcrabApp {
     }
 }
 
+/// Previous/next page buttons around the page position, for the right-to-left
+/// end of the status bar.
+fn page_navigation(ui: &mut egui::Ui, page: usize, pages: usize, actions: &mut Vec<RibbonAction>) {
+    let button = |ui: &mut egui::Ui, icon, name, hint, enabled| {
+        ui.add(Tool::new(icon, name).icon_only().enabled(enabled))
+            .on_hover_text(hint)
+            .clicked()
+    };
+    let next = "Next page (PageDown)";
+    if button(ui, Icon::PageNext, "Next page", next, page + 1 < pages) {
+        actions.push(RibbonAction::NextPage);
+    }
+    chrome::tool_label(ui, format!("Page {}/{pages}", page + 1));
+    let previous = "Previous page (PageUp)";
+    if button(ui, Icon::PagePrev, "Prev page", previous, page > 0) {
+        actions.push(RibbonAction::PrevPage);
+    }
+}
+
 /// Status-bar banner: the Dismiss button is laid out first on the right so it
-/// is always on screen; the message wraps (and is elided after
+/// is always on screen, after whatever `trailing` adds; the message wraps (and is elided after
 /// [`STATUS_BANNER_MAX_ROWS`]) in the remaining width. Returns `true` when
 /// Dismiss was clicked.
 fn status_banner(
@@ -13540,6 +13426,7 @@ fn status_banner(
     live: egui::accesskit::Live,
     description: &'static str,
     dismiss_hint: &'static str,
+    trailing: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     // A new message can change the banner's wrapped height, but the bottom
     // panel only adopts its content height on the next pass. Re-run this
@@ -13576,7 +13463,10 @@ fn status_banner(
             });
             response.on_hover_text(message);
         },
-        |ui| ui.button("Dismiss").on_hover_text(dismiss_hint).clicked(),
+        |ui| {
+            trailing(ui);
+            ui.button("Dismiss").on_hover_text(dismiss_hint).clicked()
+        },
     );
     dismissed
 }
@@ -14071,7 +13961,7 @@ fn paint_document_region(
             painter.text(
                 Pos2::new(screen.max.x - 4.0, y - 2.0),
                 egui::Align2::RIGHT_BOTTOM,
-                "Page Break",
+                "Page break",
                 FontId::proportional((9.0 * zoom).max(6.5)),
                 palette.selection_border,
             );
@@ -14390,7 +14280,8 @@ const COMMAND_BAR_FULL_WIDTH: f32 = 1180.0;
 /// Calculate. Returns the Ribbon tab that was clicked, if any.
 fn show_command_bar(
     ui: &mut egui::Ui,
-    active_tab: RibbonTab,
+    view: &RibbonView,
+    contextual_tabs: &[RibbonTab],
     (can_undo, can_redo): (bool, bool),
     recent_files: &[PathBuf],
     open_recent: &mut Option<PathBuf>,
@@ -14409,6 +14300,9 @@ fn show_command_bar(
     ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
     chrome::tool_menu(ui, Tool::text("File").bar(), "", |ui| {
         file_menu(ui, recent_files, open_recent, actions);
+    });
+    chrome::tool_menu(ui, Tool::text("Edit").bar(), "", |ui| {
+        edit_menu(ui, view, actions);
     });
     chrome::bar_divider(ui);
     for (icon, name, hint, enabled, action) in [
@@ -14470,8 +14364,14 @@ fn show_command_bar(
         .show(&mut tabs_ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                for &tab in RibbonTab::ALL {
-                    let response = chrome::ribbon_tab(ui, tab.label(), active_tab == tab, padding);
+                for &tab in RibbonTab::ALL.iter().chain(contextual_tabs) {
+                    let response = chrome::ribbon_tab(
+                        ui,
+                        tab.label(),
+                        view.tab == tab,
+                        tab.is_contextual(),
+                        padding,
+                    );
                     if response.clicked() {
                         response.scroll_to_me(None);
                         clicked_tab = Some(tab);
@@ -14501,6 +14401,66 @@ fn show_command_bar(
         actions.push(RibbonAction::OpenShortcutsHelp);
     }
     clicked_tab
+}
+
+/// Contents of the Edit menu.
+fn edit_menu(ui: &mut egui::Ui, view: &RibbonView, actions: &mut Vec<RibbonAction>) {
+    ui.set_min_width(220.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    let selected = view.has_selection || view.editing;
+    let block = view.has_selection && !view.editing;
+    let groups: [&[_]; 3] = [
+        &[
+            (Icon::Cut, "Cut", "Ctrl+X", selected, RibbonAction::Cut),
+            (Icon::Copy, "Copy", "Ctrl+C", selected, RibbonAction::Copy),
+            (Icon::Paste, "Paste", "Ctrl+V", true, RibbonAction::Paste),
+        ],
+        &[
+            (
+                Icon::SelectAll,
+                "Select all",
+                "Ctrl+A",
+                true,
+                RibbonAction::SelectAll,
+            ),
+            (
+                Icon::Duplicate,
+                "Duplicate",
+                "Ctrl+D",
+                block,
+                RibbonAction::DuplicateRegion,
+            ),
+            (
+                Icon::Delete,
+                "Delete",
+                "Del",
+                block,
+                RibbonAction::DeleteRegion,
+            ),
+        ],
+        &[
+            (Icon::Find, "Find…", "Ctrl+F", true, RibbonAction::OpenFind),
+            (
+                Icon::Replace,
+                "Replace…",
+                "Ctrl+H",
+                true,
+                RibbonAction::OpenReplace,
+            ),
+        ],
+    ];
+    for (index, group) in groups.into_iter().enumerate() {
+        if index > 0 {
+            ui.separator();
+        }
+        for (icon, label, shortcut, enabled, action) in group {
+            let row = MenuRow::new(Some(*icon), label, shortcut).enabled(*enabled);
+            if ui.add(row).clicked() {
+                actions.push(*action);
+                ui.close();
+            }
+        }
+    }
 }
 
 /// Contents of the File menu.

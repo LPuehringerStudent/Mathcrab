@@ -342,6 +342,8 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     assert_eq!(harness.state().editor().active_source(), Some("(x^2)"));
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.run();
+    harness.get_by_label("Math").click();
+    harness.run();
     harness.get_by_label("Operators").click();
     harness.run();
     harness.get_by_label("Square root").click();

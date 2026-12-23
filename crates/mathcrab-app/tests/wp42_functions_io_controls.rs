@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use mathcrab_app::app::MathcrabApp;
 use mathcrab_app::controls::{
     self, DataImportKind, checkbox_control, combobox_control, default_beam_profile_rows,
@@ -108,41 +108,12 @@ fn functions_ribbon_tab_searchable_browser_and_template_insert_headless() {
     let path = write_worksheet(&dir, "functions.mcrab", &ws);
     let mut harness = build_harness(app_for_path(&dir, &path));
 
-    // Functions tab replaces its band with the All Functions toggle and all
-    // 15 categorized dropdowns backed by the FunctionDoc registry.
-    harness.get_by_label("Functions").click();
+    harness.get_by_label("Math").click();
     harness.run();
-    assert_eq!(harness.state().ribbon_tab(), RibbonTab::Functions);
-    for label in [
-        "All Functions",
-        "Trig",
-        "Hyperbolic",
-        "Special/Bessel",
-        "Calculus",
-        "Matrix/Vector",
-        "Statistics",
-        "Probability",
-        "Curve Fitting",
-        "Solving",
-        "Differential Equations",
-        "Fourier/Signal",
-        "Finance",
-        "String",
-        "File Access",
-        "General",
-    ] {
-        let node = harness
-            .query_by_label(label)
-            .unwrap_or_else(|| panic!("Functions ribbon missing {label}"));
-        assert!(
-            node.rect().max.x <= 1280.0,
-            "Functions ribbon control {label} overflowed 1280px: {:?}",
-            node.rect()
-        );
-    }
+    assert_eq!(harness.state().ribbon_tab(), RibbonTab::Math);
 
     // Toggle the side panel open via the Ribbon button.
-    harness.get_by_label("All Functions").click();
+    harness.get_by_label("All functions").click();
     harness.run();
     assert!(harness.state().functions_browser_open());
     assert!(harness.query_by_label("Search functions").is_some());
@@ -164,13 +135,12 @@ fn functions_ribbon_tab_searchable_browser_and_template_insert_headless() {
         harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search functions");
     search.set_text_value_accesskit("atan2");
     harness.run();
+    let hint = harness.get_by_label("atan2").accesskit_node().description();
     assert!(
-        harness.query_by_label("atan2(▯, ▯)").is_some()
-            || harness.query_by_label("atan2(x, y)").is_some(),
-        "browser should show atan2 signature"
+        hint.is_some_and(|hint| hint.contains("atan2(x, y)")),
+        "browser should show the atan2 signature"
     );
-    assert_eq!(harness.get_all_by_label("Insert").count(), 1);
-    harness.get_by_label("Insert").click();
+    harness.get_by_label("atan2").click();
     harness.run();
 
     let editing = harness
@@ -269,26 +239,25 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
     assert!(include_status.is_loaded(), "{include_status:?}");
     assert_eq!(include_status.definitions(), 1);
 
-    harness.get_by_label("Input/Output").click();
+    harness.get_by_label("Insert").click();
     harness.run();
-    assert_eq!(harness.state().ribbon_tab(), RibbonTab::InputOutput);
+    assert_eq!(harness.state().ribbon_tab(), RibbonTab::Insert);
     for label in [
-        "Import CSV…",
-        "Import Excel…",
-        "Include Worksheet…",
-        "Reload Includes",
+        "CSV data…",
+        "Excel data…",
+        "Worksheet…",
         "Slider",
-        "CheckBox",
-        "ComboBox",
-        "TextBox",
-        "RadioButton",
+        "Check box",
+        "Drop-down",
+        "Input field",
+        "Radio buttons",
     ] {
         let node = harness
             .query_by_label(label)
-            .unwrap_or_else(|| panic!("Input/Output ribbon missing {label}"));
+            .unwrap_or_else(|| panic!("Insert tab missing {label}"));
         assert!(
             node.rect().max.x <= 1280.0,
-            "Input/Output ribbon control {label} overflowed 1280px: {:?}",
+            "Insert tab control {label} overflowed 1280px: {:?}",
             node.rect()
         );
     }
@@ -695,7 +664,7 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
     );
 
     // Input controls can also be inserted from the Input/Output Ribbon band.
-    harness.get_by_label("Input/Output").click();
+    harness.get_by_label("Insert").click();
     harness.run();
     let inserted = harness
         .state_mut()
