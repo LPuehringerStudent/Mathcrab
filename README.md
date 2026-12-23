@@ -6,12 +6,13 @@ Mathcrab aims to be a free, cross-platform alternative to PTC Mathcad Prime:
 write math the way it looks on paper, with live evaluation and real units,
 on a free-form page that doubles as documentation.
 
-> **Status: 1.0 release.** The desktop app (`mathcrab-app`) and `mathcrab` CLI
+> **Status: 0.1.0-alpha release.** The desktop app (`mathcrab-app`) and `mathcrab` CLI
 > provide live 2D structural math editing, full dimensional analysis and physical
-> units, symbolic algebra, numerical calculus/ODE/optimization solvers,
+> units, symbolic algebra and calculus, numerical calculus/ODE/optimization solvers,
 > XY/polar/contour/3D plots, solve blocks, collapsible areas, rich text with
 > inline math, direct `.mcdx` import, and PDF/HTML/RTF export across Linux,
-> Windows and macOS. Contributions and feedback are welcome.
+> Windows and macOS. This is early alpha software: verify results before relying
+> on them for real engineering work. Contributions and feedback are welcome.
 
 ## Goals
 
