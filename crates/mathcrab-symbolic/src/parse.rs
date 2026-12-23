@@ -113,7 +113,7 @@ fn lex(
             let mut text = String::new();
             while pos < bytes.len() {
                 let current = input[pos..].chars().next().unwrap_or('\0');
-                if current.is_alphanumeric() || current == '_' {
+                if current.is_alphanumeric() || matches!(current, '_' | '\'' | '′') {
                     text.push(current);
                     pos += current.len_utf8();
                 } else {

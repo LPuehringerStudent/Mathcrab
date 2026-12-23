@@ -81,6 +81,12 @@ fn opens_fixture_renders_regions_and_interacts_headless() {
     harness.run();
     assert_eq!(harness.state().view_model().selected_region, Some(1));
 
+    // The click also opened the equation; Escape keeps it selected.
+    assert_eq!(harness.state().editing_region(), Some(1));
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().view_model().selected_region, Some(1));
+
     // Keyboard zoom in (Cmd/Ctrl + '+') and reset (Cmd/Ctrl + 0).
     let zoom_before = harness.state().view_model().view.zoom();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Plus);

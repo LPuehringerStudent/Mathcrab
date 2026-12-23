@@ -173,6 +173,9 @@ fn incomplete_placeholder_expression_survives_commit_reopen_and_undo() {
 
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(id));
@@ -765,6 +768,9 @@ fn program_keyboard_authoring_for_loop_and_outer_return_evaluates_55() {
 
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
@@ -916,6 +922,9 @@ fn incomplete_placeholders_survive_click_away_and_save_cleanly() {
 
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(id));
@@ -981,6 +990,9 @@ fn incomplete_placeholders_survive_click_away_and_save_cleanly() {
     // Re-open edit mode after clicking away: the structural tree still has
     // its integral and empty placeholder slots.
     harness.get_by_label_contains("Math region 0:").click();
+    harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();

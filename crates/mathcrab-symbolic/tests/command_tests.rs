@@ -149,3 +149,13 @@ fn solve_without_equation_equals_zero_and_default_transform_variables() {
     assert_eq!(parse_command(&rendered).unwrap(), command);
     assert_eq!(parse_symbolic("x^2 + 1").unwrap(), parse("x^2 + 1"));
 }
+
+#[test]
+fn prime_marks_belong_to_symbol_names() {
+    for name in ["x'", "y''", "z′"] {
+        let source = format!("{name} + {name}");
+        let expr = mathcrab_symbolic::parse_symbolic(&source).expect(name);
+        assert!(expr.to_string().contains(name), "{expr}");
+    }
+    assert!(mathcrab_symbolic::parse_symbolic("'x").is_err());
+}

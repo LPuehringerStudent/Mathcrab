@@ -710,6 +710,10 @@ pub enum RibbonAction {
     EditHeader,
     /// Enter Header/Footer editing for the page footer band.
     EditFooter,
+    /// Enter Header/Footer editing for the first-page header slot.
+    EditFirstPageHeader,
+    /// Enter Header/Footer editing for the first-page footer slot.
+    EditFirstPageFooter,
     /// Insert a full-width collapsible area.
     InsertCollapsibleArea,
     /// Toggle collapse/expand of the selected collapsible area.
@@ -839,6 +843,8 @@ pub enum RibbonAction {
     ToggleEquationBreak,
     /// Insert a symbolic evaluation arrow (`→`).
     InsertSymbolicEval,
+    /// Prime the function name at the caret, `f′(x)`.
+    InsertPrime,
     /// Insert a vertical-bar program block.
     InsertProgram,
     /// Insert a programming construct inside the program block.

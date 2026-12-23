@@ -379,21 +379,25 @@ fn beam_deflection_showcase_has_units_calculus_plots_and_rich_text() {
         "beam should have live inline embedded math in rich text"
     );
     assert!(
-        worksheet.header_footer.header.iter().any(|item| matches!(
-            item,
-            mathcrab_document::HeaderFooterItem::Field(
-                mathcrab_document::HeaderFooterField::PageNumber
-            )
-        )),
+        worksheet
+            .header_footer
+            .header
+            .iter()
+            .any(|item| item.content
+                == mathcrab_document::HeaderFooterContent::Field(
+                    mathcrab_document::HeaderFooterField::PageNumber
+                )),
         "header page field"
     );
     assert!(
-        worksheet.header_footer.footer.iter().any(|item| matches!(
-            item,
-            mathcrab_document::HeaderFooterItem::Field(
-                mathcrab_document::HeaderFooterField::FileName
-            )
-        )),
+        worksheet
+            .header_footer
+            .footer
+            .iter()
+            .any(|item| item.content
+                == mathcrab_document::HeaderFooterContent::Field(
+                    mathcrab_document::HeaderFooterField::FileName
+                )),
         "footer filename field"
     );
     // Explicit SI unit strings used in the showcase.

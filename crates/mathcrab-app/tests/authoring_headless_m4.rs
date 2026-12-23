@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use mathcrab_app::app::MathcrabApp;
+use mathcrab_app::app::{GRID_PT, MathcrabApp};
 use mathcrab_app::document_io::{list_recovery_snapshots, write_recovery_snapshot_at};
 use mathcrab_app::domain::{EvalOutcome, RegionDisplayKind};
 use mathcrab_app::startup::StartupOptions;
@@ -362,10 +362,12 @@ fn dragging_region_and_resize_handle_move_resize_with_undo_redo() {
     drag_pointer(&mut harness, start, end);
     let moved = harness.state().document().worksheet.region(0).unwrap().pos;
     let zoom = harness.state().view_model().view.zoom();
-    let expected_x = 100.0 + 80.0 / zoom;
-    let expected_y = 100.0 + 60.0 / zoom;
+    // Dropped regions land on the nearest grid point.
+    let snap = |value: f32| (value / GRID_PT).round() * GRID_PT;
+    let expected_x = snap(100.0 + 80.0 / zoom);
+    let expected_y = snap(100.0 + 60.0 / zoom);
     assert!(
-        (moved.x - expected_x).abs() < 2.0 && (moved.y - expected_y).abs() < 2.0,
+        (moved.x - expected_x).abs() < 0.01 && (moved.y - expected_y).abs() < 0.01,
         "drag moves region by pointer delta in document points: {moved:?}"
     );
     assert_eq!(harness.state().view_model().selected_region, Some(0));
@@ -387,7 +389,7 @@ fn dragging_region_and_resize_handle_move_resize_with_undo_redo() {
     let rect = harness.get_by_label_contains("Text region 0:").rect();
     let width_before = harness.state().sheet().regions[0].bounds.width;
     let height_before = harness.state().sheet().regions[0].bounds.height;
-    let handle_start = egui::pos2(rect.max.x - 5.0, rect.max.y - 5.0);
+    let handle_start = egui::pos2(rect.max.x + 4.0, rect.max.y + 4.0);
     let handle_end = handle_start + egui::vec2(60.0, 40.0);
     drag_pointer(&mut harness, handle_start, handle_end);
     let resized = harness

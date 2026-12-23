@@ -270,14 +270,7 @@ pub fn control_definition(control: &ControlRegion) -> Result<(String, Statement)
 /// tables, controls, and included/embedded statements.
 pub fn worksheet_defined_names(worksheet: &Worksheet) -> BTreeSet<String> {
     fn collect_statement(stmt: &Statement, names: &mut BTreeSet<String>) {
-        match stmt {
-            Statement::Define { name, .. }
-            | Statement::GlobalDefine { name, .. }
-            | Statement::DefineFunction { name, .. } => {
-                names.insert(name.clone());
-            }
-            Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
-        }
+        names.extend(stmt.defined_name().map(str::to_string));
     }
     let mut names = BTreeSet::new();
     for region in worksheet.evaluation_order() {
@@ -313,7 +306,7 @@ pub fn unique_control_variable(worksheet: &Worksheet, base: &str) -> String {
         .trim()
         .chars()
         .map(|ch| {
-            if ch.is_alphanumeric() || ch == '_' {
+            if ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '′') {
                 ch
             } else {
                 '_'

@@ -122,16 +122,16 @@ fn html_and_rtf_use_export_context_for_header_footer_fields() {
     let mut ws = Worksheet::new("Context worksheet");
     ws.header_footer = HeaderFooterSet {
         header: vec![
-            HeaderFooterItem::Text("Page ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
-            HeaderFooterItem::Text(" of ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::TotalPages),
-            HeaderFooterItem::Text(" · ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::FileName),
+            HeaderFooterItem::text("Page "),
+            HeaderFooterItem::field(HeaderFooterField::PageNumber),
+            HeaderFooterItem::text(" of "),
+            HeaderFooterItem::field(HeaderFooterField::TotalPages),
+            HeaderFooterItem::text(" · "),
+            HeaderFooterItem::field(HeaderFooterField::FileName),
         ],
         footer: vec![
-            HeaderFooterItem::Text("Saved: ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::SavedDate),
+            HeaderFooterItem::text("Saved: "),
+            HeaderFooterItem::field(HeaderFooterField::SavedDate),
         ],
         starting_page_number: 3,
         total_pages_offset: 2,

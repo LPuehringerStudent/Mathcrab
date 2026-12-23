@@ -179,9 +179,74 @@ impl HeaderFooterField {
     }
 }
 
-/// Content item placed in a worksheet header or footer.
+/// Inline content of one formatted header/footer paragraph.
 #[derive(Debug, Clone, PartialEq)]
-pub enum HeaderFooterItem {
+pub enum HeaderFooterRunContent {
+    /// Styled literal text.
+    Text(String),
+    /// Dynamic field token expanded at display/save time.
+    Field(HeaderFooterField),
+    /// Inline math statement rendered from its linear source.
+    Math(Statement),
+}
+
+/// One styled inline run inside a formatted header/footer paragraph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeaderFooterRun {
+    /// Inline text, dynamic field or math statement.
+    pub content: HeaderFooterRunContent,
+    /// Character formatting applied to this run.
+    pub style: crate::richtext::TextRunStyle,
+}
+
+impl HeaderFooterRun {
+    /// Construct a run with explicit content and style.
+    pub fn new(content: HeaderFooterRunContent, style: crate::richtext::TextRunStyle) -> Self {
+        Self { content, style }
+    }
+
+    /// Construct a plain unformatted text run.
+    pub fn plain_text(text: impl Into<String>) -> Self {
+        Self {
+            content: HeaderFooterRunContent::Text(text.into()),
+            style: crate::richtext::TextRunStyle::default(),
+        }
+    }
+}
+
+/// Formatted header/footer paragraph with left, center or right alignment.
+///
+/// Unlike the legacy single-purpose [`HeaderFooterContent`] variants, runs keep
+/// literal text, dynamic fields and inline math in one styled paragraph, so
+/// fields can be placed inside a title or footer line rather than only as
+/// separate list entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeaderFooterRichText {
+    /// Paragraph alignment inside the header/footer band.
+    pub alignment: crate::richtext::TextAlignment,
+    /// Ordered styled runs in reading order.
+    pub runs: Vec<HeaderFooterRun>,
+}
+
+impl Default for HeaderFooterRichText {
+    fn default() -> Self {
+        Self {
+            alignment: crate::richtext::TextAlignment::Left,
+            runs: Vec::new(),
+        }
+    }
+}
+
+impl HeaderFooterRichText {
+    /// Construct a formatted paragraph from explicit alignment and runs.
+    pub fn new(alignment: crate::richtext::TextAlignment, runs: Vec<HeaderFooterRun>) -> Self {
+        Self { alignment, runs }
+    }
+}
+
+/// Content of one [`HeaderFooterItem`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeaderFooterContent {
     /// Plain text preserved verbatim.
     Text(String),
     /// A math statement rendered in the header or footer.
@@ -190,6 +255,84 @@ pub enum HeaderFooterItem {
     Image(ImageContent),
     /// Dynamic field token expanded at display/save time.
     Field(HeaderFooterField),
+    /// Formatted paragraph with alignment and styled inline fields/math.
+    RichText(HeaderFooterRichText),
+}
+
+/// One item of a worksheet header or footer.
+///
+/// # Placement
+///
+/// [`position`](Self::position) is the item's top-left corner in points,
+/// measured from the top-left corner of its **band**. A band spans the full
+/// page width: the header band starts at the top page edge and is as tall as
+/// the top margin, the footer band starts where the bottom margin begins and
+/// ends at the bottom page edge. Header positions are therefore page
+/// coordinates, like [`Region::pos`]; footer positions keep their distance to
+/// the page body when the page height changes.
+///
+/// Items without a position flow: they share rows from the left margin in
+/// reading order, as in files written before positions existed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeaderFooterItem {
+    /// What the item shows.
+    pub content: HeaderFooterContent,
+    /// Top-left corner in band-local points, or `None` to flow.
+    pub position: Option<Position>,
+    /// Explicit box in points: the wrapping width of text and the drawn size
+    /// of images. `None` uses the natural size.
+    pub size: Option<Size>,
+}
+
+impl From<HeaderFooterContent> for HeaderFooterItem {
+    fn from(content: HeaderFooterContent) -> Self {
+        Self {
+            content,
+            position: None,
+            size: None,
+        }
+    }
+}
+
+impl HeaderFooterItem {
+    /// Flowing plain text.
+    pub fn text(text: impl Into<String>) -> Self {
+        HeaderFooterContent::Text(text.into()).into()
+    }
+
+    /// Flowing math statement.
+    pub fn math(statement: Statement) -> Self {
+        HeaderFooterContent::Math(statement).into()
+    }
+
+    /// Flowing image.
+    pub fn image(image: ImageContent) -> Self {
+        HeaderFooterContent::Image(image).into()
+    }
+
+    /// Flowing dynamic field.
+    pub fn field(field: HeaderFooterField) -> Self {
+        HeaderFooterContent::Field(field).into()
+    }
+
+    /// Flowing formatted paragraph.
+    pub fn rich_text(rich: HeaderFooterRichText) -> Self {
+        HeaderFooterContent::RichText(rich).into()
+    }
+
+    /// The same item with its top-left corner at band-local `(x, y)` points.
+    #[must_use]
+    pub fn at(mut self, x: f32, y: f32) -> Self {
+        self.position = Some(Position { x, y });
+        self
+    }
+
+    /// The same item with an explicit box.
+    #[must_use]
+    pub fn sized(mut self, width: f32, height: f32) -> Self {
+        self.size = Some(Size { width, height });
+        self
+    }
 }
 
 /// Header/footer collections and pagination options.

@@ -7,6 +7,135 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Ctrl+.` and the Symbolics keywords work on definitions: `f(x) := x^2 →`,
+  `a := (x+1)^2 → expand` and `x ≡ 2 + 3 →` show the symbolic result and define
+  the name as that result for the regions below. The caret may be anywhere in
+  the statement; the arrow always goes to its right end.
+- Symbolic and numeric evaluation can be chained, `1/2 + 1/4 → =`, with an
+  optional display unit. `Ctrl+.` on `expr =` keeps the `=`, and `=` behind an
+  arrow adds it. Chains are imported from `.mcdx`, saved in `.mcrab` and exported
+  to PDF, HTML and RTF.
+- `Ctrl+'` inserts the prime operator: `f′(x)` is the derivative of a defined
+  function of one argument, `f″(x)` the second, numerically and symbolically. A
+  typed apostrophe is still an ordinary character of a name: `f'` means only
+  what the worksheet defines it as.
+- Names may contain prime marks (`'` and `′`) after their first character, as in
+  Mathcad Prime, so `f'`, `y''` and `f'(x) := x^2` can be typed, evaluated and
+  saved. Names such as `f'` imported from `.mcdx` keep their spelling instead of
+  becoming `f_prime` (#169).
+- Headers and footers are edited in place on the page, as in Mathcad Prime
+  (#173). Double-click the top or bottom margin of any page, or use the Header
+  and Footer commands on the Document tab. The body is dimmed, the margin is
+  highlighted, and a toolbar above the page has fields, text, math, images,
+  formatting, first-page slots and page numbering. `Esc`, Close or a
+  double-click on the body leaves.
+- Header and footer items can be placed anywhere in the margin: click and type,
+  drag with snapping to the grid (`Alt` turns it off), nudge with the arrow keys,
+  and resize images by their corner. Page numbers, file names and dates go
+  inside the text at the caret or stand alone, and show their live values.
+  Every change is an undo step of the worksheet (#173).
+- Positions and sizes of header/footer items are saved in `.mcrab`, imported from
+  `.mcdx`, and kept in PDF, HTML and RTF exports. Items without a position keep
+  their automatic layout, and older files open unchanged (#173).
+- Left-, center- and right-aligned header/footer items share one line when they
+  fit, on the canvas and in PDF, HTML and RTF exports (#173).
+- Hovered, selected and edited regions have a move band that reaches 10 screen
+  pixels outside their box at every zoom, with a visible grip, so even a region
+  holding just `x` is easy to grab. The band also moves a region that is being
+  edited. The pointer shape shows whether a press grabs, resizes, places the
+  caret or places the crosshair.
+- Dragging a region that is part of a multi-selection moves the whole selection,
+  and arrow keys, Delete and Backspace act on every selected region, each as one
+  undo step. Shift+click extends the selection like Ctrl+click.
+- `Esc` cancels a region move or resize and puts every region back.
+- Arrow keys move the crosshair on the blank canvas one grid cell and enter the
+  region they reach.
+- Pasting text on the blank canvas creates a text region at the crosshair.
+- Dragging inside a math region being edited selects the expression under the
+  drag.
+- `Home`/`End` move to the start or end of an expression or program line,
+  `Ctrl+Left`/`Ctrl+Right` move by whole tokens and structures, and
+  `Shift+Left`/`Right`/`Up`/`Home`/`End` extend the selection in the math editor.
+  `Shift+Down`, `Ctrl+Down` and `Ctrl+Space` shrink it and `Ctrl+Shift+Space`
+  selects everything, as in Mathcad Prime.
+- `Space` after the first word of a new math region turns the region into text,
+  so notes can be typed directly on the page. Undo brings the math region back.
+
+### Changed
+- `Escape` in a math region first drops the selection; a second press leaves the
+  region.
+- A letter typed after a number multiplies: both `3m` and `3 m` give `3 * m`.
+- A single click inside a math region edits it with the caret at the click;
+  double-click selects the clicked part. Click the band around a region to
+  select it without editing.
+- Dragged regions land on the worksheet grid. Hold `Alt` to place them freely.
+- The resize handle sits outside the region's corner instead of covering its
+  content.
+- `Enter` on the blank canvas moves the crosshair down one row and pushes the
+  regions below it down, instead of creating an empty math region.
+- In the math editor, `)` places the caret right after the group instead of
+  selecting it, and text typed right after a fraction, power, group or call
+  multiplies it: `(1/2)x` gives `(1/2) * x`.
+- Backspace or Delete in an empty slot of an integral, sum, product or limit
+  whose other bounds are filled now selects the template first; a second press
+  deletes it. Filled bounds are no longer dropped silently.
+
+### Fixed
+- `2(x+1)` and `(a+b)(c+d)` multiply instead of pulling the first factor into
+  the new group.
+- Operators typed inside a name or number split it at the caret: `+` in `ab|cd`
+  gives `ab + cd`. In front of an operand, `-` negates it and other operators
+  leave an empty slot on their left.
+- A second `|` closes an absolute value instead of nesting another one, so
+  `|x|+1` gives `abs(x) + 1`.
+- `"` inside math starts a string, and a second one at its end closes it.
+- Pasted expressions keep their structure and are undone in one step: pasting
+  `a/b + c` after `1+` gives `1 + a / b + c`. Pasting over a selected side of a
+  definition no longer replaces the whole definition.
+- Backspace or Delete in the empty keyword slot of `→` removes only the arrow
+  and keeps the statement before it.
+- Text regions without an explicit size keep their line breaks when moved, and
+  their box fits the text, so short labels can be placed anywhere across the
+  page. Moved regions may extend past the right page edge, as in Prime (#167).
+- Plot fields are readable in both themes and empty axis limits no longer cover
+  the chart: their slots are outlined while the pointer is over a selected plot.
+  Clicking a plot field edits it and dragging from it moves the plot (#171).
+- A new text block stays inside the page margins (#172).
+- Delete at the end of a name or number removes the next character of the
+  expression, and no longer eats into the other side of `:=`, `≡`, `=`, `→` or
+  `←` or into the next program line (#165).
+- Up and Down move between the parts of a fraction, power, broken equation or
+  program and keep the caret column (#166).
+- Arrow keys stay in the math field being edited, also for math inside text
+  regions (#168).
+- The Right arrow leaves fractions, powers, groups and calls without selecting
+  them. Space, Tab, Up, Down, `)`, Backspace and typed operators all work from
+  that position (#170).
+- Backspace and Delete remove every template from any of its empty slots:
+  derivatives, matrices, comparisons, ranges, postfix and infix operators,
+  symbolic keywords, program statements and both sides of definitions.
+  Backspace right after an operator removes it and joins the operands, so
+  `a + |b` becomes `ab` (#174).
+- Deleting an empty `else`, `else if` or `on error` body keeps the filled
+  bodies next to it.
+- Reopening a math region with invalid source keeps the typed expression instead
+  of showing an empty field, and its 2D structure returns as soon as an edit makes
+  the source valid again (#169, #175).
+- Leaving a text or math region collapses its selection, so the next typed
+  character no longer replaces the whole region (#169, #175).
+- Parse errors show unexpected characters as typed, for example
+  `unexpected character: @` (#169, #175).
+- Header and footer images in PDF exports sit inside their band instead of being
+  shifted up and clipped (#173).
+- Header and footer images are loaded once instead of being read again for every
+  frame, and resizing one no longer keeps the old textures in memory (#173).
+- Header and footer math is typeset in two dimensions on the page and in PDF
+  exports. Math that is not complete is reported while editing instead of being
+  dropped (#173).
+- Opening a first-page header or footer no longer turns on "Different First
+  Page"; adding content to it does (#173).
+
 ## [0.1.0-alpha] - 2026-12-23
 
 First alpha release (`0.1.0-alpha`) of Mathcrab (`mathcrab-app` desktop

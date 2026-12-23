@@ -455,6 +455,7 @@ fn calculus_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
             let postfix = RibbonAction::InsertPostfix;
             for (index, (label, action)) in [
                 ("n!", postfix(PostfixKind::Factorial)),
+                ("f′ Prime (Ctrl+')", RibbonAction::InsertPrime),
                 ("%", postfix(PostfixKind::Percent)),
                 ("Mᵀ (Ctrl+Shift+T)", postfix(PostfixKind::Transpose)),
                 ("M⁻¹", postfix(PostfixKind::Inverse)),
@@ -1388,7 +1389,7 @@ fn text_formatting_tab(
             );
             ui.add_enabled_ui(enabled, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                font_fields(ui, fmt, out);
+                font_fields(ui, fmt, &mut |action| out.text_actions.push(action));
             });
         });
         row(ui, |ui| {
@@ -1665,10 +1666,14 @@ fn font_family_picker(ui: &mut egui::Ui, current: Option<&str>) -> Option<String
     picked
 }
 
-fn font_fields(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut RibbonOutput) {
+/// Font family and size of the current text; picks are passed to `apply`.
+pub(super) fn font_fields(
+    ui: &mut egui::Ui,
+    fmt: Option<&CurrentTextFormat>,
+    apply: &mut dyn FnMut(TextFormatAction),
+) {
     if let Some(family) = font_family_picker(ui, fmt.and_then(|f| f.font_family.as_deref())) {
-        out.text_actions
-            .push(TextFormatAction::SetFontFamily(Some(family)));
+        apply(TextFormatAction::SetFontFamily(Some(family)));
     }
     let size = fmt
         .and_then(|f| f.font_size)
@@ -1683,8 +1688,7 @@ fn font_fields(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut Rib
                     .selectable_label(selected, format!("{candidate:.0} pt"))
                     .clicked()
                 {
-                    out.text_actions
-                        .push(TextFormatAction::SetFontSize(Some(candidate)));
+                    apply(TextFormatAction::SetFontSize(Some(candidate)));
                 }
             }
         })
@@ -1862,6 +1866,18 @@ fn document_tab(ui: &mut egui::Ui, view: &RibbonView, density: Density, out: &mu
                 tool(Icon::Footer, "Footer"),
                 "Edit footer fields (or double-click the bottom page margin band)",
                 RibbonAction::EditFooter,
+            );
+            out.tool(
+                ui,
+                tool(Icon::Header, "First Page Header"),
+                "Edit the dedicated first-page header slot (enables different first page)",
+                RibbonAction::EditFirstPageHeader,
+            );
+            out.tool(
+                ui,
+                tool(Icon::Footer, "First Page Footer"),
+                "Edit the dedicated first-page footer slot (enables different first page)",
+                RibbonAction::EditFirstPageFooter,
             );
         });
         row(ui, |ui| {

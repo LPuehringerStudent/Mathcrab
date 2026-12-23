@@ -14,8 +14,8 @@
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, ProgramStep, Statement, SymbolicKeyword,
-    is_reserved_name, is_valid_identifier,
+    IterationBounds, LimitDirection, LogicalOp, NumericEval, PRIME_OPERATOR, ProgramStep,
+    Statement, SymbolicKeyword, SymbolicSpec, is_reserved_name, is_valid_identifier,
 };
 use mathcrab_render::{
     Accent, AccentKind, Baseline, BigOperatorBox, DerivativeBox, Height, IntegralBox, LayoutBox,
@@ -80,7 +80,7 @@ fn mark_grouping_parens(src: &str) -> String {
                 None => true,
                 Some(c)
                     if c.is_alphanumeric()
-                        || c == '_'
+                        || matches!(c, '_' | '\'' | '′')
                         || matches!(c, ')' | ']' | '}' | '∫' | '∑' | '∏' | '√') =>
                 {
                     false
@@ -707,6 +707,21 @@ impl MathEditNode {
         matches!(
             self,
             Self::Placeholder | Self::Token(_) | Self::StringLit(_)
+        )
+    }
+
+    /// True for operators written on one line, whose operands are visited one
+    /// by one instead of being crossed as a unit.
+    fn is_inline_operator(&self) -> bool {
+        matches!(
+            self,
+            Self::Unary { .. }
+                | Self::Binary { .. }
+                | Self::Infix { .. }
+                | Self::Compare { .. }
+                | Self::Logical { .. }
+                | Self::Range { .. }
+                | Self::Program(_)
         )
     }
 
@@ -1739,13 +1754,112 @@ fn normalize_placeholder_stmt(stmt: &mut MathEditStmt) {
         }
         MathEditStmt::SymbolicEval { expr, keywords, .. } => {
             normalize_placeholder_node(expr);
-            for keyword in keywords {
-                normalize_placeholder_node(&mut keyword.name);
-                for arg in &mut keyword.args {
-                    normalize_placeholder_node(arg);
-                }
+            normalize_placeholder_keywords(keywords);
+        }
+        MathEditStmt::SymbolicChain {
+            base,
+            keywords,
+            unit_slot,
+            ..
+        } => {
+            normalize_placeholder_stmt(base);
+            normalize_placeholder_keywords(keywords);
+            if let Some(unit) = unit_slot {
+                normalize_placeholder_node(unit);
             }
         }
+    }
+}
+
+fn normalize_placeholder_keywords(keywords: &mut [SymbolicKeywordEdit]) {
+    for keyword in keywords {
+        normalize_placeholder_node(&mut keyword.name);
+        for arg in &mut keyword.args {
+            normalize_placeholder_node(arg);
+        }
+    }
+}
+
+/// Editable keyword stack of a symbolic evaluation.
+fn keywords_from_core(keywords: &[SymbolicKeyword]) -> Vec<SymbolicKeywordEdit> {
+    keywords
+        .iter()
+        .map(|keyword| SymbolicKeywordEdit {
+            name: MathEditNode::Token(keyword.name.clone()),
+            args: keyword
+                .arguments
+                .iter()
+                .map(MathEditNode::from_expr)
+                .collect(),
+        })
+        .collect()
+}
+
+/// Keyword stack without its empty slots, or `None` with an unfilled argument.
+fn keywords_to_core(keywords: &[SymbolicKeywordEdit]) -> Option<Vec<SymbolicKeyword>> {
+    let mut out = Vec::with_capacity(keywords.len());
+    for keyword in keywords {
+        let MathEditNode::Token(name) = &keyword.name else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let arguments = keyword
+            .args
+            .iter()
+            .map(MathEditNode::to_expr)
+            .collect::<Option<Vec<_>>>()?;
+        out.push(SymbolicKeyword {
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    Some(out)
+}
+
+/// Canonical source of the arrow, its keywords and display flags.
+fn symbolic_tail_source(
+    keywords: &[SymbolicKeywordEdit],
+    hide_lhs: bool,
+    hide_keywords: bool,
+) -> String {
+    let mut out = String::from(" →");
+    let mut first = true;
+    for keyword in keywords {
+        let name = keyword.name.to_canonical_source();
+        if name == PLACEHOLDER_GLYPH || name.trim().is_empty() {
+            continue;
+        }
+        out.push_str(if first { " " } else { " → " });
+        first = false;
+        out.push_str(&name);
+        if !keyword.args.is_empty() {
+            let args: Vec<String> = keyword
+                .args
+                .iter()
+                .map(MathEditNode::to_canonical_source)
+                .collect();
+            out.push_str(&format!("({})", args.join(", ")));
+        }
+    }
+    if hide_lhs {
+        out.push_str(" hide_lhs");
+    }
+    if hide_keywords {
+        out.push_str(" hide_keywords");
+    }
+    out
+}
+
+/// Canonical source of `=` and its unit slot.
+fn numeric_tail_source(unit: Option<&MathEditNode>) -> String {
+    match unit {
+        Some(unit) if !matches!(unit, MathEditNode::Placeholder) => {
+            format!(" = {}", unit.to_canonical_source())
+        }
+        _ => " =".to_string(),
     }
 }
 
@@ -1951,37 +2065,43 @@ fn program_enclosing_owner(step_path: &ProgramPath) -> Option<(ProgramPath, usiz
     ))
 }
 
-fn program_step_cursor_path(step_path: &ProgramPath, step: &ProgramStepEdit) -> ProgramPath {
-    match step {
-        ProgramStepEdit::Expr(_) | ProgramStepEdit::Return(_) => step_path.clone(),
-        ProgramStepEdit::LocalAssign { .. } => step_path.with(ProgramSegment::Target),
-        ProgramStepEdit::If { .. } => step_path.with(ProgramSegment::Condition),
-        ProgramStepEdit::For { .. } => step_path.with(ProgramSegment::Var),
-        ProgramStepEdit::While { .. } => step_path.with(ProgramSegment::Condition),
-        ProgramStepEdit::Try { body, .. } => {
-            if body.is_empty() {
-                step_path.with(ProgramSegment::Body)
-            } else {
-                step_path
-                    .with(ProgramSegment::Body)
-                    .with(ProgramSegment::Step(0))
-            }
-        }
-        ProgramStepEdit::Break | ProgramStepEdit::Continue => step_path.clone(),
-    }
-}
-
 enum ProgramDeleteOutcome {
+    /// Lines were removed; the caret goes to the first or last leaf below
+    /// `target`.
     Removed {
         target: ProgramPath,
         prefer_last: bool,
+    },
+    /// Nothing was removed because it would discard filled lines; the caret
+    /// goes to `target` instead, on the side the pressed key deletes from.
+    MoveTo {
+        target: ProgramPath,
     },
     UnwrapRoot,
     NoOp,
 }
 
+/// True when a program body holds nothing but empty placeholder lines.
+fn program_steps_blank(steps: &[ProgramStepEdit]) -> bool {
+    steps
+        .iter()
+        .all(|step| matches!(step, ProgramStepEdit::Expr(MathEditNode::Placeholder)))
+}
+
+/// Body path that precedes branch `branch_index` (or the `else` body when
+/// `branch_index` is the branch count) of the `if` step at `step_path`.
+fn program_preceding_body(step_path: &ProgramPath, branch_index: usize) -> ProgramPath {
+    match branch_index.checked_sub(1) {
+        Some(previous) => step_path
+            .with(ProgramSegment::Branch(previous))
+            .with(ProgramSegment::Body),
+        None => step_path.with(ProgramSegment::Then),
+    }
+}
+
 /// Delete an empty program placeholder line, ascending through nested control
-/// blocks when their body becomes empty. Returns the new cursor target.
+/// blocks when their body becomes empty. Sibling bodies (`else`, `else if`,
+/// `on error`) that still hold lines are kept. Returns the new cursor target.
 fn program_delete_empty_step(
     steps: &mut Vec<ProgramStepEdit>,
     step_path: &ProgramPath,
@@ -1994,40 +2114,197 @@ fn program_delete_empty_step(
     }
     let mut remove_path = step_path.clone();
     loop {
-        let Some(last_position) = remove_path
-            .0
-            .iter()
-            .rposition(|segment| matches!(segment, ProgramSegment::Step(_)))
-        else {
+        let Some(ProgramSegment::Step(index)) = remove_path.0.last().cloned() else {
             return ProgramDeleteOutcome::NoOp;
         };
-        let ProgramSegment::Step(index) = remove_path.0[last_position] else {
-            return ProgramDeleteOutcome::NoOp;
-        };
+        let last_position = remove_path.0.len() - 1;
         let block_prefix = ProgramPath(remove_path.0[..last_position].to_vec());
         let Some((block, _)) = program_block_mut(steps, &remove_path.0) else {
             return ProgramDeleteOutcome::NoOp;
         };
         if block.len() > 1 {
             block.remove(index);
-            let new_index = if index == 0 { 0 } else { index - 1 };
             return ProgramDeleteOutcome::Removed {
-                target: block_prefix.with(ProgramSegment::Step(new_index)),
+                target: block_prefix.with(ProgramSegment::Step(index.saturating_sub(1))),
                 prefer_last: index > 0,
             };
         }
-        // The containing block only held this empty line. Clear the block and
-        // ascend to remove the control-flow step that owns it, until either a
-        // sibling exists or the root program itself unwraps to a placeholder.
-        block.clear();
+        // The containing block only held this empty line, so the construct
+        // that owns the block goes too, until either a sibling exists or the
+        // root program itself unwraps to a placeholder.
         if last_position == 0 {
             return ProgramDeleteOutcome::UnwrapRoot;
         }
-        let Some((owner_block_prefix, owner_index)) = program_enclosing_owner(&remove_path) else {
+        let Some((owner_prefix, owner_index)) = program_enclosing_owner(&remove_path) else {
             return ProgramDeleteOutcome::NoOp;
         };
-        remove_path = owner_block_prefix.with(ProgramSegment::Step(owner_index));
+        let owner_path = owner_prefix.with(ProgramSegment::Step(owner_index));
+        let Some((owner_block, _)) = program_block_mut(steps, &owner_path.0) else {
+            return ProgramDeleteOutcome::NoOp;
+        };
+        let slot = &remove_path.0[owner_path.0.len()..last_position];
+        match (&mut owner_block[owner_index], slot) {
+            (
+                ProgramStepEdit::If {
+                    branches,
+                    else_body,
+                    ..
+                },
+                [ProgramSegment::Else],
+            ) => {
+                *else_body = None;
+                return ProgramDeleteOutcome::Removed {
+                    target: program_preceding_body(&owner_path, branches.len()),
+                    prefer_last: true,
+                };
+            }
+            (
+                ProgramStepEdit::If { branches, .. },
+                [ProgramSegment::Branch(branch), ProgramSegment::Body],
+            ) if *branch < branches.len() => {
+                branches.remove(*branch);
+                return ProgramDeleteOutcome::Removed {
+                    target: program_preceding_body(&owner_path, *branch),
+                    prefer_last: true,
+                };
+            }
+            (
+                ProgramStepEdit::If {
+                    branches,
+                    else_body,
+                    ..
+                },
+                [ProgramSegment::Then],
+            ) if !branches.is_empty()
+                || else_body
+                    .as_ref()
+                    .is_some_and(|body| !program_steps_blank(body)) =>
+            {
+                return ProgramDeleteOutcome::MoveTo {
+                    target: owner_path.with(ProgramSegment::Condition),
+                };
+            }
+            (ProgramStepEdit::Try { body, on_error }, [segment]) => {
+                let from_body = *segment == ProgramSegment::Body;
+                let survivor = std::mem::take(if from_body { on_error } else { body });
+                if !program_steps_blank(&survivor) {
+                    let last_index = owner_index + survivor.len() - 1;
+                    owner_block.splice(owner_index..=owner_index, survivor);
+                    return ProgramDeleteOutcome::Removed {
+                        target: owner_prefix.with(ProgramSegment::Step(if from_body {
+                            owner_index
+                        } else {
+                            last_index
+                        })),
+                        prefer_last: !from_body,
+                    };
+                }
+            }
+            _ => {}
+        }
+        remove_path = owner_path;
     }
+}
+
+/// Dissolve a program construct whose header slot `field` is empty. Every
+/// filled header slot and body line survives as an ordinary program line.
+///
+/// Returns the replacement lines and, when the caret does not simply go to the
+/// start of the first one, the path of its target relative to the step.
+fn program_dissolve_step(
+    step: ProgramStepEdit,
+    field: &[ProgramSegment],
+) -> (Vec<ProgramStepEdit>, Option<Vec<ProgramSegment>>) {
+    let filled = |node: MathEditNode| {
+        (!matches!(node, MathEditNode::Placeholder)).then_some(ProgramStepEdit::Expr(node))
+    };
+    let mut focus_end = None;
+    let mut lines: Vec<ProgramStepEdit> = Vec::new();
+    match step {
+        ProgramStepEdit::Return(node) => lines.push(ProgramStepEdit::Expr(node)),
+        ProgramStepEdit::LocalAssign { target, expr } => {
+            if field == [ProgramSegment::Target] {
+                lines.push(ProgramStepEdit::Expr(expr));
+            } else {
+                lines.push(ProgramStepEdit::Expr(target));
+                focus_end = Some(Vec::new());
+            }
+        }
+        ProgramStepEdit::For {
+            var,
+            iterable,
+            body,
+        } => {
+            lines.extend(filled(var));
+            lines.extend(filled(iterable));
+            if !program_steps_blank(&body) {
+                lines.extend(body);
+            }
+        }
+        ProgramStepEdit::While { body, .. } => {
+            if !program_steps_blank(&body) {
+                lines = body;
+            }
+        }
+        ProgramStepEdit::If {
+            condition,
+            mut then_body,
+            mut branches,
+            else_body,
+        } => {
+            if let [ProgramSegment::Branch(index), ..] = field
+                && *index < branches.len()
+            {
+                let removed = branches.remove(*index);
+                let (previous, body_path) = match index.checked_sub(1) {
+                    Some(previous) => (
+                        &mut branches[previous].body,
+                        vec![ProgramSegment::Branch(previous), ProgramSegment::Body],
+                    ),
+                    None => (&mut then_body, vec![ProgramSegment::Then]),
+                };
+                if !program_steps_blank(&removed.body) {
+                    if program_steps_blank(previous) {
+                        previous.clear();
+                    }
+                    previous.extend(removed.body);
+                }
+                focus_end = Some(body_path);
+                lines.push(ProgramStepEdit::If {
+                    condition,
+                    then_body,
+                    branches,
+                    else_body,
+                });
+            } else {
+                if !program_steps_blank(&then_body) {
+                    lines = then_body;
+                }
+                if branches.is_empty() {
+                    lines.extend(
+                        else_body
+                            .filter(|body| !program_steps_blank(body))
+                            .into_iter()
+                            .flatten(),
+                    );
+                } else {
+                    // The first `else if` / `also if` becomes the leading `if`.
+                    let first = branches.remove(0);
+                    lines.push(ProgramStepEdit::If {
+                        condition: first.condition,
+                        then_body: first.body,
+                        branches,
+                        else_body,
+                    });
+                }
+            }
+        }
+        other => lines.push(other),
+    }
+    if lines.is_empty() {
+        lines.push(ProgramStepEdit::Expr(MathEditNode::Placeholder));
+    }
+    (lines, focus_end)
 }
 
 fn program_path_to_node(
@@ -2320,6 +2597,151 @@ pub enum MathEditStmt {
         /// Hide the keyword stack (`hide-keywords`).
         hide_keywords: bool,
     },
+    /// A symbolic evaluation of a definition (`lhs := rhs → keyword ...`), or
+    /// any symbolic evaluation with a numeric one behind it (`… = [unit]`).
+    SymbolicChain {
+        /// Statement left of the arrow: [`Bare`](Self::Bare),
+        /// [`Define`](Self::Define) or [`GlobalDefine`](Self::GlobalDefine).
+        /// Its slots keep the paths they have without the arrow.
+        base: Box<MathEditStmt>,
+        /// Stacked symbolic keyword commands.
+        keywords: Vec<SymbolicKeywordEdit>,
+        /// Hide the expression left of the arrow (`hide-lhs`).
+        hide_lhs: bool,
+        /// Hide the keyword stack (`hide-keywords`).
+        hide_keywords: bool,
+        /// True with a numeric evaluation `=` behind the symbolic one.
+        numeric: bool,
+        /// Display-unit slot of that `=`.
+        unit_slot: Option<MathEditNode>,
+    },
+}
+
+impl MathEditStmt {
+    /// The statement without a chained symbolic evaluation.
+    pub fn base(&self) -> &MathEditStmt {
+        match self {
+            Self::SymbolicChain { base, .. } => base.base(),
+            other => other,
+        }
+    }
+
+    /// True when the statement carries a symbolic evaluation arrow.
+    pub fn is_symbolic(&self) -> bool {
+        self.symbolic_keywords().is_some()
+    }
+
+    /// True when a numeric result follows the statement (`expr =`).
+    pub fn shows_value(&self) -> bool {
+        matches!(
+            self,
+            Self::Evaluate { .. } | Self::SymbolicChain { numeric: true, .. }
+        )
+    }
+
+    /// Keyword stack of the symbolic evaluation arrow, if there is one.
+    pub fn symbolic_keywords(&self) -> Option<&[SymbolicKeywordEdit]> {
+        match self {
+            Self::SymbolicEval { keywords, .. } | Self::SymbolicChain { keywords, .. } => {
+                Some(keywords)
+            }
+            _ => None,
+        }
+    }
+
+    fn symbolic_keywords_mut(&mut self) -> Option<&mut Vec<SymbolicKeywordEdit>> {
+        match self {
+            Self::SymbolicEval { keywords, .. } | Self::SymbolicChain { keywords, .. } => {
+                Some(keywords)
+            }
+            _ => None,
+        }
+    }
+
+    /// Slot of the expression that is defined or evaluated.
+    fn expression_step(&self) -> PathStep {
+        match self {
+            Self::Bare(_) => PathStep::StmtBare,
+            Self::Define { .. } => PathStep::StmtDefineRhs,
+            Self::GlobalDefine { .. } => PathStep::StmtGlobalRhs,
+            Self::Evaluate { .. } => PathStep::StmtEvalExpr,
+            Self::SymbolicEval { .. } => PathStep::StmtSymbolicExpr,
+            Self::SymbolicChain { base, .. } => base.expression_step(),
+        }
+    }
+
+    /// Node in the statement slot `step`.
+    fn slot(&self, step: &PathStep) -> Option<&MathEditNode> {
+        Some(match (self, step) {
+            (Self::Bare(node), PathStep::StmtBare) => node,
+            (Self::Define { lhs, .. }, PathStep::StmtDefineLhs) => lhs,
+            (Self::Define { rhs, .. }, PathStep::StmtDefineRhs) => rhs,
+            (Self::GlobalDefine { lhs, .. }, PathStep::StmtGlobalLhs) => lhs,
+            (Self::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
+            (Self::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
+            (
+                Self::Evaluate { unit_slot, .. } | Self::SymbolicChain { unit_slot, .. },
+                PathStep::StmtEvalUnit,
+            ) => unit_slot.as_ref()?,
+            (Self::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
+            (_, PathStep::StmtSymbolicKeyword(index)) => {
+                &self.symbolic_keywords()?.get(*index)?.name
+            }
+            (_, PathStep::StmtSymbolicKeywordArg(keyword, arg)) => {
+                self.symbolic_keywords()?.get(*keyword)?.args.get(*arg)?
+            }
+            (Self::SymbolicChain { base, .. }, _) => return base.slot(step),
+            _ => return None,
+        })
+    }
+
+    fn slot_mut(&mut self, step: &PathStep) -> Option<&mut MathEditNode> {
+        Some(match (self, step) {
+            (Self::Bare(node), PathStep::StmtBare) => node,
+            (Self::Define { lhs, .. }, PathStep::StmtDefineLhs) => lhs,
+            (Self::Define { rhs, .. }, PathStep::StmtDefineRhs) => rhs,
+            (Self::GlobalDefine { lhs, .. }, PathStep::StmtGlobalLhs) => lhs,
+            (Self::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
+            (Self::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
+            (
+                Self::Evaluate { unit_slot, .. } | Self::SymbolicChain { unit_slot, .. },
+                PathStep::StmtEvalUnit,
+            ) => unit_slot.as_mut()?,
+            (Self::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
+            (stmt, PathStep::StmtSymbolicKeyword(index)) => {
+                &mut stmt.symbolic_keywords_mut()?.get_mut(*index)?.name
+            }
+            (stmt, PathStep::StmtSymbolicKeywordArg(keyword, arg)) => stmt
+                .symbolic_keywords_mut()?
+                .get_mut(*keyword)?
+                .args
+                .get_mut(*arg)?,
+            (Self::SymbolicChain { base, .. }, _) => return base.slot_mut(step),
+            _ => return None,
+        })
+    }
+
+    /// Statement slots in reading order.
+    fn slot_steps(&self) -> Vec<PathStep> {
+        let mut steps = match self {
+            Self::Bare(_) => vec![PathStep::StmtBare],
+            Self::Define { .. } => vec![PathStep::StmtDefineLhs, PathStep::StmtDefineRhs],
+            Self::GlobalDefine { .. } => vec![PathStep::StmtGlobalLhs, PathStep::StmtGlobalRhs],
+            Self::Evaluate { .. } => vec![PathStep::StmtEvalExpr],
+            Self::SymbolicEval { .. } => vec![PathStep::StmtSymbolicExpr],
+            Self::SymbolicChain { base, .. } => base.slot_steps(),
+        };
+        for (index, keyword) in self.symbolic_keywords().into_iter().flatten().enumerate() {
+            steps.push(PathStep::StmtSymbolicKeyword(index));
+            for arg in 0..keyword.args.len() {
+                steps.push(PathStep::StmtSymbolicKeywordArg(index, arg));
+            }
+        }
+        if self.slot(&PathStep::StmtEvalUnit).is_some() {
+            steps.push(PathStep::StmtEvalUnit);
+        }
+        steps
+    }
 }
 
 /// One navigation step along a [`NodePath`].
@@ -2494,6 +2916,9 @@ pub struct EditCursor {
     pub selection_depth: usize,
     /// The whole leaf at `path` is selected (first `Space` in Prime).
     pub leaf_selected: bool,
+    /// Caret sits immediately after the structure at `path` (for example after a
+    /// fraction, power, parenthesis group, or call) without selecting it.
+    pub after_structure: bool,
 }
 
 impl EditCursor {
@@ -2504,6 +2929,18 @@ impl EditCursor {
             caret,
             selection_depth: 0,
             leaf_selected: false,
+            after_structure: false,
+        }
+    }
+
+    /// Create a caret positioned immediately after the structure at `path`.
+    pub fn after(path: NodePath) -> Self {
+        Self {
+            path,
+            caret: 0,
+            selection_depth: 0,
+            leaf_selected: false,
+            after_structure: true,
         }
     }
 
@@ -2564,6 +3001,24 @@ pub enum MathEditAction {
     ExpandSelection,
     /// Shrink structural selection one level down toward the caret.
     ShrinkSelection,
+    /// Drop the whole selection and keep the caret (`Escape`).
+    ContractSelection,
+    /// Extend the selection over what precedes it (`Shift+Left`).
+    SelectLeft,
+    /// Extend the selection over what follows it (`Shift+Right`).
+    SelectRight,
+    /// Extend the selection to the start of its slot or program line (`Shift+Home`).
+    SelectToStart,
+    /// Extend the selection to the end of its slot or program line (`Shift+End`).
+    SelectToEnd,
+    /// Move to the start of the expression or program line (`Home`).
+    MoveToStart,
+    /// Move to the end of the expression or program line (`End`).
+    MoveToEnd,
+    /// Move left over a whole token or structure (`Ctrl+Left`).
+    MoveTermLeft,
+    /// Move right over a whole token or structure (`Ctrl+Right`).
+    MoveTermRight,
     /// Move to the next editable slot (`Tab`).
     NextSlot,
     /// Move to the previous editable slot (`Shift+Tab`).
@@ -2618,7 +3073,11 @@ pub enum MathEditAction {
     /// Leave the current loop/if/try body and add a new outer program line
     /// after the enclosing control-flow block (`Shift+Enter`).
     ProgramExitBody,
-    /// Convert the current expression into a symbolic evaluation (`→`).
+    /// Append the prime operator to the function name at the cursor
+    /// (`Ctrl+'`), `f′(x)`. Repeating it raises the derivative order.
+    InsertPrime,
+    /// Append a symbolic evaluation (`→`) to the statement, wherever the cursor
+    /// is, or move to the keyword stack of the one already there.
     InsertSymbolicEval,
     /// Append a symbolic keyword or modifier to the `→` stack.
     AddSymbolicKeyword(&'static str),
@@ -2760,6 +3219,7 @@ struct EditorSnapshot {
     stmt: MathEditStmt,
     cursor: EditCursor,
     labels: Vec<(NodePath, IdentifierLabel)>,
+    raw_source: bool,
 }
 
 /// Pure 2D structural math editor state with undo/redo history.
@@ -2775,6 +3235,12 @@ pub struct StructEditor {
     /// next token typed becomes an argument (or next keyword) instead of
     /// gluing onto the keyword name (`parfracx`).
     symbolic_keyword_menu_open: bool,
+    /// Set while the tree holds stored source that does not parse. Characters
+    /// are then edited literally, and each edit retries the structural parse.
+    raw_source: bool,
+    /// Set right after `Space` selected a number, so that a letter typed next
+    /// attaches a unit to it (`3 m`) instead of replacing it.
+    space_selected_number: bool,
 }
 
 impl Default for StructEditor {
@@ -2828,6 +3294,8 @@ impl StructEditor {
             redo_stack: Vec::new(),
             max_history: DEFAULT_MAX_HISTORY,
             symbolic_keyword_menu_open: false,
+            raw_source: false,
+            space_selected_number: false,
         }
     }
 
@@ -2859,19 +3327,27 @@ impl StructEditor {
                 hide_keywords,
             } => MathEditStmt::SymbolicEval {
                 expr: MathEditNode::from_expr(expr),
-                keywords: keywords
-                    .iter()
-                    .map(|keyword| SymbolicKeywordEdit {
-                        name: MathEditNode::Token(keyword.name.clone()),
-                        args: keyword
-                            .arguments
-                            .iter()
-                            .map(MathEditNode::from_expr)
-                            .collect(),
-                    })
-                    .collect(),
+                keywords: keywords_from_core(keywords),
                 hide_lhs: *hide_lhs,
                 hide_keywords: *hide_keywords,
+            },
+            Statement::SymbolicChain {
+                base,
+                symbolic,
+                numeric,
+            } => MathEditStmt::SymbolicChain {
+                base: Box::new(match Self::from_statement(base).stmt {
+                    MathEditStmt::Evaluate { expr, .. } => MathEditStmt::Bare(expr),
+                    definition => definition,
+                }),
+                keywords: keywords_from_core(&symbolic.keywords),
+                hide_lhs: symbolic.hide_lhs,
+                hide_keywords: symbolic.hide_keywords,
+                numeric: numeric.is_some(),
+                unit_slot: numeric
+                    .as_ref()
+                    .and_then(|numeric| numeric.unit.as_ref())
+                    .map(MathEditNode::from_expr),
             },
             Statement::Evaluate(expr) => MathEditStmt::Evaluate {
                 expr: MathEditNode::from_expr(expr),
@@ -2888,6 +3364,8 @@ impl StructEditor {
             redo_stack: Vec::new(),
             max_history: DEFAULT_MAX_HISTORY,
             symbolic_keyword_menu_open: false,
+            raw_source: false,
+            space_selected_number: false,
         };
         if let Some(last_leaf) = editor.leaf_paths().pop() {
             let caret = editor
@@ -2944,6 +3422,28 @@ impl StructEditor {
         Ok(editor)
     }
 
+    /// Reopen a stored math source even when it is currently parse-invalid.
+    ///
+    /// Valid and placeholder-bearing sources are restored structurally through
+    /// [`Self::from_source`]. Any other stored source is kept verbatim in a
+    /// single leaf token positioned at the end so reopening an invalid region
+    /// never falls back to an empty placeholder editor or discards the
+    /// expression the user typed. The first edit that makes the text valid
+    /// again rebuilds the structural tree with the caret at the same place.
+    pub fn from_stored_source(src: &str) -> Self {
+        if let Ok(editor) = Self::from_source(src) {
+            return editor;
+        }
+        let mut editor = Self::new_empty();
+        if src.trim().is_empty() {
+            return editor;
+        }
+        editor.stmt = MathEditStmt::Bare(MathEditNode::Token(src.to_string()));
+        editor.cursor = EditCursor::new(NodePath::single(PathStep::StmtBare), src.chars().count());
+        editor.raw_source = true;
+        editor
+    }
+
     /// Parse canonical structural source that still contains placeholder slots,
     /// returning `None` for complete or unparseable sources.
     pub fn from_incomplete_source(src: &str) -> Option<Self> {
@@ -2992,6 +3492,9 @@ impl StructEditor {
                 caret: clamped_caret,
                 selection_depth: cursor.selection_depth.min(max_depth),
                 leaf_selected: cursor.leaf_selected,
+                after_structure: cursor.after_structure
+                    && cursor.selection_depth == 0
+                    && !cursor.leaf_selected,
             };
         }
     }
@@ -3041,25 +3544,25 @@ impl StructEditor {
     /// does not prevent evaluation (just like Mathcad's `F =`), so it is not
     /// counted as an unfinished placeholder here.
     pub fn has_placeholders(&self) -> bool {
-        match &self.stmt {
-            MathEditStmt::Bare(node) => node.has_placeholders(),
-            MathEditStmt::Define { lhs, rhs } | MathEditStmt::GlobalDefine { lhs, rhs } => {
-                lhs.has_placeholders() || rhs.has_placeholders()
-            }
-            MathEditStmt::Evaluate { expr, .. } => expr.has_placeholders(),
-            MathEditStmt::SymbolicEval { expr, keywords, .. } => {
-                expr.has_placeholders()
-                    || keywords
-                        .iter()
-                        .any(|keyword| keyword.args.iter().any(MathEditNode::has_placeholders))
-            }
-        }
+        self.stmt.slot_steps().iter().any(|step| {
+            !matches!(
+                step,
+                PathStep::StmtEvalUnit | PathStep::StmtSymbolicKeyword(_)
+            ) && self
+                .stmt
+                .slot(step)
+                .is_some_and(MathEditNode::has_placeholders)
+        })
     }
 
     /// Return the canonical source of the optional evaluation unit slot when filled.
     pub fn unit_slot_source(&self) -> Option<String> {
         match &self.stmt {
             MathEditStmt::Evaluate {
+                unit_slot: Some(node),
+                ..
+            }
+            | MathEditStmt::SymbolicChain {
                 unit_slot: Some(node),
                 ..
             } if !node.has_placeholders() => Some(node.to_canonical_source()),
@@ -3083,7 +3586,11 @@ impl StructEditor {
     /// Returns `None` cleanly whenever unfinished placeholders or incomplete
     /// tokens exist, so callers never surface noisy syntax errors mid-edit.
     pub fn to_statement(&self) -> Option<Statement> {
-        match &self.stmt {
+        Self::stmt_to_core(&self.stmt)
+    }
+
+    fn stmt_to_core(stmt: &MathEditStmt) -> Option<Statement> {
+        match stmt {
             MathEditStmt::Bare(node) => Some(Statement::Evaluate(node.to_expr()?)),
             MathEditStmt::Evaluate { expr, .. } => Some(Statement::Evaluate(expr.to_expr()?)),
             MathEditStmt::Define { lhs, rhs } => {
@@ -3099,32 +3606,29 @@ impl StructEditor {
                 keywords,
                 hide_lhs,
                 hide_keywords,
+            } => Some(Statement::SymbolicEval {
+                expr: expr.to_expr()?,
+                keywords: keywords_to_core(keywords)?,
+                hide_lhs: *hide_lhs,
+                hide_keywords: *hide_keywords,
+            }),
+            MathEditStmt::SymbolicChain {
+                base,
+                keywords,
+                hide_lhs,
+                hide_keywords,
+                numeric,
+                unit_slot,
             } => {
-                let expr = expr.to_expr()?;
-                let mut out = Vec::with_capacity(keywords.len());
-                for keyword in keywords {
-                    let MathEditNode::Token(name) = &keyword.name else {
-                        continue;
-                    };
-                    let name = name.trim();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let mut arguments = Vec::with_capacity(keyword.args.len());
-                    for arg in &keyword.args {
-                        arguments.push(arg.to_expr()?);
-                    }
-                    out.push(SymbolicKeyword {
-                        name: name.to_string(),
-                        arguments,
-                    });
-                }
-                Some(Statement::SymbolicEval {
-                    expr,
-                    keywords: out,
+                let symbolic = SymbolicSpec {
+                    keywords: keywords_to_core(keywords)?,
                     hide_lhs: *hide_lhs,
                     hide_keywords: *hide_keywords,
-                })
+                };
+                let numeric = numeric.then(|| NumericEval {
+                    unit: unit_slot.as_ref().and_then(MathEditNode::to_expr),
+                });
+                Some(Self::stmt_to_core(base)?.with_symbolic(symbolic, numeric))
             }
         }
     }
@@ -3151,20 +3655,16 @@ impl StructEditor {
     /// Convert the primary expression into a core [`Expr`] suitable for
     /// [`mathcrab_render::layout()`], returning `None` if incomplete.
     pub fn to_render_expr(&self) -> Option<Expr> {
-        match &self.stmt {
-            MathEditStmt::Bare(node) => node.to_expr(),
-            MathEditStmt::Define { rhs, .. } | MathEditStmt::GlobalDefine { rhs, .. } => {
-                rhs.to_expr()
-            }
-            MathEditStmt::Evaluate { expr, .. } | MathEditStmt::SymbolicEval { expr, .. } => {
-                expr.to_expr()
-            }
-        }
+        self.stmt.slot(&self.stmt.expression_step())?.to_expr()
     }
 
     /// Serialize the current editing tree to canonical linear Mathcrab source.
     pub fn to_canonical_source(&self) -> String {
-        match &self.stmt {
+        Self::stmt_source(&self.stmt)
+    }
+
+    fn stmt_source(stmt: &MathEditStmt) -> String {
+        match stmt {
             MathEditStmt::Bare(node) => node.to_canonical_source(),
             MathEditStmt::Define { lhs, rhs } => {
                 format!(
@@ -3180,50 +3680,30 @@ impl StructEditor {
                     rhs.to_canonical_source()
                 )
             }
-            MathEditStmt::Evaluate { expr, unit_slot } => match unit_slot {
-                Some(unit) if !matches!(unit, MathEditNode::Placeholder) => {
-                    format!(
-                        "{} = {}",
-                        expr.to_canonical_source(),
-                        unit.to_canonical_source()
-                    )
-                }
-                _ => format!("{} =", expr.to_canonical_source()),
-            },
+            MathEditStmt::Evaluate { expr, unit_slot } => {
+                expr.to_canonical_source() + &numeric_tail_source(unit_slot.as_ref())
+            }
             MathEditStmt::SymbolicEval {
                 expr,
                 keywords,
                 hide_lhs,
                 hide_keywords,
             } => {
-                let mut out = format!("{} →", expr.to_canonical_source());
-                let mut first = true;
-                for keyword in keywords {
-                    let name = keyword.name.to_canonical_source();
-                    if name == PLACEHOLDER_GLYPH || name.trim().is_empty() {
-                        continue;
-                    }
-                    if first {
-                        out.push(' ');
-                        first = false;
-                    } else {
-                        out.push_str(" → ");
-                    }
-                    out.push_str(&name);
-                    if !keyword.args.is_empty() {
-                        let args: Vec<String> = keyword
-                            .args
-                            .iter()
-                            .map(MathEditNode::to_canonical_source)
-                            .collect();
-                        out.push_str(&format!("({})", args.join(", ")));
-                    }
-                }
-                if *hide_lhs {
-                    out.push_str(" hide_lhs");
-                }
-                if *hide_keywords {
-                    out.push_str(" hide_keywords");
+                expr.to_canonical_source()
+                    + &symbolic_tail_source(keywords, *hide_lhs, *hide_keywords)
+            }
+            MathEditStmt::SymbolicChain {
+                base,
+                keywords,
+                hide_lhs,
+                hide_keywords,
+                numeric,
+                unit_slot,
+            } => {
+                let mut out = Self::stmt_source(base);
+                out.push_str(&symbolic_tail_source(keywords, *hide_lhs, *hide_keywords));
+                if *numeric {
+                    out.push_str(&numeric_tail_source(unit_slot.as_ref()));
                 }
                 out
             }
@@ -3301,10 +3781,22 @@ impl StructEditor {
         caret_width: f32,
     ) -> Option<Rect> {
         let entry = slot_map.entry_for(&self.cursor.path)?;
+        if self.cursor.after_structure {
+            return Some(Rect::new(
+                entry.rect.right(),
+                entry.rect.y,
+                caret_width.max(0.5),
+                entry.rect.height.max(entry.font_size),
+            ));
+        }
         let node = self.node_at(&self.cursor.path)?;
         let x_offset = match node {
             MathEditNode::Token(s) | MathEditNode::StringLit(s) => {
-                let prefix: String = s.chars().take(self.cursor.caret).collect();
+                let mut prefix: String = s.chars().take(self.cursor.caret).collect();
+                if matches!(node, MathEditNode::StringLit(_)) {
+                    // The opening quote is drawn in front of the text.
+                    prefix.insert(0, '"');
+                }
                 let is_ident = matches!(node, MathEditNode::Token(_))
                     && is_valid_identifier(s.trim())
                     && !is_reserved_name(s.trim());
@@ -3366,6 +3858,149 @@ impl StructEditor {
 
     /// Apply an editing action to the structural editor.
     pub fn apply(&mut self, action: MathEditAction) -> MathEditOutcome {
+        let after_space = std::mem::take(&mut self.space_selected_number);
+        if after_space
+            && let MathEditAction::InsertChar(ch) = action
+            && (ch.is_alphabetic() || matches!(ch, '°' | '℃' | '℉'))
+        {
+            // `3 m` attaches the unit instead of typing over the number.
+            let caret = self
+                .node_at(&self.cursor.path)
+                .map_or(0, MathEditNode::leaf_char_len);
+            self.cursor = EditCursor::new(self.cursor.path.clone(), caret);
+            if ch.is_alphabetic() {
+                return self.as_one_undo(|editor| {
+                    editor.insert_binary(BinaryOp::Mul);
+                    editor.insert_token_char(ch)
+                });
+            }
+        }
+        // Undo and redo restore the raw-source state along with the tree.
+        if !self.raw_source || matches!(action, MathEditAction::Undo | MathEditAction::Redo) {
+            return self.apply_action(action);
+        }
+        let had_selection = self.cursor.has_selection();
+        let source = self.to_canonical_source();
+        let outcome = match action {
+            MathEditAction::InsertChar(ch)
+                if !had_selection
+                    && matches!(self.stmt, MathEditStmt::Bare(MathEditNode::Token(_))) =>
+            {
+                self.insert_raw_char(ch)
+            }
+            action => self.apply_action(action),
+        };
+        if outcome == MathEditOutcome::Changed && self.to_canonical_source() != source {
+            if had_selection && matches!(self.stmt, MathEditStmt::Bare(MathEditNode::Token(_))) {
+                // The invalid source was selected and typed over.
+                self.raw_source = false;
+            } else {
+                self.rebuild_from_raw_source();
+            }
+        }
+        outcome
+    }
+
+    /// Insert `ch` literally into the flat token holding invalid source.
+    fn insert_raw_char(&mut self, ch: char) -> MathEditOutcome {
+        if ch.is_control() {
+            return MathEditOutcome::NoOp;
+        }
+        self.push_undo();
+        let caret = self.cursor.caret;
+        if let MathEditStmt::Bare(MathEditNode::Token(text)) = &mut self.stmt {
+            insert_char_at(text, caret, ch);
+            self.cursor.caret += 1;
+        }
+        MathEditOutcome::Changed
+    }
+
+    /// Replace invalid source by its structural tree once it parses, keeping
+    /// the undo history and the caret's place in the text.
+    fn rebuild_from_raw_source(&mut self) {
+        let Ok(mut rebuilt) = Self::from_source(&self.to_canonical_source()) else {
+            return;
+        };
+        if let Some(prefix) = self.source_before(&self.cursor.path, self.cursor.caret) {
+            rebuilt.move_caret_to_source(&prefix);
+        }
+        self.stmt = rebuilt.stmt;
+        self.cursor = rebuilt.cursor;
+        self.labels.clear();
+        self.raw_source = false;
+    }
+
+    /// Canonical source left of the caret position `caret` in the leaf `path`.
+    fn source_before(&self, path: &NodePath, caret: usize) -> Option<String> {
+        // A private-use character that cannot be part of valid source.
+        const MARK: char = '\u{F8FE}';
+        let mut marked = Self {
+            stmt: self.stmt.clone(),
+            ..Self::new_empty()
+        };
+        match marked.node_at_mut(path)? {
+            MathEditNode::Token(text) | MathEditNode::StringLit(text) => {
+                insert_char_at(text, caret, MARK);
+            }
+            slot @ MathEditNode::Placeholder => *slot = MathEditNode::Token(MARK.to_string()),
+            _ => return None,
+        }
+        let mut source = marked.to_canonical_source();
+        source.truncate(source.find(MARK)?);
+        Some(source)
+    }
+
+    /// Place the caret where the linear source `prefix` ends.
+    ///
+    /// Parsing may change spacing and grouping, so positions are matched by the
+    /// number of name and number characters before them. Behind a closing
+    /// parenthesis the group is selected, as when `)` is typed.
+    fn move_caret_to_source(&mut self, prefix: &str) {
+        let is_text = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '′' | '.' | '°');
+        let measure = |source: &str| {
+            (
+                source.chars().filter(|ch| is_text(*ch)).count(),
+                source.trim_end().chars().next_back().is_some_and(is_text),
+            )
+        };
+        let closed = prefix
+            .chars()
+            .rev()
+            .filter(|ch| !ch.is_whitespace())
+            .take_while(|ch| *ch == ')')
+            .count();
+        let (count, after_text) = measure(prefix);
+        // Only the end of the last operand lies directly before a `)`.
+        let after_text = after_text || closed > 0;
+        let mut best: Option<((usize, bool), EditCursor)> = None;
+        for path in self.leaf_paths() {
+            let len = self.node_at(&path).map_or(0, MathEditNode::leaf_char_len);
+            for caret in 0..=len {
+                let Some(before) = self.source_before(&path, caret) else {
+                    continue;
+                };
+                let (leaf_count, leaf_after_text) = measure(&before);
+                let distance = (count.abs_diff(leaf_count), after_text != leaf_after_text);
+                if best.as_ref().is_none_or(|(least, _)| distance < *least) {
+                    best = Some((distance, EditCursor::new(path.clone(), caret)));
+                }
+            }
+        }
+        if let Some((_, cursor)) = best {
+            self.cursor = cursor;
+        }
+        let groups = (1..self.cursor.path.len()).rev().filter(|depth| {
+            matches!(
+                self.cursor.path.0[*depth],
+                PathStep::ParensInner | PathStep::CallArg(_)
+            )
+        });
+        if let Some(depth) = groups.take(closed).last() {
+            self.cursor.selection_depth = self.cursor.path.len() - depth;
+        }
+    }
+
+    fn apply_action(&mut self, action: MathEditAction) -> MathEditOutcome {
         if !matches!(
             action,
             MathEditAction::InsertChar(_) | MathEditAction::AddSymbolicKeyword(_)
@@ -3384,26 +4019,21 @@ impl StructEditor {
             MathEditAction::Redo => self.redo(),
             MathEditAction::ExpandSelection => self.expand_selection(),
             MathEditAction::ShrinkSelection => self.shrink_selection(),
+            MathEditAction::ContractSelection => self.contract_selection(),
+            MathEditAction::SelectLeft => self.extend_selection(true, false),
+            MathEditAction::SelectRight => self.extend_selection(false, false),
+            MathEditAction::SelectToStart => self.extend_selection(true, true),
+            MathEditAction::SelectToEnd => self.extend_selection(false, true),
+            MathEditAction::MoveToStart => self.move_to_edge(true),
+            MathEditAction::MoveToEnd => self.move_to_edge(false),
+            MathEditAction::MoveTermLeft => self.move_term_left(),
+            MathEditAction::MoveTermRight => self.move_term_right(),
             MathEditAction::NextSlot => self.move_slot(1),
             MathEditAction::PrevSlot => self.move_slot(-1),
             MathEditAction::MoveLeft => self.move_left(),
             MathEditAction::MoveRight => self.move_right(),
-            MathEditAction::MoveUp => {
-                let outcome = self.move_vertical(true);
-                if outcome == MathEditOutcome::NoOp {
-                    self.program_move_line(true)
-                } else {
-                    outcome
-                }
-            }
-            MathEditAction::MoveDown => {
-                let outcome = self.move_vertical(false);
-                if outcome == MathEditOutcome::NoOp {
-                    self.program_move_line(false)
-                } else {
-                    outcome
-                }
-            }
+            MathEditAction::MoveUp => self.move_line(true),
+            MathEditAction::MoveDown => self.move_line(false),
             MathEditAction::ToggleGreek => self.toggle_greek(),
             MathEditAction::ToggleSubscript => self.toggle_subscript(),
             MathEditAction::NthRoot => self.insert_nth_root(),
@@ -3430,6 +4060,7 @@ impl StructEditor {
             MathEditAction::InsertProgramStatement(kind) => self.insert_program_statement(kind),
             MathEditAction::ProgramAddStep => self.program_add_step(),
             MathEditAction::ProgramExitBody => self.program_exit_body(false),
+            MathEditAction::InsertPrime => self.insert_prime(),
             MathEditAction::InsertSymbolicEval => self.insert_symbolic_eval(),
             MathEditAction::AddSymbolicKeyword(name) => self.add_symbolic_keyword(name),
             MathEditAction::RemoveSymbolicKeyword => self.remove_symbolic_keyword(),
@@ -3451,59 +4082,13 @@ impl StructEditor {
     /// Borrow the node at `path`, if valid.
     pub fn node_at(&self, path: &NodePath) -> Option<&MathEditNode> {
         let (first, rest) = path.0.split_first()?;
-        let root = match (&self.stmt, first) {
-            (MathEditStmt::Bare(node), PathStep::StmtBare) => node,
-            (MathEditStmt::Define { lhs, .. }, PathStep::StmtDefineLhs) => lhs,
-            (MathEditStmt::Define { rhs, .. }, PathStep::StmtDefineRhs) => rhs,
-            (MathEditStmt::GlobalDefine { lhs, .. }, PathStep::StmtGlobalLhs) => lhs,
-            (MathEditStmt::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
-            (MathEditStmt::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
-            (
-                MathEditStmt::Evaluate {
-                    unit_slot: Some(unit),
-                    ..
-                },
-                PathStep::StmtEvalUnit,
-            ) => unit,
-            (MathEditStmt::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
-            (MathEditStmt::SymbolicEval { keywords, .. }, PathStep::StmtSymbolicKeyword(index)) => {
-                &keywords.get(*index)?.name
-            }
-            (
-                MathEditStmt::SymbolicEval { keywords, .. },
-                PathStep::StmtSymbolicKeywordArg(keyword, arg),
-            ) => keywords.get(*keyword)?.args.get(*arg)?,
-            _ => return None,
-        };
+        let root = self.stmt.slot(first)?;
         get_node_rel(root, rest)
     }
 
     fn node_at_mut(&mut self, path: &NodePath) -> Option<&mut MathEditNode> {
         let (first, rest) = path.0.split_first()?;
-        let root = match (&mut self.stmt, first) {
-            (MathEditStmt::Bare(node), PathStep::StmtBare) => node,
-            (MathEditStmt::Define { lhs, .. }, PathStep::StmtDefineLhs) => lhs,
-            (MathEditStmt::Define { rhs, .. }, PathStep::StmtDefineRhs) => rhs,
-            (MathEditStmt::GlobalDefine { lhs, .. }, PathStep::StmtGlobalLhs) => lhs,
-            (MathEditStmt::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
-            (MathEditStmt::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
-            (
-                MathEditStmt::Evaluate {
-                    unit_slot: Some(unit),
-                    ..
-                },
-                PathStep::StmtEvalUnit,
-            ) => unit,
-            (MathEditStmt::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
-            (MathEditStmt::SymbolicEval { keywords, .. }, PathStep::StmtSymbolicKeyword(index)) => {
-                &mut keywords.get_mut(*index)?.name
-            }
-            (
-                MathEditStmt::SymbolicEval { keywords, .. },
-                PathStep::StmtSymbolicKeywordArg(keyword, arg),
-            ) => keywords.get_mut(*keyword)?.args.get_mut(*arg)?,
-            _ => return None,
-        };
+        let root = self.stmt.slot_mut(first)?;
         get_node_rel_mut(root, rest)
     }
 
@@ -3512,11 +4097,33 @@ impl StructEditor {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
             labels: self.labels.clone(),
+            raw_source: self.raw_source,
         });
         if self.undo_stack.len() > self.max_history {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
+    }
+
+    /// Run `edit` so that everything it changes becomes a single undo step.
+    fn as_one_undo<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> T {
+        let before = EditorSnapshot {
+            stmt: self.stmt.clone(),
+            cursor: self.cursor.clone(),
+            labels: self.labels.clone(),
+            raw_source: self.raw_source,
+        };
+        let history = std::mem::take(&mut self.undo_stack);
+        let result = edit(self);
+        let recorded = !self.undo_stack.is_empty();
+        self.undo_stack = history;
+        if recorded {
+            self.undo_stack.push(before);
+            if self.undo_stack.len() > self.max_history {
+                self.undo_stack.remove(0);
+            }
+        }
+        result
     }
 
     fn undo(&mut self) -> MathEditOutcome {
@@ -3527,10 +4134,12 @@ impl StructEditor {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
             labels: self.labels.clone(),
+            raw_source: self.raw_source,
         });
         self.stmt = prev.stmt;
         self.cursor = prev.cursor;
         self.labels = prev.labels;
+        self.raw_source = prev.raw_source;
         MathEditOutcome::Changed
     }
 
@@ -3542,15 +4151,22 @@ impl StructEditor {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
             labels: self.labels.clone(),
+            raw_source: self.raw_source,
         });
         self.stmt = next.stmt;
         self.cursor = next.cursor;
         self.labels = next.labels;
+        self.raw_source = next.raw_source;
         MathEditOutcome::Changed
     }
 
     /// Widen the selection one level: the leaf first, then each ancestor.
     fn expand_selection(&mut self) -> MathEditOutcome {
+        if self.cursor.after_structure {
+            let structure = self.cursor.path.clone();
+            self.select_structure(&structure);
+            return MathEditOutcome::Changed;
+        }
         if !self.cursor.has_selection() && self.cursor_leaf_has_text() {
             self.cursor.leaf_selected = true;
             return MathEditOutcome::Changed;
@@ -3562,6 +4178,24 @@ impl StructEditor {
         } else {
             MathEditOutcome::NoOp
         }
+    }
+
+    /// Select the whole node at `path`, keeping the caret leaf inside it.
+    fn select_structure(&mut self, path: &NodePath) {
+        let leaf = if !self.cursor.after_structure && self.cursor.path.0.starts_with(&path.0) {
+            self.cursor.path.clone()
+        } else {
+            self.last_leaf_under(path).unwrap_or_else(|| path.clone())
+        };
+        let selection_depth = leaf.len() - path.len();
+        let caret = self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len);
+        self.cursor = EditCursor {
+            path: leaf,
+            caret,
+            selection_depth,
+            leaf_selected: selection_depth == 0,
+            after_structure: false,
+        };
     }
 
     fn shrink_selection(&mut self) -> MathEditOutcome {
@@ -3578,6 +4212,256 @@ impl StructEditor {
         }
     }
 
+    /// Drop the selection but stay in the leaf it grew from.
+    fn contract_selection(&mut self) -> MathEditOutcome {
+        if !self.cursor.has_selection() {
+            return MathEditOutcome::NoOp;
+        }
+        self.cursor.selection_depth = 0;
+        self.cursor.leaf_selected = false;
+        MathEditOutcome::Changed
+    }
+
+    /// Leaves of the program line holding the caret, or `None` outside programs.
+    fn program_line_leaves(&self) -> Option<Vec<NodePath>> {
+        let (program_path, _) = self.cursor_program_info()?;
+        let Some(MathEditNode::Program(steps)) = self.node_at(&program_path) else {
+            return None;
+        };
+        let mut lines = Vec::new();
+        collect_program_visual_lines(steps, &ProgramPath::new(), &program_path, &mut lines);
+        lines.into_iter().find(|line| {
+            line.iter()
+                .any(|leaf| leaf.0.starts_with(&self.cursor.path.0))
+        })
+    }
+
+    /// `Home`/`End`: the edge of the program line holding the caret, or of the
+    /// whole expression.
+    fn move_to_edge(&mut self, start: bool) -> MathEditOutcome {
+        let leaves = self
+            .program_line_leaves()
+            .unwrap_or_else(|| self.leaf_paths());
+        let leaf = if start { leaves.first() } else { leaves.last() };
+        let Some(leaf) = leaf else {
+            return MathEditOutcome::NoOp;
+        };
+        let cursor = if start {
+            EditCursor::new(leaf.clone(), 0)
+        } else {
+            self.cursor_at_end(leaf, 1)
+        };
+        self.move_cursor_to(cursor)
+    }
+
+    fn move_cursor_to(&mut self, cursor: EditCursor) -> MathEditOutcome {
+        if self.cursor == cursor {
+            return MathEditOutcome::NoOp;
+        }
+        self.cursor = cursor;
+        MathEditOutcome::Changed
+    }
+
+    /// Caret position behind `leaf` and behind every structure ending with it,
+    /// without leaving the first `min_len` path steps or a program line.
+    fn cursor_at_end(&self, leaf: &NodePath, min_len: usize) -> EditCursor {
+        let node = self.node_at(leaf);
+        let end = EditCursor::new(leaf.clone(), node.map_or(0, MathEditNode::leaf_char_len));
+        if matches!(node, Some(MathEditNode::Placeholder)) {
+            return end;
+        }
+        let mut outermost = None;
+        let mut child = leaf.clone();
+        while child.len() > min_len
+            && let Some(parent) = child.parent()
+        {
+            let step = child.last();
+            if matches!(step, Some(PathStep::Program(_)))
+                || self.last_leaf_under(&parent).as_ref() != Some(leaf)
+            {
+                break;
+            }
+            if is_exitable_slot(step.as_ref()) {
+                outermost = Some(parent.clone());
+            }
+            child = parent;
+        }
+        outermost.map_or(end, EditCursor::after)
+    }
+
+    /// Outermost 2D structure next to the caret that starts (or ends) with
+    /// `leaf` and does not contain the caret.
+    fn adjacent_structure(&self, leaf: &NodePath, starts_with_leaf: bool) -> Option<NodePath> {
+        let mut found = None;
+        let mut path = leaf.clone();
+        while let Some(parent) = path.parent() {
+            let edge = if starts_with_leaf {
+                self.first_leaf_under(&parent)
+            } else {
+                self.last_leaf_under(&parent)
+            };
+            if self.cursor.path.0.starts_with(&parent.0) || edge.as_ref() != Some(leaf) {
+                break;
+            }
+            if self
+                .node_at(&parent)
+                .is_some_and(|node| !node.is_inline_operator())
+            {
+                found = Some(parent.clone());
+            }
+            path = parent;
+        }
+        found
+    }
+
+    fn move_term_left(&mut self) -> MathEditOutcome {
+        if self.cursor.after_structure || self.cursor.has_selection() {
+            let path = self.cursor.selected_path();
+            let start = self.first_leaf_under(&path).unwrap_or(path);
+            return self.move_cursor_to(EditCursor::new(start, 0));
+        }
+        if self.cursor.caret > 0 {
+            self.cursor.caret = 0;
+            return MathEditOutcome::Changed;
+        }
+        let leaves = self.leaf_paths();
+        let Some(pos) = leaves.iter().position(|path| path == &self.cursor.path) else {
+            return MathEditOutcome::NoOp;
+        };
+        let Some(previous) = pos.checked_sub(1).map(|index| leaves[index].clone()) else {
+            return MathEditOutcome::NoOp;
+        };
+        let start = self
+            .adjacent_structure(&previous, false)
+            .and_then(|structure| self.first_leaf_under(&structure))
+            .unwrap_or(previous);
+        self.move_cursor_to(EditCursor::new(start, 0))
+    }
+
+    fn move_term_right(&mut self) -> MathEditOutcome {
+        if self.cursor.has_selection() {
+            let selected = self.cursor.selected_path();
+            let Some(last) = self.last_leaf_under(&selected) else {
+                return MathEditOutcome::NoOp;
+            };
+            return self.move_cursor_to(self.cursor_at_end(&last, selected.len()));
+        }
+        let leaf_len = self
+            .node_at(&self.cursor.path)
+            .map_or(0, MathEditNode::leaf_char_len);
+        if !self.cursor.after_structure && self.cursor.caret < leaf_len {
+            self.cursor.caret = leaf_len;
+            return MathEditOutcome::Changed;
+        }
+        let Some(last) = self.last_leaf_under(&self.cursor.path) else {
+            return MathEditOutcome::NoOp;
+        };
+        let leaves = self.leaf_paths();
+        let next = leaves
+            .iter()
+            .position(|path| path == &last)
+            .and_then(|pos| leaves.get(pos + 1).cloned());
+        // Leave the enclosing slot first, exactly as Right does.
+        let mut left = self.clone();
+        if left.move_right() == MathEditOutcome::Changed && left.cursor.after_structure {
+            self.cursor = left.cursor;
+            return MathEditOutcome::Changed;
+        }
+        let Some(next) = next else {
+            return MathEditOutcome::NoOp;
+        };
+        let cursor = if let Some(structure) = self.adjacent_structure(&next, true) {
+            EditCursor::after(structure)
+        } else {
+            let caret = self.node_at(&next).map_or(0, MathEditNode::leaf_char_len);
+            EditCursor::new(next, caret)
+        };
+        self.move_cursor_to(cursor)
+    }
+
+    /// Widen the selection towards one side, by one operand or (`all`) up to
+    /// the edge of the enclosing slot or program line. Never moves the caret
+    /// without selecting.
+    fn extend_selection(&mut self, left: bool, all: bool) -> MathEditOutcome {
+        let before = self.cursor.clone();
+        let scope = self.program_line_leaves().unwrap_or_else(|| {
+            let root = self.cursor.path.0.first().cloned();
+            let mut leaves = self.leaf_paths();
+            leaves.retain(|leaf| leaf.0.first() == root.as_ref());
+            leaves
+        });
+        if !self.cursor.has_selection() {
+            // The token or structure is selected first, unless the caret is
+            // already at the edge the selection grows from.
+            let leaf_len = self
+                .node_at(&self.cursor.path)
+                .map_or(0, MathEditNode::leaf_char_len);
+            let selects_own = if self.cursor.after_structure {
+                left
+            } else if left {
+                self.cursor.caret > 0
+            } else {
+                self.cursor.caret < leaf_len
+            };
+            if self.cursor.after_structure {
+                let structure = self.cursor.path.clone();
+                self.select_structure(&structure);
+            } else {
+                self.cursor.leaf_selected = leaf_len > 0;
+            }
+            if selects_own && !all {
+                return MathEditOutcome::Changed;
+            }
+            if selects_own {
+                self.widen_selection(&scope, left, all);
+                return MathEditOutcome::Changed;
+            }
+        }
+        if self.widen_selection(&scope, left, all) {
+            MathEditOutcome::Changed
+        } else {
+            self.cursor = before;
+            MathEditOutcome::NoOp
+        }
+    }
+
+    /// Select an ancestor reaching further to one side inside `scope`.
+    fn widen_selection(&mut self, scope: &[NodePath], left: bool, all: bool) -> bool {
+        let edge = |path: &NodePath| {
+            if left {
+                self.first_leaf_under(path)
+            } else {
+                self.last_leaf_under(path)
+            }
+        };
+        let start = edge(&self.cursor.selected_path());
+        let mut reached = start;
+        let mut best = None;
+        for depth in self.cursor.selection_depth + 1..self.cursor.path.len() {
+            let path = NodePath(self.cursor.path.0[..self.cursor.path.len() - depth].to_vec());
+            let inside = [self.first_leaf_under(&path), self.last_leaf_under(&path)]
+                .iter()
+                .all(|leaf| leaf.as_ref().is_some_and(|leaf| scope.contains(leaf)));
+            if !inside {
+                break;
+            }
+            let ancestor_edge = edge(&path);
+            if ancestor_edge != reached {
+                reached = ancestor_edge;
+                best = Some(depth);
+                if !all {
+                    break;
+                }
+            }
+        }
+        let Some(depth) = best else {
+            return false;
+        };
+        self.cursor.selection_depth = depth;
+        self.cursor.leaf_selected = false;
+        true
+    }
+
     fn cursor_leaf_has_text(&self) -> bool {
         self.node_at(&self.cursor.path)
             .is_some_and(|node| node.leaf_char_len() > 0)
@@ -3585,44 +4469,9 @@ impl StructEditor {
 
     fn leaf_paths(&self) -> Vec<NodePath> {
         let mut out = Vec::new();
-        match &self.stmt {
-            MathEditStmt::Bare(node) => {
-                collect_leaves(node, &NodePath::single(PathStep::StmtBare), &mut out);
-            }
-            MathEditStmt::Define { lhs, rhs } => {
-                collect_leaves(lhs, &NodePath::single(PathStep::StmtDefineLhs), &mut out);
-                collect_leaves(rhs, &NodePath::single(PathStep::StmtDefineRhs), &mut out);
-            }
-            MathEditStmt::GlobalDefine { lhs, rhs } => {
-                collect_leaves(lhs, &NodePath::single(PathStep::StmtGlobalLhs), &mut out);
-                collect_leaves(rhs, &NodePath::single(PathStep::StmtGlobalRhs), &mut out);
-            }
-            MathEditStmt::Evaluate { expr, unit_slot } => {
-                collect_leaves(expr, &NodePath::single(PathStep::StmtEvalExpr), &mut out);
-                if let Some(unit) = unit_slot {
-                    collect_leaves(unit, &NodePath::single(PathStep::StmtEvalUnit), &mut out);
-                }
-            }
-            MathEditStmt::SymbolicEval { expr, keywords, .. } => {
-                collect_leaves(
-                    expr,
-                    &NodePath::single(PathStep::StmtSymbolicExpr),
-                    &mut out,
-                );
-                for (index, keyword) in keywords.iter().enumerate() {
-                    collect_leaves(
-                        &keyword.name,
-                        &NodePath::single(PathStep::StmtSymbolicKeyword(index)),
-                        &mut out,
-                    );
-                    for (arg_index, arg) in keyword.args.iter().enumerate() {
-                        collect_leaves(
-                            arg,
-                            &NodePath::single(PathStep::StmtSymbolicKeywordArg(index, arg_index)),
-                            &mut out,
-                        );
-                    }
-                }
+        for step in self.stmt.slot_steps() {
+            if let Some(node) = self.stmt.slot(&step) {
+                collect_leaves(node, &NodePath::single(step), &mut out);
             }
         }
         out
@@ -3643,6 +4492,14 @@ impl StructEditor {
     }
 
     fn move_slot(&mut self, delta: isize) -> MathEditOutcome {
+        // Right after a structure the closest slot to the left is the
+        // structure's own last one; Tab continues from there.
+        if self.enter_from_after_structure() {
+            if delta > 0 {
+                self.move_slot(delta);
+            }
+            return MathEditOutcome::Changed;
+        }
         let leaves = self.leaf_paths();
         let Some(pos) = leaves.iter().position(|p| p == &self.cursor.path) else {
             return MathEditOutcome::NoOp;
@@ -3669,7 +4526,78 @@ impl StructEditor {
         MathEditOutcome::Changed
     }
 
+    fn leaves_under(&self, root: &NodePath) -> Vec<NodePath> {
+        let Some(node) = self.node_at(root) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_leaves(node, root, &mut out);
+        out
+    }
+
+    fn next_leaf_after_subtree(&self, node_path: &NodePath) -> Option<NodePath> {
+        let last = self.last_leaf_under(node_path)?;
+        let leaves = self.leaf_paths();
+        let pos = leaves.iter().position(|path| path == &last)?;
+        leaves.get(pos + 1).cloned()
+    }
+
+    /// Innermost exitable structure (fraction denominator, power exponent,
+    /// parenthesis/call argument, and so on) whose final leaf is `leaf`.
+    fn exit_target_for_leaf(&self, leaf: &NodePath) -> Option<NodePath> {
+        let mut child = leaf.clone();
+        while let Some(parent) = child.parent() {
+            let step = child.last()?;
+            if is_exitable_slot(Some(&step)) && self.last_leaf_under(&parent).as_ref() == Some(leaf)
+            {
+                return Some(parent);
+            }
+            child = parent;
+        }
+        None
+    }
+
+    /// Move into `target_root` preserving the leaf ordinal and character offset
+    /// within `source_root` as far as the target slot allows.
+    fn move_between_slots(&mut self, source_root: &NodePath, target_root: &NodePath) -> bool {
+        let source_leaves = self.leaves_under(source_root);
+        let current_leaf = if self.cursor.after_structure {
+            self.last_leaf_under(&self.cursor.path)
+        } else {
+            Some(self.cursor.path.clone())
+        };
+        let Some(current_leaf) = current_leaf else {
+            return false;
+        };
+        let Some(source_index) = source_leaves.iter().position(|path| path == &current_leaf) else {
+            return false;
+        };
+        let target_leaves = self.leaves_under(target_root);
+        if target_leaves.is_empty() {
+            return false;
+        }
+        let target_index = source_index.min(target_leaves.len() - 1);
+        let target = target_leaves[target_index].clone();
+        let caret = if self.cursor.after_structure {
+            self.node_at(&target).map_or(0, MathEditNode::leaf_char_len)
+        } else {
+            self.cursor
+                .caret
+                .min(self.node_at(&target).map_or(0, MathEditNode::leaf_char_len))
+        };
+        self.cursor = EditCursor::new(target, caret);
+        true
+    }
+
     fn move_left(&mut self) -> MathEditOutcome {
+        if self.cursor.after_structure {
+            let Some(last) = self.last_leaf_under(&self.cursor.path) else {
+                return MathEditOutcome::NoOp;
+            };
+            let caret = self.node_at(&last).map_or(0, MathEditNode::leaf_char_len);
+            self.cursor = EditCursor::new(last, caret);
+            return MathEditOutcome::Changed;
+        }
         if self.cursor.has_selection() {
             let sel = self.cursor.selected_path();
             if let Some(first) = self.first_leaf_under(&sel) {
@@ -3722,11 +4650,41 @@ impl StructEditor {
             self.cursor.selection_depth = 0;
             return MathEditOutcome::Changed;
         }
+        if self.cursor.after_structure {
+            // Climb out of the next enclosing structural slot first (for
+            // example the power inside `sqrt(3^2)`).
+            let current = self.cursor.path.clone();
+            if let Some(parent) = current.parent()
+                && is_exitable_slot(current.last().as_ref())
+                && self.last_leaf_under(&parent) == self.last_leaf_under(&current)
+            {
+                self.cursor = EditCursor::after(parent);
+                return MathEditOutcome::Changed;
+            }
+            if let Some(next) = self.next_leaf_after_subtree(&current) {
+                self.cursor = EditCursor::new(next, 0);
+                return MathEditOutcome::Changed;
+            }
+            return MathEditOutcome::NoOp;
+        }
+        let is_placeholder = matches!(
+            self.node_at(&self.cursor.path),
+            Some(MathEditNode::Placeholder)
+        );
         let char_len = self
             .node_at(&self.cursor.path)
             .map_or(0, MathEditNode::leaf_char_len);
         if self.cursor.caret < char_len {
             self.cursor.caret += 1;
+            return MathEditOutcome::Changed;
+        }
+        // At the end of the last leaf of an exitable structural slot, stop
+        // immediately after the structure instead of selecting the wrapper.
+        if let Some(exit) = self.exit_target_for_leaf(&self.cursor.path) {
+            if is_placeholder {
+                return MathEditOutcome::NoOp;
+            }
+            self.cursor = EditCursor::after(exit);
             return MathEditOutcome::Changed;
         }
         let leaves = self.leaf_paths();
@@ -3742,16 +4700,36 @@ impl StructEditor {
         if self.cursor_in_program() && self.program_current_path_in_nested_block() {
             return self.program_exit_body(false);
         }
-        // At the end of a structural box with no following leaf (e.g. `3^2` at end of exponent):
-        // step out by expanding selection one level so subsequent `+`/`-`/`*` attach to the wrapper.
-        let max_depth = self.cursor.path.len().saturating_sub(1);
-        if self.cursor.selection_depth < max_depth
-            && is_exitable_slot(self.cursor.path.last().as_ref())
-        {
-            self.cursor.selection_depth += 1;
-            return MathEditOutcome::Changed;
-        }
         MathEditOutcome::NoOp
+    }
+
+    /// Leave the caret position right after a structure for the end of the
+    /// structure's last leaf. Returns `false` when there was nothing to leave.
+    fn enter_from_after_structure(&mut self) -> bool {
+        if !self.cursor.after_structure {
+            return false;
+        }
+        let Some(last) = self.last_leaf_under(&self.cursor.path) else {
+            return false;
+        };
+        let caret = self.node_at(&last).map_or(0, MathEditNode::leaf_char_len);
+        self.cursor = EditCursor::new(last, caret);
+        true
+    }
+
+    /// Up/Down: the nearest 2D structure first, then the program line above
+    /// or below.
+    fn move_line(&mut self, up: bool) -> MathEditOutcome {
+        let entered = self.enter_from_after_structure();
+        let mut outcome = self.move_vertical(up);
+        if outcome == MathEditOutcome::NoOp {
+            outcome = self.program_move_line(up);
+        }
+        if entered {
+            MathEditOutcome::Changed
+        } else {
+            outcome
+        }
     }
 
     fn move_vertical(&mut self, up: bool) -> MathEditOutcome {
@@ -3759,41 +4737,81 @@ impl StructEditor {
         for depth in (1..self.cursor.path.len()).rev() {
             let step = self.cursor.path.0[depth].clone();
             let parent_path = NodePath(self.cursor.path.0[..depth].to_vec());
-            let target_step = match (step, up) {
-                (PathStep::FractionDen, true) => Some(PathStep::FractionNum),
-                (PathStep::FractionNum, false) => Some(PathStep::FractionDen),
-                (PathStep::PowerBase, true) => Some(PathStep::PowerExp),
-                (PathStep::PowerExp, false) => Some(PathStep::PowerBase),
-                (PathStep::IndexArg(_), true) => Some(PathStep::IndexTarget),
-                (PathStep::IndexTarget, false) => Some(PathStep::IndexArg(0)),
-                (PathStep::IntegralLower, true) => Some(PathStep::IntegralUpper),
-                (PathStep::IntegralUpper, false) => Some(PathStep::IntegralLower),
-                (PathStep::BigOpLower, true) => match self.node_at(&parent_path) {
-                    Some(MathEditNode::BigOperator { upper: Some(_), .. }) => {
-                        Some(PathStep::BigOpUpper)
+            let target_step = match (self.node_at(&parent_path), step.clone(), up) {
+                (Some(MathEditNode::Fraction { .. }), PathStep::FractionDen, true) => {
+                    Some(PathStep::FractionNum)
+                }
+                (Some(MathEditNode::Fraction { .. }), PathStep::FractionNum, false) => {
+                    Some(PathStep::FractionDen)
+                }
+                (Some(MathEditNode::Power { .. }), PathStep::PowerBase, true) => {
+                    Some(PathStep::PowerExp)
+                }
+                (Some(MathEditNode::Power { .. }), PathStep::PowerExp, false) => {
+                    Some(PathStep::PowerBase)
+                }
+                (Some(MathEditNode::NthRoot { .. }), PathStep::NthRootRadicand, true) => {
+                    Some(PathStep::NthRootIndex)
+                }
+                (Some(MathEditNode::NthRoot { .. }), PathStep::NthRootIndex, false) => {
+                    Some(PathStep::NthRootRadicand)
+                }
+                (Some(MathEditNode::Index { .. }), PathStep::IndexArg(_), true) => {
+                    Some(PathStep::IndexTarget)
+                }
+                (Some(MathEditNode::Index { .. }), PathStep::IndexTarget, false) => {
+                    Some(PathStep::IndexArg(0))
+                }
+                (Some(MathEditNode::Integral { .. }), PathStep::IntegralLower, true) => {
+                    Some(PathStep::IntegralUpper)
+                }
+                (Some(MathEditNode::Integral { .. }), PathStep::IntegralUpper, false) => {
+                    Some(PathStep::IntegralLower)
+                }
+                (Some(MathEditNode::BigOperator { .. }), PathStep::BigOpLower, true) => {
+                    match self.node_at(&parent_path) {
+                        Some(MathEditNode::BigOperator { upper: Some(_), .. }) => {
+                            Some(PathStep::BigOpUpper)
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                },
-                (PathStep::BigOpUpper, false) => Some(PathStep::BigOpLower),
-                (PathStep::MatrixCell { row, col }, true) if row > 0 => {
+                }
+                (Some(MathEditNode::BigOperator { .. }), PathStep::BigOpUpper, false) => {
+                    Some(PathStep::BigOpLower)
+                }
+                (Some(MathEditNode::Matrix { .. }), PathStep::MatrixCell { row, col }, true)
+                    if row > 0 =>
+                {
                     Some(PathStep::MatrixCell { row: row - 1, col })
                 }
-                (PathStep::MatrixCell { row, col }, false) => {
-                    if let Some(MathEditNode::Matrix { rows, .. }) = self.node_at(&parent_path)
-                        && row + 1 < *rows
-                    {
-                        Some(PathStep::MatrixCell { row: row + 1, col })
-                    } else {
-                        None
+                (Some(MathEditNode::Matrix { .. }), PathStep::MatrixCell { row, col }, false) => {
+                    match self.node_at(&parent_path) {
+                        Some(MathEditNode::Matrix { rows, .. }) if row + 1 < *rows => {
+                            Some(PathStep::MatrixCell { row: row + 1, col })
+                        }
+                        _ => None,
                     }
                 }
+                (
+                    Some(MathEditNode::Binary {
+                        line_break: true, ..
+                    }),
+                    PathStep::BinaryRhs,
+                    true,
+                ) => Some(PathStep::BinaryLhs),
+                (
+                    Some(MathEditNode::Binary {
+                        line_break: true, ..
+                    }),
+                    PathStep::BinaryLhs,
+                    false,
+                ) => Some(PathStep::BinaryRhs),
                 _ => None,
             };
             if let Some(next_step) = target_step {
+                let source_root = parent_path.with(step);
                 let target_root = parent_path.with(next_step);
-                if let Some(leaf) = self.first_leaf_under(&target_root) {
-                    let caret = self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len);
-                    self.cursor = EditCursor::new(leaf, caret);
+                if self.move_between_slots(&source_root, &target_root) {
                     return MathEditOutcome::Changed;
                 }
             }
@@ -4066,7 +5084,26 @@ impl StructEditor {
                 let rhs = rhs.clone();
                 self.push_undo();
                 self.stmt = MathEditStmt::GlobalDefine { lhs, rhs };
+                for path in self
+                    .labels
+                    .iter_mut()
+                    .map(|(path, _)| path)
+                    .chain([&mut self.cursor.path])
+                {
+                    if let Some(first) = path.0.first_mut() {
+                        match first {
+                            PathStep::StmtDefineLhs => *first = PathStep::StmtGlobalLhs,
+                            PathStep::StmtDefineRhs => *first = PathStep::StmtGlobalRhs,
+                            _ => {}
+                        }
+                    }
+                }
                 MathEditOutcome::Changed
+            }
+            MathEditStmt::SymbolicChain { base, .. }
+                if matches!(**base, MathEditStmt::Define { .. }) =>
+            {
+                self.edit_chain_base(Self::insert_global_define)
             }
             _ => MathEditOutcome::NoOp,
         }
@@ -4092,50 +5129,179 @@ impl StructEditor {
         }
     }
 
+    /// Append `→` at the right end of the statement and focus its keyword slot.
+    /// The numeric evaluation of `expr =` stays behind it.
     fn insert_symbolic_eval(&mut self) -> MathEditOutcome {
-        match &self.stmt {
-            MathEditStmt::Bare(node) | MathEditStmt::Evaluate { expr: node, .. } => {
-                let expr = node.clone();
+        let blank = SymbolicKeywordEdit {
+            name: MathEditNode::Placeholder,
+            args: Vec::new(),
+        };
+        if self.stmt.is_symbolic() {
+            if self.stmt.symbolic_keywords().is_some_and(<[_]>::is_empty) {
                 self.push_undo();
-                self.stmt = MathEditStmt::SymbolicEval {
-                    expr,
-                    keywords: vec![SymbolicKeywordEdit {
-                        name: MathEditNode::Placeholder,
-                        args: Vec::new(),
-                    }],
+                if let Some(keywords) = self.stmt.symbolic_keywords_mut() {
+                    keywords.push(blank);
+                }
+            }
+            let last = self
+                .stmt
+                .symbolic_keywords()
+                .map_or(0, |keywords| keywords.len().saturating_sub(1));
+            self.place_caret(
+                &NodePath::single(PathStep::StmtSymbolicKeyword(last)),
+                CaretAt::End,
+            );
+            return MathEditOutcome::Changed;
+        }
+        self.push_undo();
+        let keywords = vec![blank];
+        let stmt = std::mem::replace(
+            &mut self.stmt,
+            MathEditStmt::Bare(MathEditNode::Placeholder),
+        );
+        self.stmt = match stmt {
+            MathEditStmt::Bare(expr) => MathEditStmt::SymbolicEval {
+                expr,
+                keywords,
+                hide_lhs: false,
+                hide_keywords: false,
+            },
+            stmt => {
+                let (base, numeric, unit_slot) = match stmt {
+                    MathEditStmt::Evaluate { expr, unit_slot } => {
+                        (MathEditStmt::Bare(expr), true, unit_slot)
+                    }
+                    definition => (definition, false, None),
+                };
+                MathEditStmt::SymbolicChain {
+                    base: Box::new(base),
+                    keywords,
                     hide_lhs: false,
                     hide_keywords: false,
-                };
-                self.cursor =
-                    EditCursor::new(NodePath::single(PathStep::StmtSymbolicKeyword(0)), 0);
-                MathEditOutcome::Changed
+                    numeric,
+                    unit_slot,
+                }
             }
-            MathEditStmt::SymbolicEval { .. } => {
-                // Move the cursor to the keyword stack if already symbolic.
-                let cursor = match &self.stmt {
-                    MathEditStmt::SymbolicEval { keywords, .. } => {
-                        let index = keywords.len().saturating_sub(1);
-                        NodePath::single(PathStep::StmtSymbolicKeyword(index))
-                    }
-                    _ => unreachable!(),
-                };
-                self.cursor = EditCursor::new(cursor, 0);
-                MathEditOutcome::Changed
-            }
-            MathEditStmt::Define { .. } | MathEditStmt::GlobalDefine { .. } => {
-                MathEditOutcome::NoOp
+        };
+        self.cursor = EditCursor::new(NodePath::single(PathStep::StmtSymbolicKeyword(0)), 0);
+        MathEditOutcome::Changed
+    }
+
+    /// Append `=` behind the symbolic evaluation and focus its unit slot.
+    fn append_numeric_eval(&mut self) -> MathEditOutcome {
+        if self.stmt.slot(&PathStep::StmtEvalUnit).is_none() {
+            self.push_undo();
+            let stmt = std::mem::replace(
+                &mut self.stmt,
+                MathEditStmt::Bare(MathEditNode::Placeholder),
+            );
+            let unit_slot = Some(MathEditNode::Placeholder);
+            self.stmt = match stmt {
+                MathEditStmt::SymbolicEval {
+                    expr,
+                    keywords,
+                    hide_lhs,
+                    hide_keywords,
+                } => MathEditStmt::SymbolicChain {
+                    base: Box::new(MathEditStmt::Bare(expr)),
+                    keywords,
+                    hide_lhs,
+                    hide_keywords,
+                    numeric: true,
+                    unit_slot,
+                },
+                MathEditStmt::SymbolicChain {
+                    base,
+                    keywords,
+                    hide_lhs,
+                    hide_keywords,
+                    ..
+                } => MathEditStmt::SymbolicChain {
+                    base,
+                    keywords,
+                    hide_lhs,
+                    hide_keywords,
+                    numeric: true,
+                    unit_slot,
+                },
+                other => other,
+            };
+        }
+        self.place_caret(&NodePath::single(PathStep::StmtEvalUnit), CaretAt::End);
+        MathEditOutcome::Changed
+    }
+
+    /// Apply `edit` to the statement left of a chained arrow, keeping the arrow
+    /// and everything behind it.
+    fn edit_chain_base(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> MathEditOutcome,
+    ) -> MathEditOutcome {
+        let MathEditStmt::SymbolicChain { base, .. } = &self.stmt else {
+            return edit(self);
+        };
+        let base = (**base).clone();
+        let whole = std::mem::replace(&mut self.stmt, base);
+        let undo_steps = self.undo_stack.len();
+        let outcome = edit(self);
+        // Undo must bring back the arrow too.
+        for snapshot in self.undo_stack.iter_mut().skip(undo_steps) {
+            snapshot.stmt = whole.clone();
+        }
+        let edited = std::mem::replace(&mut self.stmt, whole);
+        if let MathEditStmt::SymbolicChain { base, .. } = &mut self.stmt {
+            **base = edited;
+        }
+        outcome
+    }
+
+    /// Prime the function name at the cursor: `f` becomes `f′`, `f(x)` becomes
+    /// `f′(x)` and `f′(x)` becomes `f″(x)`.
+    fn insert_prime(&mut self) -> MathEditOutcome {
+        let is_name = |node: &MathEditNode| {
+            matches!(node, MathEditNode::Token(name)
+                if is_valid_identifier(name.trim()) && !is_reserved_name(name.trim()))
+        };
+        // From an argument that is not a name, the call itself is meant.
+        let mut target = Some(self.cursor.selected_path());
+        while let Some(path) = &target {
+            match self.node_at(path) {
+                Some(MathEditNode::Call { .. }) => break,
+                Some(node) if is_name(node) => break,
+                Some(_) if !self.cursor.has_selection() && !self.cursor.after_structure => {
+                    target = path.parent();
+                }
+                _ => return MathEditOutcome::NoOp,
             }
         }
+        let Some(path) = target else {
+            return MathEditOutcome::NoOp;
+        };
+        self.push_undo();
+        let mut caret = None;
+        match self.node_at_mut(&path) {
+            Some(MathEditNode::Token(name)) => {
+                name.truncate(name.trim_end().len());
+                name.push(PRIME_OPERATOR);
+                caret = Some(name.chars().count());
+            }
+            Some(MathEditNode::Call { name, .. }) => name.push(PRIME_OPERATOR),
+            _ => {}
+        }
+        if let Some(caret) = caret {
+            self.cursor = EditCursor::new(path, caret);
+        }
+        MathEditOutcome::Changed
     }
 
     fn add_symbolic_keyword(&mut self, name: &'static str) -> MathEditOutcome {
-        if !matches!(self.stmt, MathEditStmt::SymbolicEval { .. }) {
+        if !self.stmt.is_symbolic() {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
         let cursor = self.cursor.path.clone();
         let mut target_path = None;
-        if let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt {
+        if let Some(keywords) = self.stmt.symbolic_keywords_mut() {
             if let Some(PathStep::StmtSymbolicKeyword(index)) = cursor.0.first()
                 && let Some(keyword) = keywords.get_mut(*index)
             {
@@ -4175,12 +5341,10 @@ impl StructEditor {
         if self.cursor.selection_depth > 0 {
             return None;
         }
-        let (MathEditStmt::SymbolicEval { keywords, .. }, PathStep::StmtSymbolicKeyword(index)) =
-            (&self.stmt, self.cursor.path.0.first()?)
-        else {
+        let PathStep::StmtSymbolicKeyword(index) = self.cursor.path.0.first()? else {
             return None;
         };
-        match &keywords.get(*index)?.name {
+        match &self.stmt.symbolic_keywords()?.get(*index)?.name {
             MathEditNode::Token(text) => Some(text.as_str()),
             MathEditNode::Placeholder => Some(""),
             _ => None,
@@ -4188,15 +5352,11 @@ impl StructEditor {
     }
 
     fn remove_symbolic_keyword(&mut self) -> MathEditOutcome {
-        let empty = match &self.stmt {
-            MathEditStmt::SymbolicEval { keywords, .. } => keywords.is_empty(),
-            _ => return MathEditOutcome::NoOp,
-        };
-        if empty {
+        if self.stmt.symbolic_keywords().is_none_or(<[_]>::is_empty) {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
-        let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt else {
+        let Some(keywords) = self.stmt.symbolic_keywords_mut() else {
             return MathEditOutcome::NoOp;
         };
         let remove_index = self
@@ -4212,11 +5372,7 @@ impl StructEditor {
             .min(keywords.len() - 1);
         keywords.remove(remove_index);
         if keywords.is_empty() {
-            self.cursor = EditCursor::new(
-                NodePath::single(PathStep::StmtSymbolicExpr),
-                self.node_at(&NodePath::single(PathStep::StmtSymbolicExpr))
-                    .map_or(0, MathEditNode::leaf_char_len),
-            );
+            self.focus_symbolic_keyword_end(None);
         } else {
             let index = remove_index.min(keywords.len() - 1);
             let caret = keywords
@@ -4231,15 +5387,20 @@ impl StructEditor {
     }
 
     fn toggle_symbolic_flag(&mut self, lhs: bool) -> MathEditOutcome {
-        if !matches!(self.stmt, MathEditStmt::SymbolicEval { .. }) {
+        if !self.stmt.is_symbolic() {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
-        let MathEditStmt::SymbolicEval {
+        let (MathEditStmt::SymbolicEval {
             hide_lhs,
             hide_keywords,
             ..
-        } = &mut self.stmt
+        }
+        | MathEditStmt::SymbolicChain {
+            hide_lhs,
+            hide_keywords,
+            ..
+        }) = &mut self.stmt
         else {
             return MathEditOutcome::NoOp;
         };
@@ -4613,86 +5774,88 @@ impl StructEditor {
         MathEditOutcome::Changed
     }
 
+    /// Put the caret in the first or last leaf below the program path `target`.
     fn focus_program_target(
         &mut self,
-        base_steps: &[PathStep],
-        program_position: usize,
         program_node_path: &NodePath,
         target: &ProgramPath,
         prefer_last: bool,
-    ) -> bool {
-        let Some(step) = (|| {
-            let MathEditNode::Program(steps) = self.node_at(program_node_path)? else {
-                return None;
-            };
-            program_step_at(steps, target).cloned()
-        })() else {
-            return false;
-        };
-        let field_path = program_step_cursor_path(target, &step);
-        let node_path = program_path_to_node(base_steps, program_position, &field_path);
+    ) {
+        let position = program_node_path.len();
+        let mut leaves = self
+            .leaves_under(program_node_path)
+            .into_iter()
+            .filter(|leaf| {
+                matches!(
+                    leaf.0.get(position),
+                    Some(PathStep::Program(path)) if path.0.starts_with(&target.0)
+                )
+            });
         let leaf = if prefer_last {
-            self.last_leaf_under(&node_path)
+            leaves.next_back()
         } else {
-            self.first_leaf_under(&node_path)
-        }
-        .or_else(|| self.first_leaf_under(&node_path));
-        let Some(leaf) = leaf else {
-            return false;
+            leaves.next()
         };
-        let caret = self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len);
+        // `break` and `continue` have no leaf; the caret rests on the line.
+        let leaf =
+            leaf.unwrap_or_else(|| program_node_path.with(PathStep::Program(target.clone())));
+        let caret = if prefer_last {
+            self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len)
+        } else {
+            0
+        };
         self.cursor = EditCursor::new(leaf, caret);
-        true
     }
 
-    fn program_delete_empty_line(&mut self) -> MathEditOutcome {
-        let Some((program_node_path, program_path)) = self.cursor_program_info() else {
-            return MathEditOutcome::NoOp;
-        };
-        let Some(program_position) = self
-            .cursor
-            .path
-            .0
-            .iter()
-            .position(|step| matches!(step, PathStep::Program(_)))
-        else {
-            return MathEditOutcome::NoOp;
-        };
-        let base_steps = self.cursor.path.0[..program_position].to_vec();
-        let step_path = program_step_path(&program_path);
+    /// Delete the empty program line at `program_path`.
+    fn program_delete_empty_line(
+        &mut self,
+        program_node_path: NodePath,
+        program_path: &ProgramPath,
+        forward: bool,
+    ) -> MathEditOutcome {
+        let step_path = program_step_path(program_path);
         self.push_undo();
-        let outcome = {
-            let Some(MathEditNode::Program(steps)) = self.node_at_mut(&program_node_path) else {
-                self.undo_stack.pop();
-                return MathEditOutcome::NoOp;
-            };
-            program_delete_empty_step(steps, &step_path)
+        let outcome = match self.node_at_mut(&program_node_path) {
+            Some(MathEditNode::Program(steps)) => program_delete_empty_step(steps, &step_path),
+            _ => ProgramDeleteOutcome::NoOp,
         };
         match outcome {
             ProgramDeleteOutcome::NoOp => {
                 self.undo_stack.pop();
-                MathEditOutcome::NoOp
+                return MathEditOutcome::NoOp;
+            }
+            ProgramDeleteOutcome::MoveTo { target } => {
+                self.undo_stack.pop();
+                self.focus_program_target(&program_node_path, &target, !forward);
             }
             ProgramDeleteOutcome::UnwrapRoot => {
                 if let Some(slot) = self.node_at_mut(&program_node_path) {
                     *slot = MathEditNode::Placeholder;
                 }
                 self.cursor = EditCursor::new(program_node_path, 0);
-                MathEditOutcome::Changed
             }
             ProgramDeleteOutcome::Removed {
                 target,
                 prefer_last,
-            } => {
-                let _ = self.focus_program_target(
-                    &base_steps,
-                    program_position,
-                    &program_node_path,
-                    &target,
-                    prefer_last,
-                );
-                MathEditOutcome::Changed
-            }
+            } => self.focus_program_target(&program_node_path, &target, prefer_last),
+        }
+        MathEditOutcome::Changed
+    }
+
+    /// Replace the program step at `step_path` with `lines`, without an undo
+    /// step of its own.
+    fn program_replace_step(
+        &mut self,
+        program_node_path: &NodePath,
+        step_path: &ProgramPath,
+        replace: impl FnOnce(ProgramStepEdit) -> Vec<ProgramStepEdit>,
+    ) {
+        if let Some(MathEditNode::Program(steps)) = self.node_at_mut(program_node_path)
+            && let Some((block, index)) = program_block_mut(steps, &step_path.0)
+        {
+            let step = std::mem::replace(&mut block[index], ProgramStepEdit::Break);
+            block.splice(index..=index, replace(step));
         }
     }
 
@@ -4700,28 +5863,56 @@ impl StructEditor {
         if !self.cursor_in_program() {
             return MathEditOutcome::NoOp;
         }
-        let leaves = self.leaf_paths();
-        let Some(position) = leaves.iter().position(|path| path == &self.cursor.path) else {
+        let Some((program_node_path, _)) = self.cursor_program_info() else {
             return MathEditOutcome::NoOp;
         };
-        if up {
-            if position == 0 {
-                return MathEditOutcome::NoOp;
-            }
-            let target = leaves[position - 1].clone();
-            let caret = self.node_at(&target).map_or(0, MathEditNode::leaf_char_len);
-            self.cursor = EditCursor::new(target, caret);
-            return MathEditOutcome::Changed;
-        }
-        if position + 1 < leaves.len() {
-            self.cursor = EditCursor::new(leaves[position + 1].clone(), 0);
-            return MathEditOutcome::Changed;
-        }
-        if self.program_current_path_in_nested_block() {
-            self.program_exit_body(false)
+        let Some(MathEditNode::Program(steps)) = self.node_at(&program_node_path).cloned() else {
+            return MathEditOutcome::NoOp;
+        };
+        let mut lines = Vec::new();
+        collect_program_visual_lines(&steps, &ProgramPath::new(), &program_node_path, &mut lines);
+        let current_path = self.cursor.path.clone();
+        let current_leaf = if self.cursor.after_structure {
+            self.last_leaf_under(&current_path)
         } else {
-            MathEditOutcome::NoOp
+            Some(current_path.clone())
+        };
+        let Some(current_leaf) = current_leaf else {
+            return MathEditOutcome::NoOp;
+        };
+        let Some(current_line) = lines.iter().position(|line| {
+            line.iter().any(|leaf| {
+                leaf == &current_path
+                    || (self.cursor.after_structure && leaf.0.starts_with(&current_path.0))
+            })
+        }) else {
+            return MathEditOutcome::NoOp;
+        };
+        let source_index = lines[current_line]
+            .iter()
+            .position(|leaf| leaf == &current_leaf)
+            .unwrap_or(0);
+        let target_line = if up {
+            (0..current_line)
+                .rev()
+                .find(|index| !lines[*index].is_empty())
+        } else {
+            (current_line + 1..lines.len()).find(|index| !lines[*index].is_empty())
+        };
+        if let Some(target_index) = target_line {
+            let target_leaves = &lines[target_index];
+            let leaf = target_leaves[source_index.min(target_leaves.len() - 1)].clone();
+            let caret = self
+                .cursor
+                .caret
+                .min(self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len));
+            self.cursor = EditCursor::new(leaf, caret);
+            return MathEditOutcome::Changed;
         }
+        if !up && self.program_current_path_in_nested_block() {
+            return self.program_exit_body(false);
+        }
+        MathEditOutcome::NoOp
     }
 
     fn cursor_for_program_step(
@@ -5040,7 +6231,12 @@ impl StructEditor {
     /// Returns `false` unless the cursor sits in that empty slot and the
     /// comparison currently uses `from`.
     fn retype_open_comparison(&mut self, from: CompareOp, to: CompareOp) -> bool {
-        if !self.cursor_at_compare_rhs_placeholder() {
+        // The right side may already hold the text behind the caret.
+        let behind_operator = !self.cursor.has_selection()
+            && !self.cursor.after_structure
+            && self.cursor.caret == 0
+            && self.cursor.path.last() == Some(PathStep::CompareRhs);
+        if !behind_operator {
             return false;
         }
         let Some(parent) = self.cursor.path.parent() else {
@@ -5070,13 +6266,17 @@ impl StructEditor {
             self.symbolic_keyword_menu_open = false;
         }
 
-        // Inside a string literal, insert literally (except closing quote).
-        if self.cursor.selection_depth == 0
-            && matches!(
-                self.node_at(&self.cursor.path),
-                Some(MathEditNode::StringLit(_))
-            )
-        {
+        // Inside a string literal, insert literally. A quote typed at its end
+        // closes the string.
+        if self.cursor_in_string() {
+            if ch == '"'
+                && self
+                    .node_at(&self.cursor.path)
+                    .is_some_and(|node| node.leaf_char_len() == self.cursor.caret)
+            {
+                self.cursor = EditCursor::after(self.cursor.path.clone());
+                return MathEditOutcome::Changed;
+            }
             self.push_undo();
             let path = self.cursor.path.clone();
             let caret = self.cursor.caret;
@@ -5085,6 +6285,14 @@ impl StructEditor {
             }
             self.cursor.caret += 1;
             return MathEditOutcome::Changed;
+        }
+
+        if !matches!(ch, '0'..='9' | '.' | '+' | '-') && self.cursor_after_open_exponent() {
+            return self.as_one_undo(|editor| {
+                editor.split_open_exponent();
+                editor.insert_char(ch);
+                MathEditOutcome::Changed
+            });
         }
 
         match ch {
@@ -5097,7 +6305,7 @@ impl StructEditor {
             '(' => self.insert_open_paren(),
             ')' => self.handle_close_paren(),
             ',' => self.handle_comma(),
-            '|' => self.insert_abs(),
+            '|' => self.handle_bar(),
             '<' => self.insert_compare(CompareOp::Lt),
             '>' => {
                 if self.retype_open_comparison(CompareOp::Lt, CompareOp::Ne) {
@@ -5131,8 +6339,153 @@ impl StructEditor {
             '}' => self.insert_program_statement(ProgramStatementKind::If),
             '{' | '←' => self.program_local_assign(),
             '≡' => self.insert_global_define(),
-            ' ' => self.expand_selection(),
+            ' ' => {
+                let outcome = self.expand_selection();
+                self.space_selected_number = self.cursor.leaf_selected
+                    && matches!(
+                        self.node_at(&self.cursor.path),
+                        Some(MathEditNode::Token(text)) if is_numeric_literal(text)
+                    );
+                outcome
+            }
+            '"' => self.insert_string_quote(),
             _ => self.insert_token_char(ch),
+        }
+    }
+
+    /// True while typed characters belong to a string literal.
+    pub fn cursor_in_string(&self) -> bool {
+        !self.cursor.has_selection()
+            && !self.cursor.after_structure
+            && matches!(
+                self.node_at(&self.cursor.path),
+                Some(MathEditNode::StringLit(_))
+            )
+    }
+
+    /// The name filling the whole region, when the caret is right behind it
+    /// and nothing is selected. `Space` turns such a region into text.
+    pub fn lone_identifier(&self) -> Option<&str> {
+        let MathEditStmt::Bare(MathEditNode::Token(name)) = &self.stmt else {
+            return None;
+        };
+        let labeled = self
+            .labels
+            .iter()
+            .any(|(_, label)| *label != IdentifierLabel::Auto);
+        (!self.raw_source
+            && !labeled
+            && !self.cursor.has_selection()
+            && !self.cursor.after_structure
+            && self.cursor.caret == name.chars().count()
+            && is_valid_identifier(name))
+        .then_some(name)
+    }
+
+    /// True behind a number followed by a lone `e`, which is either the start
+    /// of an exponent (`3e5`) or of a name (`3eV`).
+    fn cursor_after_open_exponent(&self) -> bool {
+        if self.cursor.has_selection() || self.cursor.after_structure {
+            return false;
+        }
+        let Some(MathEditNode::Token(text)) = self.node_at(&self.cursor.path) else {
+            return false;
+        };
+        self.cursor.caret == text.chars().count()
+            && text
+                .strip_suffix(['e', 'E'])
+                .is_some_and(|mantissa| is_numeric_literal(mantissa) && !has_exponent(mantissa))
+    }
+
+    /// `3e` is `3 · e` once something other than an exponent follows.
+    fn split_open_exponent(&mut self) {
+        let path = self.cursor.path.clone();
+        self.push_undo();
+        let mut letter = None;
+        if let Some(MathEditNode::Token(text)) = self.node_at_mut(&path) {
+            letter = text.pop();
+        }
+        self.cursor.caret = self.cursor.caret.saturating_sub(1);
+        self.insert_binary(BinaryOp::Mul);
+        if let Some(letter) = letter {
+            let slot = self.cursor.path.clone();
+            if let Some(node) = self.node_at_mut(&slot) {
+                *node = MathEditNode::Token(letter.to_string());
+            }
+            self.cursor = EditCursor::new(slot, 1);
+        }
+    }
+
+    /// `"` starts a string in an empty slot or in place of the selection, and
+    /// turns a name into one, as Prime does.
+    fn insert_string_quote(&mut self) -> MathEditOutcome {
+        if self.cursor.after_structure {
+            return MathEditOutcome::NoOp;
+        }
+        let path = self.cursor.selected_path();
+        let selected = self.cursor.has_selection();
+        let caret = self.cursor.caret;
+        let text = match self.node_at(&path) {
+            Some(_) if selected => String::new(),
+            Some(MathEditNode::Placeholder) => String::new(),
+            Some(MathEditNode::Token(name)) if is_valid_identifier(name) => name.clone(),
+            _ => return MathEditOutcome::NoOp,
+        };
+        let closes = !text.is_empty() && caret == text.chars().count();
+        self.push_undo();
+        if let Some(slot) = self.node_at_mut(&path) {
+            *slot = MathEditNode::StringLit(text);
+        }
+        self.cursor = if closes {
+            EditCursor::after(path)
+        } else {
+            EditCursor::new(path, if selected { 0 } else { caret })
+        };
+        MathEditOutcome::Changed
+    }
+
+    /// Cut the token at a caret that is not at its end. What precedes the
+    /// caret stays in the tree (an empty slot at the start of the token) and
+    /// what follows it is returned for the right side of the typed operator.
+    ///
+    /// Callers record the undo step first.
+    fn split_token_at_caret(&mut self) -> Option<MathEditNode> {
+        if self.cursor.has_selection() || self.cursor.after_structure {
+            return None;
+        }
+        let caret = self.cursor.caret;
+        let path = self.cursor.path.clone();
+        let slot = self.node_at_mut(&path)?;
+        let MathEditNode::Token(text) = slot else {
+            return None;
+        };
+        let (at, _) = text.char_indices().nth(caret)?;
+        let right = MathEditNode::Token(text[at..].trim_start().to_string());
+        let left = text[..at].trim_end();
+        *slot = if left.is_empty() {
+            MathEditNode::Placeholder
+        } else {
+            MathEditNode::Token(left.to_string())
+        };
+        Some(right)
+    }
+
+    /// Put the split-off text on the right of the new operator. The caret goes
+    /// in front of it, or into the left operand while that is empty.
+    fn place_split_token(&mut self, right: Option<MathEditNode>, lhs: &NodePath, rhs: NodePath) {
+        let split = right.is_some();
+        if let Some(token) = right
+            && let Some(slot) = self.node_at_mut(&rhs)
+        {
+            *slot = token;
+        }
+        if split
+            && let Some(leaf) = self.last_leaf_under(lhs)
+            && matches!(self.node_at(&leaf), Some(MathEditNode::Placeholder))
+        {
+            self.cursor = EditCursor::new(leaf, 0);
+        } else {
+            self.cursor = EditCursor::new(rhs, 0);
         }
     }
 
@@ -5140,6 +6493,11 @@ impl StructEditor {
         match &self.stmt {
             MathEditStmt::Bare(_) => {
                 self.push_undo();
+                let right = if matches!(self.stmt, MathEditStmt::Bare(MathEditNode::Token(_))) {
+                    self.split_token_at_caret()
+                } else {
+                    None
+                };
                 let old_stmt = std::mem::replace(
                     &mut self.stmt,
                     MathEditStmt::Bare(MathEditNode::Placeholder),
@@ -5151,13 +6509,18 @@ impl StructEditor {
                     lhs,
                     rhs: MathEditNode::Placeholder,
                 };
-                self.cursor = EditCursor::new(NodePath::single(PathStep::StmtDefineRhs), 0);
+                self.place_split_token(
+                    right,
+                    &NodePath::single(PathStep::StmtDefineLhs),
+                    NodePath::single(PathStep::StmtDefineRhs),
+                );
                 MathEditOutcome::Changed
             }
             MathEditStmt::Define { .. }
             | MathEditStmt::GlobalDefine { .. }
             | MathEditStmt::Evaluate { .. }
-            | MathEditStmt::SymbolicEval { .. } => MathEditOutcome::NoOp,
+            | MathEditStmt::SymbolicEval { .. }
+            | MathEditStmt::SymbolicChain { .. } => MathEditOutcome::NoOp,
         }
     }
 
@@ -5173,8 +6536,14 @@ impl StructEditor {
             return MathEditOutcome::NoOp;
         }
         match &self.stmt {
-            MathEditStmt::Bare(_) => {
+            MathEditStmt::Bare(node) => {
+                let splits = matches!(node, MathEditNode::Token(_)) && self.cursor.caret > 0;
                 self.push_undo();
+                let unit = if splits {
+                    self.split_token_at_caret()
+                } else {
+                    None
+                };
                 let old_stmt = std::mem::replace(
                     &mut self.stmt,
                     MathEditStmt::Bare(MathEditNode::Placeholder),
@@ -5184,7 +6553,7 @@ impl StructEditor {
                 };
                 self.stmt = MathEditStmt::Evaluate {
                     expr,
-                    unit_slot: Some(MathEditNode::Placeholder),
+                    unit_slot: Some(unit.unwrap_or(MathEditNode::Placeholder)),
                 };
                 self.cursor = EditCursor::new(NodePath::single(PathStep::StmtEvalUnit), 0);
                 MathEditOutcome::Changed
@@ -5211,7 +6580,7 @@ impl StructEditor {
                 }
             }
             // `series, x = 1` and `substitute, x = 2` name a value.
-            MathEditStmt::SymbolicEval { .. }
+            MathEditStmt::SymbolicEval { .. } | MathEditStmt::SymbolicChain { .. }
                 if matches!(
                     self.cursor.path.0.first(),
                     Some(PathStep::StmtSymbolicKeywordArg(..))
@@ -5219,7 +6588,20 @@ impl StructEditor {
             {
                 self.insert_compare(CompareOp::Eq)
             }
-            MathEditStmt::SymbolicEval { .. } => MathEditOutcome::NoOp,
+            // The `=` of `:=` typed into a definition that already has `→`.
+            MathEditStmt::SymbolicChain { base, .. }
+                if !matches!(**base, MathEditStmt::Bare(_))
+                    && self.cursor.path == NodePath::single(base.expression_step())
+                    && matches!(
+                        self.node_at(&self.cursor.path),
+                        Some(MathEditNode::Placeholder)
+                    ) =>
+            {
+                MathEditOutcome::NoOp
+            }
+            MathEditStmt::SymbolicEval { .. } | MathEditStmt::SymbolicChain { .. } => {
+                self.append_numeric_eval()
+            }
             MathEditStmt::Evaluate { unit_slot, .. } => {
                 if unit_slot.is_none() {
                     self.push_undo();
@@ -5242,6 +6624,7 @@ impl StructEditor {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
+        let right = self.split_token_at_caret();
         if let Some(slot) = self.node_at_mut(&target_path) {
             let num = std::mem::replace(slot, MathEditNode::Placeholder);
             *slot = MathEditNode::Fraction {
@@ -5249,7 +6632,11 @@ impl StructEditor {
                 den: Box::new(MathEditNode::Placeholder),
             };
         }
-        self.cursor = EditCursor::new(target_path.with(PathStep::FractionDen), 0);
+        self.place_split_token(
+            right,
+            &target_path.with(PathStep::FractionNum),
+            target_path.with(PathStep::FractionDen),
+        );
         MathEditOutcome::Changed
     }
 
@@ -5259,6 +6646,7 @@ impl StructEditor {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
+        let right = self.split_token_at_caret();
         if let Some(slot) = self.node_at_mut(&target_path) {
             let base = std::mem::replace(slot, MathEditNode::Placeholder);
             *slot = MathEditNode::Power {
@@ -5266,7 +6654,11 @@ impl StructEditor {
                 exp: Box::new(MathEditNode::Placeholder),
             };
         }
-        self.cursor = EditCursor::new(target_path.with(PathStep::PowerExp), 0);
+        self.place_split_token(
+            right,
+            &target_path.with(PathStep::PowerBase),
+            target_path.with(PathStep::PowerExp),
+        );
         MathEditOutcome::Changed
     }
 
@@ -5328,6 +6720,20 @@ impl StructEditor {
             }
         }
 
+        // `2(` and `(a+b)(` multiply by a new group.
+        let ends_number = !self.cursor.has_selection()
+            && matches!(
+                self.node_at(&self.cursor.path),
+                Some(MathEditNode::Token(text))
+                    if self.cursor.caret == text.chars().count() && is_numeric_literal(text)
+            );
+        if self.cursor.after_structure || ends_number {
+            return self.as_one_undo(|editor| {
+                editor.insert_binary(BinaryOp::Mul);
+                editor.insert_open_paren()
+            });
+        }
+
         let target_path = self.cursor.selected_path();
         if self.node_at(&target_path).is_none() {
             return MathEditOutcome::NoOp;
@@ -5345,13 +6751,14 @@ impl StructEditor {
     }
 
     fn handle_close_paren(&mut self) -> MathEditOutcome {
-        // Jump out of the nearest enclosing `Parens` or `Call` by selecting it.
+        // Jump out of the nearest enclosing `Parens` or `Call`, placing the
+        // caret right after it.
         for depth in (1..self.cursor.path.len()).rev() {
             if matches!(
                 self.cursor.path.0[depth],
                 PathStep::ParensInner | PathStep::CallArg(_)
             ) {
-                self.cursor.selection_depth = self.cursor.path.len() - depth;
+                self.cursor = EditCursor::after(NodePath(self.cursor.path.0[..depth].to_vec()));
                 return MathEditOutcome::Changed;
             }
         }
@@ -5403,7 +6810,7 @@ impl StructEditor {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
-        if let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt
+        if let Some(keywords) = self.stmt.symbolic_keywords_mut()
             && let Some(keyword) = keywords.get_mut(keyword_index)
         {
             let arg_index = arg_index.min(keyword.args.len());
@@ -5414,6 +6821,36 @@ impl StructEditor {
             );
         }
         MathEditOutcome::Changed
+    }
+
+    /// `|` closes the innermost absolute value whose content ends at the
+    /// caret, and opens a new one anywhere else.
+    fn handle_bar(&mut self) -> MathEditOutcome {
+        if let Some(path) = self.finished_abs() {
+            self.cursor = EditCursor::after(path);
+            return MathEditOutcome::Changed;
+        }
+        self.insert_abs()
+    }
+
+    fn finished_abs(&self) -> Option<NodePath> {
+        if self.cursor.has_selection() {
+            return None;
+        }
+        let leaf = self.last_leaf_under(&self.cursor.path)?;
+        if !self.cursor.after_structure {
+            let node = self.node_at(&leaf)?;
+            if matches!(node, MathEditNode::Placeholder) || self.cursor.caret < node.leaf_char_len()
+            {
+                return None;
+            }
+        }
+        (1..self.cursor.path.len()).rev().find_map(|depth| {
+            let abs = NodePath(self.cursor.path.0[..depth].to_vec());
+            (self.cursor.path.0[depth] == PathStep::AbsInner
+                && self.last_leaf_under(&abs).as_ref() == Some(&leaf))
+            .then_some(abs)
+        })
     }
 
     fn insert_abs(&mut self) -> MathEditOutcome {
@@ -5442,7 +6879,43 @@ impl StructEditor {
         {
             return self.insert_unary(UnaryOp::Neg);
         }
+        if !self.cursor.has_selection()
+            && !self.cursor.after_structure
+            && self.cursor.caret == 0
+            && matches!(
+                self.node_at(&self.cursor.path),
+                Some(MathEditNode::Token(text)) if !text.is_empty()
+            )
+        {
+            return self.negate_operand_at_caret();
+        }
         self.insert_binary(BinaryOp::Sub)
+    }
+
+    /// `-` typed in front of an operand negates it, including the exponent,
+    /// index or postfix operator that belongs to it (`-x^2`).
+    fn negate_operand_at_caret(&mut self) -> MathEditOutcome {
+        let leaf = self.cursor.path.clone();
+        let mut target = leaf.clone();
+        while matches!(
+            target.last(),
+            Some(PathStep::PowerBase | PathStep::IndexTarget | PathStep::PostfixOperand)
+        ) && let Some(parent) = target.parent()
+        {
+            target = parent;
+        }
+        self.push_undo();
+        if let Some(slot) = self.node_at_mut(&target) {
+            let operand = std::mem::replace(slot, MathEditNode::Placeholder);
+            *slot = MathEditNode::Unary {
+                op: UnaryOp::Neg,
+                operand: Box::new(operand),
+            };
+        }
+        let mut path = target.with(PathStep::UnaryOperand);
+        path.0.extend_from_slice(&leaf.0[target.len()..]);
+        self.cursor = EditCursor::new(path, 0);
+        MathEditOutcome::Changed
     }
 
     fn insert_unary(&mut self, op: UnaryOp) -> MathEditOutcome {
@@ -5465,11 +6938,9 @@ impl StructEditor {
         MathEditOutcome::Changed
     }
 
-    fn insert_binary(&mut self, op: BinaryOp) -> MathEditOutcome {
+    /// Left operand of an inline operator typed at the caret.
+    fn binary_operand_path(&self, op: BinaryOp) -> NodePath {
         let mut target_path = self.cursor.selected_path();
-        if self.node_at(&target_path).is_none() {
-            return MathEditOutcome::NoOp;
-        }
         // When no explicit `Space` selection is active, climb out of higher-or-equal
         // precedence inline operators on the right-hand side (e.g. `a*b` + `+` -> `(a*b) + ▯`,
         // `a+b` + `+` -> `(a+b) + ▯`, while `a+b` + `*` stays `a + (b * ▯)`).
@@ -5480,7 +6951,13 @@ impl StructEditor {
                     (
                         Some(MathEditNode::Binary { op: parent_op, .. }),
                         Some(PathStep::BinaryRhs),
-                    ) => parent_op.precedence() >= op.precedence(),
+                    ) => {
+                        // A factor typed right after a structure stays next to
+                        // it (`a * (b / c * d)`); the product is the same.
+                        parent_op.precedence() > op.precedence()
+                            || (parent_op.precedence() == op.precedence()
+                                && !(self.cursor.after_structure && op == BinaryOp::Mul))
+                    }
                     (Some(MathEditNode::Unary { .. }), Some(PathStep::UnaryOperand)) => true,
                     _ => false,
                 };
@@ -5491,8 +6968,16 @@ impl StructEditor {
                 }
             }
         }
+        target_path
+    }
 
+    fn insert_binary(&mut self, op: BinaryOp) -> MathEditOutcome {
+        let target_path = self.binary_operand_path(op);
+        if self.node_at(&target_path).is_none() {
+            return MathEditOutcome::NoOp;
+        }
         self.push_undo();
+        let right = self.split_token_at_caret();
         if let Some(slot) = self.node_at_mut(&target_path) {
             let lhs = std::mem::replace(slot, MathEditNode::Placeholder);
             *slot = MathEditNode::Binary {
@@ -5502,7 +6987,11 @@ impl StructEditor {
                 line_break: false,
             };
         }
-        self.cursor = EditCursor::new(target_path.with(PathStep::BinaryRhs), 0);
+        self.place_split_token(
+            right,
+            &target_path.with(PathStep::BinaryLhs),
+            target_path.with(PathStep::BinaryRhs),
+        );
         MathEditOutcome::Changed
     }
 
@@ -5569,6 +7058,7 @@ impl StructEditor {
         }
 
         self.push_undo();
+        let right = self.split_token_at_caret();
         if let Some(slot) = self.node_at_mut(&target_path) {
             let lhs = std::mem::replace(slot, MathEditNode::Placeholder);
             *slot = MathEditNode::Compare {
@@ -5577,7 +7067,11 @@ impl StructEditor {
                 rhs: Box::new(MathEditNode::Placeholder),
             };
         }
-        self.cursor = EditCursor::new(target_path.with(PathStep::CompareRhs), 0);
+        self.place_split_token(
+            right,
+            &target_path.with(PathStep::CompareLhs),
+            target_path.with(PathStep::CompareRhs),
+        );
         MathEditOutcome::Changed
     }
 
@@ -5605,6 +7099,7 @@ impl StructEditor {
             }
         }
         self.push_undo();
+        let right = self.split_token_at_caret();
         if let Some(slot) = self.node_at_mut(&target_path) {
             let lhs = std::mem::replace(slot, MathEditNode::Placeholder);
             *slot = MathEditNode::Logical {
@@ -5613,7 +7108,11 @@ impl StructEditor {
                 rhs: Box::new(MathEditNode::Placeholder),
             };
         }
-        self.cursor = EditCursor::new(target_path.with(PathStep::LogicalRhs), 0);
+        self.place_split_token(
+            right,
+            &target_path.with(PathStep::LogicalLhs),
+            target_path.with(PathStep::LogicalRhs),
+        );
         MathEditOutcome::Changed
     }
 
@@ -5686,7 +7185,7 @@ impl StructEditor {
                 _ => None,
             };
             if let Some(index) = keyword_index
-                && let MathEditStmt::SymbolicEval { keywords, .. } = &mut self.stmt
+                && let Some(keywords) = self.stmt.symbolic_keywords_mut()
                 && let Some(keyword) = keywords.get_mut(index)
                 && let MathEditNode::Token(name) = &keyword.name
             {
@@ -5709,6 +7208,15 @@ impl StructEditor {
                     );
                 }
             }
+        }
+        if self.cursor.after_structure {
+            // `(1/2)` followed by `x` multiplies, as one undo step.
+            if self.insert_binary(BinaryOp::Mul) == MathEditOutcome::NoOp {
+                return MathEditOutcome::NoOp;
+            }
+            let outcome = self.insert_token_char(ch);
+            self.undo_stack.pop();
+            return outcome;
         }
         if self.cursor.has_selection() {
             let target_path = self.cursor.selected_path();
@@ -5733,11 +7241,43 @@ impl StructEditor {
             Some(MathEditNode::Token(text)) => {
                 // A second `.` turns the preceding decimal point into `..`.
                 let chars: Vec<char> = text.chars().collect();
+                // `3m` is `3 · m`; only `e` may still continue the number.
+                if caret == chars.len()
+                    && ch.is_alphabetic()
+                    && is_numeric_literal(text)
+                    && (!matches!(ch, 'e' | 'E') || has_exponent(text))
+                {
+                    return self.as_one_undo(|editor| {
+                        editor.insert_binary(BinaryOp::Mul);
+                        editor.insert_token_char(ch)
+                    });
+                }
                 let completes_range =
                     ch == '.' && caret == chars.len() && chars.last() == Some(&'.');
                 self.push_undo();
                 if completes_range {
                     let start: String = chars[..chars.len() - 1].iter().collect();
+                    // `f(x)..` typed right after a structure: the first `.`
+                    // started a factor, which now becomes the range operator.
+                    if start.is_empty()
+                        && path.last() == Some(PathStep::BinaryRhs)
+                        && let Some(parent) = path.parent()
+                        && let Some(slot) = self.node_at_mut(&parent)
+                        && let MathEditNode::Binary {
+                            op: BinaryOp::Mul,
+                            lhs,
+                            ..
+                        } = slot
+                    {
+                        let factor = std::mem::replace(lhs.as_mut(), MathEditNode::Placeholder);
+                        *slot = factor;
+                        if self.node_at(&parent).is_some_and(MathEditNode::is_leaf) {
+                            self.place_caret(&parent, CaretAt::End);
+                        } else {
+                            self.cursor = EditCursor::after(parent);
+                        }
+                        return self.insert_range();
+                    }
                     if let Some(slot) = self.node_at_mut(&path) {
                         *slot = if start.is_empty() {
                             MathEditNode::Placeholder
@@ -5758,18 +7298,236 @@ impl StructEditor {
         }
     }
 
-    fn backspace(&mut self) -> MathEditOutcome {
-        if self.cursor.has_selection() {
-            let target = self.cursor.selected_path();
+    /// Replace the whole statement by `other` as one undo step.
+    pub fn replace_with(&mut self, other: Self) {
+        self.push_undo();
+        self.stmt = other.stmt;
+        self.cursor = other.cursor;
+        self.labels = other.labels;
+        self.raw_source = other.raw_source;
+        self.space_selected_number = false;
+    }
+
+    /// Insert pasted linear source as one operand, in one undo step.
+    ///
+    /// It fills the empty slot or the selection. Behind or inside another
+    /// operand it multiplies, becomes the argument of the name in front of it
+    /// (`f` and `(x)`), or continues the sum when it starts with `+` or `-`.
+    /// Returns [`MathEditOutcome::NoOp`] when `text` is no such fragment and
+    /// has to be typed character by character.
+    pub fn paste_source(&mut self, text: &str) -> MathEditOutcome {
+        self.space_selected_number = false;
+        if self.raw_source {
+            return MathEditOutcome::NoOp;
+        }
+        if self.cursor_in_string() {
+            let path = self.cursor.path.clone();
             self.push_undo();
-            if let Some(slot) = self.node_at_mut(&target) {
-                *slot = MathEditNode::Placeholder;
+            for ch in text.chars().filter(|ch| !ch.is_control()) {
+                let caret = self.cursor.caret;
+                if let Some(MathEditNode::StringLit(string)) = self.node_at_mut(&path) {
+                    insert_char_at(string, caret, ch);
+                }
+                self.cursor.caret += 1;
             }
-            self.cursor = EditCursor::new(target, 0);
             return MathEditOutcome::Changed;
         }
-        if self.cursor_in_program() && self.program_current_step_is_empty_placeholder() {
-            return self.program_delete_empty_line();
+        let text = text.trim();
+        let target = self.cursor.selected_path();
+        let Some(node) = self.node_at(&target) else {
+            return MathEditOutcome::NoOp;
+        };
+        if self.cursor.has_selection() || matches!(node, MathEditNode::Placeholder) {
+            let Some(fragment) = parse_fragment(text) else {
+                return MathEditOutcome::NoOp;
+            };
+            self.push_undo();
+            self.fill_slot(&target, fragment);
+            return MathEditOutcome::Changed;
+        }
+        let at_end = self.cursor.after_structure || self.cursor.caret == node.leaf_char_len();
+        let sum = match text.chars().next() {
+            Some('+') => Some(BinaryOp::Add),
+            Some('-') => Some(BinaryOp::Sub),
+            _ => None,
+        };
+        if let Some(op) = sum {
+            return if at_end {
+                self.paste_sum(op, text)
+            } else {
+                MathEditOutcome::NoOp
+            };
+        }
+        let function = match node {
+            MathEditNode::Token(name)
+                if at_end && is_valid_identifier(name) && !is_reserved_name(name) =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        };
+        match (parse_fragment(text), function) {
+            // Plain names and numbers continue the token at the caret.
+            (None | Some(MathEditNode::Token(_)), _) => MathEditOutcome::NoOp,
+            (Some(MathEditNode::Parens(argument)), Some(name)) => {
+                self.push_undo();
+                self.fill_slot(
+                    &target,
+                    MathEditNode::Call {
+                        name,
+                        args: vec![*argument],
+                    },
+                );
+                MathEditOutcome::Changed
+            }
+            (Some(fragment), _) => self.as_one_undo(|editor| {
+                let inside = !at_end && editor.cursor.caret > 0;
+                editor.insert_binary(BinaryOp::Mul);
+                if inside {
+                    // The caret is now in front of the second half.
+                    editor.insert_binary(BinaryOp::Mul);
+                }
+                let slot = editor.cursor.path.clone();
+                editor.fill_slot(&slot, fragment);
+                MathEditOutcome::Changed
+            }),
+        }
+    }
+
+    /// Continue the sum in front of the caret with pasted `+ …` or `- …`.
+    fn paste_sum(&mut self, op: BinaryOp, text: &str) -> MathEditOutcome {
+        let Some(mut fragment) = parse_fragment(&format!("{PLACEHOLDER_GLYPH} {text}")) else {
+            return MathEditOutcome::NoOp;
+        };
+        // The first operand of the pasted sum is the one in front of the caret.
+        let mut first = &mut fragment;
+        while let MathEditNode::Binary { lhs, .. } = first {
+            first = lhs;
+        }
+        if !matches!(first, MathEditNode::Placeholder) {
+            return MathEditOutcome::NoOp;
+        }
+        let target = self.binary_operand_path(op);
+        let Some(operand) = self.node_at(&target).cloned() else {
+            return MathEditOutcome::NoOp;
+        };
+        *first = operand;
+        self.push_undo();
+        self.fill_slot(&target, fragment);
+        MathEditOutcome::Changed
+    }
+
+    /// Store `node` at `path` with the caret behind it.
+    fn fill_slot(&mut self, path: &NodePath, node: MathEditNode) {
+        if let Some(slot) = self.node_at_mut(path) {
+            *slot = node;
+        }
+        let leaf = self.last_leaf_under(path).unwrap_or_else(|| path.clone());
+        self.cursor = self.cursor_at_end(&leaf, path.len());
+    }
+
+    /// Put the caret at the start, end or a given offset below `path`.
+    fn place_caret(&mut self, path: &NodePath, at: CaretAt) {
+        let leaf = match at {
+            CaretAt::End => self.last_leaf_under(path),
+            CaretAt::Start | CaretAt::Offset(_) => self.first_leaf_under(path),
+        }
+        .unwrap_or_else(|| path.clone());
+        let caret = match at {
+            CaretAt::Start => 0,
+            CaretAt::End => self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len),
+            CaretAt::Offset(offset) => offset,
+        };
+        self.cursor = EditCursor::new(leaf, caret);
+    }
+
+    /// Replace the node at `path` as one undo step and place the caret at
+    /// `focus`, relative to it.
+    fn replace_structure(
+        &mut self,
+        path: &NodePath,
+        node: MathEditNode,
+        focus: Vec<PathStep>,
+        at: CaretAt,
+    ) -> MathEditOutcome {
+        self.push_undo();
+        if let Some(slot) = self.node_at_mut(path) {
+            *slot = node;
+        }
+        let mut target = path.clone();
+        target.0.extend(focus);
+        self.place_caret(&target, at);
+        MathEditOutcome::Changed
+    }
+
+    fn replace_statement(
+        &mut self,
+        node: MathEditNode,
+        focus: Vec<PathStep>,
+        at: CaretAt,
+    ) -> MathEditOutcome {
+        self.push_undo();
+        self.stmt = MathEditStmt::Bare(node);
+        let mut target = NodePath::single(PathStep::StmtBare);
+        target.0.extend(focus);
+        self.place_caret(&target, at);
+        MathEditOutcome::Changed
+    }
+
+    fn delete_selection(&mut self) -> MathEditOutcome {
+        let target = self.cursor.selected_path();
+        self.replace_structure(
+            &target,
+            MathEditNode::Placeholder,
+            Vec::new(),
+            CaretAt::Start,
+        )
+    }
+
+    /// Backspace/Delete on a caret position without any editable text: an
+    /// empty string, a call without arguments, or a `break`/`continue` line.
+    fn delete_textless_position(&mut self) -> Option<MathEditOutcome> {
+        let path = self.cursor.path.clone();
+        let replacement = match self.node_at(&path) {
+            Some(MathEditNode::Token(text) | MathEditNode::StringLit(text)) if text.is_empty() => {
+                MathEditNode::Placeholder
+            }
+            Some(MathEditNode::Call { name, args }) if args.is_empty() => {
+                MathEditNode::Token(name.clone())
+            }
+            None => {
+                let Some(PathStep::Program(program_path)) = path.last() else {
+                    return None;
+                };
+                let program_node_path = path.parent()?;
+                let Some(MathEditNode::Program(steps)) = self.node_at(&program_node_path) else {
+                    return None;
+                };
+                if !matches!(
+                    program_step_at(steps, &program_path),
+                    Some(ProgramStepEdit::Break | ProgramStepEdit::Continue)
+                ) {
+                    return None;
+                }
+                self.push_undo();
+                self.program_replace_step(&program_node_path, &program_path, |_| {
+                    vec![ProgramStepEdit::Expr(MathEditNode::Placeholder)]
+                });
+                self.cursor = EditCursor::new(path, 0);
+                return Some(MathEditOutcome::Changed);
+            }
+            _ => return None,
+        };
+        Some(self.replace_structure(&path, replacement, Vec::new(), CaretAt::End))
+    }
+
+    fn backspace(&mut self) -> MathEditOutcome {
+        if self.cursor.has_selection() {
+            return self.delete_selection();
+        }
+        self.enter_from_after_structure();
+        if let Some(outcome) = self.delete_textless_position() {
+            return outcome;
         }
 
         let path = self.cursor.path.clone();
@@ -5799,29 +7557,320 @@ impl StructEditor {
                 self.cursor.caret -= 1;
                 MathEditOutcome::Changed
             }
-            Some(_) => self.unwrap_empty_parent(),
+            Some(MathEditNode::Placeholder) => self.unwrap_empty_slot(false),
+            Some(_) => self.backspace_at_slot_start(),
             None => MathEditOutcome::NoOp,
         }
     }
 
-    fn delete(&mut self) -> MathEditOutcome {
-        if self.cursor.has_selection() {
-            let target = self.cursor.selected_path();
-            self.push_undo();
+    /// Backspace with the caret before the first character of a filled slot:
+    /// remove the operator in front of the caret, or, when that would discard
+    /// other operands, select the template first as Prime does.
+    fn backspace_at_slot_start(&mut self) -> MathEditOutcome {
+        let mut path = self.cursor.path.clone();
+        loop {
+            let Some(parent) = path.parent() else {
+                let outcome = self.remove_definition_operator();
+                return if outcome == MathEditOutcome::NoOp {
+                    self.move_left()
+                } else {
+                    outcome
+                };
+            };
+            let (Some(node), Some(step)) = (self.node_at(&parent), path.last()) else {
+                return MathEditOutcome::NoOp;
+            };
+            match (node, &step) {
+                (_, PathStep::Program(program_path)) => {
+                    return self.backspace_at_program_slot_start(&parent, program_path);
+                }
+                // These slots start where their structure starts.
+                (
+                    _,
+                    PathStep::BinaryLhs
+                    | PathStep::FractionNum
+                    | PathStep::PowerBase
+                    | PathStep::CompareLhs
+                    | PathStep::LogicalLhs
+                    | PathStep::RangeStart
+                    | PathStep::InfixLhs
+                    | PathStep::IndexTarget
+                    | PathStep::PostfixOperand,
+                ) => path = parent,
+                (MathEditNode::Unary { operand: inner, .. }, _)
+                | (MathEditNode::Sqrt(inner), _)
+                | (MathEditNode::Parens(inner), _)
+                | (MathEditNode::Abs(inner), _) => {
+                    let inner = inner.as_ref().clone();
+                    return self.replace_structure(&parent, inner, Vec::new(), CaretAt::Start);
+                }
+                (MathEditNode::Matrix { .. }, PathStep::MatrixCell { row, col })
+                    if (*row, *col) != (0, 0) =>
+                {
+                    return self.move_left();
+                }
+                (_, _) if is_operator_rhs(node, &step) => {
+                    let Some((joined, focus, at)) = join_across_operator(node) else {
+                        return self.move_left();
+                    };
+                    return self.replace_structure(&parent, joined, focus, at);
+                }
+                (MathEditNode::Range { .. }, _) => return self.move_left(),
+                _ => {
+                    if let Some(body) = body_of_bare_template(node, &step) {
+                        let body = body.clone();
+                        return self.replace_structure(&parent, body, Vec::new(), CaretAt::Start);
+                    }
+                    self.select_structure(&parent);
+                    return MathEditOutcome::Changed;
+                }
+            }
+        }
+    }
+
+    fn backspace_at_program_slot_start(
+        &mut self,
+        program_node_path: &NodePath,
+        program_path: &ProgramPath,
+    ) -> MathEditOutcome {
+        let step_path = program_step_path(program_path);
+        let Some(MathEditNode::Program(steps)) = self.node_at(program_node_path) else {
+            return MathEditOutcome::NoOp;
+        };
+        let Some(ProgramSegment::Step(index)) = step_path.0.last().cloned() else {
+            return MathEditOutcome::NoOp;
+        };
+        match program_step_at(steps, &step_path) {
+            Some(ProgramStepEdit::Expr(node)) => {
+                if step_path.0.len() == 1 && steps.len() == 1 {
+                    let node = node.clone();
+                    return self.replace_structure(
+                        program_node_path,
+                        node,
+                        Vec::new(),
+                        CaretAt::Start,
+                    );
+                }
+                let Some(previous_index) = index.checked_sub(1) else {
+                    return self.move_left();
+                };
+                let previous = program_parent_block_path(&step_path)
+                    .with(ProgramSegment::Step(previous_index));
+                if !matches!(
+                    program_step_at(steps, &previous),
+                    Some(ProgramStepEdit::Expr(MathEditNode::Placeholder))
+                ) {
+                    return self.move_left();
+                }
+                self.push_undo();
+                self.program_replace_step(program_node_path, &previous, |_| Vec::new());
+                self.focus_program_target(program_node_path, &previous, false);
+                MathEditOutcome::Changed
+            }
+            Some(ProgramStepEdit::Return(_)) => {
+                self.push_undo();
+                self.program_replace_step(program_node_path, &step_path, |step| {
+                    program_dissolve_step(step, &[]).0
+                });
+                self.focus_program_target(program_node_path, &step_path, false);
+                MathEditOutcome::Changed
+            }
+            Some(ProgramStepEdit::LocalAssign { .. })
+                if program_path.0.last() == Some(&ProgramSegment::Expr) =>
+            {
+                let outcome = self.remove_assignment_operator(program_node_path, &step_path);
+                if outcome == MathEditOutcome::NoOp {
+                    self.move_left()
+                } else {
+                    outcome
+                }
+            }
+            _ => self.move_left(),
+        }
+    }
+
+    /// Remove the `←` of a local assignment, joining both sides on the line.
+    fn remove_assignment_operator(
+        &mut self,
+        program_node_path: &NodePath,
+        step_path: &ProgramPath,
+    ) -> MathEditOutcome {
+        let joined = match self.node_at(program_node_path) {
+            Some(MathEditNode::Program(steps)) => match program_step_at(steps, step_path) {
+                Some(ProgramStepEdit::LocalAssign { target, expr }) => {
+                    join_operands(target, expr, 0, false)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((node, focus, at)) = joined else {
+            return MathEditOutcome::NoOp;
+        };
+        self.push_undo();
+        self.program_replace_step(program_node_path, step_path, |_| {
+            vec![ProgramStepEdit::Expr(node)]
+        });
+        let mut target = program_node_path.with(PathStep::Program(step_path.clone()));
+        target.0.extend(focus);
+        self.place_caret(&target, at);
+        MathEditOutcome::Changed
+    }
+
+    /// True when the cursor is left of a chained arrow.
+    fn cursor_in_chain_base(&self) -> bool {
+        !matches!(
+            self.cursor.path.0.first(),
+            Some(
+                PathStep::StmtSymbolicKeyword(_)
+                    | PathStep::StmtSymbolicKeywordArg(..)
+                    | PathStep::StmtEvalUnit
+            )
+        )
+    }
+
+    /// Remove the `:=` or `≡` of the statement, joining both sides. `NoOp`
+    /// when the statement has none or its sides cannot share one expression.
+    fn remove_definition_operator(&mut self) -> MathEditOutcome {
+        let (lhs, rhs, on_rhs) = match &self.stmt {
+            MathEditStmt::Define { lhs, rhs } => (lhs, rhs, PathStep::StmtDefineRhs),
+            MathEditStmt::GlobalDefine { lhs, rhs } => (lhs, rhs, PathStep::StmtGlobalRhs),
+            MathEditStmt::SymbolicChain { base, .. }
+                if !matches!(**base, MathEditStmt::Bare(_)) && self.cursor_in_chain_base() =>
+            {
+                return self.edit_chain_base(Self::remove_definition_operator);
+            }
+            _ => return MathEditOutcome::NoOp,
+        };
+        // Backspace at the very start of the left side has nothing to remove.
+        if self.cursor.path.0.first() != Some(&on_rhs) && self.cursor.caret == 0 {
+            let at_start = self.leaf_paths().first() == Some(&self.cursor.path);
+            if at_start && !self.cursor.after_structure {
+                return MathEditOutcome::NoOp;
+            }
+        }
+        match join_operands(lhs, rhs, 0, false) {
+            Some((node, focus, at)) => self.replace_statement(node, focus, at),
+            None => MathEditOutcome::NoOp,
+        }
+    }
+
+    /// Delete with the caret at the end of `from` (a leaf or a structure).
+    /// The next leaf loses its first character only when it belongs to the
+    /// same expression: `:=`, `=`, `→`, `←` and line ends are boundaries.
+    fn delete_across(&mut self, from: &NodePath, next: NodePath) -> MathEditOutcome {
+        let next_is_empty = matches!(self.node_at(&next), Some(MathEditNode::Placeholder));
+        let split = from
+            .0
+            .iter()
+            .zip(&next.0)
+            .take_while(|(left, right)| left == right)
+            .count();
+        if split == 0 {
+            let next_slot = next.0.first();
+            // Behind the expression comes the arrow, not the definition.
+            let at_arrow = matches!(
+                next_slot,
+                Some(
+                    PathStep::StmtSymbolicKeyword(_)
+                        | PathStep::StmtSymbolicKeywordArg(..)
+                        | PathStep::StmtEvalUnit
+                )
+            );
+            if !at_arrow && self.remove_definition_operator() == MathEditOutcome::Changed {
+                return MathEditOutcome::Changed;
+            }
+            self.cursor = EditCursor::new(next, 0);
+            let at_statement_slot = self.cursor.path.len() == 1;
+            return if next_is_empty && at_statement_slot {
+                self.unwrap_empty_slot(true)
+            } else {
+                MathEditOutcome::Changed
+            };
+        }
+        if let (Some(PathStep::Program(left)), Some(PathStep::Program(right))) =
+            (from.0.get(split), next.0.get(split))
+        {
+            let program_node_path = NodePath(from.0[..split].to_vec());
+            let step_path = program_step_path(left);
+            let next_step_path = program_step_path(right);
+            if step_path == next_step_path
+                && self.remove_assignment_operator(&program_node_path, &step_path)
+                    == MathEditOutcome::Changed
+            {
+                return MathEditOutcome::Changed;
+            }
+            // An empty line below is removed like a line break in text.
+            let same_block =
+                program_parent_block_path(&step_path) == program_parent_block_path(&next_step_path);
+            let caret = self.cursor.clone();
+            self.cursor = EditCursor::new(next.clone(), 0);
+            if next_is_empty
+                && next.len() == split + 1
+                && *right == next_step_path
+                && step_path != next_step_path
+                && same_block
+            {
+                let is_blank_line = matches!(
+                    self.node_at(&program_node_path),
+                    Some(MathEditNode::Program(steps)) if matches!(
+                        program_step_at(steps, right),
+                        Some(ProgramStepEdit::Expr(_))
+                    )
+                );
+                if is_blank_line {
+                    let right = right.clone();
+                    let outcome = self.program_delete_empty_line(program_node_path, &right, true);
+                    self.cursor = caret;
+                    return outcome;
+                }
+            }
+            return MathEditOutcome::Changed;
+        }
+        if next_is_empty {
+            self.cursor = EditCursor::new(next, 0);
+            return self.unwrap_empty_slot(true);
+        }
+        self.delete_forward_leaf(next)
+    }
+
+    fn delete_forward_leaf(&mut self, target: NodePath) -> MathEditOutcome {
+        let (is_text, will_empty) = match self.node_at(&target) {
+            Some(MathEditNode::Token(s)) | Some(MathEditNode::StringLit(s)) => {
+                (!s.is_empty(), s.chars().count() == 1)
+            }
+            _ => return MathEditOutcome::NoOp,
+        };
+        if !is_text {
+            return MathEditOutcome::NoOp;
+        }
+        self.push_undo();
+        if will_empty {
             if let Some(slot) = self.node_at_mut(&target) {
                 *slot = MathEditNode::Placeholder;
             }
-            self.cursor = EditCursor::new(target, 0);
-            return MathEditOutcome::Changed;
-        }
-        if self.cursor_in_program()
-            && self.program_current_step_is_empty_placeholder()
-            && matches!(
-                self.node_at(&self.cursor.path),
-                Some(MathEditNode::Placeholder)
-            )
+        } else if let Some(MathEditNode::Token(text) | MathEditNode::StringLit(text)) =
+            self.node_at_mut(&target)
         {
-            return self.program_delete_empty_line();
+            remove_char_at(text, 0);
+        }
+        self.cursor = EditCursor::new(target, 0);
+        MathEditOutcome::Changed
+    }
+
+    fn delete(&mut self) -> MathEditOutcome {
+        if self.cursor.has_selection() {
+            return self.delete_selection();
+        }
+        if self.cursor.after_structure {
+            let path = self.cursor.path.clone();
+            return match self.next_leaf_after_subtree(&path) {
+                Some(next) => self.delete_across(&path, next),
+                None => MathEditOutcome::NoOp,
+            };
+        }
+        if let Some(outcome) = self.delete_textless_position() {
+            return outcome;
         }
 
         let path = self.cursor.path.clone();
@@ -5847,181 +7896,651 @@ impl StructEditor {
                 }
                 MathEditOutcome::Changed
             }
-            Some(MathEditNode::Placeholder) => self.unwrap_empty_parent(),
+            Some(MathEditNode::Token(_) | MathEditNode::StringLit(_)) => {
+                // Caret at the end of a leaf: delete the next token's first
+                // character, as in a plain text field.
+                let leaves = self.leaf_paths();
+                let Some(pos) = leaves.iter().position(|candidate| candidate == &path) else {
+                    return MathEditOutcome::NoOp;
+                };
+                match leaves.get(pos + 1).cloned() {
+                    Some(next) => self.delete_across(&path, next),
+                    None => MathEditOutcome::NoOp,
+                }
+            }
+            Some(MathEditNode::Placeholder) => self.unwrap_empty_slot(true),
             _ => MathEditOutcome::NoOp,
         }
     }
 
-    fn unwrap_empty_parent(&mut self) -> MathEditOutcome {
-        // Statement-level unwrapping: e.g. `v := ▯` -> `v`, `F = ▯` -> `F`.
-        if self.cursor.path.len() == 1 {
-            match (&self.stmt, self.cursor.path.0[0].clone()) {
-                (
-                    MathEditStmt::Define {
-                        rhs: MathEditNode::Placeholder,
-                        ..
-                    },
-                    PathStep::StmtDefineRhs,
-                ) => {
-                    self.push_undo();
-                    let old = std::mem::replace(
-                        &mut self.stmt,
-                        MathEditStmt::Bare(MathEditNode::Placeholder),
-                    );
-                    let MathEditStmt::Define { lhs, .. } = old else {
-                        unreachable!();
-                    };
-                    self.stmt = MathEditStmt::Bare(lhs);
-                    let root = NodePath::single(PathStep::StmtBare);
-                    let leaf = self.last_leaf_under(&root).unwrap_or(root);
-                    let caret = self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len);
-                    self.cursor = EditCursor::new(leaf, caret);
-                    return MathEditOutcome::Changed;
-                }
-                (
-                    MathEditStmt::GlobalDefine {
-                        rhs: MathEditNode::Placeholder,
-                        ..
-                    },
-                    PathStep::StmtGlobalRhs,
-                ) => {
-                    self.push_undo();
-                    let old = std::mem::replace(
-                        &mut self.stmt,
-                        MathEditStmt::Bare(MathEditNode::Placeholder),
-                    );
-                    let MathEditStmt::GlobalDefine { lhs, .. } = old else {
-                        unreachable!();
-                    };
-                    self.stmt = MathEditStmt::Bare(lhs);
-                    let root = NodePath::single(PathStep::StmtBare);
-                    let leaf = self.last_leaf_under(&root).unwrap_or(root);
-                    let caret = self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len);
-                    self.cursor = EditCursor::new(leaf, caret);
-                    return MathEditOutcome::Changed;
-                }
-                (
-                    MathEditStmt::Evaluate {
-                        unit_slot: Some(MathEditNode::Placeholder),
-                        ..
-                    },
-                    PathStep::StmtEvalUnit,
-                ) => {
-                    self.push_undo();
-                    let old = std::mem::replace(
-                        &mut self.stmt,
-                        MathEditStmt::Bare(MathEditNode::Placeholder),
-                    );
-                    let MathEditStmt::Evaluate { expr, .. } = old else {
-                        unreachable!();
-                    };
-                    self.stmt = MathEditStmt::Bare(expr);
-                    let root = NodePath::single(PathStep::StmtBare);
-                    let leaf = self.last_leaf_under(&root).unwrap_or(root);
-                    let caret = self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len);
-                    self.cursor = EditCursor::new(leaf, caret);
-                    return MathEditOutcome::Changed;
-                }
-                _ => return MathEditOutcome::NoOp,
+    /// Backspace (`forward == false`) or Delete in an empty slot: dissolve the
+    /// enclosing template when nothing filled is lost, otherwise select it so
+    /// that a second press removes it.
+    fn unwrap_empty_slot(&mut self, forward: bool) -> MathEditOutcome {
+        let path = self.cursor.path.clone();
+        let Some(step) = path.last() else {
+            return MathEditOutcome::NoOp;
+        };
+        let Some(parent) = path.parent() else {
+            return self.unwrap_empty_statement_slot(&step, forward);
+        };
+        if let PathStep::Program(program_path) = &step {
+            return self.unwrap_empty_program_slot(parent, program_path, forward);
+        }
+        let Some(node) = self.node_at(&parent) else {
+            return MathEditOutcome::NoOp;
+        };
+        if let Some((survivor, focus, at)) = remove_empty_slot(node, &step) {
+            return self.replace_structure(&parent, survivor, focus, at);
+        }
+        // In a partly filled matrix the caret walks through the cells.
+        if let (MathEditNode::Matrix { rows, cols, .. }, PathStep::MatrixCell { row, col }) =
+            (node, &step)
+        {
+            let at_edge = if forward {
+                row + 1 == *rows && col + 1 == *cols
+            } else {
+                *row == 0 && *col == 0
+            };
+            if !at_edge {
+                return if forward {
+                    self.focus_next_leaf()
+                } else {
+                    self.move_left()
+                };
             }
         }
-
-        let Some(parent_path) = self.cursor.path.parent() else {
-            return MathEditOutcome::NoOp;
-        };
-        let Some(last_step) = self.cursor.path.last() else {
-            return MathEditOutcome::NoOp;
-        };
-        let is_placeholder = matches!(
-            self.node_at(&self.cursor.path),
-            Some(MathEditNode::Placeholder)
-        );
-
-        let can_unwrap = match (self.node_at(&parent_path), last_step.clone()) {
-            (
-                Some(MathEditNode::Fraction { .. }),
-                PathStep::FractionDen | PathStep::FractionNum,
-            )
-            | (Some(MathEditNode::Power { .. }), PathStep::PowerExp | PathStep::PowerBase)
-            | (Some(MathEditNode::Binary { .. }), PathStep::BinaryRhs | PathStep::BinaryLhs)
-            | (
-                Some(MathEditNode::NthRoot { .. }),
-                PathStep::NthRootIndex | PathStep::NthRootRadicand,
-            )
-            | (Some(MathEditNode::Call { .. }), PathStep::CallArg(_))
-            | (Some(MathEditNode::Index { .. }), PathStep::IndexArg(_)) => is_placeholder,
-            (Some(MathEditNode::Unary { .. }), PathStep::UnaryOperand)
-            | (Some(MathEditNode::Sqrt(_)), PathStep::SqrtRadicand)
-            | (Some(MathEditNode::Parens(_)), PathStep::ParensInner)
-            | (Some(MathEditNode::Abs(_)), PathStep::AbsInner) => true,
-            _ => false,
-        };
-
-        if !can_unwrap {
-            return MathEditOutcome::NoOp;
-        }
-
-        self.push_undo();
-        let Some(parent_slot) = self.node_at_mut(&parent_path) else {
-            return MathEditOutcome::NoOp;
-        };
-
-        // Handle multi-arg Call / Index removal separately so we keep the container.
-        if let (MathEditNode::Call { args, .. }, PathStep::CallArg(idx)) =
-            (&mut *parent_slot, last_step.clone())
-            && args.len() > 1
-            && idx < args.len()
-        {
-            args.remove(idx);
-            let next_idx = idx.saturating_sub(1);
-            let target = parent_path.with(PathStep::CallArg(next_idx));
-            let leaf = self.last_leaf_under(&target).unwrap_or(target);
-            let caret = self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len);
-            self.cursor = EditCursor::new(leaf, caret);
-            return MathEditOutcome::Changed;
-        }
-        if let (MathEditNode::Index { indices, .. }, PathStep::IndexArg(idx)) =
-            (&mut *parent_slot, last_step.clone())
-            && indices.len() > 1
-            && idx < indices.len()
-        {
-            indices.remove(idx);
-            let next_idx = idx.saturating_sub(1);
-            let target = parent_path.with(PathStep::IndexArg(next_idx));
-            let leaf = self.last_leaf_under(&target).unwrap_or(target);
-            let caret = self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len);
-            self.cursor = EditCursor::new(leaf, caret);
-            return MathEditOutcome::Changed;
-        }
-
-        let old_parent = std::mem::replace(parent_slot, MathEditNode::Placeholder);
-        let survivor = match (old_parent, last_step) {
-            (MathEditNode::Fraction { num, .. }, PathStep::FractionDen) => *num,
-            (MathEditNode::Fraction { den, .. }, PathStep::FractionNum) => *den,
-            (MathEditNode::Power { base, .. }, PathStep::PowerExp) => *base,
-            (MathEditNode::Power { exp, .. }, PathStep::PowerBase) => *exp,
-            (MathEditNode::Binary { lhs, .. }, PathStep::BinaryRhs) => *lhs,
-            (MathEditNode::Binary { rhs, .. }, PathStep::BinaryLhs) => *rhs,
-            (MathEditNode::Unary { operand, .. }, PathStep::UnaryOperand) => *operand,
-            (MathEditNode::Sqrt(rad), PathStep::SqrtRadicand) => *rad,
-            (MathEditNode::NthRoot { radicand, .. }, PathStep::NthRootIndex) => {
-                MathEditNode::Sqrt(radicand)
-            }
-            (MathEditNode::NthRoot { index, .. }, PathStep::NthRootRadicand) => *index,
-            (MathEditNode::Parens(inner), PathStep::ParensInner) => *inner,
-            (MathEditNode::Abs(inner), PathStep::AbsInner) => *inner,
-            (MathEditNode::Call { name, .. }, PathStep::CallArg(_)) => MathEditNode::Token(name),
-            (MathEditNode::Index { target, .. }, PathStep::IndexArg(_)) => *target,
-            (other, _) => other,
-        };
-        *parent_slot = survivor;
-
-        let leaf = self
-            .last_leaf_under(&parent_path)
-            .unwrap_or_else(|| parent_path.clone());
-        let caret = self.node_at(&leaf).map_or(0, MathEditNode::leaf_char_len);
-        self.cursor = EditCursor::new(leaf, caret);
+        self.select_structure(&parent);
         MathEditOutcome::Changed
+    }
+
+    /// Move to the start of the next leaf in the region.
+    fn focus_next_leaf(&mut self) -> MathEditOutcome {
+        match self.next_leaf_after_subtree(&self.cursor.path) {
+            Some(next) => {
+                self.cursor = EditCursor::new(next, 0);
+                MathEditOutcome::Changed
+            }
+            None => MathEditOutcome::NoOp,
+        }
+    }
+
+    /// Statement-level unwrapping, e.g. `v := ▯` -> `v` and `▯ := 5` -> `5`.
+    fn unwrap_empty_statement_slot(&mut self, step: &PathStep, forward: bool) -> MathEditOutcome {
+        let (survivor, at) = match (&self.stmt, step) {
+            (MathEditStmt::Define { lhs, .. }, PathStep::StmtDefineRhs)
+            | (MathEditStmt::GlobalDefine { lhs, .. }, PathStep::StmtGlobalRhs)
+            | (MathEditStmt::Evaluate { expr: lhs, .. }, PathStep::StmtEvalUnit) => {
+                (lhs.clone(), CaretAt::End)
+            }
+            (MathEditStmt::Define { rhs, .. }, PathStep::StmtDefineLhs)
+            | (MathEditStmt::GlobalDefine { rhs, .. }, PathStep::StmtGlobalLhs) => {
+                (rhs.clone(), CaretAt::Start)
+            }
+            (MathEditStmt::Evaluate { unit_slot, .. }, PathStep::StmtEvalExpr) => (
+                unit_slot.clone().unwrap_or(MathEditNode::Placeholder),
+                CaretAt::Start,
+            ),
+            (MathEditStmt::SymbolicChain { base, .. }, _)
+                if self.cursor_in_chain_base() && !matches!(**base, MathEditStmt::Bare(_)) =>
+            {
+                return self
+                    .edit_chain_base(|editor| editor.unwrap_empty_statement_slot(step, forward));
+            }
+            (MathEditStmt::SymbolicEval { .. } | MathEditStmt::SymbolicChain { .. }, _) => {
+                return self.unwrap_empty_symbolic_slot(step, forward);
+            }
+            _ => return MathEditOutcome::NoOp,
+        };
+        self.replace_statement(survivor, Vec::new(), at)
+    }
+
+    fn unwrap_empty_symbolic_slot(&mut self, step: &PathStep, forward: bool) -> MathEditOutcome {
+        let Some(keywords) = self.stmt.symbolic_keywords() else {
+            return MathEditOutcome::NoOp;
+        };
+        let blank = |node: &MathEditNode| matches!(node, MathEditNode::Placeholder);
+        let keyword_blank =
+            |keyword: &SymbolicKeywordEdit| blank(&keyword.name) && keyword.args.iter().all(blank);
+        match step {
+            PathStep::StmtEvalUnit => {
+                let last = keywords.len().checked_sub(1);
+                self.push_undo();
+                if let MathEditStmt::SymbolicChain {
+                    numeric, unit_slot, ..
+                } = &mut self.stmt
+                {
+                    *numeric = false;
+                    *unit_slot = None;
+                }
+                self.focus_symbolic_keyword_end(last);
+                MathEditOutcome::Changed
+            }
+            PathStep::StmtSymbolicExpr | PathStep::StmtBare => {
+                if keywords.iter().all(keyword_blank) {
+                    return self.replace_statement(
+                        MathEditNode::Placeholder,
+                        Vec::new(),
+                        CaretAt::Start,
+                    );
+                }
+                // Filled keywords stay: Delete walks on into them, and there
+                // is nothing in front of the caret for Backspace.
+                if forward {
+                    self.focus_next_leaf()
+                } else {
+                    MathEditOutcome::NoOp
+                }
+            }
+            PathStep::StmtSymbolicKeyword(index) => {
+                let index = *index;
+                let Some(keyword) = keywords.get(index) else {
+                    return MathEditOutcome::NoOp;
+                };
+                if !keyword_blank(keyword) {
+                    // Only the name is empty; continue in the filled arguments.
+                    let (arg, at) = if forward {
+                        (0, CaretAt::Start)
+                    } else {
+                        (keyword.args.len() - 1, CaretAt::End)
+                    };
+                    self.place_caret(
+                        &NodePath::single(PathStep::StmtSymbolicKeywordArg(index, arg)),
+                        at,
+                    );
+                    return MathEditOutcome::Changed;
+                }
+                if keywords.len() == 1 {
+                    return self.remove_symbolic_eval();
+                }
+                self.push_undo();
+                if let Some(keywords) = self.stmt.symbolic_keywords_mut() {
+                    keywords.remove(index);
+                }
+                self.focus_symbolic_keyword_end(index.checked_sub(1));
+                MathEditOutcome::Changed
+            }
+            PathStep::StmtSymbolicKeywordArg(index, arg) => {
+                let (index, arg) = (*index, *arg);
+                self.push_undo();
+                if let Some(keywords) = self.stmt.symbolic_keywords_mut()
+                    && let Some(keyword) = keywords.get_mut(index)
+                    && arg < keyword.args.len()
+                {
+                    keyword.args.remove(arg);
+                }
+                let previous = match arg.checked_sub(1) {
+                    Some(previous) => PathStep::StmtSymbolicKeywordArg(index, previous),
+                    None => PathStep::StmtSymbolicKeyword(index),
+                };
+                self.place_caret(&NodePath::single(previous), CaretAt::End);
+                MathEditOutcome::Changed
+            }
+            _ => MathEditOutcome::NoOp,
+        }
+    }
+
+    /// Caret at the end of keyword `index` and its arguments, or of the
+    /// expression left of the arrow for `None`.
+    fn focus_symbolic_keyword_end(&mut self, index: Option<usize>) {
+        let step = match (self.stmt.symbolic_keywords(), index) {
+            (Some(keywords), Some(index)) => {
+                match keywords.get(index).map_or(0, |keyword| keyword.args.len()) {
+                    0 => PathStep::StmtSymbolicKeyword(index),
+                    args => PathStep::StmtSymbolicKeywordArg(index, args - 1),
+                }
+            }
+            _ => self.stmt.expression_step(),
+        };
+        self.place_caret(&NodePath::single(step), CaretAt::End);
+    }
+
+    /// Drop the arrow with its keywords, keeping what is left of it. A chained
+    /// `=` survives behind a plain expression.
+    fn remove_symbolic_eval(&mut self) -> MathEditOutcome {
+        let stmt = match self.stmt.clone() {
+            MathEditStmt::SymbolicEval { expr, .. } => MathEditStmt::Bare(expr),
+            MathEditStmt::SymbolicChain {
+                base,
+                numeric,
+                unit_slot,
+                ..
+            } => match *base {
+                MathEditStmt::Bare(expr) if numeric => MathEditStmt::Evaluate { expr, unit_slot },
+                base => base,
+            },
+            _ => return MathEditOutcome::NoOp,
+        };
+        self.push_undo();
+        self.stmt = stmt;
+        self.place_caret(&NodePath::single(self.stmt.expression_step()), CaretAt::End);
+        MathEditOutcome::Changed
+    }
+
+    fn unwrap_empty_program_slot(
+        &mut self,
+        program_node_path: NodePath,
+        program_path: &ProgramPath,
+        forward: bool,
+    ) -> MathEditOutcome {
+        let step_path = program_step_path(program_path);
+        let Some(MathEditNode::Program(steps)) = self.node_at(&program_node_path) else {
+            return MathEditOutcome::NoOp;
+        };
+        let Some(step) = program_step_at(steps, &step_path) else {
+            return MathEditOutcome::NoOp;
+        };
+        if matches!(step, ProgramStepEdit::Expr(_)) {
+            return self.program_delete_empty_line(program_node_path, program_path, forward);
+        }
+        let field = &program_path.0[step_path.0.len()..];
+        let (lines, focus_end) = program_dissolve_step(step.clone(), field);
+        self.push_undo();
+        self.program_replace_step(&program_node_path, &step_path, |_| lines);
+        let mut target = step_path;
+        let prefer_last = focus_end.is_some();
+        target.0.extend(focus_end.unwrap_or_default());
+        self.focus_program_target(&program_node_path, &target, prefer_last);
+        MathEditOutcome::Changed
+    }
+}
+
+/// Where the caret goes below a node after an edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaretAt {
+    /// Before the first leaf.
+    Start,
+    /// After the last leaf.
+    End,
+    /// Character offset in the first leaf.
+    Offset(usize),
+}
+
+/// Replacement node with the caret target relative to it.
+type Survivor = (MathEditNode, Vec<PathStep>, CaretAt);
+
+/// Body of a calculus template whose other slots are all still empty, when
+/// `step` is that body slot.
+fn body_of_bare_template<'a>(node: &'a MathEditNode, step: &PathStep) -> Option<&'a MathEditNode> {
+    match (node, step) {
+        (MathEditNode::Derivative { body, .. }, PathStep::DerivativeBody)
+        | (MathEditNode::Integral { body, .. }, PathStep::IntegralBody)
+        | (MathEditNode::BigOperator { body, .. }, PathStep::BigOpBody)
+        | (MathEditNode::Limit { body, .. }, PathStep::LimitBody)
+        | (MathEditNode::Gradient { body, .. }, PathStep::GradientBody)
+            if template_bounds_empty(node) =>
+        {
+            Some(body)
+        }
+        _ => None,
+    }
+}
+
+/// True when every slot of a calculus template except its body is empty.
+fn template_bounds_empty(node: &MathEditNode) -> bool {
+    let blank = |node: &MathEditNode| matches!(node, MathEditNode::Placeholder);
+    match node {
+        MathEditNode::Derivative { var, order, .. } => {
+            blank(var) && order.as_deref().is_none_or(blank)
+        }
+        MathEditNode::Integral {
+            var, lower, upper, ..
+        } => blank(var) && blank(lower) && blank(upper),
+        MathEditNode::BigOperator {
+            var, lower, upper, ..
+        } => blank(var) && blank(lower) && upper.as_deref().is_none_or(blank),
+        MathEditNode::Limit { var, target, .. } => blank(var) && blank(target),
+        MathEditNode::Gradient { vars, .. } => vars.iter().all(blank),
+        _ => false,
+    }
+}
+
+/// Dissolve the structure `node` around its empty slot `step`.
+///
+/// `None` means that other filled slots would be discarded, which matches
+/// Prime keeping an operator whose non-primal slots are not all empty.
+fn remove_empty_slot(node: &MathEditNode, step: &PathStep) -> Option<Survivor> {
+    use CaretAt::{End, Start};
+    let blank = |node: &MathEditNode| matches!(node, MathEditNode::Placeholder);
+    let whole = |node: &MathEditNode, at| Some((node.clone(), Vec::new(), at));
+    match (node, step) {
+        (MathEditNode::Binary { lhs, .. }, PathStep::BinaryRhs)
+        | (MathEditNode::Fraction { num: lhs, .. }, PathStep::FractionDen)
+        | (MathEditNode::Power { base: lhs, .. }, PathStep::PowerExp)
+        | (MathEditNode::Compare { lhs, .. }, PathStep::CompareRhs)
+        | (MathEditNode::Logical { lhs, .. }, PathStep::LogicalRhs)
+        | (MathEditNode::Infix { lhs, .. }, PathStep::InfixRhs)
+        | (MathEditNode::NthRoot { index: lhs, .. }, PathStep::NthRootRadicand) => whole(lhs, End),
+        (MathEditNode::Binary { rhs, .. }, PathStep::BinaryLhs)
+        | (MathEditNode::Fraction { den: rhs, .. }, PathStep::FractionNum)
+        | (MathEditNode::Power { exp: rhs, .. }, PathStep::PowerBase)
+        | (MathEditNode::Compare { rhs, .. }, PathStep::CompareLhs)
+        | (MathEditNode::Logical { rhs, .. }, PathStep::LogicalLhs)
+        | (MathEditNode::Infix { rhs, .. }, PathStep::InfixLhs) => whole(rhs, Start),
+        (MathEditNode::NthRoot { radicand, .. }, PathStep::NthRootIndex) => {
+            Some((MathEditNode::Sqrt(radicand.clone()), Vec::new(), Start))
+        }
+        (
+            MathEditNode::Unary { .. }
+            | MathEditNode::Sqrt(_)
+            | MathEditNode::Parens(_)
+            | MathEditNode::Abs(_)
+            | MathEditNode::Postfix { .. },
+            _,
+        ) => whole(&MathEditNode::Placeholder, Start),
+        (MathEditNode::Range { start, next, end }, _) => {
+            let range = |start: &MathEditNode, end: &MathEditNode| MathEditNode::Range {
+                start: Box::new(start.clone()),
+                next: None,
+                end: Box::new(end.clone()),
+            };
+            match (step, next.as_deref()) {
+                (PathStep::RangeNext, _) => {
+                    Some((range(start, end), vec![PathStep::RangeStart], End))
+                }
+                (PathStep::RangeStart, None) => whole(end, Start),
+                (PathStep::RangeEnd, None) => whole(start, End),
+                (PathStep::RangeStart, Some(next)) => Some((range(next, end), Vec::new(), Start)),
+                (_, Some(next)) if blank(next) => whole(start, End),
+                _ => None,
+            }
+        }
+        (MathEditNode::Call { name, args }, PathStep::CallArg(index)) => {
+            if args.len() <= 1 {
+                return whole(&MathEditNode::Token(name.clone()), End);
+            }
+            let mut args = args.clone();
+            args.remove(*index);
+            let (focus, at) = match index.checked_sub(1) {
+                Some(previous) => (previous, End),
+                None => (0, Start),
+            };
+            let call = MathEditNode::Call {
+                name: name.clone(),
+                args,
+            };
+            Some((call, vec![PathStep::CallArg(focus)], at))
+        }
+        (MathEditNode::Index { target, indices }, PathStep::IndexArg(index)) => {
+            if indices.len() <= 1 {
+                return whole(target, End);
+            }
+            let mut indices = indices.clone();
+            indices.remove(*index);
+            let (focus, at) = match index.checked_sub(1) {
+                Some(previous) => (previous, End),
+                None => (0, Start),
+            };
+            let indexed = MathEditNode::Index {
+                target: target.clone(),
+                indices,
+            };
+            Some((indexed, vec![PathStep::IndexArg(focus)], at))
+        }
+        (MathEditNode::Index { indices, .. }, PathStep::IndexTarget) => {
+            let mut filled = indices.iter().filter(|index| !blank(index));
+            match (filled.next(), filled.next()) {
+                (None, _) => whole(&MathEditNode::Placeholder, Start),
+                (Some(index), None) => whole(index, Start),
+                _ => None,
+            }
+        }
+        (MathEditNode::Matrix { cells, .. }, _) if cells.iter().all(blank) => {
+            whole(&MathEditNode::Placeholder, Start)
+        }
+        (
+            MathEditNode::Derivative {
+                partial, var, body, ..
+            },
+            PathStep::DerivativeOrder,
+        ) => Some((
+            MathEditNode::Derivative {
+                partial: *partial,
+                var: var.clone(),
+                order: None,
+                body: body.clone(),
+            },
+            vec![PathStep::DerivativeVar],
+            End,
+        )),
+        // `d/dx ▯` keeps the only filled slot.
+        (
+            MathEditNode::Derivative {
+                var, order, body, ..
+            },
+            PathStep::DerivativeBody,
+        ) if blank(body) && order.as_deref().is_none_or(blank) => whole(var, End),
+        (MathEditNode::Gradient { vars, body }, PathStep::GradientVar(index)) if vars.len() > 1 => {
+            let mut vars = vars.clone();
+            vars.remove(*index);
+            let (focus, at) = match index.checked_sub(1) {
+                Some(previous) => (previous, End),
+                None => (0, Start),
+            };
+            let gradient = MathEditNode::Gradient {
+                vars,
+                body: body.clone(),
+            };
+            Some((gradient, vec![PathStep::GradientVar(focus)], at))
+        }
+        (MathEditNode::Gradient { vars, .. }, PathStep::GradientBody) if vars.len() == 1 => {
+            whole(&vars[0], End)
+        }
+        (
+            MathEditNode::Derivative { body, .. }
+            | MathEditNode::Integral { body, .. }
+            | MathEditNode::BigOperator { body, .. }
+            | MathEditNode::Limit { body, .. }
+            | MathEditNode::Gradient { body, .. },
+            _,
+        ) if template_bounds_empty(node) => whole(body, Start),
+        _ => None,
+    }
+}
+
+/// True when `step` is the operand right after an operator that
+/// [`join_across_operator`] can remove.
+fn is_operator_rhs(node: &MathEditNode, step: &PathStep) -> bool {
+    match (node, step) {
+        (MathEditNode::Range { next, .. }, PathStep::RangeEnd) => next.is_none(),
+        (MathEditNode::Index { indices, .. }, PathStep::IndexArg(_)) => indices.len() == 1,
+        (
+            _,
+            PathStep::BinaryRhs
+            | PathStep::FractionDen
+            | PathStep::PowerExp
+            | PathStep::CompareRhs
+            | PathStep::LogicalRhs
+            | PathStep::InfixRhs,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Remove the operator between the two operands of `node`.
+fn join_across_operator(node: &MathEditNode) -> Option<Survivor> {
+    // Stacked operands are whole units, inline ones continue the line.
+    const STACKED: u8 = u8::MAX - 1;
+    match node {
+        MathEditNode::Binary { op, lhs, rhs, .. } => {
+            join_operands(lhs, rhs, op.precedence(), *op == BinaryOp::Mul)
+        }
+        MathEditNode::Fraction { num, den } => join_operands(num, den, STACKED, false),
+        MathEditNode::Power { base, exp } => join_operands(base, exp, STACKED, false),
+        MathEditNode::Index { target, indices } => {
+            join_operands(target, indices.first()?, STACKED, false)
+        }
+        MathEditNode::Compare { lhs, rhs, .. }
+        | MathEditNode::Logical { lhs, rhs, .. }
+        | MathEditNode::Infix { lhs, rhs, .. } => join_operands(lhs, rhs, 0, false),
+        MathEditNode::Range { start, end, .. } => join_operands(start, end, 0, false),
+        _ => None,
+    }
+}
+
+/// Put `lhs` and `rhs` next to each other after the operator between them, of
+/// precedence `level`, was removed.
+///
+/// Adjacent names and numbers fuse as in text (`a + |b` -> `a|b`); anything
+/// else becomes a product, which is how Prime reads adjacent operands. `None`
+/// when no single expression can hold both sides, or when that product
+/// (`was_product`) is what was there already.
+fn join_operands(
+    lhs: &MathEditNode,
+    rhs: &MathEditNode,
+    level: u8,
+    was_product: bool,
+) -> Option<Survivor> {
+    if matches!(rhs, MathEditNode::Placeholder) {
+        return Some((lhs.clone(), Vec::new(), CaretAt::End));
+    }
+    if matches!(lhs, MathEditNode::Placeholder) {
+        return Some((rhs.clone(), Vec::new(), CaretAt::Start));
+    }
+    let is_operand = |node: &MathEditNode| {
+        !matches!(
+            node,
+            MathEditNode::Compare { .. }
+                | MathEditNode::Logical { .. }
+                | MathEditNode::Range { .. }
+                | MathEditNode::Program(_)
+                | MathEditNode::StringLit(_)
+        )
+    };
+    if !is_operand(lhs) || !is_operand(rhs) {
+        return None;
+    }
+    let (mut items, mut ops) = (Vec::new(), Vec::new());
+    flatten_inline(lhs, level, &mut items, &mut ops);
+    let boundary = items.len() - 1;
+    let (mut right_items, mut right_ops) = (Vec::new(), Vec::new());
+    flatten_inline(rhs, level + 1, &mut right_items, &mut right_ops);
+    let (focus, inner, at) = match join_atoms(&items[boundary], &right_items[0]) {
+        Some((joined, inner, at)) => {
+            items[boundary] = joined;
+            right_items.remove(0);
+            (boundary, inner, at)
+        }
+        None if was_product => return None,
+        None => {
+            ops.push((BinaryOp::Mul, false));
+            (boundary + 1, Vec::new(), CaretAt::Start)
+        }
+    };
+    items.append(&mut right_items);
+    ops.append(&mut right_ops);
+    let (node, mut path) = build_inline(&items, &ops, focus);
+    path.extend(inner);
+    Some((node, path, at))
+}
+
+/// Split an inline operator chain into operands and operators, descending
+/// only where the grouping follows from precedence of at least `min`.
+fn flatten_inline(
+    node: &MathEditNode,
+    min: u8,
+    items: &mut Vec<MathEditNode>,
+    ops: &mut Vec<(BinaryOp, bool)>,
+) {
+    match node {
+        MathEditNode::Binary {
+            op,
+            lhs,
+            rhs,
+            line_break,
+        } if op.precedence() >= min => {
+            flatten_inline(lhs, op.precedence(), items, ops);
+            ops.push((*op, *line_break));
+            flatten_inline(rhs, op.precedence() + 1, items, ops);
+        }
+        other => items.push(other.clone()),
+    }
+}
+
+/// Rebuild a chain from [`flatten_inline`], also returning the path of operand
+/// `focus`. `items` always has one element more than `ops`.
+fn build_inline(
+    items: &[MathEditNode],
+    ops: &[(BinaryOp, bool)],
+    focus: usize,
+) -> (MathEditNode, Vec<PathStep>) {
+    // The last operator of the loosest precedence is the root.
+    let Some((split, (op, line_break))) = ops
+        .iter()
+        .enumerate()
+        .rev()
+        .min_by_key(|(_, (op, _))| op.precedence())
+    else {
+        return (items[0].clone(), Vec::new());
+    };
+    let (lhs, lhs_path) = build_inline(&items[..=split], &ops[..split], focus.min(split));
+    let (rhs, rhs_path) = build_inline(
+        &items[split + 1..],
+        &ops[split + 1..],
+        focus.saturating_sub(split + 1),
+    );
+    let (step, tail) = if focus <= split {
+        (PathStep::BinaryLhs, lhs_path)
+    } else {
+        (PathStep::BinaryRhs, rhs_path)
+    };
+    let mut path = vec![step];
+    path.extend(tail);
+    let node = MathEditNode::Binary {
+        op: *op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        line_break: *line_break,
+    };
+    (node, path)
+}
+
+/// Fuse the last token of `left` with the first token of `right` when they
+/// touch on the page and still read as one token.
+fn join_atoms(left: &MathEditNode, right: &MathEditNode) -> Option<Survivor> {
+    let nested = |inner: &MathEditNode, step: PathStep| {
+        let (node, path, at) = join_atoms(left, inner)?;
+        let mut full = vec![step];
+        full.extend(path);
+        Some((Box::new(node), full, at))
+    };
+    match (left, right) {
+        (MathEditNode::Placeholder, _) => Some((right.clone(), Vec::new(), CaretAt::Start)),
+        (_, MathEditNode::Placeholder) => Some((left.clone(), Vec::new(), CaretAt::End)),
+        (MathEditNode::Unary { op, operand }, _) => {
+            let (node, path, at) = join_atoms(operand, right)?;
+            let mut full = vec![PathStep::UnaryOperand];
+            full.extend(path);
+            let unary = MathEditNode::Unary {
+                op: *op,
+                operand: Box::new(node),
+            };
+            Some((unary, full, at))
+        }
+        (MathEditNode::Token(first), MathEditNode::Token(second)) => {
+            let joined = format!("{first}{second}");
+            parse_token_to_expr(&joined)?;
+            Some((
+                MathEditNode::Token(joined),
+                Vec::new(),
+                CaretAt::Offset(first.chars().count()),
+            ))
+        }
+        (MathEditNode::Token(_), MathEditNode::Power { base, exp }) => {
+            let (base, path, at) = nested(base, PathStep::PowerBase)?;
+            let exp = exp.clone();
+            Some((MathEditNode::Power { base, exp }, path, at))
+        }
+        (MathEditNode::Token(_), MathEditNode::Index { target, indices }) => {
+            let (target, path, at) = nested(target, PathStep::IndexTarget)?;
+            let indices = indices.clone();
+            Some((MathEditNode::Index { target, indices }, path, at))
+        }
+        (MathEditNode::Token(_), MathEditNode::Postfix { op, operand }) => {
+            let (operand, path, at) = nested(operand, PathStep::PostfixOperand)?;
+            Some((MathEditNode::Postfix { op: *op, operand }, path, at))
+        }
+        _ => None,
     }
 }
 
@@ -6039,6 +8558,24 @@ fn is_exitable_slot(step: Option<&PathStep>) -> bool {
                 | PathStep::IndexArg(_)
         )
     )
+}
+
+/// Parse pasted linear source as a single expression.
+fn parse_fragment(text: &str) -> Option<MathEditNode> {
+    match StructEditor::from_source(text).ok()?.stmt {
+        MathEditStmt::Bare(MathEditNode::Placeholder) => None,
+        MathEditStmt::Bare(node) => Some(node),
+        _ => None,
+    }
+}
+
+/// True for a complete number such as `3`, `.5` or `1e-3`.
+fn is_numeric_literal(text: &str) -> bool {
+    text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.') && text.parse::<f64>().is_ok()
+}
+
+fn has_exponent(number: &str) -> bool {
+    number.contains(['e', 'E'])
 }
 
 fn insert_char_at(s: &mut String, char_idx: usize, ch: char) {
@@ -6332,6 +8869,138 @@ fn get_node_rel_mut<'a>(
         _ => return None,
     };
     get_node_rel_mut(child, rest)
+}
+
+fn collect_program_visual_lines(
+    steps: &[ProgramStepEdit],
+    base: &ProgramPath,
+    program_node_path: &NodePath,
+    out: &mut Vec<Vec<NodePath>>,
+) {
+    for (index, step) in steps.iter().enumerate() {
+        let step_path = base.with(ProgramSegment::Step(index));
+        let path_for =
+            |program_path: ProgramPath| program_node_path.with(PathStep::Program(program_path));
+        match step {
+            ProgramStepEdit::Expr(node) | ProgramStepEdit::Return(node) => {
+                let mut line = Vec::new();
+                collect_leaves(node, &path_for(step_path), &mut line);
+                out.push(line);
+            }
+            ProgramStepEdit::LocalAssign { target, expr } => {
+                let mut line = Vec::new();
+                collect_leaves(
+                    target,
+                    &path_for(step_path.with(ProgramSegment::Target)),
+                    &mut line,
+                );
+                collect_leaves(
+                    expr,
+                    &path_for(step_path.with(ProgramSegment::Expr)),
+                    &mut line,
+                );
+                out.push(line);
+            }
+            ProgramStepEdit::If {
+                condition,
+                then_body,
+                branches,
+                else_body,
+            } => {
+                let mut line = Vec::new();
+                collect_leaves(
+                    condition,
+                    &path_for(step_path.with(ProgramSegment::Condition)),
+                    &mut line,
+                );
+                out.push(line);
+                collect_program_visual_lines(
+                    then_body,
+                    &step_path.with(ProgramSegment::Then),
+                    program_node_path,
+                    out,
+                );
+                for (branch_index, branch) in branches.iter().enumerate() {
+                    let branch_path = step_path.with(ProgramSegment::Branch(branch_index));
+                    let mut line = Vec::new();
+                    collect_leaves(
+                        &branch.condition,
+                        &path_for(branch_path.with(ProgramSegment::Condition)),
+                        &mut line,
+                    );
+                    out.push(line);
+                    collect_program_visual_lines(
+                        &branch.body,
+                        &branch_path.with(ProgramSegment::Body),
+                        program_node_path,
+                        out,
+                    );
+                }
+                if let Some(body) = else_body {
+                    collect_program_visual_lines(
+                        body,
+                        &step_path.with(ProgramSegment::Else),
+                        program_node_path,
+                        out,
+                    );
+                }
+            }
+            ProgramStepEdit::For {
+                var,
+                iterable,
+                body,
+            } => {
+                let mut line = Vec::new();
+                collect_leaves(
+                    var,
+                    &path_for(step_path.with(ProgramSegment::Var)),
+                    &mut line,
+                );
+                collect_leaves(
+                    iterable,
+                    &path_for(step_path.with(ProgramSegment::Iterable)),
+                    &mut line,
+                );
+                out.push(line);
+                collect_program_visual_lines(
+                    body,
+                    &step_path.with(ProgramSegment::Body),
+                    program_node_path,
+                    out,
+                );
+            }
+            ProgramStepEdit::While { condition, body } => {
+                let mut line = Vec::new();
+                collect_leaves(
+                    condition,
+                    &path_for(step_path.with(ProgramSegment::Condition)),
+                    &mut line,
+                );
+                out.push(line);
+                collect_program_visual_lines(
+                    body,
+                    &step_path.with(ProgramSegment::Body),
+                    program_node_path,
+                    out,
+                );
+            }
+            ProgramStepEdit::Try { body, on_error } => {
+                collect_program_visual_lines(
+                    body,
+                    &step_path.with(ProgramSegment::Body),
+                    program_node_path,
+                    out,
+                );
+                collect_program_visual_lines(
+                    on_error,
+                    &step_path.with(ProgramSegment::OnError),
+                    program_node_path,
+                    out,
+                );
+            }
+            ProgramStepEdit::Break | ProgramStepEdit::Continue => {}
+        }
+    }
 }
 
 fn collect_program_leaves(
@@ -7345,9 +10014,8 @@ fn layout_symbolic_keyword(
 }
 
 fn layout_symbolic_stmt(
-    expr: &MathEditNode,
+    lhs_box: Option<AnnotatedBox>,
     keywords: &[SymbolicKeywordEdit],
-    hide_lhs: bool,
     hide_keywords: bool,
     eval_text: Option<&str>,
     ctx: &LayoutCtx<'_>,
@@ -7371,15 +10039,7 @@ fn layout_symbolic_stmt(
         arrow.layout =
             mathcrab_render::compact_symbolic_arrow(arrow.layout.clone(), style.font_size);
     }
-    let lhs_box = if hide_lhs {
-        None
-    } else {
-        Some(layout_node(
-            expr,
-            &NodePath::single(PathStep::StmtSymbolicExpr),
-            ctx,
-        ))
-    };
+    let hide_lhs = lhs_box.is_none();
     let result_box = eval_text
         .map(str::trim)
         .filter(|text| !text.is_empty())
@@ -7578,40 +10238,8 @@ fn layout_stmt(
         }
         MathEditStmt::Evaluate { expr, unit_slot } => {
             let expr_box = layout_node(expr, &NodePath::single(PathStep::StmtEvalExpr), &ctx);
-            let eq_box =
-                make_text_annotated("=", style.font_size, TextStyle::NORMAL, shaper, None, false);
-            let mut items = vec![expr_box, eq_box];
-            if let Some(layout) = eval_layout {
-                items.push(AnnotatedBox {
-                    layout: layout.clone(),
-                    path: None,
-                    font_size: style.font_size,
-                    is_leaf: false,
-                    children: Vec::new(),
-                });
-            } else if let Some(eval) = eval_text.filter(|s| !s.is_empty()) {
-                items.push(make_text_annotated(
-                    eval,
-                    style.font_size,
-                    TextStyle::NORMAL,
-                    shaper,
-                    None,
-                    false,
-                ));
-            }
-            if let Some(unit) = unit_slot {
-                let unit_slot_pred = |s: &str| !s.trim().is_empty();
-                items.push(layout_node(
-                    unit,
-                    &NodePath::single(PathStep::StmtEvalUnit),
-                    &LayoutCtx {
-                        style,
-                        shaper,
-                        is_unit: Some(&unit_slot_pred),
-                        labels,
-                    },
-                ));
-            }
+            let mut items = vec![expr_box];
+            push_numeric_tail(&mut items, eval_layout, eval_text, unit_slot.as_ref(), &ctx);
             make_row_annotated(
                 items,
                 style.font_size * style.operator_gap,
@@ -7624,7 +10252,97 @@ fn layout_stmt(
             keywords,
             hide_lhs,
             hide_keywords,
-        } => layout_symbolic_stmt(expr, keywords, *hide_lhs, *hide_keywords, eval_text, &ctx),
+        } => {
+            let expr = (!hide_lhs)
+                .then(|| layout_node(expr, &NodePath::single(PathStep::StmtSymbolicExpr), &ctx));
+            layout_symbolic_stmt(expr, keywords, *hide_keywords, eval_text, &ctx)
+        }
+        MathEditStmt::SymbolicChain {
+            base,
+            keywords,
+            hide_lhs,
+            hide_keywords,
+            numeric,
+            unit_slot,
+        } => {
+            let slot = |step: PathStep| {
+                base.slot(&step)
+                    .map(|node| layout_node(node, &NodePath::single(step), &ctx))
+            };
+            let head = match **base {
+                MathEditStmt::Define { .. } => Some((PathStep::StmtDefineLhs, ":=")),
+                MathEditStmt::GlobalDefine { .. } => Some((PathStep::StmtGlobalLhs, "≡")),
+                _ => None,
+            };
+            let mut items = Vec::new();
+            if let Some((step, operator)) = head {
+                items.extend(slot(step));
+                items.push(make_text_annotated(
+                    operator,
+                    style.font_size,
+                    TextStyle::NORMAL,
+                    shaper,
+                    None,
+                    false,
+                ));
+            }
+            let expr = (!hide_lhs).then(|| slot(base.expression_step())).flatten();
+            items.push(layout_symbolic_stmt(
+                expr,
+                keywords,
+                *hide_keywords,
+                eval_text,
+                &ctx,
+            ));
+            if *numeric {
+                push_numeric_tail(&mut items, eval_layout, None, unit_slot.as_ref(), &ctx);
+            }
+            make_row_annotated(
+                items,
+                style.font_size * style.operator_gap,
+                style.font_size,
+                None,
+            )
+        }
+    }
+}
+
+/// Lay out `=`, the numeric result and the unit slot.
+fn push_numeric_tail(
+    items: &mut Vec<AnnotatedBox>,
+    eval_layout: Option<&LayoutBox>,
+    eval_text: Option<&str>,
+    unit_slot: Option<&MathEditNode>,
+    ctx: &LayoutCtx<'_>,
+) {
+    let font_size = ctx.style.font_size;
+    let text = |text: &str| {
+        make_text_annotated(text, font_size, TextStyle::NORMAL, ctx.shaper, None, false)
+    };
+    items.push(text("="));
+    if let Some(layout) = eval_layout {
+        items.push(AnnotatedBox {
+            layout: layout.clone(),
+            path: None,
+            font_size,
+            is_leaf: false,
+            children: Vec::new(),
+        });
+    } else if let Some(eval) = eval_text.filter(|text| !text.is_empty()) {
+        items.push(text(eval));
+    }
+    if let Some(unit) = unit_slot {
+        let is_unit = |name: &str| !name.trim().is_empty();
+        items.push(layout_node(
+            unit,
+            &NodePath::single(PathStep::StmtEvalUnit),
+            &LayoutCtx {
+                style: ctx.style,
+                shaper: ctx.shaper,
+                is_unit: Some(&is_unit),
+                labels: ctx.labels,
+            },
+        ));
     }
 }
 
@@ -10721,6 +13439,397 @@ mod tests {
     }
 
     #[test]
+    fn delete_at_token_end_removes_next_token_first_character() {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "12+34");
+        ed.apply(MathEditAction::MoveLeft);
+        ed.apply(MathEditAction::MoveLeft);
+        ed.apply(MathEditAction::MoveLeft);
+        assert_eq!(ed.to_canonical_source(), "12 + 34");
+        assert_eq!(ed.cursor().caret, 2);
+        assert_eq!(ed.apply(MathEditAction::Delete), MathEditOutcome::Changed);
+        assert_eq!(ed.to_canonical_source(), "12 + 4");
+        assert_eq!(
+            ed.cursor().path,
+            NodePath(vec![PathStep::StmtBare, PathStep::BinaryRhs])
+        );
+        assert_eq!(ed.cursor().caret, 0);
+
+        let mut define = StructEditor::from_source("F := mass * g").unwrap();
+        define.set_cursor(EditCursor::new(
+            NodePath(vec![PathStep::StmtDefineRhs, PathStep::BinaryLhs]),
+            4,
+        ));
+        assert_eq!(
+            define.apply(MathEditAction::Delete),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(define.to_canonical_source(), "F := mass * ▯");
+
+        let mut single = StructEditor::new_empty();
+        type_chars(&mut single, "12+3");
+        single.apply(MathEditAction::MoveLeft);
+        single.apply(MathEditAction::MoveLeft);
+        assert_eq!(single.cursor().caret, 2);
+        assert_eq!(
+            single.apply(MathEditAction::Delete),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(single.to_canonical_source(), "12 + ▯");
+    }
+
+    #[test]
+    fn right_arrow_moves_after_fraction_power_parens_and_call_without_selecting() {
+        let fraction = NodePath(vec![PathStep::StmtDefineRhs]);
+        let mut ed = StructEditor::from_source("y := 1/2").unwrap();
+        ed.set_cursor(EditCursor::new(
+            NodePath(vec![PathStep::StmtDefineRhs, PathStep::FractionDen]),
+            1,
+        ));
+        assert_eq!(
+            ed.apply(MathEditAction::MoveRight),
+            MathEditOutcome::Changed
+        );
+        assert!(ed.cursor().after_structure);
+        assert!(!ed.cursor().has_selection());
+        assert_eq!(ed.cursor().path, fraction);
+        assert_eq!(ed.apply(MathEditAction::MoveRight), MathEditOutcome::NoOp);
+        assert_eq!(ed.to_canonical_source(), "y := 1 / 2");
+
+        let mut sum = StructEditor::from_source("u := 1/2 + 3").unwrap();
+        sum.set_cursor(EditCursor::new(
+            NodePath(vec![
+                PathStep::StmtDefineRhs,
+                PathStep::BinaryLhs,
+                PathStep::FractionDen,
+            ]),
+            1,
+        ));
+        assert_eq!(
+            sum.apply(MathEditAction::MoveRight),
+            MathEditOutcome::Changed
+        );
+        assert!(sum.cursor().after_structure);
+        assert_eq!(
+            sum.cursor().path,
+            NodePath(vec![PathStep::StmtDefineRhs, PathStep::BinaryLhs])
+        );
+        assert_eq!(
+            sum.apply(MathEditAction::MoveRight),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            sum.cursor().path,
+            NodePath(vec![PathStep::StmtDefineRhs, PathStep::BinaryRhs])
+        );
+        assert_eq!(sum.cursor().caret, 0);
+        assert_eq!(sum.to_canonical_source(), "u := 1 / 2 + 3");
+
+        let mut call = StructEditor::from_source("f(x) := x^2").unwrap();
+        call.set_cursor(EditCursor::new(
+            NodePath(vec![PathStep::StmtDefineLhs, PathStep::CallArg(0)]),
+            1,
+        ));
+        assert_eq!(
+            call.apply(MathEditAction::MoveRight),
+            MathEditOutcome::Changed
+        );
+        assert!(call.cursor().after_structure);
+        assert_eq!(call.cursor().path, NodePath(vec![PathStep::StmtDefineLhs]));
+        assert_eq!(
+            call.apply(MathEditAction::MoveRight),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            call.cursor().path,
+            NodePath(vec![PathStep::StmtDefineRhs, PathStep::PowerBase])
+        );
+        assert_eq!(call.cursor().caret, 0);
+
+        let mut parens = StructEditor::from_source("(x + 2)").unwrap();
+        parens.set_cursor(EditCursor::new(
+            NodePath(vec![
+                PathStep::StmtBare,
+                PathStep::ParensInner,
+                PathStep::BinaryRhs,
+            ]),
+            1,
+        ));
+        assert_eq!(
+            parens.apply(MathEditAction::MoveRight),
+            MathEditOutcome::Changed
+        );
+        assert!(parens.cursor().after_structure);
+        assert_eq!(parens.cursor().path, NodePath(vec![PathStep::StmtBare]));
+        assert!(!parens.cursor().has_selection());
+    }
+
+    #[test]
+    fn right_arrow_on_empty_exponent_stays_in_exponent_without_selecting_power() {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "x:3^");
+        assert!(matches!(
+            ed.node_at(&NodePath(vec![PathStep::StmtDefineRhs, PathStep::PowerExp])),
+            Some(MathEditNode::Placeholder)
+        ));
+        assert_eq!(ed.apply(MathEditAction::MoveRight), MathEditOutcome::NoOp);
+        assert!(!ed.cursor().has_selection());
+        assert_eq!(ed.cursor().selection_depth, 0);
+        assert_eq!(
+            ed.cursor().path,
+            NodePath(vec![PathStep::StmtDefineRhs, PathStep::PowerExp])
+        );
+        type_chars(&mut ed, "2");
+        assert_eq!(ed.to_canonical_source(), "x := 3^2");
+    }
+
+    #[test]
+    fn up_down_navigation_preserves_column_and_walks_equation_breaks() {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "123/45");
+        assert_eq!(
+            ed.cursor().path,
+            NodePath(vec![PathStep::StmtBare, PathStep::FractionDen])
+        );
+        assert_eq!(ed.cursor().caret, 2);
+        assert_eq!(ed.apply(MathEditAction::MoveUp), MathEditOutcome::Changed);
+        assert_eq!(
+            ed.cursor().path,
+            NodePath(vec![PathStep::StmtBare, PathStep::FractionNum])
+        );
+        assert_eq!(ed.cursor().caret, 2);
+        assert_eq!(ed.apply(MathEditAction::MoveDown), MathEditOutcome::Changed);
+        assert_eq!(
+            ed.cursor().path,
+            NodePath(vec![PathStep::StmtBare, PathStep::FractionDen])
+        );
+        assert_eq!(ed.cursor().caret, 2);
+
+        let mut broken = StructEditor::new_empty();
+        type_chars(&mut broken, "1+2");
+        assert_eq!(
+            broken.apply(MathEditAction::ToggleEquationBreak),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            broken.cursor().path,
+            NodePath(vec![PathStep::StmtBare, PathStep::BinaryRhs])
+        );
+        assert_eq!(broken.cursor().caret, 1);
+        assert_eq!(
+            broken.apply(MathEditAction::MoveUp),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            broken.cursor().path,
+            NodePath(vec![PathStep::StmtBare, PathStep::BinaryLhs])
+        );
+        assert_eq!(broken.cursor().caret, 1);
+        assert_eq!(
+            broken.apply(MathEditAction::MoveDown),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            broken.cursor().path,
+            NodePath(vec![PathStep::StmtBare, PathStep::BinaryRhs])
+        );
+        assert_eq!(broken.cursor().caret, 1);
+    }
+
+    #[test]
+    fn up_down_in_program_moves_between_visual_lines_preserving_column() {
+        let mut ed = StructEditor::from_source("f() := { x ← 1 + 2; y ← 3 + 4 }").unwrap();
+        let first_line = NodePath(vec![
+            PathStep::StmtDefineRhs,
+            PathStep::Program(
+                ProgramPath::new()
+                    .with(ProgramSegment::Step(0))
+                    .with(ProgramSegment::Expr),
+            ),
+            PathStep::BinaryLhs,
+        ]);
+        let second_line = NodePath(vec![
+            PathStep::StmtDefineRhs,
+            PathStep::Program(
+                ProgramPath::new()
+                    .with(ProgramSegment::Step(1))
+                    .with(ProgramSegment::Expr),
+            ),
+            PathStep::BinaryLhs,
+        ]);
+        ed.set_cursor(EditCursor::new(first_line.clone(), 1));
+        assert_eq!(ed.apply(MathEditAction::MoveDown), MathEditOutcome::Changed);
+        assert_eq!(ed.cursor().path, second_line);
+        assert_eq!(ed.cursor().caret, 1);
+        assert_eq!(ed.apply(MathEditAction::MoveUp), MathEditOutcome::Changed);
+        assert_eq!(ed.cursor().path, first_line);
+        assert_eq!(ed.cursor().caret, 1);
+        assert_eq!(ed.apply(MathEditAction::MoveUp), MathEditOutcome::NoOp);
+    }
+
+    #[test]
+    fn backspace_unwraps_calculus_templates_from_placeholder_slots() {
+        for action in [
+            MathEditAction::InsertDerivative { partial: false },
+            MathEditAction::InsertDerivative { partial: true },
+            MathEditAction::InsertIntegral,
+            MathEditAction::InsertSummation,
+            MathEditAction::InsertLimit,
+            MathEditAction::InsertGradient,
+        ] {
+            let mut ed = StructEditor::new_empty();
+            type_chars(&mut ed, "5");
+            assert_eq!(ed.apply(action.clone()), MathEditOutcome::Changed);
+            assert!(ed.has_placeholders(), "{action:?}");
+            assert_eq!(
+                ed.apply(MathEditAction::Backspace),
+                MathEditOutcome::Changed,
+                "{action:?}"
+            );
+            assert_eq!(ed.to_canonical_source(), "5", "{action:?}");
+        }
+    }
+
+    #[test]
+    fn from_stored_source_preserves_invalid_source_and_caret() {
+        let invalid = "u := 1 / 2 + 3'";
+        let mut ed = StructEditor::from_stored_source(invalid);
+        assert_eq!(ed.to_canonical_source(), invalid);
+        assert_eq!(ed.cursor().caret, invalid.chars().count());
+        assert!(!ed.has_placeholders());
+        assert_eq!(
+            ed.apply(MathEditAction::InsertChar('\'')),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(ed.to_canonical_source(), "u := 1 / 2 + 3''");
+        assert_eq!(ed.undo(), MathEditOutcome::Changed);
+        assert_eq!(ed.to_canonical_source(), invalid);
+
+        // Valid sources still reopen structurally (the fraction stays 2-D).
+        let valid = StructEditor::from_stored_source("u := 1/2 + 3");
+        assert!(matches!(
+            valid.stmt(),
+            MathEditStmt::Define {
+                rhs: MathEditNode::Binary { .. },
+                ..
+            }
+        ));
+    }
+
+    fn type_text(ed: &mut StructEditor, text: &str) {
+        for ch in text.chars() {
+            ed.apply(MathEditAction::InsertChar(ch));
+        }
+    }
+
+    #[test]
+    fn prime_marks_type_into_names_and_function_definitions() {
+        for (typed, name) in [
+            ("f'(x:=x^2", "f'"),
+            ("g′(x:=x^2", "g′"),
+            ("y''(x:=x^2", "y''"),
+        ] {
+            let mut ed = StructEditor::new_empty();
+            type_text(&mut ed, typed);
+            assert!(
+                matches!(
+                    ed.stmt(),
+                    MathEditStmt::Define { lhs: MathEditNode::Call { name: n, args }, .. }
+                        if n == name && *args == [MathEditNode::Token("x".into())]
+                ),
+                "{typed}: {:?}",
+                ed.stmt()
+            );
+            assert!(matches!(
+                ed.to_statement(),
+                Some(Statement::DefineFunction { name: n, .. }) if n == name
+            ));
+            let source = ed.to_canonical_source();
+            let reopened = StructEditor::from_source(&source).expect("reopens");
+            assert_eq!(reopened.stmt(), ed.stmt());
+        }
+        let mut ed = StructEditor::new_empty();
+        type_text(&mut ed, "f'(3");
+        assert_eq!(ed.to_canonical_source(), "f'(3)");
+    }
+
+    #[test]
+    fn raw_source_rebuilds_the_tree_when_an_edit_makes_it_valid() {
+        let expected = StructEditor::from_source("u := 1/2 + 3").expect("valid");
+        let mut ed = StructEditor::from_stored_source("u := 1/2 + 3@");
+        assert!(ed.to_statement().is_none());
+        assert_eq!(
+            ed.apply(MathEditAction::Backspace),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(ed.stmt(), expected.stmt());
+        assert_eq!(ed.cursor(), expected.cursor());
+        assert!(ed.to_statement().is_some());
+
+        // Undo returns to the invalid text, which can be repaired again.
+        assert_eq!(ed.undo(), MathEditOutcome::Changed);
+        assert_eq!(ed.to_canonical_source(), "u := 1/2 + 3@");
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.stmt(), expected.stmt());
+
+        assert_eq!(
+            ed.clone().apply(MathEditAction::InsertChar('=')),
+            MathEditOutcome::RequestEval
+        );
+        type_text(&mut ed, "+1");
+        assert_eq!(
+            ed.to_statement(),
+            mathcrab_parser::parse_statement("u := 1/2 + 3 + 1").ok()
+        );
+    }
+
+    #[test]
+    fn raw_source_rebuild_keeps_the_caret_place() {
+        // `|` marks the caret before and after the edit.
+        for (invalid, delete, typed, expected) in [
+            ("u := 1@|/2 + 3", false, "7", "u := 17/2 + 3"),
+            ("u := 1/2 + |@34", true, "7", "u := 1/2 + 734"),
+            ("u := 1/2 + 3@|4", false, "7", "u := 1/2 + 374"),
+            ("u := (1 + 2)@|", false, "*5", "u := (1 + 2)*5"),
+            ("f'(3)@|", false, "+1", "f'(3) + 1"),
+        ] {
+            let caret = invalid.chars().position(|ch| ch == '|').expect("caret");
+            let mut ed = StructEditor::from_stored_source(&invalid.replace('|', ""));
+            let path = ed.cursor().path.clone();
+            ed.set_cursor(EditCursor::new(path, caret));
+            ed.apply(if delete {
+                MathEditAction::Delete
+            } else {
+                MathEditAction::Backspace
+            });
+            type_text(&mut ed, typed);
+            let expected = StructEditor::from_source(expected).expect("valid");
+            assert_eq!(ed.stmt(), expected.stmt(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn raw_source_takes_typed_operators_literally_until_valid() {
+        let mut ed = StructEditor::from_stored_source("u := (1/2");
+        type_text(&mut ed, " + 3");
+        assert_eq!(ed.to_canonical_source(), "u := (1/2 + 3");
+        assert!(ed.to_statement().is_none());
+        type_text(&mut ed, ")*2");
+        assert_eq!(
+            ed.stmt(),
+            StructEditor::from_source("u := (1/2 + 3)*2")
+                .expect("valid")
+                .stmt()
+        );
+
+        // Typing over the selected invalid text starts a fresh expression.
+        let mut ed = StructEditor::from_stored_source("1 + @");
+        ed.apply(MathEditAction::ExpandSelection);
+        type_text(&mut ed, "x=");
+        assert!(matches!(ed.stmt(), MathEditStmt::Evaluate { .. }));
+    }
+
+    #[test]
     fn commas_and_equals_type_symbolic_keyword_arguments() {
         for (typed, source) in [
             ("solve,x", "x → solve(x)"),
@@ -10736,5 +13845,736 @@ mod tests {
             assert_eq!(ed.to_canonical_source(), source, "typed {typed}");
             assert!(ed.to_statement().is_some(), "typed {typed}");
         }
+    }
+
+    fn edit(source: &str, path: Vec<PathStep>, caret: usize) -> StructEditor {
+        let mut ed = StructEditor::from_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        ed.set_cursor(EditCursor::new(NodePath(path), caret));
+        ed
+    }
+
+    fn after(source: &str, path: Vec<PathStep>) -> StructEditor {
+        let mut ed = StructEditor::from_source(source).unwrap();
+        ed.set_cursor(EditCursor::after(NodePath(path)));
+        assert!(ed.cursor().after_structure, "{source}");
+        ed
+    }
+
+    fn program_slot(root: PathStep, segments: &[ProgramSegment]) -> Vec<PathStep> {
+        vec![root, PathStep::Program(ProgramPath(segments.to_vec()))]
+    }
+
+    const DELETE_KEYS: [MathEditAction; 2] = [MathEditAction::Backspace, MathEditAction::Delete];
+
+    /// Every template, with its slots all empty and with every combination of
+    /// filled and empty slots.
+    fn template_statements() -> Vec<MathEditStmt> {
+        type Build = Box<dyn Fn(&[MathEditNode]) -> MathEditNode>;
+        let b = |node: &MathEditNode| Box::new(node.clone());
+        let line = |node: &MathEditNode| vec![ProgramStepEdit::Expr(node.clone())];
+        let mut templates: Vec<(usize, Build)> = vec![
+            (
+                1,
+                Box::new(move |s| MathEditNode::Unary {
+                    op: UnaryOp::Neg,
+                    operand: b(&s[0]),
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| MathEditNode::Fraction {
+                    num: b(&s[0]),
+                    den: b(&s[1]),
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| MathEditNode::Power {
+                    base: b(&s[0]),
+                    exp: b(&s[1]),
+                }),
+            ),
+            (1, Box::new(move |s| MathEditNode::Sqrt(b(&s[0])))),
+            (1, Box::new(move |s| MathEditNode::Parens(b(&s[0])))),
+            (1, Box::new(move |s| MathEditNode::Abs(b(&s[0])))),
+            (
+                2,
+                Box::new(move |s| MathEditNode::NthRoot {
+                    index: b(&s[0]),
+                    radicand: b(&s[1]),
+                }),
+            ),
+            (
+                3,
+                Box::new(move |s| MathEditNode::Index {
+                    target: b(&s[0]),
+                    indices: s[1..].to_vec(),
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| MathEditNode::Index {
+                    target: b(&s[0]),
+                    indices: s[1..].to_vec(),
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| MathEditNode::Compare {
+                    op: CompareOp::Lt,
+                    lhs: b(&s[0]),
+                    rhs: b(&s[1]),
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| MathEditNode::Logical {
+                    op: LogicalOp::And,
+                    lhs: b(&s[0]),
+                    rhs: b(&s[1]),
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| MathEditNode::Range {
+                    start: b(&s[0]),
+                    next: None,
+                    end: b(&s[1]),
+                }),
+            ),
+            (
+                3,
+                Box::new(move |s| MathEditNode::Range {
+                    start: b(&s[0]),
+                    next: Some(b(&s[1])),
+                    end: b(&s[2]),
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| MathEditNode::Infix {
+                    op: InfixKind::Cross,
+                    lhs: b(&s[0]),
+                    rhs: b(&s[1]),
+                }),
+            ),
+            (
+                4,
+                Box::new(move |s| MathEditNode::Integral {
+                    var: b(&s[0]),
+                    lower: b(&s[1]),
+                    upper: b(&s[2]),
+                    body: b(&s[3]),
+                }),
+            ),
+            (
+                3,
+                Box::new(move |s| MathEditNode::BigOperator {
+                    kind: BigOpKind::Summation,
+                    var: b(&s[0]),
+                    lower: b(&s[1]),
+                    upper: None,
+                    body: b(&s[2]),
+                }),
+            ),
+            (
+                3,
+                Box::new(move |s| MathEditNode::Limit {
+                    var: b(&s[0]),
+                    target: b(&s[1]),
+                    direction: LimitDirection::TwoSided,
+                    body: b(&s[2]),
+                }),
+            ),
+            (
+                3,
+                Box::new(move |s| {
+                    MathEditNode::Program(vec![ProgramStepEdit::For {
+                        var: s[0].clone(),
+                        iterable: s[1].clone(),
+                        body: line(&s[2]),
+                    }])
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| {
+                    MathEditNode::Program(vec![ProgramStepEdit::While {
+                        condition: s[0].clone(),
+                        body: line(&s[1]),
+                    }])
+                }),
+            ),
+            (
+                5,
+                Box::new(move |s| {
+                    MathEditNode::Program(vec![ProgramStepEdit::If {
+                        condition: s[0].clone(),
+                        then_body: line(&s[1]),
+                        branches: vec![ConditionalEdit {
+                            kind: ConditionalBranchKind::ElseIf,
+                            condition: s[2].clone(),
+                            body: line(&s[3]),
+                        }],
+                        else_body: Some(line(&s[4])),
+                    }])
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| {
+                    MathEditNode::Program(vec![ProgramStepEdit::Try {
+                        body: line(&s[0]),
+                        on_error: line(&s[1]),
+                    }])
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| {
+                    MathEditNode::Program(vec![ProgramStepEdit::LocalAssign {
+                        target: s[0].clone(),
+                        expr: s[1].clone(),
+                    }])
+                }),
+            ),
+            (
+                2,
+                Box::new(move |s| {
+                    MathEditNode::Program(vec![
+                        ProgramStepEdit::Return(s[0].clone()),
+                        ProgramStepEdit::Break,
+                        ProgramStepEdit::Expr(s[1].clone()),
+                    ])
+                }),
+            ),
+        ];
+        for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul] {
+            templates.push((
+                2,
+                Box::new(move |s| MathEditNode::Binary {
+                    op,
+                    lhs: b(&s[0]),
+                    rhs: b(&s[1]),
+                    line_break: false,
+                }),
+            ));
+        }
+        for op in [PostfixKind::Factorial, PostfixKind::Transpose] {
+            templates.push((
+                1,
+                Box::new(move |s| MathEditNode::Postfix {
+                    op,
+                    operand: b(&s[0]),
+                }),
+            ));
+        }
+        for args in 1..=3 {
+            templates.push((
+                args,
+                Box::new(|s| MathEditNode::Call {
+                    name: "f".into(),
+                    args: s.to_vec(),
+                }),
+            ));
+        }
+        for vars in 1..=2 {
+            templates.push((
+                vars + 1,
+                Box::new(move |s| MathEditNode::Gradient {
+                    vars: s[..vars].to_vec(),
+                    body: b(&s[vars]),
+                }),
+            ));
+        }
+        for partial in [false, true] {
+            templates.push((
+                2,
+                Box::new(move |s| MathEditNode::Derivative {
+                    partial,
+                    var: b(&s[0]),
+                    order: None,
+                    body: b(&s[1]),
+                }),
+            ));
+            templates.push((
+                3,
+                Box::new(move |s| MathEditNode::Derivative {
+                    partial,
+                    var: b(&s[0]),
+                    order: Some(b(&s[1])),
+                    body: b(&s[2]),
+                }),
+            ));
+        }
+        templates.push((
+            4,
+            Box::new(move |s| MathEditNode::BigOperator {
+                kind: BigOpKind::Product,
+                var: b(&s[0]),
+                lower: b(&s[1]),
+                upper: Some(b(&s[2])),
+                body: b(&s[3]),
+            }),
+        ));
+        for (rows, cols) in [(1, 1), (2, 2), (1, 3)] {
+            templates.push((
+                rows * cols,
+                Box::new(move |s| MathEditNode::Matrix {
+                    rows,
+                    cols,
+                    cells: s.to_vec(),
+                }),
+            ));
+        }
+
+        let fill = |count: usize, mask: usize| -> Vec<MathEditNode> {
+            (0..count)
+                .map(|slot| {
+                    if mask & (1 << slot) == 0 {
+                        MathEditNode::Placeholder
+                    } else {
+                        MathEditNode::Token(format!("v{slot}"))
+                    }
+                })
+                .collect()
+        };
+        let mut statements = Vec::new();
+        for (count, build) in &templates {
+            for mask in 0..1 << count {
+                let node = build(&fill(*count, mask));
+                statements.push(MathEditStmt::Bare(node.clone()));
+                statements.push(MathEditStmt::Define {
+                    lhs: MathEditNode::Token("y".into()),
+                    rhs: MathEditNode::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(MathEditNode::Token("p".into())),
+                        rhs: Box::new(node),
+                        line_break: false,
+                    },
+                });
+            }
+        }
+        for mask in 0..4 {
+            let slots = fill(2, mask);
+            let (lhs, rhs) = (slots[0].clone(), slots[1].clone());
+            statements.push(MathEditStmt::Define {
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+            });
+            statements.push(MathEditStmt::GlobalDefine {
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+            });
+            statements.push(MathEditStmt::Evaluate {
+                expr: lhs,
+                unit_slot: Some(rhs),
+            });
+        }
+        for mask in 0..32 {
+            let slots = fill(5, mask);
+            statements.push(MathEditStmt::SymbolicEval {
+                expr: slots[0].clone(),
+                keywords: vec![
+                    SymbolicKeywordEdit {
+                        name: slots[1].clone(),
+                        args: vec![slots[2].clone(), slots[3].clone()],
+                    },
+                    SymbolicKeywordEdit {
+                        name: slots[4].clone(),
+                        args: Vec::new(),
+                    },
+                ],
+                hide_lhs: false,
+                hide_keywords: false,
+            });
+        }
+        statements
+    }
+
+    fn filled_tokens(ed: &StructEditor) -> Vec<String> {
+        ed.leaf_paths()
+            .iter()
+            .filter_map(|leaf| match ed.node_at(leaf) {
+                Some(MathEditNode::Token(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The caret must always rest on a node (or a leafless program line).
+    fn assert_caret_valid(ed: &StructEditor, context: &str) {
+        let mut probe = ed.clone();
+        assert!(
+            ed.node_at(&ed.cursor().path)
+                .is_some_and(|node| node.is_leaf() || matches!(node, MathEditNode::Call { .. }))
+                || probe.delete_textless_position().is_some(),
+            "{context}: caret on nothing at {:?}",
+            ed.cursor()
+        );
+    }
+
+    #[test]
+    fn backspace_and_delete_never_trap_in_any_template_slot() {
+        let mut checked = 0;
+        for stmt in template_statements() {
+            let mut base = StructEditor::new_empty();
+            base.stmt = stmt.clone();
+            for leaf in base.leaf_paths() {
+                if !matches!(base.node_at(&leaf), Some(MathEditNode::Placeholder)) {
+                    continue;
+                }
+                for key in DELETE_KEYS {
+                    let mut ed = base.clone();
+                    ed.cursor = EditCursor::new(leaf.clone(), 0);
+                    let context = format!("{key:?} at {leaf:?} in {}", base.to_canonical_source());
+                    let first = ed.apply(key.clone());
+                    // Nothing precedes an empty expression whose keywords are
+                    // filled, so only Backspace there has nothing to remove.
+                    if key == MathEditAction::Backspace
+                        && leaf == NodePath::single(PathStep::StmtSymbolicExpr)
+                        && !filled_tokens(&base).is_empty()
+                    {
+                        assert_eq!(first, MathEditOutcome::NoOp, "{context}");
+                        continue;
+                    }
+                    if base.stmt == MathEditStmt::Bare(MathEditNode::Placeholder) {
+                        continue;
+                    }
+                    assert_eq!(first, MathEditOutcome::Changed, "{context}");
+                    assert_caret_valid(&ed, &context);
+                    // One press never discards anything that was typed, except
+                    // that a construct goes with the last line of its body.
+                    let is_body_line = matches!(
+                        leaf.last(),
+                        Some(PathStep::Program(ref path)) if path.0.len() > 1
+                            && matches!(path.0.last(), Some(ProgramSegment::Step(_)))
+                    );
+                    let (before, after) = (filled_tokens(&base), filled_tokens(&ed));
+                    for token in before.iter().filter(|_| !is_body_line) {
+                        assert!(after.contains(token), "{context}: lost {token}");
+                    }
+                    // Holding the key edits the tree within a few presses.
+                    let mut presses = 1;
+                    while ed.stmt == base.stmt && presses < 8 {
+                        assert_eq!(ed.apply(key.clone()), MathEditOutcome::Changed, "{context}");
+                        assert_caret_valid(&ed, &context);
+                        presses += 1;
+                    }
+                    assert_ne!(ed.stmt, base.stmt, "{context}: trapped");
+                    // And undo restores the template.
+                    while ed.can_undo() {
+                        ed.apply(MathEditAction::Undo);
+                    }
+                    assert_eq!(ed.stmt, base.stmt, "{context}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1000, "only {checked} slots");
+    }
+
+    #[test]
+    fn holding_backspace_from_the_end_clears_every_template() {
+        for stmt in template_statements() {
+            let mut ed = StructEditor::new_empty();
+            ed.stmt = stmt;
+            let context = ed.to_canonical_source();
+            ed.cursor = EditCursor::new(ed.leaf_paths().pop().unwrap(), 0);
+            ed.cursor.caret = ed
+                .node_at(&ed.cursor.path)
+                .map_or(0, MathEditNode::leaf_char_len);
+            let mut presses = 0;
+            while ed.stmt != MathEditStmt::Bare(MathEditNode::Placeholder) {
+                presses += 1;
+                assert!(
+                    presses < 60,
+                    "{context}: stuck at {}",
+                    ed.to_canonical_source()
+                );
+                if ed.apply(MathEditAction::Backspace) == MathEditOutcome::NoOp {
+                    // Only text after the caret may be left over.
+                    assert_eq!(ed.leaf_paths().first(), Some(&ed.cursor.path), "{context}");
+                    assert_eq!(ed.cursor.caret, 0, "{context}");
+                    break;
+                }
+                assert_caret_valid(&ed, &context);
+            }
+        }
+    }
+
+    #[test]
+    fn filled_calculus_bounds_are_selected_before_they_are_deleted() {
+        use PathStep::*;
+        let bounds = |lower: MathEditNode, body: MathEditNode| {
+            let mut ed = StructEditor::new_empty();
+            ed.stmt = MathEditStmt::Bare(MathEditNode::Integral {
+                var: Box::new(MathEditNode::Token("x".into())),
+                lower: Box::new(lower),
+                upper: Box::new(MathEditNode::Token("1".into())),
+                body: Box::new(body),
+            });
+            ed
+        };
+        let x = || MathEditNode::Token("x".into());
+        for (base, slot) in [
+            (bounds(x(), MathEditNode::Placeholder), IntegralBody),
+            (bounds(MathEditNode::Placeholder, x()), IntegralLower),
+        ] {
+            for key in DELETE_KEYS {
+                let mut ed = base.clone();
+                ed.set_cursor(EditCursor::new(NodePath(vec![StmtBare, slot.clone()]), 0));
+                assert_eq!(ed.apply(key.clone()), MathEditOutcome::Changed);
+                assert_eq!(ed.stmt(), base.stmt());
+                assert!(ed.cursor().has_selection());
+                assert_eq!(ed.selected_path(), NodePath::single(StmtBare));
+                ed.apply(key);
+                assert_eq!(ed.stmt(), &MathEditStmt::Bare(MathEditNode::Placeholder));
+            }
+        }
+    }
+
+    #[test]
+    fn backspace_after_an_operator_joins_both_operands() {
+        use PathStep::*;
+        for (source, path, expected, caret) in [
+            ("a + b", vec![StmtBare, BinaryRhs], "ab", 1),
+            ("a - b", vec![StmtBare, BinaryRhs], "ab", 1),
+            ("a / b", vec![StmtBare, FractionDen], "ab", 1),
+            ("a^b", vec![StmtBare, PowerExp], "ab", 1),
+            ("a < b", vec![StmtBare, CompareRhs], "ab", 1),
+            ("12..34", vec![StmtBare, RangeEnd], "1234", 2),
+            ("x := 12", vec![StmtDefineRhs], "x12", 1),
+            // The joined token keeps the precedence of the rest of the line.
+            (
+                "a * b + c * d",
+                vec![StmtBare, BinaryRhs, BinaryLhs],
+                "a * bc * d",
+                1,
+            ),
+            ("a + b^2", vec![StmtBare, BinaryRhs, PowerBase], "ab^2", 1),
+            ("x := 1 + 2", vec![StmtDefineRhs, BinaryLhs], "x1 + 2", 1),
+            // Operands that cannot share a token are multiplied.
+            ("a / b + c", vec![StmtBare, BinaryRhs], "a / b * c", 0),
+            (
+                "a + b / c",
+                vec![StmtBare, BinaryRhs, FractionNum],
+                "a * (b / c)",
+                0,
+            ),
+        ] {
+            let mut ed = StructEditor::from_source(source).unwrap();
+            ed.set_cursor(EditCursor::new(NodePath(path.clone()), 0));
+            assert_eq!(ed.cursor().path.0, path, "{source}");
+            assert_eq!(
+                ed.apply(MathEditAction::Backspace),
+                MathEditOutcome::Changed,
+                "{source}"
+            );
+            assert_eq!(ed.to_canonical_source(), expected, "{source}");
+            assert_eq!(ed.cursor().caret, caret, "{source}");
+            assert!(ed.node_at(&ed.cursor().path).unwrap().is_leaf(), "{source}");
+            ed.apply(MathEditAction::Undo);
+            assert_eq!(ed.to_canonical_source(), source);
+        }
+        // A product that cannot fuse keeps its operator; the caret steps over.
+        let mut ed = edit("a / b * c", vec![StmtBare, BinaryRhs], 0);
+        assert_eq!(
+            ed.apply(MathEditAction::Backspace),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(ed.to_canonical_source(), "a / b * c");
+        assert_eq!(ed.cursor().path.0, vec![StmtBare, BinaryLhs, FractionDen]);
+        // Nothing precedes the first operand.
+        let mut ed = edit("a + b", vec![StmtBare, BinaryLhs], 0);
+        assert_eq!(ed.apply(MathEditAction::Backspace), MathEditOutcome::NoOp);
+        let mut ed = edit("x := 12", vec![StmtDefineLhs], 0);
+        assert_eq!(ed.apply(MathEditAction::Backspace), MathEditOutcome::NoOp);
+        assert_eq!(ed.to_canonical_source(), "x := 12");
+    }
+
+    #[test]
+    fn delete_before_a_definition_operator_keeps_the_right_side() {
+        use PathStep::*;
+        let mut ed = edit("x := 12", vec![StmtDefineLhs], 1);
+        assert_eq!(ed.apply(MathEditAction::Delete), MathEditOutcome::Changed);
+        assert_eq!(ed.to_canonical_source(), "x12");
+        assert_eq!(ed.cursor().caret, 1);
+
+        // Sides that cannot merge stay; the caret crosses the operator.
+        let mut ed = edit("x := 1..5", vec![StmtDefineLhs], 1);
+        assert_eq!(ed.apply(MathEditAction::Delete), MathEditOutcome::Changed);
+        assert_eq!(ed.to_canonical_source(), "x := 1..5");
+        assert_eq!(ed.cursor().path.0, vec![StmtDefineRhs, RangeStart]);
+
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "x:");
+        ed.apply(MathEditAction::MoveLeft);
+        assert_eq!(ed.apply(MathEditAction::Delete), MathEditOutcome::Changed);
+        assert_eq!(ed.to_canonical_source(), "x");
+
+        // Keywords behind the arrow keep their letters too.
+        let mut ed = StructEditor::from_source("x").unwrap();
+        ed.apply(MathEditAction::InsertSymbolicEval);
+        type_chars(&mut ed, "solve");
+        ed.set_cursor(EditCursor::new(NodePath::single(StmtSymbolicExpr), 1));
+        ed.apply(MathEditAction::Delete);
+        assert_eq!(ed.to_canonical_source(), "x → solve");
+    }
+
+    #[test]
+    fn program_lines_are_removed_without_losing_filled_siblings() {
+        use ProgramSegment::*;
+        let cases: [(&str, &[ProgramSegment], &str); 7] = [
+            (
+                "{ if a { b } else { ▯ } }",
+                &[Step(0), Else, Step(0)],
+                "{ if a { b } }",
+            ),
+            ("{ while ▯ { b } }", &[Step(0), Condition], "{ b }"),
+            ("{ for ▯ in 1..n { b } }", &[Step(0), Var], "{ 1..n; b }"),
+            ("{ s ← ▯ }", &[Step(0), Expr], "{ s }"),
+            ("{ ▯ ← 1 }", &[Step(0), Target], "{ 1 }"),
+            ("{ return ▯ }", &[Step(0)], "{ ▯ }"),
+            ("{ break; ▯ }", &[Step(1)], "{ break }"),
+        ];
+        for (body, segments, expected) in cases {
+            for key in DELETE_KEYS {
+                let source = format!("f() := {body}");
+                let mut ed = StructEditor::from_incomplete_source(&source).expect("source");
+                ed.set_cursor(EditCursor::new(
+                    NodePath(program_slot(PathStep::StmtDefineRhs, segments)),
+                    0,
+                ));
+                assert_eq!(ed.apply(key.clone()), MathEditOutcome::Changed, "{source}");
+                assert_eq!(
+                    ed.to_canonical_source(),
+                    format!("f() := {expected}"),
+                    "{source}"
+                );
+                assert_caret_valid(&ed, &source);
+            }
+        }
+        // The caret on a `break` line can still remove it.
+        let mut ed = StructEditor::from_source("f() := { ▯ }").unwrap();
+        focus_program_step_leaf(&mut ed, ProgramPath::new().with(Step(0)));
+        ed.apply(MathEditAction::InsertProgramStatement(
+            ProgramStatementKind::Break,
+        ));
+        assert_eq!(ed.to_canonical_source(), "f() := { break }");
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.to_canonical_source(), "f() := { ▯ }");
+        // Delete at a line end leaves the next line alone.
+        let mut ed = StructEditor::from_source("f() := { a; b }").unwrap();
+        focus_program_step_leaf(&mut ed, ProgramPath::new().with(Step(0)));
+        ed.apply(MathEditAction::Delete);
+        assert_eq!(ed.to_canonical_source(), "f() := { a; b }");
+    }
+
+    #[test]
+    fn space_after_a_structure_selects_it() {
+        let mut ed = StructEditor::from_source("1/2 + 3").unwrap();
+        ed.set_cursor(EditCursor::new(
+            NodePath(vec![
+                PathStep::StmtBare,
+                PathStep::BinaryLhs,
+                PathStep::FractionDen,
+            ]),
+            1,
+        ));
+        ed.apply(MathEditAction::MoveRight);
+        assert!(ed.cursor().after_structure);
+        for key in DELETE_KEYS {
+            let mut ed = ed.clone();
+            type_chars(&mut ed, " ");
+            assert!(!ed.cursor().after_structure);
+            assert_eq!(
+                ed.selected_path().0,
+                vec![PathStep::StmtBare, PathStep::BinaryLhs]
+            );
+            ed.apply(key);
+            assert_eq!(ed.to_canonical_source(), "▯ + 3");
+        }
+        type_chars(&mut ed, "  ");
+        assert_eq!(ed.selected_path().0, vec![PathStep::StmtBare]);
+    }
+
+    #[test]
+    fn text_after_a_structure_multiplies_instead_of_vanishing() {
+        for (typed, more, expected) in [
+            ("(1/2)", "x", "(1 / 2) * x"),
+            ("f(x)", "y2", "f(x) * y2"),
+            ("sin(x)", "7", "sin(x) * 7"),
+            ("f(x)", "..5", "f(x)..5"),
+        ] {
+            let mut ed = StructEditor::new_empty();
+            type_chars(&mut ed, typed);
+            if !ed.cursor().after_structure {
+                ed.apply(MathEditAction::MoveRight);
+            }
+            assert!(ed.cursor().after_structure, "{typed}");
+            type_chars(&mut ed, more);
+            assert_eq!(ed.to_canonical_source(), expected);
+        }
+        let mut ed = after("3^2", vec![PathStep::StmtBare]);
+        type_chars(&mut ed, "x");
+        assert_eq!(ed.to_canonical_source(), "3^2 * x");
+        ed.apply(MathEditAction::Undo);
+        assert_eq!(ed.to_canonical_source(), "3^2");
+        type_chars(&mut ed, "'");
+        assert_eq!(ed.to_canonical_source(), "3^2 * '");
+        // Looser operators leave the product the structure belongs to.
+        let mut ed = after("2 * 3^2", vec![PathStep::StmtBare, PathStep::BinaryRhs]);
+        type_chars(&mut ed, "+1");
+        assert_eq!(ed.to_canonical_source(), "2 * 3^2 + 1");
+        let mut ed = after("a - b^2", vec![PathStep::StmtBare, PathStep::BinaryRhs]);
+        type_chars(&mut ed, "+1");
+        assert_eq!(ed.to_canonical_source(), "a - b^2 + 1");
+    }
+
+    #[test]
+    fn navigation_keys_leave_the_position_after_a_structure() {
+        use PathStep::*;
+        let fraction = || after("1/2 + 3", vec![StmtBare, BinaryLhs]);
+        for (action, path) in [
+            (MathEditAction::NextSlot, vec![StmtBare, BinaryRhs]),
+            (
+                MathEditAction::PrevSlot,
+                vec![StmtBare, BinaryLhs, FractionDen],
+            ),
+            (
+                MathEditAction::MoveUp,
+                vec![StmtBare, BinaryLhs, FractionNum],
+            ),
+            (
+                MathEditAction::MoveDown,
+                vec![StmtBare, BinaryLhs, FractionDen],
+            ),
+        ] {
+            let mut ed = fraction();
+            assert_eq!(
+                ed.apply(action.clone()),
+                MathEditOutcome::Changed,
+                "{action:?}"
+            );
+            assert_eq!(ed.cursor().path.0, path, "{action:?}");
+            assert!(!ed.cursor().after_structure, "{action:?}");
+        }
+        // The only slot of a region is still reachable.
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "(x)");
+        assert!(ed.cursor().after_structure);
+        assert_eq!(ed.apply(MathEditAction::NextSlot), MathEditOutcome::Changed);
+        assert_eq!(ed.cursor().path.0, vec![StmtBare, ParensInner]);
+
+        // `)` leaves one enclosing group after the other.
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "f((1/2");
+        for path in [vec![StmtBare, CallArg(0)], vec![StmtBare]] {
+            type_chars(&mut ed, ")");
+            assert!(ed.cursor().after_structure);
+            assert_eq!(ed.cursor().path.0, path);
+        }
+        assert_eq!(ed.to_canonical_source(), "f((1 / 2))");
     }
 }

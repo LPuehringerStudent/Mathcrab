@@ -1576,6 +1576,22 @@ impl RichTextEditor {
         true
     }
 
+    /// Collapse any active selection to a caret at its focus end.
+    ///
+    /// Called when leaving edit mode so a hidden select-all (for example
+    /// Ctrl+A then Escape) cannot make the next typed character replace the
+    /// entire rich text document.
+    pub fn collapse_selection_to_caret(&mut self) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        let focus = self.clamp_position(self.selection.focus);
+        self.selection = self.clamp_selection(RichTextSelection::caret(focus));
+        self.sync_typing_style_from_caret();
+        self.break_coalescing();
+        true
+    }
+
     /// Select the whole document.
     pub fn select_all(&mut self) -> bool {
         let last_paragraph = self.document.paragraphs.len().saturating_sub(1);
@@ -2919,6 +2935,24 @@ impl RichTextEditor {
         edit.editor.apply(MathEditAction::MoveRight) != MathEditOutcome::NoOp
     }
 
+    /// Move the embedded math caret up through structural slots / lines.
+    pub fn move_embedded_edit_up(&mut self, _extend: bool) -> bool {
+        let Some(edit) = self.embedded_edit.as_mut() else {
+            return false;
+        };
+        edit.select_all = false;
+        edit.editor.apply(MathEditAction::MoveUp) != MathEditOutcome::NoOp
+    }
+
+    /// Move the embedded math caret down through structural slots / lines.
+    pub fn move_embedded_edit_down(&mut self, _extend: bool) -> bool {
+        let Some(edit) = self.embedded_edit.as_mut() else {
+            return false;
+        };
+        edit.select_all = false;
+        edit.editor.apply(MathEditAction::MoveDown) != MathEditOutcome::NoOp
+    }
+
     /// Select all source inside the active embedded math editor.
     pub fn select_all_embedded_edit(&mut self) -> bool {
         let Some(edit) = self.embedded_edit.as_mut() else {
@@ -3666,6 +3700,13 @@ pub fn layout_rich_text(
                 }
                 InlineNode::EmbeddedMath { id, statement } => {
                     let result_text = options.embedded_results.get(id).cloned();
+                    // The result text brings its own equals sign.
+                    let statement = &match statement {
+                        Statement::SymbolicChain { base, symbolic, .. } => {
+                            base.as_ref().clone().with_symbolic(symbolic.clone(), None)
+                        }
+                        other => other.clone(),
+                    };
                     let mut metrics = measurer.measure_embedded_math(
                         statement,
                         result_text.as_deref(),

@@ -425,6 +425,8 @@ fn region_clipboard_select_all_copy_cut_paste_and_undo() {
     // Select one region, cut it with Ctrl+X, then paste it back with Ctrl+V.
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     assert_eq!(harness.state().view_model().selection_ids(), vec![first]);
     harness.key_press_modifiers(set_ctrl(&harness), egui::Key::X);
     harness.run();
@@ -574,6 +576,9 @@ fn enter_clears_selection_and_sets_insertion_while_esc_prunes_empty_regions() {
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
     assert_eq!(harness.state().view_model().selection_ids(), vec![id]);
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(id));
@@ -676,6 +681,9 @@ fn committed_failing_evaluation_keeps_trailing_equals_compact_error_and_full_too
 
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(id));
@@ -734,6 +742,9 @@ fn committed_failing_evaluation_keeps_trailing_equals_compact_error_and_full_too
     // Fixing the expression recovers on Enter.
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     harness.key_press_modifiers(set_ctrl(&harness), egui::Key::A);
@@ -760,6 +771,9 @@ fn symbolic_menu_keyword_takes_typed_argument_and_math_shortcuts_remap() {
     );
     let mut harness = build_harness(app_with_worksheet(&dir, "sym.mcrab", &ws));
     harness.get_by_label_contains("Math region 0:").click();
+    harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();

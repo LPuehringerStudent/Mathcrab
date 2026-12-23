@@ -1352,8 +1352,8 @@ fn rich_text_layout_uses_proportional_metrics_without_caret_drift() {
 fn combined_presentation_pdf_exports_headers_plots_and_rich_text() {
     let mut worksheet = Worksheet::new("Combined PDF");
     worksheet.header_footer = HeaderFooterSet {
-        header: vec![HeaderFooterItem::Text("WP39 Header".into())],
-        footer: vec![HeaderFooterItem::Text("WP39 Footer".into())],
+        header: vec![HeaderFooterItem::text("WP39 Header")],
+        footer: vec![HeaderFooterItem::text("WP39 Footer")],
         ..HeaderFooterSet::default()
     };
     worksheet.add(
@@ -1753,6 +1753,122 @@ fn find_scrolls_to_a_match_outside_the_view() {
     let view = &harness.state().view_model().view;
     let match_y = view.pan().y + 720.0 * view.zoom();
     assert!((0.0..400.0).contains(&match_y), "match at {match_y}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn leaving_text_and_rich_text_edit_collapses_selection_before_apostrophe() {
+    let dir = temp_dir("selection-apostrophe");
+    let mut harness = build_harness(app_with_paths(&dir));
+
+    // Plain text region: Ctrl+A -> Escape -> reopen -> apostrophe must append.
+    let text_id = harness
+        .state_mut()
+        .create_region(RegionTool::Text, 0, Position { x: 72.0, y: 72.0 })
+        .expect("text region");
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(text_id));
+    harness.event(egui::Event::Text("owned paragraph".into()));
+    harness.run();
+    assert_eq!(
+        harness.state().editor().active_source(),
+        Some("owned paragraph")
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(text_id));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    assert_eq!(
+        harness.state().editor().region_selection(text_id),
+        Some(mathcrab_app::editor::Selection::range(
+            0,
+            "owned paragraph".len()
+        ))
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), None);
+    let collapsed = harness
+        .state()
+        .editor()
+        .region_selection(text_id)
+        .expect("text selection");
+    assert!(collapsed.is_empty(), "{collapsed:?}");
+    assert_eq!(collapsed.caret_offset(), "owned paragraph".len());
+
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(text_id));
+    harness.event(egui::Event::Text("'".into()));
+    harness.run();
+    assert_eq!(
+        harness.state().editor().active_source(),
+        Some("owned paragraph'")
+    );
+    harness.event(egui::Event::Text("'".into()));
+    harness.run();
+    assert_eq!(
+        harness.state().editor().active_source(),
+        Some("owned paragraph''")
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
+    // Rich text region: the same lifecycle must not keep a hidden select-all.
+    let rich_id = harness
+        .state_mut()
+        .create_region(RegionTool::RichText, 0, Position { x: 72.0, y: 160.0 })
+        .expect("rich text region");
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(rich_id));
+    harness.event(egui::Event::Text("alpha beta".into()));
+    harness.run();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(rich_id));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    assert!(
+        !harness
+            .state()
+            .editor()
+            .region_rich_text_editor(rich_id)
+            .expect("rich editor")
+            .selection()
+            .is_empty()
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    let collapsed = harness
+        .state()
+        .editor()
+        .region_rich_text_editor(rich_id)
+        .expect("rich editor")
+        .selection();
+    assert!(collapsed.is_empty(), "{collapsed:?}");
+    assert_eq!(collapsed.focus.offset, "alpha beta".len());
+
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(rich_id));
+    harness.event(egui::Event::Text("'".into()));
+    harness.run();
+    harness.event(egui::Event::Text("s".into()));
+    harness.run();
+    let editor = harness
+        .state()
+        .editor()
+        .region_rich_text_editor(rich_id)
+        .expect("rich editor");
+    assert_eq!(editor.plain_text(), "alpha beta's");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -74,8 +74,8 @@ use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, ProgramStep, Statement, SymbolicKeyword,
-    lookup_unit_info,
+    IterationBounds, LimitDirection, LogicalOp, NumericEval, PRIME_OPERATOR, ProgramStep,
+    Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info,
 };
 use mathcrab_plot::{
     AxisScale, AxisSpec, BackgroundSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
@@ -95,7 +95,8 @@ use crate::settings::{
     TableCoordinate, TableSize, UnitFormatOverride, ZeroOverZeroPolicy,
 };
 use crate::{
-    Area, GridSize, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource,
+    Area, GridSize, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
+    HeaderFooterRun, HeaderFooterRunContent, ImageContent, ImageFormat, ImageSource,
     IncludeWorksheet, Page, PageMargins, PlotAxisExpressions, PlotRegion, Position, Region,
     RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
     UnitSystem, Worksheet,
@@ -463,6 +464,21 @@ fn is_us_paper(page: Page) -> bool {
         .any(|(width, height): &(f32, f32)| {
             (short - width).abs() < 1.0 && (long - height).abs() < 1.0
         })
+}
+
+/// Where Prime's header/footer body starts inside its band.
+///
+/// `WorksheetPageLayout.USHeaderMargin` is 0.25 in × 0.125 in and
+/// `MetricHeaderMargin` 0.5 cm × 0.25 cm; footers use the same margins.
+fn header_footer_body_origin(page: Page) -> Position {
+    if is_us_paper(page) {
+        Position { x: 18.0, y: 9.0 }
+    } else {
+        Position {
+            x: 0.5 * POINTS_PER_CM,
+            y: 0.25 * POINTS_PER_CM,
+        }
+    }
 }
 
 /// Resolve `pageModel/@margin-type` and `@page-margin` to point margins.
@@ -1950,8 +1966,10 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
     let statement = match local_name(expression_node) {
         "define" | "localDefine" => parse_define(expression_node, 0)?,
         "globalDefine" => parse_global_define(expression_node, 0)?,
-        "symEval" => parse_sym_eval_statement(expression_node)?,
-        "eval" => Statement::Evaluate(parse_eval(expression_node, 0)?),
+        "symEval" | "eval" => {
+            let (expr, tail) = parse_evaluation(expression_node, 0)?;
+            with_tail(Statement::Evaluate(expr), tail)
+        }
         _ => Statement::Evaluate(parse_expr(expression_node, 0)?),
     };
     let meta = MathRegionMeta {
@@ -2004,8 +2022,8 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
     match local_name(target) {
         "id" => {
             let name = definition_name(&parse_id(target)?);
-            let expr = parse_expr(value, depth + 1)?;
-            Ok(Statement::Define { name, expr })
+            let (expr, tail) = parse_evaluation(value, depth + 1)?;
+            Ok(with_tail(Statement::Define { name, expr }, tail))
         }
         "apply" => {
             let mut parts = target.children().filter(Node::is_element);
@@ -2036,8 +2054,11 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
                 }
                 params.push(param_name);
             }
-            let body = parse_expr(value, depth + 1)?;
-            Ok(Statement::DefineFunction { name, params, body })
+            let (body, tail) = parse_evaluation(value, depth + 1)?;
+            Ok(with_tail(
+                Statement::DefineFunction { name, params, body },
+                tail,
+            ))
         }
         "function" => parse_function_define(target, value, depth),
         other => Err(McdxError::Unsupported {
@@ -2061,8 +2082,8 @@ fn parse_global_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, Mc
         });
     }
     let name = definition_name(&parse_id(target)?);
-    let expr = parse_expr(children[1], depth + 1)?;
-    Ok(Statement::GlobalDefine { name, expr })
+    let (expr, tail) = parse_evaluation(children[1], depth + 1)?;
+    Ok(with_tail(Statement::GlobalDefine { name, expr }, tail))
 }
 
 fn parse_function_define(
@@ -2112,11 +2133,58 @@ fn parse_function_define(
         }
         params.push(param_name);
     }
-    let body = parse_expr(value, depth + 1)?;
-    Ok(Statement::DefineFunction { name, params, body })
+    let (body, tail) = parse_evaluation(value, depth + 1)?;
+    Ok(with_tail(
+        Statement::DefineFunction { name, params, body },
+        tail,
+    ))
 }
 
-fn parse_sym_eval_statement(node: Node<'_, '_>) -> Result<Statement, McdxError> {
+/// Symbolic evaluation behind an expression, with the numeric one chained to it.
+type EvaluationTail = Option<(SymbolicSpec, Option<NumericEval>)>;
+
+fn with_tail(base: Statement, tail: EvaluationTail) -> Statement {
+    match tail {
+        Some((symbolic, numeric)) => base.with_symbolic(symbolic, numeric),
+        None => base,
+    }
+}
+
+/// Parse the expression of a definition or evaluation together with the
+/// `symEval` and `eval` elements wrapped around it.
+fn parse_evaluation(node: Node<'_, '_>, depth: usize) -> Result<(Expr, EvaluationTail), McdxError> {
+    match local_name(node) {
+        "symEval" => {
+            let (expr, symbolic) = parse_sym_eval(node, depth)?;
+            Ok((expr, Some((symbolic, None))))
+        }
+        "eval" => {
+            let mut children = node.children().filter(Node::is_element);
+            let Some(inner) = children
+                .clone()
+                .find(|child| local_name(*child) == "symEval")
+            else {
+                return Ok((parse_eval(node, depth)?, None));
+            };
+            let unit = children
+                .find(|child| local_name(*child) == "unitOverride")
+                .and_then(|unit| unit.children().find(Node::is_element))
+                .filter(|unit| local_name(*unit) != "placeholder")
+                .map(|unit| parse_expr(unit, depth + 1))
+                .transpose()?;
+            let (expr, symbolic) = parse_sym_eval(inner, depth + 1)?;
+            Ok((expr, Some((symbolic, Some(NumericEval { unit })))))
+        }
+        _ => Ok((parse_expr(node, depth)?, None)),
+    }
+}
+
+fn parse_sym_eval(node: Node<'_, '_>, depth: usize) -> Result<(Expr, SymbolicSpec), McdxError> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(McdxError::Invalid(
+            "symEval is nested too deeply".to_string(),
+        ));
+    }
     let mut expression_node = None;
     let mut keywords = Vec::new();
     for child in node.children().filter(Node::is_element) {
@@ -2138,15 +2206,20 @@ fn parse_sym_eval_statement(node: Node<'_, '_>) -> Result<Statement, McdxError> 
     }
     let expression_node = expression_node
         .ok_or_else(|| McdxError::Invalid("symEval has no expression".to_string()))?;
-    let expr = parse_expr(expression_node, 1)?;
-    let hide_lhs = parse_bool_attr(node, "hide-lhs").unwrap_or(false);
-    let hide_keywords = parse_bool_attr(node, "hide-keywords").unwrap_or(false);
-    Ok(Statement::SymbolicEval {
-        expr,
+    // `expr → a → b` applies the keywords one after the other, like a stack.
+    let expr = if local_name(expression_node) == "symEval" {
+        let (expr, inner) = parse_sym_eval(expression_node, depth + 1)?;
+        keywords.splice(0..0, inner.keywords);
+        expr
+    } else {
+        parse_expr(expression_node, depth + 1)?
+    };
+    let symbolic = SymbolicSpec {
         keywords,
-        hide_lhs,
-        hide_keywords,
-    })
+        hide_lhs: parse_bool_attr(node, "hide-lhs").unwrap_or(false),
+        hide_keywords: parse_bool_attr(node, "hide-keywords").unwrap_or(false),
+    };
+    Ok((expr, symbolic))
 }
 
 fn parse_command_keyword(node: Node<'_, '_>) -> Result<Option<SymbolicKeyword>, McdxError> {
@@ -2254,36 +2327,64 @@ fn unwrap_parens<'a, 'input>(mut node: Node<'a, 'input>) -> Result<Node<'a, 'inp
 
 fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
     if depth > MAX_EXPR_DEPTH {
-        return Err(McdxError::Invalid(
-            "math expression nesting is too deep".to_string(),
-        ));
+        return expr_too_deep_err();
     }
     match local_name(node) {
         "real" => parse_real(node),
         "imag" => parse_imag(node),
         "complex" => parse_complex(node, depth),
-        "str" => Ok(Expr::String(element_text(node))),
+        "str" => parse_str_expr(node),
         "parens" => parse_parens(node, depth),
         "range" => parse_range(node, depth),
         "unitedValue" => parse_united_value(node, depth),
         "eval" => parse_eval(node, depth),
         "provenance" => parse_provenance(node, depth),
-        "id" => Ok(ident_expr(&parse_id(node)?)),
+        "id" => parse_id_expr(node),
         "apply" => parse_apply(node, depth),
         "matrix" => parse_matrix(node, depth),
         "mixed" => parse_mixed(node, depth),
         "program" => parse_program_expr(node, depth),
-        "if" => Ok(Expr::Program(vec![parse_if_step(node, depth)?])),
+        "if" => parse_single_if_expr(node, depth),
         "for" | "while" | "tryCatch" | "return" | "break" | "continue" | "localDefine" => {
-            Ok(Expr::Program(vec![parse_program_step(node, depth)?]))
+            parse_single_program_step_expr(node, depth)
         }
         "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
-            parse_solver_call(node, &collect_element_children(node), depth)
+            parse_solver_expr(node, depth)
         }
-        other => Err(McdxError::Unsupported {
-            element: other.to_string(),
-        }),
+        other => unsupported_element_err(other),
     }
+}
+
+#[inline(never)]
+fn expr_too_deep_err() -> Result<Expr, McdxError> {
+    Err(McdxError::Invalid(
+        "math expression nesting is too deep".to_string(),
+    ))
+}
+
+#[inline(never)]
+fn parse_str_expr(node: Node<'_, '_>) -> Result<Expr, McdxError> {
+    Ok(Expr::String(element_text(node)))
+}
+
+#[inline(never)]
+fn parse_id_expr(node: Node<'_, '_>) -> Result<Expr, McdxError> {
+    Ok(ident_expr(&parse_id(node)?))
+}
+
+#[inline(never)]
+fn parse_single_if_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    Ok(Expr::Program(vec![parse_if_step(node, depth)?]))
+}
+
+#[inline(never)]
+fn parse_single_program_step_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    Ok(Expr::Program(vec![parse_program_step(node, depth)?]))
+}
+
+#[inline(never)]
+fn parse_solver_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
+    parse_solver_call(node, &collect_element_children(node), depth)
 }
 
 fn collect_element_children<'a, 'input>(node: Node<'a, 'input>) -> Vec<Node<'a, 'input>> {
@@ -2695,17 +2796,7 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         }
         "scale" => parse_scale_apply(&operands, depth),
         "nthRoot" => parse_nth_root_apply(&operands, depth),
-        "log" => {
-            let args = operands
-                .iter()
-                .filter(|operand| local_name(**operand) != "placeholder")
-                .map(|operand| parse_expr(*operand, depth + 1))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Expr::Call {
-                name: "log".to_string(),
-                args,
-            })
-        }
+        "log" => parse_log_apply(&operands, depth),
         "indexer" => parse_indexer_apply(&operands, depth),
         "matrow" | "matcol" | "crossProduct" | "polar" | "elementOf" | "xor" => {
             parse_named_binary_apply(operator, &operands, depth)
@@ -2716,17 +2807,82 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "limit" => parse_limit_op(operator_node, &operands, depth),
         "gradient" => parse_gradient_op(&operands, depth),
         "id" => parse_id_apply(operator_node, &operands, depth),
+        "functionDerivative" => parse_function_derivative_apply(operator_node, operator),
+        "apply" => parse_nested_apply(operator_node, operator, &operands, depth),
         "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
             parse_solver_call(operator_node, &operands, depth)
         }
-        "real" | "imag" | "complex" | "str" | "parens" | "range" | "unitedValue" | "sequence"
-        | "apply" | "define" | "eval" | "function" => Err(McdxError::Unsupported {
-            element: operator.to_string(),
-        }),
-        other => Err(McdxError::Unsupported {
-            element: other.to_string(),
-        }),
+        other => unsupported_element_err(other),
     }
+}
+
+#[inline(never)]
+fn unsupported_element_err(element: &str) -> Result<Expr, McdxError> {
+    Err(McdxError::Unsupported {
+        element: element.to_string(),
+    })
+}
+
+#[inline(never)]
+fn parse_log_apply(operands: &[Node<'_, '_>], depth: usize) -> Result<Expr, McdxError> {
+    let args = operands
+        .iter()
+        .filter(|operand| local_name(**operand) != "placeholder")
+        .map(|operand| parse_expr(*operand, depth + 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Expr::Call {
+        name: "log".to_string(),
+        args,
+    })
+}
+
+#[inline(never)]
+fn parse_function_derivative_apply(
+    operator_node: Node<'_, '_>,
+    operator: &str,
+) -> Result<Expr, McdxError> {
+    match prime_function_name(operator_node.parent_element()) {
+        Some(name) => Ok(Expr::Ident(name)),
+        None => unsupported_element_err(operator),
+    }
+}
+
+#[inline(never)]
+fn parse_nested_apply(
+    operator_node: Node<'_, '_>,
+    operator: &str,
+    operands: &[Node<'_, '_>],
+    depth: usize,
+) -> Result<Expr, McdxError> {
+    let Some(name) = prime_function_name(Some(operator_node)) else {
+        return unsupported_element_err(operator);
+    };
+    let args = operands
+        .iter()
+        .map(|operand| parse_expr(*operand, depth + 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Expr::Call { name, args })
+}
+
+/// Name `f′` of a prime operator applied to a function name, possibly several
+/// times: `<apply><functionDerivative/><id>f</id></apply>`.
+fn prime_function_name(node: Option<Node<'_, '_>>) -> Option<String> {
+    let mut node = node?;
+    let mut order = 0;
+    while local_name(node) == "apply" {
+        let mut children = node.children().filter(Node::is_element);
+        if local_name(children.next()?) != "functionDerivative" {
+            return None;
+        }
+        node = children.next()?;
+        order += 1;
+    }
+    if order == 0 || local_name(node) != "id" {
+        return None;
+    }
+    let mut name = parse_id(node).ok()?;
+    name.extend(std::iter::repeat_n(PRIME_OPERATOR, order));
+    Some(name)
 }
 
 #[inline(never)]
@@ -2794,12 +2950,21 @@ fn parse_unary_apply(
     depth: usize,
 ) -> Result<Expr, McdxError> {
     if operands.len() != 1 {
-        return Err(McdxError::Invalid(format!(
-            "unary operator <{operator}> expects 1 operand, got {}",
-            operands.len()
-        )));
+        return unary_arity_err(operator, operands.len());
     }
     let argument = parse_expr(operands[0], depth + 1)?;
+    wrap_unary_expr(operator, argument)
+}
+
+#[inline(never)]
+fn unary_arity_err(operator: &str, got: usize) -> Result<Expr, McdxError> {
+    Err(McdxError::Invalid(format!(
+        "unary operator <{operator}> expects 1 operand, got {got}"
+    )))
+}
+
+#[inline(never)]
+fn wrap_unary_expr(operator: &str, argument: Expr) -> Result<Expr, McdxError> {
     Ok(match operator {
         "neg" => Expr::Neg(Box::new(argument)),
         "not" => Expr::Not(Box::new(argument)),
@@ -3882,8 +4047,9 @@ fn definition_name(raw: &str) -> String {
     for ch in raw.chars() {
         match ch {
             '/' => name.push_str("_per_"),
-            _ if ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉') => name.push(ch),
-            '\'' | '′' => name.push_str("_prime"),
+            _ if ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉' | '\'' | '′') => {
+                name.push(ch);
+            }
             _ => name.push('_'),
         }
     }
@@ -4583,11 +4749,12 @@ fn import_header_footer_parts<R: Read + Seek>(
     parts: &mut McdxParts<'_, R>,
     warnings: &mut Vec<McdxWarning>,
 ) -> Result<(), McdxError> {
+    let origin = header_footer_body_origin(worksheet.pages.first().copied().unwrap_or_default());
     if let Some(xml) = parts.read_text_part(HEADER_PART, MAX_SETTINGS_XML_BYTES)? {
         let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
         let root = doc.root_element();
         if local_name(root) == "header" {
-            let items = parse_header_footer_root(root, HEADER_PART, parts, warnings, None)?;
+            let items = parse_header_footer_root(root, HEADER_PART, parts, warnings, origin)?;
             worksheet.header_footer.header = items;
         }
     }
@@ -4595,7 +4762,7 @@ fn import_header_footer_parts<R: Read + Seek>(
         let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
         let root = doc.root_element();
         if local_name(root) == "footer" {
-            let items = parse_header_footer_root(root, FOOTER_PART, parts, warnings, None)?;
+            let items = parse_header_footer_root(root, FOOTER_PART, parts, warnings, origin)?;
             worksheet.header_footer.footer = items;
         }
     }
@@ -4608,13 +4775,13 @@ fn import_header_footer_parts<R: Read + Seek>(
                 match local_name(child) {
                     "header" => {
                         let items =
-                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, None)?;
+                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, origin)?;
                         worksheet.header_footer.header = items;
                     }
                     "first-page-header" => {
                         has_first_page = true;
                         let items =
-                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, None)?;
+                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, origin)?;
                         worksheet.header_footer.first_page_header = items;
                     }
                     _ => {}
@@ -4634,13 +4801,13 @@ fn import_header_footer_parts<R: Read + Seek>(
                 match local_name(child) {
                     "footer" => {
                         let items =
-                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, None)?;
+                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, origin)?;
                         worksheet.header_footer.footer = items;
                     }
                     "first-page-footer" => {
                         has_first_page = true;
                         let items =
-                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, None)?;
+                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, origin)?;
                         worksheet.header_footer.first_page_footer = items;
                     }
                     _ => {}
@@ -4667,7 +4834,7 @@ fn parse_field_text<R: Read + Seek>(
     parts: &mut McdxParts<'_, R>,
     warnings: &mut Vec<McdxWarning>,
     region_id: Option<&str>,
-) -> Result<Vec<HeaderFooterItem>, McdxError> {
+) -> Result<Vec<HeaderFooterContent>, McdxError> {
     let mut cached = String::new();
     let mut field_name: Option<String> = None;
     let mut template: Option<String> = None;
@@ -4692,7 +4859,7 @@ fn parse_field_text<R: Read + Seek>(
         return Ok(if cached.is_empty() {
             Vec::new()
         } else {
-            vec![HeaderFooterItem::Text(cached)]
+            vec![HeaderFooterContent::Text(cached)]
         });
     };
     let field = match field_name.as_str() {
@@ -4704,8 +4871,8 @@ fn parse_field_text<R: Read + Seek>(
     let prefix_cached =
         !cached.is_empty() && cached.chars().last().is_some_and(char::is_whitespace);
     if prefix_cached {
-        let mut out = vec![HeaderFooterItem::Text(cached)];
-        out.push(HeaderFooterItem::Field(field));
+        let mut out = vec![HeaderFooterContent::Text(cached)];
+        out.push(HeaderFooterContent::Field(field));
         return Ok(out);
     }
     if field == HeaderFooterField::PageNumber
@@ -4725,25 +4892,177 @@ fn parse_field_text<R: Read + Seek>(
             .min_by_key(|(index, _, _)| *index);
             match next {
                 Some((0, token, field)) => {
-                    out.push(HeaderFooterItem::Field(field.expect("page number token")));
+                    out.push(HeaderFooterContent::Field(
+                        field.expect("page number token"),
+                    ));
                     rest = &rest[token.len()..];
                 }
                 Some((index, _, _)) => {
-                    out.push(HeaderFooterItem::Text(rest[..index].to_string()));
+                    out.push(HeaderFooterContent::Text(rest[..index].to_string()));
                     rest = &rest[index..];
                 }
                 None => {
-                    out.push(HeaderFooterItem::Text(rest.to_string()));
+                    out.push(HeaderFooterContent::Text(rest.to_string()));
                     break;
                 }
             }
         }
         if out.is_empty() {
-            out.push(HeaderFooterItem::Field(field));
+            out.push(HeaderFooterContent::Field(field));
         }
         return Ok(out);
     }
-    Ok(vec![HeaderFooterItem::Field(field)])
+    Ok(vec![HeaderFooterContent::Field(field)])
+}
+
+/// Convert one imported XAML text payload into header/footer items.
+///
+/// Plain default-formatted text keeps the legacy [`HeaderFooterContent::Text`]
+/// representation so existing `.mcdx` round-trips stay unchanged. Formatted or
+/// multi-paragraph text becomes one aligned [`HeaderFooterContent::RichText`] per
+/// paragraph, preserving run fonts, sizes, emphasis, colors and inline math.
+fn header_footer_contents_from_text_document(
+    document: &RichTextDocument,
+) -> Vec<HeaderFooterContent> {
+    let paragraph_formatted = |paragraph: &Paragraph| -> bool {
+        if paragraph.style.alignment != TextAlignment::Left
+            || paragraph.style.list_kind != ListKind::None
+            || paragraph.style.style_name != NamedTextStyle::Normal
+            || paragraph.style.indent_level != 0
+        {
+            return true;
+        }
+        paragraph.inlines.iter().any(|inline| match inline {
+            InlineNode::Run { style, .. } => !style.is_default(),
+            InlineNode::Hyperlink { runs, .. } => runs.iter().any(|run| !run.style.is_default()),
+            InlineNode::EmbeddedMath { .. } => true,
+        })
+    };
+    let formatted =
+        document.paragraphs.len() > 1 || document.paragraphs.iter().any(paragraph_formatted);
+    if !formatted {
+        let text = document.plain_text();
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![HeaderFooterContent::Text(text)]
+        };
+    }
+    let mut items = Vec::with_capacity(document.paragraphs.len());
+    for paragraph in &document.paragraphs {
+        let mut runs = Vec::new();
+        for inline in &paragraph.inlines {
+            match inline {
+                InlineNode::Run { text, style } => {
+                    runs.push(HeaderFooterRun::new(
+                        HeaderFooterRunContent::Text(text.clone()),
+                        style.clone(),
+                    ));
+                }
+                InlineNode::Hyperlink { runs: linked, .. } => {
+                    for run in linked {
+                        runs.push(HeaderFooterRun::new(
+                            HeaderFooterRunContent::Text(run.text.clone()),
+                            run.style.clone(),
+                        ));
+                    }
+                }
+                InlineNode::EmbeddedMath { statement, .. } => {
+                    runs.push(HeaderFooterRun::new(
+                        HeaderFooterRunContent::Math(statement.clone()),
+                        TextRunStyle::default(),
+                    ));
+                }
+            }
+        }
+        if runs.is_empty() && paragraph.plain_text().is_empty() {
+            continue;
+        }
+        items.push(HeaderFooterContent::RichText(HeaderFooterRichText {
+            alignment: paragraph.style.alignment,
+            runs,
+        }));
+    }
+    items
+}
+
+/// Band-local position of a header/footer region, when it stores one.
+///
+/// Prime measures `left`/`top` from the header/footer body, which starts at
+/// `origin` inside the band. A missing coordinate defaults to zero.
+fn placed_position(region: Node<'_, '_>, origin: Position) -> Result<Option<Position>, McdxError> {
+    let left = parse_coordinate(region, "left")?;
+    let top = parse_coordinate(region, "top")?;
+    Ok((left.is_some() || top.is_some()).then(|| Position {
+        x: origin.x + left.unwrap_or(0.0),
+        y: origin.y + top.unwrap_or(0.0),
+    }))
+}
+
+/// Append the contents of one header/footer region as items.
+///
+/// A placed region is one box, so its parts are joined into one paragraph;
+/// flowing parts stay separate items.
+fn place_region_contents(
+    contents: Vec<HeaderFooterContent>,
+    position: Option<Position>,
+    size: Option<Size>,
+    items: &mut Vec<HeaderFooterItem>,
+) {
+    if position.is_none() {
+        items.extend(contents.into_iter().map(HeaderFooterItem::from));
+        return;
+    }
+    let mut parts = contents.into_iter();
+    let Some(mut content) = parts.next() else {
+        return;
+    };
+    for part in parts {
+        content = join_contents(content, part);
+    }
+    // An image keeps its box as its display size.
+    let size = size.filter(|_| !matches!(content, HeaderFooterContent::Image(_)));
+    items.push(HeaderFooterItem {
+        content,
+        position,
+        size,
+    });
+}
+
+/// Join two parts of one text region. Formatted paragraphs start a new line;
+/// the text and fields of one rendered field continue it.
+fn join_contents(first: HeaderFooterContent, next: HeaderFooterContent) -> HeaderFooterContent {
+    let new_line = matches!(next, HeaderFooterContent::RichText(_));
+    let runs = |content| match content {
+        HeaderFooterContent::RichText(rich) => (rich.alignment, rich.runs),
+        HeaderFooterContent::Text(text) => {
+            (TextAlignment::Left, vec![HeaderFooterRun::plain_text(text)])
+        }
+        HeaderFooterContent::Field(field) => {
+            let content = HeaderFooterRunContent::Field(field);
+            (
+                TextAlignment::Left,
+                vec![HeaderFooterRun::new(content, TextRunStyle::default())],
+            )
+        }
+        HeaderFooterContent::Math(statement) => {
+            let content = HeaderFooterRunContent::Math(statement);
+            (
+                TextAlignment::Left,
+                vec![HeaderFooterRun::new(content, TextRunStyle::default())],
+            )
+        }
+        HeaderFooterContent::Image(_) => (TextAlignment::Left, Vec::new()),
+    };
+    let (alignment, mut joined) = runs(first);
+    if new_line {
+        joined.push(HeaderFooterRun::plain_text("\n"));
+    }
+    joined.extend(runs(next).1);
+    HeaderFooterContent::RichText(HeaderFooterRichText {
+        alignment,
+        runs: joined,
+    })
 }
 
 fn parse_header_footer_root<R: Read + Seek>(
@@ -4751,7 +5070,7 @@ fn parse_header_footer_root<R: Read + Seek>(
     part: &str,
     parts: &mut McdxParts<'_, R>,
     warnings: &mut Vec<McdxWarning>,
-    _region_id: Option<&str>,
+    origin: Position,
 ) -> Result<Vec<HeaderFooterItem>, McdxError> {
     let mut items = Vec::new();
     let Some(regions) = root
@@ -4765,23 +5084,23 @@ fn parse_header_footer_root<R: Read + Seek>(
             continue;
         }
         let region_id = attr_local(region, "region-id");
+        let position = placed_position(region, origin)?;
+        let size = parse_region_size(region)?;
+        let mut contents = Vec::new();
         for content in region.children().filter(Node::is_element) {
             match local_name(content) {
                 "fieldText" => {
                     let field_items = parse_field_text(content, part, parts, warnings, region_id)?;
-                    items.extend(field_items);
+                    contents.extend(field_items);
                 }
                 "text" => {
                     let doc = parse_text_document_from_node(
                         content, part, parts, warnings, region_id, 0,
                     )?;
-                    let text = doc.document.plain_text();
-                    if !text.is_empty() {
-                        items.push(HeaderFooterItem::Text(text));
-                    }
+                    contents.extend(header_footer_contents_from_text_document(&doc.document));
                 }
                 "math" => match parse_math_region(content) {
-                    Ok((statement, _)) => items.push(HeaderFooterItem::Math(statement)),
+                    Ok((statement, _)) => contents.push(HeaderFooterContent::Math(statement)),
                     Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
                         push_warning(
                             warnings,
@@ -4793,8 +5112,8 @@ fn parse_header_footer_root<R: Read + Seek>(
                     }
                     Err(error) => return Err(error),
                 },
-                "picture" => match parse_picture_content(content, part, parts, None)? {
-                    Ok(image) => items.push(HeaderFooterItem::Image(image)),
+                "picture" => match parse_picture_content(content, part, parts, size)? {
+                    Ok(image) => contents.push(HeaderFooterContent::Image(image)),
                     Err(reason) => push_warning(
                         warnings,
                         region_id,
@@ -4826,6 +5145,7 @@ fn parse_header_footer_root<R: Read + Seek>(
                 }
             }
         }
+        place_region_contents(contents, position, size, &mut items);
         if items.len() >= crate::mcrab::MAX_HEADER_FOOTER_ITEMS {
             break;
         }
@@ -6743,6 +7063,7 @@ fn statement_to_source(statement: &Statement) -> Option<String> {
             expr_to_source(body)
         )),
         Statement::SymbolicEval { expr, .. } => Some(expr_to_source(expr)),
+        Statement::SymbolicChain { base, .. } => statement_to_source(base),
     }
 }
 

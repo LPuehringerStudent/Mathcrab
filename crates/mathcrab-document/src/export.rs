@@ -18,8 +18,8 @@ use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranchKind, Environment, Expr, FormatOptions, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, Number, ProgramStep, Statement, Value,
-    format_value, is_valid_identifier,
+    IterationBounds, LimitDirection, LogicalOp, Number, NumericEval, ProgramStep, Statement,
+    SymbolicKeyword, Value, format_value, format_value_in_unit, is_valid_identifier,
 };
 use mathcrab_plot::{
     AxisOverrideExpressions, Color as PlotColor, PlotDrawOp, PlotLayoutOptions, PlotLimits,
@@ -30,10 +30,11 @@ use mathcrab_plot::{
 use crate::richtext::{
     InlineNode, ListKind, Paragraph, RichTextDocument, TextAlignment, TextRunStyle,
 };
-use crate::symbolic::{SymbolicSeeds, evaluate_symbolic};
+use crate::symbolic::{SymbolicSeeds, symbolic_result_expr};
 use crate::{
-    Area, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource, PlotRegion,
-    Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
+    Area, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent,
+    ImageContent, ImageFormat, ImageSource, PlotRegion, Position, Region, RegionKind, Size,
+    SolveBlock, SolveBlockRole, TableData, Worksheet,
 };
 
 /// Header/footer field context for HTML and RTF export.
@@ -158,29 +159,34 @@ pub fn worksheet_to_html_with_context(worksheet: &Worksheet, context: &ExportCon
             height
         );
         let (header, footer) = page_header_footer(worksheet, page_index);
-        if !header.is_empty() {
-            let _ = write!(out, "<header class=\"page-header\">");
-            render_header_footer_html(
-                worksheet,
-                &header,
-                page_index,
-                total_pages,
-                context,
-                &mut out,
-            );
-            out.push_str("</header>\n");
-        }
-        if !footer.is_empty() {
-            let _ = write!(out, "<footer class=\"page-footer\">");
-            render_header_footer_html(
-                worksheet,
-                &footer,
-                page_index,
-                total_pages,
-                context,
-                &mut out,
-            );
-            out.push_str("</footer>\n");
+        let bands = header_footer_bands(worksheet, page_index);
+        for (element, items, band) in [("header", &header, bands[0]), ("footer", &footer, bands[1])]
+        {
+            let (flowing, placed) = split_placed_items(items);
+            if !flowing.is_empty() {
+                let _ = write!(out, "<{element} class=\"page-{element}\">");
+                render_header_footer_html(
+                    worksheet,
+                    &flowing,
+                    page_index,
+                    total_pages,
+                    context,
+                    &mut out,
+                );
+                let _ = writeln!(out, "</{element}>");
+            }
+            if !placed.is_empty() {
+                render_placed_html(
+                    worksheet,
+                    element,
+                    band,
+                    &placed,
+                    page_index,
+                    total_pages,
+                    context,
+                    &mut out,
+                );
+            }
         }
         let mut regions: Vec<&Region> = worksheet
             .regions()
@@ -256,7 +262,6 @@ pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportCont
             0,
             total_pages,
             context,
-            &options,
             &colors,
             &mut out,
         );
@@ -267,7 +272,6 @@ pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportCont
             0,
             total_pages,
             context,
-            &options,
             &colors,
             &mut out,
         );
@@ -279,7 +283,6 @@ pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportCont
         0,
         total_pages,
         context,
-        &options,
         &colors,
         &mut out,
     );
@@ -290,7 +293,6 @@ pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportCont
         0,
         total_pages,
         context,
-        &options,
         &colors,
         &mut out,
     );
@@ -387,21 +389,32 @@ fn evaluate_worksheet(worksheet: &Worksheet, render_plots: bool) -> Evaluation {
     let mut seeds = worksheet
         .evaluation_order_math()
         .iter()
-        .any(|item| matches!(item.statement(), Statement::SymbolicEval { .. }))
+        .any(|item| item.statement().symbolic().is_some())
         .then(SymbolicSeeds::default);
     let mut run = |env: &mut Environment, id: u64, statement: &Statement| {
-        if let Statement::SymbolicEval { expr, keywords, .. } = statement {
-            let seeds = seeds.get_or_insert_with(SymbolicSeeds::default);
-            let outcome =
-                evaluate_symbolic(expr, keywords, seeds).map(|value| value.worksheet_text());
-            symbolic.insert(id, outcome);
+        let resolved = match &seeds {
+            Some(seeds) => seeds.resolve(statement),
+            None => SymbolicSeeds::default().resolve(statement),
+        };
+        let symbolic_ok = match resolved.symbolic_text() {
+            Some(text) => {
+                let ok = text.is_ok();
+                symbolic.insert(id, text);
+                ok
+            }
+            None => false,
+        };
+        if matches!(statement, Statement::SymbolicEval { .. }) {
             return;
         }
-        let outcome = env.exec(statement).map_err(|error| error.to_string());
+        let outcome = env
+            .exec(&resolved.statement)
+            .map_err(|error| error.to_string());
+        // `a := (x + 1)^2 → expand` has a meaning without a value for `x`.
         if let Some(seeds) = &mut seeds
-            && outcome.is_ok()
+            && (outcome.is_ok() || symbolic_ok)
         {
-            seeds.define(statement);
+            seeds.define_resolved(statement, &resolved);
         }
         results.insert(id, outcome);
     };
@@ -521,6 +534,295 @@ fn boundary_spaces(text: &str) -> (bool, bool) {
     (starts, ends)
 }
 
+/// One header/footer paragraph rendered to a target markup.
+struct HeaderFooterCell {
+    alignment: TextAlignment,
+    markup: String,
+    /// Estimated width in points, or `None` when it cannot share a row.
+    width: Option<f32>,
+}
+
+/// Default header/footer font size in points.
+const HEADER_FOOTER_FONT_SIZE_PT: f32 = 9.0;
+
+/// Estimated width of header/footer text. Exact glyph metrics are up to the
+/// program that opens the export; this only decides whether items fit a row.
+fn estimated_text_width(text: &str, style: &TextRunStyle) -> Option<f32> {
+    if text.contains(['\n', '\t']) {
+        return None;
+    }
+    let size = style.font_size.unwrap_or(HEADER_FOOTER_FONT_SIZE_PT);
+    Some(text.chars().count() as f32 * size * 0.5)
+}
+
+/// Group consecutive cells with different alignments onto shared rows.
+fn header_footer_rows(cells: &[HeaderFooterCell], available: f32) -> Vec<&[HeaderFooterCell]> {
+    let fits = |row: &[HeaderFooterCell]| {
+        let mut sides = [0.0_f32; 3];
+        for (index, cell) in row.iter().enumerate() {
+            let slot = match cell.alignment {
+                TextAlignment::Left => 0,
+                TextAlignment::Center => 1,
+                TextAlignment::Right => 2,
+                TextAlignment::Justify => return false,
+            };
+            let repeated = row[..index]
+                .iter()
+                .any(|other| other.alignment == cell.alignment);
+            let Some(width) = cell.width.filter(|_| !repeated) else {
+                return false;
+            };
+            sides[slot] = width;
+        }
+        let [left, center, right] = sides;
+        if row
+            .iter()
+            .any(|cell| cell.alignment == TextAlignment::Center)
+        {
+            left.max(right) * 2.0 + center <= available
+        } else {
+            left + right <= available
+        }
+    };
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for end in 1..=cells.len() {
+        if end == cells.len() || !fits(&cells[start..=end]) {
+            rows.push(&cells[start..end]);
+            start = end;
+        }
+    }
+    rows
+}
+
+/// Width between the left and right margins of a page, in points.
+fn header_footer_content_width(worksheet: &Worksheet, page_index: usize) -> f32 {
+    let page = worksheet.pages.get(page_index).copied().unwrap_or_default();
+    let (left, right) = worksheet
+        .page_margins
+        .map_or((72.0, 72.0), |margins| (margins.left, margins.right));
+    (finite_positive(page.width, 612.0) - left - right).max(1.0)
+}
+
+/// Split items into aligned paragraphs, rendering each piece with `render`.
+///
+/// `render` returns markup for one run plus the plain text used to estimate
+/// its width (empty for images, which know their own width).
+/// Consecutive unformatted items join into one left-aligned paragraph.
+fn header_footer_cells(
+    items: &[HeaderFooterItem],
+    mut render: impl FnMut(HeaderFooterPiece<'_>) -> (String, String),
+) -> Vec<HeaderFooterCell> {
+    let plain = TextRunStyle::default();
+    let mut cells = Vec::new();
+    for group in items.chunk_by(|a, b| {
+        !matches!(a.content, HeaderFooterContent::RichText(_))
+            && !matches!(b.content, HeaderFooterContent::RichText(_))
+    }) {
+        let mut width = Some(0.0_f32);
+        let mut add_width = |text: &str, style: &TextRunStyle| {
+            width = width
+                .zip(estimated_text_width(text, style))
+                .map(|(total, next)| total + next);
+        };
+        if let [item] = group
+            && let HeaderFooterContent::RichText(rich) = &item.content
+        {
+            let mut markup = String::new();
+            for run in &rich.runs {
+                let piece = match &run.content {
+                    HeaderFooterRunContent::Text(text) => HeaderFooterPiece::Text(text, &run.style),
+                    HeaderFooterRunContent::Field(field) => {
+                        HeaderFooterPiece::Field(*field, &run.style)
+                    }
+                    HeaderFooterRunContent::Math(statement) => {
+                        HeaderFooterPiece::Math(statement, &run.style)
+                    }
+                };
+                let (html, text) = render(piece);
+                add_width(&text, &run.style);
+                markup.push_str(&html);
+            }
+            cells.push(HeaderFooterCell {
+                alignment: rich.alignment,
+                markup,
+                width,
+            });
+            continue;
+        }
+        let mut pieces = Vec::with_capacity(group.len());
+        let mut image_width = 0.0;
+        for item in group {
+            let (piece, joins_text) = match &item.content {
+                HeaderFooterContent::Text(text) => (HeaderFooterPiece::Text(text, &plain), true),
+                HeaderFooterContent::Field(field) => {
+                    (HeaderFooterPiece::Field(*field, &plain), true)
+                }
+                HeaderFooterContent::Math(statement) => {
+                    (HeaderFooterPiece::Math(statement, &plain), false)
+                }
+                HeaderFooterContent::Image(image) => {
+                    image_width += image.display_width;
+                    (HeaderFooterPiece::Image(image), false)
+                }
+                HeaderFooterContent::RichText(_) => continue,
+            };
+            let (markup, text) = render(piece);
+            add_width(&text, &plain);
+            let (starts, ends) = if joins_text {
+                boundary_spaces(&text)
+            } else {
+                (false, false)
+            };
+            pieces.push((markup, starts, ends));
+        }
+        cells.push(HeaderFooterCell {
+            alignment: TextAlignment::Left,
+            markup: join_header_footer_pieces(pieces)
+                .into_iter()
+                .map(|(markup, _, _)| markup)
+                .collect(),
+            width: width.map(|width| width + image_width),
+        });
+    }
+    cells
+}
+
+/// Content passed to a header/footer markup renderer.
+enum HeaderFooterPiece<'a> {
+    Text(&'a str, &'a TextRunStyle),
+    Field(HeaderFooterField, &'a TextRunStyle),
+    Math(&'a Statement, &'a TextRunStyle),
+    Image(&'a ImageContent),
+}
+
+/// Split a slot into its flowing items and its placed ones. An explicit box
+/// of a placed image becomes its display size.
+fn split_placed_items(
+    items: &[HeaderFooterItem],
+) -> (Vec<HeaderFooterItem>, Vec<(Position, HeaderFooterItem)>) {
+    let mut flowing = Vec::new();
+    let mut placed = Vec::new();
+    for item in items {
+        let mut item = item.clone();
+        if let (HeaderFooterContent::Image(image), Some(size)) = (&mut item.content, item.size) {
+            image.display_width = size.width;
+            image.display_height = size.height;
+        }
+        match item.position {
+            Some(position) => placed.push((position, item)),
+            None => flowing.push(item),
+        }
+    }
+    (flowing, placed)
+}
+
+/// Keep the corner of a placed item inside its band.
+fn clamp_to_band(position: Position, band: Size, item: &HeaderFooterItem) -> Position {
+    let (width, height) = match &item.content {
+        HeaderFooterContent::Image(image) => (image.display_width, image.display_height),
+        _ => (
+            item.size.map_or(0.0, |size| size.width),
+            HEADER_FOOTER_FONT_SIZE_PT,
+        ),
+    };
+    Position {
+        x: position.x.min(band.width - width).max(0.0),
+        y: position.y.min(band.height - height).max(0.0),
+    }
+}
+
+/// Header and footer band boxes of a page as `(top, size)`.
+fn header_footer_bands(worksheet: &Worksheet, page_index: usize) -> [(f32, Size); 2] {
+    let page = worksheet.pages.get(page_index).copied().unwrap_or_default();
+    let width = finite_positive(page.width, 612.0);
+    let height = finite_positive(page.height, 792.0);
+    let (top, bottom) = worksheet
+        .page_margins
+        .map_or((72.0, 72.0), |margins| (margins.top, margins.bottom));
+    let band = |height| Size { width, height };
+    [(0.0, band(top)), (height - bottom, band(bottom))]
+}
+
+/// Write the placed items of a slot as absolutely positioned boxes.
+#[allow(clippy::too_many_arguments)]
+fn render_placed_html(
+    worksheet: &Worksheet,
+    element: &str,
+    (top, band): (f32, Size),
+    items: &[(Position, HeaderFooterItem)],
+    page_index: usize,
+    total_pages: usize,
+    context: &ExportContext,
+    out: &mut String,
+) {
+    let _ = writeln!(
+        out,
+        "<{element} class=\"hf-band\" style=\"top:{top:.2}pt;height:{:.2}pt\">",
+        band.height
+    );
+    for (position, item) in items {
+        let at = clamp_to_band(*position, band, item);
+        let _ = write!(
+            out,
+            "<div class=\"hf-item\" style=\"left:{:.2}pt;top:{:.2}pt",
+            at.x, at.y
+        );
+        if let Some(size) = item.size {
+            let _ = write!(out, ";width:{:.2}pt;white-space:pre-wrap", size.width);
+        }
+        let cells = html_header_footer_cells(
+            worksheet,
+            std::slice::from_ref(item),
+            page_index,
+            total_pages,
+            context,
+        );
+        for cell in cells {
+            let _ = write!(
+                out,
+                ";text-align:{}\">{}",
+                header_footer_alignment(cell.alignment),
+                cell.markup
+            );
+        }
+        out.push_str("</div>\n");
+    }
+    let _ = writeln!(out, "</{element}>");
+}
+
+fn html_header_footer_cells(
+    worksheet: &Worksheet,
+    items: &[HeaderFooterItem],
+    page_index: usize,
+    total_pages: usize,
+    context: &ExportContext,
+) -> Vec<HeaderFooterCell> {
+    header_footer_cells(items, |piece| match piece {
+        HeaderFooterPiece::Text(text, style) => (html_run(text, style), text.to_string()),
+        HeaderFooterPiece::Field(field, style) => {
+            let value = field_text(worksheet, field, page_index, total_pages, context);
+            (html_run(&value, style), value)
+        }
+        HeaderFooterPiece::Math(statement, style) => {
+            let css = html_style_css(style);
+            let mut html = if css.is_empty() {
+                String::from("<span class=\"inline-math\">")
+            } else {
+                format!(
+                    "<span class=\"inline-math\" style=\"{}\">",
+                    escape_attr(&css)
+                )
+            };
+            html.push_str(&mathml_statement(statement));
+            html.push_str("</span>");
+            let source = statement_linear(statement);
+            (html, source)
+        }
+        HeaderFooterPiece::Image(image) => (image_html(image), String::new()),
+    })
+}
+
 fn render_header_footer_html(
     worksheet: &Worksheet,
     items: &[HeaderFooterItem],
@@ -529,31 +831,67 @@ fn render_header_footer_html(
     context: &ExportContext,
     out: &mut String,
 ) {
-    let mut pieces: Vec<(String, bool, bool)> = Vec::new();
-    for item in items {
-        match item {
-            HeaderFooterItem::Text(text) => {
-                let (starts, ends) = boundary_spaces(text);
-                pieces.push((escape_html(text).into_owned(), starts, ends));
-            }
-            HeaderFooterItem::Math(statement) => {
-                let mut html = String::from("<span class=\"inline-math\">");
-                html.push_str(&mathml_statement(statement));
-                html.push_str("</span>");
-                pieces.push((html, false, false));
-            }
-            HeaderFooterItem::Field(field) => {
-                let text = field_text(worksheet, *field, page_index, total_pages, context);
-                let (starts, ends) = boundary_spaces(&text);
-                pieces.push((escape_html(&text).into_owned(), starts, ends));
-            }
-            HeaderFooterItem::Image(image) => {
-                pieces.push((image_html(image), false, false));
+    let cells = html_header_footer_cells(worksheet, items, page_index, total_pages, context);
+    // Unformatted content stays directly inside the header/footer element.
+    if !items
+        .iter()
+        .any(|item| matches!(item.content, HeaderFooterContent::RichText(_)))
+    {
+        for cell in &cells {
+            out.push_str(&cell.markup);
+        }
+        return;
+    }
+    let available = header_footer_content_width(worksheet, page_index);
+    for row in header_footer_rows(&cells, available) {
+        let shared = row.len() > 1;
+        if shared {
+            let centered = row
+                .iter()
+                .any(|cell| cell.alignment == TextAlignment::Center);
+            out.push_str(if centered {
+                "<div class=\"hf-row hf-row-centered\">"
+            } else {
+                "<div class=\"hf-row\">"
+            });
+        }
+        for cell in row {
+            let alignment = header_footer_alignment(cell.alignment);
+            let zone = if shared {
+                format!(" hf-{alignment}")
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                out,
+                "<div class=\"hf-paragraph{zone}\" style=\"text-align:{alignment}\">{}</div>",
+                cell.markup
+            );
+            if !shared {
+                out.push('\n');
             }
         }
+        if shared {
+            out.push_str("</div>\n");
+        }
     }
-    for (html, _, _) in join_header_footer_pieces(pieces) {
-        out.push_str(&html);
+}
+
+fn header_footer_alignment(token: TextAlignment) -> &'static str {
+    match token {
+        TextAlignment::Left => "left",
+        TextAlignment::Center => "center",
+        TextAlignment::Right => "right",
+        TextAlignment::Justify => "justify",
+    }
+}
+
+fn rtf_alignment(alignment: TextAlignment) -> &'static str {
+    match alignment {
+        TextAlignment::Left => "\\ql ",
+        TextAlignment::Center => "\\qc ",
+        TextAlignment::Right => "\\qr ",
+        TextAlignment::Justify => "\\qj ",
     }
 }
 
@@ -565,61 +903,115 @@ fn render_header_footer_rtf_group(
     page_index: usize,
     total_pages: usize,
     context: &ExportContext,
-    options: &FormatOptions,
     colors: &[(u8, u8, u8)],
     out: &mut String,
 ) {
     if items.is_empty() {
         return;
     }
-    let _ = write!(out, "{{\\{group}\\pard\\plain\\f0\\fs18\\cf1 ");
-    let _ = colors;
-    let mut pieces: Vec<(String, bool, bool)> = Vec::new();
-    for item in items {
-        match item {
-            HeaderFooterItem::Text(text) => {
-                let (starts, ends) = boundary_spaces(text);
-                pieces.push((rtf_escape(text), starts, ends));
+    let run = |text: &str, style: &TextRunStyle| {
+        if style.is_default() {
+            rtf_escape(text)
+        } else {
+            rtf_run(text, style, colors)
+        }
+    };
+    let render = |piece: HeaderFooterPiece<'_>| match piece {
+        HeaderFooterPiece::Text(text, style) => (run(text, style), text.to_string()),
+        HeaderFooterPiece::Field(field, style) => {
+            let value = field_text(worksheet, field, page_index, total_pages, context);
+            let result = run(&value, style);
+            let markup = match field {
+                HeaderFooterField::PageNumber => {
+                    format!("{{\\field{{\\*\\fldinst PAGE}}{{\\fldrslt {result}}}}}")
+                }
+                HeaderFooterField::TotalPages => {
+                    format!("{{\\field{{\\*\\fldinst NUMPAGES}}{{\\fldrslt {result}}}}}")
+                }
+                _ => result,
+            };
+            (markup, value)
+        }
+        HeaderFooterPiece::Math(statement, style) => {
+            let source = statement_linear(statement);
+            (run(&source, style), source)
+        }
+        HeaderFooterPiece::Image(image) => {
+            let label = format!(
+                "[Image {:.0}x{:.0}pt]",
+                image.display_width, image.display_height
+            );
+            (rtf_escape(&label), label)
+        }
+    };
+    let (flowing, placed) = split_placed_items(items);
+    let cells = header_footer_cells(&flowing, render);
+    let available = header_footer_content_width(worksheet, page_index);
+    let _ = write!(out, "{{\\{group} ");
+    // Placed items are frames positioned from the page corner.
+    let [header_band, footer_band] = header_footer_bands(worksheet, page_index);
+    let (top, band) = if group.starts_with("header") {
+        header_band
+    } else {
+        footer_band
+    };
+    let twips = |points: f32| (points * 20.0).round() as i64;
+    for (position, item) in &placed {
+        let at = clamp_to_band(*position, band, item);
+        let _ = write!(
+            out,
+            "\\pard\\plain\\pvpg\\phpg\\posx{}\\posy{}",
+            twips(at.x),
+            twips(top + at.y)
+        );
+        if let Some(size) = item.size {
+            let _ = write!(out, "\\absw{}", twips(size.width));
+        }
+        for cell in header_footer_cells(std::slice::from_ref(item), render) {
+            let _ = write!(
+                out,
+                "\\f0\\fs18\\cf1{}{}",
+                rtf_alignment(cell.alignment),
+                cell.markup
+            );
+        }
+        out.push_str("\\par ");
+    }
+    if cells.is_empty() {
+        // A frame needs a paragraph to anchor to.
+        out.push_str("\\pard\\plain\\par ");
+    }
+    for row in header_footer_rows(&cells, available) {
+        out.push_str("\\pard\\plain\\f0\\fs18\\cf1");
+        if let [cell] = row {
+            out.push_str(rtf_alignment(cell.alignment));
+            out.push_str(&cell.markup);
+        } else {
+            // Side-by-side items use a center and a right tab stop, the usual
+            // word-processor layout for headers and footers.
+            let twips = (available * 20.0).round() as i64;
+            let zone = |alignment| row.iter().find(|cell| cell.alignment == alignment);
+            let center = zone(TextAlignment::Center);
+            let right = zone(TextAlignment::Right);
+            out.push_str("\\ql");
+            if center.is_some() {
+                let _ = write!(out, "\\tqc\\tx{}", twips / 2);
             }
-            HeaderFooterItem::Math(statement) => {
-                pieces.push((
-                    rtf_escape(&statement_linear(statement, None, options)),
-                    false,
-                    false,
-                ));
+            if right.is_some() {
+                let _ = write!(out, "\\tqr\\tx{twips}");
             }
-            HeaderFooterItem::Field(field) => {
-                let value = field_text(worksheet, *field, page_index, total_pages, context);
-                let (starts, ends) = boundary_spaces(&value);
-                let rendered = match field {
-                    HeaderFooterField::PageNumber => format!(
-                        "{{\\field{{\\*\\fldinst PAGE}}{{\\fldrslt {}}}}}",
-                        rtf_escape(&value)
-                    ),
-                    HeaderFooterField::TotalPages => format!(
-                        "{{\\field{{\\*\\fldinst NUMPAGES}}{{\\fldrslt {}}}}}",
-                        rtf_escape(&value)
-                    ),
-                    _ => rtf_escape(&value),
-                };
-                pieces.push((rendered, starts, ends));
+            out.push(' ');
+            if let Some(cell) = zone(TextAlignment::Left) {
+                out.push_str(&cell.markup);
             }
-            HeaderFooterItem::Image(image) => {
-                pieces.push((
-                    rtf_escape(&format!(
-                        "[Image {:.0}x{:.0}pt]",
-                        image.display_width, image.display_height
-                    )),
-                    false,
-                    false,
-                ));
+            for cell in [center, right].into_iter().flatten() {
+                out.push_str("\\tab ");
+                out.push_str(&cell.markup);
             }
         }
+        out.push_str("\\par ");
     }
-    for (piece, _, _) in join_header_footer_pieces(pieces) {
-        out.push_str(&piece);
-    }
-    out.push_str("\\par}\n");
+    out.push_str("}\n");
 }
 
 fn render_region_html(
@@ -679,14 +1071,7 @@ fn render_region_html_at(
                 style_attr
             );
             out.push_str(&mathml_statement(statement));
-            if matches!(statement, Statement::Evaluate(_))
-                && let Some(result) = evaluation.results.get(&region.id)
-            {
-                append_html_result(result, options, out);
-            }
-            if let Some(result) = evaluation.symbolic.get(&region.id) {
-                append_html_symbolic_result(statement, result, out);
-            }
+            append_html_statement_results(statement, region.id, evaluation, options, out);
             out.push_str("</div>\n");
         }
         RegionKind::Text(text) => {
@@ -831,7 +1216,39 @@ fn render_solve_block_html(
 
 /// Without keywords the statement already ends in the arrow.
 fn needs_result_arrow(statement: &Statement) -> bool {
-    matches!(statement, Statement::SymbolicEval { keywords, .. } if !keywords.is_empty())
+    statement
+        .symbolic()
+        .is_some_and(|symbolic| !symbolic.keywords.is_empty())
+}
+
+/// Append the symbolic and then the numeric result of a statement.
+fn append_html_statement_results(
+    statement: &Statement,
+    id: u64,
+    evaluation: &Evaluation,
+    options: &FormatOptions,
+    out: &mut String,
+) {
+    let symbolic = evaluation.symbolic.get(&id);
+    if let Some(result) = symbolic {
+        append_html_symbolic_result(statement, result, out);
+    }
+    // One message is enough when the symbolic evaluation failed.
+    if statement.shows_value()
+        && !matches!(symbolic, Some(Err(_)))
+        && let Some(result) = evaluation.results.get(&id)
+    {
+        append_html_result(statement, result, options, out);
+    }
+}
+
+/// Value text in the unit chained behind a symbolic evaluation, if any.
+fn result_text(statement: &Statement, value: &Value, options: &FormatOptions) -> String {
+    statement
+        .chained_numeric()
+        .and_then(NumericEval::unit_symbol)
+        .and_then(|unit| format_value_in_unit(value, unit, options).ok())
+        .unwrap_or_else(|| format_value(value, options))
 }
 
 /// Typeset a symbolic result behind the arrow of its keyword stack.
@@ -847,9 +1264,9 @@ fn append_html_symbolic_result(
     };
     match result {
         Ok(text) => {
-            let body = match mathcrab_parser::parse_statement(text) {
-                Ok(Statement::Evaluate(expr)) => mathml_expr(&expr),
-                _ => format!("<mtext>{}</mtext>", escape_xml(text)),
+            let body = match symbolic_result_expr(text) {
+                Some(expr) => mathml_expr(&expr),
+                None => format!("<mtext>{}</mtext>", escape_xml(text)),
             };
             let _ = write!(
                 out,
@@ -866,13 +1283,18 @@ fn append_html_symbolic_result(
     }
 }
 
-fn append_html_result(result: &Result<Value, String>, options: &FormatOptions, out: &mut String) {
+fn append_html_result(
+    statement: &Statement,
+    result: &Result<Value, String>,
+    options: &FormatOptions,
+    out: &mut String,
+) {
     match result {
         Ok(value) => {
             let _ = write!(
                 out,
                 "<span class=\"result\"> = {}</span>",
-                escape_html(&format_value(value, options))
+                escape_html(&result_text(statement, value, options))
             );
         }
         Err(error) => {
@@ -939,14 +1361,7 @@ fn render_rich_text_html(
                 InlineNode::EmbeddedMath { id, statement } => {
                     out.push_str("<span class=\"inline-math\">");
                     out.push_str(&mathml_statement(statement));
-                    if matches!(statement, Statement::Evaluate(_))
-                        && let Some(result) = evaluation.results.get(id)
-                    {
-                        append_html_result(result, options, out);
-                    }
-                    if let Some(result) = evaluation.symbolic.get(id) {
-                        append_html_symbolic_result(statement, result, out);
-                    }
+                    append_html_statement_results(statement, *id, evaluation, options, out);
                     out.push_str("</span>");
                 }
             }
@@ -956,6 +1371,19 @@ fn render_rich_text_html(
 }
 
 fn html_run(text: &str, style: &TextRunStyle) -> String {
+    let css = html_style_css(style);
+    if css.is_empty() {
+        escape_html(text).into_owned()
+    } else {
+        format!(
+            "<span style=\"{}\">{}</span>",
+            escape_attr(&css),
+            escape_html(text)
+        )
+    }
+}
+
+fn html_style_css(style: &TextRunStyle) -> String {
     let mut css = String::new();
     if let Some(family) = &style.font_family {
         let _ = write!(css, "font-family:{};", escape_css_value(family));
@@ -990,15 +1418,7 @@ fn html_run(text: &str, style: &TextRunStyle) -> String {
     if let Some(highlight) = &style.highlight {
         let _ = write!(css, "background-color:{};", css_color(highlight));
     }
-    if css.is_empty() {
-        escape_html(text).into_owned()
-    } else {
-        format!(
-            "<span style=\"{}\">{}</span>",
-            escape_attr(&css),
-            escape_html(text)
-        )
-    }
+    css
 }
 
 fn css_color(value: &str) -> String {
@@ -1499,60 +1919,87 @@ fn escape_attr(text: &str) -> Cow<'_, str> {
     escape_xml(text)
 }
 
-fn mathml_statement(statement: &Statement) -> String {
-    let body = match statement {
-        Statement::Define { name, expr } => format!(
-            "<mrow><mi>{}</mi><mo>:=</mo>{}</mrow>",
-            escape_xml(name),
-            mathml_expr(expr)
-        ),
-        Statement::GlobalDefine { name, expr } => format!(
-            "<mrow><mi>{}</mi><mo>≡</mo>{}</mrow>",
-            escape_xml(name),
-            mathml_expr(expr)
-        ),
-        Statement::DefineFunction { name, params, body } => {
+/// Defined name and `:=` or `≡`; empty for an evaluation.
+fn mathml_definition_head(statement: &Statement) -> String {
+    match statement {
+        Statement::Define { name, .. } => format!("<mi>{}</mi><mo>:=</mo>", escape_xml(name)),
+        Statement::GlobalDefine { name, .. } => format!("<mi>{}</mi><mo>≡</mo>", escape_xml(name)),
+        Statement::DefineFunction { name, params, .. } => {
             let params = params
                 .iter()
                 .map(|param| format!("<mi>{}</mi>", escape_xml(param)))
                 .collect::<Vec<_>>()
                 .join("<mo>,</mo>");
             format!(
-                "<mrow><mrow><mi>{}</mi><mo>(</mo>{params}<mo>)</mo></mrow><mo>:=</mo>{}</mrow>",
-                escape_xml(name),
-                mathml_expr(body)
+                "<mrow><mi>{}</mi><mo>(</mo>{params}<mo>)</mo></mrow><mo>:=</mo>",
+                escape_xml(name)
             )
         }
+        _ => String::new(),
+    }
+}
+
+/// Expression, arrow and keyword stack of a symbolic evaluation.
+fn mathml_symbolic(
+    expr: &Expr,
+    keywords: &[SymbolicKeyword],
+    hide_lhs: bool,
+    hide_keywords: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if !hide_lhs {
+        parts.push(mathml_expr(expr));
+    }
+    if !hide_keywords {
+        parts.push("<mo>→</mo>".to_string());
+        for keyword in keywords {
+            let args = if keyword.arguments.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<mrow><mo>(</mo>{}<mo>)</mo></mrow>",
+                    keyword
+                        .arguments
+                        .iter()
+                        .map(mathml_expr)
+                        .collect::<Vec<_>>()
+                        .join("<mo>,</mo>")
+                )
+            };
+            parts.push(format!("<mi>{}</mi>{args}", escape_xml(&keyword.name)));
+        }
+    }
+    parts.concat()
+}
+
+fn mathml_statement(statement: &Statement) -> String {
+    let body = match statement {
+        Statement::Define { expr, .. }
+        | Statement::GlobalDefine { expr, .. }
+        | Statement::DefineFunction { body: expr, .. } => format!(
+            "<mrow>{}{}</mrow>",
+            mathml_definition_head(statement),
+            mathml_expr(expr)
+        ),
         Statement::SymbolicEval {
             expr,
             keywords,
             hide_lhs,
             hide_keywords,
         } => {
-            let mut parts = Vec::new();
-            if !hide_lhs {
-                parts.push(mathml_expr(expr));
-            }
-            if !hide_keywords {
-                parts.push("<mo>→</mo>".to_string());
-                for keyword in keywords {
-                    let args = if keyword.arguments.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "<mrow><mo>(</mo>{}<mo>)</mo></mrow>",
-                            keyword
-                                .arguments
-                                .iter()
-                                .map(mathml_expr)
-                                .collect::<Vec<_>>()
-                                .join("<mo>,</mo>")
-                        )
-                    };
-                    parts.push(format!("<mi>{}</mi>{args}", escape_xml(&keyword.name)));
-                }
-            }
-            format!("<mrow>{}</mrow>", parts.join(""))
+            format!(
+                "<mrow>{}</mrow>",
+                mathml_symbolic(expr, keywords, *hide_lhs, *hide_keywords)
+            )
+        }
+        Statement::SymbolicChain { base, symbolic, .. } => {
+            let tail = mathml_symbolic(
+                base.expr(),
+                &symbolic.keywords,
+                symbolic.hide_lhs,
+                symbolic.hide_keywords,
+            );
+            format!("<mrow>{}{tail}</mrow>", mathml_definition_head(base))
         }
         Statement::Evaluate(expr) => mathml_expr(expr),
     };
@@ -1987,6 +2434,20 @@ fn collect_rtf_colors(worksheet: &Worksheet) -> Vec<(u8, u8, u8)> {
             collect_document(document, &mut colors);
         }
     }
+    for items in [
+        &worksheet.header_footer.header,
+        &worksheet.header_footer.footer,
+        &worksheet.header_footer.first_page_header,
+        &worksheet.header_footer.first_page_footer,
+    ] {
+        for item in items {
+            if let HeaderFooterContent::RichText(rich) = &item.content {
+                for run in &rich.runs {
+                    collect_style(&run.style, &mut colors);
+                }
+            }
+        }
+    }
     colors
 }
 
@@ -2064,26 +2525,7 @@ fn render_region_rtf(
     }
     match &region.kind {
         RegionKind::Math(statement) => {
-            let result = if matches!(statement, Statement::Evaluate(_)) {
-                evaluation.results.get(&region.id)
-            } else {
-                None
-            };
-            let mut text = statement_linear(statement, result, options);
-            match evaluation.symbolic.get(&region.id) {
-                Some(Ok(result)) => {
-                    let arrow = if needs_result_arrow(statement) {
-                        " →"
-                    } else {
-                        ""
-                    };
-                    let _ = write!(text, "{arrow} {result}");
-                }
-                Some(Err(error)) => {
-                    let _ = write!(text, " (error: {error})");
-                }
-                None => {}
-            }
+            let text = statement_with_results(statement, region.id, evaluation, options);
             let _ = writeln!(out, "\\pard\\plain\\f0\\fs22 {}\\par", rtf_escape(&text));
         }
         RegionKind::Text(text) => {
@@ -2361,58 +2803,82 @@ fn rtf_run(text: &str, style: &TextRunStyle, colors: &[(u8, u8, u8)]) -> String 
     }
 }
 
-fn statement_linear(
+/// Linear text of a statement followed by its symbolic and numeric results.
+fn statement_with_results(
     statement: &Statement,
-    result: Option<&Result<Value, String>>,
+    id: u64,
+    evaluation: &Evaluation,
     options: &FormatOptions,
 ) -> String {
-    let mut text = match statement {
-        Statement::Define { name, expr } => format!("{name} := {}", expr_linear(expr)),
-        Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", expr_linear(expr)),
-        Statement::DefineFunction { name, params, body } => {
-            format!("{name}({}) := {}", params.join(", "), expr_linear(body))
+    let mut text = statement_linear(statement);
+    match evaluation.symbolic.get(&id) {
+        Some(Ok(result)) => {
+            let arrow = if needs_result_arrow(statement) {
+                " →"
+            } else {
+                ""
+            };
+            let _ = write!(text, "{arrow} {result}");
         }
-        Statement::SymbolicEval { expr, keywords, .. } => {
-            let mut out = format!("{} →", expr_linear(expr));
-            for (index, keyword) in keywords.iter().enumerate() {
-                if index == 0 {
-                    out.push(' ');
-                } else {
-                    out.push_str(" -> ");
-                }
-                out.push_str(&keyword.name);
-                if !keyword.arguments.is_empty() {
-                    out.push('(');
-                    out.push_str(
-                        &keyword
-                            .arguments
-                            .iter()
-                            .map(expr_linear)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    );
-                    out.push(')');
-                }
-            }
-            out
+        Some(Err(error)) => {
+            let _ = write!(text, " (error: {error})");
+            return text;
         }
-        Statement::Evaluate(expr) => expr_linear(expr),
-    };
-    if let Some(result) = result {
-        match result {
-            Ok(value) => {
-                let _ = write!(text, " = {}", format_value(value, options));
+        None => {}
+    }
+    if statement.shows_value() {
+        match evaluation.results.get(&id) {
+            Some(Ok(value)) => {
+                let _ = write!(text, " = {}", result_text(statement, value, options));
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 let _ = write!(text, " (error: {error})");
             }
+            None => {}
         }
     }
     text
 }
 
+/// `expr → keyword(arguments) -> keyword` in linear text.
+fn symbolic_linear(expr: &Expr, keywords: &[SymbolicKeyword]) -> String {
+    let mut out = format!("{} →", expr_linear(expr));
+    for (index, keyword) in keywords.iter().enumerate() {
+        out.push_str(if index == 0 { " " } else { " -> " });
+        out.push_str(&keyword.name);
+        if !keyword.arguments.is_empty() {
+            let arguments: Vec<String> = keyword.arguments.iter().map(expr_linear).collect();
+            let _ = write!(out, "({})", arguments.join(", "));
+        }
+    }
+    out
+}
+
+fn statement_linear(statement: &Statement) -> String {
+    match statement {
+        Statement::Define { name, expr } => format!("{name} := {}", expr_linear(expr)),
+        Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", expr_linear(expr)),
+        Statement::DefineFunction { name, params, body } => {
+            format!("{name}({}) := {}", params.join(", "), expr_linear(body))
+        }
+        Statement::SymbolicEval { expr, keywords, .. } => symbolic_linear(expr, keywords),
+        Statement::SymbolicChain { base, symbolic, .. } => {
+            let head = match &**base {
+                Statement::Define { name, .. } => format!("{name} := "),
+                Statement::GlobalDefine { name, .. } => format!("{name} ≡ "),
+                Statement::DefineFunction { name, params, .. } => {
+                    format!("{name}({}) := ", params.join(", "))
+                }
+                _ => String::new(),
+            };
+            head + &symbolic_linear(base.expr(), &symbolic.keywords)
+        }
+        Statement::Evaluate(expr) => expr_linear(expr),
+    }
+}
+
 fn mathml_plain_fallback(statement: &Statement) -> String {
-    statement_linear(statement, None, &FormatOptions::default())
+    statement_linear(statement)
 }
 
 fn linear_precedence(expr: &Expr) -> u8 {
@@ -2751,6 +3217,15 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .page { position: relative; box-sizing: border-box; margin: 0 auto 24px; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.18); overflow: hidden; page-break-after: always; }
 .page-header { position: absolute; top: 12pt; left: 24pt; right: 24pt; font-size: 10pt; color: #333; border-bottom: 0.5pt solid #bbb; padding-bottom: 3pt; }
 .page-footer { position: absolute; bottom: 12pt; left: 24pt; right: 24pt; font-size: 10pt; color: #333; border-top: 0.5pt solid #bbb; padding-top: 3pt; }
+.hf-band { position: absolute; left: 0; right: 0; overflow: hidden; font-size: 9pt; line-height: 1.2; }
+.hf-item { position: absolute; white-space: pre; }
+.hf-item img { display: block; }
+.hf-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 4pt; align-items: baseline; }
+.hf-row-centered { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+.hf-row > * { grid-row: 1; }
+.hf-left { grid-column: 1; }
+.hf-center { grid-column: 2; }
+.hf-right { grid-column: -2; }
 .region { position: absolute; box-sizing: border-box; padding: 2pt; }
 .region.contained { position: static; display: block; padding: 2pt 0; }
 .page-break.contained { position: static; margin: 4pt 0; }

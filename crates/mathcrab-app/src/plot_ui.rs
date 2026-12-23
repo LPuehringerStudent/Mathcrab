@@ -415,7 +415,8 @@ fn y_limit_field_width(display: &str, content_width: f32) -> f32 {
 /// Left margin width reserved for non-empty custom Y/r limit expressions.
 ///
 /// Empty `min`/`tick`/`max` placeholders remain compact fields inside the chart
-/// and are only shown while the plot is selected, so they reserve no space.
+/// and are only outlined on hover until edited, so they reserve no space and never
+/// cover the plot grid at rest or when merely selected.
 fn y_limit_reserve_width(region: &PlotRegion, content_width: f32) -> f32 {
     if !region.show_axis_expressions {
         return 0.0;
@@ -583,7 +584,7 @@ fn layout_plot_fields_for_area(
     // Non-empty custom min/tick/max expressions sit outside the chart border
     // in the reserved left band so they never overlap plotted curves. Empty
     // placeholders stay compact fields just inside the axis ends and are only
-    // visible while selected.
+    // drawn as boxes while actively edited.
     let y_limit_left = y_limit_label_left(region);
     for (id, value, placeholder, y) in y_limit_specs {
         let has_value = !value.trim().is_empty();
@@ -927,10 +928,37 @@ pub fn pick_field(data: &PlotRenderData, point: Point) -> Option<PlotFieldId> {
         .map(|field| field.id)
 }
 
-/// Whether an inline field is drawn and interactive for the plot selection
-/// state. Empty axis-limit placeholders stay hidden until the plot is selected.
-pub fn field_is_visible(field: &PlotFieldBox, selected: bool) -> bool {
-    !field.id.is_limit() || selected || !field.value.trim().is_empty()
+/// Whether an inline field is drawn as a filled box at rest.
+/// Empty axis-limit placeholders are not: they show a [`LimitSlotHint`] while
+/// the pointer is over the selected plot, where they are clickable, and become
+/// a box once edited.
+pub fn field_is_visible(field: &PlotFieldBox) -> bool {
+    !field.id.is_limit() || !field.value.trim().is_empty()
+}
+
+/// Unfilled outline marking an empty axis-limit slot of a selected plot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitSlotHint {
+    /// The pointer is over the plot: faint dashed frame only.
+    Frame,
+    /// The pointer is over this slot: clearer frame with its placeholder name.
+    Named,
+}
+
+/// Hint to draw for `field` of a selected plot while the pointer is over the
+/// plot, with `hovered` the field under the pointer. Fields that are already
+/// visible need none.
+pub fn limit_slot_hint(
+    field: &PlotFieldBox,
+    hovered: Option<PlotFieldId>,
+) -> Option<LimitSlotHint> {
+    if field_is_visible(field) {
+        None
+    } else if hovered == Some(field.id) {
+        Some(LimitSlotHint::Named)
+    } else {
+        Some(LimitSlotHint::Frame)
+    }
 }
 
 /// Bind the worksheet's evaluated definitions in reading order, calling
@@ -958,16 +986,12 @@ pub fn walk_plot_scopes(
                     Some(Some(crate::session::ParseState::Empty)) => None,
                     Some(None) | None => Some(statement),
                 };
-                if let Some(
-                    Statement::Define { name, .. }
-                    | Statement::GlobalDefine { name, .. }
-                    | Statement::DefineFunction { name, .. },
-                ) = effective
+                if let Some(name) = effective.and_then(Statement::defined_name)
                     && let Some(Ok(value)) = evaluations
                         .get(&region.id)
                         .and_then(|eval| eval.result.as_ref())
                 {
-                    env.define(name.clone(), value.clone());
+                    env.define(name, value.clone());
                 }
             }
             RegionKind::Control(control) => {
@@ -1062,7 +1086,7 @@ fn source_has_unit_identifier(source: &str) -> bool {
     loop {
         let ch = chars.get(index).copied();
         if let Some(ch) = ch
-            && (ch.is_alphabetic() || ch == '_' || ch == '°' || ch == 'µ' || ch == 'Ω')
+            && (ch.is_alphabetic() || matches!(ch, '_' | '°' | 'µ' | 'Ω' | '\'' | '′'))
         {
             identifier.push(ch);
             index += 1;
@@ -1636,6 +1660,51 @@ mod tests {
             Some("deg")
         );
         assert_eq!(PlotRegion::polar().plot.x_axes[0].max, Some(360.0));
+    }
+
+    #[test]
+    fn empty_axis_limit_placeholders_stay_hidden_except_when_edited() {
+        let region = xy_region_with(&["sin(x)"]);
+        let data = expect_plot(evaluate_plot_region(&region, &env_with(&[]), 360.0, 260.0));
+        for id in [
+            PlotFieldId::XMin,
+            PlotFieldId::XTickStep,
+            PlotFieldId::XMax,
+            PlotFieldId::YMin,
+            PlotFieldId::YTickStep,
+            PlotFieldId::YMax,
+        ] {
+            let field = data
+                .fields
+                .iter()
+                .find(|field| field.id == id)
+                .unwrap_or_else(|| panic!("missing limit field {id:?}"));
+            assert!(
+                !field_is_visible(field),
+                "empty limit placeholder {id:?} must not paint over the plot"
+            );
+            assert_eq!(limit_slot_hint(field, None), Some(LimitSlotHint::Frame));
+            assert_eq!(limit_slot_hint(field, Some(id)), Some(LimitSlotHint::Named));
+        }
+        for non_limit in [PlotFieldId::TraceY(0), PlotFieldId::XExpression] {
+            let field = data
+                .fields
+                .iter()
+                .find(|field| field.id == non_limit)
+                .unwrap_or_else(|| panic!("missing field {non_limit:?}"));
+            assert!(field_is_visible(field), "{non_limit:?} stays visible");
+            assert_eq!(limit_slot_hint(field, Some(non_limit)), None);
+        }
+
+        let mut valued = region;
+        valued.axis_expressions.x_max = Some("2*pi".into());
+        let data = expect_plot(evaluate_plot_region(&valued, &env_with(&[]), 360.0, 260.0));
+        let x_max = data
+            .fields
+            .iter()
+            .find(|field| field.id == PlotFieldId::XMax)
+            .unwrap();
+        assert!(field_is_visible(x_max), "filled limit value stays visible");
     }
 
     #[test]

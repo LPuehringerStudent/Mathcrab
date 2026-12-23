@@ -35,6 +35,7 @@ pub mod find_replace;
 pub mod formatting;
 pub mod functions_browser;
 pub mod greek;
+pub mod header_footer_editor;
 pub mod history;
 pub mod icons;
 pub mod include_sheets;

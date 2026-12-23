@@ -37,6 +37,9 @@ fn build_harness(app: MathcrabApp) -> Harness<'static, MathcrabApp> {
 fn edit_region(harness: &mut Harness<'static, MathcrabApp>, label: &str, source: &str) {
     harness.get_by_label_contains(label).click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);

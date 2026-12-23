@@ -521,6 +521,179 @@ impl ViewportModel {
     }
 }
 
+/// Distance the move band reaches outside a region box, in screen pixels.
+///
+/// Mathcad Prime surrounds its regions with a 10 px dragger margin
+/// (`RegionBorderConstants.DraggerMarginWidth`).
+pub const MOVE_BAND_OUTSIDE_PX: f32 = 10.0;
+
+/// Distance the move band reaches inside a region box, in screen pixels.
+pub const MOVE_BAND_INSIDE_PX: f32 = 4.0;
+
+/// Gap between a region box and its painted selection outline, in screen pixels.
+pub const REGION_OUTLINE_OFFSET_PX: f32 = 3.5;
+
+/// Side length of the painted resize handle, in screen pixels.
+pub const RESIZE_HANDLE_PX: f32 = 8.0;
+
+/// Distance the resize target reaches beyond the bottom-right corner, in
+/// screen pixels.
+const RESIZE_REACH_PX: f32 = 12.0;
+
+/// Interaction state of a region, which decides the chrome it offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegionChromeState {
+    /// Neither selected nor being edited; offers a move band on hover.
+    Idle,
+    /// Selected; offers a move band and a resize handle.
+    Selected,
+    /// Being edited; offers a move band and a resize handle.
+    Editing,
+}
+
+impl RegionChromeState {
+    /// Whether the region is selected or being edited.
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
+/// Part of a region under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegionChromeHit {
+    /// Bottom-right resize handle.
+    Resize,
+    /// Band around the region box that moves it.
+    Move,
+    /// Region content.
+    Content,
+    /// Outside the region and its chrome.
+    None,
+}
+
+/// Region offered to [`region_chrome_target`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegionChromeCandidate {
+    /// Region id.
+    pub id: u64,
+    /// Painted region box in stacked worksheet points.
+    pub rect: Rect,
+    /// Interaction state.
+    pub state: RegionChromeState,
+    /// Whether the pointer can move the region.
+    pub movable: bool,
+    /// Whether the region is a container (area, solve block) that lies behind
+    /// the regions inside it.
+    pub container: bool,
+}
+
+/// Part of a single region at a worksheet-space `point`.
+///
+/// `rect` is the painted region box in worksheet points. The chrome is sized in
+/// screen pixels, so it stays equally easy to grab at every `zoom`. On tiny
+/// boxes the inner part of the band shrinks to a quarter of the box so their
+/// content stays clickable.
+pub fn region_chrome_hit(
+    rect: Rect,
+    point: Point,
+    zoom: f32,
+    state: RegionChromeState,
+) -> RegionChromeHit {
+    let zoom = clamp_zoom(zoom);
+    if state.is_active() {
+        let dx = (point.x - rect.right()) * zoom;
+        let dy = (point.y - rect.bottom()) * zoom;
+        if (0.0..=RESIZE_REACH_PX).contains(&dx) && (0.0..=RESIZE_REACH_PX).contains(&dy) {
+            return RegionChromeHit::Resize;
+        }
+    }
+    if rect.contains(point) {
+        let inside_x = (MOVE_BAND_INSIDE_PX / zoom).min(rect.width * 0.25);
+        let inside_y = (MOVE_BAND_INSIDE_PX / zoom).min(rect.height * 0.25);
+        let in_content = point.x >= rect.x + inside_x
+            && point.x <= rect.right() - inside_x
+            && point.y >= rect.y + inside_y
+            && point.y <= rect.bottom() - inside_y;
+        return if in_content {
+            RegionChromeHit::Content
+        } else {
+            RegionChromeHit::Move
+        };
+    }
+    if distance_to_rect(rect, point) * zoom <= MOVE_BAND_OUTSIDE_PX {
+        RegionChromeHit::Move
+    } else {
+        RegionChromeHit::None
+    }
+}
+
+/// Resolve the region part under `point` among overlapping `candidates`,
+/// ordered topmost first.
+///
+/// Priority: the resize handle of an active region, the part of its move band
+/// inside its own box, the content of any region, the rest of an active
+/// region's move band, the band of any other region, container content. A
+/// neighbor's content therefore always beats a band that overlaps it.
+pub fn region_chrome_target(
+    candidates: &[RegionChromeCandidate],
+    point: Point,
+    zoom: f32,
+) -> Option<(u64, RegionChromeHit)> {
+    let hit = |candidate: &RegionChromeCandidate| {
+        let hit = region_chrome_hit(candidate.rect, point, zoom, candidate.state);
+        match hit {
+            RegionChromeHit::Move if !candidate.movable => {
+                if candidate.rect.contains(point) {
+                    RegionChromeHit::Content
+                } else {
+                    RegionChromeHit::None
+                }
+            }
+            hit => hit,
+        }
+    };
+    let active = || candidates.iter().filter(|c| c.state.is_active());
+    if let Some(found) = active().find(|c| hit(c) == RegionChromeHit::Resize) {
+        return Some((found.id, RegionChromeHit::Resize));
+    }
+    if let Some(found) =
+        active().find(|c| c.rect.contains(point) && hit(c) == RegionChromeHit::Move)
+    {
+        return Some((found.id, RegionChromeHit::Move));
+    }
+    let topmost = candidates
+        .iter()
+        .find(|c| !c.container && c.rect.contains(point));
+    if let Some(found) = topmost
+        && hit(found) == RegionChromeHit::Content
+    {
+        return Some((found.id, RegionChromeHit::Content));
+    }
+    if let Some(found) = active().find(|c| hit(c) == RegionChromeHit::Move) {
+        return Some((found.id, RegionChromeHit::Move));
+    }
+    if let Some(found) = topmost {
+        return Some((found.id, RegionChromeHit::Move));
+    }
+    let nearest = candidates
+        .iter()
+        .filter(|c| hit(c) == RegionChromeHit::Move)
+        .min_by(|a, b| distance_to_rect(a.rect, point).total_cmp(&distance_to_rect(b.rect, point)));
+    if let Some(found) = nearest {
+        return Some((found.id, RegionChromeHit::Move));
+    }
+    candidates
+        .iter()
+        .find(|c| hit(c) == RegionChromeHit::Content)
+        .map(|c| (c.id, RegionChromeHit::Content))
+}
+
+fn distance_to_rect(rect: Rect, point: Point) -> f32 {
+    let dx = (rect.x - point.x).max(point.x - rect.right()).max(0.0);
+    let dy = (rect.y - point.y).max(point.y - rect.bottom()).max(0.0);
+    dx.hypot(dy)
+}
+
 fn clamp_zoom(zoom: f32) -> f32 {
     if zoom.is_finite() {
         zoom.clamp(MIN_ZOOM, MAX_ZOOM)
@@ -554,6 +727,125 @@ mod tests {
             RegionKind::Text("right".into()),
         );
         ws
+    }
+
+    fn at(x: f32, y: f32) -> Point {
+        Point { x, y }
+    }
+
+    fn candidate(id: u64, rect: Rect, state: RegionChromeState) -> RegionChromeCandidate {
+        RegionChromeCandidate {
+            id,
+            rect,
+            state,
+            movable: true,
+            container: false,
+        }
+    }
+
+    /// Box of a math region holding just `x`: 31x28 px at the default zoom.
+    fn tiny_rect() -> Rect {
+        Rect::new(100.0, 100.0, 24.0, 21.5)
+    }
+
+    #[test]
+    fn move_band_keeps_its_screen_size_at_every_zoom() {
+        let rect = tiny_rect();
+        let middle = rect.y + rect.height * 0.5;
+        for zoom in [0.5_f32, 1.0, 1.3, 3.0] {
+            for state in [
+                RegionChromeState::Idle,
+                RegionChromeState::Selected,
+                RegionChromeState::Editing,
+            ] {
+                let hit =
+                    |px: f32| region_chrome_hit(rect, at(rect.x + px / zoom, middle), zoom, state);
+                assert_eq!(hit(-11.0), RegionChromeHit::None, "{zoom} {state:?}");
+                assert_eq!(hit(-9.5), RegionChromeHit::Move, "{zoom} {state:?}");
+                assert_eq!(hit(-6.0), RegionChromeHit::Move, "{zoom} {state:?}");
+                assert_eq!(hit(2.0), RegionChromeHit::Move, "{zoom} {state:?}");
+                let center = at(rect.x + rect.width * 0.5, middle);
+                assert_eq!(
+                    region_chrome_hit(rect, center, zoom, state),
+                    RegionChromeHit::Content,
+                    "{zoom} {state:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resize_target_stays_outside_the_box_and_needs_an_active_region() {
+        let rect = tiny_rect();
+        for zoom in [0.5_f32, 1.0, 1.3, 3.0] {
+            let corner = |px: f32| at(rect.right() + px / zoom, rect.bottom() + px / zoom);
+            for state in [RegionChromeState::Selected, RegionChromeState::Editing] {
+                assert_eq!(
+                    region_chrome_hit(rect, corner(REGION_OUTLINE_OFFSET_PX), zoom, state),
+                    RegionChromeHit::Resize
+                );
+                assert_ne!(
+                    region_chrome_hit(rect, corner(-1.0), zoom, state),
+                    RegionChromeHit::Resize,
+                    "the handle never covers the inside of the box"
+                );
+            }
+            assert_eq!(
+                region_chrome_hit(rect, corner(4.0), zoom, RegionChromeState::Idle),
+                RegionChromeHit::Move
+            );
+        }
+    }
+
+    #[test]
+    fn neighbor_content_beats_an_overlapping_band() {
+        let selected = candidate(1, tiny_rect(), RegionChromeState::Selected);
+        let below = candidate(
+            2,
+            Rect::new(100.0, selected.rect.bottom(), 80.0, 21.5),
+            RegionChromeState::Idle,
+        );
+        let candidates = [below, selected];
+        let target = |x: f32, y: f32| region_chrome_target(&candidates, at(x, y), 1.0);
+        let top = below.rect.y;
+        // 6 px below the selected box, but inside the neighbor's content.
+        assert_eq!(
+            target(110.0, top + 6.0),
+            Some((2, RegionChromeHit::Content))
+        );
+        // The neighbor's own band is weaker than the selected region's.
+        assert_eq!(target(110.0, top + 2.0), Some((1, RegionChromeHit::Move)));
+        // The inner band of the selected region is its own.
+        assert_eq!(target(110.0, top - 2.0), Some((1, RegionChromeHit::Move)));
+        // Beyond the selected band the neighbor's band applies.
+        assert_eq!(target(170.0, top - 5.0), Some((2, RegionChromeHit::Move)));
+        assert_eq!(target(400.0, 400.0), None);
+    }
+
+    #[test]
+    fn containers_yield_to_their_children_and_fixed_regions_have_no_band() {
+        let child = candidate(1, tiny_rect(), RegionChromeState::Idle);
+        let area = RegionChromeCandidate {
+            id: 2,
+            rect: Rect::new(60.0, 60.0, 300.0, 200.0),
+            state: RegionChromeState::Selected,
+            movable: false,
+            container: true,
+        };
+        let candidates = [child, area];
+        assert_eq!(
+            region_chrome_target(&candidates, at(94.0, 110.0), 1.0),
+            Some((1, RegionChromeHit::Move))
+        );
+        assert_eq!(
+            region_chrome_target(&candidates, at(200.0, 200.0), 1.0),
+            Some((2, RegionChromeHit::Content))
+        );
+        assert_eq!(
+            region_chrome_target(&candidates, at(55.0, 110.0), 1.0),
+            None,
+            "a region that cannot be dragged offers no move band"
+        );
     }
 
     #[test]

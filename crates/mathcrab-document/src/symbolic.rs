@@ -5,16 +5,17 @@
 //! inside an expression are carried out exactly, calls of worksheet functions
 //! are expanded, and the keyword stack is then applied from left to right.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mathcrab_core::{
     BinOp, CompareOp, Expr, LimitDirection as CoreDirection, Statement, SymbolicKeyword,
-    is_valid_identifier,
+    is_valid_identifier, prime_derivative_bases,
 };
 use mathcrab_symbolic::{
-    CommandResult, Domain, Equation, ExactRational, LimitDirection, LimitResult, NoCancel,
-    RewriteTarget, SolveModifier, SolveResult, SolveSystemResult, Symbol, SymbolicContext,
-    SymbolicError, SymbolicExpr, parse_command, parse_symbolic, render_canonical,
+    BuiltinFunction, CommandResult, Domain, Equation, ExactRational, LimitDirection, LimitResult,
+    NoCancel, RewriteTarget, SolveModifier, SolveResult, SolveSystemResult, Symbol,
+    SymbolicContext, SymbolicError, SymbolicExpr, parse_command, parse_symbolic, render_canonical,
 };
 
 pub mod display;
@@ -33,7 +34,8 @@ const UNDEFINED: &str = "undefined";
 /// Worksheet definitions visible to a symbolic evaluation.
 ///
 /// Scalar definitions (`a := 2`, `b := a + 1`) are used by `explicit`; user
-/// functions (`f(x) := x^2`) are expanded wherever they are called.
+/// functions (`f(x) := x^2`) and names defined by a symbolic evaluation
+/// (`a := (x + 1)^2 → expand`) are expanded wherever they are used.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SymbolicSeeds {
     /// Symbolic scalar definitions keyed by name in reading order.
@@ -41,14 +43,98 @@ pub struct SymbolicSeeds {
     /// User-defined worksheet functions keyed by name with parameter names and
     /// the definition body.
     pub functions: BTreeMap<String, (Vec<String>, Expr)>,
+    /// Scalars defined by a symbolic evaluation. They stand for their
+    /// expression without `explicit`.
+    pub expanded: BTreeSet<String>,
+}
+
+/// A statement whose symbolic evaluation has been carried out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedStatement {
+    /// The statement to execute numerically, without a symbolic evaluation:
+    /// `a := x^2 + 2·x + 1` for `a := (x + 1)^2 → expand`. It keeps the entered
+    /// expression when the symbolic evaluation failed.
+    pub statement: Statement,
+    /// The symbolic value shown behind the arrow, if there is an arrow.
+    pub symbolic: Option<Result<SymbolicValue, String>>,
+}
+
+impl ResolvedStatement {
+    /// Worksheet text of the symbolic value.
+    pub fn symbolic_text(&self) -> Option<Result<String, String>> {
+        let value = self.symbolic.as_ref()?;
+        Some(
+            value
+                .as_ref()
+                .map(SymbolicValue::worksheet_text)
+                .map_err(String::clone),
+        )
+    }
 }
 
 impl SymbolicSeeds {
+    /// Carry out the symbolic evaluation of `statement`, if it has one.
+    pub fn resolve(&self, statement: &Statement) -> ResolvedStatement {
+        let Some(parts) = statement.symbolic() else {
+            return ResolvedStatement {
+                statement: statement.clone(),
+                symbolic: None,
+            };
+        };
+        let seeds = self.visible_in(statement.base());
+        let value = evaluate_symbolic(parts.expr, parts.keywords, &seeds);
+        let result = match (statement, &value) {
+            (Statement::SymbolicChain { .. }, Ok(value)) => {
+                symbolic_result_expr(&value.worksheet_text())
+            }
+            _ => None,
+        };
+        ResolvedStatement {
+            statement: match result {
+                Some(result) => statement.base_with_expr(result),
+                None => statement.base().clone(),
+            },
+            symbolic: Some(value),
+        }
+    }
+
+    /// Definitions visible inside `statement`: the name and the parameters of
+    /// a function hide outer definitions in its body.
+    fn visible_in(&self, statement: &Statement) -> Cow<'_, Self> {
+        let Statement::DefineFunction { name, params, .. } = statement else {
+            return Cow::Borrowed(self);
+        };
+        let mut seeds = self.clone();
+        for hidden in params.iter().chain([name]) {
+            seeds.remove(hidden);
+        }
+        Cow::Owned(seeds)
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.scalars.remove(&Symbol::new(name));
+        self.functions.remove(name);
+        self.expanded.remove(name);
+    }
+
+    /// Record the definition made by `statement`, resolved before by
+    /// [`resolve`](Self::resolve).
+    pub fn define_resolved(&mut self, statement: &Statement, resolved: &ResolvedStatement) {
+        self.define(&resolved.statement);
+        if let Statement::SymbolicChain { base, .. } = statement
+            && let Statement::Define { name, .. } | Statement::GlobalDefine { name, .. } = &**base
+            && matches!(resolved.symbolic, Some(Ok(_)))
+        {
+            self.expanded.insert(name.clone());
+        }
+    }
+
     /// Record a definition for the symbolic evaluations after it. Statements
     /// that define nothing are ignored.
     pub fn define(&mut self, statement: &Statement) {
         match statement {
             Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
+                self.expanded.remove(name);
                 let symbol = Symbol::new(name);
                 self.functions.remove(name);
                 let definition = expr_to_symbolic_text(expr)
@@ -64,12 +150,26 @@ impl SymbolicSeeds {
                 }
             }
             Statement::DefineFunction { name, params, body } => {
-                self.scalars.remove(&Symbol::new(name));
+                self.remove(name);
                 self.functions
                     .insert(name.clone(), (params.clone(), body.clone()));
             }
+            Statement::SymbolicChain { .. } => {
+                let resolved = self.resolve(statement);
+                self.define_resolved(statement, &resolved);
+            }
             Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
         }
+    }
+}
+
+/// Parse the worksheet text of a symbolic result back into an expression.
+///
+/// `None` when the text is a message rather than mathematics.
+pub fn symbolic_result_expr(text: &str) -> Option<Expr> {
+    match mathcrab_parser::parse_statement(text) {
+        Ok(Statement::Evaluate(expr)) => Some(expr),
+        _ => None,
     }
 }
 
@@ -264,6 +364,18 @@ pub fn evaluate_symbolic(
         assume(&mut context, step)?;
     }
     let mut lowering = Lowering::new(&context, seeds);
+    // `solve, x` is about `x` itself, whatever it is defined as.
+    for argument in steps.iter().flat_map(|step| &step.arguments) {
+        match argument {
+            Expr::Ident(name) => lowering.bound.push(name.clone()),
+            Expr::Compare { lhs, .. } => {
+                if let Expr::Ident(name) = &**lhs {
+                    lowering.bound.push(name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
     let mut current = lowering.value(expr)?;
     let evaluated_operator = lowering.evaluated_operator;
     let raw = steps.iter().any(|step| step.has("raw"));
@@ -714,6 +826,9 @@ struct Lowering<'a> {
     seeds: &'a SymbolicSeeds,
     /// Functions being expanded; a recursive call stays unevaluated.
     expanding: Vec<String>,
+    /// Names that stand for themselves here: operator variables and function
+    /// parameters.
+    bound: Vec<String>,
     placeholders: usize,
     evaluated_operator: bool,
 }
@@ -724,6 +839,7 @@ impl<'a> Lowering<'a> {
             context,
             seeds,
             expanding: Vec::new(),
+            bound: Vec::new(),
             placeholders: 0,
             evaluated_operator: false,
         }
@@ -770,6 +886,14 @@ impl<'a> Lowering<'a> {
         let source = expr_to_symbolic_text(skeleton.as_ref().unwrap_or(expr))?;
         let parsed = parse_symbolic(&source).map_err(text)?;
         self.substitute(&parsed, &operands)
+    }
+
+    /// [`expression`](Self::expression) where `var` stands for itself.
+    fn expression_over(&mut self, var: &str, expr: &Expr) -> Result<SymbolicExpr, String> {
+        self.bound.push(var.to_string());
+        let value = self.expression(expr);
+        self.bound.pop();
+        value
     }
 
     fn substitute(
@@ -848,7 +972,7 @@ impl<'a> Lowering<'a> {
                     Some(order) => self.derivative_order(order)?,
                     None => 1,
                 };
-                let body = self.expression(body)?;
+                let body = self.expression_over(var, body)?;
                 self.context
                     .differentiate(&body, &Symbol::new(var), order, &NoCancel)
                     .map_err(text)?
@@ -860,7 +984,7 @@ impl<'a> Lowering<'a> {
                 body,
                 ..
             } => {
-                let body = self.expression(body)?;
+                let body = self.expression_over(var, body)?;
                 let lower = self.expression(lower)?;
                 let upper = self.expression(upper)?;
                 self.context
@@ -879,7 +1003,7 @@ impl<'a> Lowering<'a> {
                 direction,
                 body,
             } => {
-                let body = self.expression(body)?;
+                let body = self.expression_over(var, body)?;
                 let target = self.expression(target)?;
                 let direction = match direction {
                     CoreDirection::TwoSided => LimitDirection::Both,
@@ -896,12 +1020,25 @@ impl<'a> Lowering<'a> {
                 let [body, Expr::Ident(var)] = args.as_slice() else {
                     return Ok(None);
                 };
-                let body = self.expression(body)?;
+                let body = self.expression_over(var, body)?;
                 self.context
                     .integrate(&body, &Symbol::new(var), None, None, &NoCancel)
                     .map_err(text)?
             }
-            Expr::Call { name, args } => return self.expand_function(name, args),
+            Expr::Call { name, args } => {
+                if let Some(value) = self.expand_function(name, args)? {
+                    return Ok(Some(value));
+                }
+                match self.prime_derivative(name, args)? {
+                    Some(value) => value,
+                    None => return Ok(None),
+                }
+            }
+            Expr::Ident(name)
+                if self.seeds.expanded.contains(name) && !self.bound.contains(name) =>
+            {
+                return Ok(self.seeds.scalars.get(&Symbol::new(name)).cloned());
+            }
             _ => return Ok(None),
         };
         self.evaluated_operator = true;
@@ -916,6 +1053,42 @@ impl<'a> Lowering<'a> {
                 .ok_or_else(|| "the derivative order must be a nonnegative integer".to_string()),
             _ => Err("the derivative order must be a nonnegative integer".into()),
         }
+    }
+
+    /// Value of `f′(argument)` for a function `f` and an undefined `f′`.
+    fn prime_derivative(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<SymbolicExpr>, String> {
+        let functions = &self.seeds.functions;
+        if functions.contains_key(name) {
+            return Ok(None);
+        }
+        let Some((base, order)) = prime_derivative_bases(name).find(|(base, _)| {
+            functions.contains_key(*base) || BuiltinFunction::from_name(base).is_some()
+        }) else {
+            return Ok(None);
+        };
+        let arity = functions.get(base).map_or(1, |(params, _)| params.len());
+        let ([argument], 1) = (args, arity) else {
+            return Err(format!("{name} needs a function of one argument"));
+        };
+        let slot = self.placeholder();
+        let body = self.expression(&Expr::Call {
+            name: base.to_string(),
+            args: vec![Expr::Ident(slot.clone())],
+        })?;
+        let derivative = self
+            .context
+            .differentiate(&body, &Symbol::new(&slot), order, &NoCancel)
+            .map_err(text)?;
+        let argument = self.expression(argument)?;
+        self.substitute(
+            &derivative,
+            &[(SymbolicExpr::symbol(slot.as_str()), argument)],
+        )
+        .map(Some)
     }
 
     fn expand_function(
@@ -949,7 +1122,11 @@ impl<'a> Lowering<'a> {
     ) -> Result<SymbolicExpr, String> {
         // Evaluating the body first gives `g(2)` its meaning for
         // `g(x) := d/dx sin(x)`, and leaves no bound variable to capture.
-        match self.expression(body) {
+        let outer = self.bound.len();
+        self.bound.extend_from_slice(params);
+        let value = self.expression(body);
+        self.bound.truncate(outer);
+        match value {
             Ok(value) => {
                 let mut inward = Vec::with_capacity(params.len());
                 let mut outward = Vec::with_capacity(params.len());
@@ -1168,7 +1345,7 @@ fn worksheet_glyphs(text: &str) -> String {
         out.push_str(&rest[..start]);
         let word = &rest[start..];
         let end = word
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'' | '′')))
             .unwrap_or(word.len());
         out.push_str(match &word[..end] {
             "pi" => "π",

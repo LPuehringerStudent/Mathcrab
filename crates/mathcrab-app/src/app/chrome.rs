@@ -522,9 +522,9 @@ pub(super) fn segmented(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
 }
 
 /// Text baseline-aligned with neighbouring tools.
-pub(super) fn tool_label(ui: &mut Ui, text: impl Into<String>) {
+pub(super) fn tool_label(ui: &mut Ui, text: impl Into<String>) -> Response {
     let color = palette(ui).chrome_ink;
-    static_text(ui, text.into(), TOOL_FONT_SIZE, color);
+    static_text(ui, text.into(), TOOL_FONT_SIZE, color)
 }
 
 /// Muted hint text inside a Ribbon row.
@@ -533,7 +533,7 @@ pub(super) fn tool_note(ui: &mut Ui, text: impl Into<String>) {
     static_text(ui, text.into(), 11.0, color);
 }
 
-fn static_text(ui: &mut Ui, text: String, size: f32, color: Color32) {
+fn static_text(ui: &mut Ui, text: String, size: f32, color: Color32) -> Response {
     let galley = ui
         .painter()
         .layout_no_wrap(text.clone(), ui_font(size), color);
@@ -542,6 +542,7 @@ fn static_text(ui: &mut Ui, text: String, size: f32, color: Color32) {
     response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, true, &text));
     let pos = Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, color);
+    response
 }
 
 /// Short vertical hairline between command-bar sections.
