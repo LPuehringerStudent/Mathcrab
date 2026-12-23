@@ -2529,7 +2529,9 @@ impl BandTextPainter<'_> {
         }
         for segment in layout.lines.iter().flat_map(|line| &line.segments) {
             match &segment.kind {
-                RichTextSegmentKind::Text { text, style, .. } => {
+                RichTextSegmentKind::Text {
+                    text, style, url, ..
+                } => {
                     if text.is_empty() {
                         continue;
                     }
@@ -2554,7 +2556,11 @@ impl BandTextPainter<'_> {
                         .color
                         .as_deref()
                         .and_then(color32_from_html)
-                        .unwrap_or(self.palette.ink);
+                        .unwrap_or(if url.is_some() {
+                            color32(self.palette.document.link)
+                        } else {
+                            self.palette.ink
+                        });
                     let font = RunFont {
                         family: style.font_family.as_deref(),
                         size_pt: size,
@@ -2578,7 +2584,7 @@ impl BandTextPainter<'_> {
                             Stroke::new((size * 0.06 * zoom).max(1.0), color),
                         );
                     };
-                    if style.underline {
+                    if style.underline || url.is_some() {
                         line(0.13);
                     }
                     if style.strikethrough {

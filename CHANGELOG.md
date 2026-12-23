@@ -82,6 +82,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- PDF exports use the same colours as the worksheet on screen. Solve blocks keep
+  their orange tint and get a red border when they fail, and areas, input tables,
+  includes, controls, images and error messages no longer turn grey or black.
+  Exports always use the light colours, also when the app is in dark mode (#191).
+- Links in headers and footers are blue and underlined on the canvas, as in the
+  PDF (#191).
 - `2(x+1)` and `(a+b)(c+d)` multiply instead of pulling the first factor into
   the new group.
 - Operators typed inside a name or number split it at the caret: `+` in `ab|cd`

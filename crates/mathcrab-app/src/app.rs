@@ -106,6 +106,7 @@ use mathcrab_render::{
 use crate::branding::{self, APP_ICON_PNG};
 use crate::calculation::{UnitSystemSetting, clamp_tolerance_ui, settings_summary};
 use crate::controls::{self, DataImportKind};
+use crate::document_colors::{DocColor, DocumentColors};
 use crate::document_history::{
     DocumentHistory, DocumentSnapshot, HistoryEntry, StructuralTransaction,
 };
@@ -194,6 +195,8 @@ use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 
 mod canvas;
 mod chrome;
+#[cfg(test)]
+mod document_color_tests;
 mod header_footer;
 mod header_footer_images;
 mod ribbon;
@@ -12912,7 +12915,7 @@ impl MathcrabApp {
                         painter.rect_filled(screen, 0.0, palette.editor_selection);
                     }
                 }
-                let link_color = Color32::from_rgb(0x05, 0x63, 0xC1);
+                let link_color = color32(palette.document.link);
                 let defined_names = self.defined_names_up_to(region.id);
                 let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
                 for line in &layout.lines {
@@ -13916,11 +13919,13 @@ fn paint_document_region(
 ) {
     let screen = doc_rect_to_screen(view, doc_rect, canvas_min);
     let zoom = view.zoom();
-    let ink = if disabled {
-        palette.disabled_ink
-    } else {
-        palette.ink
-    };
+    let colors = palette.document.block(&region.kind, disabled);
+    let fill = color32(colors.fill);
+    let header_fill = color32(colors.header_fill);
+    let border = color32(colors.border);
+    let separator = color32(colors.separator);
+    let text_color = color32(colors.text);
+    let detail_color = color32(colors.detail_text);
     match &region.kind {
         DocumentRegionKind::Area {
             collapsed,
@@ -13933,14 +13938,9 @@ fn paint_document_region(
             let header_height = (AREA_HEADER_HEIGHT_PT * zoom).min(screen.height());
             let header_rect =
                 egui::Rect::from_min_size(screen.min, Vec2::new(screen.width(), header_height));
-            painter.rect_filled(header_rect, 2.0, palette.area_band);
+            painter.rect_filled(header_rect, 2.0, header_fill);
             if *show_border {
-                painter.rect_stroke(
-                    screen,
-                    2.0,
-                    Stroke::new(1.0, palette.area_border),
-                    StrokeKind::Inside,
-                );
+                painter.rect_stroke(screen, 2.0, Stroke::new(1.0, border), StrokeKind::Inside);
             }
             let toggle_size = (12.0 * zoom).max(8.0);
             let toggle = egui::Rect::from_min_size(
@@ -13950,20 +13950,15 @@ fn paint_document_region(
                 ),
                 Vec2::splat(toggle_size),
             );
-            painter.rect_filled(toggle, 1.0, palette.page);
-            painter.rect_stroke(
-                toggle,
-                1.0,
-                Stroke::new(1.0, palette.area_border),
-                StrokeKind::Inside,
-            );
+            painter.rect_filled(toggle, 1.0, fill);
+            painter.rect_stroke(toggle, 1.0, Stroke::new(1.0, border), StrokeKind::Inside);
             let cy = toggle.center().y;
             painter.line_segment(
                 [
                     Pos2::new(toggle.min.x + toggle_size * 0.22, cy),
                     Pos2::new(toggle.max.x - toggle_size * 0.22, cy),
                 ],
-                Stroke::new(1.3, palette.area_border),
+                Stroke::new(1.3, separator),
             );
             if *collapsed {
                 let cx = toggle.center().x;
@@ -13972,7 +13967,7 @@ fn paint_document_region(
                         Pos2::new(cx, toggle.min.y + toggle_size * 0.22),
                         Pos2::new(cx, toggle.max.y - toggle_size * 0.22),
                     ],
-                    Stroke::new(1.3, palette.area_border),
+                    Stroke::new(1.3, separator),
                 );
             }
             let mut title = format!(
@@ -13992,7 +13987,7 @@ fn paint_document_region(
                 egui::Align2::LEFT_CENTER,
                 title,
                 FontId::proportional((9.0 * zoom).max(7.0)),
-                palette.area_border,
+                text_color,
             );
         }
         DocumentRegionKind::Image { .. } => {
@@ -14008,36 +14003,25 @@ fn paint_document_region(
                     },
                 );
             } else {
-                painter.rect_filled(screen, 2.0, palette.area_band);
-                painter.rect_stroke(
-                    screen,
-                    2.0,
-                    Stroke::new(1.0, palette.area_border),
-                    StrokeKind::Inside,
-                );
+                painter.rect_filled(screen, 2.0, fill);
                 painter.text(
                     screen.center(),
                     egui::Align2::CENTER_CENTER,
                     "Image unavailable",
                     FontId::proportional((9.0 * zoom).max(7.0)),
-                    palette.disabled_ink,
+                    text_color,
                 );
             }
-            painter.rect_stroke(
-                screen,
-                2.0,
-                Stroke::new(0.8, palette.table_grid),
-                StrokeKind::Inside,
-            );
+            painter.rect_stroke(screen, 2.0, Stroke::new(0.8, border), StrokeKind::Inside);
         }
         DocumentRegionKind::Table { table } => {
             let columns = table.columns.len().max(1);
             let total_rows = 2 + table.rows.len();
             let row_height = screen.height() / total_rows.max(1) as f32;
-            painter.rect_filled(screen, 1.0, palette.page);
+            painter.rect_filled(screen, 1.0, fill);
             let header_rect =
                 egui::Rect::from_min_size(screen.min, Vec2::new(screen.width(), row_height * 2.0));
-            painter.rect_filled(header_rect, 1.0, palette.table_header);
+            painter.rect_filled(header_rect, 1.0, header_fill);
             let col_width = screen.width() / columns as f32;
             let font = FontId::proportional((8.5 * zoom).max(6.5));
             for (col, column) in table.columns.iter().enumerate() {
@@ -14047,23 +14031,23 @@ fn paint_document_region(
                     egui::Align2::LEFT_CENTER,
                     &column.name,
                     font.clone(),
-                    ink,
+                    text_color,
                 );
                 painter.text(
                     Pos2::new(x, screen.min.y + row_height * 1.5),
                     egui::Align2::LEFT_CENTER,
                     column.unit.as_deref().unwrap_or(""),
                     FontId::proportional((8.0 * zoom).max(6.0)),
-                    palette.result,
+                    detail_color,
                 );
             }
             for row in 1..total_rows {
                 let y = screen.min.y + row as f32 * row_height;
-                painter.hline(screen.x_range(), y, Stroke::new(0.7, palette.table_grid));
+                painter.hline(screen.x_range(), y, Stroke::new(0.7, separator));
             }
             for col in 1..columns {
                 let x = screen.min.x + col as f32 * col_width;
-                painter.vline(x, screen.y_range(), Stroke::new(0.7, palette.table_grid));
+                painter.vline(x, screen.y_range(), Stroke::new(0.7, separator));
             }
             for (row_index, row) in table.rows.iter().enumerate() {
                 for col in 0..table.columns.len() {
@@ -14081,24 +14065,14 @@ fn paint_document_region(
                         egui::Align2::LEFT_CENTER,
                         text,
                         font.clone(),
-                        ink,
+                        text_color,
                     );
                 }
             }
-            painter.rect_stroke(
-                screen,
-                1.0,
-                Stroke::new(1.0, palette.table_grid),
-                StrokeKind::Inside,
-            );
+            painter.rect_stroke(screen, 1.0, Stroke::new(1.0, border), StrokeKind::Inside);
         }
-        DocumentRegionKind::SolveBlock { result, .. } => {
-            painter.rect_filled(screen, 3.0, palette.solve_panel);
-            let border = if matches!(result, Some(Err(_))) {
-                palette.error
-            } else {
-                palette.solve_border
-            };
+        DocumentRegionKind::SolveBlock { .. } => {
+            painter.rect_filled(screen, 3.0, fill);
             painter.rect_stroke(screen, 3.0, Stroke::new(1.2, border), StrokeKind::Inside);
             if let Some(visual) = layout.solve_block(region.id) {
                 let label_font = FontId::proportional((8.5 * zoom).max(6.5));
@@ -14118,7 +14092,7 @@ fn paint_document_region(
                                 Pos2::new(band_screen.min.x, sep_y),
                                 Pos2::new(band_screen.max.x, sep_y),
                             ],
-                            Stroke::new(0.8, palette.solve_border.gamma_multiply(0.35)),
+                            Stroke::new(0.8, separator),
                         );
                     }
                     // Vertical Prime-style band label, centered in the gutter
@@ -14132,7 +14106,7 @@ fn paint_document_region(
                     job.append(
                         band.label,
                         0.0,
-                        TextFormat::simple(label_font.clone(), palette.solve_border),
+                        TextFormat::simple(label_font.clone(), text_color),
                     );
                     let galley = label_painter.layout_job(job);
                     // `TextShape::new` takes the unrotated top-left corner;
@@ -14140,7 +14114,7 @@ fn paint_document_region(
                     let label_top_left =
                         label_center - Vec2::new(galley.size().x * 0.5, galley.size().y * 0.5);
                     let label_shape =
-                        egui::epaint::TextShape::new(label_top_left, galley, palette.solve_border)
+                        egui::epaint::TextShape::new(label_top_left, galley, text_color)
                             .with_angle_and_anchor(
                                 -std::f32::consts::FRAC_PI_2,
                                 egui::Align2::CENTER_CENTER,
@@ -14189,21 +14163,14 @@ fn paint_document_region(
             );
         }
         DocumentRegionKind::Include { path, status } => {
-            let border = if status.is_error() {
-                palette.error
-            } else if matches!(status, crate::include_sheets::IncludeStatus::Disabled) {
-                palette.disabled_ink
-            } else {
-                palette.area_border
-            };
-            painter.rect_filled(screen, 2.0, palette.area_band);
+            painter.rect_filled(screen, 2.0, fill);
             painter.rect_stroke(screen, 2.0, Stroke::new(0.8, border), StrokeKind::Inside);
             painter.text(
                 Pos2::new(screen.min.x + 4.0, screen.min.y + 9.0 * zoom.min(1.2)),
                 egui::Align2::LEFT_CENTER,
                 format!("Included worksheet: {path}"),
                 FontId::proportional((8.5 * zoom).max(6.5)),
-                border,
+                text_color,
             );
             let summary = status.summary();
             let summary = if summary.chars().count() > 64 {
@@ -14217,25 +14184,14 @@ fn paint_document_region(
                 egui::Align2::LEFT_CENTER,
                 summary,
                 FontId::proportional((7.5 * zoom).max(6.0)),
-                if status.is_error() {
-                    palette.error
-                } else {
-                    palette.ink
-                },
+                detail_color,
             );
         }
-        DocumentRegionKind::Control { error, .. } => {
-            let border = if error.is_some() {
-                palette.error
-            } else if disabled {
-                palette.disabled_ink
-            } else {
-                palette.control_border
-            };
+        DocumentRegionKind::Control { .. } => {
             // Controls live on the white worksheet page and keep a clean
             // paper-appropriate card in both light and dark UI themes, like
             // Mathcad Prime 12's worksheet input controls.
-            painter.rect_filled(screen, 4.0, palette.control_surface);
+            painter.rect_filled(screen, 4.0, fill);
             painter.rect_stroke(screen, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
         }
     }
@@ -14264,8 +14220,9 @@ fn render_control_region(
     // scope a light widget style even when the application chrome is dark.
     let mut control_style = (**ui.style()).clone();
     control_style.visuals = egui::Visuals::light();
-    control_style.visuals.panel_fill = Color32::from_rgb(250, 249, 246);
-    control_style.visuals.window_fill = Color32::from_rgb(250, 249, 246);
+    let card = color32(DocumentColors::LIGHT.control_surface);
+    control_style.visuals.panel_fill = card;
+    control_style.visuals.window_fill = card;
     control_style.visuals.extreme_bg_color = Color32::from_rgb(255, 255, 255);
     control_style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(238, 230, 220);
     control_style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(245, 240, 233);
@@ -14897,8 +14854,15 @@ impl Art {
     }
 }
 
+/// Convert a shared document colour for painting.
+fn color32(color: DocColor) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Palette {
+    /// Document colours, shared with the PDF exporter.
+    document: DocumentColors,
     canvas_bg: Color32,
     page: Color32,
     page_border: Color32,
@@ -14984,18 +14948,6 @@ struct Palette {
     placeholder_border: Color32,
     /// Draft View right-side non-printable scratch gutter fill.
     draft_gutter: Color32,
-    /// Collapsible area header band fill.
-    area_band: Color32,
-    /// Collapsible area / region border ink.
-    area_border: Color32,
-    /// Input table header row fill.
-    table_header: Color32,
-    /// Input table grid line ink.
-    table_grid: Color32,
-    /// Solve block container fill.
-    solve_panel: Color32,
-    /// Solve block container border ink.
-    solve_border: Color32,
     /// Dimmed ink for disabled regions.
     disabled_ink: Color32,
     /// Paper-resident input-control card surface (light in both UI themes).
@@ -15006,21 +14958,23 @@ struct Palette {
 
 impl Palette {
     fn for_theme(dark: bool) -> Self {
+        let document = DocumentColors::for_theme(dark);
         if dark {
             Self {
+                document,
                 canvas_bg: Color32::from_rgb(0x15, 0x17, 0x1b),
-                page: Color32::from_rgb(246, 244, 238),
+                page: color32(document.page),
                 page_border: Color32::from_rgb(90, 92, 98),
-                ink: Color32::from_rgb(24, 26, 30),
+                ink: color32(document.ink),
                 stale_ink: Color32::from_rgba_unmultiplied(24, 26, 30, 120),
                 region_border: Color32::from_rgba_unmultiplied(60, 70, 90, 70),
                 selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 36),
                 selection_border: Color32::from_rgb(242, 107, 29),
                 editor_selection: Color32::from_rgba_unmultiplied(242, 107, 29, 80),
                 caret: Color32::from_rgb(196, 78, 10),
-                result: Color32::from_rgb(24, 26, 30),
+                result: color32(document.result),
                 stale: Color32::from_rgb(170, 110, 20),
-                error: Color32::from_rgb(190, 40, 40),
+                error: color32(document.error),
                 error_fill: Color32::from_rgb(255, 230, 230),
                 focus: Color32::from_rgb(255, 140, 70),
                 status_error: Color32::from_rgb(255, 150, 150),
@@ -15054,36 +15008,31 @@ impl Palette {
                 page_shadow: Color32::from_black_alpha(110),
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 30),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 58),
-                unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
+                unit_ink: color32(document.unit),
                 active_math_border: Color32::from_rgb(217, 86, 15),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 56),
                 placeholder_border: Color32::from_rgb(217, 86, 15),
                 draft_gutter: Color32::from_rgba_unmultiplied(190, 180, 160, 38),
-                area_band: Color32::from_rgb(232, 230, 224),
-                area_border: Color32::from_rgb(120, 126, 138),
-                table_header: Color32::from_rgb(240, 232, 222),
-                table_grid: Color32::from_rgb(150, 156, 168),
-                solve_panel: Color32::from_rgb(245, 239, 230),
-                solve_border: Color32::from_rgb(166, 98, 52),
-                disabled_ink: Color32::from_rgba_unmultiplied(90, 94, 102, 150),
-                control_surface: Color32::from_rgb(250, 249, 246),
-                control_border: Color32::from_rgb(150, 156, 168),
+                disabled_ink: color32(document.disabled),
+                control_surface: color32(document.control_surface),
+                control_border: color32(document.control_border),
             }
         } else {
             Self {
+                document,
                 canvas_bg: Color32::from_rgb(0xe6, 0xe2, 0xdb),
-                page: Color32::from_rgb(255, 254, 250),
+                page: color32(document.page),
                 page_border: Color32::from_rgb(170, 174, 182),
-                ink: Color32::from_rgb(20, 22, 26),
+                ink: color32(document.ink),
                 stale_ink: Color32::from_rgba_unmultiplied(20, 22, 26, 110),
                 region_border: Color32::from_rgba_unmultiplied(60, 70, 90, 55),
                 selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 28),
                 selection_border: Color32::from_rgb(217, 86, 15),
                 editor_selection: Color32::from_rgba_unmultiplied(242, 107, 29, 70),
                 caret: Color32::from_rgb(196, 78, 10),
-                result: Color32::from_rgb(20, 22, 26),
+                result: color32(document.result),
                 stale: Color32::from_rgb(160, 100, 20),
-                error: Color32::from_rgb(180, 30, 30),
+                error: color32(document.error),
                 error_fill: Color32::from_rgb(255, 230, 230),
                 focus: Color32::from_rgb(196, 78, 10),
                 status_error: Color32::from_rgb(175, 30, 30),
@@ -15117,20 +15066,14 @@ impl Palette {
                 page_shadow: Color32::from_black_alpha(45),
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 26),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 50),
-                unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
+                unit_ink: color32(document.unit),
                 active_math_border: Color32::from_rgb(217, 86, 15),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 56),
                 placeholder_border: Color32::from_rgb(217, 86, 15),
                 draft_gutter: Color32::from_rgba_unmultiplied(150, 140, 120, 30),
-                area_band: Color32::from_rgb(240, 238, 232),
-                area_border: Color32::from_rgb(140, 148, 162),
-                table_header: Color32::from_rgb(247, 238, 229),
-                table_grid: Color32::from_rgb(160, 168, 182),
-                solve_panel: Color32::from_rgb(253, 248, 242),
-                solve_border: Color32::from_rgb(166, 98, 52),
-                disabled_ink: Color32::from_rgba_unmultiplied(120, 124, 132, 170),
-                control_surface: Color32::from_rgb(250, 249, 246),
-                control_border: Color32::from_rgb(150, 156, 168),
+                disabled_ink: color32(document.disabled),
+                control_surface: color32(document.control_surface),
+                control_border: color32(document.control_border),
             }
         }
     }
@@ -15894,7 +15837,7 @@ fn paint_draw_ops(
                 } else if role == TextRole::Unit || bold_italic_unit {
                     palette.unit_ink
                 } else if matches!(text.as_str(), "π" | "∞" | "τ") {
-                    Color32::from_rgb(0x55, 0x6b, 0x2f)
+                    color32(palette.document.constant)
                 } else {
                     palette.ink
                 };
