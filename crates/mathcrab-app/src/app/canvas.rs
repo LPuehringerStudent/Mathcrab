@@ -355,8 +355,6 @@ impl MathcrabApp {
 
     /// Correction that puts a dragged region on the worksheet grid.
     fn grid_snap_correction(&self, region: &DraggedRegion, delta: Point) -> Point {
-        let spacing =
-            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
         let target = if region.moved.parent_area.is_some() {
             Point {
                 x: region.start_rect.x + delta.x,
@@ -375,10 +373,15 @@ impl MathcrabApp {
             nearest_page_for_doc_y(&self.document.worksheet, target.y)
         };
         let origin = self.sheet.page_origin(page);
-        let correction = |value: f32| (value / spacing).round() * spacing - value;
+        let correction = self
+            .page_grid(page)
+            .correction(mathcrab_document::Position {
+                x: target.x - origin.x,
+                y: target.y - origin.y,
+            });
         Point {
-            x: correction(target.x - origin.x),
-            y: correction(target.y - origin.y),
+            x: correction.x,
+            y: correction.y,
         }
     }
 
@@ -631,17 +634,17 @@ impl MathcrabApp {
         let Some(point) = self.insertion_point() else {
             return false;
         };
-        let spacing =
-            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
+        let grid = self.page_grid(point.page);
         let (dx, dy) = match step {
             CrosshairStep::Left => (-1.0, 0.0),
             CrosshairStep::Right => (1.0, 0.0),
             CrosshairStep::Up => (0.0, -1.0),
             CrosshairStep::Down => (0.0, 1.0),
         };
+        let snapped = grid.correction(point.pos);
         let target = mathcrab_document::Position {
-            x: ((point.pos.x / spacing).round() + dx) * spacing,
-            y: ((point.pos.y / spacing).round() + dy) * spacing,
+            x: point.pos.x + snapped.x + dx * grid.cell,
+            y: point.pos.y + snapped.y + dy * grid.cell,
         };
         let Some((page, pos)) = self.crosshair_on_page(point.page, target) else {
             return false;
@@ -693,11 +696,7 @@ impl MathcrabApp {
         } else {
             (page, target.y)
         };
-        let pos = snap_to_grid(
-            worksheet,
-            page,
-            mathcrab_document::Position { x: target.x, y },
-        );
+        let pos = self.snap_to_grid(page, mathcrab_document::Position { x: target.x, y });
         Some((page, pos))
     }
 
@@ -785,8 +784,7 @@ impl MathcrabApp {
         let Some(point) = self.insertion_point() else {
             return false;
         };
-        let spacing =
-            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
+        let spacing = self.page_grid(point.page).cell;
         let below: Vec<u64> = self
             .sheet
             .layout

@@ -141,6 +141,7 @@ use crate::functions_browser::{self, FunctionBrowser};
 use crate::header_footer_editor::HeaderFooterEditor;
 use crate::icons::Icon;
 use crate::layout_map::MathGeometry;
+use crate::page_grid::PageGrid;
 use crate::page_presentation::{self, HeaderFooterBand};
 use crate::page_setup::{MAX_MARGIN_PT, Margins, PageOrientation, PageSetup, PageSize};
 use crate::plot_ui::{
@@ -1063,14 +1064,8 @@ const DEFAULT_ANIMATION_TIME: f32 = 0.2;
 /// The worksheet canvas keeps the proportional family.
 const UI_FONT_FAMILY: &str = "mathcrab-ui";
 
-/// Spacing of the worksheet layout grid in points; insertion points snap to it.
-///
-/// Mathcad's US Standard grid cell is 0.2 in = 14.4 pt.
-pub const GRID_PT: f32 = 14.4;
-
-/// Every n-th grid line is drawn slightly stronger (5 × 14.4 pt = 1 inch).
-#[allow(dead_code)]
-const GRID_MAJOR_EVERY: i32 = 5;
+/// Side of a grid square on US paper in points; see [`crate::page_grid`].
+pub const GRID_PT: f32 = crate::page_grid::US_GRID_CELL_PT;
 
 /// Grid lines closer than this many screen pixels are not drawn.
 const MIN_GRID_SCREEN_PX: f32 = 5.0;
@@ -1662,6 +1657,7 @@ impl MathcrabApp {
         if let Some(page) = document.worksheet.pages.first_mut() {
             *page = setup.page();
         }
+        document.worksheet.page_margins = Some(setup.document_margins());
         document
     }
 
@@ -2005,10 +2001,12 @@ impl MathcrabApp {
         let pristine = self.document_is_pristine_blank();
         if pristine {
             let current = self.document.worksheet.pages[0];
-            if setup.matches_page(&current) {
+            let margins = Some(setup.document_margins());
+            if setup.matches_page(&current) && self.document.worksheet.page_margins == margins {
                 return false;
             }
             setup.apply_to_worksheet_pages(&mut self.document.worksheet);
+            self.document.worksheet.page_margins = margins;
             self.structure_revision = self.structure_revision.wrapping_add(1);
             self.sync_sheet_if_needed();
             return true;
@@ -2022,14 +2020,7 @@ impl MathcrabApp {
         let old_pages = self.document.worksheet.pages.clone();
         let old_margins = self.document.worksheet.page_margins;
         setup.apply_to_worksheet_pages(&mut self.document.worksheet);
-        if self.document.worksheet.page_margins.is_some() {
-            self.document.worksheet.page_margins = Some(mathcrab_document::PageMargins {
-                left: setup.margins.left,
-                top: setup.margins.top,
-                right: setup.margins.right,
-                bottom: setup.margins.bottom,
-            });
-        }
+        self.document.worksheet.page_margins = Some(setup.document_margins());
         if self.document.worksheet.pages == old_pages
             && self.document.worksheet.page_margins == old_margins
         {
@@ -2519,6 +2510,26 @@ impl MathcrabApp {
         } else {
             self.preferences.page_setup.margins.sanitized()
         }
+    }
+
+    /// Alignment grid of a page: what is drawn, and what blocks snap to.
+    pub fn page_grid(&self, page: usize) -> PageGrid {
+        let worksheet = &self.document.worksheet;
+        PageGrid::new(
+            worksheet.pages.get(page).copied().unwrap_or_default(),
+            self.effective_margins(),
+            worksheet.page_presentation.grid_size,
+        )
+    }
+
+    /// Nearest grid point of a page that keeps the insertion mark on it.
+    fn snap_to_grid(
+        &self,
+        page: usize,
+        position: mathcrab_document::Position,
+    ) -> mathcrab_document::Position {
+        self.page_grid(page)
+            .snap(position, (INSERTION_BOX.width, INSERTION_BOX.height))
     }
 
     /// Page setup used for PDF export: document pages and worksheet margins
@@ -3460,15 +3471,12 @@ impl MathcrabApp {
     /// container (area or solve block band) the region belongs to.
     fn insertion_below(&self, region_id: u64) -> Option<InsertionPoint> {
         let region = self.sheet.regions.iter().find(|r| r.id == region_id)?;
-        let spacing =
-            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
+        let grid = self.page_grid(region.page);
         let bottom = region.pos.y + region.bounds.height;
-        // Half a point of slack keeps a region that ends on a grid line from
-        // skipping a row through rounding noise.
-        let row = ((bottom - 0.5) / spacing).ceil() * spacing;
+        let row = grid.row_at_or_below(bottom);
         let below = mathcrab_document::Position {
             x: region.pos.x,
-            y: row.max(region.pos.y + spacing),
+            y: row.max(region.pos.y + grid.cell),
         };
         let parent_band =
             document_regions::solve_block_role_of(&self.document.worksheet, region_id);
@@ -3484,7 +3492,7 @@ impl MathcrabApp {
                 y: bottom + document_regions::SOLVE_BLOCK_BAND_GAP_PT,
             }
         } else {
-            snap_to_grid(&self.document.worksheet, region.page, below)
+            self.snap_to_grid(region.page, below)
         };
         Some(InsertionPoint {
             page: region.page,
@@ -3729,13 +3737,11 @@ impl MathcrabApp {
             .min(self.document.worksheet.pages.len().saturating_sub(1));
         let margins = self.effective_margins();
         let count = self.document.worksheet.regions().len() as f32;
-        (
-            page,
-            mathcrab_document::Position {
-                x: margins.left.max(24.0),
-                y: (margins.top.max(24.0) + (count % 14.0) * 22.0).min(680.0),
-            },
-        )
+        let position = mathcrab_document::Position {
+            x: margins.left,
+            y: (margins.top + (count % 14.0) * 22.0).min(680.0),
+        };
+        (page, self.snap_to_grid(page, position))
     }
 
     fn mutate_document<F>(&mut self, label: &str, mutate: F) -> bool
@@ -3856,7 +3862,7 @@ impl MathcrabApp {
                 max_y = max_y.max(stored_y + rect.height);
             }
             if !min_y.is_finite() || !max_y.is_finite() {
-                min_y = margins.top.max(72.0);
+                min_y = margins.top;
                 max_y = min_y + 24.0;
             }
             let top = (min_y - AREA_HEADER_HEIGHT_PT - 6.0).max(margins.top.max(0.0));
@@ -3951,7 +3957,7 @@ impl MathcrabApp {
             bottom = bottom.max(region.pos.y + height);
         }
         let base = if bottom <= margins.top.max(24.0) {
-            margins.top.max(72.0)
+            margins.top
         } else {
             bottom + 12.0
         };
@@ -4351,14 +4357,14 @@ impl MathcrabApp {
         let page = self
             .current_page
             .min(self.document.worksheet.pages.len().saturating_sub(1));
-        let margins = self.preferences.page_setup.margins.sanitized();
+        let margins = self.effective_margins();
         let page_height = self
             .document
             .worksheet
             .pages
             .get(page)
             .map_or(792.0, |page| page.height);
-        let mut y = margins.top.max(72.0);
+        let mut y = margins.top;
         for region in &self.sheet.document_regions {
             if region.page == page {
                 y = y.max(region.pos.y + region.bounds.height + 10.0);
@@ -4369,13 +4375,11 @@ impl MathcrabApp {
                 y = y.max(region.pos.y + region.bounds.height + 10.0);
             }
         }
-        (
-            page,
-            mathcrab_document::Position {
-                x: margins.left.max(72.0),
-                y: y.min((page_height - 40.0).max(0.0)),
-            },
-        )
+        let position = mathcrab_document::Position {
+            x: margins.left,
+            y: y.min((page_height - 40.0).max(0.0)),
+        };
+        (page, self.snap_to_grid(page, position))
     }
 
     /// Insert an interactive input control bound to a fresh worksheet variable.
@@ -5892,7 +5896,7 @@ impl MathcrabApp {
             };
             InsertionPoint {
                 page,
-                pos: snap_to_grid(&self.document.worksheet, page, pos),
+                pos: self.snap_to_grid(page, pos),
                 parent_area: None,
                 parent_band: None,
             }
@@ -5988,7 +5992,7 @@ impl MathcrabApp {
             let page = self
                 .current_page
                 .min(self.document.worksheet.pages.len().saturating_sub(1));
-            (page, margins.top.max(72.0) + (count % 12.0) * 28.0)
+            (page, margins.top + (count % 12.0) * 28.0)
         };
         let page_width = self
             .document
@@ -6048,8 +6052,8 @@ impl MathcrabApp {
         }
         let count = self.document.worksheet.regions().len() as f32;
         let margins = self.effective_margins();
-        let base_x = margins.left.max(72.0);
-        let base_y = margins.top.max(72.0);
+        let base_x = margins.left;
+        let base_y = margins.top;
         let pos = mathcrab_document::Position {
             x: base_x + (count % 5.0) * 16.0,
             y: base_y + (count % 12.0) * 28.0,
@@ -6057,7 +6061,7 @@ impl MathcrabApp {
         let page = self
             .current_page
             .min(self.document.worksheet.pages.len().saturating_sub(1));
-        self.create_region(tool, page, pos)
+        self.create_region(tool, page, self.snap_to_grid(page, pos))
     }
 
     /// Insert a new interactive XY or polar plot at the insertion point, or at
@@ -6078,15 +6082,15 @@ impl MathcrabApp {
             .pages
             .get(page)
             .map_or((612.0, 792.0), |p| (p.width, p.height));
-        let base_x = margins.left.max(72.0);
-        let base_y = margins.top.max(72.0);
+        let base_x = margins.left;
+        let base_y = margins.top;
         let pos = mathcrab_document::Position {
             x: (base_x + (count % 4.0) * 16.0)
                 .clamp(0.0, (page_w - default_w - 2.0 * REGION_PADDING).max(0.0)),
             y: (base_y + (count % 8.0) * 24.0)
                 .clamp(0.0, (page_h - default_h - 2.0 * REGION_PADDING).max(0.0)),
         };
-        self.create_plot(kind, page, pos)
+        self.create_plot(kind, page, self.snap_to_grid(page, pos))
     }
 
     /// Create a plot region of `kind` on `page` at `pos`, select it and focus
@@ -6714,13 +6718,11 @@ impl MathcrabApp {
             .min(self.document.worksheet.pages.len().saturating_sub(1));
         let margins = self.effective_margins();
         let count = self.document.worksheet.regions().len() as f32;
-        (
-            page,
-            mathcrab_document::Position {
-                x: margins.left.max(24.0) + (count % 5.0) * 16.0,
-                y: margins.top.max(24.0) + (count % 10.0) * 22.0,
-            },
-        )
+        let position = mathcrab_document::Position {
+            x: margins.left + (count % 5.0) * 16.0,
+            y: margins.top + (count % 10.0) * 22.0,
+        };
+        (page, self.snap_to_grid(page, position))
     }
 
     fn flush_pending_canvas_text(&mut self) {
@@ -7879,7 +7881,7 @@ impl MathcrabApp {
         {
             self.insertion = Some(InsertionPoint {
                 page,
-                pos: snap_to_grid(&self.document.worksheet, page, local_pos),
+                pos: self.snap_to_grid(page, local_pos),
                 parent_area: None,
                 parent_band: None,
             });
@@ -9668,15 +9670,21 @@ impl MathcrabApp {
                     .text("Left margin (pt)"),
             )
             .on_hover_text("Distance from the left page edge to the content area");
-            let sanitized = draft.sanitized();
-            let content = sanitized.content_rect_pt();
+            let setup = draft.sanitized();
+            let grid = PageGrid::new(
+                setup.page(),
+                setup.margins.fitted_to_grid(setup.page()),
+                mathcrab_document::GridSize::Standard,
+            );
+            let square = if mathcrab_document::is_us_paper(setup.page()) {
+                "0.2 in"
+            } else {
+                "5 mm"
+            };
             ui.label(format!(
-                "Preview: {} · content {:.0} × {:.0} pt at ({:.0}, {:.0})",
-                sanitized.summary(),
-                content.width,
-                content.height,
-                content.x,
-                content.y
+                "Preview: {setup}, {} × {} whole squares of {square}. The margins give or take less than \
+                 half a square so that none is cut off.",
+                grid.columns, grid.rows
             ));
             ui.label("Existing document pages are not changed unless you apply them below; the setup always drives PDF export.");
             ui.horizontal_wrapped(|ui| {
@@ -11144,7 +11152,7 @@ impl MathcrabApp {
                         self.current_page = page;
                         self.insertion = Some(InsertionPoint {
                             page,
-                            pos: snap_to_grid(&self.document.worksheet, page, local),
+                            pos: self.snap_to_grid(page, local),
                             parent_area: Some(area_id),
                             parent_band: None,
                         });
@@ -11160,7 +11168,7 @@ impl MathcrabApp {
                             x: doc_point.x - origin.x,
                             y: doc_point.y - origin.y,
                         };
-                        let snapped = snap_to_grid(&self.document.worksheet, page, pos);
+                        let snapped = self.snap_to_grid(page, pos);
                         self.create_region(tool, page, snapped);
                     } else {
                         self.status_error =
@@ -11386,7 +11394,6 @@ impl MathcrabApp {
         let hovered_region = hovered_target.map(|(id, _)| id);
 
         let mode = presentation.view_mode;
-        let grid_size = presentation.grid_size;
         let show_page_frame = presentation.show_page_frame;
         let header_footer_context = self.header_footer_context(0);
 
@@ -11421,10 +11428,9 @@ impl MathcrabApp {
                     &painter.with_clip_rect(screen.intersect(canvas_rect)),
                     &self.model.view,
                     page.origin,
-                    content,
+                    &self.page_grid(page.index),
                     canvas_min,
                     palette,
-                    grid_size,
                 );
             }
             let margin_screen = doc_rect_to_screen(&self.model.view, content, canvas_min);
@@ -15038,92 +15044,53 @@ impl Palette {
     }
 }
 
-/// Paint the layout grid inside a page's content box (`content`, in stacked
-/// document coordinates). Lines are anchored at the page origin so they line
-/// up with [`snap_to_grid`]; minor lines drop out when zoomed far out.
+/// Paint the squares of a page's grid. `page_origin` is the page's corner in
+/// stacked document coordinates; minor lines drop out when zoomed far out.
 fn paint_page_grid(
     painter: &egui::Painter,
     view: &ViewState,
     page_origin: Point,
-    content: DocRect,
+    grid: &PageGrid,
     canvas_min: Pos2,
     palette: Palette,
-    size: GridSize,
 ) {
-    if content.width <= 0.0 || content.height <= 0.0 {
-        return;
-    }
-    let Some(step) = grid_step_for_size(view.zoom(), size) else {
+    let Some(step) = grid.line_step(view.zoom(), MIN_GRID_SCREEN_PX) else {
         return;
     };
-    let spacing = page_presentation::grid_spacing_pt(size);
-    let major = page_presentation::major_grid_step(size);
-    let screen = doc_rect_to_screen(view, content, canvas_min);
+    let mut area = grid.rect();
+    if area.width <= 0.0 || area.height <= 0.0 {
+        return;
+    }
+    area.x += page_origin.x;
+    area.y += page_origin.y;
+    let screen = doc_rect_to_screen(view, area, canvas_min);
     let visible = screen.intersect(painter.clip_rect());
     if !visible.is_positive() {
         return;
     }
-    let lines = |start: f32, end: f32, origin: f32| {
-        let first = ((start - origin) / spacing).ceil() as i32;
-        let last = ((end - origin) / spacing).floor() as i32;
-        (first..=last).filter(move |index| index % step == 0)
-    };
-    let color = |index: i32| {
-        if index % major == 0 {
+    // The outline is always drawn, so the squares at the edges are closed.
+    let lines = |count: i32| (0..=count).filter(move |index| index % step == 0 || *index == count);
+    let stroke = |index: i32| {
+        let color = if index % grid.major == 0 {
             palette.grid_major
         } else {
             palette.grid_minor
-        }
+        };
+        Stroke::new(1.0, color)
     };
-    for index in lines(content.x, content.right(), page_origin.x) {
-        let x = doc_point_to_screen(
-            view,
-            Point {
-                x: page_origin.x + index as f32 * spacing,
-                y: content.y,
-            },
-            canvas_min,
-        )
-        .x;
-        if x < visible.min.x - 1.0 || x > visible.max.x + 1.0 {
-            continue;
+    let cell = grid.cell * view.zoom();
+    for index in lines(grid.columns) {
+        let x = screen.min.x + index as f32 * cell;
+        if (visible.min.x - 1.0..=visible.max.x + 1.0).contains(&x) {
+            painter.vline(x, visible.y_range(), stroke(index));
         }
-        painter.vline(x, visible.y_range(), Stroke::new(1.0, color(index)));
     }
-    for index in lines(content.y, content.bottom(), page_origin.y) {
-        let y = doc_point_to_screen(
-            view,
-            Point {
-                x: content.x,
-                y: page_origin.y + index as f32 * spacing,
-            },
-            canvas_min,
-        )
-        .y;
-        if y < visible.min.y - 1.0 || y > visible.max.y + 1.0 {
-            continue;
+    for index in lines(grid.rows) {
+        let y = screen.min.y + index as f32 * cell;
+        if (visible.min.y - 1.0..=visible.max.y + 1.0).contains(&y) {
+            painter.hline(visible.x_range(), y, stroke(index));
         }
-        painter.hline(visible.x_range(), y, Stroke::new(1.0, color(index)));
     }
-}
-
-/// Which standard grid lines to draw at `zoom`: every line, only the major
-/// (inch) lines, or none when even those would be closer than
-/// [`MIN_GRID_SCREEN_PX`].
-#[allow(dead_code)]
-fn grid_step(zoom: f32) -> Option<i32> {
-    let spacing_px = GRID_PT * zoom;
-    if spacing_px >= MIN_GRID_SCREEN_PX {
-        Some(1)
-    } else if spacing_px * GRID_MAJOR_EVERY as f32 >= MIN_GRID_SCREEN_PX {
-        Some(GRID_MAJOR_EVERY)
-    } else {
-        None
-    }
-}
-
-fn grid_step_for_size(zoom: f32, size: GridSize) -> Option<i32> {
-    page_presentation::grid_line_step(zoom, size, MIN_GRID_SCREEN_PX)
 }
 
 /// Outline `rect` with a dashed stroke (insertion placeholder).
@@ -15138,8 +15105,6 @@ fn paint_dashed_rect(painter: &egui::Painter, rect: egui::Rect, stroke: Stroke, 
     painter.extend(egui::Shape::dashed_line(&corners, stroke, dash, dash));
 }
 
-/// Snap a page-local position to the nearest grid point that keeps an
-/// insertion placeholder on the page.
 fn format_thickness(thickness: f32) -> String {
     if (thickness.fract()).abs() < 1e-6 {
         format!("{} pt", thickness as i32)
@@ -15200,33 +15165,6 @@ fn toggle_axis_log_scale(axis: &mut mathcrab_plot::AxisSpec) {
     {
         axis.max = Some(10.0);
     }
-}
-
-fn snap_to_grid(
-    worksheet: &mathcrab_document::Worksheet,
-    page: usize,
-    pos: mathcrab_document::Position,
-) -> mathcrab_document::Position {
-    let spacing = page_presentation::grid_spacing_pt(worksheet.page_presentation.grid_size);
-    let snap = |value: f32| {
-        if value.is_finite() {
-            (value / spacing).round() * spacing
-        } else {
-            0.0
-        }
-    };
-    clamp_position_to_page(
-        worksheet,
-        page,
-        mathcrab_document::Position {
-            x: snap(pos.x),
-            y: snap(pos.y),
-        },
-        crate::domain::Size {
-            width: INSERTION_BOX.width,
-            height: INSERTION_BOX.height,
-        },
-    )
 }
 
 fn doc_point_to_screen(view: &ViewState, point: Point, canvas_min: Pos2) -> Pos2 {
@@ -15996,44 +15934,12 @@ mod tests {
     }
 
     #[test]
-    fn grid_thins_out_when_zoomed_out() {
-        assert_eq!(grid_step(1.0), Some(1));
-        assert_eq!(grid_step(4.0), Some(1));
-        // 14.4 pt × 0.25 = 3.6 px: only the one-inch lines remain.
-        assert_eq!(grid_step(0.25), Some(GRID_MAJOR_EVERY));
-        assert_eq!(grid_step(0.05), None);
-    }
-
-    #[test]
     fn grid_and_page_tokens_are_subtle_on_the_page() {
         for dark in [false, true] {
             let palette = Palette::for_theme(dark);
             assert!(palette.grid_minor.a() < palette.grid_major.a());
             assert!(palette.grid_major.a() <= 64, "grid must stay faint");
         }
-    }
-
-    #[test]
-    fn insertion_snaps_to_grid_and_stays_on_page() {
-        let mut worksheet = mathcrab_document::Worksheet::new("grid");
-        worksheet.pages = vec![mathcrab_document::Page {
-            width: 612.0,
-            height: 792.0,
-        }];
-        let snapped = snap_to_grid(
-            &worksheet,
-            0,
-            mathcrab_document::Position { x: 101.0, y: 47.0 },
-        );
-        assert!((snapped.x - 100.8).abs() < 1e-3);
-        assert!((snapped.y - 43.2).abs() < 1e-3);
-        let edge = snap_to_grid(
-            &worksheet,
-            0,
-            mathcrab_document::Position { x: 700.0, y: -30.0 },
-        );
-        assert!(edge.x + INSERTION_BOX.width <= 612.0);
-        assert_eq!(edge.y, 0.0);
     }
 
     #[test]

@@ -1633,8 +1633,7 @@ impl MathcrabApp {
                     self.current_page = page;
                     self.insertion = Some(InsertionPoint {
                         page,
-                        pos: snap_to_grid(
-                            &self.document.worksheet,
+                        pos: self.snap_to_grid(
                             page,
                             Position {
                                 x: point.x - origin.x,

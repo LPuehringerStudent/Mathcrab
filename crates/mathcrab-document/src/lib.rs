@@ -98,6 +98,24 @@ impl Default for Page {
     }
 }
 
+/// Points in one centimetre.
+pub const POINTS_PER_CM: f32 = 72.0 / 2.54;
+
+/// Whether `page` is one of Mathcad Prime's US paper sizes (Letter, Legal,
+/// Ledger) in either orientation. Any other page counts as metric, as there.
+pub fn is_us_paper(page: Page) -> bool {
+    let (short, long) = if page.width <= page.height {
+        (page.width, page.height)
+    } else {
+        (page.height, page.width)
+    };
+    [(612.0, 792.0), (612.0, 1008.0), (792.0, 1224.0)]
+        .iter()
+        .any(|(width, height): &(f32, f32)| {
+            (short - width).abs() < 1.0 && (long - height).abs() < 1.0
+        })
+}
+
 /// Preferred display unit system stored in legacy worksheet settings.
 ///
 /// The full Mathcad unit-system model (SI, USCS, CGS, None, and custom

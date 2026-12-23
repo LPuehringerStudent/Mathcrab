@@ -3,9 +3,7 @@
 use eframe::egui::{self, Pos2, Vec2};
 use mathcrab_document::RegionKind;
 
-use super::{
-    EguiShaper, InsertionPoint, MathcrabApp, MenuRow, Point, page_at_doc_point, snap_to_grid,
-};
+use super::{EguiShaper, InsertionPoint, MathcrabApp, MenuRow, Point, page_at_doc_point};
 use crate::context_menu::{AreaState, ContextInfo, ContextTarget, SymbolicState, context_entries};
 use crate::document_regions;
 use crate::ribbon_model::RibbonAction;
@@ -65,7 +63,7 @@ impl MathcrabApp {
             if let Some(area_id) = body_of {
                 self.insertion = Some(InsertionPoint {
                     page,
-                    pos: snap_to_grid(&self.document.worksheet, page, local),
+                    pos: self.snap_to_grid(page, local),
                     parent_area: Some(area_id),
                     parent_band: None,
                 });
