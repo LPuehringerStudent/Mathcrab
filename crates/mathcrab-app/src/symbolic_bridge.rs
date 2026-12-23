@@ -196,7 +196,7 @@ pub fn is_known_symbolic_name(name: &str) -> bool {
 /// Scalar definitions (`a := 2`, `b := a + 1`) become `SymbolicContext`
 /// definitions used by `explicit`; user functions (`f(x) := x^2`) are expanded
 /// at call sites before the expression enters the symbolic engine.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SymbolicSeeds {
     /// Symbolic scalar definitions keyed by name in reading order.
     pub scalars: BTreeMap<Symbol, SymbolicExpr>,

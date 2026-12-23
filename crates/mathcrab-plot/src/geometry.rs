@@ -309,6 +309,20 @@ pub fn clip_polygon(points: &[Point], rect: Rect) -> Vec<Point> {
     {
         return Vec::new();
     }
+    // Polygons are rarely cut at all; those come back unchanged.
+    let mut previous = points[points.len() - 1];
+    let untouched = points.iter().all(|&point| {
+        let distinct = !points_close(previous, point);
+        previous = point;
+        distinct
+            && point.x >= rect.left()
+            && point.x <= rect.right()
+            && point.y >= rect.top()
+            && point.y <= rect.bottom()
+    });
+    if untouched {
+        return points.to_vec();
+    }
     let mut polygon: Vec<Point> = points.to_vec();
     // Half-plane tests and intersections for each rectangle edge.
     let edges: [fn(Point, Rect) -> bool; 4] = [
