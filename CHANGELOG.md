@@ -15,10 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - All chrome icons are now vector line icons painted directly by egui. The
   Ribbon drops optional labels (tooltips keep them) before anything clips, and
   scrolls sideways in very narrow windows.
+- Performance: editing a worksheet only typesets and samples what the edit
+  affects. Results, equations, text heights and each plot trace are reused while
+  their inputs are unchanged, and expensive plot traces and contour or surface
+  grids are sampled on several threads.
+- Performance: contour and surface plots build with far fewer allocations, the
+  first frame no longer lays out equations twice or measures those far outside
+  the window, PDF export loads its fonts once, and `.mcrab` files are read
+  without copying every string.
 
 ### Removed
 - The startup splash screen. The worksheet is interactive from the first frame,
-  and the About dialog shows the app icon instead of the splash artwork.
+  and the About dialog shows the app icon instead of the splash artwork. The
+  unused splash artwork and SVG icon drawings are no longer in the repository.
 
 ### Fixed
 - Windows: worksheets with deeply recursive functions no longer crash the

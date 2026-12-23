@@ -2314,7 +2314,7 @@ fn adaptive_sample(
     }
     // Refinement evaluates at least once per interval as well.
     let remaining = initial_points - probe + intervals;
-    if parallel::is_worthwhile(clock.elapsed(), probe, remaining)
+    if parallel::is_worthwhile(parallel::TRACE_WORK, clock.elapsed(), probe, remaining)
         && !draws_random(exprs, env)
         && let Some(segments) =
             sample_in_parallel(&samples, &position, params, env, budget, &sample)

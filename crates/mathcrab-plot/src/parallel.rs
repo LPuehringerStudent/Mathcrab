@@ -11,8 +11,13 @@ use std::time::Duration;
 
 use mathcrab_core::Environment;
 
-/// Remaining work above which starting threads pays off.
-const WORTHWHILE: Duration = Duration::from_micros(500);
+/// Remaining work above which threads pay off for a grid, whose rows are
+/// independent and take equally long.
+pub(crate) const GRID_WORK: Duration = Duration::from_micros(750);
+
+/// Remaining work above which threads pay off for a trace, which is sampled in
+/// two passes and refined unevenly.
+pub(crate) const TRACE_WORK: Duration = Duration::from_millis(3);
 
 /// More workers bring little: refinement is rarely spread that evenly.
 const MAX_WORKERS: usize = 8;
@@ -29,11 +34,16 @@ fn workers() -> usize {
 }
 
 /// True when `remaining` more items like the `done` ones, which took
-/// `elapsed`, justify worker threads.
-pub(crate) fn is_worthwhile(elapsed: Duration, done: usize, remaining: usize) -> bool {
+/// `elapsed`, exceed the `least` work that justifies worker threads.
+pub(crate) fn is_worthwhile(
+    least: Duration,
+    elapsed: Duration,
+    done: usize,
+    remaining: usize,
+) -> bool {
     workers() > 1
         && remaining > 1
-        && elapsed.saturating_mul(remaining as u32) > WORTHWHILE.saturating_mul(done.max(1) as u32)
+        && elapsed.saturating_mul(remaining as u32) > least.saturating_mul(done.max(1) as u32)
 }
 
 /// Compute `task(environment, index)` for every index in `0..count`.
@@ -98,7 +108,12 @@ mod tests {
 
     #[test]
     fn cheap_work_stays_on_one_thread() {
-        assert!(!is_worthwhile(Duration::from_nanos(100), 1, 1000));
-        assert!(!is_worthwhile(Duration::from_secs(1), 1, 0));
+        assert!(!is_worthwhile(
+            GRID_WORK,
+            Duration::from_nanos(100),
+            1,
+            1000
+        ));
+        assert!(!is_worthwhile(GRID_WORK, Duration::from_secs(1), 1, 0));
     }
 }

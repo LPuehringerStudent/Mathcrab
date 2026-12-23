@@ -2053,6 +2053,7 @@ fn build_region_display(
                             &crate::rich_text_editor::RichTextLayoutOptions {
                                 embedded_results,
                                 active_embedded: None,
+                                skip_caret_stops: true,
                             },
                         )
                         .height
