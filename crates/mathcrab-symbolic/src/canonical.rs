@@ -12,7 +12,8 @@ use crate::error::{
 };
 use crate::exact::{ApproxF64, ExactRational};
 use crate::expr::{
-    BuiltinFunction, Constant, SymbolicExpr, SymbolicFunction, validate_call, validate_limits,
+    BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction, validate_call,
+    validate_limits,
 };
 
 /// Numeric coefficient used while canonicalizing sums and products.
@@ -111,16 +112,21 @@ pub fn normalize_with_budget(
     expr: &SymbolicExpr,
     budget: &SymbolicBudget,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    normalize_budgeted_cancel(expr, budget, &NoCancel)
+    normalize_budgeted_cancel(expr.clone(), budget, &NoCancel)
 }
 
-/// Canonicalize an expression under an explicit budget with cancellation.
+/// Canonicalize an owned expression under an explicit budget with
+/// cancellation, reusing its storage.
 pub(crate) fn normalize_budgeted_cancel(
-    expr: &SymbolicExpr,
+    expr: SymbolicExpr,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    validate_limits(expr, budget)?;
+    validate_limits(&expr, budget)?;
+    if is_canonical(&expr, budget) {
+        checkpoint(cancel)?;
+        return Ok(expr);
+    }
     let normalized = normalize_inner(expr, budget, cancel, 1)?;
     validate_limits(&normalized, budget)?;
     Ok(normalized)
@@ -141,10 +147,155 @@ pub fn normalize_with_context(
     } else {
         expr.clone()
     };
-    validate_limits(&mapped, budget)?;
-    let normalized = normalize_inner(&mapped, budget, cancel, 1)?;
-    validate_limits(&normalized, budget)?;
-    Ok(normalized)
+    normalize_budgeted_cancel(mapped, budget, cancel)
+}
+
+// ---------------------------------------------------------------------------
+// Recognising expressions that are already canonical
+// ---------------------------------------------------------------------------
+
+/// Levels a canonical polynomial can occupy (`Add`, `Mul`, `Mul`, `Pow`,
+/// leaf), plus the extra level used while rebuilding coefficients.
+const POLYNOMIAL_DEPTH: usize = 6;
+/// Longest monomial whose bases are compared pairwise.
+const MAX_MONOMIAL_FACTORS: usize = 8;
+/// Terms of a sum whose monomial fingerprints are kept on the stack.
+const MAX_INLINE_TERMS: usize = 64;
+
+/// Whether `expr` is a number, symbol or polynomial that
+/// [`normalize_inner`] is known to return unchanged.
+///
+/// Results are re-canonicalized at every engine boundary, and most of them are
+/// polynomials that are canonical already. Recognising those costs one
+/// traversal instead of a full rebuild. The check is conservative: `false`
+/// only means that the general path has to run.
+fn is_canonical(expr: &SymbolicExpr, budget: &SymbolicBudget) -> bool {
+    if budget.max_depth < POLYNOMIAL_DEPTH || budget.max_terms < MAX_MONOMIAL_FACTORS + 1 {
+        return false;
+    }
+    match expr {
+        SymbolicExpr::Exact(value) => check_rational_bits(*value, budget).is_ok(),
+        SymbolicExpr::Approx(_) | SymbolicExpr::Symbol(_) | SymbolicExpr::Constant(_) => true,
+        SymbolicExpr::Pow { .. } => factor_fingerprint(expr).is_some(),
+        SymbolicExpr::Mul(factors) => {
+            let factors = match factors.split_first() {
+                Some((SymbolicExpr::Exact(value), rest)) => {
+                    if !is_proper_coefficient(*value, budget) || rest.is_empty() {
+                        return false;
+                    }
+                    rest
+                }
+                _ if factors.len() < 2 => return false,
+                _ => factors,
+            };
+            monomial_fingerprint(factors).is_some()
+        }
+        SymbolicExpr::Add(terms) => is_canonical_sum(terms, budget),
+        SymbolicExpr::Call { .. } | SymbolicExpr::Quantity { .. } => false,
+    }
+}
+
+fn is_proper_coefficient(value: ExactRational, budget: &SymbolicBudget) -> bool {
+    !value.is_zero() && value != ExactRational::one() && check_rational_bits(value, budget).is_ok()
+}
+
+fn is_canonical_sum(terms: &[SymbolicExpr], budget: &SymbolicBudget) -> bool {
+    if !(2..=MAX_INLINE_TERMS).contains(&terms.len())
+        || !terms.is_sorted_by(|a, b| a.cmp(b) == Ordering::Less)
+    {
+        return false;
+    }
+    let mut fingerprints = [0_u64; MAX_INLINE_TERMS];
+    for (slot, term) in fingerprints.iter_mut().zip(terms) {
+        let fingerprint = match term {
+            SymbolicExpr::Exact(value) if !value.is_zero() => {
+                check_rational_bits(*value, budget).ok().map(|()| 0)
+            }
+            SymbolicExpr::Symbol(_) | SymbolicExpr::Pow { .. } => factor_fingerprint(term),
+            SymbolicExpr::Mul(factors) => match factors.as_slice() {
+                // Sums keep a coefficient beside its monomial as one factor.
+                [SymbolicExpr::Exact(value), monomial] => {
+                    if !is_proper_coefficient(*value, budget) {
+                        return false;
+                    }
+                    match monomial {
+                        SymbolicExpr::Mul(factors) if factors.len() >= 2 => {
+                            monomial_fingerprint(factors)
+                        }
+                        SymbolicExpr::Symbol(_) | SymbolicExpr::Pow { .. } => {
+                            factor_fingerprint(monomial)
+                        }
+                        _ => None,
+                    }
+                }
+                [_, _, ..] => monomial_fingerprint(factors),
+                _ => None,
+            },
+            _ => None,
+        };
+        match fingerprint {
+            Some(fingerprint) => *slot = fingerprint,
+            None => return false,
+        }
+    }
+    // Two terms with the same monomial still have to be collected. A hash
+    // collision only sends a canonical sum down the general path.
+    let fingerprints = &mut fingerprints[..terms.len()];
+    fingerprints.sort_unstable();
+    fingerprints.windows(2).all(|pair| pair[0] != pair[1])
+}
+
+/// Symbol and exponent of `symbol` or `symbol^n` with an integer `n` outside
+/// `{0, 1}`.
+fn symbol_power(factor: &SymbolicExpr) -> Option<(&Symbol, i128)> {
+    match factor {
+        SymbolicExpr::Symbol(symbol) => Some((symbol, 1)),
+        SymbolicExpr::Pow { base, exponent } => match (base.as_ref(), exponent.as_ref()) {
+            (SymbolicExpr::Symbol(symbol), SymbolicExpr::Exact(value)) => value
+                .as_integer()
+                .filter(|power| !matches!(power, 0 | 1) && i32::try_from(*power).is_ok())
+                .map(|power| (symbol, power)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn factor_fingerprint(factor: &SymbolicExpr) -> Option<u64> {
+    let (symbol, power) = symbol_power(factor)?;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in symbol.as_str().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // Zero is the fingerprint of the constant term.
+    let mixed = (hash ^ (hash >> 29)).wrapping_add((power as u64) << 32 | 1);
+    let mixed = mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    Some((mixed ^ (mixed >> 31)) | 1)
+}
+
+/// Fingerprint of a canonical coefficient-free monomial: strictly ascending
+/// powers of distinct symbols.
+fn monomial_fingerprint(factors: &[SymbolicExpr]) -> Option<u64> {
+    if factors.len() > MAX_MONOMIAL_FACTORS {
+        return None;
+    }
+    let mut hash = 0_u64;
+    for (index, factor) in factors.iter().enumerate() {
+        let (symbol, _) = symbol_power(factor)?;
+        if index > 0 && factors[index - 1].cmp(factor) != Ordering::Less {
+            return None;
+        }
+        let repeated = factors[..index]
+            .iter()
+            .any(|earlier| symbol_power(earlier).is_some_and(|(other, _)| other == symbol));
+        if repeated {
+            return None;
+        }
+        hash = hash
+            .rotate_left(9)
+            .wrapping_add(factor_fingerprint(factor)?);
+    }
+    Some(hash | 1)
 }
 
 fn inject_dimensions(
@@ -255,7 +406,7 @@ fn inject_dimensions(
 }
 
 fn normalize_inner(
-    expr: &SymbolicExpr,
+    expr: SymbolicExpr,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
     depth: usize,
@@ -270,64 +421,90 @@ fn normalize_inner(
     checkpoint(cancel)?;
     match expr {
         SymbolicExpr::Exact(value) => {
-            check_rational_bits(*value, budget)?;
-            Ok(SymbolicExpr::Exact(*value))
+            check_rational_bits(value, budget)?;
+            Ok(expr)
         }
-        SymbolicExpr::Approx(value) => Ok(SymbolicExpr::Approx(*value)),
-        SymbolicExpr::Symbol(_) | SymbolicExpr::Constant(_) => Ok(expr.clone()),
+        SymbolicExpr::Approx(_) | SymbolicExpr::Symbol(_) | SymbolicExpr::Constant(_) => Ok(expr),
         SymbolicExpr::Add(children) => {
-            let mut normalized = Vec::with_capacity(children.len());
-            for child in children {
-                normalized.push(normalize_inner(child, budget, cancel, depth + 1)?);
-            }
-            normalize_add(normalized, budget, cancel, depth)
+            let children = normalize_children(children, budget, cancel, depth)?;
+            normalize_add(children, budget, cancel, depth)
         }
         SymbolicExpr::Mul(children) => {
-            let mut normalized = Vec::with_capacity(children.len());
-            for child in children {
-                normalized.push(normalize_inner(child, budget, cancel, depth + 1)?);
-            }
-            normalize_mul(normalized, budget, cancel, depth)
+            let children = normalize_children(children, budget, cancel, depth)?;
+            normalize_mul(children, budget, cancel, depth)
         }
         SymbolicExpr::Pow { base, exponent } => {
-            let base = normalize_inner(base, budget, cancel, depth + 1)?;
-            let exponent = normalize_inner(exponent, budget, cancel, depth + 1)?;
+            let base = normalize_inner(*base, budget, cancel, depth + 1)?;
+            let exponent = normalize_inner(*exponent, budget, cancel, depth + 1)?;
             normalize_pow(base, exponent, budget, cancel, depth)
         }
         SymbolicExpr::Call { function, args } => {
-            let mut normalized = Vec::with_capacity(args.len());
-            for arg in args {
-                normalized.push(normalize_inner(arg, budget, cancel, depth + 1)?);
-            }
-            validate_call(function, &normalized)?;
-            normalize_call(function, normalized, budget, cancel, depth)
+            let args = normalize_children(args, budget, cancel, depth)?;
+            validate_call(&function, &args)?;
+            normalize_call(&function, args, budget, cancel, depth)
         }
         SymbolicExpr::Quantity {
             magnitude,
             dimension,
         } => {
-            let magnitude = normalize_inner(magnitude, budget, cancel, depth + 1)?;
-            normalize_quantity(magnitude, *dimension, budget, cancel, depth)
+            let magnitude = normalize_inner(*magnitude, budget, cancel, depth + 1)?;
+            normalize_quantity(magnitude, dimension, budget, cancel, depth)
         }
     }
 }
 
-fn flatten_add(children: Vec<SymbolicExpr>, output: &mut Vec<SymbolicExpr>) {
-    for child in children {
-        match child {
-            SymbolicExpr::Add(inner) => flatten_add(inner, output),
-            other => output.push(other),
-        }
+/// Canonicalize every child in place.
+fn normalize_children(
+    mut children: Vec<SymbolicExpr>,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+    depth: usize,
+) -> Result<Vec<SymbolicExpr>, SymbolicError> {
+    for child in &mut children {
+        let owned = std::mem::replace(child, SymbolicExpr::Constant(Constant::Pi));
+        *child = normalize_inner(owned, budget, cancel, depth + 1)?;
     }
+    Ok(children)
 }
 
-fn flatten_mul(children: Vec<SymbolicExpr>, output: &mut Vec<SymbolicExpr>) {
-    for child in children {
-        match child {
-            SymbolicExpr::Mul(inner) => flatten_mul(inner, output),
-            other => output.push(other),
+fn flatten_add(children: Vec<SymbolicExpr>) -> Vec<SymbolicExpr> {
+    fn append(children: Vec<SymbolicExpr>, output: &mut Vec<SymbolicExpr>) {
+        for child in children {
+            match child {
+                SymbolicExpr::Add(inner) => append(inner, output),
+                other => output.push(other),
+            }
         }
     }
+    if !children
+        .iter()
+        .any(|child| matches!(child, SymbolicExpr::Add(_)))
+    {
+        return children;
+    }
+    let mut output = Vec::with_capacity(children.len() * 2);
+    append(children, &mut output);
+    output
+}
+
+fn flatten_mul(children: Vec<SymbolicExpr>) -> Vec<SymbolicExpr> {
+    fn append(children: Vec<SymbolicExpr>, output: &mut Vec<SymbolicExpr>) {
+        for child in children {
+            match child {
+                SymbolicExpr::Mul(inner) => append(inner, output),
+                other => output.push(other),
+            }
+        }
+    }
+    if !children
+        .iter()
+        .any(|child| matches!(child, SymbolicExpr::Mul(_)))
+    {
+        return children;
+    }
+    let mut output = Vec::with_capacity(children.len() * 2);
+    append(children, &mut output);
+    output
 }
 
 fn normalize_add(
@@ -336,8 +513,7 @@ fn normalize_add(
     cancel: &dyn CancelFlag,
     depth: usize,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    let mut flat = Vec::new();
-    flatten_add(children, &mut flat);
+    let flat = flatten_add(children);
     if flat.len() > budget.max_terms {
         return Err(SymbolicError::limit(
             LimitKind::Terms,
@@ -346,7 +522,7 @@ fn normalize_add(
         ));
     }
     let mut dimension_groups: BTreeMap<[i8; 7], Vec<SymbolicExpr>> = BTreeMap::new();
-    let mut dimensionless: Vec<SymbolicExpr> = Vec::new();
+    let mut terms: Vec<(Option<SymbolicExpr>, Num)> = Vec::with_capacity(flat.len());
     for term in flat {
         checkpoint(cancel)?;
         match term {
@@ -359,50 +535,34 @@ fn normalize_add(
                     .or_default()
                     .push(*magnitude);
             }
-            other => dimensionless.push(other),
+            term if term.is_zero() => {}
+            term => {
+                let (coefficient, factor) = split_term_coefficient(term, budget, cancel, depth)?;
+                if !coefficient.is_zero() {
+                    terms.push((factor, coefficient));
+                }
+            }
         }
     }
 
-    let mut terms_map: BTreeMap<Option<SymbolicExpr>, Num> = BTreeMap::new();
-    for term in dimensionless {
-        checkpoint(cancel)?;
-        if term.is_zero() {
-            continue;
+    // Collect like terms. The sort is stable, so coefficients of equal factors
+    // are still added in source order.
+    terms.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut dimensionless_terms = Vec::with_capacity(terms.len());
+    let mut terms = terms.into_iter().peekable();
+    while let Some((factor, first)) = terms.next() {
+        let mut coefficient = Num::Exact(ExactRational::zero()).add(first, budget)?;
+        while let Some((_, next)) = terms.next_if(|(other, _)| *other == factor) {
+            coefficient = coefficient.add(next, budget)?;
         }
-        let (coefficient, factor) = split_term_coefficient(&term, budget, cancel, depth)?;
-        if coefficient.is_zero() {
-            continue;
-        }
-        match factor {
-            None => {
-                let entry = terms_map
-                    .entry(None)
-                    .or_insert(Num::Exact(ExactRational::zero()));
-                *entry = entry.add(coefficient, budget)?;
-            }
-            Some(factor) => {
-                let entry = terms_map
-                    .entry(Some(factor))
-                    .or_insert(Num::Exact(ExactRational::zero()));
-                *entry = entry.add(coefficient, budget)?;
-            }
-        }
-    }
-    let mut dimensionless_terms = Vec::new();
-    for (factor, coefficient) in terms_map {
         if coefficient.is_zero() {
             continue;
         }
         match factor {
             None => dimensionless_terms.push(coefficient.to_expr()),
+            Some(factor) if coefficient.is_one() => dimensionless_terms.push(factor),
             Some(factor) => {
-                if coefficient.is_one() {
-                    dimensionless_terms.push(factor);
-                } else {
-                    let mut factors = vec![coefficient.to_expr(), factor];
-                    factors.sort();
-                    dimensionless_terms.push(make_product(factors, budget)?);
-                }
+                dimensionless_terms.push(make_product(vec![coefficient.to_expr(), factor], budget)?)
             }
         }
     }
@@ -444,42 +604,80 @@ fn normalize_add(
             .next()
             .unwrap_or(SymbolicExpr::Exact(ExactRational::zero()))
     } else {
-        let raw = SymbolicExpr::Add(magnitudes);
-        normalize_inner(&raw, budget, cancel, depth + 1)?
+        normalize_inner(SymbolicExpr::Add(magnitudes), budget, cancel, depth + 1)?
     };
     normalize_quantity(magnitude, dimension, budget, cancel, depth)
 }
 
+/// Split a canonical term into its numeric coefficient and remaining factor.
 fn split_term_coefficient(
-    term: &SymbolicExpr,
+    term: SymbolicExpr,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
     depth: usize,
 ) -> Result<(Num, Option<SymbolicExpr>), SymbolicError> {
-    if let Some(number) = Num::from_expr(term) {
+    if let Some(number) = Num::from_expr(&term) {
         return Ok((number, None));
     }
-    if let SymbolicExpr::Mul(factors) = term {
-        let mut coefficient = Num::one();
-        let mut remaining = Vec::new();
-        for factor in factors {
-            if let Some(number) = Num::from_expr(factor) {
-                coefficient = coefficient.mul(number, budget)?;
-            } else {
-                remaining.push(factor.clone());
-            }
-        }
-        let factor = match remaining.len() {
-            0 => None,
-            1 => remaining.into_iter().next(),
-            _ => {
-                let raw = SymbolicExpr::Mul(remaining);
-                Some(normalize_inner(&raw, budget, cancel, depth + 1)?)
-            }
-        };
-        return Ok((coefficient, factor));
+    let SymbolicExpr::Mul(mut factors) = term else {
+        return Ok((Num::one(), Some(term)));
+    };
+    let mut coefficient = Num::one();
+    for number in factors.iter().filter_map(Num::from_expr) {
+        coefficient = coefficient.mul(number, budget)?;
     }
-    Ok((Num::one(), Some(term.clone())))
+    factors.retain(|factor| !factor.is_number());
+    let factor = match factors.len() {
+        0 | 1 => factors.pop(),
+        _ if depth + POLYNOMIAL_DEPTH <= budget.max_depth
+            && monomial_fingerprint(&factors).is_some() =>
+        {
+            Some(SymbolicExpr::Mul(factors))
+        }
+        _ => Some(normalize_inner(
+            SymbolicExpr::Mul(factors),
+            budget,
+            cancel,
+            depth + 1,
+        )?),
+    };
+    Ok((coefficient, factor))
+}
+
+/// Base that identifies the power group of a product factor.
+fn factor_base(factor: &SymbolicExpr) -> &SymbolicExpr {
+    match factor {
+        SymbolicExpr::Pow { base, .. } => base,
+        _ => factor,
+    }
+}
+
+/// Exponent of a product factor when it is an exact integer.
+fn factor_exponent(factor: &SymbolicExpr) -> Option<ExactRational> {
+    match factor {
+        SymbolicExpr::Pow { exponent, .. } => match exponent.as_ref() {
+            SymbolicExpr::Exact(value) if value.is_integer() => Some(*value),
+            _ => None,
+        },
+        _ => Some(ExactRational::one()),
+    }
+}
+
+/// Combined exponent of a run of factors with one base, or `None` when the
+/// factors have to stay as written (a symbolic or zero exponent, or a total of
+/// zero, whose value depends on the base being nonzero).
+fn combined_exponent(
+    group: &[SymbolicExpr],
+    budget: &SymbolicBudget,
+) -> Result<Option<ExactRational>, SymbolicError> {
+    let mut total = ExactRational::zero();
+    for factor in group {
+        match factor_exponent(factor) {
+            Some(exponent) if !exponent.is_zero() => total = total.add(exponent, budget)?,
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(total).filter(|total| !total.is_zero()))
 }
 
 fn normalize_mul(
@@ -488,8 +686,7 @@ fn normalize_mul(
     cancel: &dyn CancelFlag,
     depth: usize,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    let mut flat = Vec::new();
-    flatten_mul(children, &mut flat);
+    let flat = flatten_mul(children);
     if flat.len() > budget.max_terms {
         return Err(SymbolicError::limit(
             LimitKind::Terms,
@@ -533,71 +730,43 @@ fn normalize_mul(
         return normalize_quantity(zero, dimension, budget, cancel, depth);
     }
 
-    #[derive(Debug)]
-    struct FactorGroup {
-        base: SymbolicExpr,
-        integer_exponent: Option<ExactRational>,
-        has_zero_exponent: bool,
-        originals: Vec<SymbolicExpr>,
-    }
-
-    let mut groups: BTreeMap<SymbolicExpr, FactorGroup> = BTreeMap::new();
-    for factor in other_factors {
-        let (base, exponent, original) = match &factor {
-            SymbolicExpr::Pow { base, exponent } => {
-                ((**base).clone(), (**exponent).clone(), factor.clone())
-            }
-            _ => (
-                factor.clone(),
-                SymbolicExpr::Exact(ExactRational::one()),
-                factor.clone(),
-            ),
-        };
-        let integer = match &exponent {
-            SymbolicExpr::Exact(value) if value.is_integer() => Some(*value),
-            _ => None,
-        };
-        let zero_exponent = integer.is_some_and(|value| value.is_zero());
-        let group = groups.entry(base.clone()).or_insert_with(|| FactorGroup {
-            base,
-            integer_exponent: Some(ExactRational::zero()),
-            has_zero_exponent: false,
-            originals: Vec::new(),
-        });
-        group.originals.push(original);
-        group.has_zero_exponent |= zero_exponent;
-        group.integer_exponent = match (group.integer_exponent, integer) {
-            (Some(current), Some(value)) => Some(current.add(value, budget)?),
-            _ => None,
-        };
-    }
-    let mut combined: Vec<SymbolicExpr> = Vec::new();
-    for group in groups.into_values() {
-        if group.has_zero_exponent {
-            combined.extend(group.originals);
+    // Bring powers of one base together; the sort keeps their source order.
+    other_factors.sort_by(|a, b| factor_base(a).cmp(factor_base(b)));
+    let mut combined: Vec<SymbolicExpr> = Vec::with_capacity(other_factors.len() + 1);
+    let mut rest = other_factors.into_iter().peekable();
+    while let Some(first) = rest.next() {
+        let start = combined.len();
+        combined.push(first);
+        while let Some(next) =
+            rest.next_if(|next| factor_base(next) == factor_base(&combined[start]))
+        {
+            combined.push(next);
+        }
+        let single = combined.len() == start + 1;
+        if single && !matches!(combined[start], SymbolicExpr::Pow { .. }) {
             continue;
         }
-        match group.integer_exponent {
-            Some(exponent) if exponent.is_zero() => {
-                combined.extend(group.originals);
+        let Some(exponent) = combined_exponent(&combined[start..], budget)? else {
+            continue;
+        };
+        combined.truncate(start + 1);
+        let base = match combined.pop() {
+            Some(SymbolicExpr::Pow { base, .. }) => base,
+            Some(base) => Box::new(base),
+            None => continue,
+        };
+        combined.push(if exponent == ExactRational::one() {
+            *base
+        } else {
+            SymbolicExpr::Pow {
+                base,
+                exponent: Box::new(SymbolicExpr::Exact(exponent)),
             }
-            Some(exponent) => {
-                if exponent == ExactRational::one() {
-                    combined.push(group.base);
-                } else {
-                    combined.push(SymbolicExpr::Pow {
-                        base: Box::new(group.base),
-                        exponent: Box::new(SymbolicExpr::Exact(exponent)),
-                    });
-                }
-            }
-            None => combined.extend(group.originals),
-        }
+        });
     }
     if !coefficient.is_one() {
         combined.push(coefficient.to_expr());
     }
-    combined.sort();
     if combined.is_empty() {
         let magnitude = coefficient.to_expr();
         if dimension.is_dimensionless() {
@@ -710,11 +879,10 @@ fn normalize_pow(
             1 => SymbolicExpr::Constant(Constant::ImaginaryUnit),
             2 => SymbolicExpr::Exact(ExactRational::new(-1, 1)?),
             _ => {
-                let mut factors = vec![
+                let factors = vec![
                     SymbolicExpr::Exact(ExactRational::new(-1, 1)?),
                     SymbolicExpr::Constant(Constant::ImaginaryUnit),
                 ];
-                factors.sort();
                 make_product(factors, budget)?
             }
         });
@@ -936,11 +1104,10 @@ fn normalize_call(
                         if root == ExactRational::one() {
                             return Ok(SymbolicExpr::Constant(Constant::ImaginaryUnit));
                         }
-                        let mut factors = vec![
+                        let factors = vec![
                             SymbolicExpr::Exact(root),
                             SymbolicExpr::Constant(Constant::ImaginaryUnit),
                         ];
-                        factors.sort();
                         return make_product(factors, budget);
                     }
                 }
@@ -1127,5 +1294,71 @@ fn make_product(
             .next()
             .unwrap_or(SymbolicExpr::Exact(ExactRational::one()))),
         _ => Ok(SymbolicExpr::Mul(factors)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::SymbolicContext;
+
+    fn parsed(text: &str) -> SymbolicExpr {
+        let context = SymbolicContext::default();
+        context.parse_expr(text).expect(text)
+    }
+
+    #[test]
+    fn canonical_polynomials_are_recognised_and_left_alone() {
+        let budget = SymbolicBudget::default();
+        let context = SymbolicContext::default();
+        for text in [
+            "x",
+            "7/3",
+            "x^2",
+            "3*x*y^2",
+            "x + y + 1",
+            "x*y + 2*x*y^2 + 3/4",
+            "x^-2 + x^-1 + 5",
+        ] {
+            let expr = parsed(text);
+            assert!(is_canonical(&expr, &budget), "{text}: {expr:?}");
+            assert_eq!(
+                normalize_inner(expr.clone(), &budget, &NoCancel, 1),
+                Ok(expr)
+            );
+        }
+        let power = parsed("(x + y + z + 1)^4");
+        let expanded = context.expand(&power, &NoCancel).expect("expand");
+        assert!(is_canonical(&expanded, &budget));
+        assert_eq!(
+            normalize_inner(expanded.clone(), &budget, &NoCancel, 1),
+            Ok(expanded)
+        );
+    }
+
+    #[test]
+    fn expressions_that_still_need_work_are_not_called_canonical() {
+        let budget = SymbolicBudget::default();
+        let (x, y) = (SymbolicExpr::symbol("x"), SymbolicExpr::symbol("y"));
+        let number = |value| SymbolicExpr::integer(value).expect("integer");
+        let product = |factors: &[&SymbolicExpr]| {
+            SymbolicExpr::Mul(factors.iter().copied().cloned().collect())
+        };
+        for expr in [
+            SymbolicExpr::Add(vec![y.clone(), x.clone()]),
+            SymbolicExpr::Add(vec![x.clone(), x.clone()]),
+            SymbolicExpr::Add(vec![number(1), number(2)]),
+            SymbolicExpr::Add(vec![number(0), x.clone()]),
+            SymbolicExpr::Add(vec![product(&[&number(2), &x]), product(&[&number(3), &x])]),
+            product(&[&number(1), &x]),
+            product(&[&y, &x]),
+            product(&[&x, &product(&[&x, &y])]),
+            SymbolicExpr::Pow {
+                base: Box::new(x.clone()),
+                exponent: Box::new(number(1)),
+            },
+        ] {
+            assert!(!is_canonical(&expr, &budget), "{expr:?}");
+        }
     }
 }

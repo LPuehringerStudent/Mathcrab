@@ -4,6 +4,7 @@ pub mod ast;
 pub mod calculus;
 pub mod error;
 pub mod eval;
+mod hash;
 pub mod linalg;
 mod numeric;
 mod ops;
@@ -43,5 +44,5 @@ pub use value::{
 /// Parsers use this to recognise literals such as `20 °C` at atom level before
 /// implicit multiplication would otherwise treat the symbol as a factor.
 pub fn is_affine_unit(symbol: &str) -> bool {
-    lookup_unit_info(symbol).is_some_and(|info| info.scale.is_affine())
+    mathcrab_units::is_affine_symbol(symbol)
 }

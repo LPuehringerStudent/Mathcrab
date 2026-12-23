@@ -107,13 +107,45 @@ fn check_bits(value: i128, budget: &SymbolicBudget) -> Result<(), SymbolicError>
 }
 
 /// Compute `gcd(a, b)` for non-negative `u128` values.
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+///
+/// 128-bit remainders are slow, so the reduction drops to a division-free
+/// 64-bit loop as soon as both operands fit.
+pub(crate) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    if a == 1 || b == 1 {
+        return 1;
+    }
     while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
+        if let (Ok(a), Ok(b)) = (u64::try_from(a), u64::try_from(b)) {
+            return u128::from(gcd_u64(a, b));
+        }
+        (a, b) = (b, a % b);
     }
     a
+}
+
+/// Binary gcd.
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return a | b;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    while b != 0 {
+        b >>= b.trailing_zeros();
+        (a, b) = (a.min(b), a.abs_diff(b));
+    }
+    a << shift
+}
+
+/// Divide by a positive divisor, in 64 bits when both operands fit.
+fn divide(value: i128, divisor: i128) -> i128 {
+    if divisor == 1 {
+        return value;
+    }
+    match (i64::try_from(value), i64::try_from(divisor)) {
+        (Ok(value), Ok(divisor)) => i128::from(value / divisor),
+        _ => value / divisor,
+    }
 }
 
 /// Compare two unsigned 128-bit products without overflow.
@@ -165,6 +197,13 @@ impl ExactRational {
         }
     }
 
+    pub(crate) const fn from_u16(value: u16) -> Self {
+        Self {
+            numerator: value as i128,
+            denominator: 1,
+        }
+    }
+
     /// Construct a canonical rational, reducing and normalizing the sign.
     ///
     /// Construction validates against the default integer-bit budget so an
@@ -198,12 +237,18 @@ impl ExactRational {
         if num == 0 {
             return Ok(Self::zero());
         }
+        if den == 1 {
+            return Ok(Self {
+                numerator: num,
+                denominator: 1,
+            });
+        }
         let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs());
         let g_i128 = i128::try_from(g).map_err(|_| SymbolicError::Overflow {
             what: "rational reduction",
         })?;
-        num /= g_i128;
-        den /= g_i128;
+        num = divide(num, g_i128);
+        den = divide(den, g_i128);
         check_bits(num, budget)?;
         check_bits(den, budget)?;
         Ok(Self {
@@ -340,12 +385,25 @@ impl ExactRational {
 
     /// Checked addition with bit cap.
     pub fn add(self, rhs: Self, budget: &SymbolicBudget) -> Result<Self, SymbolicError> {
+        if self.denominator == 1 && rhs.denominator == 1 {
+            let numerator =
+                self.numerator
+                    .checked_add(rhs.numerator)
+                    .ok_or(SymbolicError::Overflow {
+                        what: "rational addition",
+                    })?;
+            check_bits(numerator, budget)?;
+            return Ok(Self {
+                numerator,
+                denominator: 1,
+            });
+        }
         let g = gcd_u128(self.denominator as u128, rhs.denominator as u128);
         let g_i128 = i128::try_from(g).map_err(|_| SymbolicError::Overflow {
             what: "rational addition",
         })?;
-        let lhs_scale = rhs.denominator / g_i128;
-        let rhs_scale = self.denominator / g_i128;
+        let lhs_scale = divide(rhs.denominator, g_i128);
+        let rhs_scale = divide(self.denominator, g_i128);
 
         let lhs_term = self
             .numerator
@@ -391,17 +449,24 @@ impl ExactRational {
         let g2_i128 = i128::try_from(g2).map_err(|_| SymbolicError::Overflow {
             what: "rational multiplication",
         })?;
-        let a = self.numerator / g1_i128;
-        let d = rhs.denominator / g1_i128;
-        let c = rhs.numerator / g2_i128;
-        let b = self.denominator / g2_i128;
+        let a = divide(self.numerator, g1_i128);
+        let d = divide(rhs.denominator, g1_i128);
+        let c = divide(rhs.numerator, g2_i128);
+        let b = divide(self.denominator, g2_i128);
         let numerator = a.checked_mul(c).ok_or(SymbolicError::Overflow {
             what: "rational multiplication",
         })?;
         let denominator = b.checked_mul(d).ok_or(SymbolicError::Overflow {
             what: "rational multiplication",
         })?;
-        Self::new_with_budget(numerator, denominator, budget)
+        // Both inputs are reduced and the cross factors are gone, so the
+        // product is already in lowest terms.
+        check_bits(numerator, budget)?;
+        check_bits(denominator, budget)?;
+        Ok(Self {
+            numerator,
+            denominator,
+        })
     }
 
     /// Checked division with bit cap.
@@ -454,6 +519,9 @@ impl ExactRational {
         }
         if lhs_sign == 0 {
             return Ordering::Equal;
+        }
+        if self.denominator == rhs.denominator {
+            return self.numerator.cmp(&rhs.numerator);
         }
         let cmp = cmp_products(
             self.numerator.unsigned_abs(),

@@ -85,6 +85,9 @@ pub(crate) fn matrix_product(lhs: &Matrix, rhs: &Matrix) -> Result<Matrix, Value
         .rows
         .checked_mul(rhs.cols)
         .ok_or_else(|| invalid_argument("matrix product shape overflows"))?;
+    if let Some(data) = real_matrix_product(lhs, rhs) {
+        return Matrix::new(lhs.rows, rhs.cols, data);
+    }
     let mut data = Vec::with_capacity(capacity);
     for row in 0..lhs.rows {
         for col in 0..rhs.cols {
@@ -104,6 +107,43 @@ pub(crate) fn matrix_product(lhs: &Matrix, rhs: &Matrix) -> Result<Matrix, Value
         }
     }
     Matrix::new(lhs.rows, rhs.cols, data)
+}
+
+/// Elements of a matrix whose entries are all plain real numbers.
+fn real_elements(items: &[Value]) -> Option<Vec<f64>> {
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Number(Number::Real(x)) => Some(*x),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Product of two conforming real matrices. Overflow anywhere returns `None`
+/// so that the checked element-wise product reports it.
+fn real_matrix_product(lhs: &Matrix, rhs: &Matrix) -> Option<Vec<Value>> {
+    let left = real_elements(&lhs.data)?;
+    let right = real_elements(&rhs.data)?;
+    let mut data = Vec::with_capacity(lhs.rows * rhs.cols);
+    let mut sums = vec![0.0; rhs.cols];
+    for row in left.chunks_exact(lhs.cols) {
+        sums.fill(0.0);
+        for (factor, values) in row.iter().zip(right.chunks_exact(rhs.cols)) {
+            for (sum, value) in sums.iter_mut().zip(values) {
+                *sum += factor * value;
+            }
+        }
+        // An infinite or undefined intermediate sum never becomes finite again.
+        if sums.iter().any(|sum| !sum.is_finite()) {
+            return None;
+        }
+        data.extend(
+            sums.iter()
+                .map(|&sum| Value::Number(Number::Real(sum + 0.0))),
+        );
+    }
+    Some(data)
 }
 
 fn matrix_vector_product(matrix: &Matrix, vector: &[Value]) -> Result<Value, ValueError> {
@@ -493,11 +533,11 @@ impl Value {
             (Value::Number(a), Value::Number(b)) => a.checked_mul(*b).map(Value::Number),
             (Value::Number(scalar), Value::Quantity(q)) => {
                 let value = scalar.checked_mul(q.value)?;
-                Value::quantity(value, q.dim, q.display.clone())
+                Ok(Value::linear_quantity(value, q.dim, q.display.clone()))
             }
             (Value::Quantity(q), Value::Number(scalar)) => {
                 let value = q.value.checked_mul(*scalar)?;
-                Value::quantity(value, q.dim, q.display.clone())
+                Ok(Value::linear_quantity(value, q.dim, q.display.clone()))
             }
             (Value::Quantity(a), Value::Quantity(b)) => {
                 let dim = a
@@ -505,7 +545,7 @@ impl Value {
                     .checked_mul(b.dim)
                     .ok_or(ValueError::DimensionOverflow)?;
                 let value = a.value.checked_mul(b.value)?;
-                Value::quantity(value, dim, None)
+                Ok(Value::linear_quantity(value, dim, None))
             }
             (Value::Vector(items), scalar) if is_numeric(scalar) => scale_vector(items, scalar),
             (scalar, Value::Vector(items)) if is_numeric(scalar) => scale_vector(items, scalar),
@@ -539,11 +579,11 @@ impl Value {
                 let dim = Dimension::DIMENSIONLESS
                     .checked_div(b.dim)
                     .ok_or(ValueError::DimensionOverflow)?;
-                Value::quantity(value, dim, None)
+                Ok(Value::linear_quantity(value, dim, None))
             }
             (Value::Quantity(a), Value::Number(b)) => {
                 let value = a.value.checked_div(*b)?;
-                Value::quantity(value, a.dim, a.display.clone())
+                Ok(Value::linear_quantity(value, a.dim, a.display.clone()))
             }
             (Value::Quantity(a), Value::Quantity(b)) => {
                 let value = a.value.checked_div(b.value)?;
@@ -551,7 +591,7 @@ impl Value {
                     .dim
                     .checked_div(b.dim)
                     .ok_or(ValueError::DimensionOverflow)?;
-                Value::quantity(value, dim, None)
+                Ok(Value::linear_quantity(value, dim, None))
             }
             (Value::Vector(items), scalar) if is_numeric(scalar) => divide_vector(items, scalar),
             (Value::Matrix(matrix), scalar) if is_numeric(scalar) => divide_matrix(matrix, scalar),
@@ -595,7 +635,7 @@ impl Value {
                 let n = exp as i8;
                 let dim = q.dim.checked_powi(n).ok_or(ValueError::DimensionOverflow)?;
                 let value = q.value.checked_pow(Number::Real(exp))?;
-                Value::quantity(value, dim, None)
+                Ok(Value::linear_quantity(value, dim, None))
             }
             (Value::Matrix(matrix), exponent) => matrix_pow(matrix, exponent),
             (a, b) if is_numeric(a) && is_numeric(b) => Err(ValueError::NonScalarExponent),
@@ -619,7 +659,7 @@ impl Value {
                     return Err(ValueError::InvalidTemperatureOperation);
                 }
                 let value = q.value.checked_neg()?;
-                Value::quantity(value, q.dim, q.display.clone())
+                Ok(Value::linear_quantity(value, q.dim, q.display.clone()))
             }
             Value::Vector(items) => {
                 let mut data = Vec::with_capacity(items.len());
@@ -786,7 +826,7 @@ fn add_sub_quantities(
             a.value.checked_add(b.value)?
         };
         let display = a.display.clone().or_else(|| b.display.clone());
-        return Value::quantity(value, a.dim, display);
+        return Ok(Value::linear_quantity(value, a.dim, display));
     }
 
     if a_point && b_point {
@@ -873,6 +913,18 @@ fn compare_numbers(op: CompareOp, a: Number, b: Number) -> Result<bool, ValueErr
         CompareOp::Ge => fuzzy_ge(n1, n2),
         CompareOp::Eq | CompareOp::Ne => false,
     })
+}
+
+/// Evaluate a comparison operator on two real numbers.
+pub(crate) fn compare_reals(op: CompareOp, a: f64, b: f64) -> bool {
+    match op {
+        CompareOp::Eq => fuzzy_equal_real(a, b),
+        CompareOp::Ne => !fuzzy_equal_real(a, b),
+        CompareOp::Lt => fuzzy_lt(a, b),
+        CompareOp::Le => fuzzy_le(a, b),
+        CompareOp::Gt => fuzzy_gt(a, b),
+        CompareOp::Ge => fuzzy_ge(a, b),
+    }
 }
 
 /// Evaluate a comparison operator on two values.

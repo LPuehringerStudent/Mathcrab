@@ -1,11 +1,12 @@
 //! Sparse multivariate polynomials and rational functions over exact rationals.
 
 use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::canonical::normalize_with_budget;
+use crate::canonical::normalize_budgeted_cancel;
 use crate::error::{CancelFlag, DomainError, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
-use crate::exact::ExactRational;
+use crate::exact::{ExactRational, gcd_u128};
 use crate::expr::{Symbol, SymbolicExpr};
 
 /// A monomial key: a sorted map of symbols to non-negative integer exponents.
@@ -95,9 +96,37 @@ impl Monomial {
 
     /// Product of two monomials.
     pub fn multiply(&self, rhs: &Self) -> Result<Self, SymbolicError> {
-        let mut factors = self.factors.clone();
-        factors.extend(rhs.factors.iter().cloned());
-        Self::new(factors)
+        if rhs.factors.is_empty() {
+            return Ok(self.clone());
+        }
+        if self.factors.is_empty() {
+            return Ok(rhs.clone());
+        }
+        // Merge the two sorted factor lists.
+        let mut factors = Vec::with_capacity(self.factors.len() + rhs.factors.len());
+        let (mut lhs, mut rhs) = (self.factors.as_slice(), rhs.factors.as_slice());
+        while let ([a, lhs_rest @ ..], [b, rhs_rest @ ..]) = (lhs, rhs) {
+            match a.0.cmp(&b.0) {
+                Ordering::Less => {
+                    factors.push(a.clone());
+                    lhs = lhs_rest;
+                }
+                Ordering::Greater => {
+                    factors.push(b.clone());
+                    rhs = rhs_rest;
+                }
+                Ordering::Equal => {
+                    let exponent = a.1.checked_add(b.1).ok_or(SymbolicError::Overflow {
+                        what: "monomial exponent",
+                    })?;
+                    factors.push((a.0.clone(), exponent));
+                    (lhs, rhs) = (lhs_rest, rhs_rest);
+                }
+            }
+        }
+        factors.extend_from_slice(lhs);
+        factors.extend_from_slice(rhs);
+        Ok(Self { factors })
     }
 
     /// Monomial power.
@@ -151,27 +180,26 @@ impl Monomial {
 }
 
 impl Ord for Monomial {
+    /// Graded lexicographic: by total degree, then the higher exponent of the
+    /// earliest differing (lexicographically smaller) symbol is *smaller*.
     fn cmp(&self, other: &Self) -> Ordering {
         let degree = self.total_degree().cmp(&other.total_degree());
         if degree != Ordering::Equal {
             return degree;
         }
-        let mut symbols: BTreeSet<&Symbol> = BTreeSet::new();
-        for (symbol, _) in &self.factors {
-            symbols.insert(symbol);
-        }
-        for (symbol, _) in &other.factors {
-            symbols.insert(symbol);
-        }
-        for symbol in symbols {
-            let lhs = self.exponent(symbol);
-            let rhs = other.exponent(symbol);
-            if lhs != rhs {
-                // Graded lexicographic: higher exponent of the earlier
-                // (lexicographically smaller) symbol is greater.
-                return rhs.cmp(&lhs);
+        // Both factor lists are sorted by symbol, so the first position where
+        // they differ holds the earliest symbol with different exponents.
+        for ((lhs, lhs_exponent), (rhs, rhs_exponent)) in self.factors.iter().zip(&other.factors) {
+            match lhs.cmp(rhs) {
+                Ordering::Less => return Ordering::Less,
+                Ordering::Greater => return Ordering::Greater,
+                Ordering::Equal if lhs_exponent != rhs_exponent => {
+                    return rhs_exponent.cmp(lhs_exponent);
+                }
+                Ordering::Equal => {}
             }
         }
+        // Equal total degrees and equal common prefix leave nothing over.
         Ordering::Equal
     }
 }
@@ -214,25 +242,25 @@ fn insert_term(
         return Ok(());
     }
     check_coeff_bits(coefficient, budget)?;
-    let existing = map.get(&monomial).copied();
-    match existing {
-        Some(current) => {
-            let sum = current.add(coefficient, budget)?;
+    let len = map.len();
+    match map.entry(monomial) {
+        Entry::Occupied(mut entry) => {
+            let sum = entry.get().add(coefficient, budget)?;
             if sum.is_zero() {
-                map.remove(&monomial);
+                entry.remove();
             } else {
-                map.insert(monomial, sum);
+                entry.insert(sum);
             }
         }
-        None => {
-            if map.len() >= budget.max_terms {
+        Entry::Vacant(entry) => {
+            if len >= budget.max_terms {
                 return Err(SymbolicError::limit(
                     LimitKind::Terms,
-                    map.len().saturating_add(1),
+                    len.saturating_add(1),
                     budget.max_terms,
                 ));
             }
-            map.insert(monomial, coefficient);
+            entry.insert(coefficient);
         }
     }
     Ok(())
@@ -432,12 +460,22 @@ impl Poly {
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
-        let mut map = self.terms.clone();
+        let mut sum = self.clone();
+        sum.add_assign(rhs, budget, cancel)?;
+        Ok(sum)
+    }
+
+    fn add_assign(
+        &mut self,
+        rhs: &Self,
+        budget: &SymbolicBudget,
+        cancel: &dyn CancelFlag,
+    ) -> Result<(), SymbolicError> {
         for (monomial, coefficient) in &rhs.terms {
             checkpoint(cancel)?;
-            insert_term(&mut map, monomial.clone(), *coefficient, budget)?;
+            insert_term(&mut self.terms, monomial.clone(), *coefficient, budget)?;
         }
-        Ok(Self { terms: map })
+        Ok(())
     }
 
     /// Polynomial subtraction.
@@ -460,6 +498,12 @@ impl Poly {
     ) -> Result<Self, SymbolicError> {
         if self.is_zero() || rhs.is_zero() {
             return Ok(Self::zero());
+        }
+        if rhs.is_one() {
+            return Ok(self.clone());
+        }
+        if self.is_one() {
+            return Ok(rhs.clone());
         }
         let mut map = BTreeMap::new();
         for (lhs_monomial, lhs_coeff) in &self.terms {
@@ -649,31 +693,15 @@ impl Poly {
         let mut coefficients: BTreeMap<u32, Poly> = BTreeMap::new();
         for (monomial, coefficient) in &self.terms {
             let exponent = monomial.exponent(variable);
-            let factor_pos = monomial
-                .factors()
-                .iter()
-                .position(|(symbol, _)| symbol == variable);
-            let reduced = match factor_pos {
-                None => monomial.clone(),
-                Some(index) => {
-                    let mut factors = monomial.factors().to_vec();
-                    factors.remove(index);
-                    Monomial { factors }
-                }
-            };
-            let term = Poly::monomial(reduced, *coefficient);
-            let entry = coefficients.entry(exponent).or_insert_with(Poly::zero);
-            // Sum terms with the same reduced monomial.
-            let mut map = entry.terms.clone();
-            if let Some((m, c)) = term.terms.iter().next() {
-                // Insertion never overflows the default term budget for one term.
-                let sum = match map.get(m).copied() {
-                    Some(existing) => existing.add(*c, &SymbolicBudget::default()).unwrap_or(*c),
-                    None => *c,
-                };
-                map.insert(m.clone(), sum);
-            }
-            *entry = Poly { terms: map };
+            let mut reduced = monomial.clone();
+            reduced.factors.retain(|(symbol, _)| symbol != variable);
+            // Terms of one power of `variable` are distinct monomials, so what
+            // is left of them is distinct too.
+            coefficients
+                .entry(exponent)
+                .or_insert_with(Poly::zero)
+                .terms
+                .insert(reduced, *coefficient);
         }
         coefficients.retain(|_, poly| !poly.is_zero());
         coefficients
@@ -1001,61 +1029,43 @@ impl Poly {
         if self.is_zero() {
             return Ok(SymbolicExpr::Exact(ExactRational::zero()));
         }
-        let mut terms = Vec::new();
+        let mut terms = Vec::with_capacity(self.terms.len());
         for (monomial, coefficient) in &self.terms {
             checkpoint(cancel)?;
-            let mut factors = Vec::new();
-            if *coefficient != ExactRational::one() {
-                factors.push(SymbolicExpr::Exact(*coefficient));
-            }
-            let mut monomial_empty = true;
-            let mut single_monomial_factor: Option<SymbolicExpr> = None;
+            let mut factors = Vec::with_capacity(monomial.factors().len());
             for (symbol, exponent) in monomial.factors() {
-                monomial_empty = false;
-                let factor = if *exponent == 1 {
-                    SymbolicExpr::Symbol(symbol.clone())
+                let symbol = SymbolicExpr::Symbol(symbol.clone());
+                factors.push(if *exponent == 1 {
+                    symbol
                 } else {
                     SymbolicExpr::Pow {
-                        base: Box::new(SymbolicExpr::Symbol(symbol.clone())),
+                        base: Box::new(symbol),
                         exponent: Box::new(SymbolicExpr::Exact(
                             ExactRational::integer_with_budget(i128::from(*exponent), budget)?,
                         )),
                     }
-                };
-                if single_monomial_factor.is_some() {
-                    single_monomial_factor = None;
-                    factors.push(factor);
-                } else if monomial.factors().len() == 1 {
-                    single_monomial_factor = Some(factor);
-                } else {
-                    factors.push(factor);
-                }
+                });
             }
-            if let Some(factor) = single_monomial_factor {
-                factors.push(factor);
-            }
-            if monomial_empty && factors.is_empty() {
-                terms.push(SymbolicExpr::Exact(ExactRational::one()));
-            } else if factors.len() == 1 {
-                terms.push(
-                    factors
-                        .into_iter()
-                        .next()
-                        .unwrap_or(SymbolicExpr::Exact(ExactRational::one())),
-                );
-            } else {
-                terms.push(SymbolicExpr::Mul(factors));
-            }
+            factors.sort_unstable();
+            let product = match factors.len() {
+                0 | 1 => factors.pop(),
+                _ => Some(SymbolicExpr::Mul(factors)),
+            };
+            let number = SymbolicExpr::Exact(*coefficient);
+            terms.push(match product {
+                None => number,
+                Some(product) if *coefficient == ExactRational::one() => product,
+                Some(product) => SymbolicExpr::Mul(vec![number, product]),
+            });
         }
+        // Already in canonical order, so that canonicalization recognises it.
+        terms.sort_unstable();
         let raw = if terms.len() == 1 {
-            terms
-                .into_iter()
-                .next()
-                .unwrap_or(SymbolicExpr::Exact(ExactRational::zero()))
+            terms.swap_remove(0)
         } else {
             SymbolicExpr::Add(terms)
         };
-        normalize_with_budget(&raw, budget)
+        normalize_budgeted_cancel(raw, budget, cancel)
     }
 
     /// Convert a canonical expression to an unreduced rational function when
@@ -1074,6 +1084,18 @@ impl Poly {
             Ok(None)
         }
     }
+}
+
+fn univariate_gcd(
+    lhs: &Poly,
+    rhs: &Poly,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Option<Poly> {
+    let (variable, lhs) = lhs.to_univariate(budget).ok()??;
+    let (_, rhs) = rhs.to_univariate(budget).ok()??;
+    let gcd = uni_gcd(&lhs, &rhs, budget, cancel).ok()?;
+    Poly::from_univariate(&variable, &gcd, budget).ok()
 }
 
 fn gcd_recursive(
@@ -1100,6 +1122,15 @@ fn gcd_recursive(
     let common: BTreeSet<Symbol> = lhs_vars.intersection(&rhs_vars).cloned().collect();
     if common.is_empty() {
         return Ok(Poly::one());
+    }
+    // Two polynomials in one variable: the monic gcd is unique, so Euclid's
+    // algorithm on dense coefficients gives the same answer as the general
+    // pseudo-remainder sequence. A limit hit on the way falls through to it.
+    if lhs_vars.len() == 1
+        && rhs_vars.len() == 1
+        && let Some(gcd) = univariate_gcd(lhs, rhs, budget, cancel)
+    {
+        return Ok(gcd);
     }
     // Extract a common monomial factor first.
     let monomial = lhs
@@ -1362,6 +1393,36 @@ fn uni_evaluate(
     Ok(result)
 }
 
+/// Whether `value` is a root of the polynomial.
+fn is_root(
+    coefficients: &[ExactRational],
+    value: ExactRational,
+    budget: &SymbolicBudget,
+) -> Result<bool, SymbolicError> {
+    if let Some(remainder) = scaled_value(coefficients, value) {
+        return Ok(remainder == 0);
+    }
+    Ok(uni_evaluate(coefficients, value, budget)?.is_zero())
+}
+
+/// Integer multiple of the polynomial's value at `p/q`: Horner's rule on
+/// `sum(c_k p^k q^(n-k))` needs no reduction to lowest terms. `None` when a
+/// coefficient is fractional or an intermediate does not fit.
+fn scaled_value(coefficients: &[ExactRational], value: ExactRational) -> Option<i64> {
+    let p = i64::try_from(value.numerator_i128()).ok()?;
+    let q = i64::try_from(value.denominator_i128()).ok()?;
+    let mut scale = 1_i64;
+    let mut total = 0_i64;
+    for coefficient in coefficients.iter().rev() {
+        let coefficient = i64::try_from(coefficient.as_integer()?).ok()?;
+        total = total
+            .checked_mul(p)?
+            .checked_add(coefficient.checked_mul(scale)?)?;
+        scale = scale.checked_mul(q)?;
+    }
+    Some(total)
+}
+
 fn uni_square_free(
     coefficients: &[ExactRational],
     budget: &SymbolicBudget,
@@ -1400,15 +1461,6 @@ fn uni_square_free(
         }
     }
     Ok(output)
-}
-
-fn int_gcd(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
 }
 
 fn int_sqrt(value: u128) -> Option<u128> {
@@ -1477,7 +1529,7 @@ fn primitive_integer_form(
     let mut lcm = 1u128;
     for value in &coeffs {
         let denominator = value.denominator_i128().unsigned_abs();
-        let gcd = int_gcd(lcm, denominator);
+        let gcd = gcd_u128(lcm, denominator);
         lcm = (lcm / gcd)
             .checked_mul(denominator)
             .ok_or(SymbolicError::Overflow {
@@ -1508,7 +1560,7 @@ fn primitive_integer_form(
     }
     let mut gcd = 0u128;
     for integer in &integers {
-        gcd = int_gcd(gcd, integer.unsigned_abs());
+        gcd = gcd_u128(gcd, integer.unsigned_abs());
     }
     if gcd == 0 {
         return Ok((ExactRational::zero(), vec![0]));
@@ -1656,8 +1708,7 @@ fn factor_squarefree_part(
                 if uni_degree(&current).is_none() || uni_degree(&current) == Some(0) {
                     break;
                 }
-                let evaluation = uni_evaluate(&current, root, budget)?;
-                if evaluation.is_zero() {
+                if is_root(&current, root, budget)? {
                     let negative = root.neg(budget)?;
                     let linear = vec![negative, ExactRational::one()];
                     current = uni_div_exact(&current, &linear, budget, cancel)?;
@@ -1896,6 +1947,12 @@ impl RationalFunction {
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
+        if self.denominator.is_one() && rhs.denominator.is_one() {
+            return Ok(Self {
+                numerator: self.numerator.add(&rhs.numerator, budget, cancel)?,
+                denominator: Poly::one(),
+            });
+        }
         let lhs_num = self.numerator.mul(&rhs.denominator, budget, cancel)?;
         let rhs_num = rhs.numerator.mul(&self.denominator, budget, cancel)?;
         let numerator = lhs_num.add(&rhs_num, budget, cancel)?;
@@ -2005,7 +2062,7 @@ impl RationalFunction {
         } else {
             SymbolicExpr::Mul(vec![numerator, inverse])
         };
-        normalize_with_budget(&raw, budget)
+        normalize_budgeted_cancel(raw, budget, cancel)
     }
 
     /// Convert a canonical expression to an unreduced rational function.
@@ -2032,7 +2089,12 @@ impl RationalFunction {
                     let Some(term_rf) = Self::from_expr(term, budget, cancel)? else {
                         return Ok(None);
                     };
-                    accumulator = accumulator.add(&term_rf, budget, cancel)?;
+                    if accumulator.denominator.is_one() && term_rf.denominator.is_one() {
+                        let sum = &mut accumulator.numerator;
+                        sum.add_assign(&term_rf.numerator, budget, cancel)?;
+                    } else {
+                        accumulator = accumulator.add(&term_rf, budget, cancel)?;
+                    }
                 }
                 Ok(Some(accumulator))
             }
