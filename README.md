@@ -6,11 +6,12 @@ Mathcrab aims to be a free, cross-platform alternative to PTC Mathcad Prime:
 write math the way it looks on paper, with live evaluation and real units,
 on a free-form page that doubles as documentation.
 
-> **Status: 0.1 – first usable release.** The desktop app and the `mathcrab` CLI can
-> write, evaluate, save and export worksheets with units. It is still early software:
-> check results before relying on them for real engineering work. Plots, solve blocks
-> and symbolic math come later; see [`docs/roadmap.md`](docs/roadmap.md).
-> Contributions and ideas are very welcome.
+> **Status: 1.0 release.** The desktop app (`mathcrab-app`) and `mathcrab` CLI
+> provide live 2D structural math editing, full dimensional analysis and physical
+> units, symbolic algebra, numerical calculus/ODE/optimization solvers,
+> XY/polar/contour/3D plots, solve blocks, collapsible areas, rich text with
+> inline math, direct `.mcdx` import, and PDF/HTML/RTF export across Linux,
+> Windows and macOS. Contributions and feedback are welcome.
 
 ## Goals
 
@@ -47,13 +48,17 @@ cargo run -p mathcrab-cli -- convert input.mcdx output.mcrab
 | Crate | Purpose |
 |---|---|
 | [`mathcrab-units`](crates/mathcrab-units) | Dimensions, quantities, unit catalog and conversions |
-| [`mathcrab-core`](crates/mathcrab-core) | Expression AST, values (complex, arrays, functions) and evaluator |
+| [`mathcrab-core`](crates/mathcrab-core) | Expression AST, values (complex, arrays, functions), compiled VM and numerical solvers |
+| [`mathcrab-symbolic`](crates/mathcrab-symbolic) | Symbolic algebra engine (`simplify`, `expand`, `factor`, `parfrac`, `solve`, `series`, …) |
 | [`mathcrab-parser`](crates/mathcrab-parser) | Text input → AST |
-| [`mathcrab-document`](crates/mathcrab-document) | Worksheet model, `.mcdx` importer and native `.mcrab` format |
-| [`mathcrab-render`](crates/mathcrab-render) | Structured math typesetting layout boxes |
-| [`mathcrab-cli`](crates/mathcrab-cli) | `mathcrab` command-line runner/checker |
-| [`mathcrab-app`](crates/mathcrab-app) | Desktop GUI (egui/eframe) |
-| [`mathcrab-testkit`](crates/mathcrab-testkit) | Deterministic generators and round-trip test harnesses (tests only) |
+| [`mathcrab-document`](crates/mathcrab-document) | Worksheet model, `.mcdx` importer, native `.mcrab` format, HTML/RTF export |
+| [`mathcrab-io`](crates/mathcrab-io) | Sandboxed CSV, PRN, text, Excel and image worksheet I/O |
+| [`mathcrab-plot`](crates/mathcrab-plot) | XY, polar, 2D contour and interactive 3D surface/mesh/scatter plotting |
+| [`mathcrab-render`](crates/mathcrab-render) | Structured 2D math typesetting layout boxes |
+| [`mathcrab-cli`](crates/mathcrab-cli) | `mathcrab` command-line runner, checker and converter |
+| [`mathcrab-app`](crates/mathcrab-app) | Desktop GUI (egui/eframe) with Ribbon, 2D structural editor and vector PDF export |
+| [`mathcrab-bench`](crates/mathcrab-bench) | Release performance benchmark suite (`--compare` JSON diffs) |
+| [`mathcrab-testkit`](crates/mathcrab-testkit) | Deterministic generators, parity conformance and round-trip harnesses (tests only) |
 
 See [`docs/architecture.md`](docs/architecture.md) for how they fit together and
 [`docs/assets.md`](docs/assets.md) for the visual identity and asset plan.
