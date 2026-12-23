@@ -1863,6 +1863,18 @@ fn document_tab(ui: &mut egui::Ui, view: &RibbonView, density: Density, out: &mu
                 "Edit footer fields (or double-click the bottom page margin band)",
                 RibbonAction::EditFooter,
             );
+            out.tool(
+                ui,
+                tool(Icon::Header, "First Page Header"),
+                "Edit the dedicated first-page header slot (enables different first page)",
+                RibbonAction::EditFirstPageHeader,
+            );
+            out.tool(
+                ui,
+                tool(Icon::Footer, "First Page Footer"),
+                "Edit the dedicated first-page footer slot (enables different first page)",
+                RibbonAction::EditFirstPageFooter,
+            );
         });
         row(ui, |ui| {
             out.check(

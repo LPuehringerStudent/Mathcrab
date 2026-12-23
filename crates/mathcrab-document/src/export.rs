@@ -32,8 +32,8 @@ use crate::richtext::{
 };
 use crate::symbolic::{SymbolicSeeds, evaluate_symbolic};
 use crate::{
-    Area, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource, PlotRegion,
-    Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
+    Area, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent, ImageContent, ImageFormat,
+    ImageSource, PlotRegion, Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
 };
 
 /// Header/footer field context for HTML and RTF export.
@@ -521,6 +521,163 @@ fn boundary_spaces(text: &str) -> (bool, bool) {
     (starts, ends)
 }
 
+/// One header/footer paragraph rendered to a target markup.
+struct HeaderFooterCell {
+    alignment: TextAlignment,
+    markup: String,
+    /// Estimated width in points, or `None` when it cannot share a row.
+    width: Option<f32>,
+}
+
+/// Default header/footer font size in points.
+const HEADER_FOOTER_FONT_SIZE_PT: f32 = 9.0;
+
+/// Estimated width of header/footer text. Exact glyph metrics are up to the
+/// program that opens the export; this only decides whether items fit a row.
+fn estimated_text_width(text: &str, style: &TextRunStyle) -> Option<f32> {
+    if text.contains(['\n', '\t']) {
+        return None;
+    }
+    let size = style.font_size.unwrap_or(HEADER_FOOTER_FONT_SIZE_PT);
+    Some(text.chars().count() as f32 * size * 0.5)
+}
+
+/// Group consecutive cells with different alignments onto shared rows.
+fn header_footer_rows(cells: &[HeaderFooterCell], available: f32) -> Vec<&[HeaderFooterCell]> {
+    let fits = |row: &[HeaderFooterCell]| {
+        let mut sides = [0.0_f32; 3];
+        for (index, cell) in row.iter().enumerate() {
+            let slot = match cell.alignment {
+                TextAlignment::Left => 0,
+                TextAlignment::Center => 1,
+                TextAlignment::Right => 2,
+                TextAlignment::Justify => return false,
+            };
+            let repeated = row[..index]
+                .iter()
+                .any(|other| other.alignment == cell.alignment);
+            let Some(width) = cell.width.filter(|_| !repeated) else {
+                return false;
+            };
+            sides[slot] = width;
+        }
+        let [left, center, right] = sides;
+        if row
+            .iter()
+            .any(|cell| cell.alignment == TextAlignment::Center)
+        {
+            left.max(right) * 2.0 + center <= available
+        } else {
+            left + right <= available
+        }
+    };
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for end in 1..=cells.len() {
+        if end == cells.len() || !fits(&cells[start..=end]) {
+            rows.push(&cells[start..end]);
+            start = end;
+        }
+    }
+    rows
+}
+
+/// Width between the left and right margins of a page, in points.
+fn header_footer_content_width(worksheet: &Worksheet, page_index: usize) -> f32 {
+    let page = worksheet.pages.get(page_index).copied().unwrap_or_default();
+    let (left, right) = worksheet
+        .page_margins
+        .map_or((72.0, 72.0), |margins| (margins.left, margins.right));
+    (finite_positive(page.width, 612.0) - left - right).max(1.0)
+}
+
+/// Split items into aligned paragraphs, rendering each piece with `render`.
+///
+/// `render` returns markup for one run plus the plain text used to estimate
+/// its width (empty for images, which know their own width).
+/// Consecutive unformatted items join into one left-aligned paragraph.
+fn header_footer_cells(
+    items: &[HeaderFooterItem],
+    mut render: impl FnMut(HeaderFooterPiece<'_>) -> (String, String),
+) -> Vec<HeaderFooterCell> {
+    let plain = TextRunStyle::default();
+    let mut cells = Vec::new();
+    for group in items.chunk_by(|a, b| {
+        !matches!(a, HeaderFooterItem::RichText(_)) && !matches!(b, HeaderFooterItem::RichText(_))
+    }) {
+        let mut width = Some(0.0_f32);
+        let mut add_width = |text: &str, style: &TextRunStyle| {
+            width = width
+                .zip(estimated_text_width(text, style))
+                .map(|(total, next)| total + next);
+        };
+        if let [HeaderFooterItem::RichText(rich)] = group {
+            let mut markup = String::new();
+            for run in &rich.runs {
+                let piece = match &run.content {
+                    HeaderFooterRunContent::Text(text) => HeaderFooterPiece::Text(text, &run.style),
+                    HeaderFooterRunContent::Field(field) => {
+                        HeaderFooterPiece::Field(*field, &run.style)
+                    }
+                    HeaderFooterRunContent::Math(statement) => {
+                        HeaderFooterPiece::Math(statement, &run.style)
+                    }
+                };
+                let (html, text) = render(piece);
+                add_width(&text, &run.style);
+                markup.push_str(&html);
+            }
+            cells.push(HeaderFooterCell {
+                alignment: rich.alignment,
+                markup,
+                width,
+            });
+            continue;
+        }
+        let mut pieces = Vec::with_capacity(group.len());
+        let mut image_width = 0.0;
+        for item in group {
+            let (piece, joins_text) = match item {
+                HeaderFooterItem::Text(text) => (HeaderFooterPiece::Text(text, &plain), true),
+                HeaderFooterItem::Field(field) => (HeaderFooterPiece::Field(*field, &plain), true),
+                HeaderFooterItem::Math(statement) => {
+                    (HeaderFooterPiece::Math(statement, &plain), false)
+                }
+                HeaderFooterItem::Image(image) => {
+                    image_width += image.display_width;
+                    (HeaderFooterPiece::Image(image), false)
+                }
+                HeaderFooterItem::RichText(_) => continue,
+            };
+            let (markup, text) = render(piece);
+            add_width(&text, &plain);
+            let (starts, ends) = if joins_text {
+                boundary_spaces(&text)
+            } else {
+                (false, false)
+            };
+            pieces.push((markup, starts, ends));
+        }
+        cells.push(HeaderFooterCell {
+            alignment: TextAlignment::Left,
+            markup: join_header_footer_pieces(pieces)
+                .into_iter()
+                .map(|(markup, _, _)| markup)
+                .collect(),
+            width: width.map(|width| width + image_width),
+        });
+    }
+    cells
+}
+
+/// Content passed to a header/footer markup renderer.
+enum HeaderFooterPiece<'a> {
+    Text(&'a str, &'a TextRunStyle),
+    Field(HeaderFooterField, &'a TextRunStyle),
+    Math(&'a Statement, &'a TextRunStyle),
+    Image(&'a ImageContent),
+}
+
 fn render_header_footer_html(
     worksheet: &Worksheet,
     items: &[HeaderFooterItem],
@@ -529,31 +686,80 @@ fn render_header_footer_html(
     context: &ExportContext,
     out: &mut String,
 ) {
-    let mut pieces: Vec<(String, bool, bool)> = Vec::new();
-    for item in items {
-        match item {
-            HeaderFooterItem::Text(text) => {
-                let (starts, ends) = boundary_spaces(text);
-                pieces.push((escape_html(text).into_owned(), starts, ends));
-            }
-            HeaderFooterItem::Math(statement) => {
-                let mut html = String::from("<span class=\"inline-math\">");
-                html.push_str(&mathml_statement(statement));
-                html.push_str("</span>");
-                pieces.push((html, false, false));
-            }
-            HeaderFooterItem::Field(field) => {
-                let text = field_text(worksheet, *field, page_index, total_pages, context);
-                let (starts, ends) = boundary_spaces(&text);
-                pieces.push((escape_html(&text).into_owned(), starts, ends));
-            }
-            HeaderFooterItem::Image(image) => {
-                pieces.push((image_html(image), false, false));
+    let cells = header_footer_cells(items, |piece| match piece {
+        HeaderFooterPiece::Text(text, style) => (html_run(text, style), text.to_string()),
+        HeaderFooterPiece::Field(field, style) => {
+            let value = field_text(worksheet, field, page_index, total_pages, context);
+            (html_run(&value, style), value)
+        }
+        HeaderFooterPiece::Math(statement, style) => {
+            let css = html_style_css(style);
+            let mut html = if css.is_empty() {
+                String::from("<span class=\"inline-math\">")
+            } else {
+                format!(
+                    "<span class=\"inline-math\" style=\"{}\">",
+                    escape_attr(&css)
+                )
+            };
+            html.push_str(&mathml_statement(statement));
+            html.push_str("</span>");
+            let source = statement_linear(statement, None, &export_format_options(worksheet));
+            (html, source)
+        }
+        HeaderFooterPiece::Image(image) => (image_html(image), String::new()),
+    });
+    // Unformatted content stays directly inside the header/footer element.
+    if !items
+        .iter()
+        .any(|item| matches!(item, HeaderFooterItem::RichText(_)))
+    {
+        for cell in &cells {
+            out.push_str(&cell.markup);
+        }
+        return;
+    }
+    let available = header_footer_content_width(worksheet, page_index);
+    for row in header_footer_rows(&cells, available) {
+        let shared = row.len() > 1;
+        if shared {
+            let centered = row
+                .iter()
+                .any(|cell| cell.alignment == TextAlignment::Center);
+            out.push_str(if centered {
+                "<div class=\"hf-row hf-row-centered\">"
+            } else {
+                "<div class=\"hf-row\">"
+            });
+        }
+        for cell in row {
+            let alignment = header_footer_alignment(cell.alignment);
+            let zone = if shared {
+                format!(" hf-{alignment}")
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                out,
+                "<div class=\"hf-paragraph{zone}\" style=\"text-align:{alignment}\">{}</div>",
+                cell.markup
+            );
+            if !shared {
+                out.push('\n');
             }
         }
+        if shared {
+            out.push_str("</div>\n");
+        }
     }
-    for (html, _, _) in join_header_footer_pieces(pieces) {
-        out.push_str(&html);
+}
+
+fn header_footer_alignment(token: TextAlignment) -> &'static str {
+    match token {
+        TextAlignment::Left => "left",
+        TextAlignment::Center => "center",
+        TextAlignment::Right => "right",
+        TextAlignment::Justify => "justify",
     }
 }
 
@@ -572,54 +778,79 @@ fn render_header_footer_rtf_group(
     if items.is_empty() {
         return;
     }
-    let _ = write!(out, "{{\\{group}\\pard\\plain\\f0\\fs18\\cf1 ");
-    let _ = colors;
-    let mut pieces: Vec<(String, bool, bool)> = Vec::new();
-    for item in items {
-        match item {
-            HeaderFooterItem::Text(text) => {
-                let (starts, ends) = boundary_spaces(text);
-                pieces.push((rtf_escape(text), starts, ends));
+    let run = |text: &str, style: &TextRunStyle| {
+        if style.is_default() {
+            rtf_escape(text)
+        } else {
+            rtf_run(text, style, colors)
+        }
+    };
+    let cells = header_footer_cells(items, |piece| match piece {
+        HeaderFooterPiece::Text(text, style) => (run(text, style), text.to_string()),
+        HeaderFooterPiece::Field(field, style) => {
+            let value = field_text(worksheet, field, page_index, total_pages, context);
+            let result = run(&value, style);
+            let markup = match field {
+                HeaderFooterField::PageNumber => {
+                    format!("{{\\field{{\\*\\fldinst PAGE}}{{\\fldrslt {result}}}}}")
+                }
+                HeaderFooterField::TotalPages => {
+                    format!("{{\\field{{\\*\\fldinst NUMPAGES}}{{\\fldrslt {result}}}}}")
+                }
+                _ => result,
+            };
+            (markup, value)
+        }
+        HeaderFooterPiece::Math(statement, style) => {
+            let source = statement_linear(statement, None, options);
+            (run(&source, style), source)
+        }
+        HeaderFooterPiece::Image(image) => {
+            let label = format!(
+                "[Image {:.0}x{:.0}pt]",
+                image.display_width, image.display_height
+            );
+            (rtf_escape(&label), label)
+        }
+    });
+    let available = header_footer_content_width(worksheet, page_index);
+    let _ = write!(out, "{{\\{group} ");
+    for row in header_footer_rows(&cells, available) {
+        out.push_str("\\pard\\plain\\f0\\fs18\\cf1");
+        if let [cell] = row {
+            out.push_str(match cell.alignment {
+                TextAlignment::Left => "\\ql ",
+                TextAlignment::Center => "\\qc ",
+                TextAlignment::Right => "\\qr ",
+                TextAlignment::Justify => "\\qj ",
+            });
+            out.push_str(&cell.markup);
+        } else {
+            // Side-by-side items use a center and a right tab stop, the usual
+            // word-processor layout for headers and footers.
+            let twips = (available * 20.0).round() as i64;
+            let zone = |alignment| row.iter().find(|cell| cell.alignment == alignment);
+            let center = zone(TextAlignment::Center);
+            let right = zone(TextAlignment::Right);
+            out.push_str("\\ql");
+            if center.is_some() {
+                let _ = write!(out, "\\tqc\\tx{}", twips / 2);
             }
-            HeaderFooterItem::Math(statement) => {
-                pieces.push((
-                    rtf_escape(&statement_linear(statement, None, options)),
-                    false,
-                    false,
-                ));
+            if right.is_some() {
+                let _ = write!(out, "\\tqr\\tx{twips}");
             }
-            HeaderFooterItem::Field(field) => {
-                let value = field_text(worksheet, *field, page_index, total_pages, context);
-                let (starts, ends) = boundary_spaces(&value);
-                let rendered = match field {
-                    HeaderFooterField::PageNumber => format!(
-                        "{{\\field{{\\*\\fldinst PAGE}}{{\\fldrslt {}}}}}",
-                        rtf_escape(&value)
-                    ),
-                    HeaderFooterField::TotalPages => format!(
-                        "{{\\field{{\\*\\fldinst NUMPAGES}}{{\\fldrslt {}}}}}",
-                        rtf_escape(&value)
-                    ),
-                    _ => rtf_escape(&value),
-                };
-                pieces.push((rendered, starts, ends));
+            out.push(' ');
+            if let Some(cell) = zone(TextAlignment::Left) {
+                out.push_str(&cell.markup);
             }
-            HeaderFooterItem::Image(image) => {
-                pieces.push((
-                    rtf_escape(&format!(
-                        "[Image {:.0}x{:.0}pt]",
-                        image.display_width, image.display_height
-                    )),
-                    false,
-                    false,
-                ));
+            for cell in [center, right].into_iter().flatten() {
+                out.push_str("\\tab ");
+                out.push_str(&cell.markup);
             }
         }
+        out.push_str("\\par ");
     }
-    for (piece, _, _) in join_header_footer_pieces(pieces) {
-        out.push_str(&piece);
-    }
-    out.push_str("\\par}\n");
+    out.push_str("}\n");
 }
 
 fn render_region_html(
@@ -956,6 +1187,19 @@ fn render_rich_text_html(
 }
 
 fn html_run(text: &str, style: &TextRunStyle) -> String {
+    let css = html_style_css(style);
+    if css.is_empty() {
+        escape_html(text).into_owned()
+    } else {
+        format!(
+            "<span style=\"{}\">{}</span>",
+            escape_attr(&css),
+            escape_html(text)
+        )
+    }
+}
+
+fn html_style_css(style: &TextRunStyle) -> String {
     let mut css = String::new();
     if let Some(family) = &style.font_family {
         let _ = write!(css, "font-family:{};", escape_css_value(family));
@@ -990,15 +1234,7 @@ fn html_run(text: &str, style: &TextRunStyle) -> String {
     if let Some(highlight) = &style.highlight {
         let _ = write!(css, "background-color:{};", css_color(highlight));
     }
-    if css.is_empty() {
-        escape_html(text).into_owned()
-    } else {
-        format!(
-            "<span style=\"{}\">{}</span>",
-            escape_attr(&css),
-            escape_html(text)
-        )
-    }
+    css
 }
 
 fn css_color(value: &str) -> String {
@@ -1987,6 +2223,20 @@ fn collect_rtf_colors(worksheet: &Worksheet) -> Vec<(u8, u8, u8)> {
             collect_document(document, &mut colors);
         }
     }
+    for items in [
+        &worksheet.header_footer.header,
+        &worksheet.header_footer.footer,
+        &worksheet.header_footer.first_page_header,
+        &worksheet.header_footer.first_page_footer,
+    ] {
+        for item in items {
+            if let HeaderFooterItem::RichText(rich) = item {
+                for run in &rich.runs {
+                    collect_style(&run.style, &mut colors);
+                }
+            }
+        }
+    }
     colors
 }
 
@@ -2751,6 +3001,12 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .page { position: relative; box-sizing: border-box; margin: 0 auto 24px; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.18); overflow: hidden; page-break-after: always; }
 .page-header { position: absolute; top: 12pt; left: 24pt; right: 24pt; font-size: 10pt; color: #333; border-bottom: 0.5pt solid #bbb; padding-bottom: 3pt; }
 .page-footer { position: absolute; bottom: 12pt; left: 24pt; right: 24pt; font-size: 10pt; color: #333; border-top: 0.5pt solid #bbb; padding-top: 3pt; }
+.hf-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 4pt; align-items: baseline; }
+.hf-row-centered { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+.hf-row > * { grid-row: 1; }
+.hf-left { grid-column: 1; }
+.hf-center { grid-column: 2; }
+.hf-right { grid-column: -2; }
 .region { position: absolute; box-sizing: border-box; padding: 2pt; }
 .region.contained { position: static; display: block; padding: 2pt 0; }
 .page-break.contained { position: static; margin: 4pt 0; }

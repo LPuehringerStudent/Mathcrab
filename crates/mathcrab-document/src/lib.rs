@@ -179,6 +179,71 @@ impl HeaderFooterField {
     }
 }
 
+/// Inline content of one formatted header/footer paragraph.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeaderFooterRunContent {
+    /// Styled literal text.
+    Text(String),
+    /// Dynamic field token expanded at display/save time.
+    Field(HeaderFooterField),
+    /// Inline math statement rendered from its linear source.
+    Math(Statement),
+}
+
+/// One styled inline run inside a formatted header/footer paragraph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeaderFooterRun {
+    /// Inline text, dynamic field or math statement.
+    pub content: HeaderFooterRunContent,
+    /// Character formatting applied to this run.
+    pub style: crate::richtext::TextRunStyle,
+}
+
+impl HeaderFooterRun {
+    /// Construct a run with explicit content and style.
+    pub fn new(content: HeaderFooterRunContent, style: crate::richtext::TextRunStyle) -> Self {
+        Self { content, style }
+    }
+
+    /// Construct a plain unformatted text run.
+    pub fn plain_text(text: impl Into<String>) -> Self {
+        Self {
+            content: HeaderFooterRunContent::Text(text.into()),
+            style: crate::richtext::TextRunStyle::default(),
+        }
+    }
+}
+
+/// Formatted header/footer paragraph with left, center or right alignment.
+///
+/// Unlike the legacy single-purpose [`HeaderFooterItem`] variants, runs keep
+/// literal text, dynamic fields and inline math in one styled paragraph, so
+/// fields can be placed inside a title or footer line rather than only as
+/// separate list entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeaderFooterRichText {
+    /// Paragraph alignment inside the header/footer band.
+    pub alignment: crate::richtext::TextAlignment,
+    /// Ordered styled runs in reading order.
+    pub runs: Vec<HeaderFooterRun>,
+}
+
+impl Default for HeaderFooterRichText {
+    fn default() -> Self {
+        Self {
+            alignment: crate::richtext::TextAlignment::Left,
+            runs: Vec::new(),
+        }
+    }
+}
+
+impl HeaderFooterRichText {
+    /// Construct a formatted paragraph from explicit alignment and runs.
+    pub fn new(alignment: crate::richtext::TextAlignment, runs: Vec<HeaderFooterRun>) -> Self {
+        Self { alignment, runs }
+    }
+}
+
 /// Content item placed in a worksheet header or footer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HeaderFooterItem {
@@ -190,6 +255,8 @@ pub enum HeaderFooterItem {
     Image(ImageContent),
     /// Dynamic field token expanded at display/save time.
     Field(HeaderFooterField),
+    /// Formatted paragraph with alignment and styled inline fields/math.
+    RichText(HeaderFooterRichText),
 }
 
 /// Header/footer collections and pagination options.
