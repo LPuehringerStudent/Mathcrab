@@ -605,6 +605,8 @@ pub fn is_builtin_function(name: &str) -> bool {
             mathcrab_core::all_function_docs()
                 .iter()
                 .map(|doc| doc.name)
+                // The Dirac impulse only exists in symbolic evaluation.
+                .chain(["Δ"])
                 .collect()
         })
         .contains(name)

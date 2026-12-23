@@ -10,6 +10,10 @@
     {
       "width": 612.0,
       "height": 792.0
+    },
+    {
+      "width": 612.0,
+      "height": 792.0
     }
   ],
   "regions": [
@@ -2253,6 +2257,1142 @@
                 "name": "n"
               }
             ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 52,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 46.0
+      },
+      "size": {
+        "width": 255.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "8 · Higher degrees",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Quartics stay exact. From degree five, roots without radicals are decimals."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 53,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 334.0
+      },
+      "size": {
+        "width": 255.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "9 · Rational integrals",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 54,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 588.0
+      },
+      "size": {
+        "width": 255.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "10 · Signs of parameters",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 55,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 46.0
+      },
+      "size": {
+        "width": 255.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "11 · Step Φ and impulse Δ",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
+              }
+            ]
+          },
+          {
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "Φ is the unit step, Δ the Dirac impulse and δ the Kronecker delta."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 56,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 234.0
+      },
+      "size": {
+        "width": 255.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "12 · Laplace",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 57,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 406.0
+      },
+      "size": {
+        "width": 255.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "13 · Fourier",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 58,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 578.0
+      },
+      "size": {
+        "width": 255.0,
+        "height": 10.0
+      },
+      "kind": "rich_text",
+      "rich_text": {
+        "paragraphs": [
+          {
+            "style": {
+              "style_name": "heading1"
+            },
+            "inlines": [
+              {
+                "kind": "run",
+                "text": "14 · Z-transform",
+                "style": {
+                  "font_size": 14.0,
+                  "bold": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 59,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 124.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "binary",
+            "op": "sub",
+            "lhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "x"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 4.0
+              }
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "number",
+                "value": 10.0
+              },
+              "rhs": {
+                "kind": "binary",
+                "op": "pow",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "x"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 2.0
+                }
+              }
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 1.0
+          }
+        },
+        "keywords": [
+          {
+            "name": "solve",
+            "arguments": [
+              {
+                "kind": "ident",
+                "name": "x"
+              },
+              {
+                "kind": "ident",
+                "name": "real"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 60,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 252.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "binary",
+            "op": "sub",
+            "lhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "x"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 5.0
+              }
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "x"
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 1.0
+          }
+        },
+        "keywords": [
+          {
+            "name": "solve",
+            "arguments": [
+              {
+                "kind": "ident",
+                "name": "x"
+              },
+              {
+                "kind": "ident",
+                "name": "real"
+              }
+            ]
+          },
+          {
+            "name": "float",
+            "arguments": [
+              {
+                "kind": "number",
+                "value": 6.0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 61,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 302.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "add",
+          "lhs": {
+            "kind": "binary",
+            "op": "add",
+            "lhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "x"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 8.0
+              }
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "x"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 4.0
+              }
+            }
+          },
+          "rhs": {
+            "kind": "number",
+            "value": 1.0
+          }
+        },
+        "keywords": [
+          {
+            "name": "factor",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 62,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 370.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "number",
+            "value": 1.0
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "add",
+            "lhs": {
+              "kind": "number",
+              "value": 2.0
+            },
+            "rhs": {
+              "kind": "call",
+              "name": "cos",
+              "args": [
+                {
+                  "kind": "ident",
+                  "name": "x"
+                }
+              ]
+            }
+          }
+        },
+        "keywords": [
+          {
+            "name": "integrate",
+            "arguments": [
+              {
+                "kind": "ident",
+                "name": "x"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 63,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 448.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "integral",
+          "var": "x",
+          "lower": {
+            "kind": "number",
+            "value": 0.0
+          },
+          "upper": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "number",
+              "value": 2.0
+            },
+            "rhs": {
+              "kind": "ident",
+              "name": "π"
+            }
+          },
+          "body": {
+            "kind": "binary",
+            "op": "div",
+            "lhs": {
+              "kind": "number",
+              "value": 1.0
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "add",
+              "lhs": {
+                "kind": "number",
+                "value": 2.0
+              },
+              "rhs": {
+                "kind": "call",
+                "name": "cos",
+                "args": [
+                  {
+                    "kind": "ident",
+                    "name": "x"
+                  }
+                ]
+              }
+            }
+          },
+          "algorithm": "auto"
+        },
+        "keywords": []
+      }
+    },
+    {
+      "id": 64,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 518.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "integral",
+          "var": "x",
+          "lower": {
+            "kind": "number",
+            "value": 0.0
+          },
+          "upper": {
+            "kind": "ident",
+            "name": "∞"
+          },
+          "body": {
+            "kind": "binary",
+            "op": "div",
+            "lhs": {
+              "kind": "number",
+              "value": 1.0
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "add",
+              "lhs": {
+                "kind": "binary",
+                "op": "pow",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "x"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 4.0
+                }
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 1.0
+              }
+            }
+          },
+          "algorithm": "auto"
+        },
+        "keywords": []
+      }
+    },
+    {
+      "id": 65,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 622.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "integral",
+          "var": "x",
+          "lower": {
+            "kind": "number",
+            "value": 0.0
+          },
+          "upper": {
+            "kind": "ident",
+            "name": "∞"
+          },
+          "body": {
+            "kind": "call",
+            "name": "exp",
+            "args": [
+              {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "neg",
+                  "expr": {
+                    "kind": "ident",
+                    "name": "a"
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "x"
+                }
+              }
+            ]
+          },
+          "algorithm": "auto"
+        },
+        "keywords": [
+          {
+            "name": "assume",
+            "arguments": [
+              {
+                "kind": "compare",
+                "op": "gt",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "a"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 0.0
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 66,
+      "page": 2,
+      "position": {
+        "x": 40.0,
+        "y": 692.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "limit",
+          "var": "x",
+          "target": {
+            "kind": "ident",
+            "name": "∞"
+          },
+          "direction": "two_sided",
+          "body": {
+            "kind": "call",
+            "name": "exp",
+            "args": [
+              {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "a"
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "x"
+                }
+              }
+            ]
+          }
+        },
+        "keywords": [
+          {
+            "name": "assume",
+            "arguments": [
+              {
+                "kind": "compare",
+                "op": "lt",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "a"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 0.0
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 67,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 124.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "derivative",
+          "var": "t",
+          "body": {
+            "kind": "call",
+            "name": "Φ",
+            "args": [
+              {
+                "kind": "ident",
+                "name": "t"
+              }
+            ]
+          }
+        },
+        "keywords": []
+      }
+    },
+    {
+      "id": 68,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 168.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "integral",
+          "var": "t",
+          "lower": {
+            "kind": "neg",
+            "expr": {
+              "kind": "ident",
+              "name": "∞"
+            }
+          },
+          "upper": {
+            "kind": "ident",
+            "name": "∞"
+          },
+          "body": {
+            "kind": "binary",
+            "op": "mul",
+            "lhs": {
+              "kind": "call",
+              "name": "Δ",
+              "args": [
+                {
+                  "kind": "binary",
+                  "op": "sub",
+                  "lhs": {
+                    "kind": "ident",
+                    "name": "t"
+                  },
+                  "rhs": {
+                    "kind": "number",
+                    "value": 3.0
+                  }
+                }
+              ]
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "pow",
+              "lhs": {
+                "kind": "ident",
+                "name": "t"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 2.0
+              }
+            }
+          },
+          "algorithm": "auto"
+        },
+        "keywords": []
+      }
+    },
+    {
+      "id": 69,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 266.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "call",
+          "name": "Φ",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "sub",
+              "lhs": {
+                "kind": "ident",
+                "name": "t"
+              },
+              "rhs": {
+                "kind": "number",
+                "value": 2.0
+              }
+            }
+          ]
+        },
+        "keywords": [
+          {
+            "name": "laplace",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 70,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 312.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "call",
+            "name": "exp",
+            "args": [
+              {
+                "kind": "binary",
+                "op": "mul",
+                "lhs": {
+                  "kind": "neg",
+                  "expr": {
+                    "kind": "number",
+                    "value": 3.0
+                  }
+                },
+                "rhs": {
+                  "kind": "ident",
+                  "name": "s"
+                }
+              }
+            ]
+          },
+          "rhs": {
+            "kind": "ident",
+            "name": "s"
+          }
+        },
+        "keywords": [
+          {
+            "name": "invlaplace",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 71,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 358.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "ident",
+            "name": "s"
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "add",
+            "lhs": {
+              "kind": "ident",
+              "name": "s"
+            },
+            "rhs": {
+              "kind": "number",
+              "value": 1.0
+            }
+          }
+        },
+        "keywords": [
+          {
+            "name": "invlaplace",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 72,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 438.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "call",
+          "name": "cos",
+          "args": [
+            {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "number",
+                "value": 3.0
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "t"
+              }
+            }
+          ]
+        },
+        "keywords": [
+          {
+            "name": "fourier",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 73,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 482.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "sub",
+          "lhs": {
+            "kind": "call",
+            "name": "Φ",
+            "args": [
+              {
+                "kind": "binary",
+                "op": "add",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "t"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 1.0
+                }
+              }
+            ]
+          },
+          "rhs": {
+            "kind": "call",
+            "name": "Φ",
+            "args": [
+              {
+                "kind": "binary",
+                "op": "sub",
+                "lhs": {
+                  "kind": "ident",
+                  "name": "t"
+                },
+                "rhs": {
+                  "kind": "number",
+                  "value": 1.0
+                }
+              }
+            ]
+          }
+        },
+        "keywords": [
+          {
+            "name": "fourier",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 74,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 528.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "number",
+            "value": 1.0
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "add",
+            "lhs": {
+              "kind": "number",
+              "value": 2.0
+            },
+            "rhs": {
+              "kind": "binary",
+              "op": "mul",
+              "lhs": {
+                "kind": "ident",
+                "name": "i"
+              },
+              "rhs": {
+                "kind": "ident",
+                "name": "w"
+              }
+            }
+          }
+        },
+        "keywords": [
+          {
+            "name": "invfourier",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 75,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 612.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "call",
+          "name": "δ",
+          "args": [
+            {
+              "kind": "ident",
+              "name": "n"
+            },
+            {
+              "kind": "number",
+              "value": 3.0
+            }
+          ]
+        },
+        "keywords": [
+          {
+            "name": "ztrans",
+            "arguments": []
+          }
+        ]
+      }
+    },
+    {
+      "id": 76,
+      "page": 2,
+      "position": {
+        "x": 330.0,
+        "y": 656.0
+      },
+      "kind": "math",
+      "statement": {
+        "kind": "symbolic_eval",
+        "expr": {
+          "kind": "binary",
+          "op": "div",
+          "lhs": {
+            "kind": "number",
+            "value": 1.0
+          },
+          "rhs": {
+            "kind": "binary",
+            "op": "sub",
+            "lhs": {
+              "kind": "ident",
+              "name": "z"
+            },
+            "rhs": {
+              "kind": "number",
+              "value": 2.0
+            }
+          }
+        },
+        "keywords": [
+          {
+            "name": "invztrans",
+            "arguments": []
           }
         ]
       }
