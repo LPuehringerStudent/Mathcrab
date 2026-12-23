@@ -283,19 +283,6 @@ fn live_symbolic_and_calculus_keyboard_entry_in_desktop_app() {
     let _ = layout;
     let _ = result_embedded;
 
-    // Open the Symbolics menu on the Math tab and toggle Hide LHS.
-    harness.get_by_label("Math").click();
-    harness.run();
-    harness.get_by_label("Symbolics").click();
-    harness.run();
-    harness.get_by_label("Hide LHS").click();
-    harness.run();
-    let struct_editor = harness.state().struct_editor().expect("struct editor");
-    assert!(matches!(
-        struct_editor.stmt(),
-        MathEditStmt::SymbolicEval { hide_lhs: true, .. }
-    ));
-
     // Escape and start a fresh calculus entry using Ctrl+Shift+I and Tab slots.
     harness.key_press(egui::Key::Escape);
     harness.run();
@@ -534,34 +521,8 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     assert_eq!((vector_grid.rows, vector_grid.cols), (3, 1));
     assert!(contains_matrix(&vector_layout.body));
 
-    // Open the Matrices/Tables tab and verify all controls.
-    harness.get_by_label("Matrices/Tables").click();
-    harness.run();
-    // The fixed-height Ribbon and Matrix Operators controls are present.
-    for label in [
-        "Insert Above",
-        "Insert Below",
-        "Insert Left",
-        "Insert Right",
-        "Delete Row",
-        "Delete Column",
-        "Matrix Operators",
-    ] {
-        assert!(
-            harness.query_by_label(label).is_some(),
-            "missing Matrices/Tables control: {label}"
-        );
-    }
-    // The visual M×N grid picker lives inside the Insert Matrix dropdown.
-    harness.get_by_label("Insert Matrix ▾").click();
-    harness.run();
-    assert!(
-        harness.query_all_by_label("■").count() == 4,
-        "2×2 picker selection highlighted"
-    );
-    assert_eq!(harness.query_all_by_label("□").count(), 44);
-    harness.key_press(egui::Key::Escape);
-    harness.run();
+    // Row and column commands only exist while the cursor is in a matrix.
+    assert!(harness.query_by_label("Matrix").is_none());
 
     // Edit the defined matrix via the row/column buttons.
     harness.get_by_label_contains("Math region 0:").click();
@@ -572,8 +533,10 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(define_id));
+    harness.get_by_label("Matrix").click();
+    harness.run();
 
-    harness.get_by_label("Insert Above").click();
+    harness.get_by_label("Insert above").click();
     harness.run();
     let struct_editor = harness.state().struct_editor().unwrap();
     assert!(matches!(
@@ -587,7 +550,7 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
             ..
         }
     ));
-    harness.get_by_label("Insert Left").click();
+    harness.get_by_label("Insert left").click();
     harness.run();
     let struct_editor = harness.state().struct_editor().unwrap();
     assert!(matches!(
@@ -601,7 +564,7 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
             ..
         }
     ));
-    harness.get_by_label("Delete Row").click();
+    harness.get_by_label("Delete row").click();
     harness.run();
     let struct_editor = harness.state().struct_editor().unwrap();
     assert!(matches!(
@@ -615,7 +578,7 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
             ..
         }
     ));
-    harness.get_by_label("Delete Column").click();
+    harness.get_by_label("Delete column").click();
     harness.run();
     let struct_editor = harness.state().struct_editor().unwrap();
     assert!(matches!(
@@ -631,7 +594,7 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     ));
 
     // Matrix Operators gallery wraps the active matrix.
-    harness.get_by_label("Matrix Operators").click();
+    harness.get_by_label("Matrix operators").click();
     harness.run();
     harness.get_by_label_contains("Transpose").click();
     harness.run();
@@ -659,10 +622,24 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.run();
-    // The 14th unselected cell is row 3, column 2 of the 6×8 picker.
-    harness.get_by_label("Insert Matrix ▾").click();
+    // Arrow keys size the picker, Enter inserts. It starts empty.
+    harness.get_by_label("Math").click();
     harness.run();
-    harness.query_all_by_label("□").nth(13).unwrap().click();
+    harness.get_by_label("Matrices").click();
+    harness.run();
+    assert!(harness.query_by_label("Choose a size").is_some());
+    for key in [
+        egui::Key::ArrowDown,
+        egui::Key::ArrowDown,
+        egui::Key::ArrowDown,
+    ] {
+        harness.key_press(key);
+        harness.run();
+    }
+    assert!(harness.query_by_label("3 rows × 1 column").is_some());
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
     harness.run();
     let struct_editor = harness.state().struct_editor().unwrap();
     assert!(matches!(
@@ -711,19 +688,20 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
     let mut harness = build_harness(app);
 
     // Without a selected region, formatting applies to the worksheet default.
-    harness.get_by_label("Math Formatting").click();
+    harness.get_by_label("Results").click();
     harness.run();
     for label in [
         "Number: General",
         "Radix: Dec",
         "Complex: i",
-        "Thresholds",
-        "Matrix",
-        "Labels: Auto",
+        "Decimals",
+        "Scientific",
+        "Zero",
+        "Show indices",
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
-            "missing Math Formatting control: {label}"
+            "missing Results control: {label}"
         );
     }
 
@@ -732,7 +710,7 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
     harness.run();
     harness.get_by_label("Radix: Dec").click();
     harness.run();
-    harness.get_by_label("Hex").click();
+    harness.get_by_label("Hexadecimal").click();
     harness.run();
     assert_eq!(
         harness
@@ -767,7 +745,7 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
     harness.run();
     harness.get_by_label("Fraction").click();
     harness.run();
-    harness.get_by_label("Mixed").click();
+    harness.get_by_label("Mixed numbers").click();
     harness.run();
     assert_eq!(
         harness
@@ -802,7 +780,7 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
     harness.run();
     harness.get_by_label("Engineering").click();
     harness.run();
-    harness.get_by_label("Trailing Zeros").click();
+    harness.get_by_label("Trailing zeros").click();
     harness.run();
     let engineering_outcome = harness
         .state()
@@ -826,7 +804,7 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
     harness.run();
     harness.get_by_label("Complex: i").click();
     harness.run();
-    harness.get_by_label("j").click();
+    harness.get_by_label("a + bj").click();
     harness.run();
     let complex_outcome = harness
         .state()
@@ -842,7 +820,7 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
     assert_eq!(complex_outcome, EvalOutcome::Value("3 + 4j".into()));
     harness.get_by_label("Complex: j").click();
     harness.run();
-    harness.get_by_label("Polar deg").click();
+    harness.get_by_label("Polar, degrees").click();
     harness.run();
     let polar_outcome = harness
         .state()
@@ -893,9 +871,7 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
     // Matrix display override: Show Indices updates the structured grid.
     harness.get_by_label_contains("Math region 5:").click();
     harness.run();
-    harness.get_by_label("Matrix").click();
-    harness.run();
-    harness.get_by_label("Show Indices").click();
+    harness.get_by_label("Show indices").click();
     harness.run();
     let region = harness
         .state()
@@ -934,7 +910,7 @@ fn math_formatting_ribbon_applies_per_region_overrides() {
 
     // Clear Override removes the selected region override and restores the
     // inherited worksheet formatting.
-    harness.get_by_label("Clear Override").click();
+    harness.get_by_label("Clear override").click();
     harness.run();
     assert!(
         harness
@@ -967,8 +943,9 @@ fn math_tab_exposes_calculus_programming_symbolics_constants_labels_and_unit_sys
         "Calculus",
         "Programming",
         "Symbolics",
-        "Constants",
-        "Labels",
+        "Matrices",
+        "Symbols",
+        "Labels: Auto",
         "Units",
     ] {
         assert!(
@@ -1019,13 +996,13 @@ fn math_tab_exposes_calculus_programming_symbolics_constants_labels_and_unit_sys
     harness.key_press(egui::Key::Escape);
     harness.run();
 
-    harness.get_by_label("Constants").click();
+    harness.get_by_label("Symbols").click();
     harness.run();
-    assert!(harness.query_by_label("π  Pi").is_some());
+    assert!(harness.query_by_label("Speed of light").is_some());
     harness.key_press(egui::Key::Escape);
     harness.run();
 
-    harness.get_by_label("Labels").click();
+    harness.get_by_label("Labels: Auto").click();
     harness.run();
     for label in [
         "Auto", "Variable", "Unit", "Constant", "Function", "System", "Keyword",
@@ -1039,6 +1016,12 @@ fn math_tab_exposes_calculus_programming_symbolics_constants_labels_and_unit_sys
     harness.run();
 
     harness.get_by_label("Units").click();
+    harness.run();
+    assert!(harness.query_by_label("kilometre").is_some());
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
+    harness.get_by_label("Calculate").click();
     harness.run();
     for system in ["SI", "USCS", "CGS", "Custom"] {
         assert!(harness.query_by_label(system).is_some());

@@ -210,8 +210,8 @@ fn toolbar_placement_keyboard_authoring_move_resize_pages_and_undo() {
         "undo delete restores the duplicated id"
     );
 
-    // Page controls live on the Document Ribbon tab.
-    harness.get_by_label("Document").click();
+    // Page controls live on the Page Ribbon tab.
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Add page").click();
     harness.run();

@@ -150,6 +150,12 @@ pub struct FunctionDoc {
 }
 
 impl FunctionDoc {
+    /// Whether this is only another spelling of an operator, such as
+    /// `op_matrow`. Worksheets may use it, but lists for people leave it out.
+    pub fn is_operator_alias(&self) -> bool {
+        self.summary.ends_with(" alias.")
+    }
+
     const fn new(
         name: &'static str,
         category: FunctionCategory,

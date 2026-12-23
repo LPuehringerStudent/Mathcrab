@@ -28,81 +28,69 @@ pub const MAX_PRECISION: usize = 15;
 /// Default display precision, matching the worksheet document default.
 pub const DEFAULT_PRECISION: usize = 4;
 
-/// Top-level tabs displayed in the worksheet Ribbon.
+/// Tabs of the Ribbon, named after what the user wants to do.
+///
+/// Six tabs are always there. The [contextual](Self::CONTEXTUAL) ones only
+/// appear while the user works on the kind of object they are named after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RibbonTab {
-    /// Math authoring: regions, operators, calculus, programming, symbolic
-    /// keywords, constants, labels, and units.
+    /// Everything that is placed on the page: math, text, plots, tables,
+    /// solve blocks, areas, images, input controls and data files.
     #[default]
+    Insert,
+    /// Everything that goes into an expression: operators, calculus,
+    /// matrices, functions, symbols, units, programs and symbolic keywords.
     Math,
-    /// Matrices/Tables: visual `M × N` insert grid, row/column editing, and
-    /// matrix/vector operators.
-    MatricesTables,
-    /// Math Formatting: per-region result formatting, matrix display options,
-    /// and identifier label styling.
-    Formatting,
-    /// Rich text formatting: font, paragraph, lists, styles and links.
-    TextFormatting,
-    /// Document and page layout: pages, page setup, view modes, headers and
-    /// footers, collapsible areas, images, tables, solve blocks and
-    /// align/separate arrangement.
-    Document,
-    /// Calculation: Calculate Now, Auto Calculation, Disable Region, Stop All,
-    /// worksheet settings (ORIGIN/TOL/CTOL/seed/unit system) and error tracing.
-    Calculation,
-    /// Plot authoring: insert plots, traces, styles, axes, markers and
-    /// crosshair controls.
-    Plots,
-    /// Functions: searchable All Functions panel and categorized function
-    /// dropdowns backed by the core function metadata registry.
-    Functions,
-    /// Input/Output: file access, Dataset Import helpers, Include Worksheet,
-    /// and interactive input controls.
-    InputOutput,
+    /// Look of text: styles, font, paragraph and links.
+    Text,
+    /// Look of results: number format, decimals, thresholds and matrices.
+    Results,
+    /// Calculation: automatic calculation, worksheet variables, unit system
+    /// and errors.
+    Calculate,
+    /// Paper and view: page setup, headers and footers, pages, grid, theme
+    /// and arrangement.
+    Page,
+    /// Traces and axes of the selected plot.
+    Plot,
+    /// Rows and columns of the matrix being edited.
+    Matrix,
+    /// Collapsing, locking and border of the selected area.
+    Area,
 }
 
 impl RibbonTab {
-    /// All ribbon tabs in display order, matching Mathcad Prime 12's Ribbon.
+    /// The tabs that are always shown, in display order.
     pub const ALL: &'static [Self] = &[
+        Self::Insert,
         Self::Math,
-        Self::InputOutput,
-        Self::Functions,
-        Self::MatricesTables,
-        Self::Plots,
-        Self::Formatting,
-        Self::TextFormatting,
-        Self::Calculation,
-        Self::Document,
+        Self::Text,
+        Self::Results,
+        Self::Calculate,
+        Self::Page,
     ];
+
+    /// The tabs that appear with a selection, after [`Self::ALL`].
+    pub const CONTEXTUAL: &'static [Self] = &[Self::Plot, Self::Matrix, Self::Area];
 
     /// Human-readable tab title.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Insert => "Insert",
             Self::Math => "Math",
-            Self::MatricesTables => "Matrices/Tables",
-            Self::Formatting => "Math Formatting",
-            Self::TextFormatting => "Text Formatting",
-            Self::Document => "Document",
-            Self::Calculation => "Calculation",
-            Self::Plots => "Plots",
-            Self::Functions => "Functions",
-            Self::InputOutput => "Input/Output",
+            Self::Text => "Text",
+            Self::Results => "Results",
+            Self::Calculate => "Calculate",
+            Self::Page => "Page",
+            Self::Plot => "Plot",
+            Self::Matrix => "Matrix",
+            Self::Area => "Area",
         }
     }
 
-    /// Zero-based position of this tab in [`Self::ALL`].
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Math => 0,
-            Self::InputOutput => 1,
-            Self::Functions => 2,
-            Self::MatricesTables => 3,
-            Self::Plots => 4,
-            Self::Formatting => 5,
-            Self::TextFormatting => 6,
-            Self::Calculation => 7,
-            Self::Document => 8,
-        }
+    /// Whether the tab only appears with a matching selection.
+    pub fn is_contextual(self) -> bool {
+        Self::CONTEXTUAL.contains(&self)
     }
 }
 
@@ -135,10 +123,10 @@ impl InputControlTool {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Slider => "Slider",
-            Self::CheckBox => "CheckBox",
-            Self::ComboBox => "ComboBox",
-            Self::TextBox => "TextBox",
-            Self::RadioButton => "RadioButton",
+            Self::CheckBox => "Check box",
+            Self::ComboBox => "Drop-down",
+            Self::TextBox => "Input field",
+            Self::RadioButton => "Radio buttons",
         }
     }
 }
@@ -152,7 +140,7 @@ pub struct ColorSwatch {
     pub hex: &'static str,
 }
 
-/// Font sizes in points offered by the Text Formatting Ribbon tab.
+/// Font sizes in points offered by the Text Ribbon tab.
 pub const TEXT_FONT_SIZES: &[f32] = &[
     8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0, 32.0, 36.0, 48.0, 72.0,
 ];
@@ -217,10 +205,10 @@ pub const TEXT_COLOR_PALETTE: &[ColorSwatch] = &[
     },
 ];
 
-/// Highlight color palette for the Text Formatting Ribbon tab.
+/// Highlight color palette for the Text Ribbon tab.
 pub const TEXT_HIGHLIGHT_PALETTE: &[ColorSwatch] = &[
     ColorSwatch {
-        name: "No Highlight",
+        name: "No highlight",
         hex: "#00000000",
     },
     ColorSwatch {
@@ -253,93 +241,7 @@ pub const TEXT_HIGHLIGHT_PALETTE: &[ColorSwatch] = &[
     },
 ];
 
-/// Matrix/vector operator shortcuts offered by the Matrices/Tables tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MatrixOperatorKind {
-    /// Matrix transpose `Mᵀ`.
-    Transpose,
-    /// Matrix determinant `|M|`.
-    Determinant,
-    /// Matrix inverse `M⁻¹`.
-    Inverse,
-    /// Vector cross product `u × v`.
-    Cross,
-    /// Element-wise vectorization `→v`.
-    Vectorize,
-    /// Matrix row selector `M^<r>`.
-    MatrixRow,
-    /// Matrix column selector `M^<c>`.
-    MatrixColumn,
-    /// Vector sum `∑v`.
-    VectorSum,
-}
-
-/// Metadata for a matrix/vector operator button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MatrixOperatorItem {
-    /// Operator variant.
-    pub kind: MatrixOperatorKind,
-    /// Button glyph.
-    pub glyph: &'static str,
-    /// Human-readable label.
-    pub label: &'static str,
-    /// Mathcad shortcut hint.
-    pub shortcut: &'static str,
-}
-
-/// Matrix/vector operator gallery shown in the Matrices/Tables tab.
-pub const MATRIX_OPERATORS: &[MatrixOperatorItem] = &[
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Transpose,
-        glyph: "Mᵀ",
-        label: "Transpose",
-        shortcut: "Ctrl+Shift+T",
-    },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Determinant,
-        glyph: "|M|",
-        label: "Determinant",
-        shortcut: "|M|",
-    },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Inverse,
-        glyph: "M⁻¹",
-        label: "Inverse",
-        shortcut: "M⁻¹",
-    },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Cross,
-        glyph: "u × v",
-        label: "Cross Product",
-        shortcut: "Ctrl+8",
-    },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Vectorize,
-        glyph: "→v",
-        label: "Vectorize",
-        shortcut: "Ctrl+Shift+6",
-    },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::MatrixRow,
-        glyph: "M⟨r⟩",
-        label: "Row",
-        shortcut: "M^<r>",
-    },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::MatrixColumn,
-        glyph: "M⟨c⟩",
-        label: "Column",
-        shortcut: "M^<c>",
-    },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::VectorSum,
-        glyph: "∑v",
-        label: "Vector Sum",
-        shortcut: "∑v",
-    },
-];
-
-/// Built-in math constant offered in the Constants ▾ menu.
+/// Built-in math constant offered in the Symbols menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConstantPaletteItem {
     /// Symbol inserted at the caret.
@@ -348,7 +250,7 @@ pub struct ConstantPaletteItem {
     pub label: &'static str,
 }
 
-/// Mathcad constants catalog shown in the Math tab.
+/// Mathcad constants shown in the Symbols menu.
 pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
     ConstantPaletteItem {
         symbol: "π",
@@ -360,7 +262,7 @@ pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
     },
     ConstantPaletteItem {
         symbol: "g",
-        label: "Gravitational acceleration",
+        label: "Gravity",
     },
     ConstantPaletteItem {
         symbol: "c",
@@ -598,6 +500,14 @@ pub enum RibbonAction {
     InsertTextBox,
     /// Insert a new full-width text block region.
     InsertTextBlock,
+    /// Cut the selection to the clipboard.
+    Cut,
+    /// Copy the selection to the clipboard.
+    Copy,
+    /// Paste from the clipboard.
+    Paste,
+    /// Select everything in what is being edited, or all regions.
+    SelectAll,
     /// Duplicate the currently selected region.
     DuplicateRegion,
     /// Delete the currently selected region.
@@ -687,8 +597,6 @@ pub enum RibbonAction {
     AlignSelection(AlignmentEdge),
     /// Separate overlapping selected regions along an axis.
     SeparateSelection(SeparationAxis),
-    /// Calculate pending/stale regions now (F5).
-    CalculateNow,
     /// Toggle automatic worksheet recalculation.
     ToggleAutoCalculation,
     /// Toggle calculation disablement for the selected region.
@@ -774,12 +682,6 @@ pub enum RibbonAction {
     InsertProgramStatement(ProgramStatementKind),
     /// Add a keyword or modifier to the symbolic evaluation stack.
     AddSymbolicKeyword(&'static str),
-    /// Remove the active keyword from the symbolic evaluation stack.
-    RemoveSymbolicKeyword,
-    /// Toggle `Hide LHS` on the symbolic evaluation.
-    ToggleHideSymbolicLhs,
-    /// Toggle `Hide Keywords` on the symbolic evaluation.
-    ToggleHideSymbolicKeywords,
     /// Apply an identifier label style to the active token.
     SetLabel(IdentifierLabel),
     /// Apply a per-region (or worksheet default) result-format edit.
@@ -796,15 +698,6 @@ pub enum RibbonAction {
     MatrixDeleteRow,
     /// Delete the active matrix column.
     MatrixDeleteCol,
-    /// Insert a matrix of the selected visual-picker dimensions.
-    MatrixSetSize {
-        /// Row count.
-        rows: usize,
-        /// Column count.
-        cols: usize,
-    },
-    /// Insert a matrix/vector operator shortcut.
-    InsertMatrixOperator(MatrixOperatorKind),
     /// Insert a built-in math constant symbol.
     InsertConstant(&'static str),
     /// Toggle filled color bands on the active contour plot.
@@ -830,8 +723,10 @@ pub enum RibbonAction {
 /// Pure UI state owned by the Ribbon controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RibbonState {
-    /// Currently selected Ribbon tab.
+    /// Tab the user chose last. Use [`Self::visible_tab`] for the one to show.
     pub active_tab: RibbonTab,
+    /// The always-present tab to fall back to when a contextual one disappears.
+    pub base_tab: RibbonTab,
     /// Selected numeric display style.
     pub number_format: NumberFormatStyle,
     /// Display precision clamped to [`MIN_PRECISION`]..=[`MAX_PRECISION`].
@@ -845,7 +740,8 @@ pub struct RibbonState {
 impl Default for RibbonState {
     fn default() -> Self {
         Self {
-            active_tab: RibbonTab::Math,
+            active_tab: RibbonTab::default(),
+            base_tab: RibbonTab::default(),
             number_format: NumberFormatStyle::General,
             precision: DEFAULT_PRECISION,
             simplify_units: true,
@@ -858,6 +754,21 @@ impl RibbonState {
     /// Switch the active Ribbon tab.
     pub fn select_tab(&mut self, tab: RibbonTab) {
         self.active_tab = tab;
+        if !tab.is_contextual() {
+            self.base_tab = tab;
+        }
+    }
+
+    /// The tab to show while the contextual tabs in `context` are available.
+    ///
+    /// A contextual tab stays chosen while it is hidden, so selecting another
+    /// plot brings the Plot tab back.
+    pub fn visible_tab(&self, context: &[RibbonTab]) -> RibbonTab {
+        if self.active_tab.is_contextual() && !context.contains(&self.active_tab) {
+            self.base_tab
+        } else {
+            self.active_tab
+        }
     }
 
     /// Update display precision, clamping to `1..=15`.
@@ -1364,34 +1275,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ribbon_tabs_all_and_indices_are_consistent() {
-        assert_eq!(RibbonTab::ALL.len(), 9);
+    fn ribbon_tabs_are_named_and_split_into_fixed_and_contextual() {
+        let labels: Vec<_> = RibbonTab::ALL.iter().map(|tab| tab.label()).collect();
         assert_eq!(
-            RibbonTab::ALL,
-            &[
-                RibbonTab::Math,
-                RibbonTab::InputOutput,
-                RibbonTab::Functions,
-                RibbonTab::MatricesTables,
-                RibbonTab::Plots,
-                RibbonTab::Formatting,
-                RibbonTab::TextFormatting,
-                RibbonTab::Calculation,
-                RibbonTab::Document
-            ]
+            labels,
+            ["Insert", "Math", "Text", "Results", "Calculate", "Page"]
         );
-        assert_eq!(RibbonTab::Formatting.label(), "Math Formatting");
-        assert_eq!(RibbonTab::Calculation.label(), "Calculation");
-        assert_eq!(RibbonTab::Plots.label(), "Plots");
-        assert_eq!(RibbonTab::Functions.label(), "Functions");
-        assert_eq!(RibbonTab::InputOutput.label(), "Input/Output");
-        for (expected_idx, &tab) in RibbonTab::ALL.iter().enumerate() {
-            assert_eq!(tab.index(), expected_idx);
-            assert!(!tab.label().is_empty());
-        }
-        assert_eq!(RibbonTab::TextFormatting.label(), "Text Formatting");
-        assert_eq!(RibbonTab::Plots.label(), "Plots");
-        assert_eq!(RibbonTab::default(), RibbonTab::Math);
+        assert!(RibbonTab::ALL.iter().all(|tab| !tab.is_contextual()));
+        assert!(RibbonTab::CONTEXTUAL.iter().all(|tab| tab.is_contextual()));
+        assert_eq!(RibbonTab::default(), RibbonTab::Insert);
         assert_eq!(InputControlTool::ALL.len(), 5);
         for &tool in InputControlTool::ALL {
             assert!(!tool.label().is_empty());
@@ -1485,13 +1377,18 @@ mod tests {
     #[test]
     fn ribbon_state_tab_switching_and_precision_clamping() {
         let mut state = RibbonState::default();
-        assert_eq!(state.active_tab, RibbonTab::Math);
+        assert_eq!(state.active_tab, RibbonTab::Insert);
         assert_eq!(state.precision, DEFAULT_PRECISION);
 
-        state.select_tab(RibbonTab::Formatting);
-        assert_eq!(state.active_tab, RibbonTab::Formatting);
-        state.select_tab(RibbonTab::Document);
-        assert_eq!(state.active_tab, RibbonTab::Document);
+        // A contextual tab hides with its selection and comes back with it.
+        state.select_tab(RibbonTab::Page);
+        state.select_tab(RibbonTab::Plot);
+        assert_eq!(state.visible_tab(&[RibbonTab::Plot]), RibbonTab::Plot);
+        assert_eq!(state.visible_tab(&[]), RibbonTab::Page);
+        assert_eq!(state.visible_tab(&[RibbonTab::Area]), RibbonTab::Page);
+        assert_eq!(state.visible_tab(&[RibbonTab::Plot]), RibbonTab::Plot);
+        state.select_tab(RibbonTab::Math);
+        assert_eq!(state.visible_tab(&[RibbonTab::Plot]), RibbonTab::Math);
 
         state.set_precision(0);
         assert_eq!(state.precision, MIN_PRECISION);
@@ -1508,7 +1405,8 @@ mod tests {
     #[test]
     fn ribbon_state_to_format_options_maps_all_styles_and_toggles() {
         let mut state = RibbonState {
-            active_tab: RibbonTab::Formatting,
+            active_tab: RibbonTab::Results,
+            base_tab: RibbonTab::Results,
             number_format: NumberFormatStyle::General,
             precision: 6,
             simplify_units: true,

@@ -459,42 +459,47 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     let (app, _path) = app_for_worksheet(&dir, "ribbon", &ws);
     let mut harness = build_harness(app);
 
-    // The Plots tab and all required control labels are present.
-    harness.get_by_label("Plots").click();
+    // Plots are inserted from the Insert tab. The Plot tab only appears while
+    // a plot is selected.
+    for label in ["XY plot", "Polar plot"] {
+        assert!(harness.query_by_label(label).is_some(), "missing {label}");
+    }
+    assert!(harness.query_by_label("Plot").is_none());
+    harness.get_by_label_contains("XY plot region").click();
+    harness.run();
+    harness.get_by_label("Plot").click();
     harness.run();
     for label in [
-        "XY Plot",
-        "Polar Plot",
-        "Add Trace",
-        "Remove Trace",
-        "Trace Type",
-        "Line Style",
+        "Add trace",
+        "Remove trace",
+        "Trace type",
+        "Line style",
         "Thickness",
         "Symbol",
         "Color",
         "Legend",
-        "Log Scale X",
-        "Log Scale Y",
+        "Log scale X",
+        "Log scale Y",
         "Boxed",
         "Gridlines",
         "Markers",
         "Crosshair",
-        "Axis Expr",
+        "Axis expr",
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
-            "missing Plots ribbon control: {label}"
+            "missing Plot tab control: {label}"
         );
     }
     let rightmost = harness
-        .get_by_label("Axis Expr")
+        .get_by_label("Axis expr")
         .rect()
         .max
         .x
-        .max(harness.get_by_label("Remove Trace").rect().max.x);
+        .max(harness.get_by_label("Remove trace").rect().max.x);
     assert!(
         rightmost <= 1280.0,
-        "Plots ribbon controls must fit the 1280px test window, rightmost={rightmost}"
+        "Plot tab controls must fit the 1280px test window, rightmost={rightmost}"
     );
 
     // Select the XY plot via its accessible region node.
@@ -510,13 +515,13 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
 
     // Add Trace then edit the new trace placeholder inline via the expression
     // field editor API and Events, mirroring direct placeholder typing.
-    harness.get_by_label("Add Trace").click();
+    harness.get_by_label("Add trace").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.traces.len(), trace_count_before + 1);
     assert_eq!(harness.state().active_plot_trace(), trace_count_before);
     // Remove the extra trace through the Remove Trace ribbon control.
-    harness.get_by_label("Remove Trace").click();
+    harness.get_by_label("Remove trace").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.traces.len(), trace_count_before);
@@ -524,7 +529,7 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     harness.run();
 
     // Trace Type -> Scatter (Points).
-    harness.get_by_label("Trace Type").click();
+    harness.get_by_label("Trace type").click();
     harness.run();
     harness.get_by_label("Scatter").click();
     harness.run();
@@ -532,7 +537,7 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     assert_eq!(plot.plot.traces[0].style, TraceStyle::Points);
 
     // Line Style -> Dashed.
-    harness.get_by_label("Line Style").click();
+    harness.get_by_label("Line style").click();
     harness.run();
     harness.get_by_label("Dashed").click();
     harness.run();
@@ -559,27 +564,27 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     // Color -> Red.
     harness.get_by_label("Color").click();
     harness.run();
-    harness.get_by_label("■ Red").click();
+    harness.get_by_label("Red").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.traces[0].color, Color::rgb(255, 0, 0));
 
     // Axes controls: log scale, crossed style, gridlines, markers, crosshair.
-    harness.get_by_label("Log Scale X").click();
+    harness.get_by_label("Log scale X").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.x_axes[0].scale, mathcrab_plot::AxisScale::Log10);
-    harness.get_by_label("Log Scale X").click();
+    harness.get_by_label("Log scale X").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.x_axes[0].scale, mathcrab_plot::AxisScale::Linear);
 
-    harness.get_by_label("Boxed").click();
+    harness.get_by_label("Crossed").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.x_axes[0].axis_style, AxisStyle::Crossed);
     assert_eq!(plot.plot.y_axes[0].axis_style, AxisStyle::Crossed);
-    harness.get_by_label("Crossed").click();
+    harness.get_by_label("Boxed").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.x_axes[0].axis_style, AxisStyle::Boxed);
@@ -597,13 +602,13 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     let markers_before = plot_display(harness.state(), xy_id).0.plot.markers.len();
     harness.get_by_label("Markers").click();
     harness.run();
-    harness.get_by_label("Vertical Marker").click();
+    harness.get_by_label("Vertical marker").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.markers.len(), markers_before + 1);
     harness.get_by_label("Markers").click();
     harness.run();
-    harness.get_by_label("Horizontal Marker").click();
+    harness.get_by_label("Horizontal marker").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.markers.len(), markers_before + 2);
@@ -894,7 +899,7 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
     ));
 
     // Toggle crosshair off -> no hover readout.
-    harness.get_by_label("Plots").click();
+    harness.get_by_label("Plot").click();
     harness.run();
     harness.get_by_label("Crosshair").click();
     harness.run();
@@ -1243,9 +1248,9 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
     assert_eq!(harness.state().plot_field_editing(), None);
 
     // Clicking Add Trace focuses the newly added trace expression.
-    harness.get_by_label("Plots").click();
+    harness.get_by_label("Plot").click();
     harness.run();
-    harness.get_by_label("Add Trace").click();
+    harness.get_by_label("Add trace").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), 0);
     let new_trace = plot.plot.traces.len() - 1;

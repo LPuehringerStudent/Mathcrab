@@ -64,8 +64,8 @@ impl DataImportKind {
     /// Human-readable menu label.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Csv => "Import CSV…",
-            Self::Excel => "Import Excel…",
+            Self::Csv => "CSV data…",
+            Self::Excel => "Excel data…",
         }
     }
 

@@ -598,10 +598,10 @@ fn formatting_applies_to_the_selected_item_and_alignment_follows_the_margins() {
 #[test]
 fn first_page_slots_change_the_option_only_when_content_is_added() {
     let mut harness = build_harness(app_with_pages(2));
-    press(&mut harness, "Document");
-    press(&mut harness, "First Page Header");
+    press(&mut harness, "Page");
+    press(&mut harness, "First page header");
     let editor = harness.state().header_footer_editor().unwrap();
-    assert!(editor.first_page && editor.label() == "First Page Header");
+    assert!(editor.first_page && editor.label() == "First page header");
     assert!(!set(&harness).different_first_page);
     press(&mut harness, "1st Footer");
     assert!(!set(&harness).different_first_page);

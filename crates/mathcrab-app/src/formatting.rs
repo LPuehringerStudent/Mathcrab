@@ -1412,7 +1412,7 @@ pub fn combine_with_result(
     })
 }
 
-/// Concrete [`ResultFormat`] edit produced by the Math Formatting Ribbon tab.
+/// Concrete [`ResultFormat`] edit produced by the Results Ribbon tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultFormatEdit {
     /// Set the number style override.

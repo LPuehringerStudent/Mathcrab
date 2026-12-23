@@ -55,7 +55,7 @@ pub const SYMBOLIC_KEYWORDS: &[SymbolicPaletteItem] = &[
     },
     SymbolicPaletteItem {
         name: "substitute",
-        description: "Substitute `lhs = rhs` replacements",
+        description: "Replace a name, for example x = 2",
         modifier: false,
     },
     SymbolicPaletteItem {

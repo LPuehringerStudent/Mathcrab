@@ -34,6 +34,11 @@ Related: [RFC 0003](rfcs/0003-gui-toolkit.md) (toolkit, fonts, theming requireme
   on a 16×16 grid, painted by `src/app/chrome.rs` with the theme's ink and accent.
 - The top chrome has three tiers (`Palette` tokens `strip`, `chrome`, `ribbon`): the
   document tab strip, the command bar and the Ribbon.
+- Ribbon tabs follow the task: Insert, Math, Text, Results, Calculate, Page, plus
+  Plot, Matrix and Area while one is being edited. Each command is in one place.
+  The rules for buttons, fields and menus are at the top of `src/app/ribbon.rs`
+  and `src/app/menus.rs`. Screenshots: [light](images/ribbon-light.png),
+  [dark](images/ribbon-dark.png), [Matrices menu](images/ribbon-matrices-menu.png).
 - Window icon and Wayland/X11 app id are set in `main.rs`; Linux `.desktop` + MIME
   files live in `packaging/linux/` (see `packaging/README.md`).
 - There is no splash screen: the worksheet is interactive from the first frame.

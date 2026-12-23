@@ -230,7 +230,7 @@ impl FunctionBrowser {
 /// The query is split on ASCII whitespace; every term must appear
 /// (case-insensitively) in the function name, signature, summary, or category
 /// label. Results preserve registry order and are optionally restricted to one
-/// browser group.
+/// browser group. Alternative spellings of operators are left out.
 pub fn search_functions(
     query: &str,
     group: Option<FunctionBrowserGroup>,
@@ -241,6 +241,7 @@ pub fn search_functions(
         .collect();
     all_function_docs()
         .iter()
+        .filter(|doc| !doc.is_operator_alias())
         .filter(|doc| group.is_none_or(|group| group.contains_category(doc.category)))
         .filter(|doc| {
             if terms.is_empty() {

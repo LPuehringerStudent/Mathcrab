@@ -140,7 +140,7 @@ fn page_setup_preferences_drive_blank_added_pages_and_pdf_export() {
     assert_eq!(app.document().worksheet.pages[0], setup.page());
 
     let mut harness = build_harness(app);
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     let button = harness.get_by_label("Page setup…");
     assert_eq!(
@@ -273,7 +273,7 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
     assert_a4_landscape_boxes(&boxes);
 
     // Explicit application to document pages mutates them as one undo step.
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Page setup…").click();
     harness.run();
@@ -328,7 +328,7 @@ fn display_dialog_theme_and_reduce_motion_apply_and_persist() {
         egui::style::ScrollAnimation::none()
     );
 
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Display…").click();
     harness.run();
@@ -451,7 +451,7 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
             "{label} description missing {description_fragment}: {description}"
         );
     }
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     for (label, description_fragment) in [
         ("Page setup…", "Page size"),
@@ -474,22 +474,13 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
     assert!(harness.get_by_label("File").is_focused());
     harness.key_press(egui::Key::Tab);
     harness.run();
-    assert!(harness.get_by_label("Math").is_focused());
-    for label in [
-        "Input/Output",
-        "Functions",
-        "Matrices/Tables",
-        "Plots",
-        "Math Formatting",
-        "Text Formatting",
-        "Calculation",
-        "Document",
-    ] {
+    assert!(harness.get_by_label("Edit").is_focused());
+    for label in ["Insert", "Math", "Text", "Results", "Calculate", "Page"] {
         harness.key_press(egui::Key::Tab);
         harness.run();
         assert!(
             harness.get_by_label(label).is_focused(),
-            "expected focus on Ribbon tab {label} in Mathcad Prime 12 order"
+            "expected focus on Ribbon tab {label}"
         );
     }
 
@@ -595,7 +586,7 @@ fn system_theme_preference_follows_os_theme_changes() {
     assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
 
     // Display dialog can switch back to System and persists it.
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Display…").click();
     harness.run();
@@ -698,7 +689,7 @@ fn keyboard_only_walkthrough_creates_edits_moves_resizes_pages_saves_and_exports
     assert_eq!(harness.state().sheet().regions.len(), 1);
 
     // Add a page through the focused Document-tab toolbar button.
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Add page").focus();
     harness.run();
