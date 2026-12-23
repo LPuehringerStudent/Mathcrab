@@ -344,7 +344,7 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     harness.run();
     harness.get_by_label("Operators").click();
     harness.run();
-    harness.get_by_label_contains("Square Root").click();
+    harness.get_by_label("Square root").click();
     harness.run();
     assert_eq!(
         harness.state().editor().active_source(),

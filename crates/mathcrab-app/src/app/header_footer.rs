@@ -1117,27 +1117,15 @@ impl MathcrabApp {
             | A::PrintPdf
             | A::Undo
             | A::Redo
-            | A::InsertOperator(_)
+            | A::EditMath(_)
             | A::InsertGreek(_)
             | A::InsertUnit(_)
             | A::InsertConstant(_)
             | A::InsertMatrixOperator(_)
             | A::MatrixSetSize { .. }
-            | A::InsertIntegral
-            | A::InsertDerivative { .. }
-            | A::InsertSummation
-            | A::InsertProduct
-            | A::InsertLimit
-            | A::InsertGradient
-            | A::InsertPostfix(_)
-            | A::InsertInfix(_)
-            | A::InsertGlobalDefine
-            | A::InsertBoldEqual
-            | A::InsertPrime
             | A::InsertSymbolicEval
             | A::InsertProgram
             | A::InsertProgramStatement(_)
-            | A::ToggleEquationBreak
             | A::ToggleShowGrid
             | A::TogglePageFrame
             | A::SetGridSize(_)
