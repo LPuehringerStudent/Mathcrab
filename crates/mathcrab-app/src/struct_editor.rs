@@ -2626,6 +2626,24 @@ impl MathEditStmt {
         }
     }
 
+    /// The flags that hide the expression and the keywords of a symbolic
+    /// evaluation.
+    fn hidden_symbolic_parts_mut(&mut self) -> Option<(&mut bool, &mut bool)> {
+        match self {
+            Self::SymbolicEval {
+                hide_lhs,
+                hide_keywords,
+                ..
+            }
+            | Self::SymbolicChain {
+                hide_lhs,
+                hide_keywords,
+                ..
+            } => Some((hide_lhs, hide_keywords)),
+            _ => None,
+        }
+    }
+
     /// True when the statement carries a symbolic evaluation arrow.
     pub fn is_symbolic(&self) -> bool {
         self.symbolic_keywords().is_some()
@@ -3241,6 +3259,8 @@ pub struct StructEditor {
     /// Set right after `Space` selected a number, so that a letter typed next
     /// attaches a unit to it (`3 m`) instead of replacing it.
     space_selected_number: bool,
+    /// Lay out the parts of a symbolic result that are hidden otherwise.
+    show_hidden_parts: bool,
 }
 
 impl Default for StructEditor {
@@ -3296,6 +3316,7 @@ impl StructEditor {
             symbolic_keyword_menu_open: false,
             raw_source: false,
             space_selected_number: false,
+            show_hidden_parts: false,
         }
     }
 
@@ -3366,6 +3387,7 @@ impl StructEditor {
             symbolic_keyword_menu_open: false,
             raw_source: false,
             space_selected_number: false,
+            show_hidden_parts: false,
         };
         if let Some(last_leaf) = editor.leaf_paths().pop() {
             let caret = editor
@@ -3526,6 +3548,11 @@ impl StructEditor {
     /// Clear all explicit identifier label overrides.
     pub fn clear_labels(&mut self) {
         self.labels.clear();
+    }
+
+    /// Lay out hidden parts of a symbolic result too, so they can be edited.
+    pub fn show_hidden_parts(&mut self) {
+        self.show_hidden_parts = true;
     }
 
     /// True if undo history is non-empty.
@@ -3758,8 +3785,15 @@ impl StructEditor {
         eval_text: Option<&str>,
         is_unit: Option<&dyn Fn(&str) -> bool>,
     ) -> (LayoutBox, SlotMap) {
+        let mut revealed = None;
+        if self.show_hidden_parts && self.stmt.is_symbolic() {
+            let stmt = revealed.insert(self.stmt.clone());
+            if let Some((hide_lhs, hide_keywords)) = stmt.hidden_symbolic_parts_mut() {
+                (*hide_lhs, *hide_keywords) = (false, false);
+            }
+        }
         let annotated = layout_stmt(
-            &self.stmt,
+            revealed.as_ref().unwrap_or(&self.stmt),
             style,
             shaper,
             eval_layout,
@@ -5391,17 +5425,7 @@ impl StructEditor {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
-        let (MathEditStmt::SymbolicEval {
-            hide_lhs,
-            hide_keywords,
-            ..
-        }
-        | MathEditStmt::SymbolicChain {
-            hide_lhs,
-            hide_keywords,
-            ..
-        }) = &mut self.stmt
-        else {
+        let Some((hide_lhs, hide_keywords)) = self.stmt.hidden_symbolic_parts_mut() else {
             return MathEditOutcome::NoOp;
         };
         if lhs {

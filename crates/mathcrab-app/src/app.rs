@@ -193,6 +193,7 @@ use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 
 mod canvas;
 mod chrome;
+mod context_menu;
 mod functions_panel;
 mod header_footer;
 mod header_footer_images;
@@ -1183,6 +1184,7 @@ pub struct MathcrabApp {
     pending_region_focus: Option<u64>,
     last_focused_region: Option<u64>,
     plot_field_edit: Option<PlotFieldEdit>,
+    context_menu: Option<context_menu::OpenContextMenu>,
     plot_active_trace: usize,
     plot_crosshair: bool,
     plot_hover: Option<(u64, PlotHover)>,
@@ -1335,6 +1337,7 @@ impl MathcrabApp {
             pending_region_focus: None,
             last_focused_region: None,
             plot_field_edit: None,
+            context_menu: None,
             plot_active_trace: 0,
             plot_crosshair: true,
             plot_hover: None,
@@ -3326,6 +3329,7 @@ impl MathcrabApp {
         {
             se.set_unit_slot(Some(unit));
         }
+        se.show_hidden_parts();
         self.struct_editor = Some((region_id, se));
         self.struct_select_all = false;
         self.active_slot_map = None;
@@ -4793,6 +4797,30 @@ impl MathcrabApp {
             return false;
         }
         self.finish_structural("toggle disable region", before)
+    }
+
+    /// Hide or show one part of the selected symbolic result with one of the
+    /// `ToggleHideSymbolic…` edits. The part is still shown while editing.
+    pub fn toggle_symbolic_part_selected(&mut self, toggle: MathEditAction) -> bool {
+        self.finish_editing();
+        let Some(id) = self.model.selected_region else {
+            return false;
+        };
+        if self.locked_area_blocks(id) {
+            self.status_notice = Some("Area is locked".to_string());
+            return false;
+        }
+        // An edit like any other, so that it is saved and undone like one.
+        self.history.break_coalescing();
+        if !self.start_editing_region(id) {
+            return false;
+        }
+        let outcome = self.apply_math_action(toggle);
+        self.finish_editing();
+        self.flush_editor_journal();
+        self.history.break_coalescing();
+        self.model.set_selection(Some(id));
+        outcome == MathEditOutcome::Changed
     }
 
     /// Whether the primary selected region is disabled from calculation.
@@ -7625,6 +7653,12 @@ impl MathcrabApp {
             }
             RibbonAction::ToggleDisableRegion => {
                 self.toggle_disable_selected_region();
+            }
+            RibbonAction::ToggleHideSymbolicLhs => {
+                self.toggle_symbolic_part_selected(MathEditAction::ToggleHideSymbolicLhs);
+            }
+            RibbonAction::ToggleHideSymbolicKeywords => {
+                self.toggle_symbolic_part_selected(MathEditAction::ToggleHideSymbolicKeywords);
             }
             RibbonAction::StopAllCalculations => {
                 self.stop_all_calculations();
@@ -11268,6 +11302,26 @@ impl MathcrabApp {
                 }
             }
         }
+        if !in_header_footer
+            && response.secondary_clicked()
+            && let Some(position) = response.interact_pointer_pos()
+        {
+            let doc_point = self.model.view.screen_to_doc(Point {
+                x: position.x - canvas_min.x,
+                y: position.y - canvas_min.y,
+            });
+            self.open_context_menu_at(position, doc_point, &shaper);
+        } else if !in_header_footer
+            && !self.any_dialog_open()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
+                    || input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+            })
+        {
+            self.open_context_menu_by_key(canvas_rect);
+        }
+        self.show_context_menu(ui);
         self.flush_pending_canvas_text();
         if let Some(pointer) = pointer
             && canvas_rect.contains(pointer)
