@@ -2402,3 +2402,51 @@ impl RationalFunction {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::NoCancel;
+
+    fn poly(source: &str) -> Poly {
+        let expr = crate::parse_symbolic(source).unwrap();
+        let expanded = crate::SymbolicContext::default()
+            .expand(&expr, &NoCancel)
+            .unwrap();
+        Poly::from_expr(&expanded, &SymbolicBudget::default(), &NoCancel)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn long_and_short_sums_agree() {
+        let budget = SymbolicBudget::default();
+        let (a, b) = (poly("(x + 2*y + 1)^5"), poly("(y - x*z)^4 - (x + 2*y)^5"));
+        let merged = a.add(&b, &budget, &NoCancel).unwrap();
+        let mut inserted = a.clone();
+        for (monomial, coefficient) in b.terms() {
+            let term = Poly::monomial(monomial.clone(), *coefficient);
+            inserted = inserted.add(&term, &budget, &NoCancel).unwrap();
+        }
+        assert_eq!(merged, inserted);
+        assert!(merged.terms.is_sorted_by(|a, b| a.0 < b.0));
+        assert_eq!(merged.sub(&b, &budget, &NoCancel).unwrap(), a);
+    }
+
+    #[test]
+    fn square_free_test_never_accepts_repeated_factors() {
+        let check = |source: &str| {
+            let (_, dense) = poly(source)
+                .to_univariate(&SymbolicBudget::default())
+                .unwrap()
+                .unwrap();
+            is_square_free_modulo_prime(&dense)
+        };
+        assert!(check("(x - 1)*(x + 2)*(x^3 + x/3 + 1)"));
+        assert!(check("x^2 + 1"));
+        assert!(!check("(x - 1)^2*(x + 2)"));
+        assert!(!check("(x^2 + x/7 + 1)^3"));
+        // Square-free, but not modulo the prime 2^31 - 1: undecided.
+        assert!(!check("x^2 - 2147483647"));
+    }
+}

@@ -10,7 +10,8 @@ Usage: cargo run --release -p mathcrab-bench -- [options]
 
   --iters N          timed samples per benchmark (default 30)
   --warmup W         untimed samples before measuring (default 3)
-  --filter SUBSTR    run only benchmarks whose name contains SUBSTR (repeatable)
+  --filter SUBSTR    run only benchmarks whose name contains SUBSTR; separate
+                     alternatives with | or repeat the option
   --json PATH        write a JSON report
   --compare PATH     compare against an earlier JSON report
   --quick            smoke run: 2 unbatched samples, 0 warmup
@@ -54,7 +55,7 @@ impl Args {
             match flag.as_str() {
                 "--iters" => iters = Some(parse_count(&flag, &value()?)?),
                 "--warmup" => warmup = Some(parse_count(&flag, &value()?)?),
-                "--filter" => parsed.filters.push(value()?),
+                "--filter" => parsed.filters.extend(value()?.split('|').map(String::from)),
                 "--json" => parsed.json = Some(value()?.into()),
                 "--compare" => parsed.compare = Some(value()?.into()),
                 "--quick" => quick = true,
@@ -107,6 +108,10 @@ mod tests {
         assert_eq!(args.config.min_sample_ns, 0);
         assert!(args.matches("xbx") && !args.matches("xyz"));
         assert_eq!(args.json, Some("o".into()));
+        let Ok(Command::Run(args)) = parse("--filter a|b") else {
+            panic!("expected a run");
+        };
+        assert!(args.matches("xax") && args.matches("xbx") && !args.matches("xyz"));
     }
 
     #[test]
