@@ -45,6 +45,10 @@ impl std::error::Error for PlatformError {
     }
 }
 
+/// Win32 process flag that keeps a console helper from flashing a window.
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_detached(
     mut command: std::process::Command,
@@ -94,9 +98,11 @@ pub fn open_file(path: &Path) -> Result<(), PlatformError> {
 /// viewer instance; a spawn failure is reported as [`PlatformError::Spawn`].
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
 pub fn open_file(path: &Path) -> Result<(), PlatformError> {
-    let mut command = std::process::Command::new("cmd");
-    command.args(["/C", "start", ""]).arg(path);
-    spawn_detached(command, "cmd")
+    // `cmd /C start` would treat `&` and other characters that are legal in
+    // file names as shell syntax, and would flash a console window.
+    let mut command = std::process::Command::new("rundll32");
+    command.arg("shell32.dll,ShellExec_RunDLL").arg(path);
+    spawn_detached(command, "rundll32")
 }
 
 /// Open `path` with the operating system's default application.
@@ -161,6 +167,8 @@ pub fn print_file(path: &Path) -> Result<(), PlatformError> {
 /// [`open_file`] and report the exported path.
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
 pub fn print_file(path: &Path) -> Result<(), PlatformError> {
+    use std::os::windows::process::CommandExt;
+
     let mut command = std::process::Command::new("powershell");
     command
         .args([
@@ -168,7 +176,8 @@ pub fn print_file(path: &Path) -> Result<(), PlatformError> {
             "-Command",
             "Start-Process -FilePath $env:MATHCRAB_PDF -Verb Print",
         ])
-        .env("MATHCRAB_PDF", path);
+        .env("MATHCRAB_PDF", path)
+        .creation_flags(CREATE_NO_WINDOW);
     spawn_detached(command, "powershell")
 }
 
@@ -182,4 +191,29 @@ pub fn print_file(path: &Path) -> Result<(), PlatformError> {
 #[cfg(all(not(target_arch = "wasm32"), not(unix), not(target_os = "windows")))]
 pub fn print_file(_path: &Path) -> Result<(), PlatformError> {
     Err(PlatformError::Unsupported)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn open_file_handles_shell_characters_in_the_path() {
+        let dir = std::env::temp_dir().join(format!("mathcrab-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("beam & load (100%) é.cmd");
+        std::fs::write(&script, "@echo opened> \"%~dp0opened.txt\"\r\n@exit\r\n").unwrap();
+
+        open_file(&script).unwrap();
+
+        let marker = dir.join("opened.txt");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let opened = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(opened, "the file was not opened");
+    }
 }

@@ -556,3 +556,17 @@ fn image_rejects_bad_data_formats_and_dimensions() {
     let error = write_bmp(&read_only, "ro.bmp", &gray).unwrap_err();
     assert!(matches!(error, IoError::ReadOnly { .. }), "{error}");
 }
+
+#[test]
+fn readers_skip_a_utf8_byte_order_mark() {
+    let (dir, policy) = temp_policy("bom");
+    let one = CellValue::Number(1.0);
+    fs::write(dir.path().join("a.csv"), "\u{feff}1,2\r\n3,4\r\n").unwrap();
+    fs::write(dir.path().join("a.prn"), "\u{feff}1 2\r\n3 4\r\n").unwrap();
+    fs::write(dir.path().join("a.txt"), "\u{feff}hi").unwrap();
+
+    let csv = read_csv(&policy, "a.csv", &Default::default()).unwrap();
+    assert_eq!(csv.get(0, 0), Some(&one));
+    assert_eq!(read_prn(&policy, "a.prn").unwrap().get(0, 0), Some(&one));
+    assert_eq!(read_text(&policy, "a.txt").unwrap(), "hi");
+}

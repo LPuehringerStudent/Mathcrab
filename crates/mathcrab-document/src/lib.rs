@@ -51,6 +51,7 @@ pub use settings::{
     MAX_TOLERANCE, MIN_EXPONENTIAL_THRESHOLD, MIN_PRECISION, MIN_THRESHOLD, MIN_TOLERANCE,
     MatrixFormat, MatrixFormatOverride, NumberStyle, Radix, ResultFormat, ResultFormatOverride,
     SettingsError, TableCoordinate, TableSize, UnitFormat, UnitFormatOverride, ZeroOverZeroPolicy,
+    environment_for_settings,
 };
 
 /// Default page width in points (US Letter).

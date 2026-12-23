@@ -560,6 +560,19 @@ fn hyperlink_dialog_find_replace_panel_and_replace_all_undo() {
     harness.event(egui::Event::Text("alpha".into()));
     harness.run();
     harness.get_by_label_contains("6 match(es)");
+
+    // Enter in the Find field steps through the matches and keeps the focus.
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label_contains("1 of 6");
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label_contains("2 of 6");
+    harness.get_by_label("Previous").click();
+    harness.run();
+    harness.get_by_label("Previous").click();
+    harness.run();
+    harness.get_by_label_contains("6 of 6");
     harness.get_by_label("Next").click();
     harness.run();
     harness.get_by_label_contains("1 of 6");
@@ -1702,5 +1715,44 @@ fn a_font_that_is_not_installed_keeps_its_name() {
     assert!(saved.contains(missing));
     let pdf = export_worksheet_pdf(&worksheet, PageSelection::AllPages).unwrap();
     assert!(String::from_utf8_lossy(&pdf).contains("LiberationSans"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_scrolls_to_a_match_outside_the_view() {
+    let dir = temp_dir("find-scroll");
+    let mut worksheet = Worksheet::new("scroll");
+    for (y, text) in [(80.0, "needle one"), (720.0, "needle two")] {
+        worksheet.add(
+            Position { x: 72.0, y },
+            mathcrab_document::RegionKind::Text(text.into()),
+        );
+    }
+    let path = dir.join("scroll.mcrab");
+    fs::write(&path, to_mcrab_string(&worksheet).unwrap()).unwrap();
+    let app = MathcrabApp::with_paths(
+        StartupOptions { open: Some(path) },
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    let mut harness = build_harness(app);
+    let start = harness.state().view_model().view.pan();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    harness.run();
+    harness.event(egui::Event::Text("needle".into()));
+    harness.run();
+
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label_contains("1 of 2");
+    assert_eq!(harness.state().view_model().view.pan(), start);
+
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label_contains("2 of 2");
+    let view = &harness.state().view_model().view;
+    let match_y = view.pan().y + 720.0 * view.zoom();
+    assert!((0.0..400.0).contains(&match_y), "match at {match_y}");
+
     let _ = fs::remove_dir_all(&dir);
 }
