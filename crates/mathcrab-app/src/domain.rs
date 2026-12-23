@@ -1971,7 +1971,7 @@ fn build_region_display(
                 &live_document,
                 content_width,
                 TEXT_FONT_SIZE,
-                &crate::rich_text_editor::DeterministicRichTextMeasurer,
+                &crate::system_fonts::CatalogTextMeasurer,
                 &crate::rich_text_editor::RichTextLayoutOptions {
                     embedded_results,
                     active_embedded: None,

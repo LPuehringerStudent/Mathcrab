@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the About dialog shows the app icon instead of the splash artwork.
 
 ### Added
+- The Text Formatting font list shows the fonts installed on this computer
+  (Linux, Windows and macOS), with a search field, instead of a fixed list of
+  Windows names.
 - `mathcrab-bench`: performance benchmarks for startup, parsing, evaluation,
   symbolics, document I/O, layout, plotting and whole worksheets, with JSON
   reports and `--compare` against an earlier run (see `docs/benchmarking.md`).
@@ -180,6 +183,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document points (72/in).
 
 ### Fixed
+- Choosing a font for text now changes how it looks on the canvas, how it wraps
+  and how it exports to PDF. Before, only the name was saved. A font that is not
+  installed keeps its name in the file and is shown in a similar font.
+- Text in different fonts on one line, and text next to inline math, now share
+  one baseline.
 - The structural editor keeps typed parentheses and strict comparisons when a
   region is committed.
 - `F2` focuses the function search and `Enter` inserts the best match.
