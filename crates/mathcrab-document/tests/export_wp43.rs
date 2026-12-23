@@ -20,6 +20,7 @@ fn region(id: u64, pos: Position, kind: RegionKind) -> Region {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
     }
 }
 

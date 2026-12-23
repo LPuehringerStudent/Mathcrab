@@ -78,10 +78,11 @@ use crate::plot_fields::PlotFieldBox;
 
 use crate::document_regions::{DocumentRegionDisplay, DocumentRegionKind};
 use crate::domain::{
-    EvalOutcome, MATH_FONT_SIZE, REGION_PADDING, RegionDisplay, RegionDisplayKind, TEXT_FONT_SIZE,
+    EvalOutcome, REGION_PADDING, RegionDisplay, RegionDisplayKind, TEXT_FONT_SIZE,
     TEXT_LINE_HEIGHT, math_lines_for,
 };
 use crate::formatting::{embedded_result_layout, formatted_result_layout, layout_equals_result};
+use crate::math_look::MathLook;
 use crate::page_presentation::HeaderFooterCellContent;
 use crate::render_bridge::{DrawOp, Point, Rect, layout_to_draw_ops, math_layout_to_draw_ops};
 use crate::rich_text_editor::{
@@ -684,14 +685,16 @@ fn draw_draw_op(
     op: &DrawOp,
     budget: &mut ExportBudget,
 ) -> Result<(), ExportError> {
-    draw_draw_op_in(surface, fonts, op, None, budget)
+    draw_math_op(surface, fonts, op, None, None, budget)
 }
 
-/// Draw one operation completely in `ink`, or in its usual colors.
-fn draw_draw_op_in(
+/// Draw one operation completely in `ink`, or in its usual colors, with the
+/// font and emphasis of `look`.
+fn draw_math_op(
     surface: &mut Surface<'_>,
     fonts: &PdfFonts,
     op: &DrawOp,
+    look: Option<&MathLook>,
     ink: Option<rgb::Color>,
     budget: &mut ExportBudget,
 ) -> Result<(), ExportError> {
@@ -719,6 +722,32 @@ fn draw_draw_op_in(
             } else {
                 None
             };
+            let own = TextStyle {
+                italic: *italic,
+                bold: *bold,
+            };
+            let style = look.map_or(own, |look| look.text_style(own));
+            let family = look.and_then(|look| look.run_family(text, style));
+            if let Some(family) = family
+                && rotation_deg.abs() <= 1.0e-6
+            {
+                return draw_styled_pdf_text(
+                    surface,
+                    fonts,
+                    StyledTextSpec {
+                        x: origin.x,
+                        baseline: *baseline,
+                        text,
+                        family: Some(family),
+                        font_size: *font_size,
+                        bold: style.bold,
+                        italic: style.italic,
+                        color: color.unwrap_or(line_ink),
+                        opacity: if *muted { 0.6 } else { 1.0 },
+                    },
+                    budget,
+                );
+            }
             draw_text_run(
                 surface,
                 fonts,
@@ -727,8 +756,8 @@ fn draw_draw_op_in(
                     baseline: *baseline,
                     text,
                     font_size: *font_size,
-                    italic: *italic,
-                    bold: *bold,
+                    italic: style.italic,
+                    bold: style.bold,
                     muted: *muted,
                     rotation_deg: *rotation_deg,
                     math: true,
@@ -987,7 +1016,7 @@ fn draw_rich_text_region(
                     };
                     let ops = layout_to_draw_ops(&layout_box, math_origin);
                     for op in &ops {
-                        draw_draw_op_in(surface, fonts, op, math_ink, budget)?;
+                        draw_math_op(surface, fonts, op, None, math_ink, budget)?;
                     }
                     if let Some(result) = result_text {
                         let math_width = layout_box.width().0.max(0.0);
@@ -1019,7 +1048,7 @@ fn draw_rich_text_region(
                                 y: baseline - combined.baseline().0,
                             };
                             for op in layout_to_draw_ops(&combined, origin) {
-                                draw_draw_op_in(surface, fonts, &op, math_ink, budget)?;
+                                draw_math_op(surface, fonts, &op, None, math_ink, budget)?;
                             }
                         }
                     }
@@ -1533,6 +1562,7 @@ fn draw_region(
             outcome,
             editing,
             result_embedded,
+            look,
             ..
         } => {
             // An empty region being edited only shows the UI placeholder;
@@ -1540,31 +1570,58 @@ fn draw_region(
             if *editing && source.trim().is_empty() {
                 return Ok(());
             }
-            let style = LayoutStyle::new(MATH_FONT_SIZE);
+            let block = Rect::new(pos_x, pos_y, region.bounds.width, region.bounds.height);
+            if let Some([r, g, b, a]) = look.highlight().and_then(parse_html_color)
+                && a > 0
+            {
+                budget.record_op()?;
+                draw_colored_rect(
+                    surface,
+                    block,
+                    rgb::Color::new(r, g, b),
+                    f32::from(a) / 255.0,
+                );
+            }
+            let style = look.layout_style();
+            let shaper = look.shaper(&MathFontShaper);
+            let ink = look
+                .color()
+                .and_then(parse_html_color)
+                .map(|[r, g, b, _]| [r, g, b])
+                .or_else(|| {
+                    look.highlight()
+                        .and_then(readable_ink)
+                        .filter(|ink| *ink != [0; 3])
+                })
+                .map(|[r, g, b]| rgb::Color::new(r, g, b));
+            if let Some(line) = look.underline(block) {
+                budget.record_op()?;
+                draw_colored_rect(surface, line, ink.unwrap_or(rgb::Color::new(0, 0, 0)), 1.0);
+            }
             let ops = math_layout_to_draw_ops(layout, &style, content_origin);
             for op in &ops {
-                draw_draw_op(surface, fonts, op, budget)?;
+                draw_math_op(surface, fonts, op, Some(look), ink, budget)?;
             }
             if let Some(outcome) = outcome
                 && !*result_embedded
             {
                 // Editing/parse diagnostic lines are UI overlays, so place the
                 // result as if the region were not being edited.
-                let lines = math_lines_for(layout, false, false, Some(outcome));
+                let lines = math_lines_for(layout, look.font_size(), false, false, Some(outcome));
                 if let (Some(origin), Some(baseline)) = (lines.result_origin, lines.result_baseline)
                 {
                     if outcome.placement() == crate::domain::ResultPlacement::Inline {
                         let raw = outcome.sheet_text();
                         let clean = raw.strip_prefix("= ").unwrap_or(&raw);
-                        let result_layout = formatted_result_layout(clean, &style, &MathFontShaper);
-                        let combined = layout_equals_result(result_layout, &style, &MathFontShaper);
+                        let result_layout = formatted_result_layout(clean, &style, &shaper);
+                        let combined = layout_equals_result(result_layout, &style, &shaper);
                         let result_baseline = content_origin.y + baseline;
                         let result_origin = Point {
                             x: content_origin.x + origin.x,
                             y: result_baseline - combined.baseline().0,
                         };
                         for op in layout_to_draw_ops(&combined, result_origin) {
-                            draw_draw_op(surface, fonts, &op, budget)?;
+                            draw_math_op(surface, fonts, &op, Some(look), ink, budget)?;
                         }
                     } else {
                         let display_text = outcome.sheet_text();

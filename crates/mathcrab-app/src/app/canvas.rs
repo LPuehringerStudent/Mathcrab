@@ -700,13 +700,15 @@ impl MathcrabApp {
             }
             _ => None,
         };
+        let look = region.math_look();
+        let shaper = &look.shaper(shaper);
         let defined_names = self.defined_names_up_to(region_id);
         let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
         let Some((_, se)) = &mut self.struct_editor else {
             return false;
         };
         let (_, slot_map) = se.to_layout_box_with_eval_and_units(
-            &LayoutStyle::new(MATH_FONT_SIZE),
+            &look.layout_style(),
             shaper,
             eval_text.as_deref(),
             Some(&unit_pred),

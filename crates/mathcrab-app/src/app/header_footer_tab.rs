@@ -192,7 +192,9 @@ pub(super) fn header_footer_tab(
                 ui.add_space(4.0);
                 ui.add_enabled_ui(fmt.is_some(), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    font_fields(ui, fmt, &mut |action| text.text_actions.push(action));
+                    font_fields(ui, fmt, DEFAULT_TEXT_FAMILY, &mut |action| {
+                        text.text_actions.push(action)
+                    });
                 });
             } else {
                 character_tools(ui, fmt, true, &mut text);

@@ -41,6 +41,7 @@ pub mod history;
 pub mod icons;
 pub mod include_sheets;
 pub mod layout_map;
+pub mod math_look;
 pub mod math_palette;
 pub mod number_entry;
 pub mod page_grid;

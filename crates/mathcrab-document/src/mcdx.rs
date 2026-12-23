@@ -85,6 +85,7 @@ use mathcrab_plot::{
 use roxmltree::{Document, Node};
 use zip::ZipArchive;
 
+use crate::MathFormat;
 use crate::richtext::{
     InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, MAX_RICH_TEXT_INLINES_PER_PARAGRAPH,
     MAX_RICH_TEXT_PARAGRAPHS, NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument,
@@ -1929,11 +1930,13 @@ struct MathRegionMeta {
     optimize: bool,
     disable_calc: Option<bool>,
     result_format: Option<ResultFormatOverride>,
+    math_format: MathFormat,
 }
 
 fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), McdxError> {
     let mut expression_node = None;
     let mut result_format = None;
+    let mut math_format = MathFormat::default();
     for child in node.children() {
         if !child.is_element() {
             continue;
@@ -1942,7 +1945,7 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
             "resultFormat" => {
                 result_format = Some(parse_result_format_override_node(child));
             }
-            "formattingOverride" => {}
+            "formattingOverride" => math_format = parse_math_format(child),
             name => {
                 if expression_node.replace(child).is_some() {
                     return Err(McdxError::Invalid(format!(
@@ -1968,6 +1971,7 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
         optimize: parse_bool_attr(node, "optimize").unwrap_or(false),
         disable_calc: parse_bool_attr(node, "disable-calc"),
         result_format,
+        math_format,
     };
     Ok((statement, meta))
 }
@@ -4344,6 +4348,55 @@ fn import_calculation_settings<R: Read + Seek>(
 /// Name of the style Prime keeps the look of new text blocks in.
 const CONTENT_TEXT_STYLE: &str = "areaLayoutStyle";
 
+/// Math font Prime ships and uses unless another one is chosen.
+const PRIME_MATH_FAMILY: &str = "Mathcad UniMath Prime";
+
+/// Family name without the path Prime puts before the fonts it ships.
+fn font_family_name(raw: &str) -> Option<String> {
+    let family = raw.rsplit('#').next().unwrap_or(raw).trim();
+    (!family.is_empty()
+        && !family.eq_ignore_ascii_case("inherit")
+        && family.len() <= MAX_FONT_FAMILY_BYTES_CAP
+        && !family.chars().any(char::is_control))
+    .then(|| family.to_string())
+}
+
+fn font_size_in_points(raw: &str) -> Option<f32> {
+    let size = raw.trim().parse::<f32>().ok()?;
+    (size.is_finite() && size > 0.0 && size <= MAX_FONT_SIZE_PT).then_some(size)
+}
+
+/// Prime stores its automatic color as opaque black.
+fn chosen_ink(raw: &str) -> Option<String> {
+    normalize_color(raw)
+        .filter(|color| !matches!(color.to_ascii_lowercase().as_str(), "#ff000000" | "#000000"))
+}
+
+/// Read the attributes of a `formatting` or `formattingOverride` element.
+fn parse_math_format(node: Node<'_, '_>) -> MathFormat {
+    MathFormat {
+        font_family: attr_local(node, "FontFamily").and_then(font_family_name),
+        font_size: attr_local(node, "FontSize").and_then(font_size_in_points),
+        bold: parse_bool_attr(node, "Bold"),
+        italic: parse_bool_attr(node, "Italic"),
+        underline: parse_bool_attr(node, "Underline"),
+        color: attr_local(node, "ForegroundColor").and_then(normalize_color),
+        highlight: attr_local(node, "BackgroundColor").and_then(normalize_color),
+    }
+}
+
+/// The worksheet's format without what Prime writes for its own defaults.
+fn worksheet_math_format(mut format: MathFormat) -> MathFormat {
+    format.font_family = format
+        .font_family
+        .filter(|family| family != PRIME_MATH_FAMILY);
+    for flag in [&mut format.bold, &mut format.italic, &mut format.underline] {
+        *flag = flag.filter(|on| *on);
+    }
+    format.color = format.color.as_deref().and_then(chosen_ink);
+    format
+}
+
 /// Read the look of new text blocks from its `textStyle` element, whose font
 /// size is in points.
 fn parse_text_defaults(node: Node<'_, '_>) -> TextDefaults {
@@ -4354,28 +4407,15 @@ fn parse_text_defaults(node: Node<'_, '_>) -> TextDefaults {
         node.descendants()
             .any(|part| parse_bool_attr(part, name) == Some(true))
     };
-    // Prime stores its automatic text color as opaque black.
-    let color = attr_local(node, "foreground")
-        .and_then(normalize_color)
-        .filter(|color| !matches!(color.to_ascii_lowercase().as_str(), "#ff000000" | "#000000"));
-    let font_family = attr_local(node, "font-family")
-        .map(|raw| raw.rsplit('#').next().unwrap_or(raw).trim())
-        .filter(|family| {
-            !family.is_empty()
-                && !family.eq_ignore_ascii_case("inherit")
-                && family.len() <= MAX_FONT_FAMILY_BYTES_CAP
-                && !family.chars().any(char::is_control)
-        })
-        .map(str::to_string);
+    let color = attr_local(node, "foreground").and_then(chosen_ink);
+    let font_family = attr_local(node, "font-family").and_then(font_family_name);
     let weight = attr_local(node, "font-weight")
         .unwrap_or_default()
         .to_ascii_lowercase();
     TextDefaults {
         style: TextRunStyle {
             font_family,
-            font_size: attr_local(node, "font-size")
-                .and_then(|raw| raw.trim().parse::<f32>().ok())
-                .filter(|size| size.is_finite() && *size > 0.0 && *size <= MAX_FONT_SIZE_PT),
+            font_size: attr_local(node, "font-size").and_then(font_size_in_points),
             bold: ["bold", "heavy", "black"]
                 .iter()
                 .any(|name| weight.contains(name)),
@@ -4533,6 +4573,12 @@ fn import_presentation_settings<R: Read + Seek>(
                 }
             }
             "mathRendering" => {
+                if let Some(formatting) = child
+                    .children()
+                    .find(|grandchild| local_name(*grandchild) == "formatting")
+                {
+                    worksheet.math_format = worksheet_math_format(parse_math_format(formatting));
+                }
                 if let Some(results) = child
                     .children()
                     .filter(Node::is_element)
@@ -5222,6 +5268,7 @@ struct RegionFlags {
     show_border: bool,
     optimize: bool,
     result_format: Option<ResultFormatOverride>,
+    math_format: MathFormat,
 }
 
 struct ParsedRegion {
@@ -5295,6 +5342,7 @@ fn build_parsed_region(
         optimize: flags.optimize,
         display_unit: None,
         result_format: flags.result_format.clone(),
+        math_format: flags.math_format.clone(),
     };
     Ok(ParsedRegion { region, size })
 }
@@ -5354,6 +5402,7 @@ fn base_region_flags(region: Node<'_, '_>) -> RegionFlags {
         show_border: parse_bool_attr(region, "show-border").unwrap_or(false),
         optimize: false,
         result_format: None,
+        math_format: MathFormat::default(),
     }
 }
 
@@ -5448,6 +5497,7 @@ fn handle_region_math(
             let mut flags = base_region_flags(region);
             flags.optimize = meta.optimize;
             flags.result_format = meta.result_format;
+            flags.math_format = meta.math_format;
             if let Some(disable) = meta.disable_calc {
                 flags.disable_calc = disable;
             }

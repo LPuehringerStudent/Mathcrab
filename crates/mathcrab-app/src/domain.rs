@@ -35,9 +35,10 @@ use crate::export::MathFontShaper;
 use crate::formatting::{
     FormattedMatrix, combine_with_result, effective_result_format,
     format_value_in_unit_with_result_format, format_value_with_result_format,
-    formatted_result_layout, symbolic_result_expr,
+    formatted_result_layout, layout_equals_result, symbolic_result_expr,
 };
 use crate::include_sheets::{self, IncludeStatus};
+use crate::math_look::MathLook;
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use crate::plot_ui::{
     PlotRenderData, default_plot_size, plot_region_expressions, walk_plot_scopes,
@@ -367,7 +368,10 @@ impl EvalOutcome {
 ///
 /// Matches `MATH_FONT_SIZE * LayoutStyle::operator_gap` (0.25 em) so the
 /// spacing around `=` is identical while editing and after commit.
-pub const RESULT_GAP: f32 = MATH_FONT_SIZE * 0.25;
+pub const RESULT_GAP: f32 = MATH_FONT_SIZE * RESULT_GAP_EM;
+
+/// [`RESULT_GAP`] relative to the font size of the block.
+pub const RESULT_GAP_EM: f32 = 0.25;
 
 /// Where a math region's evaluation outcome is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,6 +410,7 @@ pub fn math_line_layout(
     layout_width: f32,
     layout_height: f32,
     layout_baseline: f32,
+    font_size: f32,
     editing: bool,
     has_parse_error: bool,
     result: Option<ResultPlacement>,
@@ -420,16 +425,16 @@ pub fn math_line_layout(
         let baseline = if baseline > 0.0 {
             baseline
         } else {
-            MATH_FONT_SIZE * 0.8
+            font_size * 0.8
         };
-        result_font_size = MATH_FONT_SIZE;
+        result_font_size = font_size;
         result_baseline = Some(baseline);
         result_origin = Some(Point {
-            x: finite_non_negative(layout_width) + RESULT_GAP,
-            y: baseline - MATH_FONT_SIZE * 0.8,
+            x: finite_non_negative(layout_width) + font_size * RESULT_GAP_EM,
+            y: baseline - font_size * 0.8,
         });
         // Descenders of the result text must stay inside the region.
-        y = y.max(baseline + MATH_FONT_SIZE * 0.25);
+        y = y.max(baseline + font_size * 0.25);
     }
     let source_y = if editing {
         let at = y + 2.0;
@@ -464,14 +469,16 @@ pub fn math_line_layout(
 /// [`math_line_layout`] for a prepared [`MathLayout`] and outcome.
 pub fn math_lines_for(
     layout: &MathLayout,
+    font_size: f32,
     editing: bool,
     has_parse_error: bool,
     outcome: Option<&EvalOutcome>,
 ) -> MathLineLayout {
     math_line_layout(
-        layout.content_width(&LayoutStyle::new(MATH_FONT_SIZE)),
+        layout.content_width(&LayoutStyle::new(font_size)),
         layout.content_height(),
         layout.baseline(),
+        font_size,
         editing,
         has_parse_error,
         outcome.map(EvalOutcome::placement),
@@ -536,6 +543,8 @@ pub enum RegionDisplayKind {
         symbolic_result: Option<String>,
         /// True when the region is an explicit evaluation (`expr =`).
         evaluating: bool,
+        /// Font, size and colors of the block.
+        look: MathLook,
     },
     /// A plain text region (plain multiline text; no inline math yet).
     Text {
@@ -588,6 +597,14 @@ pub struct Size {
 }
 
 impl RegionDisplay {
+    /// Look of this block's math; other blocks have the built-in one.
+    pub fn math_look(&self) -> MathLook {
+        match &self.kind {
+            RegionDisplayKind::Math { look, .. } => look.clone(),
+            _ => MathLook::default(),
+        }
+    }
+
     /// Accessible label containing the region kind, linear content and result.
     pub fn accessible_label(&self) -> String {
         match &self.kind {
@@ -801,6 +818,7 @@ fn layout_style() -> LayoutStyle {
 }
 
 fn math_layout(
+    look: &MathLook,
     statement: &Statement,
     source: Option<&str>,
     symbolic_result: Option<&str>,
@@ -808,8 +826,8 @@ fn math_layout(
     chained_outcome: Option<&EvalOutcome>,
     is_unit: &dyn Fn(&str) -> bool,
 ) -> MathLayout {
-    let style = layout_style();
-    let shaper = MathFontShaper;
+    let style = look.layout_style();
+    let shaper = look.shaper(&MathFontShaper);
     let options = LayoutOptions::with_unit_predicate(is_unit);
     let body = match statement {
         Statement::SymbolicEval {
@@ -1448,10 +1466,11 @@ fn math_region_size(
     outcome: Option<&EvalOutcome>,
     parse_error: Option<&ParseDiagnostic>,
     editing: bool,
-    style: &LayoutStyle,
+    look: &MathLook,
     explicit_size: Option<mathcrab_document::Size>,
     result_embedded: bool,
 ) -> Size {
+    let style = &look.layout_style();
     let mut width = layout.content_width(style);
     if editing {
         width = width.max(text_width_estimate(source, SOURCE_FONT_SIZE));
@@ -1459,13 +1478,21 @@ fn math_region_size(
     let error_outcome =
         outcome.is_some_and(|outcome| outcome.is_error() || outcome.stale_was_error());
     let display_outcome = if error_outcome { None } else { outcome };
-    let lines = math_lines_for(layout, editing, false, display_outcome);
+    let lines = math_lines_for(layout, style.font_size, editing, false, display_outcome);
     if let Some(outcome) = display_outcome
         && !result_embedded
         && let Some(origin) = lines.result_origin
     {
-        width = width
-            .max(origin.x + text_width_estimate(&outcome.sheet_text(), lines.result_font_size));
+        let text = outcome.sheet_text();
+        let result_width = if outcome.placement() == ResultPlacement::Inline {
+            let shaper = look.shaper(&MathFontShaper);
+            let value = text.strip_prefix("= ").unwrap_or(&text);
+            let value = formatted_result_layout(value, style, &shaper);
+            layout_equals_result(value, style, &shaper).width().0
+        } else {
+            text_width_estimate(&text, lines.result_font_size)
+        };
+        width = width.max(origin.x + result_width);
     }
     // Errors get one compact, region-clipped line with the full explanation
     // on hover/focus instead of widening the region across its neighbours.
@@ -1892,6 +1919,7 @@ fn build_region_display(
     let is_disabled = disabled.contains(&region.id);
     match &region.kind {
         RegionKind::Math(statement) => {
+            let look = MathLook::new(&worksheet.math_format, &region.math_format);
             let evaluation = evaluations.get(&region.id);
             let mut eval_state = if is_disabled {
                 RegionState::Empty
@@ -2071,6 +2099,7 @@ fn build_region_display(
                     .unwrap_or_else(|| statement.clone());
                 let chained = statement.chained_numeric().is_some();
                 let inputs = MathInputs {
+                    look: look.clone(),
                     statement,
                     source: editor
                         .filter(|editor| {
@@ -2086,6 +2115,7 @@ fn build_region_display(
                 };
                 cache.math(region.id, inputs, &is_unit, |inputs, is_unit| {
                     math_layout(
+                        &inputs.look,
                         &inputs.statement,
                         inputs.source.as_deref(),
                         inputs.symbolic_result.as_deref(),
@@ -2101,7 +2131,7 @@ fn build_region_display(
                 outcome.as_ref(),
                 parse_error.as_ref(),
                 editing,
-                style,
+                &look,
                 worksheet.region_size(region.id),
                 result_embedded,
             );
@@ -2122,6 +2152,7 @@ fn build_region_display(
                         result_embedded,
                         symbolic_result,
                         evaluating,
+                        look,
                     },
                 },
                 bounds,
@@ -2828,6 +2859,7 @@ mod tests {
             40.0,
             30.0,
             18.0,
+            MATH_FONT_SIZE,
             false,
             false,
             Some(ResultPlacement::Inline),
@@ -2839,15 +2871,30 @@ mod tests {
         // No extra line below the expression.
         assert_eq!(lines.total_height, 30.0);
 
-        let editing =
-            math_line_layout(40.0, 30.0, 18.0, true, false, Some(ResultPlacement::Inline));
+        let editing = math_line_layout(
+            40.0,
+            30.0,
+            18.0,
+            MATH_FONT_SIZE,
+            true,
+            false,
+            Some(ResultPlacement::Inline),
+        );
         assert_eq!(editing.result_baseline, Some(18.0));
         assert!(editing.source_y.unwrap() >= 30.0, "source line goes below");
     }
 
     #[test]
     fn errors_go_on_a_small_line_below() {
-        let lines = math_line_layout(40.0, 30.0, 18.0, false, true, Some(ResultPlacement::Below));
+        let lines = math_line_layout(
+            40.0,
+            30.0,
+            18.0,
+            MATH_FONT_SIZE,
+            false,
+            true,
+            Some(ResultPlacement::Below),
+        );
         let origin = lines.result_origin.expect("error line");
         assert_eq!(origin.x, 0.0);
         assert!(origin.y > lines.diagnostic_y.unwrap());
@@ -2887,7 +2934,7 @@ mod tests {
             panic!("math region expected");
         };
         assert_eq!(outcome.as_ref().unwrap().sheet_text(), "= 2");
-        let lines = math_lines_for(layout, false, false, outcome.as_ref());
+        let lines = math_lines_for(layout, MATH_FONT_SIZE, false, false, outcome.as_ref());
         let origin = lines.result_origin.unwrap();
         assert!(origin.x >= layout.content_width(&LayoutStyle::new(MATH_FONT_SIZE)));
         assert!(region.bounds.width >= origin.x + 2.0 * REGION_PADDING);
