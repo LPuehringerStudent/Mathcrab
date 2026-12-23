@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use mathcrab_units::Dimension;
@@ -12,8 +13,45 @@ use crate::error::{LimitKind, SymbolicBudget, SymbolicError};
 use crate::exact::{ApproxF64, ExactRational};
 
 /// A symbolic variable or function name.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone)]
 pub struct Symbol(Arc<str>);
+
+// Clones share their text, and most names differ in the first byte, so both
+// comparisons are usually decided without looking at the whole string.
+impl PartialEq for Symbol {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Symbol {}
+
+impl Ord for Symbol {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return Ordering::Equal;
+        }
+        match (self.0.as_bytes().first(), other.0.as_bytes().first()) {
+            (Some(a), Some(b)) if a != b => a.cmp(b),
+            _ => self.0.cmp(&other.0),
+        }
+    }
+}
+
+impl PartialOrd for Symbol {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for Symbol {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl Symbol {
     /// Create a symbol from any string-like value.

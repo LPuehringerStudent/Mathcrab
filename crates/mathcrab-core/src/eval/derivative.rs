@@ -2,12 +2,11 @@
 
 use std::sync::Arc;
 
-use crate::ast::Expr;
 use crate::error::ValueError;
-use crate::solvers::{Derivative, ScalarMeta, StateMetas, store_derivative};
+use crate::solvers::{Derivative, StateMetas, store_derivative};
 use crate::value::{FunctionValue, Value};
 
-use super::compiled::{Name, Real, compile_function};
+use super::compiled::CompiledDerivative;
 use super::{CallFrame, Environment, EvalContext, check_call};
 
 /// A user function `D(x, y)` whose argument values are reused between calls.
@@ -16,9 +15,9 @@ pub(super) struct UserDerivative<'a> {
     ctx: &'a EvalContext<'a>,
     frame: CallFrame<'a>,
     call_name: &'a str,
-    /// Compiled components once the first call has shown the state's shape;
-    /// empty when the body has to be interpreted.
-    compiled: Option<Vec<Real<'a>>>,
+    /// Compiled body once the first call has shown the state's shape and
+    /// units; the inner option is empty when it has to be interpreted.
+    compiled: Option<Option<CompiledDerivative<'a>>>,
 }
 
 impl<'a> UserDerivative<'a> {
@@ -60,30 +59,8 @@ impl<'a> UserDerivative<'a> {
         Ok(())
     }
 
-    /// Compile the body for `states` plain real states.
-    fn compile(&self, states: usize) -> Option<Vec<Real<'a>>> {
-        let function = self.frame.function;
-        check_call(function, self.call_name, 2, self.ctx.depth).ok()?;
-        let components = match function.body.as_ref() {
-            Expr::Vector(items) => items.as_slice(),
-            scalar => std::slice::from_ref(scalar),
-        };
-        if components.len() != states {
-            return None;
-        }
-        let state = if states == 1 {
-            Name::Register(1)
-        } else {
-            Name::Array(0)
-        };
-        let params = [Name::Register(0), state];
-        components
-            .iter()
-            .map(|expr| compile_function(self.env, function, self.ctx, expr, &params))
-            .collect()
-    }
-
-    /// Evaluate a body made of plain real expressions straight into `out`.
+    /// Evaluate a body made of real expressions straight into `out`.
+    #[inline]
     fn eval_compiled(
         &mut self,
         metas: &StateMetas<'_>,
@@ -91,21 +68,12 @@ impl<'a> UserDerivative<'a> {
         y: &[f64],
         out: &mut [f64],
     ) -> Option<()> {
-        if self.compiled.is_none() {
-            let plain = metas.x.is_plain() && metas.states.iter().all(ScalarMeta::is_plain);
-            let components = plain.then(|| self.compile(y.len())).flatten();
-            self.compiled = Some(components.unwrap_or_default());
-        }
-        let components = self.compiled.as_deref()?;
-        let finite = x.is_finite() && y.iter().all(|state| state.is_finite());
-        if !finite || components.is_empty() || components.len() != out.len() {
-            return None;
-        }
-        let registers = [x + 0.0, y.first().copied()? + 0.0];
-        for (slot, component) in out.iter_mut().zip(components) {
-            *slot = component.eval(&registers, y)?;
-        }
-        Some(())
+        let compiled = self.compiled.get_or_insert_with(|| {
+            let (function, depth) = (self.frame.function, self.ctx.depth);
+            check_call(function, self.call_name, 2, depth).ok()?;
+            CompiledDerivative::new(self.env, function, depth, metas.x, metas.states)
+        });
+        compiled.as_mut()?.eval(x, y, out, self.ctx.budget)
     }
 }
 

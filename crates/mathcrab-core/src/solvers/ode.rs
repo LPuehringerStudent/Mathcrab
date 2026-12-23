@@ -305,9 +305,25 @@ impl SolutionRows {
     }
 }
 
+/// Call an integrator with its first argument, the number of states, as a
+/// literal for small systems. The integrators are inlined into this match, so
+/// their loops over the states are unrolled for each of these sizes.
+macro_rules! with_state_count {
+    ($count:expr, $integrator:ident($($argument:expr),* $(,)?)) => {
+        match $count {
+            1 => $integrator(1, $($argument),*),
+            2 => $integrator(2, $($argument),*),
+            3 => $integrator(3, $($argument),*),
+            4 => $integrator(4, $($argument),*),
+            count => $integrator(count, $($argument),*),
+        }
+    };
+}
+
 /// `out = y + h * Σ weights[s] * stages[s]`, accumulating stage by stage.
-#[inline]
+#[inline(always)]
 fn combine<const S: usize>(
+    m: usize,
     out: &mut [f64],
     y: &[f64],
     h: f64,
@@ -315,16 +331,19 @@ fn combine<const S: usize>(
     weights: [f64; S],
 ) {
     let factors = weights.map(|weight| h * weight);
-    for (j, (slot, &start)) in out.iter_mut().zip(y).enumerate() {
-        let mut sum = start;
+    let (out, y) = (&mut out[..m], &y[..m]);
+    let stages = stages.map(|stage| &stage[..m]);
+    for j in 0..m {
+        let mut sum = y[j];
         for (factor, stage) in factors.iter().zip(stages) {
             sum += factor * stage[j];
         }
-        *slot = sum;
+        out[j] = sum;
     }
 }
 
 /// Split a workspace into `N` vectors of `m` components.
+#[inline(always)]
 fn vectors<const N: usize>(buffer: &mut [f64], m: usize) -> [&mut [f64]; N] {
     let mut chunks = buffer.chunks_exact_mut(m);
     std::array::from_fn(|_| chunks.next().unwrap_or_default())
@@ -334,28 +353,32 @@ fn vectors<const N: usize>(buffer: &mut [f64], m: usize) -> [&mut [f64]; N] {
 const RK4_VECTORS: usize = 5;
 
 /// Advance `y` by one classical Runge-Kutta step.
+#[inline(always)]
 fn rk4_step<D: Derivative>(
+    m: usize,
     system: &mut System<'_, D>,
     x: f64,
     y: &mut [f64],
     h: f64,
     work: &mut [f64],
 ) -> Result<(), ValueError> {
-    let [k1, k2, k3, k4, state] = vectors::<RK4_VECTORS>(work, y.len());
+    let [k1, k2, k3, k4, state] = vectors::<RK4_VECTORS>(work, m);
     system.eval(x, y, k1)?;
-    combine(state, y, h, [k1], [0.5]);
+    combine(m, state, y, h, [k1], [0.5]);
     system.eval(x + 0.5 * h, state, k2)?;
-    combine(state, y, h, [k2], [0.5]);
+    combine(m, state, y, h, [k2], [0.5]);
     system.eval(x + 0.5 * h, state, k3)?;
-    combine(state, y, h, [k3], [1.0]);
+    combine(m, state, y, h, [k3], [1.0]);
     system.eval(x + h, state, k4)?;
     let weights = [1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0];
-    combine(state, y, h, [k1, k2, k3, k4], weights);
+    combine(m, state, y, h, [k1, k2, k3, k4], weights);
     y.copy_from_slice(state);
     Ok(())
 }
 
+#[inline(always)]
 fn rk4_rows<D: Derivative>(
+    m: usize,
     system: &mut System<'_, D>,
     y0: &[f64],
     x0: f64,
@@ -368,14 +391,16 @@ fn rk4_rows<D: Derivative>(
     let mut rows = SolutionRows::new(n + 1, x0, &y);
     let mut x = x0;
     for step in 1..=n {
-        rk4_step(system, x, &mut y, h, &mut work)?;
+        rk4_step(m, system, x, &mut y, h, &mut work)?;
         x = x0 + (x1 - x0) * (step as f64) / (n as f64);
         rows.push(x, &y);
     }
     Ok(rows)
 }
 
+#[inline(always)]
 fn adams_rows<D: Derivative>(
+    m: usize,
     system: &mut System<'_, D>,
     y0: &[f64],
     x0: f64,
@@ -383,7 +408,6 @@ fn adams_rows<D: Derivative>(
     n: usize,
 ) -> Result<SolutionRows, ValueError> {
     let h = (x1 - x0) / (n as f64);
-    let m = y0.len();
     let mut y = y0.to_vec();
     let mut rows = SolutionRows::new(n + 1, x0, &y);
     // Derivatives at the last four grid points, newest first.
@@ -393,7 +417,7 @@ fn adams_rows<D: Derivative>(
     let startup = n.min(3);
     for step in 0..startup {
         let x = x0 + (x1 - x0) * (step as f64) / (n as f64);
-        rk4_step(system, x, &mut y, h, &mut work)?;
+        rk4_step(m, system, x, &mut y, h, &mut work)?;
         let x_next = x0 + (x1 - x0) * ((step + 1) as f64) / (n as f64);
         history.rotate_right(1);
         system.eval(x_next, &y, &mut history[0])?;
@@ -457,7 +481,9 @@ const DP5_VECTORS: usize = 8;
 
 /// Take one Dormand-Prince step from `y`, leaving the fifth-order solution in
 /// `y_next` and returning the scaled error norm.
+#[inline(always)]
 fn dp5_step<D: Derivative>(
+    m: usize,
     system: &mut System<'_, D>,
     (x, y): (f64, &[f64]),
     h: f64,
@@ -465,24 +491,26 @@ fn dp5_step<D: Derivative>(
     y_next: &mut [f64],
     work: &mut [f64],
 ) -> Result<f64, ValueError> {
-    let m = y.len();
+    let y = &y[..m];
     let [k1, k2, k3, k4, k5, k6, k7, state] = vectors::<DP5_VECTORS>(work, m);
     system.eval(x, y, k1)?;
-    combine(state, y, h, [k1], [DP_A21]);
+    combine(m, state, y, h, [k1], [DP_A21]);
     system.eval(x + h * 0.2, state, k2)?;
-    combine(state, y, h, [k1, k2], [DP_A31, DP_A32]);
+    combine(m, state, y, h, [k1, k2], [DP_A31, DP_A32]);
     system.eval(x + h * 0.3, state, k3)?;
-    combine(state, y, h, [k1, k2, k3], [DP_A41, DP_A42, DP_A43]);
+    combine(m, state, y, h, [k1, k2, k3], [DP_A41, DP_A42, DP_A43]);
     system.eval(x + h * 0.8, state, k4)?;
     let weights = [DP_A51, DP_A52, DP_A53, DP_A54];
-    combine(state, y, h, [k1, k2, k3, k4], weights);
+    combine(m, state, y, h, [k1, k2, k3, k4], weights);
     system.eval(x + h * (8.0 / 9.0), state, k5)?;
     let weights = [DP_A61, DP_A62, DP_A63, DP_A64, DP_A65];
-    combine(state, y, h, [k1, k2, k3, k4, k5], weights);
+    combine(m, state, y, h, [k1, k2, k3, k4, k5], weights);
     system.eval(x + h, state, k6)?;
     let weights = [DP_B1, 0.0, DP_B3, DP_B4, DP_B5, DP_B6];
-    combine(y_next, y, h, [k1, k2, k3, k4, k5, k6], weights);
+    combine(m, y_next, y, h, [k1, k2, k3, k4, k5, k6], weights);
     system.eval(x + h, y_next, k7)?;
+    let [k1, k3, k4, k5, k6, k7] = [k1, k3, k4, k5, k6, k7].map(|k| &k[..m]);
+    let y_next = &y_next[..m];
     let mut err_sq = 0.0;
     for j in 0..m {
         let err = h
@@ -502,7 +530,9 @@ fn dp5_step<D: Derivative>(
     Ok(err_norm)
 }
 
+#[inline(always)]
 fn dp5_rows<D: Derivative>(
+    m: usize,
     system: &mut System<'_, D>,
     y0: &[f64],
     x0: f64,
@@ -543,7 +573,15 @@ fn dp5_rows<D: Derivative>(
                 ));
             }
             let start = (x, y.as_slice());
-            let err_norm = dp5_step(system, start, h_try, (atol, rtol), &mut y_next, &mut work)?;
+            let err_norm = dp5_step(
+                m,
+                system,
+                start,
+                h_try,
+                (atol, rtol),
+                &mut y_next,
+                &mut work,
+            )?;
             if err_norm <= 1.0 {
                 let x_next = if clipped { target } else { x + h_try };
                 let x_next = if dir * (x_next - target) >= 0.0 {
@@ -651,23 +689,24 @@ type JacobianClosure<'a> = dyn FnMut(f64, &[f64], &mut [f64]) -> Result<(), Valu
 /// Row-major LU factorisation with partial pivoting of the matrix that stays
 /// fixed over the Newton iterations of one step.
 struct NewtonMatrix {
-    n: usize,
     lu: Vec<f64>,
     swaps: Vec<usize>,
+    /// Step size the matrix is factored for, until the Jacobian changes.
+    step: Option<f64>,
 }
 
 impl NewtonMatrix {
     fn new(n: usize) -> Self {
         Self {
-            n,
             lu: vec![0.0; n * n],
             swaps: vec![0; n],
+            step: None,
         }
     }
 
     /// Factor the matrix stored in `lu`; false when it is singular.
-    fn factor(&mut self) -> bool {
-        let n = self.n;
+    #[inline(always)]
+    fn factor(&mut self, n: usize) -> bool {
         for col in 0..n {
             let mut pivot_row = col;
             let mut pivot_abs = self.lu[col * n + col].abs();
@@ -703,22 +742,21 @@ impl NewtonMatrix {
     }
 
     /// Solve in place; false when the solution is not finite.
-    fn solve(&self, b: &mut [f64]) -> bool {
-        let n = self.n;
+    #[inline(always)]
+    fn solve(&self, n: usize, b: &mut [f64]) -> bool {
+        let (lu, b) = (&self.lu[..n * n], &mut b[..n]);
         for (col, &row) in self.swaps.iter().enumerate() {
             b.swap(col, row);
         }
         for row in 1..n {
             let mut sum = b[row];
-            for (factor, value) in self.lu[row * n..row * n + row].iter().zip(b.iter()) {
-                if *factor != 0.0 {
-                    sum -= factor * value;
-                }
+            for col in 0..row {
+                sum -= lu[row * n + col] * b[col];
             }
             b[row] = sum;
         }
         for row in (0..n).rev() {
-            let values = &self.lu[row * n..(row + 1) * n];
+            let values = &lu[row * n..(row + 1) * n];
             let mut sum = b[row];
             for (factor, value) in values[row + 1..].iter().zip(&b[row + 1..]) {
                 sum -= factor * value;
@@ -744,9 +782,8 @@ fn max_abs(values: &[f64]) -> f64 {
 struct RadauStepper {
     a: [[f64; 3]; 3],
     c: [f64; 3],
-    matrix: NewtonMatrix,
-    /// Step size `matrix` is factored for, until the Jacobian changes.
-    factored_step: Option<f64>,
+    /// Matrices for the full step and for the half steps.
+    matrices: [NewtonMatrix; 2],
     z: Vec<f64>,
     residual: Vec<f64>,
     stages: Vec<f64>,
@@ -759,8 +796,7 @@ impl RadauStepper {
         Self {
             a,
             c,
-            matrix: NewtonMatrix::new(3 * m),
-            factored_step: None,
+            matrices: std::array::from_fn(|_| NewtonMatrix::new(3 * m)),
             z: vec![0.0; 3 * m],
             residual: vec![0.0; 3 * m],
             stages: vec![0.0; 3 * m],
@@ -770,13 +806,14 @@ impl RadauStepper {
 
     /// Residual of the collocation equations at the current `z`; false when
     /// the derivative is not finite there.
+    #[inline(always)]
     fn update_residual<D: Derivative>(
         &mut self,
+        m: usize,
         system: &mut System<'_, D>,
         (x, y): (f64, &[f64]),
         h: f64,
     ) -> Result<bool, ValueError> {
-        let m = y.len();
         for (i, stage) in self.stages.chunks_exact_mut(m).enumerate() {
             for ((slot, start), offset) in self.state.iter_mut().zip(y).zip(&self.z[i * m..]) {
                 *slot = start + offset;
@@ -787,13 +824,15 @@ impl RadauStepper {
                 Err(other) => return Err(other),
             }
         }
+        let (stages, z) = (&self.stages[..3 * m], &self.z[..3 * m]);
+        let residual = &mut self.residual[..3 * m];
         for (i, weights) in self.a.iter().enumerate() {
             for row in 0..m {
                 let mut sum = 0.0;
                 for (k, weight) in weights.iter().enumerate() {
-                    sum += weight * self.stages[k * m + row];
+                    sum += weight * stages[k * m + row];
                 }
-                self.residual[i * m + row] = self.z[i * m + row] - h * sum;
+                residual[i * m + row] = z[i * m + row] - h * sum;
             }
         }
         Ok(true)
@@ -808,74 +847,93 @@ impl RadauStepper {
         next.iter().all(|v| v.is_finite())
     }
 
-    fn factor_matrix(&mut self, jacobian: &[f64], m: usize, h: f64) -> bool {
+    #[inline(always)]
+    fn factor_matrix(&mut self, which: usize, jacobian: &[f64], m: usize, h: f64) -> bool {
         let dim = 3 * m;
+        let matrix = &mut self.matrices[which];
+        matrix.step = None;
         for (i, weights) in self.a.iter().enumerate() {
             for (k, weight) in weights.iter().enumerate() {
                 let coeff = h * weight;
                 for row in 0..m {
                     for col in 0..m {
                         let delta = if i == k && row == col { 1.0 } else { 0.0 };
-                        self.matrix.lu[(i * m + row) * dim + k * m + col] =
+                        matrix.lu[(i * m + row) * dim + k * m + col] =
                             delta - coeff * jacobian[row * m + col];
                     }
                 }
             }
         }
-        self.matrix.factor()
+        let regular = matrix.factor(dim);
+        if regular {
+            matrix.step = Some(h);
+        }
+        regular
     }
 
-    /// Integrate from `(x, y)` over `h` into `next`; false when the simplified
-    /// Newton iteration does not converge.
+    /// Integrate from `(x, y)` over `h` into `next`, using the matrix numbered
+    /// `which`. Returns the number of iterations of the simplified Newton
+    /// method, or `None` when it does not converge.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn step<D: Derivative>(
         &mut self,
+        m: usize,
+        which: usize,
         system: &mut System<'_, D>,
         jacobian: &[f64],
         (x, y): (f64, &[f64]),
         h: f64,
         next: &mut [f64],
-    ) -> Result<bool, ValueError> {
+    ) -> Result<Option<usize>, ValueError> {
         let y_scale = y.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
         let newton_tol = 1e-11 * (1.0 + y_scale);
         self.z.fill(0.0);
-        for _ in 0..14 {
-            if !self.update_residual(system, (x, y), h)? {
-                return Ok(false);
+        for iteration in 0..14 {
+            if !self.update_residual(m, system, (x, y), h)? {
+                return Ok(None);
             }
             if max_abs(&self.residual) <= newton_tol {
-                return Ok(self.accept(y, next));
+                return Ok(self.accept(y, next).then_some(iteration));
             }
-            if self.factored_step != Some(h) {
-                self.factored_step = None;
-                if !self.factor_matrix(jacobian, y.len(), h) {
-                    return Ok(false);
-                }
-                self.factored_step = Some(h);
+            // The matrix only steers the iteration, so the rounding noise in
+            // step sizes on an even grid does not call for a new one.
+            let factored = self.matrices[which].step;
+            if factored.is_none_or(|step| (step - h).abs() > 1e-9 * h.abs())
+                && !self.factor_matrix(which, jacobian, m, h)
+            {
+                return Ok(None);
             }
             for value in &mut self.residual {
                 *value = -*value;
             }
-            if !self.matrix.solve(&mut self.residual) {
-                return Ok(false);
+            if !self.matrices[which].solve(3 * m, &mut self.residual) {
+                return Ok(None);
             }
             let delta_norm = max_abs(&self.residual);
             for (slot, delta) in self.z.iter_mut().zip(&self.residual) {
                 *slot += delta;
             }
             if delta_norm <= newton_tol {
-                if !self.update_residual(system, (x, y), h)? {
-                    return Ok(false);
+                if !self.update_residual(m, system, (x, y), h)? {
+                    return Ok(None);
                 }
                 if max_abs(&self.residual) <= newton_tol {
-                    return Ok(self.accept(y, next));
+                    return Ok(self.accept(y, next).then_some(iteration + 1));
                 }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 }
 
+/// A Jacobian is kept for the next step while the Newton method needs at most
+/// this many iterations with it.
+const KEEP_JACOBIAN_ITERATIONS: usize = 3;
+
+#[inline(always)]
 fn radau_rows<D: Derivative>(
+    m: usize,
     system: &mut System<'_, D>,
     y0: &[f64],
     (x0, x1): (f64, f64),
@@ -891,11 +949,11 @@ fn radau_rows<D: Derivative>(
     let mut h = dir * (span / (n as f64));
     let mut x = x0;
     let mut y = y0.to_vec();
-    let m = y.len();
     let mut rows = SolutionRows::new(n + 1, x0, &y);
     let mut total_steps = 0usize;
     let mut stepper = RadauStepper::new(m);
     let mut jacobian = vec![0.0; m * m];
+    let mut jacobian_usable = false;
     let mut work = vec![0.0; 3 * m];
     let [mut y_full, mut y_half, mut y_two] = [y.clone(), y.clone(), y.clone()];
     for step in 1..=n {
@@ -918,19 +976,40 @@ fn radau_rows<D: Derivative>(
                     "Radau/Stiffb exceeded the maximum number of integration steps",
                 ));
             }
-            match user_jac.as_mut() {
-                Some(user) => user(x, &y, &mut jacobian)?,
-                None => finite_difference_jacobian(system, x, &y, &mut jacobian, &mut work)?,
+            let fresh = !jacobian_usable;
+            if fresh {
+                match user_jac.as_mut() {
+                    Some(user) => user(x, &y, &mut jacobian)?,
+                    None => finite_difference_jacobian(system, x, &y, &mut jacobian, &mut work)?,
+                }
+                if jacobian.iter().any(|v| !v.is_finite()) {
+                    return Err(ValueError::NonFiniteResult);
+                }
+                for matrix in &mut stepper.matrices {
+                    matrix.step = None;
+                }
             }
-            if jacobian.iter().any(|v| !v.is_finite()) {
-                return Err(ValueError::NonFiniteResult);
-            }
-            stepper.factored_step = None;
             // Step doubling: one full step against two half steps.
             let half = h_try * 0.5;
-            let converged = stepper.step(system, &jacobian, (x, &y), h_try, &mut y_full)?
-                && stepper.step(system, &jacobian, (x, &y), half, &mut y_half)?
-                && stepper.step(system, &jacobian, (x + half, &y_half), half, &mut y_two)?;
+            let (start, middle) = ((x, y.as_slice()), x + half);
+            let mut iterations =
+                stepper.step(m, 0, system, &jacobian, start, h_try, &mut y_full)?;
+            if let Some(full) = iterations {
+                let first = stepper.step(m, 1, system, &jacobian, start, half, &mut y_half)?;
+                iterations = first.map(|first| first.max(full));
+            }
+            if let Some(so_far) = iterations {
+                let start = (middle, y_half.as_slice());
+                let second = stepper.step(m, 1, system, &jacobian, start, half, &mut y_two)?;
+                iterations = second.map(|second| second.max(so_far));
+            }
+            jacobian_usable = user_jac.is_none()
+                && iterations.is_some_and(|count| count <= KEEP_JACOBIAN_ITERATIONS);
+            if iterations.is_none() && !fresh {
+                // The Jacobian of an earlier step may be to blame.
+                continue;
+            }
+            let converged = iterations.is_some();
             if converged {
                 let mut err_sq = 0.0;
                 for j in 0..y.len() {
@@ -1019,7 +1098,10 @@ pub(crate) fn rkfixed_with<D: Derivative>(
     mut derivative: D,
 ) -> Result<Value, ValueError> {
     solve_ivp(y0, x0, x1, n, &mut derivative, |system, input| {
-        rk4_rows(system, &input.y0, input.x0, input.x1, n)
+        with_state_count!(
+            input.y0.len(),
+            rk4_rows(system, &input.y0, input.x0, input.x1, n)
+        )
     })
 }
 
@@ -1033,7 +1115,10 @@ pub(crate) fn rkadapt_with<D: Derivative>(
     tol: f64,
 ) -> Result<Value, ValueError> {
     solve_ivp(y0, x0, x1, n, &mut derivative, |system, input| {
-        dp5_rows(system, &input.y0, input.x0, input.x1, n, tol)
+        with_state_count!(
+            input.y0.len(),
+            dp5_rows(system, &input.y0, input.x0, input.x1, n, tol)
+        )
     })
 }
 
@@ -1046,7 +1131,10 @@ pub(crate) fn adams_with<D: Derivative>(
     mut derivative: D,
 ) -> Result<Value, ValueError> {
     solve_ivp(y0, x0, x1, n, &mut derivative, |system, input| {
-        adams_rows(system, &input.y0, input.x0, input.x1, n)
+        with_state_count!(
+            input.y0.len(),
+            adams_rows(system, &input.y0, input.x0, input.x1, n)
+        )
     })
 }
 
@@ -1060,7 +1148,11 @@ pub(crate) fn radau_with<D: Derivative>(
     tol: f64,
 ) -> Result<Value, ValueError> {
     solve_ivp(y0, x0, x1, n, &mut derivative, |system, input| {
-        radau_rows(system, &input.y0, (input.x0, input.x1), n, None, tol)
+        let bounds = (input.x0, input.x1);
+        with_state_count!(
+            input.y0.len(),
+            radau_rows(system, &input.y0, bounds, n, None, tol)
+        )
     })
 }
 
@@ -1173,7 +1265,15 @@ where
             Ok(())
         };
         let bounds = (input.x0, input.x1);
-        radau_rows(system, &input.y0, bounds, n, Some(&mut jac_closure), tol)
+        radau_rows(
+            input.y0.len(),
+            system,
+            &input.y0,
+            bounds,
+            n,
+            Some(&mut jac_closure),
+            tol,
+        )
     })
 }
 
@@ -1247,7 +1347,7 @@ where
             },
         };
         let tol = tol.clamp(1e-12, 1e-8);
-        let rows = dp5_rows(&mut system, &y_start, x0_si, x1_si, 1, tol)?;
+        let rows = dp5_rows(state_len, &mut system, &y_start, x0_si, x1_si, 1, tol)?;
         let end_state = build_values(&state_metas, rows.last_state())?;
         let end_x_value = x1_meta.to_value(x1_si)?;
         let residual_value = score(end_x_value, &end_state)?;
