@@ -3666,22 +3666,6 @@ impl MathcrabApp {
         self.force_recalculate();
     }
 
-    fn current_insert_position(&self) -> (usize, mathcrab_document::Position) {
-        if let Some(point) = self.insertion_point() {
-            return (point.page, point.pos);
-        }
-        let page = self
-            .current_page
-            .min(self.document.worksheet.pages.len().saturating_sub(1));
-        let margins = self.effective_margins();
-        let count = self.document.worksheet.regions().len() as f32;
-        let position = mathcrab_document::Position {
-            x: margins.left,
-            y: (margins.top + (count % 14.0) * 22.0).min(680.0),
-        };
-        (page, self.snap_to_grid(page, position))
-    }
-
     fn mutate_document<F>(&mut self, label: &str, mutate: F) -> bool
     where
         F: FnOnce(&mut mathcrab_document::Worksheet) -> bool,
@@ -3945,12 +3929,13 @@ impl MathcrabApp {
     pub fn insert_input_table(&mut self) -> Option<u64> {
         self.finish_editing();
         self.flush_editor_journal();
-        let (page, pos) = self.current_insert_position();
+        let (page, pos) = self.next_free_insert_position();
         let before = self.capture_snapshot();
         let id = document_regions::insert_input_table(&mut self.document.worksheet, page, pos)?;
         self.model.set_selection(Some(id));
         self.current_page = page;
         self.insertion = None;
+        self.settle_new_block(id);
         self.finish_structural("insert input table", before);
         Some(id)
     }
@@ -4137,12 +4122,13 @@ impl MathcrabApp {
     pub fn insert_image_content(&mut self, content: ImageContent) -> Option<u64> {
         self.finish_editing();
         self.flush_editor_journal();
-        let (page, pos) = self.current_insert_position();
+        let (page, pos) = self.next_free_insert_position();
         let before = self.capture_snapshot();
         let id = document_regions::insert_image(&mut self.document.worksheet, page, pos, content)?;
         self.model.set_selection(Some(id));
         self.current_page = page;
         self.insertion = None;
+        self.settle_new_block(id);
         self.finish_structural("insert image", before);
         self.status_error = None;
         self.status_notice = Some("Inserted image region".to_string());
@@ -4356,6 +4342,7 @@ impl MathcrabApp {
         self.model.set_selection(Some(id));
         self.current_page = page;
         self.insertion = None;
+        self.settle_new_block(id);
         self.finish_structural("insert input control", before);
         self.status_error = None;
         Some(id)
@@ -4467,6 +4454,7 @@ impl MathcrabApp {
         self.model.set_selection(Some(id));
         self.current_page = page;
         self.insertion = None;
+        self.settle_new_block(id);
         self.finish_structural("insert data import", before);
         self.status_error = None;
         self.status_notice = Some(format!(
@@ -5767,15 +5755,7 @@ impl MathcrabApp {
     /// margins (`Ctrl/Cmd+Shift+T`).
     pub fn create_text_block_on_current_page(&mut self) -> Option<u64> {
         let margins = self.effective_margins();
-        let (page, y) = if let Some(point) = self.insertion_point() {
-            (point.page, point.pos.y)
-        } else {
-            let count = self.document.worksheet.regions().len() as f32;
-            let page = self
-                .current_page
-                .min(self.document.worksheet.pages.len().saturating_sub(1));
-            (page, margins.top + (count % 12.0) * 28.0)
-        };
+        let (page, start) = self.next_free_insert_position();
         let page_width = self
             .document
             .worksheet
@@ -5784,7 +5764,10 @@ impl MathcrabApp {
             .map_or(612.0, |p| p.width);
         let content_width =
             (page_width - margins.left - margins.right - 2.0 * REGION_PADDING).max(120.0);
-        let pos = mathcrab_document::Position { x: margins.left, y };
+        let pos = mathcrab_document::Position {
+            x: margins.left,
+            y: start.y,
+        };
 
         self.finish_editing();
         self.flush_editor_journal();
@@ -5816,10 +5799,8 @@ impl MathcrabApp {
         Some(id)
     }
 
-    /// Create a region at a default cascading position on the current page.
-    ///
-    /// The cascade starts inside the configured page margins (at least 72 pt)
-    /// and steps diagonally through the page area.
+    /// Create a region at the insertion mark, or below everything else on the
+    /// current page.
     pub fn create_region_on_current_page(&mut self, tool: RegionTool) -> Option<u64> {
         if let Some(point) = self.insertion_point() {
             if let Some((block_id, role)) = point.parent_band
@@ -5832,47 +5813,18 @@ impl MathcrabApp {
             }
             return self.create_region(tool, point.page, point.pos);
         }
-        let count = self.document.worksheet.regions().len() as f32;
-        let margins = self.effective_margins();
-        let base_x = margins.left;
-        let base_y = margins.top;
-        let pos = mathcrab_document::Position {
-            x: base_x + (count % 5.0) * 16.0,
-            y: base_y + (count % 12.0) * 28.0,
-        };
-        let page = self
-            .current_page
-            .min(self.document.worksheet.pages.len().saturating_sub(1));
-        self.create_region(tool, page, self.snap_to_grid(page, pos))
+        let (page, pos) = self.next_free_insert_position();
+        self.create_region(tool, page, pos)
     }
 
-    /// Insert a new interactive XY or polar plot at the insertion point, or at
-    /// a default cascading position on the current page.
+    /// Insert a new interactive XY or polar plot at the insertion point, or
+    /// below everything else on the current page.
     pub fn create_plot_on_current_page(&mut self, kind: PlotKind) -> Option<u64> {
         if let Some(point) = self.insertion_point() {
             return self.create_plot(kind, point.page, point.pos);
         }
-        let count = self.document.worksheet.regions().len() as f32;
-        let margins = self.effective_margins();
-        let (default_w, default_h) = plot_ui::default_plot_size(kind);
-        let page = self
-            .current_page
-            .min(self.document.worksheet.pages.len().saturating_sub(1));
-        let (page_w, page_h) = self
-            .document
-            .worksheet
-            .pages
-            .get(page)
-            .map_or((612.0, 792.0), |p| (p.width, p.height));
-        let base_x = margins.left;
-        let base_y = margins.top;
-        let pos = mathcrab_document::Position {
-            x: (base_x + (count % 4.0) * 16.0)
-                .clamp(0.0, (page_w - default_w - 2.0 * REGION_PADDING).max(0.0)),
-            y: (base_y + (count % 8.0) * 24.0)
-                .clamp(0.0, (page_h - default_h - 2.0 * REGION_PADDING).max(0.0)),
-        };
-        self.create_plot(kind, page, self.snap_to_grid(page, pos))
+        let (page, pos) = self.next_free_insert_position();
+        self.create_plot(kind, page, pos)
     }
 
     /// Create a plot region of `kind` on `page` at `pos`, select it and focus
@@ -5920,11 +5872,12 @@ impl MathcrabApp {
                 height: default_h,
             }),
         );
-        self.model.selected_region = Some(id);
+        self.model.set_selection(Some(id));
         self.current_page = page;
         self.placement = None;
         self.insertion = None;
         self.plot_active_trace = 0;
+        self.settle_new_block(id);
         self.finish_structural("create plot", before);
         // The tools for the new plot are one glance away.
         self.ribbon_state.select_tab(RibbonTab::Plot);
@@ -10783,6 +10736,10 @@ impl MathcrabApp {
                 // outline appears on hover, selection and while editing.
                 if selected && !editing_region {
                     painter.rect_filled(screen, 2.0, palette.selection_fill);
+                }
+                // The grid of the page would mix with the grid of the plot.
+                if matches!(region.kind, RegionDisplayKind::Plot { .. }) {
+                    painter.rect_filled(screen, 2.0, palette.page);
                 }
                 let outline = if editing_region && is_math {
                     Some(palette.active_math_border)

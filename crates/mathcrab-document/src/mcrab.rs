@@ -3972,10 +3972,11 @@ fn parse_plot_background(
 ) -> Result<BackgroundSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["color"], path)?;
-    let defaults = BackgroundSpec::default();
     let color = match object.get("color") {
-        None | Some(JsonValue::Null) => defaults.color,
-        Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
+        None | Some(JsonValue::Null) => None,
+        // White was the only background before plots took the color of the page.
+        Some(value) => Some(parse_plot_color(value, &child_path(path, "color"))?)
+            .filter(|color| *color != Color::WHITE),
     };
     Ok(BackgroundSpec { color })
 }
@@ -8035,13 +8036,20 @@ impl CanonicalWriter {
         self.separate_field(&mut first, indent);
         self.out.push_str("\"background\": {\n");
         let mut background_first = true;
-        self.write_plot_color_field(
-            &mut background_first,
-            indent + 1,
-            "color",
-            region.plot.background.color,
-            &child_path(&background_path, "color"),
-        )?;
+        let color_path = child_path(&background_path, "color");
+        if let Some(color) = region.plot.background.color {
+            self.write_plot_color_field(
+                &mut background_first,
+                indent + 1,
+                "color",
+                color,
+                &color_path,
+            )?;
+        } else {
+            self.separate_field(&mut background_first, indent + 1);
+            self.push_json_string("color", &color_path)?;
+            self.out.push_str(": null");
+        }
         self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');

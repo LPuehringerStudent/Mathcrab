@@ -18,8 +18,9 @@ static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 const NATIVE_DIALOGS: [&str; 4] = ["Image…", "CSV data…", "Excel data…", "Worksheet…"];
 
 /// Buttons for what a new worksheet, plot or text already is.
-const CURRENT_CHOICES: [&str; 6] = [
+const CURRENT_CHOICES: [&str; 7] = [
     "Boxed",
+    "Crossed",
     "Clear formatting",
     "Indent −",
     "Left",

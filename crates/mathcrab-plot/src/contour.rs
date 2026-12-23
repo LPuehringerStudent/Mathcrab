@@ -18,7 +18,7 @@ use crate::eval::{EvaluatedPlot, apply_named_function, parse_expression};
 use crate::geometry::{Point, PolygonPoints, Rect, TextMetrics, clip_polyline, measure_text};
 use crate::layout::{
     AxisMap, LayoutInfo, PlotDrawOp, PlotLayoutOptions, PlotScene, Stroke, TextAnchor,
-    compute_layout, draw_axes_xy, draw_grid_xy, draw_title,
+    compute_layout, draw_axes_xy, draw_background, draw_grid_xy, draw_title,
 };
 use crate::model::{Color, LineStyle, Plot, PlotLimits};
 use crate::parallel;
@@ -861,7 +861,15 @@ fn matrix_bound_axis(
     effective.max = Some(data_max);
     let values = [data_min, data_max];
     let default = Some((data_min, data_max));
-    crate::eval::resolve_axis(axis_name, &effective, dim, &values, limits, default, false)
+    crate::eval::resolve_axis(
+        axis_name,
+        &effective,
+        dim,
+        &values,
+        limits,
+        default,
+        crate::eval::AutoLimits::Padded,
+    )
 }
 
 /// Evaluate a contour plot against `env`.
@@ -1355,11 +1363,7 @@ pub(crate) fn layout_contour(
     let layout = compute_layout(plot, options)?;
     let area = layout.plot_area;
     let mut ops = Vec::new();
-    ops.push(PlotDrawOp::Rect {
-        rect: Rect::new(0.0, 0.0, options.width, options.height),
-        fill: Some(plot.background.color),
-        stroke: None,
-    });
+    draw_background(plot, options, &mut ops);
     draw_grid_xy(plot, &layout, &mut ops);
     let Some(contour) = &plot.contour else {
         draw_axes_xy(plot, &layout, options, &mut ops);

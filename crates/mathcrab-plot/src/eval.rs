@@ -17,6 +17,7 @@ use crate::model::{
     PlotKind, PlotLimits, SamplingConfig, TraceDomain, TraceSpec, TraceStyle,
 };
 use crate::parallel;
+use crate::poles;
 use crate::specialize::specialize;
 use crate::ticks::{
     auto_range_for_axis, format_tick, format_tick_with_step, linear_ticks_with_step, log10_ticks,
@@ -505,8 +506,6 @@ fn evaluate(
                         if valid {
                             let (x, y) = (x_disp.unwrap_or(0.0), y_disp.unwrap_or(0.0));
                             current.push(PlotPoint { x, y });
-                            x_values[trace.x_axis].push(x);
-                            y_values[trace.y_axis].push(y);
                         } else if !current.is_empty() {
                             out_segments.push(std::mem::take(&mut current));
                         }
@@ -518,6 +517,18 @@ fn evaluate(
                 let point_count: usize = out_segments.iter().map(Vec::len).sum();
                 if point_count == 0 {
                     return Err(PlotError::NoValidSamples { trace: index });
+                }
+                x_values[trace.x_axis].extend(out_segments.iter().flatten().map(|point| point.x));
+                let heights = &mut y_values[trace.y_axis];
+                let steady = if y_log {
+                    vec![]
+                } else {
+                    poles::away_from_poles(&out_segments)
+                };
+                if steady.iter().all(|points| points.is_empty()) {
+                    heights.extend(out_segments.iter().flatten().map(|point| point.y));
+                } else {
+                    heights.extend(steady.into_iter().flatten().map(|point| point.y));
                 }
                 EvaluatedTrace {
                     name: trace_legend_label(plot.kind, trace),
@@ -694,7 +705,7 @@ fn evaluate(
                     &x_values[index],
                     limits,
                     None,
-                    false,
+                    AutoLimits::Rounded,
                 )?);
             }
             for (index, spec) in plot.y_axes.iter().enumerate() {
@@ -706,7 +717,7 @@ fn evaluate(
                     &y_values[index],
                     limits,
                     None,
-                    false,
+                    AutoLimits::Rounded,
                 )?);
             }
         }
@@ -725,7 +736,7 @@ fn evaluate(
                     &x_values[index],
                     limits,
                     Some((0.0, full_turn)),
-                    false,
+                    AutoLimits::Padded,
                 )?;
                 if spec.tick_step.is_none() && spec.scale == AxisScale::Linear {
                     let step = polar_angular_step(axis.max - axis.min, full_turn);
@@ -765,7 +776,7 @@ fn evaluate(
                     &y_values[index],
                     limits,
                     Some((0.0, 1.0)),
-                    true,
+                    AutoLimits::FromZero,
                 )?);
             }
         }
@@ -947,6 +958,52 @@ fn to_display(
     }
 }
 
+/// How limits that are not set follow from the data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoLimits {
+    /// A little space around the data.
+    Padded,
+    /// From zero to a little above the data, for radii.
+    FromZero,
+    /// Outwards to the next tick.
+    Rounded,
+}
+
+/// Automatic limits of a linear axis on the ticks around `min..max`.
+fn rounded_range(
+    axis: &'static str,
+    spec: &AxisSpec,
+    min: f64,
+    max: f64,
+    limits: &PlotLimits,
+) -> Result<(f64, f64), PlotError> {
+    // Values that differ only by rounding errors are one value.
+    let flat = (max - min) <= 1.0e-12 * min.abs().max(max.abs());
+    let (min, max) = if flat {
+        let middle = min + (max - min) * 0.5;
+        auto_range_for_axis(axis, middle, middle, 0.0, AxisScale::Linear)?
+    } else {
+        (min, max)
+    };
+    let (from, to) = (spec.min.unwrap_or(min), spec.max.unwrap_or(max));
+    if !(from.is_finite() && to.is_finite()) || from >= to {
+        return Ok((min, max));
+    }
+    let step = spec
+        .tick_step
+        .filter(|step| step.is_finite() && *step > 0.0)
+        .unwrap_or_else(|| nice_linear_step(to - from, limits.target_ticks));
+    // Sampling can miss a peak by a hair; that is no reason for another step.
+    let slack = 1.0e-3;
+    let low = ((min / step) + slack).floor() * step;
+    let high = ((max / step) - slack).ceil() * step;
+    if low.is_finite() && high.is_finite() && low < high {
+        Ok((low, high))
+    } else {
+        Ok((min, max))
+    }
+}
+
 pub(crate) fn resolve_axis(
     axis: &'static str,
     spec: &AxisSpec,
@@ -954,7 +1011,7 @@ pub(crate) fn resolve_axis(
     values: &[f64],
     limits: &PlotLimits,
     default_range: Option<(f64, f64)>,
-    zero_floor: bool,
+    auto_limits: AutoLimits,
 ) -> Result<ResolvedAxis, PlotError> {
     let unit = axis_unit_info(spec)?;
     let scale = spec.scale;
@@ -966,6 +1023,7 @@ pub(crate) fn resolve_axis(
     if scale == AxisScale::Log10 {
         data.retain(|value| *value > 0.0);
     }
+    let zero_floor = auto_limits == AutoLimits::FromZero;
     let data_min = data.iter().copied().reduce(f64::min);
     let data_max = data.iter().copied().reduce(f64::max);
 
@@ -973,6 +1031,11 @@ pub(crate) fn resolve_axis(
         (Some(_), Some(max)) if zero_floor && scale == AxisScale::Linear => {
             let (_, hi) = auto_range_for_axis(axis, 0.0, max, limits.auto_range_padding, scale)?;
             (0.0, hi)
+        }
+        (Some(min), Some(max))
+            if auto_limits == AutoLimits::Rounded && scale == AxisScale::Linear =>
+        {
+            rounded_range(axis, spec, min, max, limits)?
         }
         (Some(min), Some(max)) => {
             auto_range_for_axis(axis, min, max, limits.auto_range_padding, scale)?
@@ -2226,6 +2289,34 @@ where
         dx.max(dy)
     }
 
+    /// Whether the curve jumps between two neighbours: a jump stays when the
+    /// interval gets smaller, while a steep but continuous piece levels out.
+    fn is_jump(
+        &mut self,
+        mut a: (f64, (Scalar, Scalar)),
+        mut b: (f64, (Scalar, Scalar)),
+    ) -> Result<bool, PlotError> {
+        let height = self.jump_norm(a.1, b.1);
+        if height <= 2.0 * self.params.tolerance {
+            return Ok(false);
+        }
+        for _ in 0..JUMP_BISECTIONS {
+            let middle = a.0 + (b.0 - a.0) * 0.5;
+            if middle <= a.0 || middle >= b.0 {
+                break;
+            }
+            let Some(point) = (self.eval)(middle)? else {
+                return Ok(true);
+            };
+            if self.jump_norm(a.1, point) > self.jump_norm(point, b.1) {
+                b = (middle, point);
+            } else {
+                a = (middle, point);
+            }
+        }
+        Ok(self.jump_norm(a.1, b.1) > 0.5 * height)
+    }
+
     /// Append the points strictly between two samples to `events`.
     fn refine(
         &mut self,
@@ -2238,7 +2329,7 @@ where
         }
         if depth >= self.params.max_depth {
             if let (Some(a), Some(b)) = (p0, p1)
-                && self.jump_norm(a, b) > self.params.discontinuity_factor
+                && self.is_jump((t0, a), (t1, b))?
             {
                 self.events.push(None);
             }
@@ -2274,6 +2365,9 @@ where
         self.refine((tm, pm), (t1, p1), depth + 1)
     }
 }
+
+/// Halvings that tell a jump from a steep piece of a continuous curve.
+const JUMP_BISECTIONS: usize = 12;
 
 /// Samples timed on the calling thread before considering worker threads.
 const PROBE_SAMPLES: usize = 8;
@@ -2363,6 +2457,17 @@ struct SampleSpans {
     valid: usize,
 }
 
+/// Height scale of a curve without a few extreme samples: values beside a pole
+/// would otherwise make the visible rest too coarse.
+fn usual_scale(samples: &[Sample], whole: f64) -> f64 {
+    let mut heights: Vec<f64> = (samples.iter().flatten()).map(|(_, y)| y.value).collect();
+    heights.sort_by(f64::total_cmp);
+    let skipped = heights.len() / 10;
+    let usual = heights[heights.len() - 1 - skipped] - heights[skipped];
+    // A narrow peak on a flat curve has hardly any usual height.
+    (4.0 * usual).clamp(whole / 64.0, whole)
+}
+
 impl SampleSpans {
     /// `None` when no sample is valid.
     fn of(samples: &[Sample]) -> Option<Self> {
@@ -2376,7 +2481,7 @@ impl SampleSpans {
         }
         (valid > 0).then(|| Self {
             x: span_scale(min.0, max.0),
-            y: span_scale(min.1, max.1),
+            y: usual_scale(samples, span_scale(min.1, max.1)),
             valid,
         })
     }

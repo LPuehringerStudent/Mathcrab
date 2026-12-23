@@ -614,18 +614,10 @@ impl GridSpec {
 }
 
 /// Plot background appearance.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct BackgroundSpec {
-    /// Canvas background color.
-    pub color: Color,
-}
-
-impl Default for BackgroundSpec {
-    fn default() -> Self {
-        Self {
-            color: Color::WHITE,
-        }
-    }
+    /// Canvas background color; `None` lets the page show through.
+    pub color: Option<Color>,
 }
 
 /// Corner used to place the legend.
