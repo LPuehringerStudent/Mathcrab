@@ -610,7 +610,7 @@ fn math_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         tool_menu(ui, tool, hint, |ui| {
             ui.set_min_width(250.0);
             let title = match view.label {
-                Some(_) => "The name at the cursor is a",
+                Some(_) => "Label of this name",
                 None => "Put the cursor in a name first",
             };
             menu_heading(ui, title);
