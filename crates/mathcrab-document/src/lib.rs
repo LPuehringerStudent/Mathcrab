@@ -12,6 +12,7 @@ use mathcrab_core::{BinOp, Expr, Statement, lookup_unit_info};
 use mathcrab_plot::{AxisSpec, Plot, PlotKind};
 
 pub mod export;
+mod json_value;
 pub mod mcdx;
 pub mod mcrab;
 pub mod richtext;

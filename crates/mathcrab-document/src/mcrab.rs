@@ -137,9 +137,9 @@ use mathcrab_plot::{
     MarkerOrientation, MarkerSpec, Plot, Plot3DSpec, PlotKind, Projection, SymbolKind, TraceDomain,
     TraceSpec, TraceStyle,
 };
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::{Number, Value};
 
+use crate::json_value::{self, JsonObject, JsonValue};
 use crate::richtext::{
     InlineNode, ListKind, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE_PT, MAX_HYPERLINK_URL_BYTES,
     MAX_INDENT_LEVEL, MAX_RICH_TEXT_EMBEDDED_MATH, MAX_RICH_TEXT_HYPERLINK_RUNS,
@@ -358,19 +358,74 @@ fn unsupported_feature(path: impl Into<String>, feature: impl Into<String>) -> M
     }
 }
 
-fn child_path(parent: &str, key: &str) -> String {
-    if parent.is_empty() {
-        key.to_string()
-    } else {
-        format!("{parent}.{key}")
+/// Location inside the document, for error messages.
+///
+/// Borrowing the parent keeps valid documents free of path strings: the text
+/// is only assembled when an error is reported.
+#[derive(Debug, Clone, Copy)]
+enum JsonPath<'a> {
+    Root(&'a str),
+    Key(&'a JsonPath<'a>, &'a str),
+    Index(&'a JsonPath<'a>, usize),
+}
+
+impl JsonPath<'_> {
+    /// The document object itself.
+    const DOCUMENT: Self = JsonPath::Root("");
+}
+
+impl fmt::Display for JsonPath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Collected first because recursion could exhaust a small stack.
+        let mut segments = vec![self];
+        while let Some(JsonPath::Key(parent, _) | JsonPath::Index(parent, _)) = segments.last() {
+            segments.push(parent);
+        }
+        let mut empty = true;
+        for segment in segments.into_iter().rev() {
+            match segment {
+                JsonPath::Root(name) => {
+                    f.write_str(name)?;
+                    empty = name.is_empty();
+                }
+                JsonPath::Key(_, key) => {
+                    if !empty {
+                        f.write_str(".")?;
+                    }
+                    f.write_str(key)?;
+                    empty = false;
+                }
+                JsonPath::Index(_, index) => {
+                    write!(f, "[{index}]")?;
+                    empty = false;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-fn index_path(parent: &str, index: usize) -> String {
-    format!("{parent}[{index}]")
+impl From<JsonPath<'_>> for String {
+    fn from(path: JsonPath<'_>) -> Self {
+        path.to_string()
+    }
 }
 
-fn validate_identifier(name: &str, path: &str) -> Result<(), McrabError> {
+impl From<&JsonPath<'_>> for String {
+    fn from(path: &JsonPath<'_>) -> Self {
+        path.to_string()
+    }
+}
+
+fn child_path<'a>(parent: &'a JsonPath<'a>, key: &'a str) -> JsonPath<'a> {
+    JsonPath::Key(parent, key)
+}
+
+fn index_path<'a>(parent: &'a JsonPath<'a>, index: usize) -> JsonPath<'a> {
+    JsonPath::Index(parent, index)
+}
+
+fn validate_identifier(name: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     // `∞`, `infinity`, and `∂` are lexed as identifier tokens for calculus
     // bounds/operators even though they are symbol characters outside
     // `is_valid_identifier`.
@@ -384,7 +439,7 @@ fn validate_identifier(name: &str, path: &str) -> Result<(), McrabError> {
     }
 }
 
-fn check_json_depth(depth: usize, path: &str) -> Result<(), McrabError> {
+fn check_json_depth(depth: usize, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if depth > MAX_JSON_DEPTH {
         Err(validation(
             path,
@@ -445,7 +500,7 @@ pub fn from_mcrab_bytes(bytes: &[u8]) -> Result<Worksheet, McrabError> {
     }
     let text = std::str::from_utf8(bytes).map_err(McrabError::InvalidUtf8)?;
     let value = parse_strict_json(text)?;
-    let object = expect_object(&value, "$")?;
+    let object = expect_object(&value, &JsonPath::Root("$"))?;
     parse_worksheet(object)
 }
 
@@ -601,7 +656,11 @@ fn resolve_worksheet_includes(
                 if region.disable_calc {
                     continue;
                 }
-                validate_relative_path(&include.path, "include.path", Some("mcrab"))?;
+                validate_relative_path(
+                    &include.path,
+                    &JsonPath::Root("include.path"),
+                    Some("mcrab"),
+                )?;
                 let target = base_dir.join(&include.path);
                 let canonical = std::fs::canonicalize(&target).map_err(McrabError::Io)?;
                 if chain.iter().any(|entry| entry == &canonical) {
@@ -654,7 +713,7 @@ fn resolve_worksheet_includes(
 
 fn validate_relative_path(
     path: &str,
-    path_label: &str,
+    path_label: &JsonPath<'_>,
     required_extension: Option<&str>,
 ) -> Result<(), McrabError> {
     if path.is_empty() {
@@ -709,114 +768,8 @@ fn validate_relative_path(
 // Strict JSON parsing
 // ---------------------------------------------------------------------------
 
-struct StrictValueSeed {
-    depth: usize,
-}
-
-impl<'de> DeserializeSeed<'de> for StrictValueSeed {
-    type Value = Value;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(StrictValueVisitor { depth: self.depth })
-    }
-}
-
-struct StrictValueVisitor {
-    depth: usize,
-}
-
-impl<'de> Visitor<'de> for StrictValueVisitor {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON value")
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(Value::Bool(value))
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(Value::Number(Number::from(value)))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(Value::Number(Number::from(value)))
-    }
-
-    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Number::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom("non-finite JSON number"))
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(Value::String(value.to_string()))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-        Ok(Value::String(value))
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(de::Error::custom(format!(
-                "JSON nesting exceeds maximum depth {MAX_JSON_DEPTH}"
-            )));
-        }
-        let mut values = Vec::new();
-        while let Some(value) = seq.next_element_seed(StrictValueSeed {
-            depth: self.depth + 1,
-        })? {
-            values.push(value);
-        }
-        Ok(Value::Array(values))
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(de::Error::custom(format!(
-                "JSON nesting exceeds maximum depth {MAX_JSON_DEPTH}"
-            )));
-        }
-        let mut values = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if values.contains_key(&key) {
-                return Err(de::Error::custom(format!("duplicate object key {key:?}")));
-            }
-            let value = map.next_value_seed(StrictValueSeed {
-                depth: self.depth + 1,
-            })?;
-            values.insert(key, value);
-        }
-        Ok(Value::Object(values))
-    }
-}
-
-fn parse_strict_json(text: &str) -> Result<Value, McrabError> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    deserializer.disable_recursion_limit();
-    let value = StrictValueSeed { depth: 1 }
-        .deserialize(&mut deserializer)
-        .map_err(map_json_error)?;
-    deserializer.end().map_err(map_json_error)?;
-    Ok(value)
+fn parse_strict_json(text: &str) -> Result<JsonValue<'_>, McrabError> {
+    json_value::parse_strict(text, MAX_JSON_DEPTH).map_err(map_json_error)
 }
 
 fn map_json_error(error: serde_json::Error) -> McrabError {
@@ -832,19 +785,22 @@ fn map_json_error(error: serde_json::Error) -> McrabError {
 // Validation / loading
 // ---------------------------------------------------------------------------
 
-fn expect_object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, McrabError> {
+fn expect_object<'a>(
+    value: &'a JsonValue<'a>,
+    path: &JsonPath<'_>,
+) -> Result<&'a JsonObject<'a>, McrabError> {
     value
         .as_object()
         .ok_or_else(|| validation(path, "expected a JSON object"))
 }
 
 fn check_unknown_fields(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     allowed: &[&str],
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<(), McrabError> {
     for key in object.keys() {
-        if !allowed.contains(&key.as_str()) {
+        if !allowed.contains(&key) {
             return Err(validation(
                 child_path(path, key),
                 format!("unknown field {key:?}"),
@@ -855,19 +811,19 @@ fn check_unknown_fields(
 }
 
 fn require_field<'a>(
-    object: &'a Map<String, Value>,
+    object: &'a JsonObject<'a>,
     key: &str,
-    path: &str,
-) -> Result<&'a Value, McrabError> {
+    path: &JsonPath<'_>,
+) -> Result<&'a JsonValue<'a>, McrabError> {
     object
         .get(key)
         .ok_or_else(|| validation(child_path(path, key), "missing required field"))
 }
 
 fn require_string<'a>(
-    object: &'a Map<String, Value>,
+    object: &'a JsonObject<'a>,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<&'a str, McrabError> {
     let field_path = child_path(path, key);
     let value = require_field(object, key, path)?;
@@ -876,7 +832,7 @@ fn require_string<'a>(
         .ok_or_else(|| validation(field_path, "expected a string"))
 }
 
-fn require_bool(object: &Map<String, Value>, key: &str, path: &str) -> Result<bool, McrabError> {
+fn require_bool(object: &JsonObject, key: &str, path: &JsonPath<'_>) -> Result<bool, McrabError> {
     let field_path = child_path(path, key);
     let value = require_field(object, key, path)?;
     value
@@ -884,7 +840,7 @@ fn require_bool(object: &Map<String, Value>, key: &str, path: &str) -> Result<bo
         .ok_or_else(|| validation(field_path, "expected a boolean"))
 }
 
-fn require_u64(object: &Map<String, Value>, key: &str, path: &str) -> Result<u64, McrabError> {
+fn require_u64(object: &JsonObject, key: &str, path: &JsonPath<'_>) -> Result<u64, McrabError> {
     let field_path = child_path(path, key);
     let value = require_field(object, key, path)?;
     value.as_u64().ok_or_else(|| {
@@ -895,19 +851,19 @@ fn require_u64(object: &Map<String, Value>, key: &str, path: &str) -> Result<u64
     })
 }
 
-fn require_f64(object: &Map<String, Value>, key: &str, path: &str) -> Result<f64, McrabError> {
+fn require_f64(object: &JsonObject, key: &str, path: &JsonPath<'_>) -> Result<f64, McrabError> {
     let field_path = child_path(path, key);
     let value = require_field(object, key, path)?;
     let number = value
         .as_f64()
-        .ok_or_else(|| validation(&field_path, "expected a JSON number"))?;
+        .ok_or_else(|| validation(field_path, "expected a JSON number"))?;
     if !number.is_finite() {
-        return Err(validation(&field_path, "expected a finite number"));
+        return Err(validation(field_path, "expected a finite number"));
     }
     Ok(number)
 }
 
-fn number_to_f32(number: f64, path: &str) -> Result<f32, McrabError> {
+fn number_to_f32(number: f64, path: &JsonPath<'_>) -> Result<f32, McrabError> {
     if !number.is_finite() {
         return Err(validation(path, "expected a finite number"));
     }
@@ -921,7 +877,11 @@ fn number_to_f32(number: f64, path: &str) -> Result<f32, McrabError> {
     Ok(value)
 }
 
-fn parse_positive_f32(number: f64, path: &str, max: Option<f32>) -> Result<f32, McrabError> {
+fn parse_positive_f32(
+    number: f64,
+    path: &JsonPath<'_>,
+    max: Option<f32>,
+) -> Result<f32, McrabError> {
     if !number.is_finite() || number <= 0.0 {
         return Err(validation(path, "expected a finite positive number"));
     }
@@ -942,7 +902,7 @@ fn parse_positive_f32(number: f64, path: &str, max: Option<f32>) -> Result<f32, 
     Ok(value)
 }
 
-fn decode_strict_base64(data: &str, path: &str) -> Result<Vec<u8>, McrabError> {
+fn decode_strict_base64(data: &str, path: &JsonPath<'_>) -> Result<Vec<u8>, McrabError> {
     if data.is_empty() {
         return Err(validation(path, "expected non-empty base64 image data"));
     }
@@ -1030,7 +990,11 @@ fn decode_strict_base64(data: &str, path: &str) -> Result<Vec<u8>, McrabError> {
     Ok(out)
 }
 
-fn validate_embedded_image(format: ImageFormat, data: &str, path: &str) -> Result<(), McrabError> {
+fn validate_embedded_image(
+    format: ImageFormat,
+    data: &str,
+    path: &JsonPath<'_>,
+) -> Result<(), McrabError> {
     let decoded = decode_strict_base64(data, path)?;
     let matches_format = match format {
         ImageFormat::Png => decoded.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
@@ -1048,7 +1012,7 @@ fn validate_embedded_image(format: ImageFormat, data: &str, path: &str) -> Resul
     Ok(())
 }
 
-fn validate_image_content(image: &ImageContent, path: &str) -> Result<(), McrabError> {
+fn validate_image_content(image: &ImageContent, path: &JsonPath<'_>) -> Result<(), McrabError> {
     validate_positive_f32(
         image.display_width,
         &child_path(path, "display_width"),
@@ -1071,7 +1035,7 @@ fn validate_image_content(image: &ImageContent, path: &str) -> Result<(), McrabE
     Ok(())
 }
 
-fn validate_table_data(table: &TableData, path: &str) -> Result<(), McrabError> {
+fn validate_table_data(table: &TableData, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if table.columns.is_empty() {
         return Err(validation(
             child_path(path, "columns"),
@@ -1118,7 +1082,7 @@ fn validate_table_data(table: &TableData, path: &str) -> Result<(), McrabError> 
     let rows_path = child_path(path, "rows");
     if table.rows.len() > MAX_TABLE_ROWS {
         return Err(validation(
-            &rows_path,
+            rows_path,
             format!(
                 "row count {} exceeds maximum {MAX_TABLE_ROWS}",
                 table.rows.len()
@@ -1131,16 +1095,16 @@ fn validate_table_data(table: &TableData, path: &str) -> Result<(), McrabError> 
         let row_path = index_path(&rows_path, row_index);
         if row.len() != width {
             return Err(validation(
-                &row_path,
+                row_path,
                 format!("table row has {} value(s), expected {width}", row.len()),
             ));
         }
         cells = cells
             .checked_add(row.len())
-            .ok_or_else(|| validation(&rows_path, "table cell count overflow"))?;
+            .ok_or_else(|| validation(rows_path, "table cell count overflow"))?;
         if cells > MAX_TABLE_CELLS {
             return Err(validation(
-                &rows_path,
+                rows_path,
                 format!("table cell count exceeds maximum {MAX_TABLE_CELLS}"),
             ));
         }
@@ -1156,7 +1120,7 @@ fn validate_table_data(table: &TableData, path: &str) -> Result<(), McrabError> 
     Ok(())
 }
 
-fn validate_area_data(area: &Area, path: &str) -> Result<(), McrabError> {
+fn validate_area_data(area: &Area, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if !area.height.is_finite() || area.height < 0.0 || area.height > MAX_PAGE_DIMENSION_PT {
         return Err(validation(
             child_path(path, "height"),
@@ -1187,7 +1151,7 @@ fn validate_area_data(area: &Area, path: &str) -> Result<(), McrabError> {
     Ok(())
 }
 
-fn validate_solve_block_data(block: &SolveBlock, path: &str) -> Result<(), McrabError> {
+fn validate_solve_block_data(block: &SolveBlock, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if block.children.len() > MAX_CONTAINER_CHILDREN {
         return Err(validation(
             child_path(path, "children"),
@@ -1200,59 +1164,58 @@ fn validate_solve_block_data(block: &SolveBlock, path: &str) -> Result<(), Mcrab
     Ok(())
 }
 
-fn validate_include_data(path_value: &str, path: &str) -> Result<(), McrabError> {
+fn validate_include_data(path_value: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     validate_relative_path(path_value, path, Some("mcrab"))
 }
 
 fn parse_control_optional_unit(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
 ) -> Result<Option<String>, McrabError> {
     match object.get("unit") {
         None => Ok(None),
-        Some(Value::String(unit)) => {
+        Some(JsonValue::String(unit)) => {
             if unit.trim().is_empty() {
                 return Err(validation(
                     child_path(path, "unit"),
                     "expected a non-empty unit symbol",
                 ));
             }
-            Ok(Some(unit.clone()))
+            Ok(Some(unit.to_string()))
         }
         Some(_) => Err(validation(child_path(path, "unit"), "expected a string")),
     }
 }
 
 fn parse_control_index(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<usize, McrabError> {
     let field_path = child_path(path, key);
     let value = require_field(object, key, path)?;
     let raw = value
         .as_u64()
-        .ok_or_else(|| validation(&field_path, "expected a non-negative integer"))?;
-    usize::try_from(raw)
-        .map_err(|_| validation(&field_path, "index is too large for this platform"))
+        .ok_or_else(|| validation(field_path, "expected a non-negative integer"))?;
+    usize::try_from(raw).map_err(|_| validation(field_path, "index is too large for this platform"))
 }
 
 fn parse_control_named_rows(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Vec<(String, f64, Option<String>)>, McrabError> {
     let list_path = child_path(path, key);
     let value = require_field(object, key, path)?;
     let array = value
         .as_array()
-        .ok_or_else(|| validation(&list_path, "expected an array of named rows"))?;
+        .ok_or_else(|| validation(list_path, "expected an array of named rows"))?;
     if array.is_empty() {
-        return Err(validation(&list_path, "expected at least one row"));
+        return Err(validation(list_path, "expected at least one row"));
     }
     if array.len() > MAX_CONTROL_ROWS {
         return Err(validation(
-            &list_path,
+            list_path,
             format!(
                 "row count {} exceeds maximum {MAX_CONTROL_ROWS}",
                 array.len()
@@ -1272,7 +1235,10 @@ fn parse_control_named_rows(
     Ok(rows)
 }
 
-fn parse_control_region(value: &Value, path: &str) -> Result<ControlRegion, McrabError> {
+fn parse_control_region(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<ControlRegion, McrabError> {
     let object = expect_object(value, path)?;
     let variable = require_string(object, "variable", path)?.to_string();
     let label = require_string(object, "label", path)?.to_string();
@@ -1384,7 +1350,7 @@ fn parse_control_region(value: &Value, path: &str) -> Result<ControlRegion, Mcra
     }
 }
 
-fn validate_control_label(label: &str, path: &str) -> Result<(), McrabError> {
+fn validate_control_label(label: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if label.trim().is_empty() {
         return Err(validation(path, "expected a non-empty label"));
     }
@@ -1403,7 +1369,7 @@ fn validate_control_label(label: &str, path: &str) -> Result<(), McrabError> {
     Ok(())
 }
 
-fn validate_control_unit(unit: &Option<String>, path: &str) -> Result<(), McrabError> {
+fn validate_control_unit(unit: &Option<String>, path: &JsonPath<'_>) -> Result<(), McrabError> {
     let Some(symbol) = unit else {
         return Ok(());
     };
@@ -1417,7 +1383,7 @@ fn validate_control_unit(unit: &Option<String>, path: &str) -> Result<(), McrabE
     Ok(())
 }
 
-fn validate_control_region(control: &ControlRegion, path: &str) -> Result<(), McrabError> {
+fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Result<(), McrabError> {
     validate_identifier(&control.variable, &child_path(path, "variable"))?;
     validate_control_label(&control.label, &child_path(path, "label"))?;
     match &control.kind {
@@ -1458,7 +1424,8 @@ fn validate_control_region(control: &ControlRegion, path: &str) -> Result<(), Mc
                 ));
             }
             for (index, row) in rows.iter().enumerate() {
-                let row_path = index_path(&child_path(path, "rows"), index);
+                let rows_path = child_path(path, "rows");
+                let row_path = index_path(&rows_path, index);
                 validate_control_label(&row.label, &child_path(&row_path, "label"))?;
                 if !row.value.is_finite() {
                     return Err(validation(
@@ -1502,7 +1469,8 @@ fn validate_control_region(control: &ControlRegion, path: &str) -> Result<(), Mc
                 ));
             }
             for (index, option) in options.iter().enumerate() {
-                let option_path = index_path(&child_path(path, "options"), index);
+                let options_path = child_path(path, "options");
+                let option_path = index_path(&options_path, index);
                 validate_control_label(&option.label, &child_path(&option_path, "label"))?;
                 if !option.value.is_finite() {
                     return Err(validation(
@@ -1519,7 +1487,7 @@ fn validate_control_region(control: &ControlRegion, path: &str) -> Result<(), Mc
 
 fn validate_header_footer_item(
     item: &HeaderFooterItem,
-    path: &str,
+    path: &JsonPath<'_>,
     json_depth: usize,
 ) -> Result<(), McrabError> {
     check_json_depth(json_depth, path)?;
@@ -1572,7 +1540,7 @@ fn validate_header_footer(set: &HeaderFooterSet) -> Result<(), McrabError> {
     for (name, items) in collections {
         if items.len() > MAX_HEADER_FOOTER_ITEMS {
             return Err(validation(
-                child_path("header_footer", name),
+                child_path(&JsonPath::Root("header_footer"), name),
                 format!(
                     "item count {} exceeds maximum {MAX_HEADER_FOOTER_ITEMS}",
                     items.len()
@@ -1580,31 +1548,32 @@ fn validate_header_footer(set: &HeaderFooterSet) -> Result<(), McrabError> {
             ));
         }
         for (index, item) in items.iter().enumerate() {
-            let item_path = index_path(&child_path("header_footer", name), index);
+            let zone_path = child_path(&JsonPath::Root("header_footer"), name);
+            let item_path = index_path(&zone_path, index);
             validate_header_footer_item(item, &item_path, 4)?;
         }
     }
     Ok(())
 }
 
-fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError> {
+fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
     let found_format = match object.get("format") {
         None => "missing".to_string(),
-        Some(Value::String(value)) => format!("{value:?}"),
+        Some(JsonValue::String(value)) => format!("{value:?}"),
         Some(_) => "<non-string>".to_string(),
     };
-    if object.get("format").and_then(Value::as_str) != Some(FORMAT_NAME) {
+    if object.get("format").and_then(JsonValue::as_str) != Some(FORMAT_NAME) {
         return Err(McrabError::UnsupportedFormat(found_format));
     }
 
     let found_version = match object.get("version") {
         None => "missing".to_string(),
-        Some(Value::Number(number)) => number.to_string(),
-        Some(Value::String(value)) => format!("{value:?}"),
-        Some(other) => other.to_string(),
+        Some(JsonValue::Number(number)) => number.to_string(),
+        Some(JsonValue::String(value)) => format!("{value:?}"),
+        Some(other) => other.to_serde().to_string(),
     };
     match object.get("version") {
-        Some(Value::Number(number)) => match number.as_u64() {
+        Some(JsonValue::Number(number)) => match number.as_u64() {
             Some(version) if version <= u64::from(MAX_SUPPORTED_VERSION) => {}
             _ => {
                 return Err(McrabError::UnsupportedVersion {
@@ -1633,14 +1602,17 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
             "header_footer",
             "metadata",
         ],
-        "",
+        &JsonPath::DOCUMENT,
     )?;
 
-    let title = require_string(object, "title", "")?.to_string();
-    let pages = parse_pages(require_field(object, "pages", "")?)?;
-    let regions = parse_regions(require_field(object, "regions", "")?, pages.len())?;
+    let title = require_string(object, "title", &JsonPath::DOCUMENT)?.to_string();
+    let pages = parse_pages(require_field(object, "pages", &JsonPath::DOCUMENT)?)?;
+    let regions = parse_regions(
+        require_field(object, "regions", &JsonPath::DOCUMENT)?,
+        pages.len(),
+    )?;
     let (settings, calculation, result_format, page_presentation, page_margins) =
-        parse_worksheet_settings(require_field(object, "settings", "")?)?;
+        parse_worksheet_settings(require_field(object, "settings", &JsonPath::DOCUMENT)?)?;
     let header_footer = match object.get("header_footer") {
         Some(value) => parse_header_footer(value)?,
         None => HeaderFooterSet::default(),
@@ -1657,7 +1629,7 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
     for (index, parsed) in regions.iter().enumerate() {
         let max_next = parsed.id.checked_add(1).ok_or_else(|| {
             validation(
-                child_path(&index_path("regions", index), "id"),
+                child_path(&index_path(&JsonPath::Root("regions"), index), "id"),
                 "region id u64::MAX leaves no representable next id",
             )
         })?;
@@ -1671,7 +1643,7 @@ fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError>
             }
         } else if nested_max == Some(u64::MAX) {
             return Err(validation(
-                index_path("regions", index),
+                index_path(&JsonPath::Root("regions"), index),
                 "nested region id u64::MAX leaves no representable next id",
             ));
         }
@@ -1763,7 +1735,7 @@ struct ParsedRegion {
     region: Region,
 }
 
-fn parse_pages(value: &Value) -> Result<Vec<Page>, McrabError> {
+fn parse_pages(value: &JsonValue) -> Result<Vec<Page>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation("pages", "expected an array of pages"))?;
@@ -1772,7 +1744,7 @@ fn parse_pages(value: &Value) -> Result<Vec<Page>, McrabError> {
     }
     let mut pages = Vec::with_capacity(array.len());
     for (index, value) in array.iter().enumerate() {
-        let path = index_path("pages", index);
+        let path = index_path(&JsonPath::Root("pages"), index);
         let object = expect_object(value, &path)?;
         check_unknown_fields(object, &["width", "height"], &path)?;
         let width_path = child_path(&path, "width");
@@ -1793,7 +1765,7 @@ fn parse_pages(value: &Value) -> Result<Vec<Page>, McrabError> {
 }
 
 fn parse_worksheet_settings(
-    value: &Value,
+    value: &JsonValue,
 ) -> Result<
     (
         Settings,
@@ -1804,7 +1776,7 @@ fn parse_worksheet_settings(
     ),
     McrabError,
 > {
-    let object = expect_object(value, "settings")?;
+    let object = expect_object(value, &JsonPath::Root("settings"))?;
     check_unknown_fields(
         object,
         &[
@@ -1816,9 +1788,9 @@ fn parse_worksheet_settings(
             "page_presentation",
             "page_margins",
         ],
-        "settings",
+        &JsonPath::Root("settings"),
     )?;
-    let unit_system = match require_string(object, "unit_system", "settings")? {
+    let unit_system = match require_string(object, "unit_system", &JsonPath::Root("settings"))? {
         "si" => UnitSystem::Si,
         "us" => UnitSystem::Us,
         "cgs" => UnitSystem::Cgs,
@@ -1829,8 +1801,8 @@ fn parse_worksheet_settings(
             ));
         }
     };
-    let show_units = require_bool(object, "show_units", "settings")?;
-    let precision_value = require_u64(object, "precision", "settings")?;
+    let show_units = require_bool(object, "show_units", &JsonPath::Root("settings"))?;
+    let precision_value = require_u64(object, "precision", &JsonPath::Root("settings"))?;
     if !(1..=15).contains(&precision_value) {
         return Err(validation(
             "settings.precision",
@@ -1838,20 +1810,22 @@ fn parse_worksheet_settings(
         ));
     }
     let calculation = match object.get("calculation") {
-        Some(value) => parse_calculation_settings(value, "settings.calculation")?,
+        Some(value) => parse_calculation_settings(value, &JsonPath::Root("settings.calculation"))?,
         None => CalculationSettings::default(),
     };
     let result_format = match object.get("result_format") {
-        Some(value) => parse_result_format(value, "settings.result_format")?,
+        Some(value) => parse_result_format(value, &JsonPath::Root("settings.result_format"))?,
         None => ResultFormat::default(),
     };
     let page_presentation = match object.get("page_presentation") {
-        Some(value) => parse_page_presentation(value, "settings.page_presentation")?,
+        Some(value) => {
+            parse_page_presentation(value, &JsonPath::Root("settings.page_presentation"))?
+        }
         None => PagePresentation::default(),
     };
     let page_margins = object
         .get("page_margins")
-        .map(|value| parse_page_margins(value, "settings.page_margins"))
+        .map(|value| parse_page_margins(value, &JsonPath::Root("settings.page_margins")))
         .transpose()?;
     Ok((
         Settings {
@@ -1866,7 +1840,7 @@ fn parse_worksheet_settings(
     ))
 }
 
-fn parse_page_margins(value: &Value, path: &str) -> Result<PageMargins, McrabError> {
+fn parse_page_margins(value: &JsonValue, path: &JsonPath<'_>) -> Result<PageMargins, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["left", "top", "right", "bottom"], path)?;
     let margins = PageMargins {
@@ -1888,7 +1862,7 @@ fn parse_page_margins(value: &Value, path: &str) -> Result<PageMargins, McrabErr
     Ok(margins)
 }
 
-fn validate_page_margins(margins: &PageMargins, path: &str) -> Result<(), McrabError> {
+fn validate_page_margins(margins: &PageMargins, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if margins.is_valid() {
         Ok(())
     } else {
@@ -1899,7 +1873,10 @@ fn validate_page_margins(margins: &PageMargins, path: &str) -> Result<(), McrabE
     }
 }
 
-fn parse_page_presentation(value: &Value, path: &str) -> Result<PagePresentation, McrabError> {
+fn parse_page_presentation(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<PagePresentation, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -1909,7 +1886,7 @@ fn parse_page_presentation(value: &Value, path: &str) -> Result<PagePresentation
     let defaults = PagePresentation::default();
     let view_mode = match object.get("view_mode") {
         None => defaults.view_mode,
-        Some(Value::String(token)) => PageViewMode::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => PageViewMode::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "view_mode"),
                 format!("unknown page view mode {token:?}"),
@@ -1924,7 +1901,7 @@ fn parse_page_presentation(value: &Value, path: &str) -> Result<PagePresentation
     };
     let grid_size = match object.get("grid_size") {
         None => defaults.grid_size,
-        Some(Value::String(token)) => GridSize::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => GridSize::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "grid_size"),
                 format!("unknown grid size {token:?}"),
@@ -1946,8 +1923,8 @@ fn parse_page_presentation(value: &Value, path: &str) -> Result<PagePresentation
     })
 }
 
-fn parse_header_footer(value: &Value) -> Result<HeaderFooterSet, McrabError> {
-    let path = "header_footer";
+fn parse_header_footer(value: &JsonValue) -> Result<HeaderFooterSet, McrabError> {
+    let path = &JsonPath::Root("header_footer");
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -1969,11 +1946,11 @@ fn parse_header_footer(value: &Value) -> Result<HeaderFooterSet, McrabError> {
             None => Ok(Vec::new()),
             Some(value) => {
                 let array = value.as_array().ok_or_else(|| {
-                    validation(&item_path, "expected an array of header/footer items")
+                    validation(item_path, "expected an array of header/footer items")
                 })?;
                 if array.len() > MAX_HEADER_FOOTER_ITEMS {
                     return Err(validation(
-                        &item_path,
+                        item_path,
                         format!(
                             "item count {} exceeds maximum {MAX_HEADER_FOOTER_ITEMS}",
                             array.len()
@@ -2033,12 +2010,15 @@ fn parse_header_footer(value: &Value) -> Result<HeaderFooterSet, McrabError> {
     })
 }
 
-fn parse_header_footer_item(value: &Value, path: &str) -> Result<HeaderFooterItem, McrabError> {
+fn parse_header_footer_item(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<HeaderFooterItem, McrabError> {
     let object = expect_object(value, path)?;
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+        .ok_or_else(|| validation(kind_path, "expected a string"))?;
     match kind {
         "text" => {
             check_unknown_fields(object, &["kind", "text"], path)?;
@@ -2093,12 +2073,12 @@ fn parse_header_footer_item(value: &Value, path: &str) -> Result<HeaderFooterIte
     }
 }
 
-fn parse_image_source(value: &Value, path: &str) -> Result<ImageSource, McrabError> {
+fn parse_image_source(value: &JsonValue, path: &JsonPath<'_>) -> Result<ImageSource, McrabError> {
     let object = expect_object(value, path)?;
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+        .ok_or_else(|| validation(kind_path, "expected a string"))?;
     match kind {
         "embedded" => {
             check_unknown_fields(object, &["kind", "format", "data"], path)?;
@@ -2133,8 +2113,8 @@ fn parse_image_source(value: &Value, path: &str) -> Result<ImageSource, McrabErr
 }
 
 fn parse_image_content_fields(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
 ) -> Result<ImageContent, McrabError> {
     let source = parse_image_source(
         require_field(object, "source", path)?,
@@ -2161,21 +2141,21 @@ fn parse_image_content_fields(
 }
 
 fn optional_bool(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<bool>, McrabError> {
     match object.get(key) {
         None => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(JsonValue::Bool(value)) => Ok(Some(*value)),
         Some(_) => Err(validation(child_path(path, key), "expected a boolean")),
     }
 }
 
 fn optional_u64(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<u64>, McrabError> {
     match object.get(key) {
         None => Ok(None),
@@ -2189,9 +2169,9 @@ fn optional_u64(
 }
 
 fn optional_i32(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<i32>, McrabError> {
     match object.get(key) {
         None => Ok(None),
@@ -2213,9 +2193,9 @@ fn optional_i32(
 }
 
 fn optional_u8(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<u8>, McrabError> {
     match optional_u64(object, key, path)? {
         None => Ok(None),
@@ -2229,9 +2209,9 @@ fn optional_u8(
 }
 
 fn optional_u16(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<u16>, McrabError> {
     match optional_u64(object, key, path)? {
         None => Ok(None),
@@ -2245,9 +2225,9 @@ fn optional_u16(
 }
 
 fn optional_f64(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<f64>, McrabError> {
     match object.get(key) {
         None => Ok(None),
@@ -2267,16 +2247,16 @@ fn optional_f64(
 }
 
 fn optional_token<T>(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<T>, McrabError>
 where
     T: std::str::FromStr<Err = SettingsError>,
 {
     match object.get(key) {
         None => Ok(None),
-        Some(Value::String(token)) => token
+        Some(JsonValue::String(token)) => token
             .parse::<T>()
             .map(Some)
             .map_err(|error| validation(child_path(path, key), error.message)),
@@ -2286,15 +2266,15 @@ where
 
 fn validate_parsed_settings<T>(
     result: &T,
-    path: &str,
+    path: &JsonPath<'_>,
     validate: impl FnOnce(&T) -> Result<(), SettingsError>,
 ) -> Result<(), McrabError> {
     validate(result).map_err(|error| validation(child_path(path, &error.field), error.message))
 }
 
 fn parse_calculation_settings(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
 ) -> Result<CalculationSettings, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
@@ -2336,20 +2316,20 @@ fn parse_calculation_settings(
     Ok(result)
 }
 
-fn parse_number_style(object: &Map<String, Value>, path: &str) -> Result<NumberStyle, McrabError> {
+fn parse_number_style(object: &JsonObject, path: &JsonPath<'_>) -> Result<NumberStyle, McrabError> {
     Ok(
         optional_token::<NumberStyle>(object, "number_style", path)?
             .unwrap_or(NumberStyle::General),
     )
 }
 
-fn parse_radix(object: &Map<String, Value>, path: &str) -> Result<Radix, McrabError> {
+fn parse_radix(object: &JsonObject, path: &JsonPath<'_>) -> Result<Radix, McrabError> {
     Ok(optional_token::<Radix>(object, "radix", path)?.unwrap_or(Radix::Decimal))
 }
 
 fn parse_complex_display(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
 ) -> Result<ComplexDisplay, McrabError> {
     Ok(
         optional_token::<ComplexDisplay>(object, "complex_display", path)?
@@ -2357,7 +2337,7 @@ fn parse_complex_display(
     )
 }
 
-fn parse_result_format(value: &Value, path: &str) -> Result<ResultFormat, McrabError> {
+fn parse_result_format(value: &JsonValue, path: &JsonPath<'_>) -> Result<ResultFormat, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -2410,7 +2390,7 @@ fn parse_result_format(value: &Value, path: &str) -> Result<ResultFormat, McrabE
     Ok(result)
 }
 
-fn parse_matrix_format(value: &Value, path: &str) -> Result<MatrixFormat, McrabError> {
+fn parse_matrix_format(value: &JsonValue, path: &JsonPath<'_>) -> Result<MatrixFormat, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -2437,7 +2417,7 @@ fn parse_matrix_format(value: &Value, path: &str) -> Result<MatrixFormat, McrabE
     Ok(result)
 }
 
-fn parse_unit_format(value: &Value, path: &str) -> Result<UnitFormat, McrabError> {
+fn parse_unit_format(value: &JsonValue, path: &JsonPath<'_>) -> Result<UnitFormat, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -2454,7 +2434,10 @@ fn parse_unit_format(value: &Value, path: &str) -> Result<UnitFormat, McrabError
     })
 }
 
-fn parse_table_coordinate(value: &Value, path: &str) -> Result<TableCoordinate, McrabError> {
+fn parse_table_coordinate(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<TableCoordinate, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["row", "column"], path)?;
     let row = usize::try_from(require_u64(object, "row", path)?)
@@ -2468,7 +2451,7 @@ fn parse_table_coordinate(value: &Value, path: &str) -> Result<TableCoordinate, 
     Ok(TableCoordinate { row, column })
 }
 
-fn parse_table_size(value: &Value, path: &str) -> Result<TableSize, McrabError> {
+fn parse_table_size(value: &JsonValue, path: &JsonPath<'_>) -> Result<TableSize, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["rows", "columns"], path)?;
     let rows = usize::try_from(require_u64(object, "rows", path)?)
@@ -2483,8 +2466,8 @@ fn parse_table_size(value: &Value, path: &str) -> Result<TableSize, McrabError> 
 }
 
 fn parse_result_format_override(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
 ) -> Result<ResultFormatOverride, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
@@ -2538,8 +2521,8 @@ fn parse_result_format_override(
 }
 
 fn parse_matrix_format_override(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
 ) -> Result<MatrixFormatOverride, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
@@ -2565,7 +2548,10 @@ fn parse_matrix_format_override(
     Ok(result)
 }
 
-fn parse_unit_format_override(value: &Value, path: &str) -> Result<UnitFormatOverride, McrabError> {
+fn parse_unit_format_override(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<UnitFormatOverride, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -2580,19 +2566,19 @@ fn parse_unit_format_override(value: &Value, path: &str) -> Result<UnitFormatOve
 }
 
 fn parse_optional_display_unit(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
 ) -> Result<Option<String>, McrabError> {
     match object.get("display_unit") {
         None => Ok(None),
-        Some(Value::String(unit)) => {
+        Some(JsonValue::String(unit)) => {
             if unit.trim().is_empty() {
                 return Err(validation(
                     child_path(path, "display_unit"),
                     "expected a non-empty unit symbol",
                 ));
             }
-            Ok(Some(unit.clone()))
+            Ok(Some(unit.to_string()))
         }
         Some(_) => Err(validation(
             child_path(path, "display_unit"),
@@ -2601,9 +2587,10 @@ fn parse_optional_display_unit(
     }
 }
 
-fn parse_metadata(value: &Value) -> Result<Metadata, McrabError> {
-    let object = expect_object(value, "metadata")?;
-    let len = serde_json::to_vec(object)
+fn parse_metadata(value: &JsonValue) -> Result<Metadata, McrabError> {
+    let object = expect_object(value, &JsonPath::Root("metadata"))?;
+    let metadata = object.to_serde();
+    let len = serde_json::to_vec(&metadata)
         .map_err(|error| validation("metadata", format!("cannot encode metadata: {error}")))?
         .len();
     if len > MAX_METADATA_BYTES {
@@ -2612,14 +2599,14 @@ fn parse_metadata(value: &Value) -> Result<Metadata, McrabError> {
             format!("metadata is {len} bytes, exceeding maximum {MAX_METADATA_BYTES} bytes"),
         ));
     }
-    Ok(object.clone())
+    Ok(metadata)
 }
 
 fn check_region_fields(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     nested: bool,
     extra: &[&str],
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<(), McrabError> {
     const COMMON_TOP: &[&str] = &[
         "id",
@@ -2645,7 +2632,7 @@ fn check_region_fields(
     ];
     let common = if nested { COMMON_NESTED } else { COMMON_TOP };
     for key in object.keys() {
-        if !common.contains(&key.as_str()) && !extra.contains(&key.as_str()) {
+        if !common.contains(&key) && !extra.contains(&key) {
             return Err(validation(
                 child_path(path, key),
                 format!("unknown field {key:?}"),
@@ -2655,7 +2642,7 @@ fn check_region_fields(
     Ok(())
 }
 
-fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, McrabError> {
+fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegion>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation("regions", "expected an array of regions"))?;
@@ -2669,7 +2656,7 @@ fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, 
     let mut total = 0usize;
     let mut regions = Vec::with_capacity(array.len());
     for (index, value) in array.iter().enumerate() {
-        let path = index_path("regions", index);
+        let path = index_path(&JsonPath::Root("regions"), index);
         let (region, size, page) =
             parse_region_object(value, &path, Some(page_count), &mut seen_ids, &mut total, 1)?;
         regions.push(ParsedRegion {
@@ -2683,8 +2670,8 @@ fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, 
 }
 
 fn parse_region_object(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
     page_count: Option<usize>,
     seen_ids: &mut HashSet<u64>,
     total: &mut usize,
@@ -2725,13 +2712,13 @@ fn parse_region_object(
         let page_u64 = require_u64(object, "page", path)?;
         let page = usize::try_from(page_u64).map_err(|_| {
             validation(
-                &page_path,
+                page_path,
                 format!("page index {page_u64} does not fit in usize"),
             )
         })?;
         if page >= page_count {
             return Err(validation(
-                &page_path,
+                page_path,
                 format!("page index {page} out of range for {page_count} page(s)"),
             ));
         }
@@ -2747,8 +2734,8 @@ fn parse_region_object(
 }
 
 fn parse_region_body(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     id: u64,
     nested: bool,
     seen_ids: &mut HashSet<u64>,
@@ -2773,7 +2760,7 @@ fn parse_region_body(
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+        .ok_or_else(|| validation(kind_path, "expected a string"))?;
     let (extra, region_kind) = match kind {
         "math" => {
             let statement = parse_statement(
@@ -2797,16 +2784,10 @@ fn parse_region_body(
             // reading/evaluation order items have unique stable identifiers.
             for embedded in document.embedded_math() {
                 if !seen_ids.insert(embedded.id) {
-                    let inline_path = index_path(
-                        &child_path(
-                            &index_path(
-                                &child_path(&rich_text_path, "paragraphs"),
-                                embedded.paragraph,
-                            ),
-                            "inlines",
-                        ),
-                        embedded.inline,
-                    );
+                    let paragraphs_path = child_path(&rich_text_path, "paragraphs");
+                    let paragraph_path = index_path(&paragraphs_path, embedded.paragraph);
+                    let inlines_path = child_path(&paragraph_path, "inlines");
+                    let inline_path = index_path(&inlines_path, embedded.inline);
                     return Err(validation(
                         child_path(&inline_path, "id"),
                         format!("duplicate embedded math id {}", embedded.id),
@@ -2820,7 +2801,7 @@ fn parse_region_body(
             let locked = optional_bool(object, "locked", path)?.unwrap_or(false);
             let protection_hash = match object.get("protection_hash") {
                 None => None,
-                Some(Value::String(value)) => Some(value.clone()),
+                Some(JsonValue::String(value)) => Some(value.to_string()),
                 Some(_) => {
                     return Err(validation(
                         child_path(path, "protection_hash"),
@@ -2832,7 +2813,7 @@ fn parse_region_body(
             let height_f64 = require_f64(object, "height", path)?;
             if height_f64 < 0.0 || height_f64 > f64::from(MAX_PAGE_DIMENSION_PT) {
                 return Err(validation(
-                    &height_path,
+                    height_path,
                     "expected a finite non-negative height within page limits",
                 ));
             }
@@ -2841,10 +2822,10 @@ fn parse_region_body(
             let children_value = require_field(object, "children", path)?;
             let children_array = children_value
                 .as_array()
-                .ok_or_else(|| validation(&children_path, "expected an array of regions"))?;
+                .ok_or_else(|| validation(children_path, "expected an array of regions"))?;
             if children_array.len() > MAX_CONTAINER_CHILDREN {
                 return Err(validation(
-                    &children_path,
+                    children_path,
                     format!(
                         "area child count {} exceeds maximum {MAX_CONTAINER_CHILDREN}",
                         children_array.len()
@@ -2903,10 +2884,10 @@ fn parse_region_body(
             let columns_value = require_field(object, "columns", path)?;
             let columns_array = columns_value
                 .as_array()
-                .ok_or_else(|| validation(&columns_path, "expected an array of table columns"))?;
+                .ok_or_else(|| validation(columns_path, "expected an array of table columns"))?;
             if columns_array.len() > MAX_TABLE_COLUMNS {
                 return Err(validation(
-                    &columns_path,
+                    columns_path,
                     format!(
                         "column count {} exceeds maximum {MAX_TABLE_COLUMNS}",
                         columns_array.len()
@@ -2922,7 +2903,7 @@ fn parse_region_body(
                 validate_identifier(name, &child_path(&column_path, "name"))?;
                 let unit = match column_object.get("unit") {
                     None => None,
-                    Some(Value::String(unit)) => Some(unit.clone()),
+                    Some(JsonValue::String(unit)) => Some(unit.to_string()),
                     Some(_) => {
                         return Err(validation(
                             child_path(&column_path, "unit"),
@@ -2939,10 +2920,10 @@ fn parse_region_body(
             let rows_value = require_field(object, "rows", path)?;
             let rows_array = rows_value
                 .as_array()
-                .ok_or_else(|| validation(&rows_path, "expected an array of table rows"))?;
+                .ok_or_else(|| validation(rows_path, "expected an array of table rows"))?;
             if rows_array.len() > MAX_TABLE_ROWS {
                 return Err(validation(
-                    &rows_path,
+                    rows_path,
                     format!(
                         "row count {} exceeds maximum {MAX_TABLE_ROWS}",
                         rows_array.len()
@@ -2954,10 +2935,10 @@ fn parse_region_body(
                 let row_path = index_path(&rows_path, row_index);
                 let row_array = row_value
                     .as_array()
-                    .ok_or_else(|| validation(&row_path, "expected an array of numbers"))?;
+                    .ok_or_else(|| validation(row_path, "expected an array of numbers"))?;
                 if row_array.len() != columns.len() {
                     return Err(validation(
-                        &row_path,
+                        row_path,
                         format!(
                             "table row has {} value(s), expected {}",
                             row_array.len(),
@@ -2991,11 +2972,11 @@ fn parse_region_body(
             let children_path = child_path(path, "children");
             let children_value = require_field(object, "children", path)?;
             let children_array = children_value.as_array().ok_or_else(|| {
-                validation(&children_path, "expected an array of solve block children")
+                validation(children_path, "expected an array of solve block children")
             })?;
             if children_array.len() > MAX_CONTAINER_CHILDREN {
                 return Err(validation(
-                    &children_path,
+                    children_path,
                     format!(
                         "solve block child count {} exceeds maximum {MAX_CONTAINER_CHILDREN}",
                         children_array.len()
@@ -3090,7 +3071,7 @@ fn parse_region_body(
     })
 }
 
-fn parse_plot_region(object: &Map<String, Value>, path: &str) -> Result<PlotRegion, McrabError> {
+fn parse_plot_region(object: &JsonObject, path: &JsonPath<'_>) -> Result<PlotRegion, McrabError> {
     let plot_kind = match require_string(object, "plot_kind", path)? {
         "xy" => PlotKind::Xy,
         "polar" => PlotKind::Polar,
@@ -3172,34 +3153,34 @@ fn parse_plot_region(object: &Map<String, Value>, path: &str) -> Result<PlotRegi
 }
 
 fn parse_plot_bool_field(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
     default: bool,
 ) -> Result<bool, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Bool(flag)) => Ok(*flag),
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::Bool(flag)) => Ok(*flag),
         Some(_) => Err(validation(child_path(path, key), "expected a boolean")),
     }
 }
 
 fn parse_colormap_field(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
     default: ColorMap,
 ) -> Result<ColorMap, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::String(token)) => ColorMap::from_key(token).ok_or_else(|| {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::String(token)) => ColorMap::from_key(token).ok_or_else(|| {
             validation(child_path(path, key), format!("unknown colormap {token:?}"))
         }),
         Some(_) => Err(validation(child_path(path, key), "expected a string")),
     }
 }
 
-fn parse_contour_spec(value: &Value, path: &str) -> Result<ContourSpec, McrabError> {
+fn parse_contour_spec(value: &JsonValue, path: &JsonPath<'_>) -> Result<ContourSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3218,9 +3199,9 @@ fn parse_contour_spec(value: &Value, path: &str) -> Result<ContourSpec, McrabErr
     )?;
     let default = ContourSpec::default();
     let levels = match object.get("levels") {
-        None | Some(Value::Null) => ContourLevels::default(),
-        Some(Value::String(token)) if token == "auto" => ContourLevels::default(),
-        Some(Value::Object(levels)) => {
+        None | Some(JsonValue::Null) => ContourLevels::default(),
+        Some(JsonValue::String(token)) if token == "auto" => ContourLevels::default(),
+        Some(JsonValue::Object(levels)) => {
             let levels_path = child_path(path, "levels");
             let mode = require_string(levels, "mode", &levels_path)?;
             match mode {
@@ -3271,7 +3252,7 @@ fn parse_contour_spec(value: &Value, path: &str) -> Result<ContourSpec, McrabErr
         }
     };
     let line_color = match object.get("line_color") {
-        None | Some(Value::Null) => default.line_color,
+        None | Some(JsonValue::Null) => default.line_color,
         Some(value) => parse_plot_color(value, &child_path(path, "line_color"))?,
     };
     Ok(ContourSpec {
@@ -3289,7 +3270,7 @@ fn parse_contour_spec(value: &Value, path: &str) -> Result<ContourSpec, McrabErr
     })
 }
 
-fn parse_plot3d_spec(value: &Value, path: &str) -> Result<Plot3DSpec, McrabError> {
+fn parse_plot3d_spec(value: &JsonValue, path: &JsonPath<'_>) -> Result<Plot3DSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3311,8 +3292,8 @@ fn parse_plot3d_spec(value: &Value, path: &str) -> Result<Plot3DSpec, McrabError
     )?;
     let default = Plot3DSpec::default();
     let projection = match object.get("projection") {
-        None | Some(Value::Null) => default.projection,
-        Some(Value::String(token)) => Projection::from_key(token).ok_or_else(|| {
+        None | Some(JsonValue::Null) => default.projection,
+        Some(JsonValue::String(token)) => Projection::from_key(token).ok_or_else(|| {
             validation(
                 child_path(path, "projection"),
                 format!("unknown 3D projection {token:?}"),
@@ -3347,13 +3328,13 @@ fn parse_plot3d_spec(value: &Value, path: &str) -> Result<Plot3DSpec, McrabError
 }
 
 fn parse_plot_optional_string(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<String>, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.clone())),
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(value)) => Ok(Some(value.to_string())),
         Some(_) => Err(validation(
             child_path(path, key),
             "expected a string or null",
@@ -3362,17 +3343,17 @@ fn parse_plot_optional_string(
 }
 
 fn parse_plot_optional_f64(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<f64>, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None | Some(JsonValue::Null) => Ok(None),
         Some(value) => {
             let field_path = child_path(path, key);
             let number = value
                 .as_f64()
-                .ok_or_else(|| validation(&field_path, "expected a JSON number or null"))?;
+                .ok_or_else(|| validation(field_path, "expected a JSON number or null"))?;
             if !number.is_finite() {
                 return Err(validation(field_path, "expected a finite number"));
             }
@@ -3382,8 +3363,8 @@ fn parse_plot_optional_f64(
 }
 
 fn parse_plot_axis_expressions(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
 ) -> Result<PlotAxisExpressions, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
@@ -3408,7 +3389,7 @@ fn parse_plot_axis_expressions(
     })
 }
 
-fn parse_plot_axes(value: &Value, path: &str) -> Result<Vec<AxisSpec>, McrabError> {
+fn parse_plot_axes(value: &JsonValue, path: &JsonPath<'_>) -> Result<Vec<AxisSpec>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation(path, "expected an array of axes"))?;
@@ -3425,7 +3406,7 @@ fn parse_plot_axes(value: &Value, path: &str) -> Result<Vec<AxisSpec>, McrabErro
     Ok(axes)
 }
 
-fn parse_plot_axis(value: &Value, path: &str) -> Result<AxisSpec, McrabError> {
+fn parse_plot_axis(value: &JsonValue, path: &JsonPath<'_>) -> Result<AxisSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3441,8 +3422,8 @@ fn parse_plot_axis(value: &Value, path: &str) -> Result<AxisSpec, McrabError> {
         path,
     )?;
     let scale = match object.get("scale") {
-        None | Some(Value::Null) => AxisScale::Linear,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => AxisScale::Linear,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "linear" => AxisScale::Linear,
             "log10" => AxisScale::Log10,
             other => {
@@ -3457,8 +3438,8 @@ fn parse_plot_axis(value: &Value, path: &str) -> Result<AxisSpec, McrabError> {
         }
     };
     let axis_style = match object.get("axis_style") {
-        None | Some(Value::Null) => AxisStyle::Boxed,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => AxisStyle::Boxed,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "boxed" => AxisStyle::Boxed,
             "crossed" => AxisStyle::Crossed,
             "zero_axes" => AxisStyle::ZeroAxes,
@@ -3487,7 +3468,7 @@ fn parse_plot_axis(value: &Value, path: &str) -> Result<AxisSpec, McrabError> {
     })
 }
 
-fn parse_plot_color(value: &Value, path: &str) -> Result<Color, McrabError> {
+fn parse_plot_color(value: &JsonValue, path: &JsonPath<'_>) -> Result<Color, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation(path, "expected an RGBA array of four integers"))?;
@@ -3519,14 +3500,14 @@ fn parse_plot_color(value: &Value, path: &str) -> Result<Color, McrabError> {
 }
 
 fn parse_plot_line_style(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
     default: LineStyle,
 ) -> Result<LineStyle, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "solid" => Ok(LineStyle::Solid),
             "dashed" => Ok(LineStyle::Dashed),
             "dotted" => Ok(LineStyle::Dotted),
@@ -3540,7 +3521,7 @@ fn parse_plot_line_style(
     }
 }
 
-fn parse_plot_traces(value: &Value, path: &str) -> Result<Vec<TraceSpec>, McrabError> {
+fn parse_plot_traces(value: &JsonValue, path: &JsonPath<'_>) -> Result<Vec<TraceSpec>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation(path, "expected an array of traces"))?;
@@ -3560,7 +3541,7 @@ fn parse_plot_traces(value: &Value, path: &str) -> Result<Vec<TraceSpec>, McrabE
     Ok(traces)
 }
 
-fn parse_plot_trace(value: &Value, path: &str) -> Result<TraceSpec, McrabError> {
+fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3585,8 +3566,8 @@ fn parse_plot_trace(value: &Value, path: &str) -> Result<TraceSpec, McrabError> 
         path,
     )?;
     let style = match object.get("style") {
-        None | Some(Value::Null) => TraceStyle::Lines,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => TraceStyle::Lines,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "lines" => TraceStyle::Lines,
             "points" => TraceStyle::Points,
             "lines_and_points" => TraceStyle::LinesAndPoints,
@@ -3605,8 +3586,8 @@ fn parse_plot_trace(value: &Value, path: &str) -> Result<TraceSpec, McrabError> 
         }
     };
     let symbol = match object.get("symbol") {
-        None | Some(Value::Null) => SymbolKind::Circle,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => SymbolKind::Circle,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "circle" => SymbolKind::Circle,
             "square" => SymbolKind::Square,
             "diamond" => SymbolKind::Diamond,
@@ -3625,13 +3606,13 @@ fn parse_plot_trace(value: &Value, path: &str) -> Result<TraceSpec, McrabError> 
         }
     };
     let color = match object.get("color") {
-        None | Some(Value::Null) => Color::BLUE,
+        None | Some(JsonValue::Null) => Color::BLUE,
         Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
     };
     let x_axis = parse_plot_optional_usize(object, "x_axis", path)?.unwrap_or(0);
     let y_axis = parse_plot_optional_usize(object, "y_axis", path)?.unwrap_or(0);
     let domain = match object.get("domain") {
-        None | Some(Value::Null) => TraceDomain::Auto,
+        None | Some(JsonValue::Null) => TraceDomain::Auto,
         Some(value) => parse_plot_domain(value, &child_path(path, "domain"))?,
     };
     Ok(TraceSpec {
@@ -3655,29 +3636,29 @@ fn parse_plot_trace(value: &Value, path: &str) -> Result<TraceSpec, McrabError> 
 }
 
 fn parse_plot_optional_usize(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
 ) -> Result<Option<usize>, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None | Some(JsonValue::Null) => Ok(None),
         Some(value) => {
             let field_path = child_path(path, key);
             let number = value
                 .as_u64()
-                .ok_or_else(|| validation(&field_path, "expected a non-negative integer"))?;
+                .ok_or_else(|| validation(field_path, "expected a non-negative integer"))?;
             let value = usize::try_from(number)
-                .map_err(|_| validation(&field_path, "integer does not fit in usize"))?;
+                .map_err(|_| validation(field_path, "integer does not fit in usize"))?;
             Ok(Some(value))
         }
     }
 }
 
-fn parse_plot_domain(value: &Value, path: &str) -> Result<TraceDomain, McrabError> {
+fn parse_plot_domain(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceDomain, McrabError> {
     match value {
-        Value::Null => Ok(TraceDomain::Auto),
-        Value::String(token) if token == "auto" => Ok(TraceDomain::Auto),
-        Value::Object(object) => {
+        JsonValue::Null => Ok(TraceDomain::Auto),
+        JsonValue::String(token) if token == "auto" => Ok(TraceDomain::Auto),
+        JsonValue::Object(object) => {
             let kind = require_string(object, "kind", path)?;
             match kind {
                 "range" => {
@@ -3708,7 +3689,10 @@ fn parse_plot_domain(value: &Value, path: &str) -> Result<TraceDomain, McrabErro
     }
 }
 
-fn parse_plot_markers(value: &Value, path: &str) -> Result<Vec<MarkerSpec>, McrabError> {
+fn parse_plot_markers(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<Vec<MarkerSpec>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation(path, "expected an array of markers"))?;
@@ -3728,7 +3712,7 @@ fn parse_plot_markers(value: &Value, path: &str) -> Result<Vec<MarkerSpec>, Mcra
     Ok(markers)
 }
 
-fn parse_plot_marker(value: &Value, path: &str) -> Result<MarkerSpec, McrabError> {
+fn parse_plot_marker(value: &JsonValue, path: &JsonPath<'_>) -> Result<MarkerSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3755,7 +3739,7 @@ fn parse_plot_marker(value: &Value, path: &str) -> Result<MarkerSpec, McrabError
         }
     };
     let color = match object.get("color") {
-        None | Some(Value::Null) => Color::DARK_GRAY,
+        None | Some(JsonValue::Null) => Color::DARK_GRAY,
         Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
     };
     Ok(MarkerSpec {
@@ -3770,7 +3754,7 @@ fn parse_plot_marker(value: &Value, path: &str) -> Result<MarkerSpec, McrabError
     })
 }
 
-fn parse_plot_gridlines(value: &Value, path: &str) -> Result<GridSpec, McrabError> {
+fn parse_plot_gridlines(value: &JsonValue, path: &JsonPath<'_>) -> Result<GridSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3782,7 +3766,7 @@ fn parse_plot_gridlines(value: &Value, path: &str) -> Result<GridSpec, McrabErro
         x: optional_bool(object, "x", path)?.unwrap_or(defaults.x),
         y: optional_bool(object, "y", path)?.unwrap_or(defaults.y),
         color: match object.get("color") {
-            None | Some(Value::Null) => defaults.color,
+            None | Some(JsonValue::Null) => defaults.color,
             Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
         },
         thickness: parse_plot_optional_f64(object, "thickness", path)?
@@ -3791,18 +3775,21 @@ fn parse_plot_gridlines(value: &Value, path: &str) -> Result<GridSpec, McrabErro
     })
 }
 
-fn parse_plot_background(value: &Value, path: &str) -> Result<BackgroundSpec, McrabError> {
+fn parse_plot_background(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<BackgroundSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["color"], path)?;
     let defaults = BackgroundSpec::default();
     let color = match object.get("color") {
-        None | Some(Value::Null) => defaults.color,
+        None | Some(JsonValue::Null) => defaults.color,
         Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
     };
     Ok(BackgroundSpec { color })
 }
 
-fn parse_plot_legend(value: &Value, path: &str) -> Result<LegendSpec, McrabError> {
+fn parse_plot_legend(value: &JsonValue, path: &JsonPath<'_>) -> Result<LegendSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3818,8 +3805,8 @@ fn parse_plot_legend(value: &Value, path: &str) -> Result<LegendSpec, McrabError
     )?;
     let defaults = LegendSpec::default();
     let position = match object.get("position") {
-        None | Some(Value::Null) => defaults.position,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => defaults.position,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "top_right" => LegendPosition::TopRight,
             "top_left" => LegendPosition::TopLeft,
             "bottom_right" => LegendPosition::BottomRight,
@@ -3839,16 +3826,16 @@ fn parse_plot_legend(value: &Value, path: &str) -> Result<LegendSpec, McrabError
         }
     };
     let text_color = match object.get("text_color") {
-        None | Some(Value::Null) => defaults.text_color,
+        None | Some(JsonValue::Null) => defaults.text_color,
         Some(value) => parse_plot_color(value, &child_path(path, "text_color"))?,
     };
     let background = match object.get("background") {
         None => defaults.background,
-        Some(Value::Null) => None,
+        Some(JsonValue::Null) => None,
         Some(value) => Some(parse_plot_color(value, &child_path(path, "background"))?),
     };
     let border_color = match object.get("border_color") {
-        None | Some(Value::Null) => defaults.border_color,
+        None | Some(JsonValue::Null) => defaults.border_color,
         Some(value) => parse_plot_color(value, &child_path(path, "border_color"))?,
     };
     Ok(LegendSpec {
@@ -3862,7 +3849,7 @@ fn parse_plot_legend(value: &Value, path: &str) -> Result<LegendSpec, McrabError
     })
 }
 
-fn validate_plot_string(value: &str, path: &str) -> Result<(), McrabError> {
+fn validate_plot_string(value: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if value.len() > MAX_PLOT_STRING_BYTES {
         return Err(validation(
             path,
@@ -3872,7 +3859,7 @@ fn validate_plot_string(value: &str, path: &str) -> Result<(), McrabError> {
     Ok(())
 }
 
-fn validate_plot_region(region: &PlotRegion, path: &str) -> Result<(), McrabError> {
+fn validate_plot_region(region: &PlotRegion, path: &JsonPath<'_>) -> Result<(), McrabError> {
     validate_plot_string(&region.plot.title, &child_path(path, "title"))?;
     if let Some(expression) = &region.x_expression {
         validate_plot_string(expression, &child_path(path, "x_expression"))?;
@@ -3978,7 +3965,7 @@ fn validate_plot_region(region: &PlotRegion, path: &str) -> Result<(), McrabErro
         }
         if region.plot.kind == PlotKind::Polar && (trace.x_axis != 0 || trace.y_axis != 0) {
             return Err(validation(
-                &trace_path,
+                trace_path,
                 "polar traces must use primary axes (0, 0)",
             ));
         }
@@ -4161,7 +4148,7 @@ fn validate_plot_region(region: &PlotRegion, path: &str) -> Result<(), McrabErro
     Ok(())
 }
 
-fn validate_plot_axis(axis: &AxisSpec, path: &str) -> Result<(), McrabError> {
+fn validate_plot_axis(axis: &AxisSpec, path: &JsonPath<'_>) -> Result<(), McrabError> {
     for (key, value) in [("min", axis.min), ("max", axis.max)] {
         if let Some(value) = value
             && !value.is_finite()
@@ -4213,7 +4200,7 @@ fn validate_plot_axis(axis: &AxisSpec, path: &str) -> Result<(), McrabError> {
     Ok(())
 }
 
-fn parse_position(value: &Value, path: &str) -> Result<Position, McrabError> {
+fn parse_position(value: &JsonValue, path: &JsonPath<'_>) -> Result<Position, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["x", "y"], path)?;
     let x_path = child_path(path, "x");
@@ -4223,7 +4210,7 @@ fn parse_position(value: &Value, path: &str) -> Result<Position, McrabError> {
     Ok(Position { x, y })
 }
 
-fn parse_size(value: &Value, path: &str) -> Result<Size, McrabError> {
+fn parse_size(value: &JsonValue, path: &JsonPath<'_>) -> Result<Size, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["width", "height"], path)?;
     let width = parse_positive_f32(
@@ -4245,7 +4232,7 @@ const SUPPORTED_HYPERLINK_SCHEMES: &[&str] = &[
     "tel", "telnet", "tftp", "urn",
 ];
 
-fn validate_rich_text_text(text: &str, path: &str) -> Result<(), McrabError> {
+fn validate_rich_text_text(text: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if text.len() > MAX_RICH_TEXT_TEXT_BYTES {
         return Err(validation(
             path,
@@ -4258,7 +4245,7 @@ fn validate_rich_text_text(text: &str, path: &str) -> Result<(), McrabError> {
     Ok(())
 }
 
-fn validate_font_family(family: &str, path: &str) -> Result<(), McrabError> {
+fn validate_font_family(family: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if family.trim().is_empty() {
         return Err(validation(path, "font family must not be empty"));
     }
@@ -4280,7 +4267,7 @@ fn validate_font_family(family: &str, path: &str) -> Result<(), McrabError> {
     Ok(())
 }
 
-fn validate_hex_color(color: &str, path: &str) -> Result<(), McrabError> {
+fn validate_hex_color(color: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     let bytes = color.as_bytes();
     let valid = bytes.first() == Some(&b'#')
         && matches!(bytes.len(), 4 | 7 | 9)
@@ -4295,7 +4282,7 @@ fn validate_hex_color(color: &str, path: &str) -> Result<(), McrabError> {
     }
 }
 
-fn validate_percent_escapes(url: &str, path: &str) -> Result<(), McrabError> {
+fn validate_percent_escapes(url: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     let bytes = url.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -4317,7 +4304,7 @@ fn validate_percent_escapes(url: &str, path: &str) -> Result<(), McrabError> {
     Ok(())
 }
 
-fn validate_hyperlink_url(url: &str, path: &str) -> Result<(), McrabError> {
+fn validate_hyperlink_url(url: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if url.is_empty() {
         return Err(validation(path, "expected a non-empty hyperlink URL"));
     }
@@ -4404,7 +4391,7 @@ fn validate_hyperlink_url(url: &str, path: &str) -> Result<(), McrabError> {
     Ok(())
 }
 
-fn validate_text_run_style(style: &TextRunStyle, path: &str) -> Result<(), McrabError> {
+fn validate_text_run_style(style: &TextRunStyle, path: &JsonPath<'_>) -> Result<(), McrabError> {
     if let Some(family) = &style.font_family {
         validate_font_family(family, &child_path(path, "font_family"))?;
     }
@@ -4420,16 +4407,19 @@ fn validate_text_run_style(style: &TextRunStyle, path: &str) -> Result<(), Mcrab
     Ok(())
 }
 
-fn validate_text_run(run: &TextRun, path: &str) -> Result<(), McrabError> {
+fn validate_text_run(run: &TextRun, path: &JsonPath<'_>) -> Result<(), McrabError> {
     validate_rich_text_text(&run.text, &child_path(path, "text"))?;
     validate_text_run_style(&run.style, &child_path(path, "style"))
 }
 
-fn validate_rich_text_document(document: &RichTextDocument, path: &str) -> Result<(), McrabError> {
+fn validate_rich_text_document(
+    document: &RichTextDocument,
+    path: &JsonPath<'_>,
+) -> Result<(), McrabError> {
     let paragraphs_path = child_path(path, "paragraphs");
     if document.paragraphs.len() > MAX_RICH_TEXT_PARAGRAPHS {
         return Err(validation(
-            &paragraphs_path,
+            paragraphs_path,
             format!(
                 "paragraph count {} exceeds maximum {MAX_RICH_TEXT_PARAGRAPHS}",
                 document.paragraphs.len()
@@ -4452,7 +4442,7 @@ fn validate_rich_text_document(document: &RichTextDocument, path: &str) -> Resul
         let inlines_path = child_path(&paragraph_path, "inlines");
         if paragraph.inlines.len() > MAX_RICH_TEXT_INLINES_PER_PARAGRAPH {
             return Err(validation(
-                &inlines_path,
+                inlines_path,
                 format!(
                     "inline count {} exceeds maximum {MAX_RICH_TEXT_INLINES_PER_PARAGRAPH}",
                     paragraph.inlines.len()
@@ -4471,13 +4461,13 @@ fn validate_rich_text_document(document: &RichTextDocument, path: &str) -> Resul
                     let runs_path = child_path(&inline_path, "runs");
                     if runs.is_empty() {
                         return Err(validation(
-                            &runs_path,
+                            runs_path,
                             "hyperlink must contain at least one run",
                         ));
                     }
                     if runs.len() > MAX_RICH_TEXT_HYPERLINK_RUNS {
                         return Err(validation(
-                            &runs_path,
+                            runs_path,
                             format!(
                                 "hyperlink run count {} exceeds maximum {MAX_RICH_TEXT_HYPERLINK_RUNS}",
                                 runs.len()
@@ -4503,11 +4493,11 @@ fn validate_rich_text_document(document: &RichTextDocument, path: &str) -> Resul
                         ));
                     }
                     embedded_count = embedded_count.checked_add(1).ok_or_else(|| {
-                        validation(&inline_path, "embedded math count overflow".to_string())
+                        validation(inline_path, "embedded math count overflow".to_string())
                     })?;
                     if embedded_count > MAX_RICH_TEXT_EMBEDDED_MATH {
                         return Err(validation(
-                            &inline_path,
+                            inline_path,
                             format!(
                                 "embedded math count exceeds maximum {MAX_RICH_TEXT_EMBEDDED_MATH}"
                             ),
@@ -4525,16 +4515,19 @@ struct RichTextParseState {
     embedded_count: usize,
 }
 
-fn parse_rich_text_document(value: &Value, path: &str) -> Result<RichTextDocument, McrabError> {
+fn parse_rich_text_document(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<RichTextDocument, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["paragraphs"], path)?;
     let paragraphs_path = child_path(path, "paragraphs");
     let paragraphs_array = require_field(object, "paragraphs", path)?
         .as_array()
-        .ok_or_else(|| validation(&paragraphs_path, "expected an array of paragraphs"))?;
+        .ok_or_else(|| validation(paragraphs_path, "expected an array of paragraphs"))?;
     if paragraphs_array.len() > MAX_RICH_TEXT_PARAGRAPHS {
         return Err(validation(
-            &paragraphs_path,
+            paragraphs_path,
             format!(
                 "paragraph count {} exceeds maximum {MAX_RICH_TEXT_PARAGRAPHS}",
                 paragraphs_array.len()
@@ -4557,8 +4550,8 @@ fn parse_rich_text_document(value: &Value, path: &str) -> Result<RichTextDocumen
 }
 
 fn parse_paragraph(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
     state: &mut RichTextParseState,
 ) -> Result<Paragraph, McrabError> {
     let object = expect_object(value, path)?;
@@ -4570,10 +4563,10 @@ fn parse_paragraph(
     let inlines_path = child_path(path, "inlines");
     let inlines_array = require_field(object, "inlines", path)?
         .as_array()
-        .ok_or_else(|| validation(&inlines_path, "expected an array of inline nodes"))?;
+        .ok_or_else(|| validation(inlines_path, "expected an array of inline nodes"))?;
     if inlines_array.len() > MAX_RICH_TEXT_INLINES_PER_PARAGRAPH {
         return Err(validation(
-            &inlines_path,
+            inlines_path,
             format!(
                 "inline count {} exceeds maximum {MAX_RICH_TEXT_INLINES_PER_PARAGRAPH}",
                 inlines_array.len()
@@ -4591,7 +4584,10 @@ fn parse_paragraph(
     Ok(Paragraph { style, inlines })
 }
 
-fn parse_paragraph_style(value: &Value, path: &str) -> Result<ParagraphStyle, McrabError> {
+fn parse_paragraph_style(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<ParagraphStyle, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -4600,7 +4596,7 @@ fn parse_paragraph_style(value: &Value, path: &str) -> Result<ParagraphStyle, Mc
     )?;
     let alignment = match object.get("alignment") {
         None => TextAlignment::Left,
-        Some(Value::String(token)) => TextAlignment::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => TextAlignment::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "alignment"),
                 format!("unknown paragraph alignment {token:?}"),
@@ -4615,7 +4611,7 @@ fn parse_paragraph_style(value: &Value, path: &str) -> Result<ParagraphStyle, Mc
     };
     let list_kind = match object.get("list_kind") {
         None => ListKind::None,
-        Some(Value::String(token)) => ListKind::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => ListKind::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "list_kind"),
                 format!("unknown list kind {token:?}"),
@@ -4647,7 +4643,7 @@ fn parse_paragraph_style(value: &Value, path: &str) -> Result<ParagraphStyle, Mc
     };
     let style_name = match object.get("style_name") {
         None => NamedTextStyle::Normal,
-        Some(Value::String(token)) => NamedTextStyle::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => NamedTextStyle::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "style_name"),
                 format!("unknown named text style {token:?}"),
@@ -4669,15 +4665,15 @@ fn parse_paragraph_style(value: &Value, path: &str) -> Result<ParagraphStyle, Mc
 }
 
 fn parse_inline(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
     state: &mut RichTextParseState,
 ) -> Result<InlineNode, McrabError> {
     let object = expect_object(value, path)?;
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+        .ok_or_else(|| validation(kind_path, "expected a string"))?;
     match kind {
         "run" => {
             check_unknown_fields(object, &["kind", "text", "style"], path)?;
@@ -4696,16 +4692,16 @@ fn parse_inline(
             let runs_path = child_path(path, "runs");
             let runs_array = require_field(object, "runs", path)?
                 .as_array()
-                .ok_or_else(|| validation(&runs_path, "expected an array of hyperlink runs"))?;
+                .ok_or_else(|| validation(runs_path, "expected an array of hyperlink runs"))?;
             if runs_array.is_empty() {
                 return Err(validation(
-                    &runs_path,
+                    runs_path,
                     "hyperlink must contain at least one run",
                 ));
             }
             if runs_array.len() > MAX_RICH_TEXT_HYPERLINK_RUNS {
                 return Err(validation(
-                    &runs_path,
+                    runs_path,
                     format!(
                         "hyperlink run count {} exceeds maximum {MAX_RICH_TEXT_HYPERLINK_RUNS}",
                         runs_array.len()
@@ -4737,10 +4733,10 @@ fn parse_inline(
             state.embedded_count = state
                 .embedded_count
                 .checked_add(1)
-                .ok_or_else(|| validation(&id_path, "embedded math count overflow".to_string()))?;
+                .ok_or_else(|| validation(id_path, "embedded math count overflow".to_string()))?;
             if state.embedded_count > MAX_RICH_TEXT_EMBEDDED_MATH {
                 return Err(validation(
-                    &id_path,
+                    id_path,
                     format!("embedded math count exceeds maximum {MAX_RICH_TEXT_EMBEDDED_MATH}"),
                 ));
             }
@@ -4757,7 +4753,7 @@ fn parse_inline(
     }
 }
 
-fn parse_text_run(value: &Value, path: &str) -> Result<TextRun, McrabError> {
+fn parse_text_run(value: &JsonValue, path: &JsonPath<'_>) -> Result<TextRun, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["text", "style"], path)?;
     let text = require_string(object, "text", path)?.to_string();
@@ -4769,7 +4765,10 @@ fn parse_text_run(value: &Value, path: &str) -> Result<TextRun, McrabError> {
     Ok(TextRun { text, style })
 }
 
-fn parse_text_run_style(value: &Value, path: &str) -> Result<TextRunStyle, McrabError> {
+fn parse_text_run_style(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<TextRunStyle, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -4788,9 +4787,9 @@ fn parse_text_run_style(value: &Value, path: &str) -> Result<TextRunStyle, Mcrab
     )?;
     let font_family = match object.get("font_family") {
         None => None,
-        Some(Value::String(family)) => {
+        Some(JsonValue::String(family)) => {
             validate_font_family(family, &child_path(path, "font_family"))?;
-            Some(family.clone())
+            Some(family.to_string())
         }
         Some(_) => {
             return Err(validation(
@@ -4818,7 +4817,7 @@ fn parse_text_run_style(value: &Value, path: &str) -> Result<TextRunStyle, Mcrab
     let strikethrough = optional_bool(object, "strikethrough", path)?.unwrap_or(false);
     let script = match object.get("script") {
         None => TextScript::Normal,
-        Some(Value::String(token)) => TextScript::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => TextScript::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "script"),
                 format!("unknown text script {token:?}"),
@@ -4828,17 +4827,17 @@ fn parse_text_run_style(value: &Value, path: &str) -> Result<TextRunStyle, Mcrab
     };
     let color = match object.get("color") {
         None => None,
-        Some(Value::String(value)) => {
+        Some(JsonValue::String(value)) => {
             validate_hex_color(value, &child_path(path, "color"))?;
-            Some(value.clone())
+            Some(value.to_string())
         }
         Some(_) => return Err(validation(child_path(path, "color"), "expected a string")),
     };
     let highlight = match object.get("highlight") {
         None => None,
-        Some(Value::String(value)) => {
+        Some(JsonValue::String(value)) => {
             validate_hex_color(value, &child_path(path, "highlight"))?;
-            Some(value.clone())
+            Some(value.to_string())
         }
         Some(_) => {
             return Err(validation(
@@ -4860,12 +4859,12 @@ fn parse_text_run_style(value: &Value, path: &str) -> Result<TextRunStyle, Mcrab
     })
 }
 
-fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
+fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, McrabError> {
     let object = expect_object(value, path)?;
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+        .ok_or_else(|| validation(kind_path, "expected a string"))?;
     match kind {
         "define" => {
             check_unknown_fields(object, &["kind", "name", "expr"], path)?;
@@ -4903,13 +4902,13 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
             let params_value = require_field(object, "params", path)?;
             let params_array = params_value
                 .as_array()
-                .ok_or_else(|| validation(&params_path, "expected an array of parameter names"))?;
+                .ok_or_else(|| validation(params_path, "expected an array of parameter names"))?;
             let mut params = Vec::with_capacity(params_array.len());
             for (index, param) in params_array.iter().enumerate() {
                 let param_path = index_path(&params_path, index);
                 let param_name = param
                     .as_str()
-                    .ok_or_else(|| validation(&param_path, "expected a parameter name string"))?;
+                    .ok_or_else(|| validation(param_path, "expected a parameter name string"))?;
                 validate_identifier(param_name, &param_path)?;
                 if params
                     .iter()
@@ -4957,7 +4956,7 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
             let keywords_value = require_field(object, "keywords", path)?;
             let keywords_array = keywords_value.as_array().ok_or_else(|| {
                 validation(
-                    &keywords_path,
+                    keywords_path,
                     "expected an array of symbolic keyword objects",
                 )
             })?;
@@ -4986,8 +4985,8 @@ fn parse_statement(value: &Value, path: &str) -> Result<Statement, McrabError> {
 }
 
 fn parse_symbolic_keyword(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<SymbolicKeyword, McrabError> {
     if depth > MAX_AST_DEPTH {
@@ -5007,7 +5006,7 @@ fn parse_symbolic_keyword(
     })
 }
 
-fn validate_assignment_target(target: &Expr, path: &str) -> Result<(), McrabError> {
+fn validate_assignment_target(target: &Expr, path: &JsonPath<'_>) -> Result<(), McrabError> {
     match target {
         Expr::Ident(_) | Expr::Index { .. } => Ok(()),
         _ => Err(validation(
@@ -5019,10 +5018,10 @@ fn validate_assignment_target(target: &Expr, path: &str) -> Result<(), McrabErro
 
 #[inline(never)]
 fn parse_program_steps_field(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     required: bool,
-    path: &str,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Vec<ProgramStep>, McrabError> {
     let steps_path = child_path(path, key);
@@ -5036,7 +5035,7 @@ fn parse_program_steps_field(
     };
     let array = value
         .as_array()
-        .ok_or_else(|| validation(&steps_path, "expected an array of program steps"))?;
+        .ok_or_else(|| validation(steps_path, "expected an array of program steps"))?;
     let mut steps = Vec::with_capacity(array.len());
     for (index, item) in array.iter().enumerate() {
         steps.push(parse_program_step(
@@ -5050,8 +5049,8 @@ fn parse_program_steps_field(
 
 #[inline(never)]
 fn parse_conditional_branch_kind(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
 ) -> Result<ConditionalBranchKind, McrabError> {
     let kind_path = child_path(path, "kind");
     match require_string(object, "kind", path)? {
@@ -5066,8 +5065,8 @@ fn parse_conditional_branch_kind(
 
 #[inline(never)]
 fn parse_conditional_branch(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ConditionalBranch, McrabError> {
     if depth > MAX_AST_DEPTH {
@@ -5094,8 +5093,8 @@ fn parse_conditional_branch(
 
 #[inline(never)]
 fn parse_local_assign_step(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
     check_unknown_fields(object, &["kind", "target", "expr"], path)?;
@@ -5116,8 +5115,8 @@ fn parse_local_assign_step(
 
 #[inline(never)]
 fn parse_if_step(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
     check_unknown_fields(
@@ -5135,7 +5134,7 @@ fn parse_if_step(
     let branches_value = require_field(object, "branches", path)?;
     let branches_array = branches_value
         .as_array()
-        .ok_or_else(|| validation(&branches_path, "expected an array of conditional branches"))?;
+        .ok_or_else(|| validation(branches_path, "expected an array of conditional branches"))?;
     let mut branches = Vec::with_capacity(branches_array.len());
     for (index, item) in branches_array.iter().enumerate() {
         branches.push(parse_conditional_branch(
@@ -5164,8 +5163,8 @@ fn parse_if_step(
 
 #[inline(never)]
 fn parse_for_step(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
     check_unknown_fields(object, &["kind", "var", "iterable", "body"], path)?;
@@ -5186,8 +5185,8 @@ fn parse_for_step(
 
 #[inline(never)]
 fn parse_while_step(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
     check_unknown_fields(object, &["kind", "condition", "body"], path)?;
@@ -5202,8 +5201,8 @@ fn parse_while_step(
 
 #[inline(never)]
 fn parse_try_step(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
     check_unknown_fields(object, &["kind", "body", "on_error"], path)?;
@@ -5214,8 +5213,8 @@ fn parse_try_step(
 
 #[inline(never)]
 fn parse_return_step(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
     check_unknown_fields(object, &["kind", "expr"], path)?;
@@ -5229,8 +5228,8 @@ fn parse_return_step(
 
 #[inline(never)]
 fn parse_expr_step(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
     check_unknown_fields(object, &["kind", "expr"], path)?;
@@ -5243,7 +5242,11 @@ fn parse_expr_step(
 }
 
 #[inline(never)]
-fn parse_program_step(value: &Value, path: &str, depth: usize) -> Result<ProgramStep, McrabError> {
+fn parse_program_step(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+    depth: usize,
+) -> Result<ProgramStep, McrabError> {
     if depth > MAX_AST_DEPTH {
         return Err(validation(
             path,
@@ -5254,7 +5257,7 @@ fn parse_program_step(value: &Value, path: &str, depth: usize) -> Result<Program
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+        .ok_or_else(|| validation(kind_path, "expected a string"))?;
     match kind {
         "local_assign" => parse_local_assign_step(object, path, depth),
         "if" => parse_if_step(object, path, depth),
@@ -5280,8 +5283,8 @@ fn parse_program_step(value: &Value, path: &str, depth: usize) -> Result<Program
 
 #[inline(never)]
 fn parse_iteration_bounds_bounds(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<IterationBounds, McrabError> {
     check_unknown_fields(object, &["kind", "lower", "upper"], path)?;
@@ -5303,8 +5306,8 @@ fn parse_iteration_bounds_bounds(
 
 #[inline(never)]
 fn parse_iteration_bounds_range(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<IterationBounds, McrabError> {
     check_unknown_fields(object, &["kind", "expr"], path)?;
@@ -5318,8 +5321,8 @@ fn parse_iteration_bounds_range(
 
 #[inline(never)]
 fn parse_iteration_bounds(
-    value: &Value,
-    path: &str,
+    value: &JsonValue,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<IterationBounds, McrabError> {
     if depth > MAX_AST_DEPTH {
@@ -5332,7 +5335,7 @@ fn parse_iteration_bounds(
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+        .ok_or_else(|| validation(kind_path, "expected a string"))?;
     match kind {
         "bounds" => parse_iteration_bounds_bounds(object, path, depth),
         "range" => parse_iteration_bounds_range(object, path, depth),
@@ -5345,16 +5348,16 @@ fn parse_iteration_bounds(
 
 #[inline(never)]
 fn parse_expr_list(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
-    path: &str,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Vec<Expr>, McrabError> {
     let list_path = child_path(path, key);
     let value = require_field(object, key, path)?;
     let array = value
         .as_array()
-        .ok_or_else(|| validation(&list_path, "expected an array of expressions"))?;
+        .ok_or_else(|| validation(list_path, "expected an array of expressions"))?;
     let mut items = Vec::with_capacity(array.len());
     for (index, item) in array.iter().enumerate() {
         items.push(parse_expr(item, &index_path(&list_path, index), depth + 1)?);
@@ -5363,21 +5366,21 @@ fn parse_expr_list(
 }
 
 #[inline(never)]
-fn parse_number_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
+fn parse_number_expr(object: &JsonObject, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value"], path)?;
     let number_path = child_path(path, "value");
     let value = require_field(object, "value", path)?;
     let number = value
         .as_f64()
-        .ok_or_else(|| validation(&number_path, "expected a JSON number"))?;
+        .ok_or_else(|| validation(number_path, "expected a JSON number"))?;
     if !number.is_finite() {
-        return Err(validation(&number_path, "expected a finite number"));
+        return Err(validation(number_path, "expected a finite number"));
     }
     Ok(Expr::Number(number))
 }
 
 #[inline(never)]
-fn parse_ident_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
+fn parse_ident_expr(object: &JsonObject, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "name"], path)?;
     let name = require_string(object, "name", path)?;
     validate_identifier(name, &child_path(path, "name"))?;
@@ -5386,8 +5389,8 @@ fn parse_ident_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, Mcr
 
 #[inline(never)]
 fn parse_neg_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "expr"], path)?;
@@ -5401,8 +5404,8 @@ fn parse_neg_expr(
 
 #[inline(never)]
 fn parse_binary_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "op", "lhs", "rhs"], path)?;
@@ -5438,7 +5441,7 @@ fn parse_binary_expr(
 }
 
 #[inline(never)]
-fn parse_bool_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
+fn parse_bool_expr(object: &JsonObject, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value"], path)?;
     let value_path = child_path(path, "value");
     let value = require_field(object, "value", path)?
@@ -5448,19 +5451,22 @@ fn parse_bool_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, Mcra
 }
 
 #[inline(never)]
-fn parse_string_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
+fn parse_string_expr(object: &JsonObject, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value"], path)?;
     let value = require_string(object, "value", path)?;
     Ok(Expr::String(value.to_string()))
 }
 
 #[inline(never)]
-fn parse_affine_quantity_expr(object: &Map<String, Value>, path: &str) -> Result<Expr, McrabError> {
+fn parse_affine_quantity_expr(
+    object: &JsonObject,
+    path: &JsonPath<'_>,
+) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value", "unit"], path)?;
     let value_path = child_path(path, "value");
     let value = require_field(object, "value", path)?
         .as_f64()
-        .ok_or_else(|| validation(&value_path, "expected a JSON number"))?;
+        .ok_or_else(|| validation(value_path, "expected a JSON number"))?;
     if !value.is_finite() {
         return Err(validation(value_path, "expected a finite number"));
     }
@@ -5479,8 +5485,8 @@ fn parse_affine_quantity_expr(object: &Map<String, Value>, path: &str) -> Result
 
 #[inline(never)]
 fn parse_not_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "expr"], path)?;
@@ -5494,8 +5500,8 @@ fn parse_not_expr(
 
 #[inline(never)]
 fn parse_compare_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "op", "lhs", "rhs"], path)?;
@@ -5533,8 +5539,8 @@ fn parse_compare_expr(
 
 #[inline(never)]
 fn parse_logical_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "op", "lhs", "rhs"], path)?;
@@ -5568,8 +5574,8 @@ fn parse_logical_expr(
 
 #[inline(never)]
 fn parse_vector_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "items"], path)?;
@@ -5579,17 +5585,17 @@ fn parse_vector_expr(
 
 #[inline(never)]
 fn parse_matrix_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "rows", "cols", "data"], path)?;
     let rows_path = child_path(path, "rows");
     let rows = usize::try_from(require_u64(object, "rows", path)?)
-        .map_err(|_| validation(&rows_path, "row count does not fit in usize"))?;
+        .map_err(|_| validation(rows_path, "row count does not fit in usize"))?;
     let cols_path = child_path(path, "cols");
     let cols = usize::try_from(require_u64(object, "cols", path)?)
-        .map_err(|_| validation(&cols_path, "column count does not fit in usize"))?;
+        .map_err(|_| validation(cols_path, "column count does not fit in usize"))?;
     if rows == 0 || cols == 0 {
         return Err(validation(
             if rows == 0 { rows_path } else { cols_path },
@@ -5616,8 +5622,8 @@ fn parse_matrix_expr(
 
 #[inline(never)]
 fn parse_range_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "start", "next", "end"], path)?;
@@ -5648,8 +5654,8 @@ fn parse_range_expr(
 
 #[inline(never)]
 fn parse_index_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "target", "indices"], path)?;
@@ -5673,8 +5679,8 @@ fn parse_index_expr(
 
 #[inline(never)]
 fn parse_call_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "name", "args"], path)?;
@@ -5684,7 +5690,7 @@ fn parse_call_expr(
     let args_value = require_field(object, "args", path)?;
     let args_array = args_value
         .as_array()
-        .ok_or_else(|| validation(&args_path, "expected an array of expressions"))?;
+        .ok_or_else(|| validation(args_path, "expected an array of expressions"))?;
     let mut args = Vec::with_capacity(args_array.len());
     for (index, arg) in args_array.iter().enumerate() {
         args.push(parse_expr(arg, &index_path(&args_path, index), depth + 1)?);
@@ -5696,7 +5702,7 @@ fn parse_call_expr(
 }
 
 #[inline(never)]
-fn parse_expr(value: &Value, path: &str, depth: usize) -> Result<Expr, McrabError> {
+fn parse_expr(value: &JsonValue, path: &JsonPath<'_>, depth: usize) -> Result<Expr, McrabError> {
     if depth > MAX_AST_DEPTH {
         return Err(validation(
             path,
@@ -5707,7 +5713,7 @@ fn parse_expr(value: &Value, path: &str, depth: usize) -> Result<Expr, McrabErro
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
-        .ok_or_else(|| validation(&kind_path, "expected a string"))?;
+        .ok_or_else(|| validation(kind_path, "expected a string"))?;
     match kind {
         "number" => parse_number_expr(object, path),
         "ident" => parse_ident_expr(object, path),
@@ -5736,8 +5742,8 @@ fn parse_expr(value: &Value, path: &str, depth: usize) -> Result<Expr, McrabErro
 #[inline(never)]
 fn parse_derivative_expr(
     is_partial: bool,
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "var", "order", "body"], path)?;
@@ -5773,8 +5779,8 @@ fn parse_derivative_expr(
 
 #[inline(never)]
 fn parse_integral_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(
@@ -5801,7 +5807,7 @@ fn parse_integral_expr(
     )?);
     let algorithm = match object.get("algorithm") {
         None => IntegralAlgorithm::Auto,
-        Some(Value::String(token)) => match token.as_str() {
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "auto" => IntegralAlgorithm::Auto,
             "adaptive" => IntegralAlgorithm::Adaptive,
             "romberg" => IntegralAlgorithm::Romberg,
@@ -5832,8 +5838,8 @@ fn parse_integral_expr(
 #[inline(never)]
 fn parse_summation_expr(
     is_product: bool,
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "var", "bounds", "body"], path)?;
@@ -5866,8 +5872,8 @@ fn parse_summation_expr(
 
 #[inline(never)]
 fn parse_gradient_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "vars", "body"], path)?;
@@ -5875,19 +5881,19 @@ fn parse_gradient_expr(
     let vars_value = require_field(object, "vars", path)?;
     let vars_array = vars_value
         .as_array()
-        .ok_or_else(|| validation(&vars_path, "expected an array of variable names"))?;
+        .ok_or_else(|| validation(vars_path, "expected an array of variable names"))?;
     let mut vars = Vec::with_capacity(vars_array.len());
     for (index, item) in vars_array.iter().enumerate() {
         let var_path = index_path(&vars_path, index);
         let var = item
             .as_str()
-            .ok_or_else(|| validation(&var_path, "expected a variable name string"))?;
+            .ok_or_else(|| validation(var_path, "expected a variable name string"))?;
         validate_identifier(var, &var_path)?;
         vars.push(var.to_string());
     }
     if vars.is_empty() {
         return Err(validation(
-            &vars_path,
+            vars_path,
             "gradient requires at least one variable",
         ));
     }
@@ -5901,8 +5907,8 @@ fn parse_gradient_expr(
 
 #[inline(never)]
 fn parse_limit_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(
@@ -5919,7 +5925,7 @@ fn parse_limit_expr(
     )?);
     let direction = match object.get("direction") {
         None => LimitDirection::TwoSided,
-        Some(Value::String(token)) => match token.as_str() {
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "two_sided" => LimitDirection::TwoSided,
             "left" => LimitDirection::Left,
             "right" => LimitDirection::Right,
@@ -5952,8 +5958,8 @@ fn parse_limit_expr(
 
 #[inline(never)]
 fn parse_program_expr(
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "steps"], path)?;
@@ -5964,8 +5970,8 @@ fn parse_program_expr(
 #[inline(never)]
 fn parse_extended_expr(
     kind: &str,
-    object: &Map<String, Value>,
-    path: &str,
+    object: &JsonObject,
+    path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
     match kind {
@@ -5993,7 +5999,7 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
         return Err(validation("pages", "must contain at least one page"));
     }
     for (index, page) in worksheet.pages.iter().enumerate() {
-        let path = index_path("pages", index);
+        let path = index_path(&JsonPath::Root("pages"), index);
         validate_positive_f32(
             page.width,
             &child_path(&path, "width"),
@@ -6016,12 +6022,12 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
     }
     validate_parsed_settings(
         &worksheet.calculation,
-        "settings.calculation",
+        &JsonPath::Root("settings.calculation"),
         CalculationSettings::validate,
     )?;
     validate_parsed_settings(
         &worksheet.result_format,
-        "settings.result_format",
+        &JsonPath::Root("settings.result_format"),
         ResultFormat::validate,
     )?;
     if worksheet.regions.len() > MAX_REGIONS {
@@ -6037,7 +6043,7 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
     let mut seen = BTreeSet::new();
     let mut total = 0usize;
     for (index, region) in worksheet.regions.iter().enumerate() {
-        let path = index_path("regions", index);
+        let path = index_path(&JsonPath::Root("regions"), index);
         let page = worksheet.region_pages.get(&region.id).copied().unwrap_or(0);
         if page >= worksheet.pages.len() {
             return Err(validation(
@@ -6068,7 +6074,7 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
 
 fn validate_region_model(
     region: &Region,
-    path: &str,
+    path: &JsonPath<'_>,
     seen: &mut BTreeSet<u64>,
     total: &mut usize,
     depth: usize,
@@ -6182,7 +6188,11 @@ fn validate_region_model(
     Ok(())
 }
 
-fn validate_positive_f32(value: f32, path: &str, max: Option<f32>) -> Result<(), McrabError> {
+fn validate_positive_f32(
+    value: f32,
+    path: &JsonPath<'_>,
+    max: Option<f32>,
+) -> Result<(), McrabError> {
     if !value.is_finite() || value <= 0.0 {
         return Err(validation(path, "expected a finite positive number"));
     }
@@ -6205,15 +6215,19 @@ fn validate_metadata(metadata: &Metadata) -> Result<(), McrabError> {
         ));
     }
     if !metadata.is_empty() {
-        check_json_depth(2, "metadata")?;
+        check_json_depth(2, &JsonPath::Root("metadata"))?;
         for (key, value) in metadata {
-            validate_metadata_value(value, 3, &child_path("metadata", key))?;
+            validate_metadata_value(value, 3, &child_path(&JsonPath::Root("metadata"), key))?;
         }
     }
     Ok(())
 }
 
-fn validate_metadata_value(value: &Value, depth: usize, path: &str) -> Result<(), McrabError> {
+fn validate_metadata_value(
+    value: &Value,
+    depth: usize,
+    path: &JsonPath<'_>,
+) -> Result<(), McrabError> {
     match value {
         Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
         Value::Number(number) => {
@@ -6252,14 +6266,14 @@ impl CanonicalWriter {
         }
     }
 
-    fn push_json_string(&mut self, value: &str, path: &str) -> Result<(), McrabError> {
+    fn push_json_string(&mut self, value: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
         let encoded = serde_json::to_string(value)
             .map_err(|error| validation(path, format!("cannot encode string: {error}")))?;
         self.out.push_str(&encoded);
         Ok(())
     }
 
-    fn push_f32(&mut self, value: f32, path: &str) -> Result<(), McrabError> {
+    fn push_f32(&mut self, value: f32, path: &JsonPath<'_>) -> Result<(), McrabError> {
         if !value.is_finite() {
             return Err(validation(path, "expected a finite number"));
         }
@@ -6270,7 +6284,7 @@ impl CanonicalWriter {
         Ok(())
     }
 
-    fn push_f64(&mut self, value: f64, path: &str) -> Result<(), McrabError> {
+    fn push_f64(&mut self, value: f64, path: &JsonPath<'_>) -> Result<(), McrabError> {
         if !value.is_finite() {
             return Err(validation(path, "expected a finite number"));
         }
@@ -6285,7 +6299,7 @@ impl CanonicalWriter {
         self.out.push_str("{\n");
         self.push_indent(1);
         self.out.push_str("\"format\": ");
-        self.push_json_string(FORMAT_NAME, "format")?;
+        self.push_json_string(FORMAT_NAME, &JsonPath::Root("format"))?;
         self.out.push_str(",\n");
         self.push_indent(1);
         self.out.push_str("\"version\": ");
@@ -6293,7 +6307,7 @@ impl CanonicalWriter {
         self.out.push_str(",\n");
         self.push_indent(1);
         self.out.push_str("\"title\": ");
-        self.push_json_string(&worksheet.title, "title")?;
+        self.push_json_string(&worksheet.title, &JsonPath::Root("title"))?;
         self.out.push_str(",\n");
         self.push_indent(1);
         self.out.push_str("\"pages\": [");
@@ -6309,14 +6323,14 @@ impl CanonicalWriter {
                 self.out.push_str("\"width\": ");
                 self.push_f32(
                     page.width,
-                    &child_path(&index_path("pages", index), "width"),
+                    &child_path(&index_path(&JsonPath::Root("pages"), index), "width"),
                 )?;
                 self.out.push_str(",\n");
                 self.push_indent(3);
                 self.out.push_str("\"height\": ");
                 self.push_f32(
                     page.height,
-                    &child_path(&index_path("pages", index), "height"),
+                    &child_path(&index_path(&JsonPath::Root("pages"), index), "height"),
                 )?;
                 self.out.push('\n');
                 self.push_indent(2);
@@ -6345,7 +6359,7 @@ impl CanonicalWriter {
                     size,
                     2,
                     3,
-                    &index_path("regions", index),
+                    &index_path(&JsonPath::Root("regions"), index),
                 )?;
             }
             self.out.push('\n');
@@ -6362,7 +6376,7 @@ impl CanonicalWriter {
             UnitSystem::Us => "us",
             UnitSystem::Cgs => "cgs",
         };
-        self.push_json_string(unit_system, "settings.unit_system")?;
+        self.push_json_string(unit_system, &JsonPath::Root("settings.unit_system"))?;
         self.out.push_str(",\n");
         self.push_indent(2);
         self.out.push_str("\"show_units\": ");
@@ -6379,13 +6393,23 @@ impl CanonicalWriter {
             self.out.push_str(",\n");
             self.push_indent(2);
             self.out.push_str("\"calculation\": ");
-            self.write_calculation_settings(&worksheet.calculation, 2, 3, "settings.calculation")?;
+            self.write_calculation_settings(
+                &worksheet.calculation,
+                2,
+                3,
+                &JsonPath::Root("settings.calculation"),
+            )?;
         }
         if worksheet.result_format != ResultFormat::default() {
             self.out.push_str(",\n");
             self.push_indent(2);
             self.out.push_str("\"result_format\": ");
-            self.write_result_format(&worksheet.result_format, 2, 3, "settings.result_format")?;
+            self.write_result_format(
+                &worksheet.result_format,
+                2,
+                3,
+                &JsonPath::Root("settings.result_format"),
+            )?;
         }
         if worksheet.page_presentation != PagePresentation::default() {
             self.out.push_str(",\n");
@@ -6395,11 +6419,11 @@ impl CanonicalWriter {
                 worksheet.page_presentation,
                 2,
                 3,
-                "settings.page_presentation",
+                &JsonPath::Root("settings.page_presentation"),
             )?;
         }
         if let Some(margins) = &worksheet.page_margins {
-            validate_page_margins(margins, "settings.page_margins")?;
+            validate_page_margins(margins, &JsonPath::Root("settings.page_margins"))?;
             self.out.push_str(",\n");
             self.push_indent(2);
             self.out.push_str("\"page_margins\": {");
@@ -6417,9 +6441,9 @@ impl CanonicalWriter {
                 }
                 self.out.push('\n');
                 self.push_indent(3);
-                self.push_json_string(key, "settings.page_margins")?;
+                self.push_json_string(key, &JsonPath::Root("settings.page_margins"))?;
                 self.out.push_str(": ");
-                self.push_f32(value, "settings.page_margins")?;
+                self.push_f32(value, &JsonPath::Root("settings.page_margins"))?;
             }
             self.out.push('\n');
             self.push_indent(2);
@@ -6433,7 +6457,12 @@ impl CanonicalWriter {
             self.out.push_str(",\n");
             self.push_indent(1);
             self.out.push_str("\"header_footer\": ");
-            self.write_header_footer(&worksheet.header_footer, 1, 2, "header_footer")?;
+            self.write_header_footer(
+                &worksheet.header_footer,
+                1,
+                2,
+                &JsonPath::Root("header_footer"),
+            )?;
         }
 
         if !worksheet.metadata.is_empty() {
@@ -6441,7 +6470,7 @@ impl CanonicalWriter {
             self.push_indent(1);
             self.out.push_str("\"metadata\": ");
             let metadata = Value::Object(worksheet.metadata.clone());
-            self.write_metadata_value(&metadata, 1, 2, "metadata")?;
+            self.write_metadata_value(&metadata, 1, 2, &JsonPath::Root("metadata"))?;
         }
         self.out.push_str("\n}");
         Ok(())
@@ -6452,7 +6481,7 @@ impl CanonicalWriter {
         presentation: PagePresentation,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -6489,7 +6518,7 @@ impl CanonicalWriter {
         set: &HeaderFooterSet,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -6549,7 +6578,7 @@ impl CanonicalWriter {
         item: &HeaderFooterItem,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -6603,7 +6632,7 @@ impl CanonicalWriter {
         size: Option<Size>,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(indent);
         self.write_region_object(region, page, size, indent, json_depth, path)
@@ -6616,7 +6645,7 @@ impl CanonicalWriter {
         size: Option<Size>,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         self.out.push_str("{\n");
@@ -6934,7 +6963,7 @@ impl CanonicalWriter {
         document: &RichTextDocument,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -6969,7 +6998,7 @@ impl CanonicalWriter {
         paragraph: &Paragraph,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -7016,7 +7045,7 @@ impl CanonicalWriter {
         style: &ParagraphStyle,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -7054,7 +7083,7 @@ impl CanonicalWriter {
         inline: &InlineNode,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -7134,7 +7163,7 @@ impl CanonicalWriter {
         run: &TextRun,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -7164,7 +7193,7 @@ impl CanonicalWriter {
         style: &TextRunStyle,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -7224,7 +7253,7 @@ impl CanonicalWriter {
         indent: usize,
         key: &str,
         value: &str,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.push_json_string(key, path)?;
@@ -7239,7 +7268,7 @@ impl CanonicalWriter {
         indent: usize,
         key: &str,
         value: Option<&str>,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.push_json_string(key, path)?;
@@ -7257,7 +7286,7 @@ impl CanonicalWriter {
         indent: usize,
         key: &str,
         value: f64,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.push_json_string(key, path)?;
@@ -7271,7 +7300,7 @@ impl CanonicalWriter {
         indent: usize,
         key: &str,
         value: Option<f64>,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.push_json_string(key, path)?;
@@ -7289,7 +7318,7 @@ impl CanonicalWriter {
         indent: usize,
         key: &str,
         value: bool,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.push_json_string(key, path)?;
@@ -7305,7 +7334,7 @@ impl CanonicalWriter {
         indent: usize,
         key: &str,
         value: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.push_json_string(key, path)?;
@@ -7322,7 +7351,7 @@ impl CanonicalWriter {
         indent: usize,
         key: &str,
         color: Color,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.push_json_string(key, path)?;
@@ -7348,7 +7377,7 @@ impl CanonicalWriter {
         control: &ControlRegion,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -7481,7 +7510,7 @@ impl CanonicalWriter {
         value: f64,
         unit: Option<&str>,
         indent: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         let field_indent = indent + 1;
         let mut first = true;
@@ -7508,7 +7537,7 @@ impl CanonicalWriter {
         region: &PlotRegion,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let mut first = true;
@@ -7749,7 +7778,7 @@ impl CanonicalWriter {
         first: &mut bool,
         indent: usize,
         contour: &ContourSpec,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.out.push_str("\"contour\": {\n");
@@ -7847,7 +7876,7 @@ impl CanonicalWriter {
         first: &mut bool,
         indent: usize,
         plot3d: &Plot3DSpec,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.out.push_str("\"plot3d\": {\n");
@@ -7945,7 +7974,7 @@ impl CanonicalWriter {
         indent: usize,
         key: &str,
         axes: &[AxisSpec],
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.push_json_string(key, path)?;
@@ -7970,7 +7999,7 @@ impl CanonicalWriter {
         &mut self,
         axis: &AxisSpec,
         indent: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.out.push_str("{\n");
         let field_indent = indent + 1;
@@ -8042,7 +8071,7 @@ impl CanonicalWriter {
         first: &mut bool,
         indent: usize,
         traces: &[TraceSpec],
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.out.push_str("\"traces\": [");
@@ -8066,7 +8095,7 @@ impl CanonicalWriter {
         &mut self,
         trace: &TraceSpec,
         indent: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.out.push_str("{\n");
         let field_indent = indent + 1;
@@ -8230,7 +8259,7 @@ impl CanonicalWriter {
         first: &mut bool,
         indent: usize,
         markers: &[MarkerSpec],
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.separate_field(first, indent);
         self.out.push_str("\"markers\": [");
@@ -8254,7 +8283,7 @@ impl CanonicalWriter {
         &mut self,
         marker: &MarkerSpec,
         indent: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.out.push_str("{\n");
         let field_indent = indent + 1;
@@ -8334,7 +8363,7 @@ impl CanonicalWriter {
         source: &ImageSource,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -8371,7 +8400,7 @@ impl CanonicalWriter {
         image: &ImageContent,
         field_indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         let mut first = true;
         self.separate_field(&mut first, field_indent);
@@ -8399,7 +8428,7 @@ impl CanonicalWriter {
         statement: &Statement,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -8570,7 +8599,7 @@ impl CanonicalWriter {
         keyword: &SymbolicKeyword,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         validate_identifier(&keyword.name, &child_path(path, "name"))?;
@@ -8602,7 +8631,7 @@ impl CanonicalWriter {
         indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         if ast_depth > MAX_AST_DEPTH {
             return Err(validation(
@@ -8641,7 +8670,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"bounds\",\n");
@@ -8675,7 +8704,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"range\",\n");
@@ -8699,7 +8728,7 @@ impl CanonicalWriter {
         indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         let list_depth = json_depth + 1;
         check_json_depth(list_depth, path)?;
@@ -8734,7 +8763,7 @@ impl CanonicalWriter {
         indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         if ast_depth > MAX_AST_DEPTH {
             return Err(validation(
@@ -8786,7 +8815,7 @@ impl CanonicalWriter {
         indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         if ast_depth > MAX_AST_DEPTH {
             return Err(validation(
@@ -8889,7 +8918,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         validate_assignment_target(target, &child_path(path, "target"))?;
         self.push_indent(field_indent);
@@ -8927,7 +8956,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"if\",\n");
@@ -9002,7 +9031,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         validate_identifier(var, &child_path(path, "var"))?;
         self.push_indent(field_indent);
@@ -9041,7 +9070,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"while\",\n");
@@ -9075,7 +9104,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"try\",\n");
@@ -9109,7 +9138,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"");
@@ -9134,7 +9163,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         match expr {
             Expr::Derivative { var, order, body } => self.write_derivative_expr(
@@ -9230,7 +9259,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         validate_identifier(var, &child_path(path, "var"))?;
         self.push_indent(field_indent);
@@ -9280,7 +9309,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         validate_identifier(var, &child_path(path, "var"))?;
         self.push_indent(field_indent);
@@ -9345,7 +9374,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         validate_identifier(var, &child_path(path, "var"))?;
         self.push_indent(field_indent);
@@ -9389,12 +9418,12 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         let vars_path = child_path(path, "vars");
         if vars.is_empty() {
             return Err(validation(
-                &vars_path,
+                vars_path,
                 "gradient requires at least one variable",
             ));
         }
@@ -9442,7 +9471,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         validate_identifier(var, &child_path(path, "var"))?;
         self.push_indent(field_indent);
@@ -9492,7 +9521,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"program\",\n");
@@ -9516,7 +9545,7 @@ impl CanonicalWriter {
         indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         if ast_depth > MAX_AST_DEPTH {
             return Err(validation(
@@ -9570,7 +9599,7 @@ impl CanonicalWriter {
         &mut self,
         expr: &Expr,
         field_indent: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         match expr {
             Expr::Number(value) => self.write_number_expr(*value, field_indent, path),
@@ -9594,7 +9623,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         match expr {
             Expr::Neg(inner) => {
@@ -9623,7 +9652,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         match expr {
             Expr::Vector(items) => {
@@ -9662,7 +9691,7 @@ impl CanonicalWriter {
         &mut self,
         value: f64,
         field_indent: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"number\",\n");
@@ -9688,7 +9717,7 @@ impl CanonicalWriter {
         &mut self,
         text: &str,
         field_indent: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"string\",\n");
@@ -9705,7 +9734,7 @@ impl CanonicalWriter {
         value: f64,
         unit: &str,
         field_indent: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         if unit.is_empty() {
             return Err(validation(
@@ -9731,7 +9760,7 @@ impl CanonicalWriter {
         &mut self,
         name: &str,
         field_indent: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         validate_identifier(name, &child_path(path, "name"))?;
         self.push_indent(field_indent);
@@ -9750,7 +9779,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"neg\",\n");
@@ -9774,7 +9803,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"not\",\n");
@@ -9801,7 +9830,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         let op_name = match op {
             CompareOp::Eq => "eq",
@@ -9850,7 +9879,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         let op_name = match op {
             LogicalOp::And => "and",
@@ -9892,7 +9921,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"vector\",\n");
@@ -9919,7 +9948,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         if rows == 0 || cols == 0 {
             return Err(validation(path, "matrix dimensions must be non-zero"));
@@ -9971,7 +10000,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"range\",\n");
@@ -10018,7 +10047,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         if indices.is_empty() {
             return Err(validation(
@@ -10059,7 +10088,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         validate_identifier(name, &child_path(path, "name"))?;
         self.push_indent(field_indent);
@@ -10108,7 +10137,7 @@ impl CanonicalWriter {
         field_indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         let op_name = match op {
             BinOp::Add => "add",
@@ -10153,7 +10182,7 @@ impl CanonicalWriter {
         indent: usize,
         json_depth: usize,
         ast_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         let list_depth = json_depth + 1;
         check_json_depth(list_depth, path)?;
@@ -10199,7 +10228,7 @@ impl CanonicalWriter {
         settings: &CalculationSettings,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -10257,7 +10286,7 @@ impl CanonicalWriter {
         format: &ResultFormat,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -10336,7 +10365,7 @@ impl CanonicalWriter {
         coordinate: TableCoordinate,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -10359,7 +10388,7 @@ impl CanonicalWriter {
         size: TableSize,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -10382,7 +10411,7 @@ impl CanonicalWriter {
         matrix: &MatrixFormat,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -10423,7 +10452,7 @@ impl CanonicalWriter {
         unit: &UnitFormat,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
@@ -10450,7 +10479,7 @@ impl CanonicalWriter {
         format: &ResultFormatOverride,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         let has_fields = format.number_style.is_some()
@@ -10553,7 +10582,7 @@ impl CanonicalWriter {
         format: &MatrixFormatOverride,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         if format.is_empty() {
@@ -10604,7 +10633,7 @@ impl CanonicalWriter {
         format: &UnitFormatOverride,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         check_json_depth(json_depth, path)?;
         if format.is_empty() {
@@ -10640,7 +10669,7 @@ impl CanonicalWriter {
         value: &Value,
         indent: usize,
         json_depth: usize,
-        path: &str,
+        path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         match value {
             Value::Null => self.out.push_str("null"),
@@ -10702,7 +10731,11 @@ impl CanonicalWriter {
         Ok(())
     }
 
-    fn write_json_number(&mut self, number: &Number, path: &str) -> Result<(), McrabError> {
+    fn write_json_number(
+        &mut self,
+        number: &Number,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
         if let Some(integer) = number.as_i64() {
             self.out.push_str(&integer.to_string());
         } else if let Some(integer) = number.as_u64() {

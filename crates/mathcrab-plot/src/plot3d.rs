@@ -19,7 +19,7 @@ use mathcrab_core::{
     lookup_unit_info,
 };
 
-use crate::contour::{ColorMap, draw_continuous_colorbar};
+use crate::contour::{ColorMap, draw_continuous_colorbar, grid_coordinate, sample_grid};
 use crate::error::PlotError;
 use crate::eval::{
     EvaluatedPlot, ResolvedAxis, apply_named_function, parse_expression, resolve_axis,
@@ -301,6 +301,10 @@ impl Default for Camera3D {
     }
 }
 
+/// Camera basis vectors: screen right, screen up, view forward, and the
+/// direction from the origin toward the camera.
+type CameraBasis = (Point3, Point3, Point3, Point3);
+
 impl Camera3D {
     /// Construct a camera from explicit parameters.
     pub fn new(yaw_deg: f64, pitch_deg: f64, zoom: f64, projection: Projection) -> Self {
@@ -317,9 +321,7 @@ impl Camera3D {
         Self::new(spec.yaw_deg, spec.pitch_deg, spec.zoom, spec.projection)
     }
 
-    /// Camera basis vectors: screen right, screen up, view forward, and the
-    /// direction from the origin toward the camera.
-    fn basis(self) -> (Point3, Point3, Point3, Point3) {
+    fn basis(self) -> CameraBasis {
         let yaw = self.yaw_deg.to_radians();
         let pitch = self.pitch_deg.to_radians();
         let (sy, cy) = yaw.sin_cos();
@@ -338,7 +340,12 @@ impl Camera3D {
     /// away and are drawn first by the painter's algorithm. `visible` is false
     /// for points behind the perspective near plane.
     pub fn project_normalized(self, point: Point3, viewport: Rect) -> ProjectedPoint {
-        let (right, up, forward, _) = self.basis();
+        self.project_with(self.basis(), point, viewport)
+    }
+
+    /// [`Self::project_normalized`] with the precomputed [`Self::basis`].
+    fn project_with(self, basis: CameraBasis, point: Point3, viewport: Rect) -> ProjectedPoint {
+        let (right, up, forward, _) = basis;
         let view_x = dot(point, right);
         let view_y = dot(point, up);
         let view_z = dot(point, forward);
@@ -1586,32 +1593,29 @@ fn evaluate_surface_xy3d(
     let y_unit = y_spec.unit.as_deref().and_then(lookup_unit_info);
     let nx = resolution;
     let ny = resolution;
-    let mut points = vec![Point3::default(); nx * ny];
-    let mut local = env.clone();
-    for iy in 0..ny {
-        let ty = iy as f64 / (ny - 1) as f64;
-        let y_disp = y_range.0 + (y_range.1 - y_range.0) * ty;
-        let y_param = match &y_unit {
-            Some(info) => info.scale.to_si(y_disp),
-            None => y_disp,
-        };
-        for ix in 0..nx {
-            let tx = ix as f64 / (nx - 1) as f64;
-            let x_disp = x_range.0 + (x_range.1 - x_range.0) * tx;
-            let x_param = match &x_unit {
-                Some(info) => info.scale.to_si(x_disp),
-                None => x_disp,
-            };
-            bind_scalar(&mut local, param_x, x_param, x_dim);
-            bind_scalar(&mut local, param_y, y_param, y_dim);
-            budget.tick()?;
+    let points = sample_grid(
+        nx,
+        ny,
+        expr,
+        env,
+        &mut budget.used,
+        budget.max,
+        |local, ix, iy| {
+            let x = grid_coordinate(x_range, ix, nx);
+            let y = grid_coordinate(y_range, iy, ny);
+            // Bind y last: when both parameters share a name, y wins.
+            let x_param = x_unit.as_ref().map_or(x, |info| info.scale.to_si(x));
+            bind_scalar(local, param_x, x_param, x_dim);
+            if ix == 0 || param_x == param_y {
+                let y_param = y_unit.as_ref().map_or(y, |info| info.scale.to_si(y));
+                bind_scalar(local, param_y, y_param, y_dim);
+            }
             let z = match local.eval(expr) {
-                Ok(value) => match scalar_parts(&value) {
-                    Ok(Some(scalar)) => {
+                Ok(value) => match scalar_parts(&value)? {
+                    Some(scalar) => {
                         coord_to_display(scalar, z_spec, "z", trace_index).unwrap_or(f64::NAN)
                     }
-                    Ok(None) => f64::NAN,
-                    Err(err) => return Err(err),
+                    None => f64::NAN,
                 },
                 Err(err) if is_domain_error(&err) => f64::NAN,
                 Err(err) => {
@@ -1621,9 +1625,9 @@ fn evaluate_surface_xy3d(
                     });
                 }
             };
-            points[iy * nx + ix] = Point3::new(x_disp, y_disp, z);
-        }
-    }
+            Ok(Point3::new(x, y, z))
+        },
+    )?;
     Ok(Trace3DGeometry::Surface { nx, ny, points })
 }
 
@@ -1645,37 +1649,37 @@ fn evaluate_parametric_surface3d(
 ) -> Result<Trace3DGeometry, PlotError> {
     let nx = resolution;
     let ny = resolution;
-    let mut points = vec![Point3::default(); nx * ny];
-    let mut local = env.clone();
-    for iy in 0..ny {
-        let ty = iy as f64 / (ny - 1) as f64;
-        let v = y_range.0 + (y_range.1 - y_range.0) * ty;
-        for ix in 0..nx {
-            let tx = ix as f64 / (nx - 1) as f64;
-            let u = x_range.0 + (x_range.1 - x_range.0) * tx;
-            local.define(param_x.to_string(), Value::Number(Number::Real(u)));
-            local.define(param_y.to_string(), Value::Number(Number::Real(v)));
-            budget.tick()?;
-            let point = match local.eval(expr) {
+    let points = sample_grid(
+        nx,
+        ny,
+        expr,
+        env,
+        &mut budget.used,
+        budget.max,
+        |local, ix, iy| {
+            let u = grid_coordinate(x_range, ix, nx);
+            let v = grid_coordinate(y_range, iy, ny);
+            bind_scalar(local, param_x, u, Dimension::DIMENSIONLESS);
+            if ix == 0 || param_x == param_y {
+                bind_scalar(local, param_y, v, Dimension::DIMENSIONLESS);
+            }
+            match local.eval(expr) {
                 Ok(value) => match vector3_scalars(&value) {
-                    Some(scalars) => Point3::new(
+                    Some(scalars) => Ok(Point3::new(
                         coord_to_display(scalars[0], x_spec, "x", trace_index)?,
                         coord_to_display(scalars[1], y_spec, "y", trace_index)?,
                         coord_to_display(scalars[2], z_spec, "z", trace_index)?,
-                    ),
-                    None => Point3::new(f64::NAN, f64::NAN, f64::NAN),
+                    )),
+                    None => Ok(Point3::new(f64::NAN, f64::NAN, f64::NAN)),
                 },
-                Err(err) if is_domain_error(&err) => Point3::new(f64::NAN, f64::NAN, f64::NAN),
-                Err(err) => {
-                    return Err(PlotError::Evaluation {
-                        context: "3D parametric sample".to_string(),
-                        message: err.to_string(),
-                    });
-                }
-            };
-            points[iy * nx + ix] = point;
-        }
-    }
+                Err(err) if is_domain_error(&err) => Ok(Point3::new(f64::NAN, f64::NAN, f64::NAN)),
+                Err(err) => Err(PlotError::Evaluation {
+                    context: "3D parametric sample".to_string(),
+                    message: err.to_string(),
+                }),
+            }
+        },
+    )?;
     Ok(Trace3DGeometry::Surface { nx, ny, points })
 }
 
@@ -1746,9 +1750,45 @@ fn evaluate_curve3d(
 // Layout and software rendering
 // ---------------------------------------------------------------------------
 
-struct Primitive3D {
-    depth: f64,
+/// Drawing operations tagged with their distance from the camera.
+#[derive(Default)]
+struct Primitives {
     ops: Vec<PlotDrawOp>,
+    /// Depth of each primitive and the end of its operations in `ops`.
+    spans: Vec<(f64, usize)>,
+}
+
+impl Primitives {
+    fn push(&mut self, depth: f64, op: PlotDrawOp) {
+        self.ops.push(op);
+        self.close(depth);
+    }
+
+    /// End the primitive made of all operations added since the last one.
+    fn close(&mut self, depth: f64) {
+        if self.ops.len() > self.spans.last().map_or(0, |(_, end)| *end) {
+            self.spans.push((depth, self.ops.len()));
+        }
+    }
+
+    /// Move everything into `out`, farthest primitives first.
+    fn paint(mut self, out: &mut Vec<PlotDrawOp>) {
+        let depths: Vec<f64> = self.spans.iter().map(|(depth, _)| *depth).collect();
+        out.reserve(self.ops.len());
+        for index in depth_order_back_to_front(&depths) {
+            let start = index
+                .checked_sub(1)
+                .map_or(0, |before| self.spans[before].1);
+            for op in &mut self.ops[start..self.spans[index].1] {
+                let taken = PlotDrawOp::Rect {
+                    rect: Rect::default(),
+                    fill: None,
+                    stroke: None,
+                };
+                out.push(std::mem::replace(op, taken));
+            }
+        }
+    }
 }
 
 /// Lay out an evaluated 3D plot into deterministic drawing operations.
@@ -1818,7 +1858,7 @@ pub(crate) fn layout_plot3d(
     if spec.show_axes {
         draw_box_and_axes(evaluated, camera, area, label_bounds, options, &mut ops);
     }
-    let mut primitives: Vec<Primitive3D> = Vec::new();
+    let mut primitives = Primitives::default();
     for trace in &evaluated.traces {
         match &trace.geometry {
             Trace3DGeometry::Surface { nx, ny, points } => {
@@ -1867,27 +1907,20 @@ pub(crate) fn layout_plot3d(
                     } else {
                         trace.color
                     };
-                    primitives.push(Primitive3D {
-                        depth: p.depth,
-                        ops: vec![PlotDrawOp::Point {
+                    primitives.push(
+                        p.depth,
+                        PlotDrawOp::Point {
                             center: p.point,
                             symbol: crate::model::SymbolKind::Circle,
                             size: (trace.thickness * 1.6).max(2.2),
                             color,
-                        }],
-                    });
+                        },
+                    );
                 }
             }
         }
     }
-    let depths: Vec<f64> = primitives.iter().map(|primitive| primitive.depth).collect();
-    let mut ops_by_index: Vec<Vec<PlotDrawOp>> = primitives
-        .into_iter()
-        .map(|primitive| primitive.ops)
-        .collect();
-    for index in depth_order_back_to_front(&depths) {
-        ops.append(&mut ops_by_index[index]);
-    }
+    primitives.paint(&mut ops);
     if reserve_colorbar {
         let ticks: Vec<(String, f64)> = evaluated
             .z_axis
@@ -1940,7 +1973,7 @@ fn push_curve_segment(
     trace: &EvaluatedTrace3D,
     projected: &[(Point, f64)],
     area: Rect,
-    primitives: &mut Vec<Primitive3D>,
+    primitives: &mut Primitives,
 ) {
     if projected.len() < 2 {
         if projected.len() == 1 {
@@ -1948,15 +1981,15 @@ fn push_curve_segment(
             if !area.contains(point) {
                 return;
             }
-            primitives.push(Primitive3D {
+            primitives.push(
                 depth,
-                ops: vec![PlotDrawOp::Point {
+                PlotDrawOp::Point {
                     center: point,
                     symbol: crate::model::SymbolKind::Circle,
                     size: (trace.thickness * 1.6).max(2.0),
                     color: trace.color,
-                }],
-            });
+                },
+            );
         }
         return;
     }
@@ -1964,13 +1997,13 @@ fn push_curve_segment(
     let points: Vec<Point> = projected.iter().map(|(p, _)| *p).collect();
     let stroke = Stroke::new(trace.color, trace.thickness, crate::model::LineStyle::Solid);
     for clipped in clip_polyline(&points, area) {
-        primitives.push(Primitive3D {
+        primitives.push(
             depth,
-            ops: vec![PlotDrawOp::Polyline {
+            PlotDrawOp::Polyline {
                 points: clipped,
                 stroke,
-            }],
-        });
+            },
+        );
     }
 }
 
@@ -1985,12 +2018,13 @@ fn render_surface(
     bounds: Bounds3,
     camera: Camera3D,
     area: Rect,
-    primitives: &mut Vec<Primitive3D>,
+    primitives: &mut Primitives,
 ) {
     if nx < 2 || ny < 2 || points.len() < nx * ny {
         return;
     }
-    let (right, up, forward, _) = camera_basis(camera);
+    let basis = camera.basis();
+    let (right, up, forward, _) = basis;
     let light = normalize3(Point3::new(-0.35, 0.55, -0.76)).unwrap_or(Point3::new(0.0, 0.0, -1.0));
     let mut normalized = Vec::with_capacity(nx * ny);
     let mut projected = Vec::with_capacity(nx * ny);
@@ -1998,7 +2032,7 @@ fn render_surface(
         if point.is_finite() {
             let n = bounds.normalize(point);
             normalized.push(n);
-            projected.push(camera.project_normalized(n, area));
+            projected.push(camera.project_with(basis, n, area));
         } else {
             normalized.push(Point3::new(f64::NAN, f64::NAN, f64::NAN));
             projected.push(ProjectedPoint {
@@ -2011,6 +2045,9 @@ fn render_surface(
             });
         }
     }
+    let cells = (nx - 1) * (ny - 1);
+    primitives.ops.reserve(cells * 4);
+    primitives.spans.reserve(cells);
     let wire_stroke = Stroke::new(
         Color::rgba(35, 35, 35, 200),
         0.55,
@@ -2031,7 +2068,7 @@ fn render_surface(
             let pc = projected[c];
             let pd = projected[d];
             let depth = (pa.depth + pb.depth + pc.depth + pd.depth) * 0.25;
-            let mut cell_ops = Vec::new();
+            let cell_ops = &mut primitives.ops;
             if spec.surface_fill {
                 let z_avg = (points[a].z + points[b].z + points[c].z + points[d].z) * 0.25;
                 let t = normalize_z(z_avg, z_axis);
@@ -2065,21 +2102,16 @@ fn render_surface(
                 }
             }
             if spec.wireframe {
-                push_clipped_line(&mut cell_ops, pa.point, pb.point, wire_stroke, area);
-                push_clipped_line(&mut cell_ops, pa.point, pd.point, wire_stroke, area);
+                push_clipped_line(cell_ops, pa.point, pb.point, wire_stroke, area);
+                push_clipped_line(cell_ops, pa.point, pd.point, wire_stroke, area);
                 if ix == nx - 2 {
-                    push_clipped_line(&mut cell_ops, pb.point, pc.point, wire_stroke, area);
+                    push_clipped_line(cell_ops, pb.point, pc.point, wire_stroke, area);
                 }
                 if iy == ny - 2 {
-                    push_clipped_line(&mut cell_ops, pd.point, pc.point, wire_stroke, area);
+                    push_clipped_line(cell_ops, pd.point, pc.point, wire_stroke, area);
                 }
             }
-            if !cell_ops.is_empty() {
-                primitives.push(Primitive3D {
-                    depth,
-                    ops: cell_ops,
-                });
-            }
+            primitives.close(depth);
         }
     }
 }
@@ -2101,19 +2133,6 @@ fn push_clipped_line(
 fn shade_color(color: Color, shade: f64) -> Color {
     let channel = |value: u8| -> u8 { (f64::from(value) * shade).round().clamp(0.0, 255.0) as u8 };
     Color::rgb(channel(color.r), channel(color.g), channel(color.b))
-}
-
-fn camera_basis(camera: Camera3D) -> (Point3, Point3, Point3, Point3) {
-    let yaw = camera.yaw_deg.to_radians();
-    let pitch = camera.pitch_deg.to_radians();
-    let (sy, cy) = yaw.sin_cos();
-    let (sp, cp) = pitch.sin_cos();
-    let cam_dir = Point3::new(cp * sy, -cp * cy, sp);
-    let forward = Point3::new(-cam_dir.x, -cam_dir.y, -cam_dir.z);
-    let right = normalize3(cross(forward, Point3::new(0.0, 0.0, 1.0)))
-        .unwrap_or(Point3::new(1.0, 0.0, 0.0));
-    let up = cross(right, forward);
-    (right, up, forward, cam_dir)
 }
 
 fn draw_box_and_axes(
@@ -2164,7 +2183,7 @@ fn draw_box_and_axes(
             push_clipped_line(ops, pa.point, pb.point, box_stroke, area);
         }
     }
-    let (_, _, _, cam_dir) = camera_basis(camera);
+    let (_, _, _, cam_dir) = camera.basis();
     let front_x = if cam_dir.x >= 0.0 { 1.0 } else { -1.0 };
     let front_y = if cam_dir.y >= 0.0 { 1.0 } else { -1.0 };
     let tick_stroke = Stroke::new(Color::BLACK, 0.75, crate::model::LineStyle::Solid);
