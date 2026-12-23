@@ -412,7 +412,6 @@ fn collect_worksheet_definitions(
             }
             RegionKind::Area(_)
             | RegionKind::SolveBlock(_)
-            | RegionKind::PageBreak
             | RegionKind::Image(_)
             | RegionKind::Plot(_)
             | RegionKind::Text(_) => {}

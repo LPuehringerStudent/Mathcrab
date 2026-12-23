@@ -5315,13 +5315,9 @@ fn dispatch_region_content<R: Read + Seek>(
         "spec-table" => handle_region_spec_table(
             child, region, position, size, region_id, worksheet, warnings, depth,
         ),
-        "pageBreak" => Ok(vec![build_parsed_region(
-            worksheet,
-            &base_region_flags(region),
-            position,
-            size,
-            RegionKind::PageBreak,
-        )?]),
+        // The stored positions already include the space a break makes, so the
+        // content after it lands on the right page without it.
+        "pageBreak" => Ok(Vec::new()),
         "picture" => handle_region_picture(
             child, region, position, size, region_id, worksheet, parts, warnings,
         ),

@@ -41,7 +41,7 @@ pub struct WorksheetView {
     /// Math and text regions in visible drawing order.
     pub regions: Vec<RegionDisplay>,
     /// Non-math/text document region displays (areas, images, tables, solve
-    /// blocks, page breaks).
+    /// blocks).
     pub document_regions: Vec<DocumentRegionDisplay>,
     /// Disabled region ids (including disabled subtree descendants).
     pub disabled: BTreeSet<u64>,

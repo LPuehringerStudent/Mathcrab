@@ -12,8 +12,7 @@ use std::collections::BTreeMap;
 use mathcrab_document::{Position, RegionKind, Worksheet};
 
 use crate::document_regions::{
-    MIN_IMAGE_SIZE_PT, PAGE_BREAK_HEIGHT_PT, TABLE_HEADER_HEIGHT_PT, TABLE_UNIT_HEIGHT_PT,
-    solve_block_size, table_size,
+    MIN_IMAGE_SIZE_PT, TABLE_HEADER_HEIGHT_PT, TABLE_UNIT_HEIGHT_PT, solve_block_size, table_size,
 };
 use crate::domain::Size as DisplaySize;
 
@@ -111,10 +110,6 @@ pub fn default_bounds_map(worksheet: &Worksheet) -> BTreeMap<u64, DisplaySize> {
                         .max(TABLE_HEADER_HEIGHT_PT + TABLE_UNIT_HEIGHT_PT),
                 })
                 .unwrap_or_else(|| table_size(table)),
-            RegionKind::PageBreak => DisplaySize {
-                width: 40.0,
-                height: PAGE_BREAK_HEIGHT_PT,
-            },
             RegionKind::SolveBlock(block) => solve_block_size(block, &BTreeMap::new()),
             RegionKind::Include(_) => DisplaySize {
                 width: 380.0,

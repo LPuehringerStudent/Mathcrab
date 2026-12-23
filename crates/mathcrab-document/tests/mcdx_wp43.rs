@@ -735,7 +735,7 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
 
     let ws = &report.worksheet;
     // 50 top-level regions minus 4 skipped controls.
-    assert_eq!(ws.regions().len(), 46, "regions: {:?}", ws.regions().len());
+    assert_eq!(ws.regions().len(), 45, "regions: {:?}", ws.regions().len());
 
     // Settings from calculation.xml.
     assert_eq!(ws.calculation.origin, 1);
@@ -1188,16 +1188,14 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
         }))
     );
 
-    // Page break (page 3 of the A4 landscape body, shifted by the 13.5 pt
-    // custom margins).
-    assert_eq!(regions[40].kind, RegionKind::PageBreak);
+    // The page break itself is dropped; what follows is still on page 3 of the
+    // A4 landscape body, shifted by the 13.5 pt custom margins.
     assert_eq!(ws.region_page(regions[40].id), Some(2));
-    assert!((regions[40].pos.x - 13.5).abs() < 0.01);
-    assert!((regions[40].pos.y - 46.948).abs() < 0.01);
+    assert!((regions[40].pos.y - 76.948).abs() < 0.01);
 
     // Picture with embedded PNG, converted display dimensions.
-    let RegionKind::Image(image) = &regions[41].kind else {
-        panic!("expected image, got {:?}", regions[41].kind);
+    let RegionKind::Image(image) = &regions[40].kind else {
+        panic!("expected image, got {:?}", regions[40].kind);
     };
     assert_eq!(
         image.source,
@@ -1211,8 +1209,8 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert!(image.preserve_aspect_ratio);
 
     // Spec table.
-    let RegionKind::Table(table) = &regions[42].kind else {
-        panic!("expected table, got {:?}", regions[42].kind);
+    let RegionKind::Table(table) = &regions[41].kind else {
+        panic!("expected table, got {:?}", regions[41].kind);
     };
     assert_eq!(table.columns[0].name, "v");
     assert_eq!(table.columns[1].name, "w");
@@ -1222,8 +1220,8 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     );
 
     // Solve block roles.
-    let RegionKind::SolveBlock(block) = &regions[43].kind else {
-        panic!("expected solve block, got {:?}", regions[43].kind);
+    let RegionKind::SolveBlock(block) = &regions[42].kind else {
+        panic!("expected solve block, got {:?}", regions[42].kind);
     };
     assert_eq!(block.children.len(), 3);
     assert_eq!(block.children[0].role, SolveBlockRole::Guess);

@@ -154,10 +154,7 @@ impl MathcrabApp {
             calculates: region.is_some_and(|region| {
                 !matches!(
                     region.kind,
-                    RegionKind::Text(_)
-                        | RegionKind::Image(_)
-                        | RegionKind::PageBreak
-                        | RegionKind::Area(_)
+                    RegionKind::Text(_) | RegionKind::Image(_) | RegionKind::Area(_)
                 )
             }),
             disabled: region.is_some_and(|region| region.disable_calc),

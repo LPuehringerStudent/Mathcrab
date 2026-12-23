@@ -354,7 +354,7 @@ impl MovedRegion {
             start: region.pos,
             bounds,
             parent_area,
-            vertical_only: matches!(region.kind, RegionKind::Area(_) | RegionKind::PageBreak),
+            vertical_only: matches!(region.kind, RegionKind::Area(_)),
         })
     }
 }

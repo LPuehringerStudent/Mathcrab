@@ -954,7 +954,7 @@ pub(super) fn document_tab_strip(
                     let new_tab = Tool::new(Icon::Plus, "+").icon_only();
                     if ui
                         .add(new_tab)
-                        .on_hover_text("New document tab (Ctrl+T)")
+                        .on_hover_text("New document tab (Ctrl+Shift+N)")
                         .clicked()
                     {
                         action = Some(TabStripAction::New);

@@ -187,8 +187,8 @@ use crate::text_layout::{TextGeometry, TextMeasurer};
 use crate::view_model::{DEFAULT_PAN, RegionChromeHit, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
     MIN_CONTENT_HEIGHT, MIN_CONTENT_WIDTH, MOVE_STEP_PT, RESIZE_STEP_PT, RegionTool,
-    add_page_with_geometry, clamp_moved_position, clamp_position_to_page, create_region_at,
-    duplicate_region, move_region_by_paged, page_at_doc_point, remove_page,
+    clamp_moved_position, clamp_position_to_page, create_region_at, duplicate_region,
+    move_region_by_paged, page_at_doc_point, remove_page,
 };
 use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 
@@ -3776,10 +3776,7 @@ impl MathcrabApp {
             .into_iter()
             .filter(|id| {
                 self.document.worksheet.region(*id).is_some_and(|region| {
-                    !matches!(
-                        region.kind,
-                        RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::PageBreak
-                    )
+                    !matches!(region.kind, RegionKind::Area(_) | RegionKind::SolveBlock(_))
                 })
             })
             .collect();
@@ -3957,20 +3954,6 @@ impl MathcrabApp {
         let next = document_regions::toggle_area_locked(&mut self.document.worksheet, area_id)?;
         self.finish_structural("toggle area lock", before);
         Some(next)
-    }
-
-    /// Insert a page-break marker on the active page.
-    pub fn insert_page_break(&mut self) -> Option<u64> {
-        self.finish_editing();
-        self.flush_editor_journal();
-        let (page, pos) = self.current_insert_position();
-        let before = self.capture_snapshot();
-        let id = document_regions::insert_page_break(&mut self.document.worksheet, page, pos)?;
-        self.model.set_selection(Some(id));
-        self.current_page = page;
-        self.insertion = None;
-        self.finish_structural("insert page break", before);
-        Some(id)
     }
 
     /// Insert an input table on the active page.
@@ -6859,25 +6842,46 @@ impl MathcrabApp {
         self.finish_structural("resize region", before)
     }
 
-    /// Add a page after the current one matching the current page geometry
-    /// (falling back to the page setup when there is no current page), make it
-    /// current and record history.
+    /// Add a page right after the current one and put the insertion mark on its
+    /// first square. Later pages move along; nothing changes on the current one.
     pub fn add_page_current(&mut self) -> Option<usize> {
         self.finish_editing();
+        let last = self.document.worksheet.pages.len().checked_sub(1)?;
+        let page = self.current_page.min(last);
+        if !self.insert_page_after(page) {
+            return None;
+        }
+        self.model.clear_selection();
+        self.start_page(page + 1, None);
+        Some(page + 1)
+    }
+
+    /// Insert an empty page like `page` behind it as one undo step.
+    fn insert_page_after(&mut self, page: usize) -> bool {
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        let page = self
-            .document
-            .worksheet
-            .pages
-            .get(self.current_page)
-            .copied()
-            .unwrap_or_else(|| self.preferences.page_setup.page());
-        let index = add_page_with_geometry(&mut self.document.worksheet, page)?;
-        self.current_page = index;
-        self.finish_structural("add page", before);
+        let worksheet = &mut self.document.worksheet;
+        let geometry = worksheet.pages[page];
+        worksheet.insert_page(page + 1, geometry).is_some()
+            && self.finish_structural("add page", before)
+    }
+
+    /// Put the insertion mark on the first row of a page, in the column of `x`
+    /// or the first one, and show the page.
+    fn start_page(&mut self, page: usize, x: Option<f32>) {
+        let origin = self.page_grid(page).origin;
+        let start = mathcrab_document::Position {
+            x: x.unwrap_or(origin.x),
+            y: origin.y,
+        };
+        self.insertion = Some(InsertionPoint {
+            page,
+            pos: self.snap_to_grid(page, start),
+            parent_area: None,
+            parent_band: None,
+        });
+        self.current_page = page;
         self.scroll_to_current_page();
-        Some(index)
     }
 
     /// Remove the current page (keeping at least one page) and clamp current.
@@ -7581,9 +7585,6 @@ impl MathcrabApp {
                 if let Some(area_id) = self.selected_area_id() {
                     self.toggle_area_locked(area_id);
                 }
-            }
-            RibbonAction::InsertPageBreak => {
-                self.insert_page_break();
             }
             RibbonAction::InsertImage => {
                 self.insert_image_with_dialog();
@@ -9283,6 +9284,9 @@ impl MathcrabApp {
                         self.paste_region_clipboard();
                     }
                 }
+                egui::Key::Enter => {
+                    self.add_page_current();
+                }
                 egui::Key::M => {
                     self.apply_math_shortcut_on_canvas(MathEditAction::InsertMatrix {
                         rows: 1,
@@ -9659,7 +9663,7 @@ impl MathcrabApp {
                 "Plots: Ctrl+2 XY · Ctrl+4 polar · Ctrl+5 contour · Ctrl+3 3D · drag 3D to orbit · scroll over 3D to zoom",
                 "Math nav: Space expand selection · Tab/Shift+Tab next/prev slot · Arrows 2D navigate · Enter commit & advance below",
                 "Templates & Undo: Alt+1..4 fraction/power/sqrt/parens · Ctrl/Cmd+Z undo · Ctrl+Y or Ctrl+Shift+Z redo (Shift+Z inserts ∞ in math edit) · Ctrl+D duplicate the selected region",
-                "Canvas: Tab/Shift+Tab focus · Enter edit · F2 functions browser · Esc leave edit/clear · Ctrl+A select all regions · Ctrl+C/X/V copy/cut/paste regions · plain drag marquee · middle/Space drag pan · Arrows move 10 pt · Shift+Arrows resize · Delete removes",
+                "Canvas: Tab/Shift+Tab focus · Enter edit · Ctrl+Enter new page · F2 functions browser · Esc leave edit/clear · Ctrl+A select all regions · Ctrl+C/X/V copy/cut/paste regions · plain drag marquee · middle/Space drag pan · Arrows move 10 pt · Shift+Arrows resize · Delete removes",
                 "Pages & View: PageUp/PageDown pages · Ctrl/Cmd+Plus/Minus/0 zoom the page (in math edit: = equality, - subscript, 0 ≥) · wheel or middle/Space drag pans",
             ] {
                 ui.label(line);
@@ -13571,7 +13575,6 @@ fn clipboard_region_summary(kind: &RegionKind) -> String {
         }
         RegionKind::Table(_) => "[Input Table]".to_string(),
         RegionKind::Image(_) => "[Image]".to_string(),
-        RegionKind::PageBreak => "[Page Break]".to_string(),
         RegionKind::Include(include) => format!("[Include {}]", include.path),
         RegionKind::Control(control) => format!("[Control {}]", control.label),
     }
@@ -13846,23 +13849,6 @@ fn paint_document_region(
                     }
                 }
             }
-        }
-        DocumentRegionKind::PageBreak => {
-            let y = screen.center().y;
-            let points = [Pos2::new(screen.min.x, y), Pos2::new(screen.max.x, y)];
-            painter.extend(egui::Shape::dashed_line(
-                &points,
-                Stroke::new(1.2, palette.selection_border),
-                (6.0 * zoom).clamp(3.0, 10.0),
-                (4.0 * zoom).clamp(2.0, 8.0),
-            ));
-            painter.text(
-                Pos2::new(screen.max.x - 4.0, y - 2.0),
-                egui::Align2::RIGHT_BOTTOM,
-                "Page break",
-                FontId::proportional((9.0 * zoom).max(6.5)),
-                palette.selection_border,
-            );
         }
         DocumentRegionKind::Include { path, status } => {
             let border = if status.is_error() {

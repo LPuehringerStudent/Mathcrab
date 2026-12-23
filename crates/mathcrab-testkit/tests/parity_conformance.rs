@@ -587,7 +587,7 @@ fn conformance_worksheet() -> Worksheet {
         region.display_unit = Some("mm".to_string());
     }
 
-    // Page 2 regions: polar plot, page break and rich text.
+    // Page 2 regions: polar plot and rich text.
     let polar_id = ws.add(
         Position { x: 40.0, y: 60.0 },
         RegionKind::Plot({
@@ -604,12 +604,11 @@ fn conformance_worksheet() -> Worksheet {
             height: 200.0,
         }),
     );
-    let break_id = ws.add(Position { x: 40.0, y: 290.0 }, RegionKind::PageBreak);
     let page2_text = ws.add(
         Position { x: 40.0, y: 330.0 },
         RegionKind::Text("page two text".to_string()),
     );
-    for id in [polar_id, break_id, page2_text, solve_id] {
+    for id in [polar_id, page2_text, solve_id] {
         ws.set_region_page(id, 1);
     }
 

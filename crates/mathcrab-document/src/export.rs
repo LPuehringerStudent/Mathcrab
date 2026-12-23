@@ -6,7 +6,7 @@
 //! - [`worksheet_to_html`] emits a complete HTML document with an embedded
 //!   stylesheet, typeset MathML for math regions and embedded math, styled rich
 //!   text runs, inline SVG plots, images, input tables, collapsible areas,
-//!   solve blocks, page breaks, and header/footer dynamic fields.
+//!   solve blocks, and header/footer dynamic fields.
 //! - [`worksheet_to_rtf`] emits a complete RTF 1 document with styled rich
 //!   text, linear math notation with evaluated results, plot equation
 //!   summaries, tables, and header/footer fields.
@@ -1124,13 +1124,6 @@ fn render_region_html_at(
             );
             render_solve_block_html(worksheet, block, evaluation, options, out, depth + 1);
             out.push_str("</div>\n");
-        }
-        RegionKind::PageBreak => {
-            if contained {
-                out.push_str("<div class=\"page-break contained\"></div>\n");
-            } else {
-                out.push_str("<div class=\"page-break\"></div>\n");
-            }
         }
         RegionKind::Image(image) => {
             let _ = writeln!(
@@ -2606,7 +2599,6 @@ fn render_region_rtf(
                 );
             }
         }
-        RegionKind::PageBreak => out.push_str("\\page\n"),
         RegionKind::Image(image) => {
             let _ = writeln!(
                 out,
@@ -3228,7 +3220,6 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .hf-right { grid-column: -2; }
 .region { position: absolute; box-sizing: border-box; padding: 2pt; }
 .region.contained { position: static; display: block; padding: 2pt 0; }
-.page-break.contained { position: static; margin: 4pt 0; }
 .math-region { font-size: 12pt; }
 .plain-text { margin: 0; font-family: Helvetica, Arial, sans-serif; font-size: 12pt; white-space: pre-wrap; }
 .rich-text p { margin: 0 0 0.35em; white-space: pre-wrap; }
@@ -3255,13 +3246,11 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .control-region { font-size: 10pt; border: 0.5pt solid #9aa7b8; background: #f8fafc; padding: 2pt 4pt; }
 .control-label { font-weight: 600; }
 .control-value { color: #1a5fb4; }
-.page-break { position: absolute; left: 0; right: 0; top: 0; border-top: 1px dashed #b55; }
 math { font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", serif; }
 a { color: #1a5fb4; }
 @media print {
   body { background: #fff; padding: 0; }
   .page { margin: 0; box-shadow: none; }
-  .page-break { display: none; }
 }
 "#;
 
