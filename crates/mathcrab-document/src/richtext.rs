@@ -420,12 +420,55 @@ pub struct EmbeddedMathRef<'a> {
 pub struct RichTextDocument {
     /// Paragraphs in document reading order.
     pub paragraphs: Vec<Paragraph>,
+    /// Color behind the whole text block in `#rgb`, `#rrggbb`, or `#aarrggbb`
+    /// form (`FlowDocument` `Background`); `None` is transparent.
+    pub background: Option<String>,
+}
+
+/// Look of the text blocks added to a worksheet from now on.
+///
+/// Prime keeps this as the text format of the worksheet content
+/// (`areaLayoutStyle`). Changing it leaves existing blocks alone.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextDefaults {
+    /// Character formatting new text starts with.
+    pub style: TextRunStyle,
+    /// Color behind new text blocks, as in [`RichTextDocument::background`].
+    pub background: Option<String>,
+}
+
+impl TextDefaults {
+    /// True when new text blocks are plain and transparent.
+    pub fn is_default(&self) -> bool {
+        self.style.is_default() && self.background.is_none()
+    }
+
+    /// An empty text block with these defaults. The character formatting
+    /// belongs to the text, so an empty block only carries the background.
+    pub fn empty_document(&self) -> RichTextDocument {
+        self.document("")
+    }
+
+    /// A text block holding `text` with these defaults.
+    pub fn document(&self, text: &str) -> RichTextDocument {
+        let mut document = RichTextDocument::from_plain_text(text);
+        document.background.clone_from(&self.background);
+        for inline in document.paragraphs.iter_mut().flat_map(|p| &mut p.inlines) {
+            if let InlineNode::Run { style, .. } = inline {
+                style.clone_from(&self.style);
+            }
+        }
+        document
+    }
 }
 
 impl RichTextDocument {
     /// Construct a rich text document from explicit paragraphs.
     pub fn new(paragraphs: Vec<Paragraph>) -> Self {
-        Self { paragraphs }
+        Self {
+            paragraphs,
+            background: None,
+        }
     }
 
     /// Convert plain text losslessly into a rich text document.
@@ -437,6 +480,7 @@ impl RichTextDocument {
     pub fn from_plain_text(text: &str) -> Self {
         Self {
             paragraphs: text.split('\n').map(Paragraph::plain).collect(),
+            background: None,
         }
     }
 

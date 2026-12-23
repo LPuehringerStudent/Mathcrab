@@ -17,7 +17,8 @@ use std::collections::BTreeMap;
 use mathcrab_core::Statement;
 use mathcrab_document::{
     InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, NamedTextStyle, Paragraph,
-    ParagraphStyle, RichTextDocument, TextAlignment, TextRun, TextRunStyle, TextScript,
+    ParagraphStyle, RichTextDocument, TextAlignment, TextDefaults, TextRun, TextRunStyle,
+    TextScript,
 };
 use mathcrab_render::{LayoutBox, LayoutStyle, layout_statement};
 
@@ -147,6 +148,8 @@ pub enum TextFormatAction {
     SetColor(Option<String>),
     /// Set the highlight color (`None` clears the highlight).
     SetHighlight(Option<String>),
+    /// Set the color behind the whole text block (`None` is transparent).
+    SetBackground(Option<String>),
     /// Set paragraph alignment.
     SetAlignment(TextAlignment),
     /// Toggle a bullet or numbered list on selected paragraphs.
@@ -175,6 +178,7 @@ impl TextFormatAction {
             Self::SetFontSize(_) => "set font size",
             Self::SetColor(_) => "set font color",
             Self::SetHighlight(_) => "set highlight color",
+            Self::SetBackground(_) => "set background color",
             Self::SetAlignment(_) => "set alignment",
             Self::ToggleList(_) => "toggle list",
             Self::IncreaseIndent => "increase indent",
@@ -206,6 +210,8 @@ pub struct CurrentTextFormat {
     pub color: Option<String>,
     /// Highlight color.
     pub highlight: Option<String>,
+    /// Color behind the whole text block.
+    pub background: Option<String>,
     /// Paragraph alignment at the caret/selection start.
     pub alignment: TextAlignment,
     /// List kind at the caret/selection start.
@@ -216,6 +222,23 @@ pub struct CurrentTextFormat {
     pub style_name: NamedTextStyle,
     /// Hyperlink URL containing the caret, if any.
     pub hyperlink: Option<String>,
+}
+
+impl CurrentTextFormat {
+    /// The character formatting without anything about the paragraph.
+    pub fn run_style(&self) -> TextRunStyle {
+        TextRunStyle {
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
+            script: self.script,
+            color: self.color.clone(),
+            highlight: self.highlight.clone(),
+        }
+    }
 }
 
 /// A caret/selection position in a rich text document.
@@ -235,6 +258,15 @@ impl RichTextPosition {
     /// Construct a document position.
     pub const fn new(paragraph: usize, offset: usize) -> Self {
         Self { paragraph, offset }
+    }
+
+    /// Position of the byte `offset` of `text` once its lines are paragraphs.
+    pub fn at_plain_offset(text: &str, offset: usize) -> Self {
+        let before = text.get(..offset).unwrap_or(text);
+        Self {
+            paragraph: before.matches('\n').count(),
+            offset: before.len() - before.rfind('\n').map_or(0, |line_end| line_end + 1),
+        }
     }
 }
 
@@ -445,6 +477,17 @@ fn validate_percent_escapes(url: &str) -> Result<(), String> {
         index += 1;
     }
     Ok(())
+}
+
+/// Black or white, whichever is easier to read on top of `background`.
+/// `None` for a transparent or invalid color.
+pub fn readable_ink(background: &str) -> Option<[u8; 3]> {
+    let [r, g, b, a] = parse_html_color(background)?;
+    if a == 0 {
+        return None;
+    }
+    let brightness = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+    Some(if brightness > 128.0 { [0; 3] } else { [255; 3] })
 }
 
 /// Parse an HTML color (`#rgb`, `#rrggbb`, `#aarrggbb`) into `(r, g, b, a)`.
@@ -1365,6 +1408,46 @@ impl RichTextEditor {
         editor
     }
 
+    /// Editor of an empty text block with the look of new ones.
+    pub fn for_new_block(defaults: &TextDefaults) -> Self {
+        let mut editor = Self::new(defaults.empty_document());
+        editor.start_empty_with(&defaults.style);
+        editor
+    }
+
+    /// Type with `style` if there is no content yet that sets another one.
+    pub fn start_empty_with(&mut self, style: &TextRunStyle) {
+        let paragraphs = &self.document.paragraphs;
+        if self.typing_style.is_default()
+            && paragraphs.len() <= 1
+            && paragraphs.iter().all(|p| p.inlines.is_empty())
+        {
+            self.typing_style.clone_from(style);
+        }
+    }
+
+    /// Whether all marked text already has what the toggle `action` adds.
+    /// `false` for actions that are not toggles.
+    pub fn is_on(&self, action: &TextFormatAction) -> bool {
+        match action {
+            TextFormatAction::ToggleBold => self.selection_styles_all(|s| s.bold),
+            TextFormatAction::ToggleItalic => self.selection_styles_all(|s| s.italic),
+            TextFormatAction::ToggleUnderline => self.selection_styles_all(|s| s.underline),
+            TextFormatAction::ToggleStrikethrough => self.selection_styles_all(|s| s.strikethrough),
+            TextFormatAction::ToggleSubscript => {
+                self.selection_styles_all(|s| s.script == TextScript::Subscript)
+            }
+            TextFormatAction::ToggleSuperscript => {
+                self.selection_styles_all(|s| s.script == TextScript::Superscript)
+            }
+            TextFormatAction::ToggleList(kind) => {
+                let paragraphs = &self.document.paragraphs;
+                paragraphs.iter().all(|p| p.style.list_kind == *kind)
+            }
+            _ => false,
+        }
+    }
+
     /// Borrow the underlying document.
     pub fn document(&self) -> &RichTextDocument {
         &self.document
@@ -2166,6 +2249,7 @@ impl RichTextEditor {
             script: style.script,
             color: style.color,
             highlight: style.highlight,
+            background: self.document.background.clone(),
             alignment: paragraph_style.alignment,
             list_kind: paragraph_style.list_kind,
             indent_level: paragraph_style.indent_level,
@@ -2500,7 +2584,15 @@ impl RichTextEditor {
         changed
     }
 
-    /// Clear character and paragraph formatting across the selection.
+    /// Set the color behind the whole text block.
+    pub fn set_background(&mut self, color: Option<String>) -> bool {
+        let before = self.document.clone();
+        self.document.background = color;
+        self.commit_document(before, false)
+    }
+
+    /// Clear character and paragraph formatting across the selection, and the
+    /// background once no other paragraph keeps its formatting.
     pub fn clear_formatting(&mut self) -> bool {
         let before = self.document.clone();
         let (start, end) = self.selection_paragraph_range();
@@ -2522,6 +2614,9 @@ impl RichTextEditor {
             }
             merge_adjacent_runs(paragraph);
         }
+        if start == 0 && end + 1 >= self.document.paragraphs.len() {
+            self.document.background = None;
+        }
         self.typing_style = TextRunStyle::default();
         self.selection = self.clamp_selection(self.selection);
         self.commit_document(before, false)
@@ -2540,6 +2635,7 @@ impl RichTextEditor {
             TextFormatAction::SetFontSize(size) => self.set_font_size(*size),
             TextFormatAction::SetColor(color) => self.set_color(color.clone()),
             TextFormatAction::SetHighlight(highlight) => self.set_highlight(highlight.clone()),
+            TextFormatAction::SetBackground(color) => self.set_background(color.clone()),
             TextFormatAction::SetAlignment(alignment) => self.set_alignment(*alignment),
             TextFormatAction::ToggleList(kind) => self.toggle_list(*kind),
             TextFormatAction::IncreaseIndent => self.increase_indent(),
@@ -4887,6 +4983,7 @@ mod tests {
                 }],
                 ..Paragraph::default()
             }],
+            background: None,
         };
         for width in (5..420).step_by(17) {
             let width = width as f32;

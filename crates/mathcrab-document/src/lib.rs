@@ -44,7 +44,7 @@ pub use richtext::{
     MAX_HYPERLINK_URL_BYTES, MAX_INDENT_LEVEL, MAX_RICH_TEXT_EMBEDDED_MATH,
     MAX_RICH_TEXT_HYPERLINK_RUNS, MAX_RICH_TEXT_INLINES_PER_PARAGRAPH, MAX_RICH_TEXT_PARAGRAPHS,
     MAX_RICH_TEXT_TEXT_BYTES, NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument,
-    TextAlignment, TextRun, TextRunStyle, TextScript,
+    TextAlignment, TextDefaults, TextRun, TextRunStyle, TextScript,
 };
 pub use settings::{
     CalculationSettings, ComplexDisplay, DEFAULT_COMPLEX_THRESHOLD, DEFAULT_CTOL,
@@ -1494,6 +1494,8 @@ pub struct Worksheet {
     /// Margins stored with the document; `None` (omitted from canonical
     /// output) means the consumer's page setup applies.
     pub page_margins: Option<PageMargins>,
+    /// Look of new text blocks; omitted from canonical output when default.
+    pub text_defaults: TextDefaults,
     /// Free-form provenance/annotation map; omitted from canonical output when empty.
     pub metadata: Metadata,
     pub(crate) region_sizes: BTreeMap<u64, Size>,
@@ -1513,6 +1515,7 @@ impl Default for Worksheet {
             header_footer: HeaderFooterSet::default(),
             page_presentation: PagePresentation::default(),
             page_margins: None,
+            text_defaults: TextDefaults::default(),
             metadata: Metadata::new(),
             region_sizes: BTreeMap::new(),
             region_pages: BTreeMap::new(),
@@ -1532,6 +1535,7 @@ impl PartialEq for Worksheet {
             && self.header_footer == other.header_footer
             && self.page_presentation == other.page_presentation
             && self.page_margins == other.page_margins
+            && self.text_defaults == other.text_defaults
             && self.metadata == other.metadata
             && self.region_sizes == other.region_sizes
             && self.region_pages == other.region_pages

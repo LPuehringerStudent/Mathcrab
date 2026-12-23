@@ -245,6 +245,71 @@ pub const TEXT_HIGHLIGHT_PALETTE: &[ColorSwatch] = &[
     },
 ];
 
+/// Colors for the background of text blocks: light ones that keep text easy to
+/// read, then strong ones for banners.
+pub const TEXT_BACKGROUND_PALETTE: &[ColorSwatch] = &[
+    ColorSwatch {
+        name: "Light Yellow",
+        hex: "#fff4cc",
+    },
+    ColorSwatch {
+        name: "Light Orange",
+        hex: "#fde3cf",
+    },
+    ColorSwatch {
+        name: "Light Red",
+        hex: "#fadcdc",
+    },
+    ColorSwatch {
+        name: "Light Purple",
+        hex: "#e8def3",
+    },
+    ColorSwatch {
+        name: "Light Blue",
+        hex: "#d9e8f6",
+    },
+    ColorSwatch {
+        name: "Light Teal",
+        hex: "#d5eeec",
+    },
+    ColorSwatch {
+        name: "Light Green",
+        hex: "#deefd6",
+    },
+    ColorSwatch {
+        name: "Light Gray",
+        hex: "#ececec",
+    },
+    ColorSwatch {
+        name: "Gray",
+        hex: "#bfbfbf",
+    },
+    ColorSwatch {
+        name: "Dark Gray",
+        hex: "#404040",
+    },
+    ColorSwatch {
+        name: "Gold",
+        hex: "#ffc000",
+    },
+    ColorSwatch {
+        name: "Orange",
+        hex: "#c55a11",
+    },
+    ColorSwatch {
+        name: "Dark Red",
+        hex: "#a02020",
+    },
+    ColorSwatch {
+        name: "Dark Blue",
+        hex: "#1f4e79",
+    },
+    ColorSwatch {
+        name: "Dark Green",
+        hex: "#2e6b34",
+    },
+];
+
 /// Built-in math constant offered in the Symbols menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConstantPaletteItem {

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Text blocks can have a background color, on screen and in PDF, HTML and RTF
+  exports. Text, math and links without a color of their own stay readable on
+  dark backgrounds.
+- With nothing selected, the Text tab sets how text blocks added to the
+  worksheet from now on look (font, size, colors, bold, background). The
+  setting is saved with the worksheet; `.mcdx` import keeps it and the
+  backgrounds of text blocks. The tab says what its controls change.
+- Selected text blocks can be formatted as a whole, and plain text from old or
+  imported worksheets can be formatted at all.
 - The expressions and limits around a plot are real math: `sin(x)/x` is a
   fraction while it is typed, and all shortcuts, templates and symbols of the
   Math tab work there. The row of a tall expression grows and the plot makes

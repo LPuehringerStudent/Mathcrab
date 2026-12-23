@@ -1085,7 +1085,17 @@ fn render_region_html_at(
         }
         RegionKind::RichText(document) => {
             let _ = write!(out, "<div class=\"{}\"{}>", class("rich-text"), style_attr);
+            if let Some(background) = &document.background {
+                let _ = write!(
+                    out,
+                    "<div style=\"background-color:{}\">",
+                    escape_attr(&css_color(background))
+                );
+            }
             render_rich_text_html(document, evaluation, options, out);
+            if document.background.is_some() {
+                out.push_str("</div>");
+            }
             out.push_str("</div>\n");
         }
         RegionKind::Plot(plot) => {
@@ -2407,6 +2417,9 @@ fn collect_rtf_colors(worksheet: &Worksheet) -> Vec<(u8, u8, u8)> {
         }
     }
     fn collect_document(document: &RichTextDocument, colors: &mut Vec<(u8, u8, u8)>) {
+        if let Some(rgb) = document.background.as_deref().and_then(parse_hex_rgb) {
+            push_unique(colors, rgb);
+        }
         for paragraph in &document.paragraphs {
             for inline in &paragraph.inlines {
                 match inline {
@@ -2677,9 +2690,14 @@ fn render_rich_text_rtf(
     out: &mut String,
 ) {
     let mut numbered_counter = 0usize;
+    let shading = match rtf_color_index(document.background.as_deref(), colors) {
+        index if document.background.is_some() && index > 1 => format!("\\cbpat{index}"),
+        _ => String::new(),
+    };
     for paragraph in &document.paragraphs {
         render_paragraph_rtf(
             paragraph,
+            &shading,
             evaluation,
             options,
             colors,
@@ -2691,6 +2709,7 @@ fn render_rich_text_rtf(
 
 fn render_paragraph_rtf(
     paragraph: &Paragraph,
+    shading: &str,
     _evaluation: &Evaluation,
     _options: &FormatOptions,
     colors: &[(u8, u8, u8)],
@@ -2711,7 +2730,10 @@ fn render_paragraph_rtf(
         crate::NamedTextStyle::Normal => 22,
     };
     let indent = u32::from(paragraph.style.indent_level) * 360;
-    let _ = write!(out, "\\pard\\plain\\f0{align}\\fs{size}\\li{indent} ");
+    let _ = write!(
+        out,
+        "\\pard\\plain\\f0{align}\\fs{size}\\li{indent}{shading} "
+    );
     match paragraph.style.list_kind {
         ListKind::Bullet => out.push_str("\\bullet  "),
         ListKind::Numbered => {
