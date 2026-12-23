@@ -8934,15 +8934,27 @@ impl MathcrabApp {
                     }
                 }
                 egui::Key::ArrowLeft => {
+                    ctx.input_mut(|input| {
+                        input.consume_key(modifiers, egui::Key::ArrowLeft);
+                    });
                     self.apply_math_action(MathEditAction::MoveLeft);
                 }
                 egui::Key::ArrowRight => {
+                    ctx.input_mut(|input| {
+                        input.consume_key(modifiers, egui::Key::ArrowRight);
+                    });
                     self.apply_math_action(MathEditAction::MoveRight);
                 }
                 egui::Key::ArrowUp => {
+                    ctx.input_mut(|input| {
+                        input.consume_key(modifiers, egui::Key::ArrowUp);
+                    });
                     self.apply_math_action(MathEditAction::MoveUp);
                 }
                 egui::Key::ArrowDown => {
+                    ctx.input_mut(|input| {
+                        input.consume_key(modifiers, egui::Key::ArrowDown);
+                    });
                     self.apply_math_action(MathEditAction::MoveDown);
                 }
                 egui::Key::Backspace => {
@@ -9072,13 +9084,35 @@ impl MathcrabApp {
                         self.history.break_coalescing();
                     }
                     egui::Key::ArrowLeft => {
+                        ctx.input_mut(|input| {
+                            input.consume_key(modifiers, egui::Key::ArrowLeft);
+                        });
                         self.mutate_active_rich_editor(|editor| {
                             editor.move_embedded_edit_left(extend)
                         });
                     }
                     egui::Key::ArrowRight => {
+                        ctx.input_mut(|input| {
+                            input.consume_key(modifiers, egui::Key::ArrowRight);
+                        });
                         self.mutate_active_rich_editor(|editor| {
                             editor.move_embedded_edit_right(extend)
+                        });
+                    }
+                    egui::Key::ArrowUp => {
+                        ctx.input_mut(|input| {
+                            input.consume_key(modifiers, egui::Key::ArrowUp);
+                        });
+                        self.mutate_active_rich_editor(|editor| {
+                            editor.move_embedded_edit_up(extend)
+                        });
+                    }
+                    egui::Key::ArrowDown => {
+                        ctx.input_mut(|input| {
+                            input.consume_key(modifiers, egui::Key::ArrowDown);
+                        });
+                        self.mutate_active_rich_editor(|editor| {
+                            editor.move_embedded_edit_down(extend)
                         });
                     }
                     egui::Key::Backspace => {
@@ -10342,6 +10376,41 @@ impl MathcrabApp {
             };
             let offset = geometry.hit_test(text, local);
             self.editor.set_caret(offset);
+        } else if self.active_math_editing()
+            && let Some(region_id) = self.editor.active_region()
+            && let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id)
+        {
+            let page_origin = self.sheet.page_origin(region.page);
+            let content_origin = Point {
+                x: page_origin.x + region.pos.x + REGION_PADDING,
+                y: page_origin.y + region.pos.y + REGION_PADDING,
+            };
+            let local = Point {
+                x: doc_point.x - content_origin.x,
+                y: doc_point.y - content_origin.y,
+            };
+            let style = LayoutStyle::new(MATH_FONT_SIZE);
+            let eval_text = match &region.kind {
+                RegionDisplayKind::Math { outcome, .. } => {
+                    self.active_eval_embedded_text(region_id, outcome.as_ref())
+                }
+                RegionDisplayKind::Text { .. }
+                | RegionDisplayKind::RichText { .. }
+                | RegionDisplayKind::Plot { .. } => None,
+            };
+            let defined_names = self.defined_names_up_to(region_id);
+            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
+            if let Some((_, se)) = &mut self.struct_editor {
+                let (_, slot_map) = se.to_layout_box_with_eval_and_units(
+                    &style,
+                    shaper,
+                    eval_text.as_deref(),
+                    Some(&unit_pred),
+                );
+                if se.place_cursor_at_point(local, &slot_map, shaper) {
+                    se.apply(MathEditAction::ExpandSelection);
+                }
+            }
         }
         true
     }
@@ -11627,7 +11696,11 @@ impl MathcrabApp {
                                         eval_text.as_deref(),
                                         Some(&unit_pred),
                                     );
-                                    se.place_cursor_at_point(local, &slot_map, &shaper);
+                                    if se.place_cursor_at_point(local, &slot_map, &shaper)
+                                        && response.double_clicked()
+                                    {
+                                        se.apply(MathEditAction::ExpandSelection);
+                                    }
                                 }
                             }
                         } else if self.active_rich_text_editing() {
@@ -12351,8 +12424,28 @@ impl MathcrabApp {
             let focus_is_elsewhere = self.any_dialog_open()
                 || (self.find_open && self.find_field_focused)
                 || egui::Popup::is_any_open(ui.ctx());
-            if !focus_is_elsewhere && (editing || pending_focus_id == Some(region.id)) {
+            // Only request focus when the target does not already own it.
+            // Re-requesting every frame replaces egui's FocusWidget (dropping
+            // the arrow-key lock filter) and lets arrow keys navigate focus
+            // away to another region while math editing is active.
+            if !focus_is_elsewhere
+                && !region_has_focus
+                && (editing || pending_focus_id == Some(region.id))
+            {
                 region_response.request_focus();
+            }
+            if !focus_is_elsewhere && (editing || pending_focus_id == Some(region.id)) {
+                ui.memory_mut(|memory| {
+                    memory.set_focus_lock_filter(
+                        accessibility_id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            tab: editing,
+                            escape: true,
+                        },
+                    );
+                });
             }
         }
         self.plot_hover = plot_hover_now;
