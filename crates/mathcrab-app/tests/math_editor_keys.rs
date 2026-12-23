@@ -359,3 +359,398 @@ fn space_and_backspace_after_a_fraction_delete_the_selected_fraction() {
     assert_focus_stays(&harness, first, second);
     let _ = fs::remove_dir_all(dir);
 }
+
+/// A press of one key, or typed characters.
+#[derive(Debug, Clone, Copy)]
+enum Input {
+    /// Characters typed one by one; a blank is a real Space press.
+    Type(&'static str),
+    Press(egui::Key),
+    Ctrl(egui::Key),
+    Shift(egui::Key),
+    Paste(&'static str),
+}
+
+use Input::{Ctrl, Paste, Press, Shift, Type};
+use egui::Key;
+
+fn send(harness: &mut Harness<'static, MathcrabApp>, inputs: &[Input]) {
+    for input in inputs {
+        match *input {
+            Type(text) => {
+                for ch in text.chars() {
+                    // Keyboards report Space as a key and as text in one frame.
+                    let events = &mut harness.input_mut().events;
+                    if ch == ' ' {
+                        events.push(egui::Event::Key {
+                            key: Key::Space,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    events.push(egui::Event::Text(ch.to_string()));
+                    harness.run();
+                }
+            }
+            Press(key) => harness.key_press(key),
+            Ctrl(key) => harness.key_press_modifiers(egui::Modifiers::COMMAND, key),
+            Shift(key) => harness.key_press_modifiers(egui::Modifiers::SHIFT, key),
+            Paste(text) => harness.event(egui::Event::Paste(text.to_string())),
+        }
+        harness.run();
+    }
+}
+
+/// App with one empty math region being edited.
+fn new_math_region(dir: &Path) -> (Harness<'static, MathcrabApp>, u64) {
+    let app = app_for_worksheet(dir, &Worksheet::new("typing"));
+    let mut harness = build_harness(app);
+    let id = harness
+        .state_mut()
+        .create_region_on_current_page(mathcrab_app::worksheet_authoring::RegionTool::Math)
+        .expect("math region");
+    harness.run();
+    (harness, id)
+}
+
+fn source(harness: &Harness<'static, MathcrabApp>) -> String {
+    harness
+        .state()
+        .editor()
+        .active_source()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn assert_sequences(label: &str, cases: &[(&[Input], &str)]) {
+    let dir = temp_dir(label);
+    let (mut harness, _) = new_math_region(&dir);
+    for (inputs, expected) in cases {
+        send(&mut harness, &[Ctrl(Key::A), Press(Key::Backspace)]);
+        assert_eq!(source(&harness), "", "region is cleared before {inputs:?}");
+        send(&mut harness, inputs);
+        assert_eq!(source(&harness), *expected, "{inputs:?}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn typed_sequences_build_the_expected_expression() {
+    assert_sequences(
+        "typing-table",
+        &[
+            // Implicit multiplication and calls.
+            (&[Type("(a+b)c")], "(a + b) * c"),
+            (&[Type("f(x)y")], "f(x) * y"),
+            (&[Type("2(x+1)")], "2 * (x + 1)"),
+            (&[Type("3.14(r)")], "3.14 * (r)"),
+            (&[Type("(a+b)(c+d)")], "(a + b) * (c + d)"),
+            (&[Type("f(x)(y)")], "f(x) * (y)"),
+            (&[Type("x+2(y)")], "x + 2 * (y)"),
+            (&[Type("sin(x)")], "sin(x)"),
+            (&[Type("f'(x)")], "f'(x)"),
+            (&[Type("a+b  (")], "(a + b)"),
+            // Each implicit product is one undo step.
+            (&[Type("2("), Ctrl(Key::Z)], "2"),
+            (&[Type("(a)("), Ctrl(Key::Z)], "(a)"),
+            (&[Type("3m"), Ctrl(Key::Z)], "3"),
+            // Numbers and units.
+            (&[Type("3 m")], "3 * m"),
+            (&[Type("3m")], "3 * m"),
+            (&[Type("75 kg")], "75 * kg"),
+            (&[Type("3 eV")], "3 * eV"),
+            (&[Type("3eV")], "3 * eV"),
+            (&[Type("2e3")], "2e3"),
+            (&[Type("3m^2")], "3 * m^2"),
+            (&[Type("3 /4")], "3 / 4"),
+            (&[Type("3 +4")], "3 + 4"),
+            (&[Type("3 4")], "4"),
+            // Space still widens anything but a lone name.
+            (&[Type("a+b  /c")], "(a + b) / c"),
+            // Absolute values.
+            (&[Type("|x|+1")], "abs(x) + 1"),
+            (&[Type("|1/2|+1")], "abs(1 / 2) + 1"),
+            (&[Type("|a+|b||*c")], "abs(a + abs(b)) * c"),
+            // Strings.
+            (&[Type("a+\"hi\"")], "a + \"hi\""),
+            (&[Type("a+\"hi you\"+b")], "a + \"hi you\" + b"),
+            (&[Type("f(\"a\",\"b\")")], "f(\"a\", \"b\")"),
+        ],
+    );
+}
+
+#[test]
+fn operators_split_the_token_at_the_caret() {
+    let left = Press(Key::ArrowLeft);
+    assert_sequences(
+        "split-table",
+        &[
+            (&[Type("abcd"), left, left, Type("+")], "ab + cd"),
+            (&[Type("abcd"), left, left, Type("+x")], "ab + xcd"),
+            (&[Type("abcd"), left, left, Type("-")], "ab - cd"),
+            (&[Type("abcd"), left, left, Type("*")], "ab * cd"),
+            (&[Type("abcd"), left, left, Type("/")], "ab / cd"),
+            (&[Type("abcd"), left, left, Type("^")], "ab^cd"),
+            (&[Type("abcd"), left, left, Type(":")], "ab := cd"),
+            (&[Type("abcd"), left, left, Type(":=")], "ab := cd"),
+            (&[Type("abcd"), left, left, Type("<")], "ab < cd"),
+            (&[Type("abcd"), left, left, Type("<=")], "ab <= cd"),
+            (&[Type("x*1234"), left, left, Type("+")], "x * 12 + 34"),
+            (&[Type("b"), left, Type("-")], "-b"),
+            (&[Type("b"), left, Type("-a")], "-ab"),
+            (&[Type("b^2"), Press(Key::Home), Type("-")], "-b^2"),
+            (&[Type("b"), left, Type("+")], "▯ + b"),
+            (&[Type("b"), left, Type("+a")], "a + b"),
+            (&[Type("b"), left, Type("/a")], "a / b"),
+            (&[Type("abcd"), left, left, Type("+"), Ctrl(Key::Z)], "abcd"),
+        ],
+    );
+}
+
+#[test]
+fn equals_inside_a_name_moves_the_rest_to_the_unit_slot() {
+    let dir = temp_dir("split-equals");
+    let (mut harness, _) = new_math_region(&dir);
+    let left = Press(Key::ArrowLeft);
+    send(&mut harness, &[Type("abcd"), left, left, Type("=")]);
+    let editor = harness.state().struct_editor().unwrap();
+    assert_eq!(editor.to_canonical_source(), "ab = cd");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pasted_expressions_keep_their_structure() {
+    assert_sequences(
+        "paste-table",
+        &[
+            (&[Type("1+"), Paste("a/b + c")], "1 + a / b + c"),
+            (
+                &[Type("1+"), Paste("a/b + c"), Type("+d")],
+                "1 + a / b + c + d",
+            ),
+            (&[Type("1+"), Paste("a/b + c"), Ctrl(Key::Z)], "1 + ▯"),
+            (&[Type("x+y"), Paste("- a/b + c")], "x + y - a / b + c"),
+            (&[Type("2"), Paste("(a/b + c)")], "2 * (a / b + c)"),
+            (&[Type("sin"), Paste("(a/b + c)")], "sin(a / b + c)"),
+            (&[Type("a+bc "), Paste("x/y")], "a + x / y"),
+            (&[Type("ab"), Paste("c")], "abc"),
+            (&[Type("x:3 "), Paste("a+b")], "x := a + b"),
+            (&[Type("a+\""), Paste("p/q r")], "a + \"p/q r\""),
+            // Fragments that do not parse are still typed.
+            (&[Type("a"), Paste("*2")], "a * 2"),
+        ],
+    );
+}
+
+#[test]
+fn home_end_and_term_navigation_place_the_caret() {
+    let home = Press(Key::Home);
+    let end = Press(Key::End);
+    let ctrl_left = Ctrl(Key::ArrowLeft);
+    let ctrl_right = Ctrl(Key::ArrowRight);
+    assert_sequences(
+        "nav-table",
+        &[
+            (&[Type("ab+cd"), home, Type("x")], "xab + cd"),
+            (&[Type("ab+cd"), home, end, Type("x")], "ab + cdx"),
+            (&[Type("y:1/2"), home, Type("x")], "xy := 1 / 2"),
+            (&[Type("1/2"), home, end, Type("+3")], "1 / 2 + 3"),
+            (&[Type("ab+cd"), ctrl_left, Type("x")], "ab + xcd"),
+            (
+                &[Type("ab+cd"), ctrl_left, ctrl_left, Type("x")],
+                "xab + cd",
+            ),
+            (
+                &[Type("(a+b)+cd"), ctrl_left, ctrl_left, Type("x")],
+                "(xa + b) + cd",
+            ),
+            (&[Type("ab+cd"), home, ctrl_right, Type("x")], "abx + cd"),
+            (
+                &[Type("ab+cd"), home, ctrl_right, ctrl_right, Type("x")],
+                "ab + cdx",
+            ),
+            (
+                &[Type("a+sin(x)"), home, ctrl_right, ctrl_right, Type("*b")],
+                "a + sin(x) * b",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn shift_keys_select_and_never_just_move() {
+    let shift = |key| Shift(key);
+    let del = Press(Key::Delete);
+    assert_sequences(
+        "select-table",
+        &[
+            (&[Type("a+bc"), shift(Key::ArrowLeft), del], "a + ▯"),
+            (
+                &[
+                    Type("a+bc"),
+                    shift(Key::ArrowLeft),
+                    shift(Key::ArrowLeft),
+                    Type("/2"),
+                ],
+                "(a + bc) / 2",
+            ),
+            (
+                &[Type("a+bc"), Press(Key::Home), shift(Key::ArrowRight), del],
+                "▯ + bc",
+            ),
+            (
+                &[
+                    Type("a+bc"),
+                    Press(Key::Home),
+                    shift(Key::ArrowRight),
+                    shift(Key::ArrowRight),
+                    Type("^2"),
+                ],
+                "(a + bc)^2",
+            ),
+            (
+                &[Type("(a+b)"), shift(Key::ArrowLeft), Type("/2")],
+                "((a + b)) / 2",
+            ),
+            (
+                &[Type("y:a+b*c"), shift(Key::Home), Type("/2")],
+                "y := (a + b * c) / 2",
+            ),
+            (
+                &[Type("a+b*c"), Press(Key::Home), shift(Key::End), Type("/2")],
+                "(a + b * c) / 2",
+            ),
+            (
+                &[
+                    Type("a+bc"),
+                    shift(Key::ArrowUp),
+                    shift(Key::ArrowUp),
+                    shift(Key::ArrowDown),
+                    del,
+                ],
+                "a + ▯",
+            ),
+            (
+                &[
+                    Type("a+bc"),
+                    shift(Key::ArrowUp),
+                    shift(Key::ArrowUp),
+                    Ctrl(Key::Space),
+                    del,
+                ],
+                "a + ▯",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn space_after_a_lone_name_turns_the_region_into_text() {
+    let dir = temp_dir("space-text");
+    let (mut harness, id) = new_math_region(&dir);
+    let position = harness.state().document().worksheet.region(id).unwrap().pos;
+    send(&mut harness, &[Type("hello world")]);
+    let app = harness.state();
+    assert_eq!(app.editing_region(), Some(id));
+    assert!(app.struct_editor().is_none());
+    let region = app.document().worksheet.region(id).unwrap();
+    assert_eq!(region.pos, position);
+    assert!(matches!(region.kind, RegionKind::RichText(_)));
+    let text = |harness: &Harness<'static, MathcrabApp>| {
+        harness
+            .state()
+            .editor()
+            .region_rich_text_document(id)
+            .map(RichTextDocument::plain_text)
+    };
+    assert_eq!(text(&harness).as_deref(), Some("hello world"));
+
+    // Undo removes the typed text, then restores the math region.
+    for _ in 0..5 {
+        send(&mut harness, &[Ctrl(Key::Z)]);
+    }
+    assert_eq!(text(&harness).as_deref(), Some("hello "));
+    send(&mut harness, &[Ctrl(Key::Z)]);
+    assert!(matches!(
+        harness
+            .state()
+            .document()
+            .worksheet
+            .region(id)
+            .unwrap()
+            .kind,
+        RegionKind::Math(_)
+    ));
+    assert_eq!(source(&harness), "hello");
+    send(&mut harness, &[Type("2")]);
+    assert_eq!(source(&harness), "hello2");
+
+    // Anything but a lone name keeps selecting.
+    send(&mut harness, &[Type("+b ")]);
+    let editor = harness.state().struct_editor().expect("still math");
+    assert!(editor.cursor().has_selection());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn escape_drops_the_selection_before_leaving_the_region() {
+    let dir = temp_dir("escape");
+    let (mut harness, id) = new_math_region(&dir);
+    let shift_up = Shift(Key::ArrowUp);
+    for select in [
+        &[Type(" ")][..],
+        &[shift_up, shift_up][..],
+        &[Ctrl(Key::A)][..],
+    ] {
+        send(&mut harness, &[Ctrl(Key::A), Type("a+b")]);
+        send(&mut harness, select);
+        assert!(
+            harness
+                .state()
+                .struct_editor()
+                .unwrap()
+                .cursor()
+                .has_selection()
+        );
+        send(&mut harness, &[Press(Key::Escape)]);
+        assert_eq!(harness.state().editing_region(), Some(id));
+        assert!(
+            !harness
+                .state()
+                .struct_editor()
+                .unwrap()
+                .cursor()
+                .has_selection()
+        );
+        // The caret is still at the end and typing goes on.
+        send(&mut harness, &[Type("c")]);
+        assert_eq!(source(&harness), "a + bc");
+    }
+    send(&mut harness, &[Press(Key::Escape)]);
+    assert_eq!(harness.state().editing_region(), None);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn home_and_end_stay_in_the_program_line() {
+    let dir = temp_dir("program-line");
+    let mut worksheet = Worksheet::new("program");
+    let id = worksheet.add(
+        Position { x: 72.0, y: 72.0 },
+        RegionKind::Math(parse("f(x) := { a + b; c + d }")),
+    );
+    let mut harness = build_harness(app_for_worksheet(&dir, &worksheet));
+    enter_edit(&mut harness, id);
+    send(&mut harness, &[Press(Key::Home), Type("y")]);
+    assert!(source(&harness).contains("yc + d"), "{}", source(&harness));
+    send(&mut harness, &[Press(Key::End), Type("z")]);
+    assert!(source(&harness).contains("yc + dz"), "{}", source(&harness));
+    send(
+        &mut harness,
+        &[Press(Key::ArrowUp), Press(Key::Home), Type("w")],
+    );
+    assert!(source(&harness).contains("wa + b"), "{}", source(&harness));
+    let _ = fs::remove_dir_all(dir);
+}

@@ -3665,12 +3665,10 @@ impl MathcrabApp {
         let mut prev_non_space: Option<char> = None;
         for (idx, &ch) in chars.iter().enumerate() {
             let effective_ch = if multi_char && ch == ' ' {
-                let in_string = self.struct_editor.as_ref().is_some_and(|(_, se)| {
-                    matches!(
-                        se.node_at(&se.cursor().path),
-                        Some(MathEditNode::StringLit(_))
-                    )
-                });
+                let in_string = self
+                    .struct_editor
+                    .as_ref()
+                    .is_some_and(|(_, se)| se.cursor_in_string());
                 if in_string {
                     Some(' ')
                 } else {
@@ -3723,6 +3721,16 @@ impl MathcrabApp {
         }
     }
 
+    /// Select the whole expression (`Ctrl+A`, `Ctrl+Shift+Space`).
+    fn select_all_math(&mut self) {
+        self.struct_select_all = true;
+        if let Some((_, se)) = &mut self.struct_editor {
+            while se.apply(MathEditAction::ExpandSelection) == MathEditOutcome::Changed {}
+        }
+        self.editor.select_all();
+        self.history.break_coalescing();
+    }
+
     fn copy_math_selection(&self) -> Option<String> {
         let (region_id, se) = self.struct_editor.as_ref()?;
         if self.editor.active_region() != Some(*region_id) {
@@ -3761,18 +3769,84 @@ impl MathcrabApp {
         }
         let replace_all = self.struct_select_all
             || self.struct_editor.as_ref().is_some_and(|(_, se)| {
+                // A selected side of a definition is only one operand.
                 matches!(se.stmt(), MathEditStmt::Bare(MathEditNode::Placeholder))
-                    || (se.cursor().has_selection() && se.selected_path().len() <= 1)
+                    || (matches!(se.stmt(), MathEditStmt::Bare(_))
+                        && se.cursor().has_selection()
+                        && se.selected_path().len() <= 1)
             });
-        self.struct_select_all = false;
         if replace_all && let Ok(parsed) = StructEditor::from_source(text) {
+            self.struct_select_all = false;
             if let Some((_, se)) = &mut self.struct_editor {
-                *se = parsed;
+                se.replace_with(parsed);
             }
             self.sync_struct_editor_to_session();
             return;
         }
-        self.apply_math_text(text);
+        let pasted = !self.struct_select_all
+            && self
+                .struct_editor
+                .as_mut()
+                .is_some_and(|(_, se)| se.paste_source(text) == MathEditOutcome::Changed);
+        if pasted {
+            self.sync_struct_editor_to_session();
+        } else {
+            self.apply_math_text(text);
+        }
+    }
+
+    /// `Space` in the active math region: behind the only name of a region it
+    /// turns the region into text, anywhere else it widens the selection.
+    ///
+    /// Mirrors Prime's `CanConvertToTextRegion`. Solve block bands only hold
+    /// math, so their equations are never converted.
+    fn insert_math_space(&mut self) {
+        let name = self.struct_editor.as_ref().and_then(|(region_id, se)| {
+            let in_band =
+                document_regions::solve_block_role_of(&self.document.worksheet, *region_id)
+                    .is_some();
+            (!self.struct_select_all && !in_band)
+                .then(|| se.lone_identifier())
+                .flatten()
+                .map(|name| (*region_id, name.to_string()))
+        });
+        if let Some((region_id, name)) = name
+            && self.convert_math_region_to_text(region_id, &format!("{name} "))
+        {
+            return;
+        }
+        self.apply_math_action(MathEditAction::InsertChar(' '));
+    }
+
+    /// Replace the math region being edited by a text region holding `text`,
+    /// in the same place and as one undo step, and keep editing at its end.
+    fn convert_math_region_to_text(&mut self, region_id: u64, text: &str) -> bool {
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        let document = RichTextDocument::from_plain_text(text);
+        let Some(region) =
+            document_regions::find_region_mut(&mut self.document.worksheet, region_id)
+        else {
+            return false;
+        };
+        region.kind = RegionKind::RichText(document.clone());
+        region.display_unit = None;
+        region.result_format = None;
+        self.display_units.remove(&region_id);
+        self.editor.close_region();
+        self.editor.register_rich_text_region(region_id, &document);
+        self.editor
+            .open_rich_text_region(&self.document.worksheet, region_id);
+        if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+            editor.move_document_end(false);
+        }
+        self.editor.touch_rich_text_region(region_id);
+        self.struct_editor = None;
+        self.struct_select_all = false;
+        self.active_slot_map = None;
+        self.active_geometry = None;
+        self.prune_empty_region_on_exit = None;
+        self.finish_structural("convert math to text", before)
     }
 
     /// Force a full worksheet recalculation (`F5` / `Ctrl+F5` / Calculate Now).
@@ -8662,6 +8736,9 @@ impl MathcrabApp {
                 }
             )
         });
+        // The text event of the Space press that turned a math region into text
+        // must not add a second space to it.
+        let mut space_converted_region = false;
         for event in events {
             match event {
                 egui::Event::Copy => {
@@ -8738,6 +8815,9 @@ impl MathcrabApp {
                     }
                 }
                 egui::Event::Text(text) => {
+                    if text == " " && std::mem::take(&mut space_converted_region) {
+                        continue;
+                    }
                     if self.active_rich_text_editing() {
                         if self
                             .editor
@@ -8749,7 +8829,10 @@ impl MathcrabApp {
                             self.apply_rich_edit("type", |editor| editor.insert_text(&text));
                         }
                     } else if self.active_math_editing() {
-                        if text == " " && has_space_key {
+                        if text == " " {
+                            if !has_space_key {
+                                self.insert_math_space();
+                            }
                             continue;
                         }
                         self.apply_math_text(&text);
@@ -8815,7 +8898,11 @@ impl MathcrabApp {
                     modifiers,
                     ..
                 } => {
+                    let was_math = self.active_math_editing();
                     self.handle_editor_key(ctx, key, modifiers);
+                    if key == egui::Key::Space && was_math && self.active_rich_text_editing() {
+                        space_converted_region = true;
+                    }
                 }
                 _ => {}
             }
@@ -8981,6 +9068,8 @@ impl MathcrabApp {
                             // Prime 12 `EquationCommands.cs`: InsertPi = Ctrl+Shift+P.
                             self.apply_math_text("π");
                         }
+                        // Prime 12 `EquationCommands.cs`: FullyExpandScope.
+                        egui::Key::Space => self.select_all_math(),
                         _ => {
                             if let Some(action) = self.prime_math_shortcut(key, true) {
                                 self.apply_math_action(action);
@@ -9012,15 +9101,21 @@ impl MathcrabApp {
                             self.perform_redo();
                         }
                     }
-                    egui::Key::A => {
-                        self.struct_select_all = true;
-                        if let Some((_, se)) = &mut self.struct_editor {
-                            while se.apply(MathEditAction::ExpandSelection)
-                                == MathEditOutcome::Changed
-                            {}
-                        }
-                        self.editor.select_all();
-                        self.history.break_coalescing();
+                    egui::Key::A => self.select_all_math(),
+                    // Prime 12 `EquationCommands.cs`: NavigateLeftByTerm,
+                    // NavigateRightByTerm and ContractScope.
+                    egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowDown => {
+                        ctx.input_mut(|input| {
+                            input.consume_key(modifiers, key);
+                        });
+                        self.apply_math_action(match key {
+                            egui::Key::ArrowLeft => MathEditAction::MoveTermLeft,
+                            egui::Key::ArrowRight => MathEditAction::MoveTermRight,
+                            _ => MathEditAction::ShrinkSelection,
+                        });
+                    }
+                    egui::Key::Space => {
+                        self.apply_math_action(MathEditAction::ShrinkSelection);
                     }
                     egui::Key::C => {
                         if let Some(text) = self.copy_math_selection() {
@@ -9064,7 +9159,13 @@ impl MathcrabApp {
             match key {
                 egui::Key::Escape => {
                     let region = self.editor.active_region();
-                    self.finish_editing();
+                    // Prime's `FullyContractScope`: the first press only drops
+                    // the selection.
+                    if self.apply_math_action(MathEditAction::ContractSelection)
+                        == MathEditOutcome::NoOp
+                    {
+                        self.finish_editing();
+                    }
                     self.pending_region_focus = region;
                 }
                 egui::Key::Enter => {
@@ -9107,35 +9208,65 @@ impl MathcrabApp {
                             self.apply_math_action(MathEditAction::ShrinkSelection);
                         }
                     } else {
-                        self.apply_math_action(MathEditAction::InsertChar(' '));
+                        self.insert_math_space();
                     }
                 }
                 egui::Key::ArrowLeft => {
                     ctx.input_mut(|input| {
                         input.consume_key(modifiers, egui::Key::ArrowLeft);
                     });
-                    self.apply_math_action(MathEditAction::MoveLeft);
+                    self.apply_math_action(if modifiers.shift {
+                        MathEditAction::SelectLeft
+                    } else {
+                        MathEditAction::MoveLeft
+                    });
                 }
                 egui::Key::ArrowRight => {
                     ctx.input_mut(|input| {
                         input.consume_key(modifiers, egui::Key::ArrowRight);
                     });
-                    self.apply_math_action(MathEditAction::MoveRight);
+                    self.apply_math_action(if modifiers.shift {
+                        MathEditAction::SelectRight
+                    } else {
+                        MathEditAction::MoveRight
+                    });
                 }
                 egui::Key::ArrowUp => {
                     ctx.input_mut(|input| {
                         input.consume_key(modifiers, egui::Key::ArrowUp);
                     });
-                    self.apply_math_action(MathEditAction::MoveUp);
+                    self.apply_math_action(if modifiers.shift {
+                        MathEditAction::ExpandSelection
+                    } else {
+                        MathEditAction::MoveUp
+                    });
                 }
                 egui::Key::ArrowDown => {
                     ctx.input_mut(|input| {
                         input.consume_key(modifiers, egui::Key::ArrowDown);
                     });
-                    self.apply_math_action(MathEditAction::MoveDown);
+                    self.apply_math_action(if modifiers.shift {
+                        MathEditAction::ShrinkSelection
+                    } else {
+                        MathEditAction::MoveDown
+                    });
                 }
                 egui::Key::Backspace => {
                     self.apply_math_action(MathEditAction::Backspace);
+                }
+                egui::Key::Home => {
+                    self.apply_math_action(if modifiers.shift {
+                        MathEditAction::SelectToStart
+                    } else {
+                        MathEditAction::MoveToStart
+                    });
+                }
+                egui::Key::End => {
+                    self.apply_math_action(if modifiers.shift {
+                        MathEditAction::SelectToEnd
+                    } else {
+                        MathEditAction::MoveToEnd
+                    });
                 }
                 egui::Key::Delete => {
                     self.apply_math_action(MathEditAction::Delete);

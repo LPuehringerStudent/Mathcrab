@@ -18,7 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Left-, center- and right-aligned header/footer items share one line when they
   fit, on the canvas and in PDF, HTML and RTF exports (#173).
 
+- `Home`/`End` move to the start or end of an expression or program line,
+  `Ctrl+Left`/`Ctrl+Right` move by whole tokens and structures, and
+  `Shift+Left`/`Right`/`Up`/`Home`/`End` extend the selection in the math editor.
+  `Shift+Down`, `Ctrl+Down` and `Ctrl+Space` shrink it and `Ctrl+Shift+Space`
+  selects everything, as in Mathcad Prime.
+- `Space` after the first word of a new math region turns the region into text,
+  so notes can be typed directly on the page. Undo brings the math region back.
+
 ### Changed
+- `Escape` in a math region first drops the selection; a second press leaves the
+  region.
+- A letter typed after a number multiplies: both `3m` and `3 m` give `3 * m`.
 - In the math editor, `)` places the caret right after the group instead of
   selecting it, and text typed right after a fraction, power, group or call
   multiplies it: `(1/2)x` gives `(1/2) * x`.
@@ -27,6 +38,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- `2(x+1)` and `(a+b)(c+d)` multiply instead of pulling the first factor into
+  the new group.
+- Operators typed inside a name or number split it at the caret: `+` in `ab|cd`
+  gives `ab + cd`. In front of an operand, `-` negates it and other operators
+  leave an empty slot on their left.
+- A second `|` closes an absolute value instead of nesting another one, so
+  `|x|+1` gives `abs(x) + 1`.
+- `"` inside math starts a string, and a second one at its end closes it.
+- Pasted expressions keep their structure and are undone in one step: pasting
+  `a/b + c` after `1+` gives `1 + a / b + c`. Pasting over a selected side of a
+  definition no longer replaces the whole definition.
 - Text regions without an explicit size keep their line breaks when moved, and
   their box fits the text, so short labels can be placed anywhere across the
   page. Moved regions may extend past the right page edge, as in Prime (#167).
