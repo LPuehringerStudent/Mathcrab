@@ -1,7 +1,7 @@
 //! Rewrites, continued fractions and integral transforms.
 
 use crate::assume::AssumptionSet;
-use crate::canonical::normalize_budgeted_cancel;
+use crate::canonical::normalize_budgeted_cancel_ref;
 use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
@@ -166,7 +166,7 @@ impl<'a> RewriteCtx<'a> {
     }
 
     fn norm(&self, expr: &SymbolicExpr) -> Result<SymbolicExpr, SymbolicError> {
-        normalize_budgeted_cancel(expr, self.budget, self.cancel)
+        normalize_budgeted_cancel_ref(expr, self.budget, self.cancel)
     }
 
     fn rewrite(
@@ -873,13 +873,13 @@ fn split_complex_parts(expr: &SymbolicExpr) -> Option<(SymbolicExpr, SymbolicExp
                     SymbolicExpr::Mul(vec![real, fi]),
                     SymbolicExpr::Mul(vec![imaginary, fr]),
                 ]);
-                real = normalize_budgeted_cancel(
+                real = normalize_budgeted_cancel_ref(
                     &new_real,
                     &SymbolicBudget::default(),
                     &crate::error::NoCancel,
                 )
                 .ok()?;
-                imaginary = normalize_budgeted_cancel(
+                imaginary = normalize_budgeted_cancel_ref(
                     &new_imaginary,
                     &SymbolicBudget::default(),
                     &crate::error::NoCancel,
@@ -911,13 +911,13 @@ fn split_complex_parts(expr: &SymbolicExpr) -> Option<(SymbolicExpr, SymbolicExp
                         SymbolicExpr::Mul(vec![real.clone(), base_im.clone()]),
                         SymbolicExpr::Mul(vec![imaginary.clone(), base_re.clone()]),
                     ]);
-                    real = normalize_budgeted_cancel(
+                    real = normalize_budgeted_cancel_ref(
                         &new_real,
                         &SymbolicBudget::default(),
                         &crate::error::NoCancel,
                     )
                     .ok()?;
-                    imaginary = normalize_budgeted_cancel(
+                    imaginary = normalize_budgeted_cancel_ref(
                         &new_imaginary,
                         &SymbolicBudget::default(),
                         &crate::error::NoCancel,
@@ -985,7 +985,7 @@ fn polar_rewrite(
             let exp = util::builtin(BuiltinFunction::Exp, vec![exponent], budget, cancel)?;
             return util::mul(vec![SymbolicExpr::Exact(positive), exp], budget, cancel);
         }
-        return normalize_budgeted_cancel(expr, budget, cancel);
+        return normalize_budgeted_cancel_ref(expr, budget, cancel);
     }
     let Some((real, imaginary)) = split_complex_parts(expr) else {
         return Err(SymbolicError::Unsupported {
@@ -1019,7 +1019,7 @@ pub(crate) fn rewrite_expression(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    let canonical = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let canonical = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     if target == RewriteTarget::Polar {
         return polar_rewrite(&canonical, budget, cancel);
     }
@@ -1045,7 +1045,7 @@ pub(crate) fn continued_fraction_expression(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    let canonical = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let canonical = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     let max_terms = terms.unwrap_or(64);
     if max_terms == 0 {
         return Err(SymbolicError::InvalidInput {
@@ -1204,7 +1204,7 @@ fn laplace_transform(
             reason: "laplace recursion depth exceeded".into(),
         });
     }
-    let expr = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let expr = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     if expr.is_zero() {
         return Ok(util::zero());
     }
@@ -1513,7 +1513,7 @@ fn inverse_laplace_transform(
             reason: "inverse laplace recursion depth exceeded".into(),
         });
     }
-    let expr = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let expr = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     if expr.is_zero() {
         return Ok(util::zero());
     }
@@ -1749,7 +1749,7 @@ fn fourier_transform(
             reason: "fourier recursion depth exceeded".into(),
         });
     }
-    let expr = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let expr = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     if expr.is_zero() {
         return Ok(util::zero());
     }
@@ -2028,7 +2028,7 @@ fn inverse_fourier_transform(
             reason: "inverse fourier recursion depth exceeded".into(),
         });
     }
-    let expr = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let expr = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     if expr.is_zero() {
         return Ok(util::zero());
     }
@@ -2185,7 +2185,7 @@ fn z_transform(
             reason: "ztransform recursion depth exceeded".into(),
         });
     }
-    let expr = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let expr = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     if expr.is_zero() {
         return Ok(util::zero());
     }
@@ -2593,7 +2593,7 @@ fn inverse_z_transform(
             reason: "inverse ztransform recursion depth exceeded".into(),
         });
     }
-    let expr = normalize_budgeted_cancel(expr, budget, cancel)?;
+    let expr = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     if expr.is_zero() {
         return Ok(util::zero());
     }

@@ -1,7 +1,7 @@
 //! Symbolic limits: substitution, series, L'Hôpital and infinity asymptotics.
 
 use crate::assume::AssumptionSet;
-use crate::canonical::normalize_budgeted_cancel;
+use crate::canonical::normalize_budgeted_cancel_ref;
 use crate::command::{LimitDirection, LimitResult};
 use crate::error::{CancelFlag, DomainError, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
@@ -18,8 +18,8 @@ pub(crate) fn limit_expression(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<LimitResult, SymbolicError> {
-    let expr = normalize_budgeted_cancel(expr, budget, cancel)?;
-    let point = normalize_budgeted_cancel(point, budget, cancel)?;
+    let expr = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
+    let point = normalize_budgeted_cancel_ref(point, budget, cancel)?;
     let result = if let Some(sign) = util::infinity_symbol(&point) {
         limit_at_infinity(&expr, variable, sign, direction, budget, cancel, 0)?
     } else {

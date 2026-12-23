@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::assume::Condition;
-use crate::canonical::normalize_budgeted_cancel;
+use crate::canonical::normalize_budgeted_cancel_ref;
 use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Symbol, SymbolicExpr, SymbolicFunction};
@@ -14,7 +14,7 @@ pub(crate) fn normalize(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    normalize_budgeted_cancel(expr, budget, cancel)
+    normalize_budgeted_cancel_ref(expr, budget, cancel)
 }
 
 /// Exact integer leaf under the active budget.
