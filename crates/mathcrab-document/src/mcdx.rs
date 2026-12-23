@@ -97,9 +97,9 @@ use crate::settings::{
 use crate::{
     Area, GridSize, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
     HeaderFooterRun, HeaderFooterRunContent, ImageContent, ImageFormat, ImageSource,
-    IncludeWorksheet, Page, PageMargins, PlotAxisExpressions, PlotRegion, Position, Region,
-    RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
-    UnitSystem, Worksheet,
+    IncludeWorksheet, POINTS_PER_CM, Page, PageMargins, PlotAxisExpressions, PlotRegion, Position,
+    Region, RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
+    UnitSystem, Worksheet, is_us_paper,
 };
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -136,8 +136,6 @@ const MAX_PICTURE_BYTES: u64 = 8 * 1024 * 1024;
 /// (96 per inch); worksheet positions use document points (72 per inch).
 /// Reference: `Ptc.Wpf.WpfUtils.DipsToPoints` (`dips / 96 * 72`).
 const POINTS_PER_DIP: f32 = 72.0 / 96.0;
-/// Points per centimetre, used by Prime's metric grid and margins.
-const POINTS_PER_CM: f32 = 72.0 / 2.54;
 /// Prime's standard margin on US paper (1 in).
 const US_STANDARD_MARGIN_PT: f32 = 72.0;
 
@@ -450,20 +448,6 @@ fn paginate_imported_regions(worksheet: &mut Worksheet, warnings: &mut Vec<McdxW
             format!("regions beyond page {MAX_IMPORTED_PAGES} were moved to the last page"),
         );
     }
-}
-
-/// Whether `page` is one of Prime's US paper sizes (Letter, Legal, Ledger).
-fn is_us_paper(page: Page) -> bool {
-    let (short, long) = if page.width <= page.height {
-        (page.width, page.height)
-    } else {
-        (page.height, page.width)
-    };
-    [(612.0, 792.0), (612.0, 1008.0), (792.0, 1224.0)]
-        .iter()
-        .any(|(width, height): &(f32, f32)| {
-            (short - width).abs() < 1.0 && (long - height).abs() < 1.0
-        })
 }
 
 /// Where Prime's header/footer body starts inside its band.

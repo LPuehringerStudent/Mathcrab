@@ -23,15 +23,16 @@ use mathcrab_document::{
     ParagraphStyle, Position, RichTextDocument, Size, TextAlignment, TextRunStyle,
 };
 
+use crate::page_grid::US_GRID_CELL_PT;
 use crate::page_presentation::{
-    FINE_GRID_SPACING_PT, HEADER_FOOTER_FIELDS, HeaderFooterBand, HeaderFooterContext,
-    HeaderFooterEntry, HeaderFooterEntryKind, HeaderFooterMathStyles,
+    HEADER_FOOTER_FIELDS, HeaderFooterBand, HeaderFooterContext, HeaderFooterEntry,
+    HeaderFooterEntryKind, HeaderFooterMathStyles,
 };
 use crate::render_bridge::Rect;
 use crate::rich_text_editor::{EmbeddedMathMetrics, RichTextEditor, RichTextMeasurer, RunFont};
 
 /// Spacing of the alignment grid shown in a band, in points.
-pub const HEADER_FOOTER_GRID_PT: f32 = FINE_GRID_SPACING_PT;
+pub const HEADER_FOOTER_GRID_PT: f32 = US_GRID_CELL_PT / 2.0;
 
 /// Band-local origin of the alignment grid (Mathcad's header/footer margins).
 pub const HEADER_FOOTER_GRID_ORIGIN: Position = Position { x: 18.0, y: 9.0 };

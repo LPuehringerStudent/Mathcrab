@@ -250,6 +250,18 @@ impl PageSetup {
         Rect::new(margins.left, margins.top, content_width, content_height)
     }
 
+    /// Margins a new worksheet gets: these margins, changed by less than half
+    /// a grid square so that only whole squares fit between them.
+    pub fn document_margins(&self) -> mathcrab_document::PageMargins {
+        let margins = self.margins.fitted_to_grid(self.page());
+        mathcrab_document::PageMargins {
+            left: margins.left,
+            top: margins.top,
+            right: margins.right,
+            bottom: margins.bottom,
+        }
+    }
+
     /// Short human-readable summary used by tooltips, status and tests.
     pub fn summary(&self) -> String {
         let setup = self.sanitized();

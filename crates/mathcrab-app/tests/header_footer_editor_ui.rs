@@ -592,7 +592,7 @@ fn formatting_applies_to_the_selected_item_and_alignment_follows_the_margins() {
     assert_eq!(rich.alignment, TextAlignment::Right);
     assert!(rich.runs[0].style.bold && rich.runs[0].style.underline);
     let (_, rect) = harness.state().header_footer_item_rects()[0];
-    assert!((rect.right() - 540.0).abs() < 0.5, "{rect:?}");
+    assert!((rect.right() - (612.0 - 75.6)).abs() < 0.5, "{rect:?}");
 }
 
 #[test]

@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The page grid only has whole squares: 5 mm on metric paper, 0.2 in on US
+  paper, starting at the corner of the content area. New A4 pages get 32 × 49
+  squares with 25 mm side and 26 mm top and bottom margins, new Letter pages
+  32 × 45 squares with 1.05 in side margins; other margins are adjusted by less
+  than half a square. Blocks, the insertion mark and dragging use the same
+  squares, and opening an existing file moves nothing (#195).
 - Right-click menus for blocks, areas, the content being edited and the empty
   page, also opened with the Menu key or Shift+F10. The page menu inserts at the
   spot that was clicked. Symbolic results can hide their left side or their
