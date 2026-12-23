@@ -47,6 +47,9 @@ fn app_with_sample() -> MathcrabApp {
 fn select_and_edit(harness: &mut Harness<'static, MathcrabApp>, region_label: &str) {
     harness.get_by_label_contains(region_label).click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert!(harness.state().editing_region().is_some());

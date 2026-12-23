@@ -79,6 +79,9 @@ fn enter_edit(harness: &mut Harness<'static, MathcrabApp>, region_id: u64) {
         .get_by_label_contains(&format!("Math region {region_id}:"))
         .click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(region_id));

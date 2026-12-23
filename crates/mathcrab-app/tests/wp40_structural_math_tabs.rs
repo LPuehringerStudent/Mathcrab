@@ -219,6 +219,9 @@ fn live_symbolic_and_calculus_keyboard_entry_in_desktop_app() {
     // Enter edit mode on the region and replace its source with `(x+1)^3`.
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(region_id));
@@ -298,6 +301,9 @@ fn live_symbolic_and_calculus_keyboard_entry_in_desktop_app() {
     harness.run();
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
@@ -361,6 +367,9 @@ fn keyboard_global_define_equation_break_and_symbolic_autocomplete() {
     let app = app_with_worksheet(&dir, "shortcuts", &ws);
     let mut harness = build_harness(app);
     harness.get_by_label_contains("Math region 0:").click();
+    harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
@@ -557,6 +566,9 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     // Edit the defined matrix via the row/column buttons.
     harness.get_by_label_contains("Math region 0:").click();
     harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(define_id));
@@ -639,6 +651,9 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     harness.key_press(egui::Key::Escape);
     harness.run();
     harness.get_by_label_contains("Math region 1:").click();
+    harness.run();
+    // Clicking math edits it; Escape keeps it selected for keyboard entry.
+    harness.key_press(egui::Key::Escape);
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();

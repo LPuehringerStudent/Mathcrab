@@ -130,7 +130,7 @@ fn a_leading_quote_starts_a_text_region() {
 }
 
 #[test]
-fn enter_creates_math_at_the_insertion_point_and_escape_clears_it() {
+fn enter_moves_the_insertion_point_down_and_escape_clears_it() {
     let dir = temp_dir("enter-escape");
     let mut harness = build_harness(app_with_paths(&dir));
 
@@ -145,9 +145,15 @@ fn enter_creates_math_at_the_insertion_point_and_escape_clears_it() {
     let point = harness.state().insertion_point().unwrap();
     harness.key_press(egui::Key::Enter);
     harness.run();
+    assert!(harness.state().sheet().regions.is_empty());
+    let below = harness.state().insertion_point().unwrap();
+    assert_eq!(below.pos.x, point.pos.x);
+    assert!((below.pos.y - point.pos.y - GRID_PT).abs() < 0.01);
+    harness.event(egui::Event::Text("1".into()));
+    harness.run();
     let regions = harness.state().document().worksheet.regions().to_vec();
     assert_eq!(regions.len(), 1);
-    assert_eq!(regions[0].pos, point.pos);
+    assert_eq!(regions[0].pos, below.pos);
     assert_eq!(harness.state().editing_region(), Some(regions[0].id));
 }
 
