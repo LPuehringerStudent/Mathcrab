@@ -2257,6 +2257,36 @@ fn format_table_number(value: f64) -> String {
     text
 }
 
+/// Typeset one header/footer math run with its left end at `baseline_left`.
+fn draw_header_footer_math(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    budget: &mut ExportBudget,
+    statement: &mathcrab_core::Statement,
+    style: Option<&mathcrab_document::TextRunStyle>,
+    baseline_left: Point,
+) -> Result<(), ExportError> {
+    let base = crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT;
+    let size = style.map_or(base, |style| {
+        crate::rich_text_editor::effective_font_size(style, base)
+    });
+    let unit_pred = |name: &str| mathcrab_core::lookup_unit_info(name).is_some();
+    let layout = layout_statement_with_options(
+        statement,
+        &LayoutStyle::new(size),
+        &MathFontShaper,
+        LayoutOptions::with_unit_predicate(&unit_pred),
+    );
+    let origin = Point {
+        x: baseline_left.x,
+        y: baseline_left.y - layout.baseline().0,
+    };
+    for op in layout_to_draw_ops(&layout, origin) {
+        draw_draw_op(surface, fonts, &op, budget)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_page_header_footer(
     surface: &mut Surface<'_>,
@@ -2298,7 +2328,6 @@ fn draw_page_header_footer(
         margins.bottom,
     );
     let base_font_size = crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT;
-    let content_left = margins.left;
     let measurer = PdfRichTextMeasurer { fonts };
     let mut draw_items = |items: &[crate::page_presentation::ResolvedHeaderFooterParagraph],
                           band: Rect,
@@ -2330,21 +2359,35 @@ fn draw_page_header_footer(
         let result = (|| -> Result<(), ExportError> {
             for cell in &placed {
                 let paragraph = &items[cell.paragraph];
+                let math = crate::page_presentation::resolved_math_styles(paragraph);
                 match &cell.content {
                     HeaderFooterCellContent::Text(layout) => {
                         for line in &layout.lines {
                             let baseline = cell.y + line.baseline;
                             for segment in &line.segments {
-                                let RichTextSegmentKind::Text {
-                                    text, style, url, ..
-                                } = &segment.kind
-                                else {
-                                    continue;
+                                let (text, style, url) = match &segment.kind {
+                                    RichTextSegmentKind::Text {
+                                        text, style, url, ..
+                                    } => (text, style, url),
+                                    RichTextSegmentKind::EmbeddedMath { id, statement, .. } => {
+                                        draw_header_footer_math(
+                                            surface,
+                                            fonts,
+                                            budget,
+                                            statement,
+                                            math.get(id).map(|(_, style)| style),
+                                            Point {
+                                                x: cell.x + segment.x + EMBEDDED_MATH_PAD_X,
+                                                y: cell.y + segment.baseline,
+                                            },
+                                        )?;
+                                        continue;
+                                    }
                                 };
                                 if text.is_empty() {
                                     continue;
                                 }
-                                let x = content_left + segment.x;
+                                let x = cell.x + segment.x;
                                 if let Some(highlight) = style.highlight.as_deref()
                                     && let Some([r, g, b, a]) = parse_html_color(highlight)
                                     && a > 0

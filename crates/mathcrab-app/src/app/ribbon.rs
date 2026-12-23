@@ -1389,7 +1389,7 @@ fn text_formatting_tab(
             );
             ui.add_enabled_ui(enabled, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                font_fields(ui, fmt, out);
+                font_fields(ui, fmt, &mut |action| out.text_actions.push(action));
             });
         });
         row(ui, |ui| {
@@ -1666,10 +1666,14 @@ fn font_family_picker(ui: &mut egui::Ui, current: Option<&str>) -> Option<String
     picked
 }
 
-fn font_fields(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut RibbonOutput) {
+/// Font family and size of the current text; picks are passed to `apply`.
+pub(super) fn font_fields(
+    ui: &mut egui::Ui,
+    fmt: Option<&CurrentTextFormat>,
+    apply: &mut dyn FnMut(TextFormatAction),
+) {
     if let Some(family) = font_family_picker(ui, fmt.and_then(|f| f.font_family.as_deref())) {
-        out.text_actions
-            .push(TextFormatAction::SetFontFamily(Some(family)));
+        apply(TextFormatAction::SetFontFamily(Some(family)));
     }
     let size = fmt
         .and_then(|f| f.font_size)
@@ -1684,8 +1688,7 @@ fn font_fields(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut Rib
                     .selectable_label(selected, format!("{candidate:.0} pt"))
                     .clicked()
                 {
-                    out.text_actions
-                        .push(TextFormatAction::SetFontSize(Some(candidate)));
+                    apply(TextFormatAction::SetFontSize(Some(candidate)));
                 }
             }
         })

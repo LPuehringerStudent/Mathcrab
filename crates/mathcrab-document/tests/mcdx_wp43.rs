@@ -11,9 +11,10 @@ use mathcrab_core::{
 use mathcrab_document::mcdx::{McdxWarningKind, read_mcdx_bytes, read_mcdx_bytes_with_report};
 use mathcrab_document::mcrab::{from_mcrab_str, to_mcrab_string};
 use mathcrab_document::{
-    ComplexDisplay, GridSize, HeaderFooterField, HeaderFooterItem, ImageFormat, ImageSource,
+    ComplexDisplay, GridSize, HeaderFooterContent, HeaderFooterField, HeaderFooterItem,
+    HeaderFooterRichText, HeaderFooterRun, HeaderFooterRunContent, ImageFormat, ImageSource,
     InlineNode, ListKind, NumberStyle, Radix, RegionKind, SolveBlockRole, TextAlignment,
-    TextScript, UnitSystem,
+    TextRunStyle, TextScript, UnitSystem,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -680,6 +681,31 @@ fn full_fixture() -> Vec<u8> {
     ])
 }
 
+fn contents(items: &[HeaderFooterItem]) -> Vec<HeaderFooterContent> {
+    items.iter().map(|item| item.content.clone()).collect()
+}
+
+/// Text and fields of one rendered field region.
+fn joined(runs: Vec<HeaderFooterRunContent>) -> HeaderFooterContent {
+    HeaderFooterContent::RichText(HeaderFooterRichText::new(
+        TextAlignment::Left,
+        runs.into_iter()
+            .map(|content| HeaderFooterRun::new(content, TextRunStyle::default()))
+            .collect(),
+    ))
+}
+
+fn assert_placed_at(items: &[HeaderFooterItem], expected: &[(f32, f32)]) {
+    assert_eq!(items.len(), expected.len());
+    for (item, (x, y)) in items.iter().zip(expected) {
+        let position = item.position.expect("imported position");
+        assert!(
+            (position.x - x).abs() < 0.01 && (position.y - y).abs() < 0.01,
+            "{position:?} instead of ({x}, {y})"
+        );
+    }
+}
+
 #[test]
 fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     let archive = full_fixture();
@@ -768,23 +794,33 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert_eq!(ws.metadata["source_mcdx"]["page_margin"], "18,18,18,18");
 
     // Header/footer fieldText mapping.
+    let field = |field| HeaderFooterRunContent::Field(field);
+    let text = |text: &str| HeaderFooterRunContent::Text(text.into());
     assert_eq!(
-        ws.header_footer.header,
+        contents(&ws.header_footer.header),
         vec![
-            HeaderFooterItem::Text("Page ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
-            HeaderFooterItem::Text("Header title".into()),
-            HeaderFooterItem::Math(Statement::Evaluate(Expr::Number(7.0))),
+            joined(vec![text("Page "), field(HeaderFooterField::PageNumber)]),
+            HeaderFooterContent::Text("Header title".into()),
+            HeaderFooterContent::Math(Statement::Evaluate(Expr::Number(7.0))),
         ]
     );
     assert_eq!(
-        ws.header_footer.footer,
+        contents(&ws.header_footer.footer),
         vec![
-            HeaderFooterItem::Text("File: ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::FileName),
-            HeaderFooterItem::Text("Saved: ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::SavedDate),
+            joined(vec![text("File: "), field(HeaderFooterField::FileName)]),
+            joined(vec![text("Saved: "), field(HeaderFooterField::SavedDate)]),
         ]
+    );
+    // DIPs become points measured from the band corner; the metric page puts
+    // Prime's header body 0.5 cm × 0.25 cm inside the band.
+    let cm = 72.0 / 2.54;
+    assert_placed_at(
+        &ws.header_footer.header,
+        &[
+            (0.5 * cm + 7.5, 0.25 * cm + 7.5),
+            (0.5 * cm + 75.0, 0.25 * cm + 15.0),
+            (0.5 * cm + 150.0, 0.25 * cm + 22.5),
+        ],
     );
 
     let regions = ws.regions();
@@ -1678,25 +1714,35 @@ fn real_style_field_text_templates_ignore_rendered_cache() {
         ("mathcad/footer.xml", footer.as_bytes().to_vec()),
     ]);
     let report = read_mcdx_bytes_with_report(&archive).expect("import header/footer");
+    let field = |field| HeaderFooterRunContent::Field(field);
+    let text = |text: &str| HeaderFooterRunContent::Text(text.into());
     assert_eq!(
-        report.worksheet.header_footer.header,
+        contents(&report.worksheet.header_footer.header),
         vec![
-            HeaderFooterItem::Text("Page ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
-            HeaderFooterItem::Text(" of ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::TotalPages),
-            HeaderFooterItem::Field(HeaderFooterField::FileName),
+            joined(vec![
+                text("Page "),
+                field(HeaderFooterField::PageNumber),
+                text(" of "),
+                field(HeaderFooterField::TotalPages),
+            ]),
+            HeaderFooterContent::Field(HeaderFooterField::FileName),
         ]
     );
     assert_eq!(
-        report.worksheet.header_footer.footer,
+        contents(&report.worksheet.header_footer.footer),
         vec![
-            HeaderFooterItem::Field(HeaderFooterField::SavedDate),
-            HeaderFooterItem::Text("(".into()),
-            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
-            HeaderFooterItem::Text(")".into()),
+            HeaderFooterContent::Field(HeaderFooterField::SavedDate),
+            joined(vec![
+                text("("),
+                field(HeaderFooterField::PageNumber),
+                text(")"),
+            ]),
         ]
     );
+    // US paper: Prime's header body starts 0.25 in × 0.125 in inside the band.
+    let placed = [(18.0, 9.0), (168.0, 9.0)];
+    assert_placed_at(&report.worksheet.header_footer.header, &placed);
+    assert_placed_at(&report.worksheet.header_footer.footer, &placed);
     assert!(
         report.warnings.is_empty(),
         "warnings: {:?}",

@@ -24,9 +24,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Mathcad Prime, so `f'`, `y''` and `f'(x) := x^2` can be typed, evaluated and
   saved. Names such as `f'` imported from `.mcdx` keep their spelling instead of
   becoming `f_prime` (#169).
-- The header/footer editor has separate first-page slots, page numbering
-  options, reordering, alignment, fonts, colors, inline fields and math, images
-  and a live preview (#173).
+- Headers and footers are edited in place on the page, as in Mathcad Prime
+  (#173). Double-click the top or bottom margin of any page, or use the Header
+  and Footer commands on the Document tab. The body is dimmed, the margin is
+  highlighted, and a toolbar above the page has fields, text, math, images,
+  formatting, first-page slots and page numbering. `Esc`, Close or a
+  double-click on the body leaves.
+- Header and footer items can be placed anywhere in the margin: click and type,
+  drag with snapping to the grid (`Alt` turns it off), nudge with the arrow keys,
+  and resize images by their corner. Page numbers, file names and dates go
+  inside the text at the caret or stand alone, and show their live values.
+  Every change is an undo step of the worksheet (#173).
+- Positions and sizes of header/footer items are saved in `.mcrab`, imported from
+  `.mcdx`, and kept in PDF, HTML and RTF exports. Items without a position keep
+  their automatic layout, and older files open unchanged (#173).
 - Left-, center- and right-aligned header/footer items share one line when they
   fit, on the canvas and in PDF, HTML and RTF exports (#173).
 - Hovered, selected and edited regions have a move band that reaches 10 screen
@@ -119,10 +130,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shifted up and clipped (#173).
 - Header and footer images are loaded once instead of being read again for every
   frame, and resizing one no longer keeps the old textures in memory (#173).
-- In the header/footer editor, font names may contain spaces, Done stays in the
-  dialog while a math item is invalid, viewing a first-page slot no longer turns
-  on "Different first page", and Esc or a click outside asks before discarding
-  changes (#173).
+- Header and footer math is typeset in two dimensions on the page and in PDF
+  exports. Math that is not complete is reported while editing instead of being
+  dropped (#173).
+- Opening a first-page header or footer no longer turns on "Different First
+  Page"; adding content to it does (#173).
 
 ## [0.1.0-alpha] - 2026-12-23
 

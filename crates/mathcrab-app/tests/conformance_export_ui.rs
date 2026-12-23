@@ -1248,13 +1248,13 @@ fn wp41_pdf_export_renders_headers_footers_areas_images_tables_and_solve_blocks(
     let mut ws = Worksheet::new("Beam PDF");
     ws.header_footer = HeaderFooterSet {
         header: vec![
-            HeaderFooterItem::Text("BeamHeader".into()),
-            HeaderFooterItem::Field(HeaderFooterField::FileName),
-            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
+            HeaderFooterItem::text("BeamHeader"),
+            HeaderFooterItem::field(HeaderFooterField::FileName),
+            HeaderFooterItem::field(HeaderFooterField::PageNumber),
         ],
         footer: vec![
-            HeaderFooterItem::Text("BeamFooter".into()),
-            HeaderFooterItem::Field(HeaderFooterField::TotalPages),
+            HeaderFooterItem::text("BeamFooter"),
+            HeaderFooterItem::field(HeaderFooterField::TotalPages),
         ],
         ..HeaderFooterSet::default()
     };
@@ -2975,7 +2975,7 @@ fn wp173_pdf_export_honors_formatted_aligned_header_footer_paragraphs() {
 
     let mut ws = Worksheet::new("Formatted header PDF");
     ws.header_footer = HeaderFooterSet {
-        header: vec![HeaderFooterItem::RichText(HeaderFooterRichText::new(
+        header: vec![HeaderFooterItem::rich_text(HeaderFooterRichText::new(
             TextAlignment::Center,
             vec![
                 HeaderFooterRun::new(
@@ -2996,7 +2996,7 @@ fn wp173_pdf_export_honors_formatted_aligned_header_footer_paragraphs() {
                 ),
             ],
         ))],
-        footer: vec![HeaderFooterItem::RichText(HeaderFooterRichText::new(
+        footer: vec![HeaderFooterItem::rich_text(HeaderFooterRichText::new(
             TextAlignment::Right,
             vec![HeaderFooterRun::new(
                 HeaderFooterRunContent::Text("RightFooter".into()),
@@ -3045,7 +3045,7 @@ fn wp173_pdf_header_footer_zones_share_a_row_and_images_stay_in_their_bands() {
     };
 
     let logo = |height: f32| {
-        HeaderFooterItem::Image(ImageContent {
+        HeaderFooterItem::image(ImageContent {
             source: ImageSource::Embedded {
                 format: ImageFormat::Png,
                 base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
@@ -3056,7 +3056,7 @@ fn wp173_pdf_header_footer_zones_share_a_row_and_images_stay_in_their_bands() {
         })
     };
     let zone = |alignment, text: &str| {
-        HeaderFooterItem::RichText(HeaderFooterRichText::new(
+        HeaderFooterItem::rich_text(HeaderFooterRichText::new(
             alignment,
             vec![HeaderFooterRun::plain_text(text)],
         ))
@@ -3103,4 +3103,61 @@ fn wp173_pdf_header_footer_zones_share_a_row_and_images_stay_in_their_bands() {
     );
     let footer = run("FooterPage");
     assert!(footer.y > footer_top && footer.y < footer_top + 47.0);
+}
+
+#[test]
+fn placed_header_footer_items_are_exported_at_their_coordinates() {
+    use mathcrab_document::{
+        HeaderFooterField, HeaderFooterItem, HeaderFooterSet, ImageContent, ImageFormat,
+        ImageSource,
+    };
+
+    let mut ws = Worksheet::new("Placed");
+    let logo = ImageContent {
+        source: ImageSource::Embedded {
+            format: ImageFormat::Png,
+            base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
+        },
+        display_width: 40.0,
+        display_height: 30.0,
+        preserve_aspect_ratio: true,
+    };
+    let fraction = mathcrab_parser::parse_statement("a/b").unwrap();
+    ws.header_footer = HeaderFooterSet {
+        header: vec![
+            HeaderFooterItem::text("HighTitle").at(133.0, 12.0),
+            HeaderFooterItem::text("LowTitle").at(133.0, 45.0),
+            HeaderFooterItem::image(logo).at(400.0, 21.0),
+            HeaderFooterItem::math(fraction).at(300.0, 20.0),
+        ],
+        footer: vec![HeaderFooterItem::field(HeaderFooterField::TotalPages).at(250.0, 33.0)],
+        ..HeaderFooterSet::default()
+    };
+    let pdf = parse_pdf(export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap());
+    let content = &pdf.pages()[0].content;
+    let run = |text: &str| {
+        content
+            .runs
+            .iter()
+            .find(|run| run.text == text)
+            .unwrap_or_else(|| panic!("missing {text}: {:?}", content.texts()))
+    };
+    let (high, low, total) = (run("HighTitle"), run("LowTitle"), run("1"));
+    assert!(close(high.x, 133.0) && close(low.x, 133.0), "{high:?}");
+    assert!(close(low.y - high.y, 33.0), "{high:?} {low:?}");
+    assert!(high.y > 12.0 && high.y < 12.0 + 9.0 * 1.4, "{high:?}");
+    // The footer band starts 72 points above the page bottom.
+    assert!(close(total.x, 250.0), "{total:?}");
+    assert!(close(total.y - 720.0 - 33.0, high.y - 12.0), "{total:?}");
+    // Math is typeset in two dimensions: the numerator is above.
+    let (a, b) = (run("a"), run("b"));
+    assert!(a.y + 4.0 < b.y && a.x > 300.0 && a.x < 310.0, "{a:?} {b:?}");
+    assert!(
+        content
+            .matrices
+            .iter()
+            .any(|m| close(m[4], 400.0) && close(792.0 - m[5] - m[3], 21.0) && close(m[0], 40.0)),
+        "{:?}",
+        content.matrices
+    );
 }

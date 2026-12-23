@@ -32,8 +32,9 @@ use crate::richtext::{
 };
 use crate::symbolic::{SymbolicSeeds, symbolic_result_expr};
 use crate::{
-    Area, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent, ImageContent, ImageFormat,
-    ImageSource, PlotRegion, Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
+    Area, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent,
+    ImageContent, ImageFormat, ImageSource, PlotRegion, Position, Region, RegionKind, Size,
+    SolveBlock, SolveBlockRole, TableData, Worksheet,
 };
 
 /// Header/footer field context for HTML and RTF export.
@@ -158,29 +159,34 @@ pub fn worksheet_to_html_with_context(worksheet: &Worksheet, context: &ExportCon
             height
         );
         let (header, footer) = page_header_footer(worksheet, page_index);
-        if !header.is_empty() {
-            let _ = write!(out, "<header class=\"page-header\">");
-            render_header_footer_html(
-                worksheet,
-                &header,
-                page_index,
-                total_pages,
-                context,
-                &mut out,
-            );
-            out.push_str("</header>\n");
-        }
-        if !footer.is_empty() {
-            let _ = write!(out, "<footer class=\"page-footer\">");
-            render_header_footer_html(
-                worksheet,
-                &footer,
-                page_index,
-                total_pages,
-                context,
-                &mut out,
-            );
-            out.push_str("</footer>\n");
+        let bands = header_footer_bands(worksheet, page_index);
+        for (element, items, band) in [("header", &header, bands[0]), ("footer", &footer, bands[1])]
+        {
+            let (flowing, placed) = split_placed_items(items);
+            if !flowing.is_empty() {
+                let _ = write!(out, "<{element} class=\"page-{element}\">");
+                render_header_footer_html(
+                    worksheet,
+                    &flowing,
+                    page_index,
+                    total_pages,
+                    context,
+                    &mut out,
+                );
+                let _ = writeln!(out, "</{element}>");
+            }
+            if !placed.is_empty() {
+                render_placed_html(
+                    worksheet,
+                    element,
+                    band,
+                    &placed,
+                    page_index,
+                    total_pages,
+                    context,
+                    &mut out,
+                );
+            }
         }
         let mut regions: Vec<&Region> = worksheet
             .regions()
@@ -610,7 +616,8 @@ fn header_footer_cells(
     let plain = TextRunStyle::default();
     let mut cells = Vec::new();
     for group in items.chunk_by(|a, b| {
-        !matches!(a, HeaderFooterItem::RichText(_)) && !matches!(b, HeaderFooterItem::RichText(_))
+        !matches!(a.content, HeaderFooterContent::RichText(_))
+            && !matches!(b.content, HeaderFooterContent::RichText(_))
     }) {
         let mut width = Some(0.0_f32);
         let mut add_width = |text: &str, style: &TextRunStyle| {
@@ -618,7 +625,9 @@ fn header_footer_cells(
                 .zip(estimated_text_width(text, style))
                 .map(|(total, next)| total + next);
         };
-        if let [HeaderFooterItem::RichText(rich)] = group {
+        if let [item] = group
+            && let HeaderFooterContent::RichText(rich) = &item.content
+        {
             let mut markup = String::new();
             for run in &rich.runs {
                 let piece = match &run.content {
@@ -644,17 +653,19 @@ fn header_footer_cells(
         let mut pieces = Vec::with_capacity(group.len());
         let mut image_width = 0.0;
         for item in group {
-            let (piece, joins_text) = match item {
-                HeaderFooterItem::Text(text) => (HeaderFooterPiece::Text(text, &plain), true),
-                HeaderFooterItem::Field(field) => (HeaderFooterPiece::Field(*field, &plain), true),
-                HeaderFooterItem::Math(statement) => {
+            let (piece, joins_text) = match &item.content {
+                HeaderFooterContent::Text(text) => (HeaderFooterPiece::Text(text, &plain), true),
+                HeaderFooterContent::Field(field) => {
+                    (HeaderFooterPiece::Field(*field, &plain), true)
+                }
+                HeaderFooterContent::Math(statement) => {
                     (HeaderFooterPiece::Math(statement, &plain), false)
                 }
-                HeaderFooterItem::Image(image) => {
+                HeaderFooterContent::Image(image) => {
                     image_width += image.display_width;
                     (HeaderFooterPiece::Image(image), false)
                 }
-                HeaderFooterItem::RichText(_) => continue,
+                HeaderFooterContent::RichText(_) => continue,
             };
             let (markup, text) = render(piece);
             add_width(&text, &plain);
@@ -685,15 +696,109 @@ enum HeaderFooterPiece<'a> {
     Image(&'a ImageContent),
 }
 
-fn render_header_footer_html(
-    worksheet: &Worksheet,
+/// Split a slot into its flowing items and its placed ones. An explicit box
+/// of a placed image becomes its display size.
+fn split_placed_items(
     items: &[HeaderFooterItem],
+) -> (Vec<HeaderFooterItem>, Vec<(Position, HeaderFooterItem)>) {
+    let mut flowing = Vec::new();
+    let mut placed = Vec::new();
+    for item in items {
+        let mut item = item.clone();
+        if let (HeaderFooterContent::Image(image), Some(size)) = (&mut item.content, item.size) {
+            image.display_width = size.width;
+            image.display_height = size.height;
+        }
+        match item.position {
+            Some(position) => placed.push((position, item)),
+            None => flowing.push(item),
+        }
+    }
+    (flowing, placed)
+}
+
+/// Keep the corner of a placed item inside its band.
+fn clamp_to_band(position: Position, band: Size, item: &HeaderFooterItem) -> Position {
+    let (width, height) = match &item.content {
+        HeaderFooterContent::Image(image) => (image.display_width, image.display_height),
+        _ => (
+            item.size.map_or(0.0, |size| size.width),
+            HEADER_FOOTER_FONT_SIZE_PT,
+        ),
+    };
+    Position {
+        x: position.x.min(band.width - width).max(0.0),
+        y: position.y.min(band.height - height).max(0.0),
+    }
+}
+
+/// Header and footer band boxes of a page as `(top, size)`.
+fn header_footer_bands(worksheet: &Worksheet, page_index: usize) -> [(f32, Size); 2] {
+    let page = worksheet.pages.get(page_index).copied().unwrap_or_default();
+    let width = finite_positive(page.width, 612.0);
+    let height = finite_positive(page.height, 792.0);
+    let (top, bottom) = worksheet
+        .page_margins
+        .map_or((72.0, 72.0), |margins| (margins.top, margins.bottom));
+    let band = |height| Size { width, height };
+    [(0.0, band(top)), (height - bottom, band(bottom))]
+}
+
+/// Write the placed items of a slot as absolutely positioned boxes.
+#[allow(clippy::too_many_arguments)]
+fn render_placed_html(
+    worksheet: &Worksheet,
+    element: &str,
+    (top, band): (f32, Size),
+    items: &[(Position, HeaderFooterItem)],
     page_index: usize,
     total_pages: usize,
     context: &ExportContext,
     out: &mut String,
 ) {
-    let cells = header_footer_cells(items, |piece| match piece {
+    let _ = writeln!(
+        out,
+        "<{element} class=\"hf-band\" style=\"top:{top:.2}pt;height:{:.2}pt\">",
+        band.height
+    );
+    for (position, item) in items {
+        let at = clamp_to_band(*position, band, item);
+        let _ = write!(
+            out,
+            "<div class=\"hf-item\" style=\"left:{:.2}pt;top:{:.2}pt",
+            at.x, at.y
+        );
+        if let Some(size) = item.size {
+            let _ = write!(out, ";width:{:.2}pt;white-space:pre-wrap", size.width);
+        }
+        let cells = html_header_footer_cells(
+            worksheet,
+            std::slice::from_ref(item),
+            page_index,
+            total_pages,
+            context,
+        );
+        for cell in cells {
+            let _ = write!(
+                out,
+                ";text-align:{}\">{}",
+                header_footer_alignment(cell.alignment),
+                cell.markup
+            );
+        }
+        out.push_str("</div>\n");
+    }
+    let _ = writeln!(out, "</{element}>");
+}
+
+fn html_header_footer_cells(
+    worksheet: &Worksheet,
+    items: &[HeaderFooterItem],
+    page_index: usize,
+    total_pages: usize,
+    context: &ExportContext,
+) -> Vec<HeaderFooterCell> {
+    header_footer_cells(items, |piece| match piece {
         HeaderFooterPiece::Text(text, style) => (html_run(text, style), text.to_string()),
         HeaderFooterPiece::Field(field, style) => {
             let value = field_text(worksheet, field, page_index, total_pages, context);
@@ -715,11 +820,22 @@ fn render_header_footer_html(
             (html, source)
         }
         HeaderFooterPiece::Image(image) => (image_html(image), String::new()),
-    });
+    })
+}
+
+fn render_header_footer_html(
+    worksheet: &Worksheet,
+    items: &[HeaderFooterItem],
+    page_index: usize,
+    total_pages: usize,
+    context: &ExportContext,
+    out: &mut String,
+) {
+    let cells = html_header_footer_cells(worksheet, items, page_index, total_pages, context);
     // Unformatted content stays directly inside the header/footer element.
     if !items
         .iter()
-        .any(|item| matches!(item, HeaderFooterItem::RichText(_)))
+        .any(|item| matches!(item.content, HeaderFooterContent::RichText(_)))
     {
         for cell in &cells {
             out.push_str(&cell.markup);
@@ -770,6 +886,15 @@ fn header_footer_alignment(token: TextAlignment) -> &'static str {
     }
 }
 
+fn rtf_alignment(alignment: TextAlignment) -> &'static str {
+    match alignment {
+        TextAlignment::Left => "\\ql ",
+        TextAlignment::Center => "\\qc ",
+        TextAlignment::Right => "\\qr ",
+        TextAlignment::Justify => "\\qj ",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_header_footer_rtf_group(
     worksheet: &Worksheet,
@@ -791,7 +916,7 @@ fn render_header_footer_rtf_group(
             rtf_run(text, style, colors)
         }
     };
-    let cells = header_footer_cells(items, |piece| match piece {
+    let render = |piece: HeaderFooterPiece<'_>| match piece {
         HeaderFooterPiece::Text(text, style) => (run(text, style), text.to_string()),
         HeaderFooterPiece::Field(field, style) => {
             let value = field_text(worksheet, field, page_index, total_pages, context);
@@ -818,18 +943,48 @@ fn render_header_footer_rtf_group(
             );
             (rtf_escape(&label), label)
         }
-    });
+    };
+    let (flowing, placed) = split_placed_items(items);
+    let cells = header_footer_cells(&flowing, render);
     let available = header_footer_content_width(worksheet, page_index);
     let _ = write!(out, "{{\\{group} ");
+    // Placed items are frames positioned from the page corner.
+    let [header_band, footer_band] = header_footer_bands(worksheet, page_index);
+    let (top, band) = if group.starts_with("header") {
+        header_band
+    } else {
+        footer_band
+    };
+    let twips = |points: f32| (points * 20.0).round() as i64;
+    for (position, item) in &placed {
+        let at = clamp_to_band(*position, band, item);
+        let _ = write!(
+            out,
+            "\\pard\\plain\\pvpg\\phpg\\posx{}\\posy{}",
+            twips(at.x),
+            twips(top + at.y)
+        );
+        if let Some(size) = item.size {
+            let _ = write!(out, "\\absw{}", twips(size.width));
+        }
+        for cell in header_footer_cells(std::slice::from_ref(item), render) {
+            let _ = write!(
+                out,
+                "\\f0\\fs18\\cf1{}{}",
+                rtf_alignment(cell.alignment),
+                cell.markup
+            );
+        }
+        out.push_str("\\par ");
+    }
+    if cells.is_empty() {
+        // A frame needs a paragraph to anchor to.
+        out.push_str("\\pard\\plain\\par ");
+    }
     for row in header_footer_rows(&cells, available) {
         out.push_str("\\pard\\plain\\f0\\fs18\\cf1");
         if let [cell] = row {
-            out.push_str(match cell.alignment {
-                TextAlignment::Left => "\\ql ",
-                TextAlignment::Center => "\\qc ",
-                TextAlignment::Right => "\\qr ",
-                TextAlignment::Justify => "\\qj ",
-            });
+            out.push_str(rtf_alignment(cell.alignment));
             out.push_str(&cell.markup);
         } else {
             // Side-by-side items use a center and a right tab stop, the usual
@@ -2286,7 +2441,7 @@ fn collect_rtf_colors(worksheet: &Worksheet) -> Vec<(u8, u8, u8)> {
         &worksheet.header_footer.first_page_footer,
     ] {
         for item in items {
-            if let HeaderFooterItem::RichText(rich) = item {
+            if let HeaderFooterContent::RichText(rich) = &item.content {
                 for run in &rich.runs {
                     collect_style(&run.style, &mut colors);
                 }
@@ -3062,6 +3217,9 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .page { position: relative; box-sizing: border-box; margin: 0 auto 24px; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.18); overflow: hidden; page-break-after: always; }
 .page-header { position: absolute; top: 12pt; left: 24pt; right: 24pt; font-size: 10pt; color: #333; border-bottom: 0.5pt solid #bbb; padding-bottom: 3pt; }
 .page-footer { position: absolute; bottom: 12pt; left: 24pt; right: 24pt; font-size: 10pt; color: #333; border-top: 0.5pt solid #bbb; padding-top: 3pt; }
+.hf-band { position: absolute; left: 0; right: 0; overflow: hidden; font-size: 9pt; line-height: 1.2; }
+.hf-item { position: absolute; white-space: pre; }
+.hf-item img { display: block; }
 .hf-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 4pt; align-items: baseline; }
 .hf-row-centered { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
 .hf-row > * { grid-row: 1; }

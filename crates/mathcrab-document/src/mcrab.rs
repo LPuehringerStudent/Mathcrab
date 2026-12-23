@@ -35,7 +35,9 @@
 //!   to those same values.
 //! - `header_footer` is omitted when equal to [`crate::HeaderFooterSet`]'s
 //!   default; when present it stores the four item collections, pagination
-//!   metadata, and text/math/image/dynamic-field items. Embedded images are
+//!   metadata, and text/math/image/dynamic-field items. Placed items add an
+//!   optional band-local `position` and `size` (see
+//!   [`crate::HeaderFooterItem`]), omitted when unset. Embedded images are
 //!   strict base64 PNG/JPEG capped at [`MAX_IMAGE_BYTES`]; image and include
 //!   paths must be safe relative paths. Nested area/solve-block children carry
 //!   fully validated region objects without `page` or `size` fields.
@@ -156,13 +158,13 @@ use crate::settings::{
     UnitFormatOverride, ZeroOverZeroPolicy,
 };
 use crate::{
-    Area, ComboRow, ControlKind, ControlRegion, GridSize, HeaderFooterField, HeaderFooterItem,
-    HeaderFooterRichText, HeaderFooterRun, HeaderFooterRunContent, HeaderFooterSet, ImageContent,
-    ImageFormat, ImageSource, IncludeWorksheet, MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS,
-    MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins, PagePresentation, PageViewMode,
-    PlotAxisExpressions, PlotRegion, Position, RadioOption, Region, RegionKind, Settings, Size,
-    SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
-    UnitSystem, Worksheet,
+    Area, ComboRow, ControlKind, ControlRegion, GridSize, HeaderFooterContent, HeaderFooterField,
+    HeaderFooterItem, HeaderFooterRichText, HeaderFooterRun, HeaderFooterRunContent,
+    HeaderFooterSet, ImageContent, ImageFormat, ImageSource, IncludeWorksheet,
+    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins,
+    PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position, RadioOption, Region,
+    RegionKind, Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole,
+    TableColumn, TableData, UnitSystem, Worksheet,
 };
 
 /// Literal value of the top-level `format` field.
@@ -1496,8 +1498,24 @@ fn validate_header_footer_item(
     json_depth: usize,
 ) -> Result<(), McrabError> {
     check_json_depth(json_depth, path)?;
-    match item {
-        HeaderFooterItem::Text(text) => {
+    if let Some(position) = item.position {
+        let position_path = child_path(path, "position");
+        for (name, value) in [("x", position.x), ("y", position.y)] {
+            if !value.is_finite() {
+                return Err(validation(
+                    child_path(&position_path, name),
+                    "expected a finite number",
+                ));
+            }
+        }
+    }
+    if let Some(size) = item.size {
+        let size_path = child_path(path, "size");
+        validate_positive_f32(size.width, &child_path(&size_path, "width"), None)?;
+        validate_positive_f32(size.height, &child_path(&size_path, "height"), None)?;
+    }
+    match &item.content {
+        HeaderFooterContent::Text(text) => {
             if text.len() > MAX_HEADER_FOOTER_TEXT_BYTES {
                 return Err(validation(
                     child_path(path, "text"),
@@ -1508,12 +1526,12 @@ fn validate_header_footer_item(
                 ));
             }
         }
-        HeaderFooterItem::Math(_) => {}
-        HeaderFooterItem::Image(image) => {
+        HeaderFooterContent::Math(_) => {}
+        HeaderFooterContent::Image(image) => {
             validate_image_content(image, path)?;
         }
-        HeaderFooterItem::Field(_) => {}
-        HeaderFooterItem::RichText(rich) => {
+        HeaderFooterContent::Field(_) => {}
+        HeaderFooterContent::RichText(rich) => {
             validate_header_footer_rich_text(rich, path)?;
         }
     }
@@ -2059,9 +2077,17 @@ fn parse_header_footer_item(
     let kind = require_field(object, "kind", path)?
         .as_str()
         .ok_or_else(|| validation(kind_path, "expected a string"))?;
-    match kind {
+    let position = object
+        .get("position")
+        .map(|value| parse_position(value, &child_path(path, "position")))
+        .transpose()?;
+    let size = object
+        .get("size")
+        .map(|value| parse_size(value, &child_path(path, "size")))
+        .transpose()?;
+    let content = match kind {
         "text" => {
-            check_unknown_fields(object, &["kind", "text"], path)?;
+            check_unknown_fields(object, &["kind", "position", "size", "text"], path)?;
             let text = require_string(object, "text", path)?;
             if text.len() > MAX_HEADER_FOOTER_TEXT_BYTES {
                 return Err(validation(
@@ -2072,21 +2098,23 @@ fn parse_header_footer_item(
                     ),
                 ));
             }
-            Ok(HeaderFooterItem::Text(text.to_string()))
+            HeaderFooterContent::Text(text.to_string())
         }
         "math" => {
-            check_unknown_fields(object, &["kind", "statement"], path)?;
+            check_unknown_fields(object, &["kind", "position", "size", "statement"], path)?;
             let statement = parse_statement(
                 require_field(object, "statement", path)?,
                 &child_path(path, "statement"),
             )?;
-            Ok(HeaderFooterItem::Math(statement))
+            HeaderFooterContent::Math(statement)
         }
         "image" => {
             check_unknown_fields(
                 object,
                 &[
                     "kind",
+                    "position",
+                    "size",
                     "source",
                     "display_width",
                     "display_height",
@@ -2095,19 +2123,23 @@ fn parse_header_footer_item(
                 path,
             )?;
             let image = parse_image_content_fields(object, path)?;
-            Ok(HeaderFooterItem::Image(image))
+            HeaderFooterContent::Image(image)
         }
         "field" => {
-            check_unknown_fields(object, &["kind", "field"], path)?;
+            check_unknown_fields(object, &["kind", "position", "size", "field"], path)?;
             let field_path = child_path(path, "field");
             let token = require_string(object, "field", path)?;
             let field = HeaderFooterField::parse(token).ok_or_else(|| {
                 validation(field_path, format!("unknown header/footer field {token:?}"))
             })?;
-            Ok(HeaderFooterItem::Field(field))
+            HeaderFooterContent::Field(field)
         }
         "rich_text" => {
-            check_unknown_fields(object, &["kind", "alignment", "runs"], path)?;
+            check_unknown_fields(
+                object,
+                &["kind", "position", "size", "alignment", "runs"],
+                path,
+            )?;
             let alignment = match object.get("alignment") {
                 None => TextAlignment::Left,
                 Some(JsonValue::String(token)) => TextAlignment::parse(token).ok_or_else(|| {
@@ -2144,16 +2176,23 @@ fn parse_header_footer_item(
                     &index_path(&runs_path, index),
                 )?);
             }
-            Ok(HeaderFooterItem::RichText(HeaderFooterRichText {
+            HeaderFooterContent::RichText(HeaderFooterRichText {
                 alignment,
                 runs: parsed,
-            }))
+            })
         }
-        other => Err(unsupported_feature(
-            kind_path,
-            format!("unknown or reserved header/footer item kind {other:?}"),
-        )),
-    }
+        other => {
+            return Err(unsupported_feature(
+                kind_path,
+                format!("unknown or reserved header/footer item kind {other:?}"),
+            ));
+        }
+    };
+    Ok(HeaderFooterItem {
+        content,
+        position,
+        size,
+    })
 }
 
 fn parse_header_footer_run(
@@ -6766,8 +6805,26 @@ impl CanonicalWriter {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
         self.out.push_str("{\n");
-        match item {
-            HeaderFooterItem::Text(text) => {
+        if let Some(position) = item.position {
+            self.write_number_pair(
+                "position",
+                [("x", position.x), ("y", position.y)],
+                field_indent,
+                path,
+            )?;
+            self.out.push_str(",\n");
+        }
+        if let Some(size) = item.size {
+            self.write_number_pair(
+                "size",
+                [("width", size.width), ("height", size.height)],
+                field_indent,
+                path,
+            )?;
+            self.out.push_str(",\n");
+        }
+        match &item.content {
+            HeaderFooterContent::Text(text) => {
                 self.push_indent(field_indent);
                 self.out.push_str("\"kind\": \"text\",\n");
                 self.push_indent(field_indent);
@@ -6775,7 +6832,7 @@ impl CanonicalWriter {
                 self.push_json_string(text, &child_path(path, "text"))?;
                 self.out.push('\n');
             }
-            HeaderFooterItem::Math(statement) => {
+            HeaderFooterContent::Math(statement) => {
                 self.push_indent(field_indent);
                 self.out.push_str("\"kind\": \"math\",\n");
                 self.push_indent(field_indent);
@@ -6788,13 +6845,13 @@ impl CanonicalWriter {
                 )?;
                 self.out.push('\n');
             }
-            HeaderFooterItem::Image(image) => {
+            HeaderFooterContent::Image(image) => {
                 self.push_indent(field_indent);
                 self.out.push_str("\"kind\": \"image\",\n");
                 self.write_image_content_fields(image, field_indent, json_depth + 1, path)?;
                 self.out.push('\n');
             }
-            HeaderFooterItem::Field(field) => {
+            HeaderFooterContent::Field(field) => {
                 self.push_indent(field_indent);
                 self.out.push_str("\"kind\": \"field\",\n");
                 self.push_indent(field_indent);
@@ -6802,7 +6859,7 @@ impl CanonicalWriter {
                 self.push_json_string(field.as_str(), &child_path(path, "field"))?;
                 self.out.push('\n');
             }
-            HeaderFooterItem::RichText(rich) => {
+            HeaderFooterContent::RichText(rich) => {
                 self.push_indent(field_indent);
                 self.out.push_str("\"kind\": \"rich_text\",\n");
                 self.push_indent(field_indent);
@@ -6833,6 +6890,34 @@ impl CanonicalWriter {
                 }
             }
         }
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    /// Write `"name": {"a": .., "b": ..}` without a trailing comma.
+    fn write_number_pair(
+        &mut self,
+        name: &str,
+        fields: [(&str, f32); 2],
+        indent: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        let pair_path = child_path(path, name);
+        self.push_indent(indent);
+        self.push_json_string(name, &pair_path)?;
+        self.out.push_str(": {\n");
+        for (index, (key, value)) in fields.into_iter().enumerate() {
+            if index > 0 {
+                self.out.push_str(",\n");
+            }
+            let value_path = child_path(&pair_path, key);
+            self.push_indent(indent + 1);
+            self.push_json_string(key, &value_path)?;
+            self.out.push_str(": ");
+            self.push_f32(value, &value_path)?;
+        }
+        self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
         Ok(())
@@ -6931,41 +7016,20 @@ impl CanonicalWriter {
             self.out.push_str(&page_u64.to_string());
             self.out.push_str(",\n");
         }
-        self.push_indent(field_indent);
-        self.out.push_str("\"position\": {\n");
-        self.push_indent(field_indent + 1);
-        self.out.push_str("\"x\": ");
-        self.push_f32(
-            region.pos.x,
-            &child_path(&child_path(path, "position"), "x"),
+        self.write_number_pair(
+            "position",
+            [("x", region.pos.x), ("y", region.pos.y)],
+            field_indent,
+            path,
         )?;
-        self.out.push_str(",\n");
-        self.push_indent(field_indent + 1);
-        self.out.push_str("\"y\": ");
-        self.push_f32(
-            region.pos.y,
-            &child_path(&child_path(path, "position"), "y"),
-        )?;
-        self.out.push('\n');
-        self.push_indent(field_indent);
-        self.out.push('}');
         if let Some(size) = size {
             self.out.push_str(",\n");
-            self.push_indent(field_indent);
-            self.out.push_str("\"size\": {\n");
-            self.push_indent(field_indent + 1);
-            self.out.push_str("\"width\": ");
-            self.push_f32(size.width, &child_path(&child_path(path, "size"), "width"))?;
-            self.out.push_str(",\n");
-            self.push_indent(field_indent + 1);
-            self.out.push_str("\"height\": ");
-            self.push_f32(
-                size.height,
-                &child_path(&child_path(path, "size"), "height"),
+            self.write_number_pair(
+                "size",
+                [("width", size.width), ("height", size.height)],
+                field_indent,
+                path,
             )?;
-            self.out.push('\n');
-            self.push_indent(field_indent);
-            self.out.push('}');
         }
         if region.disable_calc {
             self.out.push_str(",\n");

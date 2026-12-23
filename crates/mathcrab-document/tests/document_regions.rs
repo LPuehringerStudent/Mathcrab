@@ -116,17 +116,17 @@ fn full_region_worksheet() -> Worksheet {
     let mut worksheet = Worksheet::new("WP-33 regions");
     worksheet.header_footer = HeaderFooterSet {
         header: vec![
-            HeaderFooterItem::Text("Title: ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::FileName),
-            HeaderFooterItem::Math(Statement::Evaluate(Expr::Number(42.0))),
+            HeaderFooterItem::text("Title: "),
+            HeaderFooterItem::field(HeaderFooterField::FileName),
+            HeaderFooterItem::math(Statement::Evaluate(Expr::Number(42.0))),
         ],
         footer: vec![
-            HeaderFooterItem::Text("Page ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
-            HeaderFooterItem::Text(" of ".into()),
-            HeaderFooterItem::Field(HeaderFooterField::TotalPages),
+            HeaderFooterItem::text("Page "),
+            HeaderFooterItem::field(HeaderFooterField::PageNumber),
+            HeaderFooterItem::text(" of "),
+            HeaderFooterItem::field(HeaderFooterField::TotalPages),
         ],
-        first_page_header: vec![HeaderFooterItem::Image(ImageContent {
+        first_page_header: vec![HeaderFooterItem::image(ImageContent {
             source: ImageSource::Embedded {
                 format: ImageFormat::Png,
                 base64: PNG_1X1.into(),
@@ -136,8 +136,8 @@ fn full_region_worksheet() -> Worksheet {
             preserve_aspect_ratio: true,
         })],
         first_page_footer: vec![
-            HeaderFooterItem::Field(HeaderFooterField::FilePath),
-            HeaderFooterItem::Field(HeaderFooterField::SavedDate),
+            HeaderFooterItem::field(HeaderFooterField::FilePath),
+            HeaderFooterItem::field(HeaderFooterField::SavedDate),
         ],
         different_first_page: true,
         starting_page_number: 3,
@@ -487,7 +487,7 @@ fn header_footer_parsing_optional_fields_and_strict_errors() {
     let mut bad = Worksheet::new("bad hf");
     bad.header_footer
         .header
-        .push(HeaderFooterItem::Text("x".repeat(1024 * 1024 + 1)));
+        .push(HeaderFooterItem::text("x".repeat(1024 * 1024 + 1)));
     expect_validation(
         to_mcrab_string(&bad).unwrap_err(),
         "header_footer.header[0].text",

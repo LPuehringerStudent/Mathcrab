@@ -95,10 +95,11 @@ use crate::settings::{
     TableCoordinate, TableSize, UnitFormatOverride, ZeroOverZeroPolicy,
 };
 use crate::{
-    Area, GridSize, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText, HeaderFooterRun,
-    HeaderFooterRunContent, ImageContent, ImageFormat, ImageSource, IncludeWorksheet, Page,
-    PageMargins, PlotAxisExpressions, PlotRegion, Position, Region, RegionKind, Size, SolveBlock,
-    SolveBlockChild, SolveBlockRole, TableColumn, TableData, UnitSystem, Worksheet,
+    Area, GridSize, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
+    HeaderFooterRun, HeaderFooterRunContent, ImageContent, ImageFormat, ImageSource,
+    IncludeWorksheet, Page, PageMargins, PlotAxisExpressions, PlotRegion, Position, Region,
+    RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
+    UnitSystem, Worksheet,
 };
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -463,6 +464,21 @@ fn is_us_paper(page: Page) -> bool {
         .any(|(width, height): &(f32, f32)| {
             (short - width).abs() < 1.0 && (long - height).abs() < 1.0
         })
+}
+
+/// Where Prime's header/footer body starts inside its band.
+///
+/// `WorksheetPageLayout.USHeaderMargin` is 0.25 in × 0.125 in and
+/// `MetricHeaderMargin` 0.5 cm × 0.25 cm; footers use the same margins.
+fn header_footer_body_origin(page: Page) -> Position {
+    if is_us_paper(page) {
+        Position { x: 18.0, y: 9.0 }
+    } else {
+        Position {
+            x: 0.5 * POINTS_PER_CM,
+            y: 0.25 * POINTS_PER_CM,
+        }
+    }
 }
 
 /// Resolve `pageModel/@margin-type` and `@page-margin` to point margins.
@@ -4675,11 +4691,12 @@ fn import_header_footer_parts<R: Read + Seek>(
     parts: &mut McdxParts<'_, R>,
     warnings: &mut Vec<McdxWarning>,
 ) -> Result<(), McdxError> {
+    let origin = header_footer_body_origin(worksheet.pages.first().copied().unwrap_or_default());
     if let Some(xml) = parts.read_text_part(HEADER_PART, MAX_SETTINGS_XML_BYTES)? {
         let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
         let root = doc.root_element();
         if local_name(root) == "header" {
-            let items = parse_header_footer_root(root, HEADER_PART, parts, warnings, None)?;
+            let items = parse_header_footer_root(root, HEADER_PART, parts, warnings, origin)?;
             worksheet.header_footer.header = items;
         }
     }
@@ -4687,7 +4704,7 @@ fn import_header_footer_parts<R: Read + Seek>(
         let doc = Document::parse(&xml).map_err(McdxError::Xml)?;
         let root = doc.root_element();
         if local_name(root) == "footer" {
-            let items = parse_header_footer_root(root, FOOTER_PART, parts, warnings, None)?;
+            let items = parse_header_footer_root(root, FOOTER_PART, parts, warnings, origin)?;
             worksheet.header_footer.footer = items;
         }
     }
@@ -4700,13 +4717,13 @@ fn import_header_footer_parts<R: Read + Seek>(
                 match local_name(child) {
                     "header" => {
                         let items =
-                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, None)?;
+                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, origin)?;
                         worksheet.header_footer.header = items;
                     }
                     "first-page-header" => {
                         has_first_page = true;
                         let items =
-                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, None)?;
+                            parse_header_footer_root(child, HEADERS_PART, parts, warnings, origin)?;
                         worksheet.header_footer.first_page_header = items;
                     }
                     _ => {}
@@ -4726,13 +4743,13 @@ fn import_header_footer_parts<R: Read + Seek>(
                 match local_name(child) {
                     "footer" => {
                         let items =
-                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, None)?;
+                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, origin)?;
                         worksheet.header_footer.footer = items;
                     }
                     "first-page-footer" => {
                         has_first_page = true;
                         let items =
-                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, None)?;
+                            parse_header_footer_root(child, FOOTERS_PART, parts, warnings, origin)?;
                         worksheet.header_footer.first_page_footer = items;
                     }
                     _ => {}
@@ -4759,7 +4776,7 @@ fn parse_field_text<R: Read + Seek>(
     parts: &mut McdxParts<'_, R>,
     warnings: &mut Vec<McdxWarning>,
     region_id: Option<&str>,
-) -> Result<Vec<HeaderFooterItem>, McdxError> {
+) -> Result<Vec<HeaderFooterContent>, McdxError> {
     let mut cached = String::new();
     let mut field_name: Option<String> = None;
     let mut template: Option<String> = None;
@@ -4784,7 +4801,7 @@ fn parse_field_text<R: Read + Seek>(
         return Ok(if cached.is_empty() {
             Vec::new()
         } else {
-            vec![HeaderFooterItem::Text(cached)]
+            vec![HeaderFooterContent::Text(cached)]
         });
     };
     let field = match field_name.as_str() {
@@ -4796,8 +4813,8 @@ fn parse_field_text<R: Read + Seek>(
     let prefix_cached =
         !cached.is_empty() && cached.chars().last().is_some_and(char::is_whitespace);
     if prefix_cached {
-        let mut out = vec![HeaderFooterItem::Text(cached)];
-        out.push(HeaderFooterItem::Field(field));
+        let mut out = vec![HeaderFooterContent::Text(cached)];
+        out.push(HeaderFooterContent::Field(field));
         return Ok(out);
     }
     if field == HeaderFooterField::PageNumber
@@ -4817,34 +4834,38 @@ fn parse_field_text<R: Read + Seek>(
             .min_by_key(|(index, _, _)| *index);
             match next {
                 Some((0, token, field)) => {
-                    out.push(HeaderFooterItem::Field(field.expect("page number token")));
+                    out.push(HeaderFooterContent::Field(
+                        field.expect("page number token"),
+                    ));
                     rest = &rest[token.len()..];
                 }
                 Some((index, _, _)) => {
-                    out.push(HeaderFooterItem::Text(rest[..index].to_string()));
+                    out.push(HeaderFooterContent::Text(rest[..index].to_string()));
                     rest = &rest[index..];
                 }
                 None => {
-                    out.push(HeaderFooterItem::Text(rest.to_string()));
+                    out.push(HeaderFooterContent::Text(rest.to_string()));
                     break;
                 }
             }
         }
         if out.is_empty() {
-            out.push(HeaderFooterItem::Field(field));
+            out.push(HeaderFooterContent::Field(field));
         }
         return Ok(out);
     }
-    Ok(vec![HeaderFooterItem::Field(field)])
+    Ok(vec![HeaderFooterContent::Field(field)])
 }
 
 /// Convert one imported XAML text payload into header/footer items.
 ///
-/// Plain default-formatted text keeps the legacy [`HeaderFooterItem::Text`]
+/// Plain default-formatted text keeps the legacy [`HeaderFooterContent::Text`]
 /// representation so existing `.mcdx` round-trips stay unchanged. Formatted or
-/// multi-paragraph text becomes one aligned [`HeaderFooterItem::RichText`] per
+/// multi-paragraph text becomes one aligned [`HeaderFooterContent::RichText`] per
 /// paragraph, preserving run fonts, sizes, emphasis, colors and inline math.
-fn header_footer_items_from_text_document(document: &RichTextDocument) -> Vec<HeaderFooterItem> {
+fn header_footer_contents_from_text_document(
+    document: &RichTextDocument,
+) -> Vec<HeaderFooterContent> {
     let paragraph_formatted = |paragraph: &Paragraph| -> bool {
         if paragraph.style.alignment != TextAlignment::Left
             || paragraph.style.list_kind != ListKind::None
@@ -4866,7 +4887,7 @@ fn header_footer_items_from_text_document(document: &RichTextDocument) -> Vec<He
         return if text.is_empty() {
             Vec::new()
         } else {
-            vec![HeaderFooterItem::Text(text)]
+            vec![HeaderFooterContent::Text(text)]
         };
     }
     let mut items = Vec::with_capacity(document.paragraphs.len());
@@ -4899,7 +4920,7 @@ fn header_footer_items_from_text_document(document: &RichTextDocument) -> Vec<He
         if runs.is_empty() && paragraph.plain_text().is_empty() {
             continue;
         }
-        items.push(HeaderFooterItem::RichText(HeaderFooterRichText {
+        items.push(HeaderFooterContent::RichText(HeaderFooterRichText {
             alignment: paragraph.style.alignment,
             runs,
         }));
@@ -4907,12 +4928,91 @@ fn header_footer_items_from_text_document(document: &RichTextDocument) -> Vec<He
     items
 }
 
+/// Band-local position of a header/footer region, when it stores one.
+///
+/// Prime measures `left`/`top` from the header/footer body, which starts at
+/// `origin` inside the band. A missing coordinate defaults to zero.
+fn placed_position(region: Node<'_, '_>, origin: Position) -> Result<Option<Position>, McdxError> {
+    let left = parse_coordinate(region, "left")?;
+    let top = parse_coordinate(region, "top")?;
+    Ok((left.is_some() || top.is_some()).then(|| Position {
+        x: origin.x + left.unwrap_or(0.0),
+        y: origin.y + top.unwrap_or(0.0),
+    }))
+}
+
+/// Append the contents of one header/footer region as items.
+///
+/// A placed region is one box, so its parts are joined into one paragraph;
+/// flowing parts stay separate items.
+fn place_region_contents(
+    contents: Vec<HeaderFooterContent>,
+    position: Option<Position>,
+    size: Option<Size>,
+    items: &mut Vec<HeaderFooterItem>,
+) {
+    if position.is_none() {
+        items.extend(contents.into_iter().map(HeaderFooterItem::from));
+        return;
+    }
+    let mut parts = contents.into_iter();
+    let Some(mut content) = parts.next() else {
+        return;
+    };
+    for part in parts {
+        content = join_contents(content, part);
+    }
+    // An image keeps its box as its display size.
+    let size = size.filter(|_| !matches!(content, HeaderFooterContent::Image(_)));
+    items.push(HeaderFooterItem {
+        content,
+        position,
+        size,
+    });
+}
+
+/// Join two parts of one text region. Formatted paragraphs start a new line;
+/// the text and fields of one rendered field continue it.
+fn join_contents(first: HeaderFooterContent, next: HeaderFooterContent) -> HeaderFooterContent {
+    let new_line = matches!(next, HeaderFooterContent::RichText(_));
+    let runs = |content| match content {
+        HeaderFooterContent::RichText(rich) => (rich.alignment, rich.runs),
+        HeaderFooterContent::Text(text) => {
+            (TextAlignment::Left, vec![HeaderFooterRun::plain_text(text)])
+        }
+        HeaderFooterContent::Field(field) => {
+            let content = HeaderFooterRunContent::Field(field);
+            (
+                TextAlignment::Left,
+                vec![HeaderFooterRun::new(content, TextRunStyle::default())],
+            )
+        }
+        HeaderFooterContent::Math(statement) => {
+            let content = HeaderFooterRunContent::Math(statement);
+            (
+                TextAlignment::Left,
+                vec![HeaderFooterRun::new(content, TextRunStyle::default())],
+            )
+        }
+        HeaderFooterContent::Image(_) => (TextAlignment::Left, Vec::new()),
+    };
+    let (alignment, mut joined) = runs(first);
+    if new_line {
+        joined.push(HeaderFooterRun::plain_text("\n"));
+    }
+    joined.extend(runs(next).1);
+    HeaderFooterContent::RichText(HeaderFooterRichText {
+        alignment,
+        runs: joined,
+    })
+}
+
 fn parse_header_footer_root<R: Read + Seek>(
     root: Node<'_, '_>,
     part: &str,
     parts: &mut McdxParts<'_, R>,
     warnings: &mut Vec<McdxWarning>,
-    _region_id: Option<&str>,
+    origin: Position,
 ) -> Result<Vec<HeaderFooterItem>, McdxError> {
     let mut items = Vec::new();
     let Some(regions) = root
@@ -4926,20 +5026,23 @@ fn parse_header_footer_root<R: Read + Seek>(
             continue;
         }
         let region_id = attr_local(region, "region-id");
+        let position = placed_position(region, origin)?;
+        let size = parse_region_size(region)?;
+        let mut contents = Vec::new();
         for content in region.children().filter(Node::is_element) {
             match local_name(content) {
                 "fieldText" => {
                     let field_items = parse_field_text(content, part, parts, warnings, region_id)?;
-                    items.extend(field_items);
+                    contents.extend(field_items);
                 }
                 "text" => {
                     let doc = parse_text_document_from_node(
                         content, part, parts, warnings, region_id, 0,
                     )?;
-                    items.extend(header_footer_items_from_text_document(&doc.document));
+                    contents.extend(header_footer_contents_from_text_document(&doc.document));
                 }
                 "math" => match parse_math_region(content) {
-                    Ok((statement, _)) => items.push(HeaderFooterItem::Math(statement)),
+                    Ok((statement, _)) => contents.push(HeaderFooterContent::Math(statement)),
                     Err(McdxError::Unsupported { element }) if is_scriptable_control(&element) => {
                         push_warning(
                             warnings,
@@ -4951,8 +5054,8 @@ fn parse_header_footer_root<R: Read + Seek>(
                     }
                     Err(error) => return Err(error),
                 },
-                "picture" => match parse_picture_content(content, part, parts, None)? {
-                    Ok(image) => items.push(HeaderFooterItem::Image(image)),
+                "picture" => match parse_picture_content(content, part, parts, size)? {
+                    Ok(image) => contents.push(HeaderFooterContent::Image(image)),
                     Err(reason) => push_warning(
                         warnings,
                         region_id,
@@ -4984,6 +5087,7 @@ fn parse_header_footer_root<R: Read + Seek>(
                 }
             }
         }
+        place_region_contents(contents, position, size, &mut items);
         if items.len() >= crate::mcrab::MAX_HEADER_FOOTER_ITEMS {
             break;
         }

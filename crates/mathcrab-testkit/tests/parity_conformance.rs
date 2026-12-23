@@ -272,16 +272,16 @@ fn conformance_worksheet() -> Worksheet {
     ws.page_margins = Some(PageMargins::uniform(42.0));
     ws.header_footer = HeaderFooterSet {
         header: vec![
-            HeaderFooterItem::Text("Header café ".to_string()),
-            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
-            HeaderFooterItem::Math(parse("2 m / 1 m")),
+            HeaderFooterItem::text("Header café "),
+            HeaderFooterItem::field(HeaderFooterField::PageNumber),
+            HeaderFooterItem::math(parse("2 m / 1 m")),
         ],
         footer: vec![
-            HeaderFooterItem::Field(HeaderFooterField::TotalPages),
-            HeaderFooterItem::Text(" footer".to_string()),
+            HeaderFooterItem::field(HeaderFooterField::TotalPages),
+            HeaderFooterItem::text(" footer"),
         ],
-        first_page_header: vec![HeaderFooterItem::Text("First header".to_string())],
-        first_page_footer: vec![HeaderFooterItem::Text("First footer".to_string())],
+        first_page_header: vec![HeaderFooterItem::text("First header")],
+        first_page_footer: vec![HeaderFooterItem::text("First footer")],
         different_first_page: true,
         starting_page_number: 2,
         total_pages_offset: -1,

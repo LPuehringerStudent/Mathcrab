@@ -1352,8 +1352,8 @@ fn rich_text_layout_uses_proportional_metrics_without_caret_drift() {
 fn combined_presentation_pdf_exports_headers_plots_and_rich_text() {
     let mut worksheet = Worksheet::new("Combined PDF");
     worksheet.header_footer = HeaderFooterSet {
-        header: vec![HeaderFooterItem::Text("WP39 Header".into())],
-        footer: vec![HeaderFooterItem::Text("WP39 Footer".into())],
+        header: vec![HeaderFooterItem::text("WP39 Header")],
+        footer: vec![HeaderFooterItem::text("WP39 Footer")],
         ..HeaderFooterSet::default()
     };
     worksheet.add(

@@ -22,8 +22,8 @@ use mathcrab_app::startup::StartupOptions;
 use mathcrab_app::worksheet_authoring::RegionTool;
 use mathcrab_core::{BinOp, Expr, Statement};
 use mathcrab_document::{
-    GridSize, HeaderFooterField, HeaderFooterItem, HeaderFooterSet, PageViewMode, Position,
-    RegionKind, TableColumn, TableData, Worksheet, to_mcrab_string,
+    GridSize, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterSet,
+    PageViewMode, Position, RegionKind, TableColumn, TableData, Worksheet, to_mcrab_string,
 };
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -377,14 +377,14 @@ fn document_regions_evaluate_tables_solve_blocks_and_export_presentation_pdf() {
     let mut ws = Worksheet::new("Beam Analysis");
     ws.header_footer = HeaderFooterSet {
         header: vec![
-            HeaderFooterItem::Text("Beam".into()),
-            HeaderFooterItem::Field(HeaderFooterField::FileName),
-            HeaderFooterItem::Field(HeaderFooterField::PageNumber),
+            HeaderFooterItem::text("Beam"),
+            HeaderFooterItem::field(HeaderFooterField::FileName),
+            HeaderFooterItem::field(HeaderFooterField::PageNumber),
         ],
         footer: vec![
-            HeaderFooterItem::Text("of".into()),
-            HeaderFooterItem::Field(HeaderFooterField::TotalPages),
-            HeaderFooterItem::Field(HeaderFooterField::SavedDate),
+            HeaderFooterItem::text("of"),
+            HeaderFooterItem::field(HeaderFooterField::TotalPages),
+            HeaderFooterItem::field(HeaderFooterField::SavedDate),
         ],
         ..HeaderFooterSet::default()
     };
@@ -523,19 +523,22 @@ fn document_regions_evaluate_tables_solve_blocks_and_export_presentation_pdf() {
     );
     assert!(pdf.len() > 2000);
 
-    // Header/footer modal editing via API updates header items with undo.
+    // Editing in place through the API updates footer items with undo.
     assert!(app.begin_header_footer_edit(HeaderFooterBand::Footer));
     assert!(app.insert_header_footer_text("Page "));
     assert!(app.insert_header_footer_field(HeaderFooterField::PageNumber));
-    assert!(app.commit_header_footer_edit());
+    assert!(app.close_header_footer_edit());
+    let last = app.document().worksheet.header_footer.footer.last();
     assert_eq!(
-        app.document().worksheet.header_footer.footer.last(),
-        Some(&HeaderFooterItem::Field(HeaderFooterField::PageNumber))
+        last.map(|item| &item.content),
+        Some(&HeaderFooterContent::Field(HeaderFooterField::PageNumber))
     );
+    assert!(last.is_some_and(|item| item.position.is_some()));
+    assert!(app.undo());
     assert!(app.undo());
     assert_eq!(
         app.document().worksheet.header_footer.footer.last(),
-        Some(&HeaderFooterItem::Field(HeaderFooterField::SavedDate))
+        Some(&HeaderFooterItem::field(HeaderFooterField::SavedDate))
     );
     let _ = fs::remove_dir_all(dir);
 }
@@ -1017,13 +1020,13 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
             ))
     );
 
-    // Header editing modal supports inserting dynamic fields.
+    // The header is edited in place; its toolbar inserts dynamic fields.
     harness.get_by_label("Header").click();
     harness.run();
     assert!(harness.state().header_footer_editor_open());
-    harness.get_by_label("PageNumber").click();
+    harness.get_by_label("Page #").click();
     harness.run();
-    harness.get_by_label("Done").click();
+    harness.get_by_label("Close (Esc)").click();
     harness.run();
     assert!(!harness.state().header_footer_editor_open());
     assert!(
@@ -1034,7 +1037,7 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
             .header_footer
             .header
             .iter()
-            .any(|item| matches!(item, HeaderFooterItem::Field(HeaderFooterField::PageNumber)))
+            .any(|item| item.content == HeaderFooterContent::Field(HeaderFooterField::PageNumber))
     );
 
     // Calculation ribbon tab exposes settings + error tracing and wires them.
