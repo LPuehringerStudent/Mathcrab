@@ -5,11 +5,11 @@ use mathcrab_parser::parse_statement;
 use mathcrab_plot::{
     AxisOverrideExpressions, AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, GridSpec,
     LegendPosition, LegendSpec, LineStyle, MarkerOrientation, MarkerSpec, Plot, PlotDrawOp,
-    PlotError, PlotKind, PlotLayoutOptions, PlotLimits, SamplingConfig, SymbolKind, TextAnchor,
-    TraceDomain, TraceSpec, TraceStyle, auto_range, clip_polyline, clip_segment, evaluate_plot,
-    evaluate_plot_default, evaluate_plot_with_env, format_tick, format_tick_with_step, layout_plot,
-    log10_ticks, measure_text, nice_linear_step, nice_linear_ticks, render_plot,
-    render_plot_default, resolve_axis_expressions,
+    PlotError, PlotKind, PlotLayoutOptions, PlotLimits, PlotScene, SamplingConfig, SymbolKind,
+    TextAnchor, TraceDomain, TraceSpec, TraceStyle, auto_range, clip_polyline, clip_segment,
+    evaluate_plot, evaluate_plot_default, evaluate_plot_with_env, format_tick,
+    format_tick_with_step, layout_plot, log10_ticks, measure_text, nice_linear_step,
+    nice_linear_ticks, render_plot, render_plot_default, resolve_axis_expressions,
 };
 use mathcrab_plot::{Point, Rect};
 
@@ -65,16 +65,7 @@ fn linear_xy_function_auto_range_and_ticks() {
     assert_eq!(evaluated.x_axes[0].min, -2.0);
     assert_eq!(evaluated.x_axes[0].max, 2.0);
     let y_axis = &evaluated.y_axes[0];
-    assert!(
-        y_axis.min < 0.0,
-        "y min {} should be below data",
-        y_axis.min
-    );
-    assert!(
-        y_axis.max > 4.0,
-        "y max {} should be above data",
-        y_axis.max
-    );
+    assert_eq!((y_axis.min, y_axis.max), (0.0, 4.0), "limits are ticks");
     assert!(y_axis.ticks.len() >= 2);
     let first = trace.segments[0][0];
     let last = *trace.segments[0].last().unwrap();
@@ -85,10 +76,8 @@ fn linear_xy_function_auto_range_and_ticks() {
 
     let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).unwrap();
     assert!(!scene.ops.is_empty());
-    assert!(matches!(
-        scene.ops.first(),
-        Some(PlotDrawOp::Rect { fill: Some(_), .. })
-    ));
+    let filled = |op: &PlotDrawOp| matches!(op, PlotDrawOp::Rect { fill: Some(_), .. });
+    assert!(!scene.ops.iter().any(filled), "the page shows through");
     assert!(scene.ops.iter().any(|op| matches!(
         op,
         PlotDrawOp::Text { text, .. } if text == "x squared"
@@ -1033,7 +1022,7 @@ fn grid_background_legend_and_axis_styles() {
     let mut plot = Plot::xy()
         .with_title("styled")
         .with_background(BackgroundSpec {
-            color: Color::rgb(250, 250, 245),
+            color: Some(Color::rgb(250, 250, 245)),
         })
         .with_gridlines(GridSpec {
             x: true,
@@ -1509,4 +1498,124 @@ fn log_axis_skips_non_positive_samples_and_degree_function_round_trip() {
     let last = *points.last().unwrap();
     assert!(approx(last.x, 360.0, 1e-9));
     assert!(approx(last.y, 360.0, 1e-9));
+}
+
+/// An XY plot of `y` over `x` with axes through zero, as new plots have them.
+fn through_zero(y: &str, from: f64, to: f64) -> Plot {
+    let mut plot = Plot::xy()
+        .with_x_axis(
+            AxisSpec::new()
+                .with_range(from, to)
+                .with_style(AxisStyle::Crossed),
+        )
+        .with_y_axis(AxisSpec::new().with_style(AxisStyle::Crossed));
+    plot.add_trace(TraceSpec::function(y));
+    plot
+}
+
+fn arrowheads(scene: &PlotScene) -> usize {
+    let is_head =
+        |op: &&PlotDrawOp| matches!(op, PlotDrawOp::Polygon { points, .. } if points.len() == 3);
+    scene.ops.iter().filter(is_head).count()
+}
+
+/// The bold axis lines of a scene.
+fn axis_lines(scene: &PlotScene) -> Vec<(Point, Point)> {
+    let bold = |op: &PlotDrawOp| match op {
+        PlotDrawOp::Line { from, to, stroke } if stroke.thickness > 1.5 => Some((*from, *to)),
+        _ => None,
+    };
+    scene.ops.iter().filter_map(bold).collect()
+}
+
+#[test]
+fn default_axes_are_two_bold_lines_with_an_arrowhead_each() {
+    let scene = render_plot_default(&through_zero("sin(x)", -10.0, 10.0)).unwrap();
+    let area = scene.plot_area;
+    let lines = axis_lines(&scene);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(arrowheads(&scene), 2);
+    let framed = |op: &PlotDrawOp| {
+        matches!(
+            op,
+            PlotDrawOp::Rect {
+                stroke: Some(_),
+                ..
+            }
+        )
+    };
+    assert!(!scene.ops.iter().any(framed), "no box");
+    let middle = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
+    assert!((lines[0].0.y - middle.y).abs() < 1e-6, "x axis at y = 0");
+    assert!((lines[1].0.x - middle.x).abs() < 1e-6, "y axis at x = 0");
+    // The arrows point to larger values.
+    for op in &scene.ops {
+        if let PlotDrawOp::Polygon { points, .. } = op {
+            let tip = points[0];
+            assert!(tip.x > area.right() || tip.y < area.top(), "{tip:?}");
+        }
+    }
+}
+
+#[test]
+fn axis_sits_at_the_edge_when_zero_is_out_of_range() {
+    let scene = render_plot_default(&through_zero("x + 100", 5.0, 10.0)).unwrap();
+    let area = scene.plot_area;
+    let lines = axis_lines(&scene);
+    assert_eq!(lines[0].0.y, area.bottom());
+    assert_eq!(lines[1].0.x, area.left());
+    assert_eq!(arrowheads(&scene), 2);
+}
+
+#[test]
+fn poles_do_not_ruin_the_automatic_range() {
+    for (y, largest) in [
+        ("sin(x)/x^2", 5.0),
+        ("tan(x)", 5.0),
+        ("1/x", 5.0),
+        ("1/(x-sqrt(2))", 5.0),
+        ("1/x^2", 10.0),
+    ] {
+        let plot = evaluate_plot_default(&through_zero(y, -10.0, 10.0)).unwrap();
+        let axis = &plot.y_axes[0];
+        assert!(axis.max <= largest && axis.min >= -largest, "{y}: {axis:?}");
+        assert!(axis.max >= 1.0, "{y}: {axis:?}");
+    }
+    let plot = evaluate_plot_default(&through_zero("1/x", 0.0, 10.0)).unwrap();
+    assert!((2.0..20.0).contains(&plot.y_axes[0].max));
+}
+
+#[test]
+fn ordinary_curves_keep_their_whole_range() {
+    for (y, low, high) in [
+        ("sin(x)", -1.0, 1.0),
+        ("x^2", 0.0, 100.0),
+        ("e^x", 0.0, 22026.0),
+        ("exp(-100*x^2)", 0.0, 1.0),
+        ("floor(x)", -10.0, 10.0),
+    ] {
+        let plot = evaluate_plot_default(&through_zero(y, -10.0, 10.0)).unwrap();
+        let axis = &plot.y_axes[0];
+        assert!(
+            axis.min <= low + 1e-3 && axis.max >= high * 0.999,
+            "{y}: {axis:?}"
+        );
+    }
+    let plot = evaluate_plot_default(&through_zero("sin(x)", -10.0, 10.0)).unwrap();
+    assert_eq!((plot.y_axes[0].min, plot.y_axes[0].max), (-1.0, 1.0));
+}
+
+#[test]
+fn curves_are_not_joined_across_a_jump() {
+    let pieces = |y: &str, from, to| {
+        let plot = evaluate_plot_default(&through_zero(y, from, to)).unwrap();
+        plot.traces[0].segments.len()
+    };
+    // tan has poles at ±π/2, ±3π/2 and ±5π/2 between -10 and 10.
+    assert_eq!(pieces("tan(x)", -10.0, 10.0), 6 + 1);
+    assert_eq!(pieces("1/x", -10.0, 10.0), 2);
+    assert_eq!(pieces("floor(x)", -9.5, 9.5), 20);
+    // Steep is not a jump.
+    assert_eq!(pieces("atan(5000*x)", -10.0, 10.0), 1);
+    assert_eq!(pieces("sqrt(abs(x))", -10.0, 10.0), 1);
 }

@@ -78,7 +78,7 @@ use mathcrab_core::{
     Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info,
 };
 use mathcrab_plot::{
-    AxisScale, AxisSpec, BackgroundSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
+    AxisScale, AxisSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
     LineStyle as PlotLineStyle, MarkerOrientation, MarkerSpec, PlotKind, SymbolKind, TraceSpec,
     TraceStyle,
 };
@@ -6435,7 +6435,6 @@ fn parse_plot_content<R: Read + Seek>(
         ));
     };
     let show_axis_expressions = parse_bool_attr(plot_node, "show-axis-expressions").unwrap_or(true);
-    let background_type = attr_local(plot_node, "background-type").unwrap_or("paper");
     let title = parse_plot_title(kind_node, parts, warnings, region_id, depth)?;
     let legend = parse_plot_legend(kind_node);
 
@@ -6521,7 +6520,6 @@ fn parse_plot_content<R: Read + Seek>(
             }
             region.plot.gridlines = build_grid_spec(primary_x, primary_y);
             region.plot.markers = combine_markers(primary_x, primary_y);
-            region.plot.background = background_for_type(background_type);
             region.plot.legend = legend;
             Ok(Some(region))
         }
@@ -6599,7 +6597,6 @@ fn parse_plot_content<R: Read + Seek>(
             }
             region.plot.gridlines = build_grid_spec(primary_angular, primary_radial);
             region.plot.markers = combine_markers(primary_angular, primary_radial);
-            region.plot.background = background_for_type(background_type);
             region.plot.legend = legend;
             Ok(Some(region))
         }
@@ -6715,7 +6712,6 @@ fn parse_plot_content<R: Read + Seek>(
             }
             region.plot.gridlines = build_grid_spec(x_axes.first(), y_axes.first());
             region.plot.markers = combine_markers(x_axes.first(), y_axes.first());
-            region.plot.background = background_for_type(background_type);
             region.plot.legend = legend;
             Ok(Some(region))
         }
@@ -7536,16 +7532,6 @@ fn combine_markers(
     }
     markers.truncate(crate::mcrab::MAX_PLOT_MARKERS);
     markers
-}
-
-fn background_for_type(background_type: &str) -> BackgroundSpec {
-    let color = match background_type.trim().to_ascii_lowercase().as_str() {
-        "white" => PlotColor::WHITE,
-        "transparent" => PlotColor::WHITE,
-        "paper" | "" => PlotColor::rgb(246, 250, 246),
-        _ => PlotColor::WHITE,
-    };
-    BackgroundSpec { color }
 }
 
 fn parse_plot_legend(kind_node: Node<'_, '_>) -> LegendSpec {

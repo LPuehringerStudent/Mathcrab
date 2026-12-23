@@ -674,7 +674,7 @@ pub fn evaluate_plot3d(
             &x_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         y_axis = resolve_axis(
             "y",
@@ -683,7 +683,7 @@ pub fn evaluate_plot3d(
             &y_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         z_axis = resolve_axis(
             "z",
@@ -692,7 +692,7 @@ pub fn evaluate_plot3d(
             &z_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
     } else {
         let mut data_min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
@@ -712,7 +712,7 @@ pub fn evaluate_plot3d(
             &x_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         y_axis = resolve_axis(
             "y",
@@ -721,7 +721,7 @@ pub fn evaluate_plot3d(
             &y_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         z_axis = resolve_axis(
             "z",
@@ -730,7 +730,7 @@ pub fn evaluate_plot3d(
             &z_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         // Match the 3D reference's 5 default major tick marks.
         tune_3d_ticks(&mut x_axis, 5, limits.max_ticks_per_axis);
@@ -1879,11 +1879,7 @@ pub(crate) fn layout_plot3d(
         ));
     }
     let mut ops = Vec::new();
-    ops.push(PlotDrawOp::Rect {
-        rect: Rect::new(0.0, 0.0, options.width, options.height),
-        fill: Some(plot.background.color),
-        stroke: None,
-    });
+    crate::layout::draw_background(plot, options, &mut ops);
     let label_bounds = Rect::new(
         0.0,
         0.0,

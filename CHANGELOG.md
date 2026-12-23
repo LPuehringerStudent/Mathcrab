@@ -130,6 +130,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- New XY plots have two bold lines through zero with an arrowhead at the
+  positive end of each, and no box. If zero is out of range, the axis is at the
+  edge. "Boxed" on the Plot tab still draws the frame (#198).
+- Automatic plot limits are ticks (`sin(x)` goes from -1 to 1), and values right
+  beside a pole no longer decide them: `1/x`, `tan(x)` and `sin(x)/x²` show their
+  shape (#198).
+- Plots have the color of the page and hide the page grid behind them (#198).
+- New plots, tables, images and input controls are put below what is already
+  there instead of on top of it, and on a new page if there is no room (#198).
 - The list of symbolic keywords is short, alphabetical and shows what each one
   does. It narrows down while typing; the arrow keys and `Enter` or `Tab` choose,
   `Esc` closes it, and one click elsewhere closes it and places the cursor
@@ -170,6 +179,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Curves are never joined across a jump, however small it is (`floor(x)`), and
+  steep continuous curves are not cut (#198).
+- Only the new plot is selected after inserting it, no longer the block before
+  as well.
 - A symbolic expression that is entered again always shows the empty keyword box
   above its arrow, not only the first time (#194).
 - The beginning of a symbolic keyword is no longer reported as an error while it

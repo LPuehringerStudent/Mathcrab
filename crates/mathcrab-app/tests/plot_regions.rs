@@ -33,7 +33,7 @@ use mathcrab_document::{
 };
 use mathcrab_parser::parse_statement;
 use mathcrab_plot::{
-    AxisSpec, AxisStyle, Color, LineStyle, MarkerSpec, SymbolKind, TraceSpec, TraceStyle,
+    AxisSpec, AxisStyle, Color, LineStyle, MarkerSpec, PlotKind, SymbolKind, TraceSpec, TraceStyle,
 };
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -1465,4 +1465,39 @@ fn dragging_from_a_plot_field_moves_the_plot_and_clicking_edits_it() {
         );
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_plots_never_cover_other_blocks() {
+    let dir = temp_dir("no-overlap");
+    let mut worksheet = Worksheet::new("Free places");
+    let spot = Position { x: 72.0, y: 80.0 };
+    worksheet.add(spot, math("a := 2"));
+    let (mut app, _) = app_for_worksheet(&dir, "free", &worksheet);
+    let pages = app.document().worksheet.pages.len();
+    let mut plots = Vec::new();
+    for _ in 0..4 {
+        plots.push(app.create_plot(PlotKind::Xy, 0, spot).unwrap());
+    }
+    let sheet = &app.document().worksheet;
+    assert!(sheet.pages.len() > pages, "the last plot needs a new page");
+    let mut boxes: Vec<(usize, f32, f32)> = plots
+        .iter()
+        .map(|&id| {
+            let top = sheet.region(id).unwrap().pos.y;
+            let height = sheet.region_size(id).unwrap().height;
+            (sheet.region_page(id).unwrap(), top, top + height)
+        })
+        .collect();
+    boxes.insert(0, (0, spot.y, spot.y + 14.0));
+    for pair in boxes.windows(2) {
+        let ((page, _, end), (next_page, start, _)) = (pair[0], pair[1]);
+        assert!(next_page > page || start >= end, "{boxes:?}");
+    }
+    // The new page belongs to the same undo step as the plot.
+    while app.document().worksheet.pages.len() > pages {
+        assert!(app.undo());
+    }
+    assert!(app.document().worksheet.region(plots[3]).is_none());
+    let _ = fs::remove_dir_all(dir);
 }

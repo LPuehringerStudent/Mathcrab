@@ -55,6 +55,7 @@ pub mod layout;
 pub mod model;
 mod parallel;
 pub mod plot3d;
+mod poles;
 mod specialize;
 pub mod ticks;
 

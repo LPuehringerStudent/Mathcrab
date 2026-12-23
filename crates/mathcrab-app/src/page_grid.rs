@@ -52,6 +52,33 @@ pub struct PageGrid {
 }
 
 impl PageGrid {
+    /// First height from `top` down, on the grid below blocks, where a block
+    /// of the size of `own` covers none of `taken` and ends above `bottom`.
+    pub fn free_row(&self, top: f32, bottom: f32, own: Rect, taken: &[Rect]) -> Option<f32> {
+        // Less than a tenth of a square is a touch, not an overlap.
+        let slack = self.cell * 0.1;
+        let height = own.height.min(bottom - self.origin.y);
+        let mut y = top;
+        loop {
+            if y + height > bottom + slack {
+                return None;
+            }
+            let covered = taken.iter().filter(|other| {
+                own.x + slack < other.x + other.width
+                    && other.x + slack < own.x + own.width
+                    && y + slack < other.y + other.height
+                    && other.y + slack < y + height
+            });
+            let end = covered.map(|other| other.y + other.height).reduce(f32::max);
+            let Some(end) = end.filter(|end| end.is_finite()) else {
+                return Some(y);
+            };
+            // One free square between the blocks.
+            let row = ((end - self.origin.y) / self.cell).ceil() + 1.0;
+            y = (self.origin.y + row * self.cell).max(y + self.cell);
+        }
+    }
+
     /// Grid of a page with these margins.
     pub fn new(page: Page, margins: Margins, size: GridSize) -> Self {
         let margins = margins.sanitized_for(page.width, page.height);
@@ -377,5 +404,30 @@ mod tests {
             GridSize::Standard,
         );
         assert_eq!(metric.line_step(0.25, 5.0), Some(4));
+    }
+
+    #[test]
+    fn free_row_goes_below_what_is_covered() {
+        let grid = PageGrid::new(
+            papers()[3].1,
+            Margins::uniform(DEFAULT_MARGIN_PT),
+            GridSize::Standard,
+        );
+        let at = |row: f32| grid.origin.y + row * grid.cell;
+        let block = |row: f32, rows: f32| Rect::new(100.0, at(row), 50.0, rows * grid.cell);
+        let own = block(2.0, 4.0);
+        let free = |bottom: f32, taken: &[Rect]| grid.free_row(own.y, at(bottom), own, taken);
+        assert_eq!(free(40.0, &[]), Some(own.y));
+        // Beside, above and right below: nothing to do.
+        let beside = Rect::new(150.0, own.y, 50.0, 90.0);
+        assert_eq!(
+            free(40.0, &[beside, block(0.0, 2.0), block(6.0, 1.0)]),
+            Some(own.y)
+        );
+        // Below the first block it would cover the second one.
+        let row = free(40.0, &[block(3.0, 1.0), block(8.0, 2.0)]).unwrap();
+        assert!((row - at(11.0)).abs() < 0.01, "{row}");
+        // No room left on the page.
+        assert_eq!(free(12.0, &[block(3.0, 6.0)]), None);
     }
 }

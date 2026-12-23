@@ -259,11 +259,7 @@ pub fn layout_plot(
     }
     let layout = compute_layout(plot, options)?;
     let mut ops = Vec::new();
-    ops.push(PlotDrawOp::Rect {
-        rect: Rect::new(0.0, 0.0, options.width, options.height),
-        fill: Some(plot.background.color),
-        stroke: None,
-    });
+    draw_background(plot, options, &mut ops);
     match plot.kind {
         PlotKind::Xy => {
             draw_grid_xy(plot, &layout, &mut ops);
@@ -288,6 +284,21 @@ pub fn layout_plot(
         plot_area: layout.plot_area,
         ops,
     })
+}
+
+/// Fill the canvas, unless the page shows through.
+pub(crate) fn draw_background(
+    plot: &EvaluatedPlot,
+    options: &PlotLayoutOptions,
+    ops: &mut Vec<PlotDrawOp>,
+) {
+    if let Some(color) = plot.background.color {
+        ops.push(PlotDrawOp::Rect {
+            rect: Rect::new(0.0, 0.0, options.width, options.height),
+            fill: Some(color),
+            stroke: None,
+        });
+    }
 }
 
 pub(crate) struct LayoutInfo {
@@ -604,59 +615,33 @@ pub(crate) fn draw_axes_xy(
         });
     }
 
-    if let Some(x_axis) = plot.x_axes.first() {
-        match x_axis.spec.axis_style {
-            AxisStyle::Crossed => {
-                let py = zero_line_position(plot.y_axes.first(), area.bottom(), area.top())
-                    .unwrap_or(area.bottom());
-                ops.push(PlotDrawOp::Line {
-                    from: Point::new(area.left(), py),
-                    to: Point::new(area.right(), py),
-                    stroke: axis_stroke,
-                });
-            }
-            AxisStyle::ZeroAxes => {
-                if let Some(y_axis) = plot.y_axes.first()
-                    && y_axis.min <= 0.0
-                    && y_axis.max >= 0.0
-                    && let Some(py) = map_axis_value(0.0, y_axis, area.bottom(), area.top())
-                {
-                    ops.push(PlotDrawOp::Line {
-                        from: Point::new(area.left(), py),
-                        to: Point::new(area.right(), py),
-                        stroke: axis_stroke,
-                    });
-                }
-            }
-            AxisStyle::Boxed => {}
-        }
+    let axes = AxisLines::new(plot, area);
+    let line = Stroke::new(
+        Color::BLACK,
+        options.axis_line_width * AXIS_LINE_BOLD,
+        LineStyle::Solid,
+    );
+    // The arrowheads reach into the margin, where nothing is plotted.
+    let head = ARROW_LENGTH * line.thickness;
+    if let Some(y) = axes.x_line {
+        let room = if plot.x_axes.len() > 1 || plot.y_axes.len() > 1 {
+            0.0
+        } else {
+            options.width - area.right()
+        };
+        let tip = Point::new(area.right() + room.min(head), y);
+        push_arrow(Point::new(area.left(), y), tip, line, ops);
     }
-    if let Some(y_axis) = plot.y_axes.first() {
-        match y_axis.spec.axis_style {
-            AxisStyle::Crossed => {
-                let px = zero_line_position(plot.x_axes.first(), area.left(), area.right())
-                    .unwrap_or(area.left());
-                ops.push(PlotDrawOp::Line {
-                    from: Point::new(px, area.top()),
-                    to: Point::new(px, area.bottom()),
-                    stroke: axis_stroke,
-                });
-            }
-            AxisStyle::ZeroAxes => {
-                if let Some(x_axis) = plot.x_axes.first()
-                    && x_axis.min <= 0.0
-                    && x_axis.max >= 0.0
-                    && let Some(px) = map_axis_value(0.0, x_axis, area.left(), area.right())
-                {
-                    ops.push(PlotDrawOp::Line {
-                        from: Point::new(px, area.top()),
-                        to: Point::new(px, area.bottom()),
-                        stroke: axis_stroke,
-                    });
-                }
-            }
-            AxisStyle::Boxed => {}
-        }
+    if let Some(x) = axes.y_line {
+        let room = if plot.x_axes.len() > 1 || plot.y_axes.len() > 1 {
+            0.0
+        } else if plot.title.is_empty() {
+            area.top()
+        } else {
+            options.label_gap
+        };
+        let tip = Point::new(x, area.top() - room.min(head));
+        push_arrow(Point::new(x, area.bottom()), tip, line, ops);
     }
 
     for (index, axis) in plot.x_axes.iter().enumerate() {
@@ -674,6 +659,11 @@ pub(crate) fn draw_axes_xy(
                 (
                     Point::new(px, area.top()),
                     Point::new(px, area.top() - options.tick_length),
+                )
+            } else if let Some(y) = axes.x_line {
+                (
+                    Point::new(px, y - options.tick_length * 0.5),
+                    Point::new(px, y + options.tick_length * 0.5),
                 )
             } else {
                 (
@@ -745,6 +735,11 @@ pub(crate) fn draw_axes_xy(
                     Point::new(area.right(), py),
                     Point::new(area.right() + options.tick_length, py),
                 )
+            } else if let Some(x) = axes.y_line {
+                (
+                    Point::new(x - options.tick_length * 0.5, py),
+                    Point::new(x + options.tick_length * 0.5, py),
+                )
             } else {
                 (
                     Point::new(area.left(), py),
@@ -790,6 +785,67 @@ pub(crate) fn draw_axes_xy(
             });
         }
     }
+}
+
+/// How much bolder the lines at zero are than ticks and frames.
+const AXIS_LINE_BOLD: f64 = 1.75;
+/// Length and half width of an arrowhead in line widths.
+const ARROW_LENGTH: f64 = 5.0;
+const ARROW_HALF_WIDTH: f64 = 2.0;
+
+/// Where the axis lines are drawn inside the plot; `None` for a frame, or for
+/// [`AxisStyle::ZeroAxes`] when zero is out of range.
+struct AxisLines {
+    /// Height of the x axis.
+    x_line: Option<f64>,
+    /// Position of the y axis from left to right.
+    y_line: Option<f64>,
+}
+
+impl AxisLines {
+    fn new(plot: &EvaluatedPlot, area: Rect) -> Self {
+        let (x_axis, y_axis) = (plot.x_axes.first(), plot.y_axes.first());
+        // `across` is the other axis, whose zero the line goes through.
+        let line = |axis: Option<&ResolvedAxis>, across: Option<&ResolvedAxis>, low, high| {
+            let has_zero = across.is_some_and(|axis| axis.min <= 0.0 && axis.max >= 0.0);
+            match axis?.spec.axis_style {
+                AxisStyle::Boxed => None,
+                AxisStyle::ZeroAxes if !has_zero => None,
+                AxisStyle::ZeroAxes | AxisStyle::Crossed => zero_line_position(across, low, high),
+            }
+        };
+        Self {
+            x_line: line(x_axis, y_axis, area.bottom(), area.top()),
+            y_line: line(y_axis, x_axis, area.left(), area.right()),
+        }
+    }
+}
+
+/// Draw a line that ends in a filled arrowhead at `tip`.
+fn push_arrow(from: Point, tip: Point, stroke: Stroke, ops: &mut Vec<PlotDrawOp>) {
+    let length = (tip.x - from.x).hypot(tip.y - from.y);
+    let head = ARROW_LENGTH * stroke.thickness;
+    if length.is_nan() || length <= head {
+        return;
+    }
+    let along = ((tip.x - from.x) / length, (tip.y - from.y) / length);
+    let base = Point::new(tip.x - along.0 * head, tip.y - along.1 * head);
+    let half = ARROW_HALF_WIDTH * stroke.thickness;
+    ops.push(PlotDrawOp::Line {
+        from,
+        to: base,
+        stroke,
+    });
+    ops.push(PlotDrawOp::Polygon {
+        points: vec![
+            tip,
+            Point::new(base.x - along.1 * half, base.y + along.0 * half),
+            Point::new(base.x + along.1 * half, base.y - along.0 * half),
+        ]
+        .into(),
+        fill: stroke.color,
+        stroke: None,
+    });
 }
 
 fn draw_axes_polar(

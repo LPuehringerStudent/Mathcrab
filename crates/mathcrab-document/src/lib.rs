@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use mathcrab_core::{BinOp, Expr, Statement, lookup_unit_info};
-use mathcrab_plot::{AxisSpec, Plot, PlotKind};
+use mathcrab_plot::{AxisSpec, AxisStyle, Plot, PlotKind};
 
 pub mod export;
 mod json_value;
@@ -1192,15 +1192,21 @@ impl PlotRegion {
     }
 
     /// Create an empty XY plot with Mathcad Prime defaults: linear X range
-    /// `-10..10`, auto-ranged Y, a single empty trace slot and axis labels.
+    /// `-10..10`, auto-ranged Y, a single empty trace slot, axis labels and axes through
+    /// zero.
     pub fn xy() -> Self {
         let mut plot = Plot::xy();
         plot.x_axes = vec![
             AxisSpec::new()
                 .with_range(DEFAULT_XY_AXIS_RANGE.0, DEFAULT_XY_AXIS_RANGE.1)
-                .with_label("x"),
+                .with_label("x")
+                .with_style(AxisStyle::Crossed),
         ];
-        plot.y_axes = vec![AxisSpec::new().with_label("y")];
+        plot.y_axes = vec![
+            AxisSpec::new()
+                .with_label("y")
+                .with_style(AxisStyle::Crossed),
+        ];
         Self::new(plot)
     }
 

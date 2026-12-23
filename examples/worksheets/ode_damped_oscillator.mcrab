@@ -1677,7 +1677,7 @@
         "line_style": "solid"
       },
       "background": {
-        "color": [255, 255, 255, 255]
+        "color": null
       },
       "legend": {
         "visible": false,
@@ -1763,7 +1763,7 @@
         "line_style": "solid"
       },
       "background": {
-        "color": [255, 255, 255, 255]
+        "color": null
       },
       "legend": {
         "visible": false,

@@ -145,6 +145,78 @@ impl MathcrabApp {
         true
     }
 
+    /// Move a block that was just added below everything it covers, onto the
+    /// next page if there is no room left. Call it before the undo step is
+    /// recorded, so that both are one step.
+    pub(super) fn settle_new_block(&mut self, id: u64) {
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+        self.sync_sheet_if_needed();
+        let boxes = |page: usize| -> Vec<(u64, DocRect)> {
+            let blocks = (self.sheet.regions.iter())
+                .map(|region| (region.id, region.page, region.pos, region.bounds));
+            let others = (self.sheet.document_regions.iter())
+                .map(|region| (region.id, region.page, region.pos, region.bounds));
+            blocks
+                .chain(others)
+                .filter(|&(_, on, ..)| on == page)
+                .map(|(id, _, pos, size)| (id, DocRect::new(pos.x, pos.y, size.width, size.height)))
+                .collect()
+        };
+        let Some(start) = self.document.worksheet.region_page(id) else {
+            return;
+        };
+        let Some(own) =
+            (boxes(start).into_iter()).find_map(|(other, rect)| (other == id).then_some(rect))
+        else {
+            return;
+        };
+        // Inside an area or a solve block a block belongs to the content.
+        let is_inside = |outer: DocRect, inner: DocRect| {
+            inner.x > outer.x
+                && inner.y > outer.y
+                && inner.x < outer.x + outer.width
+                && inner.y < outer.y + outer.height
+                && (self.sheet.document_regions.iter()).any(|region| {
+                    region.pos.x == outer.x
+                        && region.pos.y == outer.y
+                        && matches!(
+                            region.kind,
+                            DocumentRegionKind::Area { .. } | DocumentRegionKind::SolveBlock { .. }
+                        )
+                })
+        };
+        let pages = self.document.worksheet.pages.len();
+        let margins = self.effective_margins();
+        let mut place = None;
+        for page in start..pages {
+            let taken = boxes(page);
+            let taken: Vec<DocRect> = (taken.into_iter())
+                .filter(|&(other, rect)| other != id && !is_inside(rect, own))
+                .map(|(_, rect)| rect)
+                .collect();
+            let grid = self.page_grid(page);
+            let bottom = self.document.worksheet.pages[page].height - margins.bottom;
+            let top = if page == start { own.y } else { grid.origin.y };
+            if let Some(y) = grid.free_row(top, bottom, own, &taken) {
+                place = Some((page, y));
+                break;
+            }
+        }
+        let (page, y) = place.unwrap_or_else(|| {
+            let geometry = self.document.worksheet.pages[pages - 1];
+            self.document.worksheet.insert_page(pages, geometry);
+            (pages, self.page_grid(pages).origin.y)
+        });
+        if page != start {
+            self.document.worksheet.set_region_page(id, page);
+        }
+        if page != start || y != own.y {
+            let position = mathcrab_document::Position { x: own.x, y };
+            self.document.worksheet.set_region_position(id, position);
+        }
+        self.current_page = page;
+    }
+
     /// Painted box of a region in stacked worksheet points.
     fn region_painted_rect(&self, id: u64, shaper: &EguiShaper<'_>) -> Option<DocRect> {
         if let Some(region) = self.sheet.regions.iter().find(|region| region.id == id) {
