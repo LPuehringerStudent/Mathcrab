@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/mathcrab-cli", "crates/mathcrab-app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -14,11 +14,11 @@ keywords = ["math", "engineering", "worksheet", "units", "calculation"]
 categories = ["mathematics", "science", "gui"]
 
 [workspace.dependencies]
-mathcrab-core = { path = "crates/mathcrab-core", version = "0.1.0" }
-mathcrab-units = { path = "crates/mathcrab-units", version = "0.1.0" }
-mathcrab-parser = { path = "crates/mathcrab-parser", version = "0.1.0" }
-mathcrab-document = { path = "crates/mathcrab-document", version = "0.1.0" }
-mathcrab-render = { path = "crates/mathcrab-render", version = "0.1.0" }
+mathcrab-core = { path = "crates/mathcrab-core", version = "1.0.0" }
+mathcrab-units = { path = "crates/mathcrab-units", version = "1.0.0" }
+mathcrab-parser = { path = "crates/mathcrab-parser", version = "1.0.0" }
+mathcrab-document = { path = "crates/mathcrab-document", version = "1.0.0" }
+mathcrab-render = { path = "crates/mathcrab-render", version = "1.0.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
