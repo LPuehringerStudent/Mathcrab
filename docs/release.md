@@ -97,7 +97,8 @@ anything and does not publish to crates.io.
   app needs an X11 or Wayland session with OpenGL.
 - **No signing or installers:** there are no code signatures, no notarisation, no
   `.msi`/`.dmg`/`.app`/AppImage/Flatpak, and the binaries do not embed the `.ico`/`.icns`
-  icons. On Windows, `mathcrab-app.exe` also opens a console window next to the app.
+  icons. On Windows, `mathcrab-app.exe` has no console, so `--help` and `--version` print
+  only when output is redirected.
 - **Reproducibility:** builds use `--locked` and a fixed file list. On Linux, GNU tar
   also writes a stable entry order and timestamps. The `stable` toolchain still moves,
   though, so rebuilding later can give different bytes.

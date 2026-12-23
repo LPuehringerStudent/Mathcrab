@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::error::IoError;
-use crate::policy::IoPolicy;
+use crate::policy::{IoPolicy, strip_utf8_bom};
 
 /// Read a UTF-8 text file (`READTEXT`).
 ///
@@ -15,7 +15,8 @@ use crate::policy::IoPolicy;
 /// Returns [`IoError`] for policy violations or non-UTF-8 contents.
 pub fn read_text(policy: &IoPolicy, path: impl AsRef<Path>) -> Result<String, IoError> {
     let bytes = policy.read_bytes(path)?;
-    String::from_utf8(bytes)
+    std::str::from_utf8(strip_utf8_bom(&bytes))
+        .map(str::to_string)
         .map_err(|error| IoError::invalid(format!("text file is not valid UTF-8: {error}")))
 }
 

@@ -8,7 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mathcrab_document::{McrabError, Worksheet, read_mcrab_path, to_mcrab_bytes};
 
@@ -155,12 +155,6 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    #[cfg(windows)]
-    if target.exists() {
-        // Windows rename does not replace an existing file atomically; remove
-        // only after the complete replacement has been written and synced.
-        let _ = fs::remove_file(target);
-    }
     if let Err(error) = fs::rename(&temp, target) {
         let _ = fs::remove_file(&temp);
         return Err(error);
@@ -234,6 +228,25 @@ impl RecoverySnapshot {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "Untitled".to_string())
     }
+
+    /// Time since the snapshot was written, for prompts: `5 minutes ago`.
+    pub fn age(&self) -> String {
+        let written = UNIX_EPOCH + Duration::from_secs(self.timestamp_secs);
+        // A clock that was set back makes the snapshot look like the future.
+        let elapsed = SystemTime::now().duration_since(written);
+        describe_age(elapsed.map_or(0, |elapsed| elapsed.as_secs()))
+    }
+}
+
+fn describe_age(seconds: u64) -> String {
+    let (count, unit) = match seconds {
+        0..60 => return "just now".to_string(),
+        60..3_600 => (seconds / 60, "minute"),
+        3_600..86_400 => (seconds / 3_600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
 }
 
 fn serialize_meta(original: Option<&Path>, timestamp_secs: u64) -> String {
@@ -421,6 +434,19 @@ mod tests {
     use super::*;
     use mathcrab_core::{Expr, Statement};
     use mathcrab_document::{Position, RegionKind};
+
+    #[test]
+    fn snapshot_age_reads_naturally() {
+        for (seconds, text) in [
+            (0, "just now"),
+            (60, "1 minute ago"),
+            (3_599, "59 minutes ago"),
+            (7_200, "2 hours ago"),
+            (86_400, "1 day ago"),
+        ] {
+            assert_eq!(describe_age(seconds), text);
+        }
+    }
     use std::sync::atomic::AtomicUsize;
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
