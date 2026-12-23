@@ -1850,6 +1850,7 @@ dependencies = [
  "mathcrab-render",
  "mathcrab-symbolic",
  "rfd",
+ "rustybuzz",
  "serde_json",
  "skrifa 0.49.0",
 ]
