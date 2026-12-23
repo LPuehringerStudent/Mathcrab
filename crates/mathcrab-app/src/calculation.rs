@@ -15,9 +15,8 @@
 //! - `crates/mathcrab-units/src/systems.rs` canonical display tables for
 //!   `SI`, `USCS`, and `CGS`.
 
-use mathcrab_core::{
-    Dimension, Environment, FormatOptions, Number, Value, format_value, format_value_in_unit,
-};
+use mathcrab_core::{Dimension, FormatOptions, Value, format_value, format_value_in_unit};
+pub use mathcrab_document::environment_for_settings;
 use mathcrab_document::{CalculationSettings, UnitSystem, Worksheet};
 
 /// Metadata key recording a `Custom` worksheet unit-system selection in the
@@ -228,36 +227,6 @@ pub fn format_result_for_unit_system(
     Ok(format_value(value, opts))
 }
 
-/// Build a fresh evaluation [`Environment`] configured from worksheet
-/// calculation settings.
-///
-/// Applies `ORIGIN`, `TOL`, and `CTOL` (`Environment::set_tol` requires
-/// `(0, 1]`; non-positive stored tolerances fall back to the Prime defaults so
-/// the UI can accept `0` while evaluation stays well-defined) and binds the
-/// worksheet `rand_seed` built-in variable.
-pub fn environment_for_settings(settings: &CalculationSettings) -> Environment {
-    let settings = settings.clamped();
-    let mut env = Environment::new();
-    env.set_origin(i64::from(settings.origin));
-    let tol = if settings.tol > 0.0 {
-        settings.tol
-    } else {
-        mathcrab_core::DEFAULT_TOL
-    };
-    let ctol = if settings.ctol > 0.0 {
-        settings.ctol
-    } else {
-        mathcrab_core::DEFAULT_CTOL
-    };
-    let _ = env.set_tol(tol);
-    let _ = env.set_ctol(ctol);
-    env.define(
-        "rand_seed",
-        Value::Number(Number::Real(settings.random_seed as f64)),
-    );
-    env
-}
-
 /// True when two calculation settings produce the same evaluation results.
 ///
 /// `auto_recalculate` only controls *when* evaluation runs, so toggling Auto
@@ -335,7 +304,7 @@ pub fn origin_label(origin: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mathcrab_core::{BinOp, Expr, Statement};
+    use mathcrab_core::{BinOp, Expr, Number, Statement};
     use mathcrab_document::{Position, RegionKind, Worksheet};
 
     #[test]

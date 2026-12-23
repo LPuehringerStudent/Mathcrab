@@ -5254,6 +5254,7 @@ impl MathcrabApp {
         if let Some(page) = self.document.worksheet.region_page(region_id) {
             self.current_page = page;
         }
+        self.scroll_region_into_view(region_id);
         let location = matched.location;
         if self.active_rich_text_editing()
             && let MatchLocation::RichText {
@@ -5333,7 +5334,11 @@ impl MathcrabApp {
                 if response.changed() {
                     self.find_status_message = None;
                 }
-                if response.has_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+                // Enter ends a single-line edit, so take the focus back to let
+                // the next Enter move on to the next match.
+                if response.lost_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    response.request_focus();
+                    focus_find = true;
                     if ctx.input(|input| input.modifiers.shift) {
                         find_previous = true;
                     } else {
@@ -5362,7 +5367,9 @@ impl MathcrabApp {
                 if response.changed() {
                     self.find_status_message = None;
                 }
-                if response.has_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+                if response.lost_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    response.request_focus();
+                    focus_replace = true;
                     do_replace = true;
                 }
                 if response.has_focus() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -6891,6 +6898,24 @@ impl MathcrabApp {
         });
     }
 
+    /// Scroll vertically so that a region is visible; a region that already
+    /// fits in the canvas does not move.
+    fn scroll_region_into_view(&mut self, region_id: u64) {
+        let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id) else {
+            return;
+        };
+        let top = self.sheet.page_origin(region.page).y + region.pos.y;
+        let bottom = top + region.bounds.height;
+        let zoom = self.model.view.zoom();
+        let pan = self.model.view.pan();
+        if pan.y + top * zoom < 0.0 || pan.y + bottom * zoom > self.last_canvas_size.y {
+            self.model.view.set_pan(Point {
+                x: pan.x,
+                y: DEFAULT_PAN.y - top * zoom,
+            });
+        }
+    }
+
     /// Switch the active page (clamped) and scroll it into view.
     pub fn go_to_page(&mut self, page: usize) {
         if page < self.document.worksheet.pages.len() && page != self.current_page {
@@ -7103,9 +7128,9 @@ impl MathcrabApp {
                                         String::new()
                                     };
                                     ui.label(format!(
-                                        "Unsaved recovery snapshot: {} from {} unix seconds{extra}",
+                                        "Unsaved recovery snapshot: {}, saved {}{extra}",
                                         snapshot.display_name(),
-                                        snapshot.timestamp_secs
+                                        snapshot.age()
                                     ));
                                     if ui
                         .button("Restore snapshot")

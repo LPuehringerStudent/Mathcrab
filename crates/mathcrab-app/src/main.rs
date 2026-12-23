@@ -2,6 +2,9 @@
 //!
 //! Use `mathcrab-app [--open] [path.mcrab|path.mcdx]` to start the worksheet shell.
 
+// Release builds must not open a console window next to the app on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::ffi::OsString;
 use std::process::ExitCode;
 

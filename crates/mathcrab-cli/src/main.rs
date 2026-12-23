@@ -41,6 +41,7 @@ use args::{Command, ConvertFormat, ConvertTarget, OutputFormat, Subcommand, has_
 use eval::{
     EvalReport, LoadError, SourceKind, eval_statement_with_display, evaluate_text,
     evaluate_worksheet, read_mcdx_worksheet_report, read_mcrab_worksheet, read_text_worksheet,
+    worksheet_io_policy,
 };
 use render::{
     render_check_json, render_check_load_error_json, render_check_summary_text,
@@ -91,7 +92,7 @@ fn run_command(command: Command) -> u8 {
             }
         }
         Command::Eval { expression } => {
-            if run_legacy_text(&expression) {
+            if run_legacy_text(&expression, Environment::new()) {
                 EXIT_OK
             } else {
                 EXIT_WORKSHEET
@@ -103,7 +104,10 @@ fn run_command(command: Command) -> u8 {
             } else {
                 match read_text_worksheet(&path) {
                     Ok(src) => {
-                        if run_legacy_text(&src) {
+                        if run_legacy_text(
+                            &src,
+                            Environment::new().with_io_policy(worksheet_io_policy(&path)),
+                        ) {
                             EXIT_OK
                         } else {
                             EXIT_WORKSHEET
@@ -133,8 +137,7 @@ fn run_command(command: Command) -> u8 {
 }
 
 /// Evaluate a line-based source exactly like the original CLI.
-fn run_legacy_text(src: &str) -> bool {
-    let mut env = Environment::new();
+fn run_legacy_text(src: &str, mut env: Environment) -> bool {
     let mut ok = true;
     for (n, line) in src.lines().enumerate() {
         let line = line.trim();
@@ -175,20 +178,20 @@ fn execute_worksheet(
         SourceKind::Mcdx => match read_mcdx_worksheet_report(path) {
             Ok(import) => {
                 emit_mcdx_warnings(&import.warnings);
-                evaluate_worksheet(&import.worksheet)
+                evaluate_worksheet(&import.worksheet, path)
             }
             Err(error) => {
                 return report_load_error(&error, command, source, format, checked_only);
             }
         },
         SourceKind::Mcrab => match read_mcrab_worksheet(path) {
-            Ok(worksheet) => evaluate_worksheet(&worksheet),
+            Ok(worksheet) => evaluate_worksheet(&worksheet, path),
             Err(error) => {
                 return report_load_error(&error, command, source, format, checked_only);
             }
         },
         SourceKind::Text => match read_text_worksheet(path) {
-            Ok(src) => evaluate_text(&src),
+            Ok(src) => evaluate_text(&src, path),
             Err(error) => {
                 return report_load_error(&error, command, source, format, checked_only);
             }
