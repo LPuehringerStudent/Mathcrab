@@ -21,7 +21,7 @@ const MAX_TREE_DEPTH: usize = 8;
 /// Sum of `coefficient * monomial` terms with distinct packed exponents in
 /// ascending order and nonzero coefficients.
 #[derive(Clone)]
-pub(crate) struct Terms {
+struct Terms {
     terms: Vec<(u128, ExactRational)>,
 }
 
@@ -43,6 +43,8 @@ impl Packing {
         for term in lists.iter().copied().flatten() {
             packing.collect(term)?;
         }
+        // Ascending names let every monomial be written out in order.
+        packing.variables.sort_unstable();
         Some(packing)
     }
 
@@ -101,7 +103,7 @@ impl Packing {
     }
 
     /// Pack the terms of a sum, collecting equal monomials.
-    pub(crate) fn pack(&self, terms: &[SymbolicExpr], budget: &SymbolicBudget) -> Option<Terms> {
+    fn pack(&self, terms: &[SymbolicExpr], budget: &SymbolicBudget) -> Option<Terms> {
         let mut packed = Vec::with_capacity(terms.len());
         for term in terms {
             let (mut key, mut coefficient) = (0, ExactRational::one());
@@ -111,54 +113,183 @@ impl Packing {
         collect_terms(packed, budget)
     }
 
+    /// Position of a term in the canonical order of a sum.
+    fn order(key: u128, coefficient: ExactRational) -> TermOrder {
+        // Plain symbols come before powers, both by name; a power also carries
+        // its exponent. Absent factors are zero, so a prefix sorts first.
+        let mut factors = [0_u32; MAX_VARIABLES];
+        let mut count = 0;
+        for powers in [false, true] {
+            for index in 0..MAX_VARIABLES {
+                let power = exponent(key, index);
+                if power != 0 && (power > 1) == powers {
+                    let kind = if powers { 1 << 24 } else { 0 };
+                    let exponent = if powers { u32::from(power) } else { 0 };
+                    factors[count] = kind | (index as u32 + 1) << 16 | exponent;
+                    count += 1;
+                }
+            }
+        }
+        let shape = match count {
+            0 => Shape::Number,
+            1 if factors[0] < 1 << 24 => Shape::Symbol,
+            1 => Shape::Power,
+            _ => Shape::Product,
+        };
+        let weighted = !coefficient.is_one() && shape != Shape::Number;
+        TermOrder {
+            outer: if weighted { Shape::Product } else { shape },
+            // A product that starts with a number precedes one that does not.
+            unweighted: !weighted,
+            coefficient,
+            inner: shape,
+            factors,
+        }
+    }
+
     /// Canonical expression for a term. Inside a sum, the canonical form keeps
     /// the coefficient beside a product as `[coefficient, [factors]]`; on its
     /// own, a product is flat.
     fn unpack_term(&self, key: u128, coefficient: ExactRational, in_sum: bool) -> SymbolicExpr {
-        let mut factors = Vec::with_capacity(self.variables.len() + 1);
+        let number = SymbolicExpr::Exact(coefficient);
+        let count = (0..self.variables.len())
+            .filter(|index| exponent(key, *index) > 0)
+            .count();
+        if count == 0 {
+            return number;
+        }
+        let nested = in_sum && count > 1 && !coefficient.is_one();
+        let mut factors = Vec::with_capacity(count + 1);
+        if !nested && !coefficient.is_one() {
+            factors.push(number.clone());
+        }
         for (index, symbol) in self.variables.iter().enumerate() {
-            let power = exponent(key, index);
-            let symbol = SymbolicExpr::Symbol(symbol.clone());
-            match power {
-                0 => {}
-                1 => factors.push(symbol),
-                _ => factors.push(SymbolicExpr::Pow {
-                    base: Box::new(symbol),
-                    exponent: Box::new(SymbolicExpr::Exact(ExactRational::from_u16(power))),
-                }),
+            if exponent(key, index) == 1 {
+                factors.push(SymbolicExpr::Symbol(symbol.clone()));
             }
         }
-        factors.sort_unstable();
-        let number = SymbolicExpr::Exact(coefficient);
-        match (factors.len(), coefficient == ExactRational::one()) {
-            (0, _) => number,
-            (1, true) => factors.swap_remove(0),
-            (_, true) => SymbolicExpr::Mul(factors),
-            (1, false) => SymbolicExpr::Mul(vec![number, factors.swap_remove(0)]),
-            (_, false) if in_sum => SymbolicExpr::Mul(vec![number, SymbolicExpr::Mul(factors)]),
-            (_, false) => {
-                factors.insert(0, number);
-                SymbolicExpr::Mul(factors)
+        for (index, symbol) in self.variables.iter().enumerate() {
+            let power = exponent(key, index);
+            if power > 1 {
+                factors.push(SymbolicExpr::Pow {
+                    base: Box::new(SymbolicExpr::Symbol(symbol.clone())),
+                    exponent: Box::new(SymbolicExpr::Exact(ExactRational::from_u16(power))),
+                });
             }
+        }
+        if nested {
+            SymbolicExpr::Mul(vec![number, SymbolicExpr::Mul(factors)])
+        } else if factors.len() == 1 {
+            factors.swap_remove(0)
+        } else {
+            SymbolicExpr::Mul(factors)
         }
     }
 
-    /// Canonical expression terms in canonical order.
-    pub(crate) fn unpack(&self, terms: &Terms) -> Vec<SymbolicExpr> {
+    /// Expanded product of two sums, in canonical order.
+    pub(crate) fn product(
+        &self,
+        lhs: &[SymbolicExpr],
+        rhs: &[SymbolicExpr],
+        budget: &SymbolicBudget,
+    ) -> Option<Vec<SymbolicExpr>> {
+        let (lhs, rhs) = (self.pack(lhs, budget)?, self.pack(rhs, budget)?);
+        if let (Some(lhs), Some(rhs)) = (self.compact(&lhs, budget), self.compact(&rhs, budget))
+            && let Some(terms) = lhs
+                .multiply(&rhs, budget)
+                .and_then(|p| self.unpack_compact(p))
+        {
+            return Some(terms);
+        }
+        Some(self.unpack(&lhs.multiply(&rhs, budget)?))
+    }
+
+    /// Expanded power of a sum, in canonical order.
+    pub(crate) fn power(
+        &self,
+        base: &[SymbolicExpr],
+        exponent: u32,
+        budget: &SymbolicBudget,
+    ) -> Option<Vec<SymbolicExpr>> {
+        let base = self.pack(base, budget)?;
+        if let Some(compact) = self.compact(&base, budget)
+            && let Some(terms) = compact
+                .power(exponent, budget)
+                .and_then(|power| self.unpack_compact(power))
+        {
+            return Some(terms);
+        }
+        Some(self.unpack(&base.power(exponent, budget)?))
+    }
+
+    fn compact(&self, terms: &Terms, budget: &SymbolicBudget) -> Option<CompactTerms> {
+        if self.variables.len() > MAX_COMPACT_VARIABLES || budget.max_integer_bits < i64::BITS {
+            return None;
+        }
+        let compact = terms.terms.iter().map(|(key, coefficient)| {
+            let coefficient = i64::try_from(coefficient.as_integer()?).ok()?;
+            Some((u64::try_from(*key).ok()?, coefficient))
+        });
+        Some(CompactTerms {
+            terms: compact.collect::<Option<_>>()?,
+        })
+    }
+
+    fn unpack_compact(&self, terms: CompactTerms) -> Option<Vec<SymbolicExpr>> {
         let in_sum = terms.terms.len() > 1;
-        let mut unpacked: Vec<SymbolicExpr> = terms
+        let mut order = Vec::with_capacity(terms.terms.len());
+        for (key, coefficient) in terms.terms {
+            order.push((compact_order(key, coefficient)?, key, coefficient));
+        }
+        order.sort_unstable_by_key(|(order, ..)| *order);
+        let unpacked = order.into_iter().map(|(_, key, coefficient)| {
+            self.unpack_term(
+                u128::from(key),
+                ExactRational::from_i64(coefficient),
+                in_sum,
+            )
+        });
+        Some(unpacked.collect())
+    }
+
+    /// Canonical expression terms in canonical order.
+    fn unpack(&self, terms: &Terms) -> Vec<SymbolicExpr> {
+        let in_sum = terms.terms.len() > 1;
+        let mut order: Vec<(TermOrder, u128)> = terms
             .terms
             .iter()
-            .map(|(key, coefficient)| self.unpack_term(*key, *coefficient, in_sum))
+            .map(|(key, coefficient)| (Self::order(*key, *coefficient), *key))
             .collect();
-        unpacked.sort_unstable();
-        unpacked
+        order.sort_unstable();
+        order
+            .into_iter()
+            .map(|(term, key)| self.unpack_term(key, term.coefficient, in_sum))
+            .collect()
     }
+}
+
+/// Rank of a term's expression kind in the canonical order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Shape {
+    Number,
+    Symbol,
+    Product,
+    Power,
+}
+
+/// Sort key that orders packed terms like the expressions they stand for.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct TermOrder {
+    outer: Shape,
+    unweighted: bool,
+    coefficient: ExactRational,
+    inner: Shape,
+    factors: [u32; MAX_VARIABLES],
 }
 
 impl Terms {
     fn is_one(&self) -> bool {
-        matches!(self.terms.as_slice(), [(0, value)] if *value == ExactRational::one())
+        matches!(self.terms.as_slice(), [(0, value)] if value.is_one())
     }
 
     /// Upper bound of the expression nodes taken by all terms.
@@ -173,7 +304,7 @@ impl Terms {
     }
 
     /// Product, or `None` when the general algorithm might hit a limit.
-    pub(crate) fn multiply(&self, rhs: &Self, budget: &SymbolicBudget) -> Option<Self> {
+    fn multiply(&self, rhs: &Self, budget: &SymbolicBudget) -> Option<Self> {
         let count = self.terms.len().checked_mul(rhs.terms.len())?;
         if count > budget.max_terms {
             return None;
@@ -203,7 +334,7 @@ impl Terms {
     }
 
     /// Integer power by repeated squaring.
-    pub(crate) fn power(mut self, mut exponent: u32, budget: &SymbolicBudget) -> Option<Self> {
+    fn power(mut self, mut exponent: u32, budget: &SymbolicBudget) -> Option<Self> {
         let mut result = Self {
             terms: vec![(0, ExactRational::one())],
         };
@@ -246,4 +377,148 @@ fn collect_terms(mut terms: Vec<(u128, ExactRational)>, budget: &SymbolicBudget)
     }
     collected.retain(|(_, coefficient)| !coefficient.is_zero());
     (!collected.is_empty()).then_some(Terms { terms: collected })
+}
+
+/// Variables whose exponents fit in a 64-bit monomial.
+const MAX_COMPACT_VARIABLES: usize = 64 / EXPONENT_BITS;
+
+/// [`Terms`] with at most four variables and 64-bit integer coefficients,
+/// which covers nearly every expansion done by hand. `None` results are retried
+/// with [`Terms`].
+struct CompactTerms {
+    terms: Vec<(u64, i64)>,
+}
+
+impl CompactTerms {
+    fn multiply(&self, rhs: &Self, budget: &SymbolicBudget) -> Option<Self> {
+        const TOP_BITS: u64 = 0x8000_8000_8000_8000;
+        const TERM_NODES: usize = 2 * (3 + 3 * MAX_COMPACT_VARIABLES) + 1;
+        let count = self.terms.len().checked_mul(rhs.terms.len())?;
+        if count > budget.max_terms || count.checked_mul(TERM_NODES)? >= budget.max_nodes {
+            return None;
+        }
+        let mut products = Vec::with_capacity(count);
+        for (rhs_key, rhs) in &rhs.terms {
+            for (lhs_key, lhs) in &self.terms {
+                if (lhs_key | rhs_key) & TOP_BITS != 0 {
+                    return None;
+                }
+                products.push((lhs_key + rhs_key, lhs.checked_mul(*rhs)?));
+            }
+        }
+        if rhs.terms.len() > 1 {
+            products.sort_unstable_by_key(|(key, _)| *key);
+        }
+        let mut overflow = false;
+        products.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                let (sum, carried) = kept.1.overflowing_add(next.1);
+                kept.1 = sum;
+                overflow |= carried;
+            }
+            same
+        });
+        products.retain(|(_, coefficient)| *coefficient != 0);
+        (!overflow && !products.is_empty()).then_some(Self { terms: products })
+    }
+
+    /// Integer power by repeated squaring.
+    fn power(mut self, mut exponent: u32, budget: &SymbolicBudget) -> Option<Self> {
+        let mut result: Option<Self> = None;
+        loop {
+            if exponent & 1 == 1 {
+                result = Some(match result {
+                    Some(result) => result.multiply(&self, budget)?,
+                    None if exponent == 1 => return Some(self),
+                    None => Self {
+                        terms: self.terms.clone(),
+                    },
+                });
+            }
+            exponent >>= 1;
+            if exponent == 0 {
+                return result;
+            }
+            self = self.multiply(&self, budget)?;
+        }
+    }
+}
+
+/// [`TermOrder`] in one integer, or `None` for exponents above 1023.
+fn compact_order(key: u64, coefficient: i64) -> Option<u128> {
+    const POWER: u128 = 1 << 13;
+    let powers = |index: usize| (key >> (index * EXPONENT_BITS)) as u16;
+    let mut factors = 0_u128;
+    let mut slots = MAX_COMPACT_VARIABLES;
+    let mut single = Shape::Number;
+    for index in 0..MAX_COMPACT_VARIABLES {
+        if powers(index) == 1 {
+            slots -= 1;
+            factors |= (index as u128 + 1) << 10 << (14 * slots);
+            single = Shape::Symbol;
+        }
+    }
+    for index in 0..MAX_COMPACT_VARIABLES {
+        let power = powers(index);
+        if power > 1 {
+            if power >= 1 << 10 {
+                return None;
+            }
+            slots -= 1;
+            let factor = POWER | (index as u128 + 1) << 10 | u128::from(power);
+            factors |= factor << (14 * slots);
+            single = Shape::Power;
+        }
+    }
+    let shape = if MAX_COMPACT_VARIABLES - slots > 1 {
+        Shape::Product
+    } else {
+        single
+    };
+    let weighted = coefficient != 1 && shape != Shape::Number;
+    let outer = if weighted { Shape::Product } else { shape };
+    // Flipping the sign bit maps the signed order to the unsigned one.
+    let coefficient = (coefficient as u64) ^ (1 << 63);
+    Some(
+        (outer as u128) << 125
+            | u128::from(!weighted) << 124
+            | u128::from(coefficient) << 60
+            | (shape as u128) << 58
+            | factors,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terms(source: &str) -> Vec<SymbolicExpr> {
+        match crate::parse_symbolic(source).unwrap() {
+            SymbolicExpr::Add(terms) => terms,
+            other => vec![other],
+        }
+    }
+
+    #[test]
+    fn packed_terms_come_out_in_expression_order() {
+        let budget = SymbolicBudget::default();
+        // Integer, fractional and many-variable sums take different paths.
+        for (source, power) in [
+            ("x + y + 1", 6),
+            ("2*x - 3*y^2 + z*x - 1", 4),
+            ("x/2 + y - 3", 5),
+            ("a + b + c + d + g + h - 2", 2),
+            ("x^600 + y", 2),
+            ("9000000000*x + 1", 3),
+        ] {
+            let base = terms(source);
+            let packing = Packing::new(&[&base], &budget).unwrap();
+            let expanded = packing.power(&base, power, &budget).unwrap();
+            assert!(expanded.is_sorted(), "{source}");
+            let packed = packing.pack(&base, &budget).unwrap();
+            let general = packing.unpack(&packed.power(power, &budget).unwrap());
+            assert_eq!(expanded, general, "{source}");
+        }
+    }
 }

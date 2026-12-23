@@ -48,7 +48,7 @@ impl Dimension {
 
     #[inline]
     pub fn is_dimensionless(self) -> bool {
-        self.lanes() == 0
+        self.to_bits() == 0
     }
 
     /// Multiplies every exponent by `n`, saturating at `i8` bounds.
@@ -59,16 +59,17 @@ impl Dimension {
         Self(self.0.map(|e| e.saturating_mul(n)))
     }
 
-    /// The exponents as the low seven byte lanes of a word.
+    /// The exponents as the low seven bytes of a word, zero when dimensionless.
     #[inline]
-    fn lanes(self) -> u64 {
+    pub fn to_bits(self) -> u64 {
         let [a, b, c, d, e, f, g] = self.0.map(|exponent| exponent as u8);
         u64::from_le_bytes([a, b, c, d, e, f, g, 0])
     }
 
+    /// The inverse of [`Self::to_bits`]; the highest byte is ignored.
     #[inline]
-    fn from_lanes(lanes: u64) -> Self {
-        let [a, b, c, d, e, f, g, _] = lanes.to_le_bytes();
+    pub fn from_bits(bits: u64) -> Self {
+        let [a, b, c, d, e, f, g, _] = bits.to_le_bytes();
         Self([a, b, c, d, e, f, g].map(|byte| byte as i8))
     }
 
@@ -76,19 +77,19 @@ impl Dimension {
     #[inline]
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
         // Add all lanes at once, keeping carries inside each byte.
-        let (a, b) = (self.lanes(), rhs.lanes());
+        let (a, b) = (self.to_bits(), rhs.to_bits());
         let sum = ((a & !SIGN_BITS) + (b & !SIGN_BITS)) ^ ((a ^ b) & SIGN_BITS);
         let overflow = !(a ^ b) & (a ^ sum) & SIGN_BITS;
-        (overflow == 0).then(|| Self::from_lanes(sum))
+        (overflow == 0).then(|| Self::from_bits(sum))
     }
 
     /// Checked component-wise subtraction of dimension exponents.
     #[inline]
     pub fn checked_div(self, rhs: Self) -> Option<Self> {
-        let (a, b) = (self.lanes(), rhs.lanes());
+        let (a, b) = (self.to_bits(), rhs.to_bits());
         let difference = ((a | SIGN_BITS) - (b & !SIGN_BITS)) ^ ((a ^ !b) & SIGN_BITS);
         let overflow = (a ^ b) & (a ^ difference) & SIGN_BITS;
-        (overflow == 0).then(|| Self::from_lanes(difference))
+        (overflow == 0).then(|| Self::from_bits(difference))
     }
 
     /// Checked multiplication of every exponent by an integer power.

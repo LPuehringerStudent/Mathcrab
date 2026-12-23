@@ -93,7 +93,11 @@ impl ExactInt {
     }
 }
 
+#[inline]
 fn check_bits(value: i128, budget: &SymbolicBudget) -> Result<(), SymbolicError> {
+    if budget.max_integer_bits >= u64::BITS && i64::try_from(value).is_ok() {
+        return Ok(());
+    }
     let bits = ExactInt(value).bit_length();
     if bits > budget.max_integer_bits {
         Err(SymbolicError::LimitExceeded {
@@ -104,6 +108,21 @@ fn check_bits(value: i128, budget: &SymbolicBudget) -> Result<(), SymbolicError>
     } else {
         Ok(())
     }
+}
+
+/// Reject a rational whose numerator or denominator exceeds the bit budget.
+#[inline]
+pub(crate) fn check_rational_bits(
+    value: ExactRational,
+    budget: &SymbolicBudget,
+) -> Result<(), SymbolicError> {
+    let (numerator, denominator) = (value.numerator, value.denominator);
+    let wider = if numerator.unsigned_abs() > denominator.unsigned_abs() {
+        numerator
+    } else {
+        denominator
+    };
+    check_bits(wider, budget)
 }
 
 /// Compute `gcd(a, b)` for non-negative `u128` values.
@@ -124,7 +143,7 @@ pub(crate) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 }
 
 /// Binary gcd.
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     if a == 0 || b == 0 {
         return a | b;
     }
@@ -138,7 +157,7 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 }
 
 /// Divide by a positive divisor, in 64 bits when both operands fit.
-fn divide(value: i128, divisor: i128) -> i128 {
+pub(crate) fn divide(value: i128, divisor: i128) -> i128 {
     if divisor == 1 {
         return value;
     }
@@ -198,6 +217,13 @@ impl ExactRational {
     }
 
     pub(crate) const fn from_u16(value: u16) -> Self {
+        Self {
+            numerator: value as i128,
+            denominator: 1,
+        }
+    }
+
+    pub(crate) const fn from_i64(value: i64) -> Self {
         Self {
             numerator: value as i128,
             denominator: 1,
@@ -295,6 +321,11 @@ impl ExactRational {
         self.numerator == 0
     }
 
+    /// True when the rational is one.
+    pub(crate) const fn is_one(self) -> bool {
+        self.numerator == 1 && self.denominator == 1
+    }
+
     /// True when the rational is an integer.
     pub const fn is_integer(self) -> bool {
         self.denominator == 1
@@ -328,6 +359,45 @@ impl ExactRational {
         } else {
             None
         }
+    }
+
+    /// Numerator and denominator when both fit in 64 bits, where sums of
+    /// products cannot overflow `i128` and need no checks.
+    #[inline]
+    fn small(self) -> Option<(i64, i64)> {
+        match (
+            i64::try_from(self.numerator),
+            i64::try_from(self.denominator),
+        ) {
+            (Ok(numerator), Ok(denominator)) => Some((numerator, denominator)),
+            _ => None,
+        }
+    }
+
+    /// `self + rhs` for operands of at most 64 bits; `None` when an operand or
+    /// the unreduced sum is larger, or the budget is tighter than 64 bits.
+    #[inline]
+    fn add_small(self, rhs: Self, budget: &SymbolicBudget) -> Option<Self> {
+        if budget.max_integer_bits < u64::BITS {
+            return None;
+        }
+        let ((a, b), (c, d)) = (self.small()?, rhs.small()?);
+        if b == 1 && d == 1 {
+            return Some(Self {
+                numerator: i128::from(a.checked_add(c)?),
+                denominator: 1,
+            });
+        }
+        let numerator = a.checked_mul(d)?.checked_add(c.checked_mul(b)?)?;
+        let denominator = b.checked_mul(d)?;
+        if numerator == 0 {
+            return Some(Self::zero());
+        }
+        let gcd = i64::try_from(gcd_u64(numerator.unsigned_abs(), denominator as u64)).ok()?;
+        Some(Self {
+            numerator: i128::from(numerator / gcd),
+            denominator: i128::from(denominator / gcd),
+        })
     }
 
     /// Checked negation with bit cap.
@@ -385,6 +455,9 @@ impl ExactRational {
 
     /// Checked addition with bit cap.
     pub fn add(self, rhs: Self, budget: &SymbolicBudget) -> Result<Self, SymbolicError> {
+        if let Some(sum) = self.add_small(rhs, budget) {
+            return Ok(sum);
+        }
         if self.denominator == 1 && rhs.denominator == 1 {
             let numerator =
                 self.numerator
@@ -440,6 +513,19 @@ impl ExactRational {
     pub fn mul(self, rhs: Self, budget: &SymbolicBudget) -> Result<Self, SymbolicError> {
         if self.numerator == 0 || rhs.numerator == 0 {
             return Ok(Self::zero());
+        }
+        if self.denominator == 1 && rhs.denominator == 1 {
+            let numerator =
+                self.numerator
+                    .checked_mul(rhs.numerator)
+                    .ok_or(SymbolicError::Overflow {
+                        what: "rational multiplication",
+                    })?;
+            check_bits(numerator, budget)?;
+            return Ok(Self {
+                numerator,
+                denominator: 1,
+            });
         }
         let g1 = gcd_u128(self.numerator.unsigned_abs(), rhs.denominator as u128);
         let g2 = gcd_u128(rhs.numerator.unsigned_abs(), self.denominator as u128);
@@ -522,6 +608,9 @@ impl ExactRational {
         }
         if self.denominator == rhs.denominator {
             return self.numerator.cmp(&rhs.numerator);
+        }
+        if let (Some((a, b)), Some((c, d))) = (self.small(), rhs.small()) {
+            return (i128::from(a) * i128::from(d)).cmp(&(i128::from(c) * i128::from(b)));
         }
         let cmp = cmp_products(
             self.numerator.unsigned_abs(),
