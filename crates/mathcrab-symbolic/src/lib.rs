@@ -48,6 +48,7 @@ pub mod poly;
 mod present;
 pub mod render;
 pub mod rewrite;
+mod roots;
 mod sampling;
 pub mod series;
 pub mod solve;

@@ -1758,7 +1758,7 @@ fn rational_square_root(
 }
 
 /// Convert rational coefficients to `(content, primitive integer coefficients)`.
-fn primitive_integer_form(
+pub(crate) fn primitive_integer_form(
     coefficients: &[ExactRational],
     budget: &SymbolicBudget,
 ) -> Result<(ExactRational, Vec<i128>), SymbolicError> {
@@ -2016,7 +2016,9 @@ fn factor_squarefree_part(
             Ok(())
         }
         _ => {
-            output.push((current, multiplicity));
+            for factor in crate::roots::split_over_rationals(&current, budget, cancel)? {
+                output.push((factor, multiplicity));
+            }
             Ok(())
         }
     }

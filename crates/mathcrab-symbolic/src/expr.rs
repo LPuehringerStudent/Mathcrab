@@ -154,6 +154,12 @@ pub enum BuiltinFunction {
     Floor,
     /// Ceiling.
     Ceil,
+    /// Heaviside step `Φ(x)`, one half at zero.
+    Heaviside,
+    /// Dirac delta `Δ(x)`, or its nth derivative `Δ(n, x)`.
+    Dirac,
+    /// Kronecker delta `δ(m, n)`.
+    Kronecker,
 }
 
 impl BuiltinFunction {
@@ -186,6 +192,9 @@ impl BuiltinFunction {
             "sign" => Self::Sign,
             "floor" => Self::Floor,
             "ceil" => Self::Ceil,
+            "Φ" | "Heaviside" | "heaviside" => Self::Heaviside,
+            "Δ" | "dirac" => Self::Dirac,
+            "δ" | "delta" | "kronecker" => Self::Kronecker,
             _ => return None,
         })
     }
@@ -219,15 +228,24 @@ impl BuiltinFunction {
             Self::Sign => "sign",
             Self::Floor => "floor",
             Self::Ceil => "ceil",
+            Self::Heaviside => "Φ",
+            Self::Dirac => "Δ",
+            Self::Kronecker => "δ",
         }
     }
 
-    /// Required number of arguments.
+    /// Required number of arguments; see [`Self::accepts`] for the optional
+    /// order of the Dirac delta.
     pub const fn arity(self) -> usize {
         match self {
-            Self::Atan2 => 2,
+            Self::Atan2 | Self::Kronecker => 2,
             _ => 1,
         }
+    }
+
+    /// Whether the function can be called with `count` arguments.
+    pub const fn accepts(self, count: usize) -> bool {
+        count == self.arity() || (count == 2 && matches!(self, Self::Dirac))
     }
 
     /// True for trigonometric functions.
@@ -254,7 +272,10 @@ impl BuiltinFunction {
 
     /// True when arguments must be dimensionless by default.
     pub const fn requires_dimensionless(self) -> bool {
-        !matches!(self, Self::Abs | Self::Sqrt | Self::Cbrt)
+        !matches!(
+            self,
+            Self::Abs | Self::Sqrt | Self::Cbrt | Self::Heaviside | Self::Dirac
+        )
     }
 }
 
@@ -419,7 +440,7 @@ impl SymbolicExpr {
         args: Vec<SymbolicExpr>,
     ) -> Result<Self, SymbolicError> {
         if let SymbolicFunction::Builtin(builtin) = &function
-            && args.len() != builtin.arity()
+            && !builtin.accepts(args.len())
         {
             return Err(SymbolicError::InvalidInput {
                 message: format!(
@@ -810,7 +831,7 @@ pub(crate) fn validate_call(
     args: &[SymbolicExpr],
 ) -> Result<(), SymbolicError> {
     if let SymbolicFunction::Builtin(builtin) = function
-        && args.len() != builtin.arity()
+        && !builtin.accepts(args.len())
     {
         return Err(SymbolicError::InvalidInput {
             message: format!(

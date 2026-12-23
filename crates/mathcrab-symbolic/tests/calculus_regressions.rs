@@ -385,6 +385,11 @@ fn inverse_z_transform_reproduces_the_series() {
         "z/(z^2-z+1)",
         "z/((z-1/2)*(z-1/3))",
         "z^2/((z-1)^2*(z-2))",
+        // The first terms need an impulse.
+        "1/(z-2)",
+        "(z+1)/(z*(z-1))",
+        "1/(z^2*(z-1))",
+        "1/(z^2+1)",
     ] {
         let sequence = shown(&format!("invztrans({input}, z, n)"));
         let z = 5.0;
@@ -397,8 +402,6 @@ fn inverse_z_transform_reproduces_the_series() {
             "{input} -> {sequence}: {actual} vs {expected}"
         );
     }
-    // A leading impulse has no closed form without a delta function.
-    assert_unsupported("invztrans(1/(z-2), z, n)");
 }
 
 fn z_power(z: f64, n: i32) -> f64 {

@@ -499,6 +499,19 @@ pub(crate) fn formula(
     crate::keywords::substitute_expression(parsed, &bindings, budget, cancel)
 }
 
+/// Like [`tidy`], but an expression whose rearrangement outgrows the limits is
+/// kept as it is.
+pub(crate) fn tidy_or_keep(
+    expr: SymbolicExpr,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<SymbolicExpr, SymbolicError> {
+    match tidy(&expr, budget, cancel) {
+        Err(SymbolicError::Cancelled) => Err(SymbolicError::Cancelled),
+        result => Ok(result.unwrap_or(expr)),
+    }
+}
+
 /// Square root of `expr` where the sign of the root does not matter, so
 /// `sqrt(4*a^2*b)` becomes `2*a*sqrt(b)` rather than keeping `sqrt(a^2)`.
 pub(crate) fn even_root(

@@ -274,33 +274,26 @@ fn inverse_laplace_table_and_quadratic_denominators() {
         let actual = eval_at(&combined, "t", sample);
         assert!((actual - expected).abs() < 1.0e-10);
     }
-    let context = SymbolicContext::default();
-    assert!(matches!(
-        context.transform(
-            &parse("1"),
-            TransformKind::InverseLaplace,
-            &Symbol::new("s"),
-            &Symbol::new("t"),
-            &NoCancel,
+    // Improper fractions leave impulses.
+    assert_canonical(&inv("1"), "Δ(t)");
+    assert_canonical(&inv("s^3/(s^2 + 1)"), "Δ(1, t) - cos(t)");
+    let result = SymbolicContext::default().transform(
+        &parse("ln(s)"),
+        TransformKind::InverseLaplace,
+        &Symbol::new("s"),
+        &Symbol::new("t"),
+        &NoCancel,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(SymbolicError::Unsupported {
+                operation: "invlaplace",
+                ..
+            })
         ),
-        Err(SymbolicError::Unsupported {
-            operation: "invlaplace",
-            ..
-        })
-    ));
-    assert!(matches!(
-        context.transform(
-            &parse("(s^3)/(s^2 + 1)"),
-            TransformKind::InverseLaplace,
-            &Symbol::new("s"),
-            &Symbol::new("t"),
-            &NoCancel,
-        ),
-        Err(SymbolicError::Unsupported {
-            operation: "invlaplace",
-            ..
-        })
-    ));
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -346,7 +339,7 @@ fn fourier_and_inverse_fourier_table_and_symmetry() {
     }
     assert_canonical(&inverse("sqrt(pi)*exp(-w^2/4)"), "exp(-t^2)");
     let context = SymbolicContext::default();
-    for input in ["1", "exp(t^2)", "t", "cos(t)"] {
+    for input in ["exp(t^2)", "exp(t)", "ln(t)"] {
         let result = context.transform(
             &parse(input),
             TransformKind::Fourier,
@@ -367,7 +360,7 @@ fn fourier_and_inverse_fourier_table_and_symmetry() {
     }
     assert!(matches!(
         context.transform(
-            &parse("1"),
+            &parse("ln(w)"),
             TransformKind::InverseFourier,
             &Symbol::new("w"),
             &Symbol::new("t"),
@@ -453,7 +446,7 @@ fn z_transform_and_inverse_z_table_properties() {
     }
     assert!(matches!(
         context.transform(
-            &parse("1/(z^2 + 1)"),
+            &parse("ln(z)"),
             TransformKind::InverseZ,
             &Symbol::new("z"),
             &Symbol::new("n"),
