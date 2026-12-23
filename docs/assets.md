@@ -85,9 +85,6 @@ All icons are **drawn for Mathcrab** (no third-party set) as geometry in
 - No text, so rendering never depends on fonts.
 - Must read at 16 px and look right on light and dark backgrounds.
 
-The earlier 24×24 SVG drawings in `assets/icons/` and the splash artwork in
-`assets/branding/splash/` are kept as source art; the app no longer loads them.
-
 | Group | Mathcad ref. (concepts) | Source | Status |
 |---|---|---|---|
 | File & app (new, open, save, print, export PDF, recent, exit) | ~15 | Own | ◐ |
@@ -129,8 +126,7 @@ markers, docking-library hint images.
 
 ```
 crates/mathcrab-app/assets/
-  branding/   icon/ (mathcrab.svg + generated PNG/ICO/ICNS), splash/ (splash.blend, splash.png)
-  icons/      <name>.svg (earlier drawings; the live set is src/icons.rs)
+  branding/   icon/ (mathcrab.svg + generated PNG/ICO/ICNS)
   fonts/      *.ttf / *.otf + LICENSE.txt
   LICENSES.md provenance table for third-party assets
 ```
@@ -143,9 +139,7 @@ script rather than hand-exported.
 | Asset | Source | Licence |
 |---|---|---|
 | Liberation Sans | liberationfonts | OFL-1.1 |
-| Splash crab, ∑, backdrop (`branding/splash/splash.blend`) | Modelled for Mathcrab (Ferris-inspired, not the official artwork) | Project licence (MIT OR Apache-2.0) |
-| UI icons (`src/icons.rs`, `assets/icons/*.svg`) | Drawn for Mathcrab | Project licence (MIT OR Apache-2.0) |
-| Splash wordmark font: Inter Bold (packed in `splash.blend`) | rsms/inter | OFL-1.1 |
+| UI icons (`src/icons.rs`) | Drawn for Mathcrab | Project licence (MIT OR Apache-2.0) |
 | App icon (`branding/icon/mathcrab.svg`, drawn by `draw_icon.py`) | Drawn for Mathcrab | Project licence (MIT OR Apache-2.0) |
 | UI font: Inter Regular (`fonts/Inter-Regular.ttf`, static subset of Inter 4.1) | rsms/inter, licence in `fonts/Inter-OFL.txt` | OFL-1.1 |
 

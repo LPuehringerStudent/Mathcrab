@@ -27,12 +27,9 @@
 //! target path is only written atomically after the complete PDF is built in
 //! memory, so failures never leave a truncated or corrupt file.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::rc::Rc;
 
 use krilla::Data as PdfData;
 use krilla::Document as PdfDocument;
@@ -49,7 +46,6 @@ use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
-use krilla::text::{Font, TextDirection};
 use mathcrab_document::{HeaderFooterSet, Page, Worksheet};
 use mathcrab_plot::{
     Color as PlotColor, LineStyle as PlotLineStyle, PlotDrawOp, SymbolKind as PlotSymbolKind,
@@ -77,6 +73,7 @@ pub fn export_worksheet_rtf(worksheet: &Worksheet) -> String {
 
 use crate::document_io::write_bytes_atomic;
 use crate::page_setup::{Margins, PageSetup};
+use crate::pdf_fonts::PdfFonts;
 
 use crate::document_regions::{DocumentRegionDisplay, DocumentRegionKind};
 use crate::domain::{
@@ -90,9 +87,7 @@ use crate::rich_text_editor::{
     RichTextSegmentKind, layout_rich_text, parse_html_color,
 };
 use crate::session::EditorSession;
-use crate::system_fonts::{
-    FaceMetrics, ResolvedFont, SYNTHETIC_BOLD_EM, SYNTHETIC_ITALIC_SHEAR, system_fonts,
-};
+use crate::system_fonts::{FaceMetrics, SYNTHETIC_BOLD_EM, SYNTHETIC_ITALIC_SHEAR};
 use crate::text_layout::TextGeometry;
 
 /// Regular Liberation Sans face bundled for deterministic PDF text output.
@@ -146,28 +141,25 @@ struct BundledMathMetrics {
     italic: FaceMetrics<'static>,
     bold: FaceMetrics<'static>,
     bold_italic: FaceMetrics<'static>,
-}
-
-fn bundled_math_fallback_metrics() -> &'static FaceMetrics<'static> {
-    use std::sync::OnceLock;
-    static FALLBACK: OnceLock<FaceMetrics<'static>> = OnceLock::new();
-    FALLBACK.get_or_init(|| {
-        FaceMetrics::parse(MATH_FALLBACK_BYTES).expect("bundled Noto Sans Math fallback metrics")
-    })
+    fallback: FaceMetrics<'static>,
 }
 
 fn bundled_math_metrics() -> &'static BundledMathMetrics {
     use std::sync::OnceLock;
     static METRICS: OnceLock<BundledMathMetrics> = OnceLock::new();
-    METRICS.get_or_init(|| BundledMathMetrics {
-        regular: FaceMetrics::parse(MATH_FONT_REGULAR_BYTES)
-            .expect("bundled Liberation Serif regular metrics"),
-        italic: FaceMetrics::parse(MATH_FONT_ITALIC_BYTES)
-            .expect("bundled Liberation Serif italic metrics"),
-        bold: FaceMetrics::parse(MATH_FONT_BOLD_BYTES)
-            .expect("bundled Liberation Serif bold metrics"),
-        bold_italic: FaceMetrics::parse(MATH_FONT_BOLD_ITALIC_BYTES)
-            .expect("bundled Liberation Serif bold-italic metrics"),
+    METRICS.get_or_init(|| {
+        let parse = |bytes| {
+            FaceMetrics::parse(bytes)
+                .expect("bundled math fonts parse")
+                .with_ascii_table()
+        };
+        BundledMathMetrics {
+            regular: parse(MATH_FONT_REGULAR_BYTES),
+            italic: parse(MATH_FONT_ITALIC_BYTES),
+            bold: parse(MATH_FONT_BOLD_BYTES),
+            bold_italic: parse(MATH_FONT_BOLD_ITALIC_BYTES),
+            fallback: parse(MATH_FALLBACK_BYTES),
+        }
     })
 }
 
@@ -183,11 +175,14 @@ impl TextShaper for MathFontShaper {
             (false, true) => &metrics.italic,
             (false, false) => &metrics.regular,
         };
-        let fallback = bundled_math_fallback_metrics();
         let mut width = 0.0_f32;
         for ch in text.chars() {
-            let primary_face = if face.has_glyph(ch) { face } else { fallback };
-            width += primary_face.measure_width(&ch.to_string(), font_size);
+            let face = if face.has_glyph(ch) {
+                face
+            } else {
+                &metrics.fallback
+            };
+            width += face.char_width(ch, font_size);
         }
         let width = width.max(0.0);
         let height = font_size * MATH_FONT_HEIGHT_RATIO;
@@ -366,8 +361,8 @@ impl crate::rich_text_editor::RichTextMeasurer for PdfRichTextMeasurer<'_> {
         let face = self.fonts.text_face(font.family, font.bold, font.italic);
         self.fonts
             .text_chunks(&face, text)
-            .into_iter()
-            .map(|(_, metrics, chunk)| metrics.measure_width(chunk, font.size_pt))
+            .iter()
+            .map(|chunk| chunk.width(font.size_pt))
             .sum()
     }
 
@@ -391,221 +386,6 @@ impl crate::rich_text_editor::RichTextMeasurer for PdfRichTextMeasurer<'_> {
             .filter(|text| !text.is_empty())
             .map(|text| embedded_result_layout(text, &style, &MathFontShaper));
         EmbeddedMathMetrics::around(&math, result.as_ref(), base_font_size)
-    }
-}
-
-/// Bundled font faces shared by every page of one export.
-///
-/// UI/text/plot chrome uses Liberation Sans while math regions use Liberation
-/// Serif (regular, italic, bold, bold-italic) so PDF output matches the
-/// on-screen Mathcad typography.
-struct PdfFonts {
-    regular: Font,
-    italic: Font,
-    bold: Font,
-    regular_metrics: FaceMetrics<'static>,
-    math_regular: Font,
-    math_italic: Font,
-    math_bold: Font,
-    math_bold_italic: Font,
-    math_regular_metrics: FaceMetrics<'static>,
-    math_italic_metrics: FaceMetrics<'static>,
-    math_bold_metrics: FaceMetrics<'static>,
-    math_bold_italic_metrics: FaceMetrics<'static>,
-    math_fallback: Font,
-    math_fallback_metrics: FaceMetrics<'static>,
-    /// Faces chosen by text runs, loaded when a run first uses them.
-    text_faces: RefCell<HashMap<TextFaceKey, Rc<PdfTextFace>>>,
-}
-
-/// Requested family, bold and italic.
-type TextFaceKey = (Option<String>, bool, bool);
-
-/// The face that draws the text runs of one requested family and style.
-struct PdfTextFace {
-    font: Font,
-    resolved: ResolvedFont,
-}
-
-impl PdfTextFace {
-    fn load(family: Option<&str>, bold: bool, italic: bool) -> Option<Self> {
-        let resolved = system_fonts().resolve(family, bold, italic);
-        let axes: Vec<_> = resolved
-            .weight_axis
-            .map(|weight| (krilla::text::Tag::new(b"wght"), weight))
-            .into_iter()
-            .collect();
-        let font = Font::new_variable(resolved.data.clone().into(), resolved.index, &axes)?;
-        (resolved.metrics().is_some() && can_embed(&font)).then_some(Self { font, resolved })
-    }
-}
-
-/// Whether `krilla` can write `font`. It reports a damaged or unsupported font
-/// only when the finished document is serialized, which would lose the whole
-/// export, so try each font alone first.
-fn can_embed(font: &Font) -> bool {
-    let mut document = PdfDocument::new();
-    let mut page = document.start_page();
-    let mut surface = page.surface();
-    surface.draw_text(
-        PdfPoint::from_xy(0.0, 0.0),
-        font.clone(),
-        12.0,
-        "Aa1",
-        false,
-        TextDirection::Auto,
-    );
-    surface.finish();
-    page.finish();
-    document.finish().is_ok()
-}
-
-impl PdfFonts {
-    fn load() -> Result<Self, ExportError> {
-        let regular = Font::new(FONT_REGULAR_BYTES.into(), 0)
-            .ok_or(ExportError::FontUnavailable { face: "regular" })?;
-        let italic = Font::new(FONT_ITALIC_BYTES.into(), 0)
-            .ok_or(ExportError::FontUnavailable { face: "italic" })?;
-        let bold = Font::new(FONT_BOLD_BYTES.into(), 0)
-            .ok_or(ExportError::FontUnavailable { face: "bold" })?;
-        let regular_metrics = FaceMetrics::parse(FONT_REGULAR_BYTES)
-            .ok_or(ExportError::FontUnavailable { face: "regular" })?;
-        let math_regular =
-            Font::new(MATH_FONT_REGULAR_BYTES.into(), 0).ok_or(ExportError::FontUnavailable {
-                face: "math regular",
-            })?;
-        let math_italic =
-            Font::new(MATH_FONT_ITALIC_BYTES.into(), 0).ok_or(ExportError::FontUnavailable {
-                face: "math italic",
-            })?;
-        let math_bold = Font::new(MATH_FONT_BOLD_BYTES.into(), 0)
-            .ok_or(ExportError::FontUnavailable { face: "math bold" })?;
-        let math_bold_italic = Font::new(MATH_FONT_BOLD_ITALIC_BYTES.into(), 0).ok_or(
-            ExportError::FontUnavailable {
-                face: "math bold italic",
-            },
-        )?;
-        let math_regular_metrics =
-            FaceMetrics::parse(MATH_FONT_REGULAR_BYTES).ok_or(ExportError::FontUnavailable {
-                face: "math regular",
-            })?;
-        let math_italic_metrics =
-            FaceMetrics::parse(MATH_FONT_ITALIC_BYTES).ok_or(ExportError::FontUnavailable {
-                face: "math italic",
-            })?;
-        let math_bold_metrics = FaceMetrics::parse(MATH_FONT_BOLD_BYTES)
-            .ok_or(ExportError::FontUnavailable { face: "math bold" })?;
-        let math_bold_italic_metrics = FaceMetrics::parse(MATH_FONT_BOLD_ITALIC_BYTES).ok_or(
-            ExportError::FontUnavailable {
-                face: "math bold italic",
-            },
-        )?;
-        let math_fallback =
-            Font::new(MATH_FALLBACK_BYTES.into(), 0).ok_or(ExportError::FontUnavailable {
-                face: "math fallback",
-            })?;
-        let math_fallback_metrics =
-            FaceMetrics::parse(MATH_FALLBACK_BYTES).ok_or(ExportError::FontUnavailable {
-                face: "math fallback",
-            })?;
-        Ok(Self {
-            regular,
-            italic,
-            bold,
-            regular_metrics,
-            math_regular,
-            math_italic,
-            math_bold,
-            math_bold_italic,
-            math_regular_metrics,
-            math_italic_metrics,
-            math_bold_metrics,
-            math_bold_italic_metrics,
-            math_fallback,
-            math_fallback_metrics,
-            text_faces: RefCell::default(),
-        })
-    }
-
-    /// Face for a text run, falling back to the bundled sans face when the
-    /// chosen font cannot be embedded.
-    fn text_face(&self, family: Option<&str>, bold: bool, italic: bool) -> Rc<PdfTextFace> {
-        let key = (family.map(str::to_owned), bold, italic);
-        self.text_faces
-            .borrow_mut()
-            .entry(key)
-            .or_insert_with(|| {
-                Rc::new(
-                    PdfTextFace::load(family, bold, italic)
-                        .or_else(|| PdfTextFace::load(None, bold, italic))
-                        .expect("bundled text faces are embeddable"),
-                )
-            })
-            .clone()
-    }
-
-    /// Split `text` into runs drawn by `face` or, for characters it lacks, by
-    /// a bundled font, as the canvas does.
-    fn text_chunks<'a>(
-        &'a self,
-        face: &'a PdfTextFace,
-        text: &'a str,
-    ) -> Vec<(&'a Font, FaceMetrics<'a>, &'a str)> {
-        let primary = face
-            .resolved
-            .metrics()
-            .unwrap_or(self.regular_metrics.clone());
-        let chain = [
-            (&face.font, primary),
-            (&self.regular, self.regular_metrics.clone()),
-            (&self.math_fallback, self.math_fallback_metrics.clone()),
-        ];
-        let mut chunks: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
-        for (start, ch) in text.char_indices() {
-            let end = start + ch.len_utf8();
-            let choice = chain
-                .iter()
-                .position(|(_, metrics)| metrics.has_glyph(ch))
-                .unwrap_or(0);
-            match chunks.last_mut() {
-                Some((last, range)) if *last == choice => range.end = end,
-                _ => chunks.push((choice, start..end)),
-            }
-        }
-        chunks
-            .into_iter()
-            .map(|(choice, range)| (chain[choice].0, chain[choice].1.clone(), &text[range]))
-            .collect()
-    }
-
-    fn math_primary_metrics(&self, italic: bool, bold: bool) -> &FaceMetrics<'static> {
-        match (bold, italic) {
-            (true, true) => &self.math_bold_italic_metrics,
-            (true, false) => &self.math_bold_metrics,
-            (false, true) => &self.math_italic_metrics,
-            (false, false) => &self.math_regular_metrics,
-        }
-    }
-
-    fn select(&self, italic: bool, bold: bool) -> Font {
-        if bold {
-            // Only regular, italic and bold sans faces are bundled for text
-            // regions; bold-italic runs use the bold face.
-            self.bold.clone()
-        } else if italic {
-            self.italic.clone()
-        } else {
-            self.regular.clone()
-        }
-    }
-
-    fn select_math(&self, italic: bool, bold: bool) -> Font {
-        match (bold, italic) {
-            (true, true) => self.math_bold_italic.clone(),
-            (true, false) => self.math_bold.clone(),
-            (false, true) => self.math_italic.clone(),
-            (false, false) => self.math_regular.clone(),
-        }
     }
 }
 
@@ -834,84 +614,54 @@ fn draw_text_run(
     };
     surface.set_fill(Some(fill));
     surface.set_stroke(None);
-    let font = if run.math {
-        fonts.select_math(run.italic, run.bold)
+    let face = if run.math {
+        fonts.math(run.italic, run.bold)
     } else {
-        fonts.select(run.italic, run.bold)
+        fonts.sans(run.italic, run.bold)
     };
+    let baseline = finite_or_zero(run.baseline);
     if run.math && run.rotation_deg.abs() <= 1.0e-6 {
-        let primary = fonts.select_math(run.italic, run.bold);
-        let primary_metrics = fonts.math_primary_metrics(run.italic, run.bold);
-        let fallback_metrics = &fonts.math_fallback_metrics;
+        let fallback = fonts.math_fallback();
         let mut x = finite_or_zero(run.x);
-        let mut chunk = String::new();
-        let mut chunk_fallback = false;
-        let mut flush = |chunk: &mut String, chunk_fallback: bool, x: &mut f32| {
-            if chunk.is_empty() {
-                return;
-            }
-            let face = if chunk_fallback {
-                fonts.math_fallback.clone()
-            } else {
-                primary.clone()
-            };
-            let metrics = if chunk_fallback {
-                fallback_metrics
-            } else {
-                primary_metrics
-            };
-            surface.draw_text(
-                PdfPoint::from_xy(*x, finite_or_zero(run.baseline)),
-                face,
-                font_size,
-                chunk.as_str(),
-                false,
-                TextDirection::Auto,
-            );
-            *x += metrics.measure_width(chunk, font_size).max(0.0);
-            chunk.clear();
-        };
-        for ch in run.text.chars() {
-            let missing = !primary_metrics.has_glyph(ch) && fallback_metrics.has_glyph(ch);
-            if !chunk.is_empty() && missing != chunk_fallback {
-                flush(&mut chunk, chunk_fallback, &mut x);
-            }
-            chunk_fallback = missing;
-            chunk.push(ch);
+        let mut rest = run.text;
+        while let Some(first) = rest.chars().next() {
+            let missing =
+                |ch: char| !face.metrics().has_glyph(ch) && fallback.metrics().has_glyph(ch);
+            let use_fallback = missing(first);
+            let end = rest
+                .find(|ch| missing(ch) != use_fallback)
+                .unwrap_or(rest.len());
+            let (chunk, tail) = rest.split_at(end);
+            let face = if use_fallback { fallback } else { face };
+            face.draw(surface, PdfPoint::from_xy(x, baseline), font_size, chunk);
+            x += face.metrics().measure_width(chunk, font_size).max(0.0);
+            rest = tail;
         }
-        flush(&mut chunk, chunk_fallback, &mut x);
         return Ok(());
     }
     if run.rotation_deg.abs() > 1.0e-6 {
         let width = if run.math {
-            fonts
-                .math_primary_metrics(run.italic, run.bold)
-                .measure_width(run.text, font_size)
+            face.metrics().measure_width(run.text, font_size)
         } else {
             measure_plot_text(run.text, f64::from(font_size)).width as f32
         };
         let cx = finite_or_zero(run.x);
-        let cy = finite_or_zero(run.baseline);
-        surface.push_transform(&PdfTransform::from_translate(cx, cy));
+        surface.push_transform(&PdfTransform::from_translate(cx, baseline));
         surface.push_transform(&PdfTransform::from_rotate(run.rotation_deg));
-        surface.draw_text(
+        face.draw(
+            surface,
             PdfPoint::from_xy(-width / 2.0, font_size * 0.3),
-            font,
             font_size,
             run.text,
-            false,
-            TextDirection::Auto,
         );
         surface.pop();
         surface.pop();
     } else {
-        surface.draw_text(
-            PdfPoint::from_xy(finite_or_zero(run.x), finite_or_zero(run.baseline)),
-            font,
+        face.draw(
+            surface,
+            PdfPoint::from_xy(finite_or_zero(run.x), baseline),
             font_size,
             run.text,
-            false,
-            TextDirection::Auto,
         );
     }
     Ok(())
@@ -1035,6 +785,7 @@ fn draw_rich_text_region(
         &RichTextLayoutOptions {
             embedded_results,
             active_embedded: None,
+            skip_caret_stops: true,
         },
     );
     let link_color = rgb::Color::new(0x05, 0x63, 0xC1);
@@ -1287,16 +1038,9 @@ fn draw_styled_pdf_text(
         ));
     }
     let mut x = 0.0;
-    for (font, metrics, chunk) in fonts.text_chunks(&face, spec.text) {
-        surface.draw_text(
-            PdfPoint::from_xy(x, 0.0),
-            font.clone(),
-            font_size,
-            chunk,
-            false,
-            TextDirection::Auto,
-        );
-        x += metrics.measure_width(chunk, font_size);
+    for chunk in fonts.text_chunks(&face, spec.text) {
+        chunk.draw(surface, PdfPoint::from_xy(x, 0.0), font_size);
+        x += chunk.width(font_size);
     }
     if face.resolved.synthetic_italic {
         surface.pop();
@@ -1399,25 +1143,15 @@ fn draw_plot_text(
     if rotation_deg.abs() > 1.0e-9 {
         surface.push_transform(&PdfTransform::from_translate(x, y));
         surface.push_transform(&PdfTransform::from_rotate(rotation_deg as f32));
-        surface.draw_text(
-            PdfPoint::from_xy(offset_x, 0.0),
-            fonts.select(false, false),
-            font_size,
-            text,
-            false,
-            TextDirection::Auto,
-        );
+        fonts
+            .sans(false, false)
+            .draw(surface, PdfPoint::from_xy(offset_x, 0.0), font_size, text);
         surface.pop();
         surface.pop();
     } else {
-        surface.draw_text(
-            PdfPoint::from_xy(x + offset_x, y),
-            fonts.select(false, false),
-            font_size,
-            text,
-            false,
-            TextDirection::Auto,
-        );
+        fonts
+            .sans(false, false)
+            .draw(surface, PdfPoint::from_xy(x + offset_x, y), font_size, text);
     }
     Ok(())
 }
@@ -1946,7 +1680,7 @@ fn export_pdf_from_regions_inner(
         }
     }
 
-    let fonts = PdfFonts::load()?;
+    let fonts = PdfFonts::shared()?;
     let mut document = PdfDocument::new();
 
     let mut metadata = Metadata::new()
@@ -2576,7 +2310,8 @@ fn draw_page_header_footer(
                         false,
                     )?;
                     cursor_x += fonts
-                        .regular_metrics
+                        .sans(false, false)
+                        .metrics()
                         .measure_width(text, crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT);
                 }
                 crate::page_presentation::ResolvedHeaderFooterItem::Field { value, .. } => {
@@ -2591,7 +2326,8 @@ fn draw_page_header_footer(
                         false,
                     )?;
                     cursor_x += fonts
-                        .regular_metrics
+                        .sans(false, false)
+                        .metrics()
                         .measure_width(value, crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT);
                 }
                 crate::page_presentation::ResolvedHeaderFooterItem::Math { source, .. } => {
@@ -2605,7 +2341,7 @@ fn draw_page_header_footer(
                         crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
                         false,
                     )?;
-                    cursor_x += fonts.regular_metrics.measure_width(
+                    cursor_x += fonts.sans(false, false).metrics().measure_width(
                         source,
                         crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
                     );
@@ -2775,7 +2511,7 @@ pub fn export_pdf_with_presentation(
         }
     }
 
-    let fonts = PdfFonts::load()?;
+    let fonts = PdfFonts::shared()?;
     let mut document = PdfDocument::new();
     let mut metadata = Metadata::new()
         .creator("Mathcrab".to_string())
@@ -3129,28 +2865,10 @@ mod tests {
 
     #[test]
     fn bundled_fonts_parse_and_license_is_ofl() {
-        let fonts = PdfFonts::load().expect("bundled fonts must load");
-        assert!(!fonts.select(false, false).units_per_em().is_nan());
+        let fonts = PdfFonts::shared().expect("bundled fonts must load");
+        assert!(fonts.sans(false, false).metrics().has_glyph('A'));
         assert!(FONT_LICENSE_TEXT.contains("SIL OPEN FONT LICENSE"));
         assert!(FONT_LICENSE_TEXT.contains("Liberation"));
-    }
-
-    #[test]
-    fn pdf_text_uses_the_chosen_family_and_bundled_fallback_glyphs() {
-        let fonts = PdfFonts::load().expect("bundled fonts must load");
-        let serif = fonts.text_face(Some("Liberation Serif"), false, false);
-        assert_eq!(serif.resolved.family, "Liberation Serif");
-        let missing = fonts.text_face(Some("No Such Font 123"), true, true);
-        assert_eq!(missing.resolved.family, "Liberation Sans");
-
-        // Liberation Serif has no `∇`; the bundled math font draws it.
-        let chunks: Vec<&str> = fonts
-            .text_chunks(&serif, "a∇b")
-            .into_iter()
-            .map(|(_, _, chunk)| chunk)
-            .collect();
-        assert_eq!(chunks.concat(), "a∇b");
-        assert!(chunks.contains(&"∇"), "{chunks:?}");
     }
 
     #[test]
