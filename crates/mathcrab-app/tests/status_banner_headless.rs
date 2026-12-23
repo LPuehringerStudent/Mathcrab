@@ -54,7 +54,7 @@ fn build_harness(app: MathcrabApp) -> Harness<'static, MathcrabApp> {
 /// unbroken token, so wrapping has to break inside a word as well.
 fn long_missing_path(dir: &std::path::Path) -> PathBuf {
     let mut path = dir.to_path_buf();
-    for index in 0..12 {
+    for index in 0..20 {
         path.push(format!("a rather long folder name number {index}"));
     }
     path.push(format!("{}.mcrab", "x".repeat(400)));
@@ -175,6 +175,8 @@ fn short_error_layout_is_unchanged_and_dismissable() {
     let dismiss = harness.get_by_label("Dismiss");
     assert_on_screen(banner.rect(), "error text");
     assert_on_screen(dismiss.rect(), "Dismiss button");
+    let error = harness.state().status_error().unwrap();
+    assert_eq!(error.matches("m.mcrab").count(), 1, "{error}");
     // Text and button share the single status-bar row.
     assert!(banner.rect().height() <= dismiss.rect().height() + 1.0);
     dismiss.click();

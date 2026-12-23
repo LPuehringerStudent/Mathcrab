@@ -2306,7 +2306,7 @@ impl MathcrabApp {
             }
             Err(error) => {
                 self.status_notice = None;
-                self.status_error = Some(format!("Failed to open {}: {error}", path.display()));
+                self.status_error = Some(file_error("open", path, &error));
                 false
             }
         }
@@ -2443,7 +2443,7 @@ impl MathcrabApp {
             }
             Err(error) => {
                 self.status_notice = None;
-                self.status_error = Some(format!("Failed to save {}: {error}", path.display()));
+                self.status_error = Some(file_error("save", path, &error));
                 false
             }
         }
@@ -12524,6 +12524,21 @@ impl eframe::App for MathcrabApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
+}
+
+/// Says which file could not be opened or saved and why. The path comes once,
+/// although the errors of the file layer start with it as well.
+fn file_error(verb: &str, path: &Path, error: &impl std::fmt::Display) -> String {
+    let path = path.display().to_string();
+    let error = error.to_string();
+    let reason = error
+        .strip_prefix(&path)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .unwrap_or(&error);
+    let reason = reason
+        .strip_prefix("i/o error while accessing .mcrab: ")
+        .unwrap_or(reason);
+    format!("Failed to {verb} {path}: {reason}")
 }
 
 /// Status-bar banner: the Dismiss button is laid out first on the right so it
