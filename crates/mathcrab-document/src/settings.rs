@@ -25,6 +25,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use mathcrab_core::{Environment, Number, Value};
+
 /// Default worksheet array origin (`ORIGIN`).
 pub const DEFAULT_ORIGIN: i32 = 0;
 /// Default convergence tolerance (`TOL`).
@@ -857,4 +859,34 @@ impl ResultFormatOverride {
     pub fn apply_to(&self, base: &ResultFormat) -> ResultFormat {
         base.apply_override(self)
     }
+}
+
+/// Build a fresh evaluation [`Environment`] configured from worksheet
+/// calculation settings.
+///
+/// Applies `ORIGIN`, `TOL`, and `CTOL` (`Environment::set_tol` requires
+/// `(0, 1]`; non-positive stored tolerances fall back to the Prime defaults so
+/// the UI can accept `0` while evaluation stays well-defined) and binds the
+/// worksheet `rand_seed` built-in variable.
+pub fn environment_for_settings(settings: &CalculationSettings) -> Environment {
+    let settings = settings.clamped();
+    let mut env = Environment::new();
+    env.set_origin(i64::from(settings.origin));
+    let tol = if settings.tol > 0.0 {
+        settings.tol
+    } else {
+        mathcrab_core::DEFAULT_TOL
+    };
+    let ctol = if settings.ctol > 0.0 {
+        settings.ctol
+    } else {
+        mathcrab_core::DEFAULT_CTOL
+    };
+    let _ = env.set_tol(tol);
+    let _ = env.set_ctol(ctol);
+    env.define(
+        "rand_seed",
+        Value::Number(Number::Real(settings.random_seed as f64)),
+    );
+    env
 }

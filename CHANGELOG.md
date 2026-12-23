@@ -20,6 +20,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The startup splash screen. The worksheet is interactive from the first frame,
   and the About dialog shows the app icon instead of the splash artwork.
 
+### Fixed
+- Windows: worksheets with deeply recursive functions no longer crash the
+  desktop app. Its main thread now has a 16 MiB stack instead of 1 MiB.
+- Windows: saving replaces the old file in one step instead of deleting it
+  first, so a failed save can no longer lose the worksheet.
+- Windows: exported PDFs open when their path contains `&` or other shell
+  characters, and release builds no longer open a console window.
+- `READCSV`, `READPRN`, `READTEXT` and text worksheets skip the UTF-8 byte-order
+  mark that Excel and Notepad write, which used to corrupt the first value.
+- The `mathcrab` CLI runs file functions such as `READCSV` and `WRITECSV` inside
+  the worksheet's folder, and applies the worksheet's `ORIGIN`, `TOL` and `CTOL`.
+- Enter in the Find field goes to the next match (Shift+Enter to the previous
+  one), and Enter in the Replace field replaces the current match. A match
+  outside the visible part of the worksheet scrolls into view.
+- The recovery notice says how long ago the snapshot was saved instead of
+  showing raw Unix seconds.
+
 ### Added
 - The Text Formatting font list shows the fonts installed on this computer
   (Linux, Windows and macOS), with a search field, instead of a fixed list of
