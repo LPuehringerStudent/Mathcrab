@@ -344,8 +344,8 @@ impl Ui {
             .get_by_label_contains(&format!("Math region {id}:"))
             .click();
         self.harness.run();
-        self.press(egui::Key::Enter);
         assert_eq!(self.harness.state().editing_region(), Some(id));
+        self.press(egui::Key::End);
     }
 
     fn press(&mut self, key: egui::Key) {
