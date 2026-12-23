@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Names may contain prime marks (`'` and `′`) after their first character, as in
+  Mathcad Prime, so `f'`, `y''` and `f'(x) := x^2` can be typed, evaluated and
+  saved. Names such as `f'` imported from `.mcdx` keep their spelling instead of
+  becoming `f_prime` (#169).
+
 ### Changed
 - In the math editor, `)` places the caret right after the group instead of
   selecting it, and text typed right after a fraction, power, group or call
@@ -40,6 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `a + |b` becomes `ab` (#174).
 - Deleting an empty `else`, `else if` or `on error` body keeps the filled
   bodies next to it.
+- Reopening a math region with invalid source keeps the typed expression instead
+  of showing an empty field, and its 2D structure returns as soon as an edit makes
+  the source valid again (#169, #175).
+- Leaving a text or math region collapses its selection, so the next typed
+  character no longer replaces the whole region (#169, #175).
+- Parse errors show unexpected characters as typed, for example
+  `unexpected character: @` (#169, #175).
 
 ## [0.1.0-alpha] - 2026-12-23
 

@@ -1576,6 +1576,22 @@ impl RichTextEditor {
         true
     }
 
+    /// Collapse any active selection to a caret at its focus end.
+    ///
+    /// Called when leaving edit mode so a hidden select-all (for example
+    /// Ctrl+A then Escape) cannot make the next typed character replace the
+    /// entire rich text document.
+    pub fn collapse_selection_to_caret(&mut self) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        let focus = self.clamp_position(self.selection.focus);
+        self.selection = self.clamp_selection(RichTextSelection::caret(focus));
+        self.sync_typing_style_from_caret();
+        self.break_coalescing();
+        true
+    }
+
     /// Select the whole document.
     pub fn select_all(&mut self) -> bool {
         let last_paragraph = self.document.paragraphs.len().saturating_sub(1);

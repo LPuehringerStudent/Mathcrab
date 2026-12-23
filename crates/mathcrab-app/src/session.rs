@@ -544,6 +544,9 @@ impl EditorSession {
             .entry(region_id)
             .or_insert_with(|| RegionEdit::from_statement(statement));
         if self.active != Some(region_id) {
+            if let Some(previous) = self.active {
+                self.collapse_region_selection(previous);
+            }
             self.active = Some(region_id);
             self.ime_preedit.clear();
             self.history.break_coalescing();
@@ -567,6 +570,9 @@ impl EditorSession {
             .entry(region_id)
             .or_insert_with(|| RegionEdit::from_text(text));
         if self.active != Some(region_id) {
+            if let Some(previous) = self.active {
+                self.collapse_region_selection(previous);
+            }
             self.active = Some(region_id);
             self.ime_preedit.clear();
             self.history.break_coalescing();
@@ -589,6 +595,9 @@ impl EditorSession {
             .entry(region_id)
             .or_insert_with(|| RegionEdit::from_rich(document));
         if self.active != Some(region_id) {
+            if let Some(previous) = self.active {
+                self.collapse_region_selection(previous);
+            }
             self.active = Some(region_id);
             self.ime_preedit.clear();
             self.history.break_coalescing();
@@ -598,12 +607,30 @@ impl EditorSession {
     }
 
     /// Leave edit mode, returning the region that was active.
+    ///
+    /// Any active text or rich text selection is collapsed to its caret so a
+    /// selection started in edit mode cannot survive outside edit mode and
+    /// silently replace the whole region on the next keystroke.
     pub fn close_region(&mut self) -> Option<u64> {
         let region_id = self.active.take()?;
+        self.collapse_region_selection(region_id);
         self.ime_preedit.clear();
         self.history.break_coalescing();
         self.push_event(SourceEvent::RegionClosed { region_id });
         Some(region_id)
+    }
+
+    fn collapse_region_selection(&mut self, region_id: u64) {
+        let Some(region) = self.regions.get_mut(&region_id) else {
+            return;
+        };
+        let selection = region.buffer.selection();
+        if !selection.is_empty() {
+            region.buffer.set_caret(selection.focus);
+        }
+        if let Some(rich) = region.rich.as_mut() {
+            rich.collapse_selection_to_caret();
+        }
     }
 
     /// Whether the document has unsaved source edits.
@@ -1518,6 +1545,85 @@ mod tests {
         session.insert_text("y");
         assert_eq!(session.active_source(), Some("yx"));
         assert_eq!(session.undo_len(), 2);
+    }
+
+    #[test]
+    fn closing_edit_mode_collapses_text_rich_and_math_selections() {
+        let mut worksheet = worksheet_with_math();
+        let rich_id = worksheet.add(
+            Position { x: 40.0, y: 160.0 },
+            RegionKind::RichText(RichTextDocument::from_plain_text("rich notes")),
+        );
+        let mut session = EditorSession::from_worksheet(&worksheet);
+
+        // Plain text: select-all from edit mode must not survive Escape/reopen.
+        assert!(session.open_text_region(&worksheet, 2));
+        assert!(session.select_all());
+        assert_eq!(
+            session.active_selection(),
+            Some(Selection::range(0, "notes".len()))
+        );
+        assert_eq!(session.close_region(), Some(2));
+        let selection = session.region_selection(2).expect("text selection");
+        assert!(selection.is_empty(), "{selection:?}");
+        assert_eq!(selection.caret_offset(), "notes".len());
+        assert!(session.open_text_region(&worksheet, 2));
+        assert!(session.insert_text("'"));
+        assert_eq!(session.region_source(2), Some("notes'"));
+        assert_eq!(session.close_region(), Some(2));
+
+        // Rich text: the same lifecycle collapses its own selection.
+        assert!(session.open_rich_text_region(&worksheet, rich_id));
+        assert!(
+            session
+                .region_rich_text_editor_mut(rich_id)
+                .expect("rich editor")
+                .select_all()
+        );
+        assert!(
+            !session
+                .region_rich_text_editor(rich_id)
+                .expect("rich editor")
+                .selection()
+                .is_empty()
+        );
+        assert_eq!(session.close_region(), Some(rich_id));
+        let rich_selection = session
+            .region_rich_text_editor(rich_id)
+            .expect("rich editor")
+            .selection();
+        assert!(rich_selection.is_empty(), "{rich_selection:?}");
+        assert_eq!(rich_selection.focus.offset, "rich notes".len());
+        assert!(session.open_rich_text_region(&worksheet, rich_id));
+        assert!(
+            session
+                .region_rich_text_editor_mut(rich_id)
+                .expect("rich editor")
+                .insert_text("'")
+        );
+        assert_eq!(
+            session
+                .region_rich_text_editor(rich_id)
+                .expect("rich editor")
+                .plain_text(),
+            "rich notes'"
+        );
+        assert_eq!(session.close_region(), Some(rich_id));
+
+        // Math: an invalid apostrophe keeps its invalid source and last valid
+        // source, and close collapses any session selection to a caret.
+        assert!(session.open_region(&worksheet, 0));
+        assert!(session.select_all());
+        assert!(session.insert_text("F := (x/2)'"));
+        assert_eq!(session.close_region(), Some(0));
+        assert_eq!(session.region_source(0), Some("F := (x/2)'"));
+        assert_eq!(session.region_last_valid_source(0), Some("F := (x/2)"));
+        let selection = session.region_selection(0).expect("math selection");
+        assert!(selection.is_empty(), "{selection:?}");
+        assert!(session.open_region(&worksheet, 0));
+        assert!(session.insert_text("'"));
+        assert_eq!(session.region_source(0), Some("F := (x/2)''"));
+        assert_eq!(session.region_last_valid_source(0), Some("F := (x/2)"));
     }
 
     #[test]

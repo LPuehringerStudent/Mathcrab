@@ -106,13 +106,36 @@ pub(crate) fn string_text(literal: &str) -> Result<String, ParseError> {
     lex_string(literal, 0).map(|(text, _)| text)
 }
 
+/// Render an unexpected character for diagnostics: printable characters are
+/// shown as typed, while control/zero-width format characters are escaped so
+/// they stay visible and never corrupt terminal or UI output.
+fn display_unexpected_char(c: char) -> String {
+    if c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+    {
+        c.escape_unicode().to_string()
+    } else {
+        c.to_string()
+    }
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic()
         || (c != 'ᵀ' && (c.is_alphabetic() || matches!(c, '_' | '°' | '℃' | '℉' | '∂')))
 }
 
+/// Prime marks may follow, but not start, a name (`f'`, `y''`, `x′`).
 fn is_ident_continue(c: char) -> bool {
-    c.is_ascii_digit() || is_ident_start(c) || (!c.is_ascii() && c.is_alphanumeric() && c != 'ᵀ')
+    c.is_ascii_digit()
+        || matches!(c, '\'' | '′')
+        || is_ident_start(c)
+        || (!c.is_ascii() && c.is_alphanumeric() && c != 'ᵀ')
 }
 
 /// Coarse role of an ASCII character at the start of a token.
@@ -172,7 +195,7 @@ fn skip_name(src: &str, mut end: usize) -> usize {
             end += 1;
         }
         match char_at(src, end) {
-            Some(next) if !next.is_ascii() && is_ident_continue(next) => end += next.len_utf8(),
+            Some(next) if is_ident_continue(next) => end += next.len_utf8(),
             _ => return end,
         }
     }
@@ -325,7 +348,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<(usize, Tok<'_>)>, ParseError> {
             _ => {
                 return Err(ParseError {
                     pos: i,
-                    message: format!("unexpected character {c:?}"),
+                    message: format!("unexpected character: {}", display_unexpected_char(c)),
                 });
             }
         };

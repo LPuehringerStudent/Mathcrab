@@ -3311,9 +3311,11 @@ impl MathcrabApp {
                     .unwrap_or_default()
                     .to_string();
                 // Incomplete structured expressions round-trip through their
-                // canonical source with placeholder slots intact. Never fall
-                // back to a stale last-valid AST and discard the user's tree.
-                StructEditor::from_source(&source).unwrap_or_else(|_| StructEditor::new_empty())
+                // canonical source with placeholder slots intact. Parse-invalid
+                // source (for example a stray apostrophe) is restored verbatim
+                // so reopening never shows an empty editor or loses the stored
+                // expression.
+                StructEditor::from_stored_source(&source)
             }
             None => self
                 .document

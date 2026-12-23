@@ -1090,7 +1090,7 @@ fn source_has_unit_identifier(source: &str) -> bool {
     loop {
         let ch = chars.get(index).copied();
         if let Some(ch) = ch
-            && (ch.is_alphabetic() || ch == '_' || ch == '°' || ch == 'µ' || ch == 'Ω')
+            && (ch.is_alphabetic() || matches!(ch, '_' | '°' | 'µ' | 'Ω' | '\'' | '′'))
         {
             identifier.push(ch);
             index += 1;

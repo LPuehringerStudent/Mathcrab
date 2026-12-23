@@ -313,7 +313,7 @@ pub fn unique_control_variable(worksheet: &Worksheet, base: &str) -> String {
         .trim()
         .chars()
         .map(|ch| {
-            if ch.is_alphanumeric() || ch == '_' {
+            if ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '′') {
                 ch
             } else {
                 '_'
