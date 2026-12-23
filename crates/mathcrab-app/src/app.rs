@@ -84,9 +84,10 @@ use mathcrab_core::{
 };
 use mathcrab_document::{
     ComplexDisplay, ControlKind, ControlRegion, GridSize, HeaderFooterField, HeaderFooterItem,
-    ImageContent, InlineNode, ListKind, NamedTextStyle, NumberStyle, PageViewMode, PlotRegion,
-    Radix, RegionKind, ResultFormat, RichTextDocument, Size as DocSize, SliderOrientation,
-    TableData, TextAlignment, TextScript,
+    HeaderFooterRunContent, HeaderFooterSet, ImageContent, InlineNode, ListKind,
+    MAX_IMAGE_DISPLAY_PT, MAX_PAGE_NUMBER, MAX_TOTAL_PAGES_OFFSET, NamedTextStyle, NumberStyle,
+    PageViewMode, PlotRegion, Radix, RegionKind, ResultFormat, RichTextDocument, Size as DocSize,
+    SliderOrientation, TableData, TextAlignment, TextRunStyle, TextScript,
 };
 use mathcrab_plot::{
     AxisScale, AxisStyle, Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
@@ -138,7 +139,7 @@ use crate::icons::Icon;
 use crate::layout_map::MathGeometry;
 use crate::page_presentation::{
     self, HEADER_FOOTER_FONT_SIZE_PT, HeaderFooterBand, HeaderFooterContext, HeaderFooterEditor,
-    ResolvedHeaderFooterItem,
+    ResolvedHeaderFooterParagraph, ResolvedHeaderFooterRun,
 };
 use crate::page_setup::{MAX_MARGIN_PT, Margins, PageOrientation, PageSetup, PageSize};
 use crate::plot_ui::{
@@ -973,6 +974,116 @@ fn color_swatch_picker(
     choice
 }
 
+fn header_footer_item_kind_label(item: &HeaderFooterItem) -> &'static str {
+    match item {
+        HeaderFooterItem::Text(_) => "Text",
+        HeaderFooterItem::Math(_) => "Math",
+        HeaderFooterItem::Image(_) => "Image",
+        HeaderFooterItem::Field(_) => "Field",
+        HeaderFooterItem::RichText(_) => "Formatted",
+    }
+}
+
+fn show_header_footer_format_controls(
+    ui: &mut egui::Ui,
+    index: usize,
+    item_id: u64,
+    alignment: TextAlignment,
+    style: &TextRunStyle,
+    actions: &mut Vec<HeaderFooterEditorAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Align");
+        for (label, value) in [
+            ("Left", TextAlignment::Left),
+            ("Center", TextAlignment::Center),
+            ("Right", TextAlignment::Right),
+        ] {
+            if ui.selectable_label(alignment == value, label).clicked() {
+                actions.push(HeaderFooterEditorAction::SetAlignment(index, value));
+            }
+        }
+        ui.separator();
+        if ui.selectable_label(style.bold, "Bold").clicked() {
+            actions.push(HeaderFooterEditorAction::SetBold(index, !style.bold));
+        }
+        if ui.selectable_label(style.italic, "Italic").clicked() {
+            actions.push(HeaderFooterEditorAction::SetItalic(index, !style.italic));
+        }
+        if ui.selectable_label(style.underline, "Underline").clicked() {
+            actions.push(HeaderFooterEditorAction::SetUnderline(
+                index,
+                !style.underline,
+            ));
+        }
+        let mut size = style
+            .font_size
+            .unwrap_or(HEADER_FOOTER_FONT_SIZE_PT)
+            .clamp(1.0, mathcrab_document::MAX_FONT_SIZE_PT);
+        let size_response = ui
+            .add(
+                egui::DragValue::new(&mut size)
+                    .range(1.0..=mathcrab_document::MAX_FONT_SIZE_PT)
+                    .speed(0.5)
+                    .prefix("Size ")
+                    .suffix(" pt"),
+            )
+            .on_hover_text("Font size in points")
+            .accessible_name("Font size");
+        if size_response.changed() {
+            actions.push(HeaderFooterEditorAction::SetFontSize(index, size));
+        }
+        if ui
+            .small_button("Default size")
+            .on_hover_text("Use the worksheet's default 9 pt header/footer size")
+            .clicked()
+        {
+            actions.push(HeaderFooterEditorAction::ClearFontSize(index));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Font");
+        let mut family = style.font_family.clone().unwrap_or_default();
+        let family_response = ui
+            .add(
+                egui::TextEdit::singleline(&mut family)
+                    .id(egui::Id::unique(("hf-font-family", item_id)))
+                    .hint_text("Inherited")
+                    .desired_width(130.0),
+            )
+            .on_hover_text("Font family name (empty inherits the default sans face)")
+            .accessible_name("Font family");
+        if family_response.changed() {
+            let clean: String = family
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(mathcrab_document::MAX_FONT_FAMILY_BYTES)
+                .collect();
+            actions.push(HeaderFooterEditorAction::SetFontFamily(
+                index,
+                (!clean.is_empty()).then_some(clean),
+            ));
+        }
+        ui.menu_button("Color", |ui| {
+            ui.set_min_width(180.0);
+            ui.label(egui::RichText::new("Text color").strong());
+            if let Some(choice) = color_swatch_picker(
+                ui,
+                &format!("hf-color-grid-{item_id}"),
+                TEXT_COLOR_PALETTE,
+                "Automatic",
+                style.color.as_deref(),
+                "Automatic",
+                "Automatic (default text color)",
+            ) {
+                actions.push(HeaderFooterEditorAction::SetColor(index, choice));
+                ui.close();
+            }
+        });
+    });
+}
+
 fn layout_rich_region(
     document: &RichTextDocument,
     outcomes: &std::collections::BTreeMap<u64, Option<crate::domain::EvalOutcome>>,
@@ -1175,6 +1286,25 @@ struct DisplaySettingsDraft {
     theme: ThemePreference,
     reduce_motion: bool,
     show_grid: bool,
+}
+
+/// Deferred header/footer editor row actions applied after the item list
+/// borrow ends, keeping widget iteration and model mutation separate.
+#[derive(Debug, Clone)]
+enum HeaderFooterEditorAction {
+    Remove(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+    SetAlignment(usize, TextAlignment),
+    SetBold(usize, bool),
+    SetItalic(usize, bool),
+    SetUnderline(usize, bool),
+    SetFontSize(usize, f32),
+    ClearFontSize(usize),
+    SetFontFamily(usize, Option<String>),
+    SetColor(usize, Option<String>),
+    InsertInlineField(usize, HeaderFooterField),
+    InsertInlineMath(usize),
 }
 
 /// Desktop application state and egui view.
@@ -3770,9 +3900,18 @@ impl MathcrabApp {
         })
     }
 
-    /// Enter Header/Footer editing mode for a band.
+    /// Enter Header/Footer editing mode for a regular or first-page slot.
     pub fn begin_header_footer_edit(&mut self, band: HeaderFooterBand) -> bool {
-        self.begin_header_footer_edit_on_page(band, false)
+        self.begin_header_footer_edit_for_slot(band, false)
+    }
+
+    /// Enter Header/Footer editing mode for an explicit regular/first-page slot.
+    pub fn begin_header_footer_edit_for_slot(
+        &mut self,
+        band: HeaderFooterBand,
+        first_page: bool,
+    ) -> bool {
+        self.begin_header_footer_edit_on_page(band, first_page)
     }
 
     fn begin_header_footer_edit_on_page(
@@ -3790,13 +3929,22 @@ impl MathcrabApp {
         true
     }
 
+    /// Read-only access to the open header/footer editor draft.
+    pub fn header_footer_editor(&self) -> Option<&HeaderFooterEditor> {
+        self.header_footer_editor.as_ref()
+    }
+
+    /// Mutable access to the open header/footer editor draft.
+    pub fn header_footer_editor_mut(&mut self) -> Option<&mut HeaderFooterEditor> {
+        self.header_footer_editor.as_mut()
+    }
+
     /// Insert a dynamic field token into the active header/footer draft.
     pub fn insert_header_footer_field(&mut self, field: HeaderFooterField) -> bool {
         let Some(editor) = &mut self.header_footer_editor else {
             return false;
         };
-        editor.insert_field(field);
-        true
+        editor.insert_field(field)
     }
 
     /// Append plain text to the active header/footer draft.
@@ -3804,8 +3952,26 @@ impl MathcrabApp {
         let Some(editor) = &mut self.header_footer_editor else {
             return false;
         };
-        editor.insert_text(text);
-        true
+        editor.insert_text(text)
+    }
+
+    /// Append a math statement parsed from linear source to the active draft.
+    pub fn insert_header_footer_math(&mut self, source: &str) -> bool {
+        let Ok(statement) = mathcrab_parser::parse_statement(source) else {
+            return false;
+        };
+        let Some(editor) = &mut self.header_footer_editor else {
+            return false;
+        };
+        editor.insert_math(statement)
+    }
+
+    /// Append an image item to the active header/footer draft.
+    pub fn insert_header_footer_image(&mut self, image: ImageContent) -> bool {
+        let Some(editor) = &mut self.header_footer_editor else {
+            return false;
+        };
+        editor.insert_image(image)
     }
 
     /// Commit the active header/footer draft as one structural undo step.
@@ -3832,18 +3998,34 @@ impl MathcrabApp {
         had_editor
     }
 
-    /// Replace one header/footer band's items as a structural undo step.
+    /// Replace one regular header/footer band's items as a structural undo step.
     pub fn set_header_footer_items(
         &mut self,
         band: HeaderFooterBand,
         items: Vec<HeaderFooterItem>,
     ) -> bool {
+        self.set_header_footer_slot_items(band, false, items)
+    }
+
+    /// Replace one header/footer slot's items as a structural undo step.
+    pub fn set_header_footer_slot_items(
+        &mut self,
+        band: HeaderFooterBand,
+        first_page: bool,
+        items: Vec<HeaderFooterItem>,
+    ) -> bool {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        let target = match band {
-            HeaderFooterBand::Header => &mut self.document.worksheet.header_footer.header,
-            HeaderFooterBand::Footer => &mut self.document.worksheet.header_footer.footer,
+        let target = match (band, first_page) {
+            (HeaderFooterBand::Header, false) => &mut self.document.worksheet.header_footer.header,
+            (HeaderFooterBand::Footer, false) => &mut self.document.worksheet.header_footer.footer,
+            (HeaderFooterBand::Header, true) => {
+                &mut self.document.worksheet.header_footer.first_page_header
+            }
+            (HeaderFooterBand::Footer, true) => {
+                &mut self.document.worksheet.header_footer.first_page_footer
+            }
         };
         if *target == items {
             return false;
@@ -7510,6 +7692,18 @@ impl MathcrabApp {
             RibbonAction::EditFooter => {
                 self.begin_header_footer_edit(HeaderFooterBand::Footer);
             }
+            RibbonAction::EditFirstPageHeader => {
+                self.begin_header_footer_edit_for_slot(HeaderFooterBand::Header, true);
+                if let Some(editor) = &mut self.header_footer_editor {
+                    editor.working.different_first_page = true;
+                }
+            }
+            RibbonAction::EditFirstPageFooter => {
+                self.begin_header_footer_edit_for_slot(HeaderFooterBand::Footer, true);
+                if let Some(editor) = &mut self.header_footer_editor {
+                    editor.working.different_first_page = true;
+                }
+            }
             RibbonAction::InsertCollapsibleArea => {
                 self.insert_collapsible_area();
             }
@@ -9577,81 +9771,727 @@ impl MathcrabApp {
         };
         let mut commit = false;
         let mut cancel = false;
-        let band = editor.band;
-        egui::Modal::new(egui::Id::unique("mathcrab-header-footer-dialog")).show(ctx, |ui| {
-            ui.set_min_width(460.0);
-            ui.heading(match band {
-                HeaderFooterBand::Header => "Edit header",
-                HeaderFooterBand::Footer => "Edit footer",
-            });
-            ui.label(
-                "Dynamic fields expand on each page: PageNumber, TotalPages, FileName, FilePath, SavedDate.",
-            );
-            ui.separator();
-            let mut remove_index: Option<usize> = None;
-            for (index, item) in editor.draft.iter_mut().enumerate() {
-                ui.horizontal(|ui| match item {
-                    HeaderFooterItem::Text(text) => {
-                        ui.label("Text");
-                        ui.text_edit_singleline(text);
+        let file_name = page_presentation::file_name_display(
+            self.document.path.as_deref(),
+            &self.document.worksheet.title,
+        );
+        let file_path = page_presentation::file_path_display(self.document.path.as_deref());
+        let saved_date = page_presentation::saved_date_for_path(self.document.path.as_deref());
+        let total_pages = self.document.worksheet.pages.len().max(1);
+        let modal = egui::Modal::new(egui::Id::unique("mathcrab-header-footer-dialog")).show(
+            ctx,
+            |ui| {
+                ui.set_min_width(760.0);
+                ui.set_max_width(900.0);
+                let slot = if editor.first_page {
+                    "first-page"
+                } else {
+                    "regular"
+                };
+                let band_label = editor.band.label().to_ascii_lowercase();
+                ui.heading(format!("Edit {slot} {band_label}"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Slot:");
+                    let choices = [
+                        (HeaderFooterBand::Header, false, "Regular header"),
+                        (HeaderFooterBand::Header, true, "First-page header"),
+                        (HeaderFooterBand::Footer, false, "Regular footer"),
+                        (HeaderFooterBand::Footer, true, "First-page footer"),
+                    ];
+                    let mut selected_slot = None;
+                    for (band, first_page, label) in choices {
+                        if ui
+                            .selectable_label(
+                                editor.band == band && editor.first_page == first_page,
+                                label,
+                            )
+                            .clicked()
+                        {
+                            selected_slot = Some((band, first_page));
+                        }
                     }
-                    HeaderFooterItem::Field(field) => {
-                        ui.label(format!(
-                            "[{}]",
-                            page_presentation::header_footer_field_label(*field)
-                        ));
-                    }
-                    HeaderFooterItem::Math(statement) => {
-                        ui.label(format!("[Math] {}", mathcrab_render::to_text(statement)));
-                    }
-                    HeaderFooterItem::Image(_) => {
-                        ui.label("[Image]");
+                    if let Some((band, first_page)) = selected_slot
+                        && editor.switch_slot(band, first_page)
+                        && first_page
+                    {
+                        editor.working.different_first_page = true;
                     }
                 });
-                if ui.small_button("Remove").clicked() {
-                    remove_index = Some(index);
-                }
-            }
-            if let Some(index) = remove_index {
-                editor.remove_item(index);
-            }
-            ui.separator();
-            ui.label("Insert field:");
-            ui.horizontal_wrapped(|ui| {
-                for field in page_presentation::HEADER_FOOTER_FIELDS {
+                ui.horizontal_wrapped(|ui| {
+                    let mut different = editor.working.different_first_page;
                     if ui
-                        .button(page_presentation::header_footer_field_label(field))
-                        .clicked()
+                        .checkbox(&mut different, "Different first page")
+                        .on_hover_text(
+                            "Use dedicated first-page header and footer slots on page 1",
+                        )
+                        .changed()
                     {
-                        editor.insert_field(field);
+                        editor.set_different_first_page(different);
+                    }
+                    ui.separator();
+                    ui.label("Start page");
+                    let mut starting = editor.working.starting_page_number;
+                    let starting_response = ui
+                        .add(
+                            egui::DragValue::new(&mut starting)
+                                .range(0..=MAX_PAGE_NUMBER)
+                                .speed(1),
+                        )
+                        .on_hover_text("Page number displayed on the first worksheet page")
+                        .accessible_name("Starting page number");
+                    if starting_response.changed() {
+                        editor.set_starting_page_number(starting);
+                    }
+                    ui.separator();
+                    ui.label("Pages offset");
+                    let mut offset = editor.working.total_pages_offset;
+                    let offset_response = ui
+                        .add(
+                            egui::DragValue::new(&mut offset)
+                                .range(-MAX_TOTAL_PAGES_OFFSET..=MAX_TOTAL_PAGES_OFFSET)
+                                .speed(1),
+                        )
+                        .on_hover_text("Signed adjustment added to the total page count")
+                        .accessible_name("Total pages offset");
+                    if offset_response.changed() {
+                        editor.set_total_pages_offset(offset);
+                    }
+                });
+                ui.label(
+                    "Dynamic fields expand inline on each page: PageNumber, TotalPages, FileName, FilePath, SavedDate.",
+                );
+                ui.separator();
+                let preview_context = HeaderFooterContext::new(
+                    &editor.working,
+                    if editor.first_page { 0 } else { 1 },
+                    total_pages,
+                    file_name.clone(),
+                    file_path.clone(),
+                    saved_date.clone(),
+                );
+                let preview_items = page_presentation::resolve_header_footer_items(
+                    editor.items(),
+                    &preview_context,
+                );
+                ui.label(egui::RichText::new("Live preview").strong());
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if preview_items.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No items in this slot.")
+                                .weak()
+                                .italics(),
+                        );
+                    } else {
+                        for paragraph in &preview_items {
+                            let align = match paragraph.alignment {
+                                TextAlignment::Center => egui::Align::Center,
+                                TextAlignment::Right => egui::Align::Max,
+                                TextAlignment::Left | TextAlignment::Justify => egui::Align::Min,
+                            };
+                            ui.with_layout(
+                                egui::Layout::top_down(align).with_cross_justify(false),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for run in &paragraph.runs {
+                                            let fallback;
+                                            let (text, style) = match run {
+                                                ResolvedHeaderFooterRun::Text { text, style }
+                                                | ResolvedHeaderFooterRun::Field {
+                                                    value: text,
+                                                    style,
+                                                    ..
+                                                }
+                                                | ResolvedHeaderFooterRun::Math {
+                                                    source: text,
+                                                    style,
+                                                    ..
+                                                } => (text.as_str(), Some(style)),
+                                                ResolvedHeaderFooterRun::Image { image } => {
+                                                    fallback = format!(
+                                                        "[Image {:.0}x{:.0} pt]",
+                                                        image.display_width, image.display_height
+                                                    );
+                                                    (fallback.as_str(), None)
+                                                }
+                                            };
+                                            let mut rich = egui::RichText::new(text);
+                                            if let Some(style) = style {
+                                                if let Some(size) = style.font_size {
+                                                    rich = rich.size(size);
+                                                }
+                                                if style.bold {
+                                                    rich = rich.strong();
+                                                }
+                                                if style.italic {
+                                                    rich = rich.italics();
+                                                }
+                                                if style.underline {
+                                                    rich = rich.underline();
+                                                }
+                                                if let Some(color) = style
+                                                    .color
+                                                    .as_deref()
+                                                    .and_then(color32_from_html)
+                                                {
+                                                    rich = rich.color(color);
+                                                }
+                                            }
+                                            ui.label(rich);
+                                        }
+                                    });
+                                },
+                            );
+                        }
+                    }
+                });
+                ui.separator();
+                let item_count = editor.items().len();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("Items ({item_count})")).strong());
+                    ui.label(
+                        egui::RichText::new("Reorder with Up/Down; the list scrolls for long headers.")
+                            .weak()
+                            .small(),
+                    );
+                });
+                let mut actions: Vec<HeaderFooterEditorAction> = Vec::new();
+                egui::ScrollArea::vertical()
+                    .id_salt("mathcrab-header-footer-items")
+                    .max_height(300.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let ids = editor.item_ids.clone();
+                        let mut math_drafts = std::mem::take(&mut editor.math_drafts);
+                        let mut math_errors = std::mem::take(&mut editor.math_errors);
+                        {
+                            let items = editor.items_mut();
+                            let len = items.len();
+                            for (index, item) in items.iter_mut().enumerate() {
+                                let item_id = ids.get(index).copied().unwrap_or(index as u64);
+                                ui.push_id(("mathcrab-hf-item", item_id), |ui| {
+                                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} · {}",
+                                                    index + 1,
+                                                    header_footer_item_kind_label(item)
+                                                ))                                           .strong(),
+                                            );
+                                            if ui
+                                                .add_enabled(index > 0, egui::Button::new("Up"))
+                                                .on_hover_text("Move this item up")
+                                                .clicked()
+                                            {
+                                                actions.push(HeaderFooterEditorAction::MoveUp(
+                                                    index,
+                                                ));
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    index + 1 < len,
+                                                    egui::Button::new("Down"),
+                                                )
+                                                .on_hover_text("Move this item down")
+                                                .clicked()
+                                            {
+                                                actions.push(HeaderFooterEditorAction::MoveDown(
+                                                    index,
+                                                ));
+                                            }
+                                            if ui
+                                                .small_button("Remove")
+                                                .on_hover_text("Remove this header/footer item")
+                                                .clicked()
+                                            {
+                                                actions.push(HeaderFooterEditorAction::Remove(
+                                                    index,
+                                                ));
+                                            }
+                                        });
+                                        match item {
+                                            HeaderFooterItem::Text(text) => {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(text)
+                                                        .id(egui::Id::unique((
+                                                            "hf-text",
+                                                            item_id,
+                                                        )))
+                                                        .hint_text("Header/footer text")
+                                                        .desired_width(f32::INFINITY),
+                                                )
+                                                .accessible_name(format!(
+                                                    "Item {} text",
+                                                    index + 1
+                                                ));
+                                                let style = TextRunStyle::default();
+                                                show_header_footer_format_controls(
+                                                    ui,
+                                                    index,
+                                                    item_id,
+                                                    TextAlignment::Left,
+                                                    &style,
+                                                    &mut actions,
+                                                );
+                                            }
+                                            HeaderFooterItem::Field(field) => {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Field");
+                                                    egui::ComboBox::from_id_salt((
+                                                        "hf-field",
+                                                        item_id,
+                                                    ))
+                                                    .selected_text(
+                                                        page_presentation::header_footer_field_label(
+                                                            *field,
+                                                        ),
+                                                    )
+                                                    .width(180.0)
+                                                    .show_ui(ui, |ui| {
+                                                        for candidate in
+                                                            page_presentation::HEADER_FOOTER_FIELDS
+                                                        {
+                                                            ui.selectable_value(
+                                                                field,
+                                                                candidate,
+                                                                page_presentation::header_footer_field_label(
+                                                                    candidate,
+                                                                ),
+                                                            );
+                                                        }
+                                                    })
+                                                    .response
+                                                    .accessible_name(format!(
+                                                        "Item {} field",
+                                                        index + 1
+                                                    ));
+                                                });
+                                                let style = TextRunStyle::default();
+                                                show_header_footer_format_controls(
+                                                    ui,
+                                                    index,
+                                                    item_id,
+                                                    TextAlignment::Left,
+                                                    &style,
+                                                    &mut actions,
+                                                );
+                                            }
+                                            HeaderFooterItem::Math(statement) => {
+                                                let key = format!("item-{item_id}");
+                                                let current =
+                                                    mathcrab_render::to_text(statement);
+                                                let source = math_drafts
+                                                    .entry(key.clone())
+                                                    .or_insert(current)
+                                                    .clone();
+                                                let mut edited = source;
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Math");
+                                                    let response = ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut edited,
+                                                            )
+                                                            .id(egui::Id::unique((
+                                                                "hf-math",
+                                                                item_id,
+                                                            )))
+                                                            .hint_text("Math expression")
+                                                            .desired_width(300.0),
+                                                        )
+                                                        .accessible_name(format!(
+                                                            "Item {} math",
+                                                            index + 1
+                                                        ));
+                                                    if response.changed() {
+                                                        match mathcrab_parser::parse_statement(&edited)
+                                                        {
+                                                            Ok(parsed) => {
+                                                                *statement = parsed;
+                                                                math_drafts.insert(
+                                                                    key.clone(),
+                                                                    edited,
+                                                                );
+                                                                math_errors.remove(&key);
+                                                            }
+                                                            Err(error) => {
+                                                                math_drafts.insert(
+                                                                    key.clone(),
+                                                                    edited,
+                                                                );
+                                                                math_errors.insert(
+                                                                    key.clone(),
+                                                                    error.to_string(),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                                if let Some(error) = math_errors.get(&key) {
+                                                    ui.colored_label(
+                                                        ui.visuals().error_fg_color,
+                                                        format!("Math error: {error}"),
+                                                    );
+                                                }
+                                                let style = TextRunStyle::default();
+                                                show_header_footer_format_controls(
+                                                    ui,
+                                                    index,
+                                                    item_id,
+                                                    TextAlignment::Left,
+                                                    &style,
+                                                    &mut actions,
+                                                );
+                                            }
+                                            HeaderFooterItem::Image(image) => {
+                                                let source = match &image.source {
+                                                    mathcrab_document::ImageSource::Embedded {
+                                                        format,
+                                                        ..
+                                                    } => {
+                                                        format!(
+                                                            "Embedded {}",
+                                                            format.as_str().to_ascii_uppercase()
+                                                        )
+                                                    }
+                                                    mathcrab_document::ImageSource::Path(path) => {
+                                                        format!("Path {path}")
+                                                    }
+                                                };
+                                                ui.label(format!("Image · {source}"));
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label("Width");
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut image.display_width,
+                                                        )
+                                                        .range(1.0..=MAX_IMAGE_DISPLAY_PT)
+                                                        .speed(1.0)
+                                                        .suffix(" pt"),
+                                                    )
+                                                    .accessible_name(format!(
+                                                        "Item {} image width",
+                                                        index + 1
+                                                    ));
+                                                    ui.label("Height");
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut image.display_height,
+                                                        )
+                                                        .range(1.0..=MAX_IMAGE_DISPLAY_PT)
+                                                        .speed(1.0)
+                                                        .suffix(" pt"),
+                                                    )
+                                                    .accessible_name(format!(
+                                                        "Item {} image height",
+                                                        index + 1
+                                                    ));
+                                                    ui.checkbox(
+                                                        &mut image.preserve_aspect_ratio,
+                                                        "Preserve aspect ratio",
+                                                    );
+                                                    if ui.button("Replace image…").clicked()
+                                                        && let Some(path) =
+                                                            rfd::FileDialog::new()
+                                                                .add_filter(
+                                                                    "Image",
+                                                                    &["png", "jpg", "jpeg"],
+                                                                )
+                                                                .pick_file()
+                                                        && let Ok(content) = document_regions::image_content_from_path(
+                                                            &path,
+                                                            24.0,
+                                                        )
+                                                    {
+                                                        *image = content;
+                                                    }
+                                                });
+                                            }
+                                            HeaderFooterItem::RichText(rich) => {
+                                                for (run_index, run) in
+                                                    rich.runs.iter_mut().enumerate()
+                                                {
+                                                    ui.horizontal_wrapped(|ui| match &mut run.content
+                                                    {
+                                                        HeaderFooterRunContent::Text(text) => {
+                                                            ui.label("Text");
+                                                            ui.add(
+                                                                egui::TextEdit::singleline(text)
+                                                                    .id(egui::Id::unique((
+                                                                        "hf-run-text",
+                                                                        item_id,
+                                                                        run_index,
+                                                                    )))
+                                                                    .hint_text("Text run")
+                                                                    .desired_width(300.0),
+                                                            )
+                                                            .accessible_name(format!(
+                                                                "Item {} run {} text",
+                                                                index + 1,
+                                                                run_index + 1
+                                                            ));
+                                                        }
+                                                        HeaderFooterRunContent::Field(field) => {
+                                                            ui.label("Inline field");
+                                                            egui::ComboBox::from_id_salt((
+                                                                "hf-run-field",
+                                                                item_id,
+                                                                run_index,
+                                                            ))
+                                                            .selected_text(
+                                                                page_presentation::header_footer_field_label(
+                                                                    *field,
+                                                                ),
+                                                            )
+                                                            .width(180.0)
+                                                            .show_ui(ui, |ui| {
+                                                                for candidate in page_presentation::HEADER_FOOTER_FIELDS {
+                                                                    ui.selectable_value(
+                                                                        field,
+                                                                        candidate,
+                                                                        page_presentation::header_footer_field_label(candidate),
+                                                                    );
+                                                                }
+                                                            })
+                                                            .response
+                                                            .accessible_name(format!(
+                                                                "Item {} run {} field",
+                                                                index + 1,
+                                                                run_index + 1
+                                                            ));
+                                                        }
+                                                        HeaderFooterRunContent::Math(statement) => {
+                                                            let key = format!(
+                                                                "run-{item_id}-{run_index}"
+                                                            );
+                                                            let current = mathcrab_render::to_text(
+                                                                statement,
+                                                            );
+                                                            let source = math_drafts
+                                                                .entry(key.clone())
+                                                                .or_insert(current)
+                                                                .clone();
+                                                            let mut edited = source;
+                                                            ui.label("Inline math");
+                                                            let response = ui
+                                                                .add(
+                                                                    egui::TextEdit::singleline(
+                                                                        &mut edited,
+                                                                    )
+                                                                    .id(egui::Id::unique((
+                                                                        "hf-run-math",
+                                                                        item_id,
+                                                                        run_index,
+                                                                    )))
+                                                                    .hint_text("Math expression")
+                                                                    .desired_width(260.0),
+                                                                )
+                                                                .accessible_name(format!(
+                                                                    "Item {} run {} math",
+                                                                    index + 1,
+                                                                    run_index + 1
+                                                                ));
+                                                            if response.changed() {
+                                                                match mathcrab_parser::parse_statement(
+                                                                    &edited,
+                                                                ) {
+                                                                    Ok(parsed) => {
+                                                                        *statement = parsed;
+                                                                        math_drafts.insert(
+                                                                            key.clone(),
+                                                                            edited,
+                                                                        );
+                                                                        math_errors.remove(&key);
+                                                                    }
+                                                                    Err(error) => {
+                                                                        math_drafts.insert(
+                                                                            key.clone(),
+                                                                            edited,
+                                                                        );
+                                                                        math_errors.insert(
+                                                                            key.clone(),
+                                                                            error.to_string(),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                            if let Some(error) =
+                                                                math_errors.get(&key)
+                                                            {
+                                                                ui.colored_label(
+                                                                    ui.visuals().error_fg_color,
+                                                                    format!(
+                                                                        "Math error: {error}"
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.menu_button(
+                                                        "Insert inline field",
+                                                        |ui| {
+                                                            for field in page_presentation::HEADER_FOOTER_FIELDS {
+                                                                if ui
+                                                                    .button(page_presentation::header_footer_field_label(field))
+                                                                    .clicked()
+                                                                {
+                                                                    actions.push(
+                                                                        HeaderFooterEditorAction::InsertInlineField(
+                                                                            index,
+                                                                            field,
+                                                                        ),
+                                                                    );
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                        },
+                                                    );
+                                                    if ui
+                                                        .button("Insert inline math")
+                                                        .clicked()
+                                                    {
+                                                        actions.push(
+                                                            HeaderFooterEditorAction::InsertInlineMath(
+                                                                index,
+                                                            ),
+                                                        );
+                                                    }
+                                                });
+                                                let alignment = rich.alignment;
+                                                let style = rich
+                                                    .runs
+                                                    .first()
+                                                    .map(|run| run.style.clone())
+                                                    .unwrap_or_default();
+                                                show_header_footer_format_controls(
+                                                    ui,
+                                                    index,
+                                                    item_id,
+                                                    alignment,
+                                                    &style,
+                                                    &mut actions,
+                                                );
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                        editor.math_drafts = math_drafts;
+                        editor.math_errors = math_errors;
+                    });
+                for action in actions.drain(..) {
+                    match action {
+                        HeaderFooterEditorAction::Remove(index) => {
+                            editor.remove_item(index);
+                        }
+                        HeaderFooterEditorAction::MoveUp(index) => {
+                            editor.move_item_up(index);
+                        }
+                        HeaderFooterEditorAction::MoveDown(index) => {
+                            editor.move_item_down(index);
+                        }
+                        HeaderFooterEditorAction::SetAlignment(index, alignment) => {
+                            editor.set_item_alignment(index, alignment);
+                        }
+                        HeaderFooterEditorAction::SetBold(index, bold) => {
+                            editor.update_item_style(index, |style| style.bold = bold);
+                        }
+                        HeaderFooterEditorAction::SetItalic(index, italic) => {
+                            editor.update_item_style(index, |style| style.italic = italic);
+                        }
+                        HeaderFooterEditorAction::SetUnderline(index, underline) => {
+                            editor.update_item_style(index, |style| {
+                                style.underline = underline;
+                            });
+                        }
+                        HeaderFooterEditorAction::SetFontSize(index, size) => {
+                            let size = size.clamp(1.0, mathcrab_document::MAX_FONT_SIZE_PT);
+                            editor.update_item_style(index, |style| {
+                                style.font_size = Some(size);
+                            });
+                        }
+                        HeaderFooterEditorAction::ClearFontSize(index) => {
+                            editor.update_item_style(index, |style| style.font_size = None);
+                        }
+                        HeaderFooterEditorAction::SetFontFamily(index, family) => {
+                            editor.update_item_style(index, |style| {
+                                style.font_family = family.clone();
+                            });
+                        }
+                        HeaderFooterEditorAction::SetColor(index, color) => {
+                            editor.update_item_style(index, |style| {
+                                style.color = color.clone();
+                            });
+                        }
+                        HeaderFooterEditorAction::InsertInlineField(index, field) => {
+                            editor.insert_inline_field(index, field);
+                        }
+                        HeaderFooterEditorAction::InsertInlineMath(index) => {
+                            editor.insert_inline_math(
+                                index,
+                                Statement::Evaluate(Expr::Number(0.0)),
+                            );
+                        }
                     }
                 }
-            });
-            if ui.button("Add text").clicked() {
-                editor.insert_text("");
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button("Done")
-                    .on_hover_text("Apply header/footer edits")
-                    .clicked()
-                {
-                    commit = true;
-                }
-                if ui
-                    .button("Cancel")
-                    .on_hover_text("Discard header/footer edits (Esc)")
-                    .clicked()
-                {
-                    cancel = true;
-                }
-            });
-        });
+                ui.separator();
+                ui.label(egui::RichText::new("Add item").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for field in page_presentation::HEADER_FOOTER_FIELDS {
+                        if ui
+                            .button(page_presentation::header_footer_field_label(field))
+                            .on_hover_text(format!(
+                                "Append {} as a field item",
+                                page_presentation::header_footer_field_label(field)
+                            ))
+                            .clicked()
+                        {
+                            editor.insert_field(field);
+                        }
+                    }
+                    if ui.button("Add text").clicked() {
+                        editor.insert_text("");
+                    }
+                    if ui.button("Add math").clicked() {
+                        editor.insert_math(Statement::Evaluate(Expr::Number(0.0)));
+                    }
+                    if ui.button("Add image…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Image", &["png", "jpg", "jpeg"])
+                            .pick_file()
+                        && let Ok(content) =
+                            document_regions::image_content_from_path(&path, 24.0)
+                    {
+                        editor.insert_image(content);
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Done")
+                        .on_hover_text("Apply header/footer edits")
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                    if ui
+                        .button("Cancel")
+                        .on_hover_text("Discard header/footer edits (Esc)")
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            },
+        );
         if commit {
             self.header_footer_editor = Some(editor);
             self.commit_header_footer_edit();
-        } else if cancel {
+        } else if cancel || modal.should_close() {
             self.header_footer_before = None;
         } else {
             self.header_footer_editor = Some(editor);
@@ -10535,6 +11375,67 @@ impl MathcrabApp {
         out
     }
 
+    fn prepare_header_footer_image_textures(
+        &mut self,
+        ctx: &egui::Context,
+        preview: Option<&HeaderFooterSet>,
+    ) -> HashMap<u64, egui::TextureHandle> {
+        let mut entries: Vec<(u64, ImageContent)> = Vec::new();
+        let mut collect = |set: &HeaderFooterSet| {
+            for items in [
+                &set.header,
+                &set.footer,
+                &set.first_page_header,
+                &set.first_page_footer,
+            ] {
+                for item in items {
+                    if let HeaderFooterItem::Image(image) = item {
+                        entries.push((
+                            page_presentation::header_footer_image_key(image),
+                            image.clone(),
+                        ));
+                    }
+                }
+            }
+        };
+        collect(&self.document.worksheet.header_footer);
+        if let Some(preview) = preview {
+            collect(preview);
+        }
+        let base_dir = self.document.path.as_deref().and_then(Path::parent);
+        let mut out = HashMap::new();
+        for (key, content) in entries {
+            let Ok(bytes) = document_regions::image_content_bytes(&content, base_dir) else {
+                continue;
+            };
+            let mut hash = 1_469_598_103_934_665_603_u64;
+            for byte in &bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(1_099_511_628_211);
+            }
+            hash ^= bytes.len() as u64;
+            let cache_key = (u64::MAX, key ^ hash);
+            if !self.art.images.contains_key(&cache_key)
+                && let Ok(decoded) = document_regions::decode_image_bytes(&bytes)
+            {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [decoded.width as usize, decoded.height as usize],
+                    &decoded.rgba,
+                );
+                let handle = ctx.load_texture(
+                    format!("mathcrab-hf-image-{key}-{hash}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.art.images.insert(cache_key, handle);
+            }
+            if let Some(handle) = self.art.images.get(&cache_key) {
+                out.insert(key, handle.clone());
+            }
+        }
+        out
+    }
+
     fn paint_canvas(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size();
         let (canvas_rect, response) =
@@ -10648,6 +11549,13 @@ impl MathcrabApp {
             &self.document.worksheet.title,
         );
         let header_file_path = page_presentation::file_path_display(self.document.path.as_deref());
+        let header_footer_preview = self.header_footer_editor.as_ref().map(|editor| {
+            let mut set = self.document.worksheet.header_footer.clone();
+            editor.apply_to_set(&mut set);
+            set
+        });
+        let header_footer_images =
+            self.prepare_header_footer_image_textures(ui.ctx(), header_footer_preview.as_ref());
 
         // Keep active text geometry synchronized with real proportional font metrics
         // for exact pointer hit-testing and drag selection.
@@ -11912,19 +12820,41 @@ impl MathcrabApp {
                 palette.page_border,
             );
 
+            let header_footer = header_footer_preview
+                .as_ref()
+                .unwrap_or(&self.document.worksheet.header_footer);
             let field_context = HeaderFooterContext::new(
-                &self.document.worksheet.header_footer,
+                header_footer,
                 page.index,
                 total_pages,
                 header_file_name.clone(),
                 header_file_path.clone(),
                 saved_date.clone(),
             );
+            if let Some(editor) = &self.header_footer_editor {
+                let matches_page = if editor.first_page {
+                    page.index == 0
+                } else {
+                    !(header_footer.different_first_page && page.index == 0)
+                };
+                if matches_page {
+                    let band_rect = if editor.band.is_header() {
+                        geometry.header_band
+                    } else {
+                        geometry.footer_band
+                    };
+                    let band_screen = doc_rect_to_screen(&self.model.view, band_rect, canvas_min);
+                    painter.rect_filled(band_screen, 0.0, palette.selection_fill);
+                    paint_dashed_rect(
+                        &painter,
+                        band_screen,
+                        Stroke::new(1.5, palette.selection_border),
+                        (4.0 * zoom).clamp(2.0, 8.0),
+                    );
+                }
+            }
             let header_items = page_presentation::resolve_header_footer_items(
-                page_presentation::header_items_for_page(
-                    &self.document.worksheet.header_footer,
-                    page.index,
-                ),
+                page_presentation::header_items_for_page(header_footer, page.index),
                 &field_context,
             );
             paint_header_footer_items(
@@ -11935,14 +12865,13 @@ impl MathcrabApp {
                 &header_items,
                 true,
                 margins.left,
+                margins.right,
                 &paint_shaper,
                 palette,
+                &header_footer_images,
             );
             let footer_items = page_presentation::resolve_header_footer_items(
-                page_presentation::footer_items_for_page(
-                    &self.document.worksheet.header_footer,
-                    page.index,
-                ),
+                page_presentation::footer_items_for_page(header_footer, page.index),
                 &field_context,
             );
             paint_header_footer_items(
@@ -11953,24 +12882,11 @@ impl MathcrabApp {
                 &footer_items,
                 false,
                 margins.left,
+                margins.right,
                 &paint_shaper,
                 palette,
+                &header_footer_images,
             );
-            if let Some(editor) = &self.header_footer_editor {
-                let band_rect = if editor.band.is_header() {
-                    geometry.header_band
-                } else {
-                    geometry.footer_band
-                };
-                let band_screen = doc_rect_to_screen(&self.model.view, band_rect, canvas_min);
-                painter.rect_filled(band_screen, 0.0, palette.selection_fill);
-                paint_dashed_rect(
-                    &painter,
-                    band_screen,
-                    Stroke::new(1.5, palette.selection_border),
-                    (4.0 * zoom).clamp(2.0, 8.0),
-                );
-            }
         }
 
         // Document regions (areas, images, input tables, solve blocks, page
@@ -14058,51 +14974,208 @@ fn paint_header_footer_items(
     view: &ViewState,
     canvas_min: Pos2,
     band: &DocRect,
-    items: &[ResolvedHeaderFooterItem],
+    items: &[ResolvedHeaderFooterParagraph],
     header: bool,
     padding_left: f32,
+    padding_right: f32,
     shaper: &EguiShaper<'_>,
     palette: Palette,
+    header_footer_images: &HashMap<u64, egui::TextureHandle>,
 ) {
     if items.is_empty() {
         return;
     }
     let zoom = view.zoom();
-    let origin = page_presentation::header_footer_text_origin(band, header, padding_left);
     let font_size = HEADER_FOOTER_FONT_SIZE_PT;
-    let font = FontId::new(
-        (font_size * zoom).max(1.0),
-        rich_text_font_family(None, false, false),
-    );
-    let mut cursor_x = origin.x;
-    for item in items {
-        match item {
-            ResolvedHeaderFooterItem::Text(text)
-            | ResolvedHeaderFooterItem::Field { value: text, .. }
-            | ResolvedHeaderFooterItem::Math { source: text, .. } => {
-                let pos = doc_point_to_screen(
-                    view,
-                    Point {
-                        x: cursor_x,
-                        y: origin.y,
-                    },
-                    canvas_min,
-                );
-                painter.text(pos, egui::Align2::LEFT_TOP, text, font.clone(), palette.ink);
-                cursor_x += shaper.measure_width(text, font_size);
+    let content_x = band.x + padding_left;
+    let wrap_width = (band.width - padding_left - padding_right).max(1.0);
+    let measurer = CanvasRichTextMeasurer { painter, zoom };
+    let mut prepared: Vec<(Option<RichTextLayout>, f32)> = Vec::with_capacity(items.len());
+    for paragraph in items {
+        if paragraph.has_image() {
+            let image_height = paragraph
+                .runs
+                .iter()
+                .filter_map(ResolvedHeaderFooterRun::image)
+                .map(|image| {
+                    let (_, height) = page_presentation::header_footer_image_size(image, band);
+                    height
+                })
+                .fold(font_size, f32::max);
+            prepared.push((None, image_height.max(font_size)));
+        } else {
+            let document = page_presentation::resolved_paragraph_to_rich_text(paragraph);
+            let layout = layout_rich_text(
+                &document,
+                wrap_width,
+                font_size,
+                &measurer,
+                &RichTextLayoutOptions {
+                    skip_caret_stops: true,
+                    ..RichTextLayoutOptions::default()
+                },
+            );
+            let height = layout.height.max(font_size);
+            prepared.push((Some(layout), height));
+        }
+    }
+    let total_height: f32 = prepared.iter().map(|(_, height)| *height).sum();
+    let mut cursor_y = if header {
+        band.y + page_presentation::HEADER_FOOTER_PADDING_PT
+    } else {
+        (band.bottom() - page_presentation::HEADER_FOOTER_PADDING_PT - total_height)
+            .max(band.y + page_presentation::HEADER_FOOTER_PADDING_PT)
+    };
+    let band_screen = doc_rect_to_screen(view, *band, canvas_min);
+    let clipped = painter.with_clip_rect(band_screen);
+    for (index, (layout, height)) in prepared.into_iter().enumerate() {
+        let paragraph = &items[index];
+        if let Some(layout) = layout {
+            let link_color = Color32::from_rgb(0x05, 0x63, 0xC1);
+            for line in &layout.lines {
+                let baseline_doc = cursor_y + line.baseline;
+                for segment in &line.segments {
+                    let RichTextSegmentKind::Text {
+                        text, style, url, ..
+                    } = &segment.kind
+                    else {
+                        continue;
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let x_doc = content_x + segment.x;
+                    let segment_screen = doc_point_to_screen(
+                        view,
+                        Point {
+                            x: x_doc,
+                            y: baseline_doc,
+                        },
+                        canvas_min,
+                    );
+                    let visual_width = segment.visual_width();
+                    let size = (segment.font_size * zoom).max(1.0);
+                    let color = style
+                        .color
+                        .as_deref()
+                        .and_then(color32_from_html)
+                        .unwrap_or(if url.is_some() {
+                            link_color
+                        } else {
+                            palette.ink
+                        });
+                    if let Some(highlight) = style.highlight.as_deref().and_then(color32_from_html)
+                        && highlight.a() > 0
+                    {
+                        let rect = doc_rect_to_screen(
+                            view,
+                            DocRect::new(
+                                x_doc,
+                                baseline_doc - segment.font_size * 0.95,
+                                visual_width,
+                                segment.font_size * 1.25,
+                            ),
+                            canvas_min,
+                        );
+                        clipped.rect_filled(rect, 0.0, highlight);
+                    }
+                    let font = RunFont {
+                        family: style.font_family.as_deref(),
+                        size_pt: segment.font_size,
+                        bold: style.bold,
+                        italic: style.italic,
+                    };
+                    for (chunk_dx, chunk) in segment.justified_chunks() {
+                        paint_rich_text(
+                            &clipped,
+                            Pos2::new(segment_screen.x + chunk_dx * zoom, segment_screen.y),
+                            chunk,
+                            size,
+                            &font,
+                            color,
+                        );
+                    }
+                    let line_color = if url.is_some() && style.color.is_none() {
+                        link_color
+                    } else {
+                        color
+                    };
+                    let width = (segment.font_size * 0.06 * zoom).max(1.0);
+                    if style.underline || url.is_some() {
+                        let y = segment_screen.y + segment.font_size * 0.13 * zoom;
+                        clipped.line_segment(
+                            [
+                                Pos2::new(segment_screen.x, y),
+                                Pos2::new(segment_screen.x + visual_width * zoom, y),
+                            ],
+                            Stroke::new(width, line_color),
+                        );
+                    }
+                    if style.strikethrough {
+                        let y = segment_screen.y - segment.font_size * 0.28 * zoom;
+                        clipped.line_segment(
+                            [
+                                Pos2::new(segment_screen.x, y),
+                                Pos2::new(segment_screen.x + visual_width * zoom, y),
+                            ],
+                            Stroke::new(width, line_color),
+                        );
+                    }
+                }
             }
-            ResolvedHeaderFooterItem::Image(_) => {
-                let rect = DocRect::new(cursor_x, origin.y, 24.0, font_size);
-                let screen = doc_rect_to_screen(view, rect, canvas_min);
-                painter.rect_stroke(
-                    screen,
-                    1.0,
-                    Stroke::new(0.8, palette.page_border),
-                    StrokeKind::Inside,
-                );
-                cursor_x += 28.0;
+        } else {
+            let font = FontId::new(
+                (font_size * zoom).max(1.0),
+                rich_text_font_family(None, false, false),
+            );
+            let mut cursor_x = content_x;
+            for run in &paragraph.runs {
+                match run {
+                    ResolvedHeaderFooterRun::Text { text, .. }
+                    | ResolvedHeaderFooterRun::Field { value: text, .. }
+                    | ResolvedHeaderFooterRun::Math { source: text, .. } => {
+                        let pos = doc_point_to_screen(
+                            view,
+                            Point {
+                                x: cursor_x,
+                                y: cursor_y,
+                            },
+                            canvas_min,
+                        );
+                        clipped.text(pos, egui::Align2::LEFT_TOP, text, font.clone(), palette.ink);
+                        cursor_x += shaper.measure_width(text, font_size);
+                    }
+                    ResolvedHeaderFooterRun::Image { image } => {
+                        if let Some(texture) = header_footer_images
+                            .get(&page_presentation::header_footer_image_key(image))
+                        {
+                            let (width, height) =
+                                page_presentation::header_footer_image_size(image, band);
+                            let rect = DocRect::new(cursor_x, cursor_y, width, height);
+                            let screen = doc_rect_to_screen(view, rect, canvas_min);
+                            clipped.image(
+                                texture.id(),
+                                screen,
+                                egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            cursor_x += width + 4.0;
+                        } else {
+                            let rect = DocRect::new(cursor_x, cursor_y, 24.0, font_size);
+                            let screen = doc_rect_to_screen(view, rect, canvas_min);
+                            clipped.rect_stroke(
+                                screen,
+                                1.0,
+                                Stroke::new(0.8, palette.page_border),
+                                StrokeKind::Inside,
+                            );
+                            cursor_x += 28.0;
+                        }
+                    }
+                }
             }
         }
+        cursor_y += height;
     }
 }
 

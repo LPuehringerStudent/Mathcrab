@@ -83,8 +83,8 @@ use crate::domain::{
 use crate::formatting::{embedded_result_layout, formatted_result_layout, layout_equals_result};
 use crate::render_bridge::{DrawOp, Point, Rect, layout_to_draw_ops, math_layout_to_draw_ops};
 use crate::rich_text_editor::{
-    EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, RichTextLayoutOptions,
-    RichTextSegmentKind, layout_rich_text, parse_html_color,
+    EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, RichTextLayout,
+    RichTextLayoutOptions, RichTextSegmentKind, layout_rich_text, parse_html_color,
 };
 use crate::session::EditorSession;
 use crate::system_fonts::{FaceMetrics, SYNTHETIC_BOLD_EM, SYNTHETIC_ITALIC_SHEAR};
@@ -1023,11 +1023,10 @@ fn draw_styled_pdf_text(
         width: font_size * SYNTHETIC_BOLD_EM,
         ..Stroke::default()
     }));
-    surface.push_transform(&PdfTransform::from_translate(
-        finite_or_zero(spec.x),
-        finite_or_zero(spec.baseline),
-    ));
+    let origin_x = finite_or_zero(spec.x);
+    let origin_y = finite_or_zero(spec.baseline);
     if face.resolved.synthetic_italic {
+        surface.push_transform(&PdfTransform::from_translate(origin_x, origin_y));
         surface.push_transform(&PdfTransform::from_row(
             1.0,
             0.0,
@@ -1036,16 +1035,20 @@ fn draw_styled_pdf_text(
             0.0,
             0.0,
         ));
-    }
-    let mut x = 0.0;
-    for chunk in fonts.text_chunks(&face, spec.text) {
-        chunk.draw(surface, PdfPoint::from_xy(x, 0.0), font_size);
-        x += chunk.width(font_size);
-    }
-    if face.resolved.synthetic_italic {
+        let mut x = 0.0;
+        for chunk in fonts.text_chunks(&face, spec.text) {
+            chunk.draw(surface, PdfPoint::from_xy(x, 0.0), font_size);
+            x += chunk.width(font_size);
+        }
         surface.pop();
+        surface.pop();
+    } else {
+        let mut x = origin_x;
+        for chunk in fonts.text_chunks(&face, spec.text) {
+            chunk.draw(surface, PdfPoint::from_xy(x, origin_y), font_size);
+            x += chunk.width(font_size);
+        }
     }
-    surface.pop();
     surface.set_stroke(None);
     Ok(())
 }
@@ -2279,8 +2282,7 @@ fn draw_page_header_footer(
     );
     // Header/footer bands are page-local (independent of the printable-content
     // margin offset used for regions): the header sits in the top margin and
-    // the footer in the bottom margin. `header_footer_text_origin` adds the
-    // left content margin itself.
+    // the footer in the bottom margin.
     let header_band = Rect::new(0.0, 0.0, page_width, margins.top);
     let footer_band = Rect::new(
         0.0,
@@ -2288,80 +2290,235 @@ fn draw_page_header_footer(
         page_width,
         margins.bottom,
     );
-    let mut draw_items = |items: &[crate::page_presentation::ResolvedHeaderFooterItem],
+    let base_font_size = crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT;
+    let padding = crate::page_presentation::HEADER_FOOTER_PADDING_PT;
+    let content_left = margins.left;
+    let wrap_width = (page_width - margins.left - margins.right).max(1.0);
+    let measurer = PdfRichTextMeasurer { fonts };
+    let mut draw_items = |items: &[crate::page_presentation::ResolvedHeaderFooterParagraph],
                           band: Rect,
                           header: bool|
      -> Result<(), ExportError> {
-        let origin =
-            crate::page_presentation::header_footer_text_origin(&band, header, margins.left);
-        let mut cursor_x = origin.x;
-        let baseline = origin.y + crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT * 0.8;
-        for item in items {
-            match item {
-                crate::page_presentation::ResolvedHeaderFooterItem::Text(text) => {
-                    draw_text_line(
-                        surface,
-                        fonts,
-                        budget,
-                        cursor_x,
-                        baseline,
-                        text,
-                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
-                        false,
-                    )?;
-                    cursor_x += fonts
-                        .sans(false, false)
-                        .metrics()
-                        .measure_width(text, crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT);
-                }
-                crate::page_presentation::ResolvedHeaderFooterItem::Field { value, .. } => {
-                    draw_text_line(
-                        surface,
-                        fonts,
-                        budget,
-                        cursor_x,
-                        baseline,
-                        value,
-                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
-                        false,
-                    )?;
-                    cursor_x += fonts
-                        .sans(false, false)
-                        .metrics()
-                        .measure_width(value, crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT);
-                }
-                crate::page_presentation::ResolvedHeaderFooterItem::Math { source, .. } => {
-                    draw_text_line(
-                        surface,
-                        fonts,
-                        budget,
-                        cursor_x,
-                        baseline,
-                        source,
-                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
-                        false,
-                    )?;
-                    cursor_x += fonts.sans(false, false).metrics().measure_width(
-                        source,
-                        crate::page_presentation::HEADER_FOOTER_FONT_SIZE_PT,
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut prepared: Vec<(Option<RichTextLayout>, f32)> = Vec::with_capacity(items.len());
+        for paragraph in items {
+            if paragraph.has_image() {
+                let image_height = paragraph
+                    .runs
+                    .iter()
+                    .filter_map(crate::page_presentation::ResolvedHeaderFooterRun::image)
+                    .map(|image| {
+                        let (_, height) =
+                            crate::page_presentation::header_footer_image_size(image, &band);
+                        height
+                    })
+                    .fold(base_font_size, f32::max);
+                prepared.push((None, image_height.max(base_font_size)));
+            } else {
+                let document = crate::page_presentation::resolved_paragraph_to_rich_text(paragraph);
+                let layout = layout_rich_text(
+                    &document,
+                    wrap_width,
+                    base_font_size,
+                    &measurer,
+                    &RichTextLayoutOptions {
+                        skip_caret_stops: true,
+                        ..RichTextLayoutOptions::default()
+                    },
+                );
+                let height = layout.height.max(base_font_size);
+                prepared.push((Some(layout), height));
+            }
+        }
+        let total_height: f32 = prepared.iter().map(|(_, height)| *height).sum();
+        let mut cursor_y = if header {
+            band.y + padding
+        } else {
+            (band.bottom() - padding - total_height).max(band.y + padding)
+        };
+        let mut clip_builder = PathBuilder::new();
+        clip_builder.move_to(band.x, band.y);
+        clip_builder.line_to(band.right(), band.y);
+        clip_builder.line_to(band.right(), band.bottom());
+        clip_builder.line_to(band.x, band.bottom());
+        clip_builder.close();
+        let clipped = if let Some(path) = clip_builder.finish() {
+            surface.push_clip_path(&path, &FillRule::NonZero);
+            true
+        } else {
+            false
+        };
+        let result = (|| -> Result<(), ExportError> {
+            for (index, (layout, height)) in prepared.into_iter().enumerate() {
+                let paragraph = &items[index];
+                if let Some(layout) = layout {
+                    for line in &layout.lines {
+                        let baseline = cursor_y + line.baseline;
+                        for segment in &line.segments {
+                            let RichTextSegmentKind::Text {
+                                text, style, url, ..
+                            } = &segment.kind
+                            else {
+                                continue;
+                            };
+                            if text.is_empty() {
+                                continue;
+                            }
+                            let x = content_left + segment.x;
+                            if let Some(highlight) = style.highlight.as_deref()
+                                && let Some([r, g, b, a]) = parse_html_color(highlight)
+                                && a > 0
+                            {
+                                budget.record_op()?;
+                                draw_colored_rect(
+                                    surface,
+                                    Rect::new(
+                                        x,
+                                        baseline - segment.font_size * 0.95,
+                                        segment.visual_width(),
+                                        segment.font_size * 1.25,
+                                    ),
+                                    rgb::Color::new(r, g, b),
+                                    f32::from(a) / 255.0,
+                                );
+                            }
+                            let link_color = rgb::Color::new(0x05, 0x63, 0xC1);
+                            let (color, mut opacity) = pdf_color_from_style(
+                                style,
+                                if url.is_some() {
+                                    link_color
+                                } else {
+                                    rgb::Color::new(0, 0, 0)
+                                },
+                            );
+                            if url.is_some() && style.color.is_none() {
+                                opacity = 1.0;
+                            }
+                            for (chunk_dx, chunk) in segment.justified_chunks() {
+                                draw_styled_pdf_text(
+                                    surface,
+                                    fonts,
+                                    StyledTextSpec {
+                                        x: x + chunk_dx,
+                                        baseline,
+                                        text: chunk,
+                                        family: style.font_family.as_deref(),
+                                        font_size: segment.font_size,
+                                        bold: style.bold,
+                                        italic: style.italic,
+                                        color,
+                                        opacity,
+                                    },
+                                    budget,
+                                )?;
+                            }
+                            let line_color = if url.is_some() && style.color.is_none() {
+                                link_color
+                            } else {
+                                color
+                            };
+                            let decoration_width = (segment.font_size * 0.06).max(0.6);
+                            if style.underline || url.is_some() {
+                                budget.record_op()?;
+                                draw_colored_line(
+                                    surface,
+                                    Point {
+                                        x,
+                                        y: baseline + segment.font_size * 0.13,
+                                    },
+                                    Point {
+                                        x: x + segment.visual_width(),
+                                        y: baseline + segment.font_size * 0.13,
+                                    },
+                                    decoration_width,
+                                    line_color,
+                                );
+                            }
+                            if style.strikethrough {
+                                budget.record_op()?;
+                                draw_colored_line(
+                                    surface,
+                                    Point {
+                                        x,
+                                        y: baseline - segment.font_size * 0.28,
+                                    },
+                                    Point {
+                                        x: x + segment.visual_width(),
+                                        y: baseline - segment.font_size * 0.28,
+                                    },
+                                    decoration_width,
+                                    line_color,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let origin = crate::page_presentation::header_footer_text_origin(
+                        &band,
+                        header,
+                        margins.left,
                     );
-                }
-                crate::page_presentation::ResolvedHeaderFooterItem::Image(image) => {
-                    let (img_w, img_h) =
-                        crate::page_presentation::header_footer_image_size(image, &band);
-                    if let Ok(bytes) = crate::document_regions::image_content_bytes(
-                        image,
-                        context.image_base_dir.as_deref(),
-                    ) {
-                        let img_y = baseline - img_h + 2.0;
-                        if draw_pdf_image(surface, &bytes, cursor_x, img_y, img_w, img_h) {
-                            cursor_x += img_w + 4.0;
+                    let mut cursor_x = origin.x;
+                    let baseline = cursor_y + base_font_size * 0.8;
+                    for run in &paragraph.runs {
+                        match run {
+                            crate::page_presentation::ResolvedHeaderFooterRun::Text {
+                                text,
+                                ..
+                            }
+                            | crate::page_presentation::ResolvedHeaderFooterRun::Field {
+                                value: text,
+                                ..
+                            }
+                            | crate::page_presentation::ResolvedHeaderFooterRun::Math {
+                                source: text,
+                                ..
+                            } => {
+                                draw_text_line(
+                                    surface,
+                                    fonts,
+                                    budget,
+                                    cursor_x,
+                                    baseline,
+                                    text,
+                                    base_font_size,
+                                    false,
+                                )?;
+                                cursor_x += fonts
+                                    .sans(false, false)
+                                    .metrics()
+                                    .measure_width(text, base_font_size);
+                            }
+                            crate::page_presentation::ResolvedHeaderFooterRun::Image { image } => {
+                                let (img_w, img_h) =
+                                    crate::page_presentation::header_footer_image_size(
+                                        image, &band,
+                                    );
+                                if let Ok(bytes) = crate::document_regions::image_content_bytes(
+                                    image,
+                                    context.image_base_dir.as_deref(),
+                                ) {
+                                    let img_y = baseline - img_h + 2.0;
+                                    if draw_pdf_image(
+                                        surface, &bytes, cursor_x, img_y, img_w, img_h,
+                                    ) {
+                                        cursor_x += img_w + 4.0;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                cursor_y += height;
             }
+            Ok(())
+        })();
+        if clipped {
+            surface.pop();
         }
-        Ok(())
+        result
     };
     draw_items(&header_items, header_band, true)?;
     draw_items(&footer_items, footer_band, false)?;

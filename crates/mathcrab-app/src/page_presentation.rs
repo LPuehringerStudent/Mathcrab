@@ -15,12 +15,15 @@
 //! Everything in this module is toolkit-free and deterministic so layout and
 //! header/footer behaviour can be tested headlessly.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use mathcrab_core::Statement;
 use mathcrab_document::{
-    GridSize, HeaderFooterField, HeaderFooterItem, HeaderFooterSet, ImageContent, Page,
-    PageViewMode,
+    GridSize, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText, HeaderFooterRun,
+    HeaderFooterRunContent, HeaderFooterSet, ImageContent, InlineNode, MAX_HEADER_FOOTER_ITEMS,
+    MAX_PAGE_NUMBER, MAX_TOTAL_PAGES_OFFSET, Page, PageViewMode, Paragraph, ParagraphStyle,
+    RichTextDocument, TextAlignment, TextRunStyle,
 };
 
 use crate::domain::PageLayout;
@@ -160,17 +163,24 @@ impl HeaderFooterContext {
     }
 }
 
-/// Header/footer content resolved to display strings and images for one page.
+/// One resolved inline run in a formatted header/footer paragraph.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ResolvedHeaderFooterItem {
-    /// Plain static text.
-    Text(String),
-    /// A dynamic field together with its formatted value.
+pub enum ResolvedHeaderFooterRun {
+    /// Styled literal text.
+    Text {
+        /// Display text.
+        text: String,
+        /// Character formatting.
+        style: TextRunStyle,
+    },
+    /// A dynamic field together with its expanded value.
     Field {
         /// Field kind.
         field: HeaderFooterField,
         /// Expanded value for the current page.
         value: String,
+        /// Character formatting.
+        style: TextRunStyle,
     },
     /// A math region rendered from its linear source.
     Math {
@@ -178,21 +188,109 @@ pub enum ResolvedHeaderFooterItem {
         statement: Statement,
         /// Linear source text used for drawing.
         source: String,
+        /// Character formatting.
+        style: TextRunStyle,
     },
-    /// An embedded or referenced image.
-    Image(ImageContent),
+    /// An embedded or referenced image (legacy image items only).
+    Image {
+        /// Image payload and display dimensions.
+        image: ImageContent,
+    },
 }
 
-impl ResolvedHeaderFooterItem {
-    /// Display text for simple text/field/math items; `None` for images.
+impl ResolvedHeaderFooterRun {
+    /// Display text for simple text/field/math runs; `None` for images.
     pub fn display_text(&self) -> Option<String> {
         match self {
-            Self::Text(text) => Some(text.clone()),
+            Self::Text { text, .. } => Some(text.clone()),
             Self::Field { value, .. } => Some(value.clone()),
             Self::Math { source, .. } => Some(source.clone()),
-            Self::Image(_) => None,
+            Self::Image { .. } => None,
         }
     }
+
+    /// Character style for text/field/math runs.
+    pub fn style(&self) -> Option<&TextRunStyle> {
+        match self {
+            Self::Text { style, .. } | Self::Field { style, .. } | Self::Math { style, .. } => {
+                Some(style)
+            }
+            Self::Image { .. } => None,
+        }
+    }
+
+    /// Image payload when this run is an image.
+    pub fn image(&self) -> Option<&ImageContent> {
+        match self {
+            Self::Image { image } => Some(image),
+            Self::Text { .. } | Self::Field { .. } | Self::Math { .. } => None,
+        }
+    }
+}
+
+/// One resolved aligned paragraph in a header or footer band.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedHeaderFooterParagraph {
+    /// Horizontal alignment inside the band (legacy runs stay left-aligned).
+    pub alignment: TextAlignment,
+    /// Ordered runs in the paragraph.
+    pub runs: Vec<ResolvedHeaderFooterRun>,
+}
+
+impl ResolvedHeaderFooterParagraph {
+    /// True when this paragraph contains an image run that needs image layout.
+    pub fn has_image(&self) -> bool {
+        self.runs
+            .iter()
+            .any(|run| matches!(run, ResolvedHeaderFooterRun::Image { .. }))
+    }
+
+    /// Display text for simple text/field/math runs joined without separators.
+    pub fn display_text(&self) -> Option<String> {
+        let parts: Vec<String> = self
+            .runs
+            .iter()
+            .filter_map(ResolvedHeaderFooterRun::display_text)
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(""))
+    }
+}
+
+/// Convert one resolved paragraph into a pure rich-text document for layout.
+///
+/// Image runs are skipped; callers lay out paragraphs containing images with
+/// their own image path. Text, field and math runs become styled inline runs so
+/// the shared proportional rich-text engine handles fonts, wrapping and
+/// alignment.
+pub fn resolved_paragraph_to_rich_text(
+    paragraph: &ResolvedHeaderFooterParagraph,
+) -> RichTextDocument {
+    let inlines = paragraph
+        .runs
+        .iter()
+        .filter_map(|run| match run {
+            ResolvedHeaderFooterRun::Text { text, style }
+            | ResolvedHeaderFooterRun::Field {
+                value: text, style, ..
+            }
+            | ResolvedHeaderFooterRun::Math {
+                source: text,
+                style,
+                ..
+            } => Some(InlineNode::Run {
+                text: text.clone(),
+                style: style.clone(),
+            }),
+            ResolvedHeaderFooterRun::Image { .. } => None,
+        })
+        .collect();
+    RichTextDocument::new(vec![Paragraph::new(
+        ParagraphStyle {
+            alignment: paragraph.alignment,
+            ..ParagraphStyle::default()
+        },
+        inlines,
+    )])
 }
 
 /// Header items active for `page_index` (first-page header when configured).
@@ -213,33 +311,106 @@ pub fn footer_items_for_page(set: &HeaderFooterSet, page_index: usize) -> &[Head
     }
 }
 
-/// Resolve text, fields, math and images for one page into display items.
+fn resolve_legacy_item(
+    item: &HeaderFooterItem,
+    context: &HeaderFooterContext,
+) -> Option<ResolvedHeaderFooterRun> {
+    let style = TextRunStyle::default();
+    match item {
+        HeaderFooterItem::Text(text) => Some(ResolvedHeaderFooterRun::Text {
+            text: text.clone(),
+            style,
+        }),
+        HeaderFooterItem::Field(field) => Some(ResolvedHeaderFooterRun::Field {
+            field: *field,
+            value: context.field_value(*field),
+            style,
+        }),
+        HeaderFooterItem::Math(statement) => Some(ResolvedHeaderFooterRun::Math {
+            statement: statement.clone(),
+            source: mathcrab_render::to_text(statement),
+            style,
+        }),
+        HeaderFooterItem::Image(image) => Some(ResolvedHeaderFooterRun::Image {
+            image: image.clone(),
+        }),
+        HeaderFooterItem::RichText(_) => None,
+    }
+}
+
+/// Resolve items for one page into aligned paragraphs with styled runs.
+///
+/// Consecutive legacy items keep their historical single-line, left-aligned
+/// flow; each [`HeaderFooterItem::RichText`] becomes its own aligned paragraph.
 pub fn resolve_header_footer_items(
     items: &[HeaderFooterItem],
     context: &HeaderFooterContext,
-) -> Vec<ResolvedHeaderFooterItem> {
-    items
-        .iter()
-        .map(|item| match item {
-            HeaderFooterItem::Text(text) => ResolvedHeaderFooterItem::Text(text.clone()),
-            HeaderFooterItem::Field(field) => ResolvedHeaderFooterItem::Field {
-                field: *field,
-                value: context.field_value(*field),
-            },
-            HeaderFooterItem::Math(statement) => ResolvedHeaderFooterItem::Math {
-                statement: statement.clone(),
-                source: mathcrab_render::to_text(statement),
-            },
-            HeaderFooterItem::Image(image) => ResolvedHeaderFooterItem::Image(image.clone()),
-        })
-        .collect()
+) -> Vec<ResolvedHeaderFooterParagraph> {
+    let mut paragraphs = Vec::new();
+    let mut legacy_runs: Vec<ResolvedHeaderFooterRun> = Vec::new();
+    for item in items {
+        match item {
+            HeaderFooterItem::RichText(rich) => {
+                if !legacy_runs.is_empty() {
+                    paragraphs.push(ResolvedHeaderFooterParagraph {
+                        alignment: TextAlignment::Left,
+                        runs: std::mem::take(&mut legacy_runs),
+                    });
+                }
+                let runs = rich
+                    .runs
+                    .iter()
+                    .map(|run| {
+                        let style = run.style.clone();
+                        match &run.content {
+                            HeaderFooterRunContent::Text(text) => ResolvedHeaderFooterRun::Text {
+                                text: text.clone(),
+                                style,
+                            },
+                            HeaderFooterRunContent::Field(field) => {
+                                ResolvedHeaderFooterRun::Field {
+                                    field: *field,
+                                    value: context.field_value(*field),
+                                    style,
+                                }
+                            }
+                            HeaderFooterRunContent::Math(statement) => {
+                                ResolvedHeaderFooterRun::Math {
+                                    statement: statement.clone(),
+                                    source: mathcrab_render::to_text(statement),
+                                    style,
+                                }
+                            }
+                        }
+                    })
+                    .collect();
+                paragraphs.push(ResolvedHeaderFooterParagraph {
+                    alignment: rich.alignment,
+                    runs,
+                });
+            }
+            legacy => {
+                if let Some(run) = resolve_legacy_item(legacy, context) {
+                    legacy_runs.push(run);
+                }
+            }
+        }
+    }
+    if !legacy_runs.is_empty() {
+        paragraphs.push(ResolvedHeaderFooterParagraph {
+            alignment: TextAlignment::Left,
+            runs: legacy_runs,
+        });
+    }
+    paragraphs
 }
 
 /// Resolve items into a single display line joined with spaces.
-pub fn resolved_items_text(items: &[ResolvedHeaderFooterItem]) -> String {
+pub fn resolved_items_text(items: &[ResolvedHeaderFooterParagraph]) -> String {
     items
         .iter()
-        .filter_map(ResolvedHeaderFooterItem::display_text)
+        .flat_map(|paragraph| paragraph.runs.iter())
+        .filter_map(ResolvedHeaderFooterRun::display_text)
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -251,39 +422,173 @@ pub struct HeaderFooterEditor {
     pub band: HeaderFooterBand,
     /// Whether the first-page variant of the band is being edited.
     pub first_page: bool,
-    /// Editable draft items.
-    pub draft: Vec<HeaderFooterItem>,
+    /// Working copy of every header/footer slot and pagination setting.
+    pub working: HeaderFooterSet,
+    /// Stable widget ids parallel to the active slot's items.
+    pub item_ids: Vec<u64>,
+    next_item_id: u64,
+    /// Selected item index for list actions, when any.
+    pub selected: Option<usize>,
+    /// In-progress math source text keyed by stable widget key while invalid.
+    pub math_drafts: BTreeMap<String, String>,
+    /// Parse diagnostics for math source drafts.
+    pub math_errors: BTreeMap<String, String>,
 }
 
 impl HeaderFooterEditor {
     /// Start editing the selected band of `set`.
     pub fn begin(set: &HeaderFooterSet, band: HeaderFooterBand, first_page: bool) -> Self {
-        let source = match (band, first_page) {
-            (HeaderFooterBand::Header, false) => &set.header,
-            (HeaderFooterBand::Footer, false) => &set.footer,
-            (HeaderFooterBand::Header, true) => &set.first_page_header,
-            (HeaderFooterBand::Footer, true) => &set.first_page_footer,
-        };
-        Self {
+        let mut editor = Self {
             band,
             first_page,
-            draft: source.clone(),
+            working: set.clone(),
+            item_ids: Vec::new(),
+            next_item_id: 1,
+            selected: None,
+            math_drafts: BTreeMap::new(),
+            math_errors: BTreeMap::new(),
+        };
+        editor.refresh_slot_ids();
+        editor
+    }
+
+    fn refresh_slot_ids(&mut self) {
+        let len = self.active_items().len();
+        self.item_ids = (1..=len as u64).collect();
+        self.next_item_id = len as u64 + 1;
+        self.selected = None;
+        self.math_drafts.clear();
+        self.math_errors.clear();
+    }
+
+    fn active_items(&self) -> &Vec<HeaderFooterItem> {
+        match (self.band, self.first_page) {
+            (HeaderFooterBand::Header, false) => &self.working.header,
+            (HeaderFooterBand::Footer, false) => &self.working.footer,
+            (HeaderFooterBand::Header, true) => &self.working.first_page_header,
+            (HeaderFooterBand::Footer, true) => &self.working.first_page_footer,
         }
     }
 
+    fn active_items_mut(&mut self) -> &mut Vec<HeaderFooterItem> {
+        match (self.band, self.first_page) {
+            (HeaderFooterBand::Header, false) => &mut self.working.header,
+            (HeaderFooterBand::Footer, false) => &mut self.working.footer,
+            (HeaderFooterBand::Header, true) => &mut self.working.first_page_header,
+            (HeaderFooterBand::Footer, true) => &mut self.working.first_page_footer,
+        }
+    }
+
+    /// Draft items currently being edited.
+    pub fn items(&self) -> &[HeaderFooterItem] {
+        self.active_items()
+    }
+
+    /// Mutable view of the active slot's items without changing item count.
+    pub fn items_mut(&mut self) -> &mut [HeaderFooterItem] {
+        self.active_items_mut()
+    }
+
+    /// Stable widget ids parallel to [`Self::items`].
+    pub fn ids(&self) -> &[u64] {
+        &self.item_ids
+    }
+
+    /// Switch the edited slot without discarding working edits.
+    pub fn switch_slot(&mut self, band: HeaderFooterBand, first_page: bool) -> bool {
+        if self.band == band && self.first_page == first_page {
+            return false;
+        }
+        self.band = band;
+        self.first_page = first_page;
+        self.refresh_slot_ids();
+        true
+    }
+
+    /// Set the "different first page" option, switching back to the regular
+    /// slot when the first-page variant is disabled while editing it.
+    pub fn set_different_first_page(&mut self, different: bool) -> bool {
+        if self.working.different_first_page == different {
+            return false;
+        }
+        self.working.different_first_page = different;
+        if !different && self.first_page {
+            self.switch_slot(self.band, false);
+        }
+        true
+    }
+
+    /// Set the starting page number, clamped to the persisted range.
+    pub fn set_starting_page_number(&mut self, value: u32) -> bool {
+        let value = value.min(MAX_PAGE_NUMBER);
+        if self.working.starting_page_number == value {
+            return false;
+        }
+        self.working.starting_page_number = value;
+        true
+    }
+
+    /// Set the signed total-pages offset, clamped to the persisted range.
+    pub fn set_total_pages_offset(&mut self, value: i32) -> bool {
+        let value = value.clamp(-MAX_TOTAL_PAGES_OFFSET, MAX_TOTAL_PAGES_OFFSET);
+        if self.working.total_pages_offset == value {
+            return false;
+        }
+        self.working.total_pages_offset = value;
+        true
+    }
+
+    fn push_item(&mut self, item: HeaderFooterItem) -> bool {
+        if self.active_items().len() >= MAX_HEADER_FOOTER_ITEMS {
+            return false;
+        }
+        let id = self.next_item_id.max(1);
+        self.next_item_id = id.saturating_add(1);
+        let len = {
+            let items = self.active_items_mut();
+            items.push(item);
+            items.len()
+        };
+        self.item_ids.push(id);
+        self.selected = len.checked_sub(1);
+        true
+    }
+
     /// Append a dynamic field item.
-    pub fn insert_field(&mut self, field: HeaderFooterField) {
-        self.draft.push(HeaderFooterItem::Field(field));
+    pub fn insert_field(&mut self, field: HeaderFooterField) -> bool {
+        self.push_item(HeaderFooterItem::Field(field))
     }
 
     /// Append a plain text item.
-    pub fn insert_text(&mut self, text: impl Into<String>) {
-        self.draft.push(HeaderFooterItem::Text(text.into()));
+    pub fn insert_text(&mut self, text: impl Into<String>) -> bool {
+        self.push_item(HeaderFooterItem::Text(text.into()))
     }
 
-    /// Replace the text of an existing plain-text item.
+    /// Append a math item.
+    pub fn insert_math(&mut self, statement: Statement) -> bool {
+        self.push_item(HeaderFooterItem::Math(statement))
+    }
+
+    /// Append an image item.
+    pub fn insert_image(&mut self, image: ImageContent) -> bool {
+        self.push_item(HeaderFooterItem::Image(image))
+    }
+
+    /// Append a formatted rich-text paragraph.
+    pub fn insert_rich_text(
+        &mut self,
+        alignment: TextAlignment,
+        runs: Vec<HeaderFooterRun>,
+    ) -> bool {
+        self.push_item(HeaderFooterItem::RichText(HeaderFooterRichText {
+            alignment,
+            runs,
+        }))
+    }
+
+    /// Replace the text of an existing plain-text (or single text-run rich) item.
     pub fn set_text(&mut self, index: usize, text: impl Into<String>) -> bool {
-        let Some(item) = self.draft.get_mut(index) else {
+        let Some(item) = self.active_items_mut().get_mut(index) else {
             return false;
         };
         match item {
@@ -291,34 +596,208 @@ impl HeaderFooterEditor {
                 *existing = text.into();
                 true
             }
+            HeaderFooterItem::RichText(rich) if rich.runs.len() == 1 => {
+                if let HeaderFooterRunContent::Text(existing) = &mut rich.runs[0].content {
+                    *existing = text.into();
+                    return true;
+                }
+                false
+            }
             _ => false,
+        }
+    }
+
+    /// Replace the field of a single-field item.
+    pub fn set_field(&mut self, index: usize, field: HeaderFooterField) -> bool {
+        let Some(item) = self.active_items_mut().get_mut(index) else {
+            return false;
+        };
+        match item {
+            HeaderFooterItem::Field(existing) => {
+                *existing = field;
+                true
+            }
+            HeaderFooterItem::RichText(rich) if rich.runs.len() == 1 => {
+                if let HeaderFooterRunContent::Field(existing) = &mut rich.runs[0].content {
+                    *existing = field;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Convert a legacy text, field or math item to a formatted paragraph.
+    ///
+    /// Image items stay legacy images; returns `false` for them and when
+    /// `index` is out of range.
+    pub fn ensure_rich(&mut self, index: usize) -> bool {
+        let Some(item) = self.active_items().get(index).cloned() else {
+            return false;
+        };
+        if matches!(item, HeaderFooterItem::RichText(_)) {
+            return true;
+        }
+        let style = TextRunStyle::default();
+        let content = match item {
+            HeaderFooterItem::Text(text) => HeaderFooterRunContent::Text(text),
+            HeaderFooterItem::Field(field) => HeaderFooterRunContent::Field(field),
+            HeaderFooterItem::Math(statement) => HeaderFooterRunContent::Math(statement),
+            HeaderFooterItem::Image(_) | HeaderFooterItem::RichText(_) => return false,
+        };
+        self.active_items_mut()[index] = HeaderFooterItem::RichText(HeaderFooterRichText {
+            alignment: TextAlignment::Left,
+            runs: vec![HeaderFooterRun { content, style }],
+        });
+        true
+    }
+
+    /// Set alignment on a text/field/math item, converting legacy items first.
+    pub fn set_item_alignment(&mut self, index: usize, alignment: TextAlignment) -> bool {
+        if !self.ensure_rich(index) {
+            return false;
+        }
+        let Some(HeaderFooterItem::RichText(rich)) = self.active_items_mut().get_mut(index) else {
+            return false;
+        };
+        if rich.alignment == alignment {
+            return false;
+        }
+        rich.alignment = alignment;
+        true
+    }
+
+    /// Apply a character-style update to every run of a formatted item.
+    pub fn update_item_style(
+        &mut self,
+        index: usize,
+        mut update: impl FnMut(&mut TextRunStyle),
+    ) -> bool {
+        if !self.ensure_rich(index) {
+            return false;
+        }
+        let Some(HeaderFooterItem::RichText(rich)) = self.active_items_mut().get_mut(index) else {
+            return false;
+        };
+        for run in &mut rich.runs {
+            update(&mut run.style);
+        }
+        true
+    }
+
+    /// Append an inline field run to a formatted paragraph.
+    pub fn insert_inline_field(&mut self, index: usize, field: HeaderFooterField) -> bool {
+        if !self.ensure_rich(index) {
+            return false;
+        }
+        let Some(HeaderFooterItem::RichText(rich)) = self.active_items_mut().get_mut(index) else {
+            return false;
+        };
+        if rich.runs.len() >= MAX_HEADER_FOOTER_ITEMS {
+            return false;
+        }
+        rich.runs.push(HeaderFooterRun {
+            content: HeaderFooterRunContent::Field(field),
+            style: TextRunStyle::default(),
+        });
+        true
+    }
+
+    /// Append an inline math run to a formatted paragraph.
+    pub fn insert_inline_math(&mut self, index: usize, statement: Statement) -> bool {
+        if !self.ensure_rich(index) {
+            return false;
+        }
+        let Some(HeaderFooterItem::RichText(rich)) = self.active_items_mut().get_mut(index) else {
+            return false;
+        };
+        if rich.runs.len() >= MAX_HEADER_FOOTER_ITEMS {
+            return false;
+        }
+        rich.runs.push(HeaderFooterRun {
+            content: HeaderFooterRunContent::Math(statement),
+            style: TextRunStyle::default(),
+        });
+        true
+    }
+
+    /// Parse and replace a legacy math item's statement.
+    pub fn set_math_source(&mut self, index: usize, source: &str) -> Result<(), String> {
+        let statement = mathcrab_parser::parse_statement(source).map_err(|err| err.to_string())?;
+        let Some(item) = self.active_items_mut().get_mut(index) else {
+            return Err("header/footer item index is out of range".to_string());
+        };
+        match item {
+            HeaderFooterItem::Math(existing) => {
+                *existing = statement;
+                Ok(())
+            }
+            HeaderFooterItem::RichText(rich) => {
+                let run = rich
+                    .runs
+                    .iter_mut()
+                    .find_map(|run| match &mut run.content {
+                        HeaderFooterRunContent::Math(existing) => Some(existing),
+                        _ => None,
+                    })
+                    .ok_or_else(|| "header/footer item has no math run".to_string())?;
+                *run = statement;
+                Ok(())
+            }
+            _ => Err("header/footer item is not math".to_string()),
         }
     }
 
     /// Remove the item at `index`, returning `true` when one was removed.
     pub fn remove_item(&mut self, index: usize) -> bool {
-        if index < self.draft.len() {
-            self.draft.remove(index);
-            true
-        } else {
-            false
+        let len = self.active_items().len();
+        if index >= len {
+            return false;
         }
-    }
-
-    /// Write the draft back into `set` at the active slot.
-    pub fn apply_to_set(&self, set: &mut HeaderFooterSet) {
-        let target = match (self.band, self.first_page) {
-            (HeaderFooterBand::Header, false) => &mut set.header,
-            (HeaderFooterBand::Footer, false) => &mut set.footer,
-            (HeaderFooterBand::Header, true) => &mut set.first_page_header,
-            (HeaderFooterBand::Footer, true) => &mut set.first_page_footer,
+        self.active_items_mut().remove(index);
+        if index < self.item_ids.len() {
+            self.item_ids.remove(index);
+        }
+        self.selected = match self.selected {
+            Some(selected) if selected == index => None,
+            Some(selected) if selected > index => Some(selected - 1),
+            other => other,
         };
-        *target = self.draft.clone();
+        true
     }
 
-    /// Draft items currently being edited.
-    pub fn items(&self) -> &[HeaderFooterItem] {
-        &self.draft
+    /// Move an item to an absolute index in `0..len`.
+    pub fn move_item(&mut self, from: usize, to: usize) -> bool {
+        let len = self.active_items().len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let items = self.active_items_mut();
+        let item = items.remove(from);
+        items.insert(to, item);
+        if from < self.item_ids.len() && to < self.item_ids.len() {
+            let id = self.item_ids.remove(from);
+            self.item_ids.insert(to, id);
+        }
+        self.selected = Some(to);
+        true
+    }
+
+    /// Move the item one position toward the start of the list.
+    pub fn move_item_up(&mut self, index: usize) -> bool {
+        index > 0 && self.move_item(index, index - 1)
+    }
+
+    /// Move the item one position toward the end of the list.
+    pub fn move_item_down(&mut self, index: usize) -> bool {
+        let len = self.active_items().len();
+        index + 1 < len && self.move_item(index, index + 1)
+    }
+
+    /// Write the working draft back into `set`.
+    pub fn apply_to_set(&self, set: &mut HeaderFooterSet) {
+        *set = self.working.clone();
     }
 }
 
@@ -591,6 +1070,36 @@ pub fn header_footer_image_natural_size(image: &ImageContent) -> (f32, f32) {
     (image.display_width.max(1.0), image.display_height.max(1.0))
 }
 
+/// Stable content key for header/footer image textures and caches.
+///
+/// Includes the image source, display dimensions and aspect-ratio flag so the
+/// canvas texture matches the exact persisted image item without colliding with
+/// region image texture ids.
+pub fn header_footer_image_key(image: &ImageContent) -> u64 {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(1_099_511_628_211);
+        }
+    }
+    let mut hash = 1_469_598_103_934_665_603_u64;
+    match &image.source {
+        mathcrab_document::ImageSource::Embedded { format, base64 } => {
+            mix(&mut hash, b"embedded");
+            mix(&mut hash, format.as_str().as_bytes());
+            mix(&mut hash, base64.as_bytes());
+        }
+        mathcrab_document::ImageSource::Path(path) => {
+            mix(&mut hash, b"path");
+            mix(&mut hash, path.as_bytes());
+        }
+    }
+    mix(&mut hash, &image.display_width.to_bits().to_le_bytes());
+    mix(&mut hash, &image.display_height.to_bits().to_le_bytes());
+    mix(&mut hash, &[u8::from(image.preserve_aspect_ratio)]);
+    hash
+}
+
 /// Page-local y coordinate where a new area's children begin (below its band).
 pub fn default_header_text_for_band(band: HeaderFooterBand) -> &'static str {
     match band {
@@ -819,6 +1328,134 @@ mod tests {
         assert_eq!(
             file_name_display(Some(Path::new(r"C:\")), "fallback"),
             "fallback"
+        );
+    }
+
+    #[test]
+    fn header_footer_editor_ids_stay_stable_across_remove_add_and_switch() {
+        use mathcrab_document::{HeaderFooterField, HeaderFooterItem};
+
+        let mut set = HeaderFooterSet {
+            header: vec![
+                HeaderFooterItem::Text("one".into()),
+                HeaderFooterItem::Text("two".into()),
+                HeaderFooterItem::Text("three".into()),
+            ],
+            footer: vec![HeaderFooterItem::Field(HeaderFooterField::PageNumber)],
+            ..HeaderFooterSet::default()
+        };
+        let mut editor = HeaderFooterEditor::begin(&set, HeaderFooterBand::Header, false);
+        assert_eq!(editor.ids(), &[1, 2, 3]);
+        assert!(editor.remove_item(1));
+        assert_eq!(editor.ids(), &[1, 3]);
+        assert_eq!(editor.items()[1], HeaderFooterItem::Text("three".into()));
+        assert!(editor.insert_text("four"));
+        assert_eq!(editor.ids(), &[1, 3, 4]);
+        assert!(editor.move_item_up(1));
+        assert_eq!(editor.ids(), &[3, 1, 4]);
+        assert_eq!(editor.items()[0], HeaderFooterItem::Text("three".into()));
+        assert!(editor.move_item_down(0));
+        assert_eq!(editor.ids(), &[1, 3, 4]);
+
+        assert!(editor.switch_slot(HeaderFooterBand::Footer, false));
+        assert_eq!(editor.ids(), &[1]);
+        assert_eq!(
+            editor.items(),
+            &[HeaderFooterItem::Field(HeaderFooterField::PageNumber)]
+        );
+        assert!(editor.switch_slot(HeaderFooterBand::Header, true));
+        assert!(editor.items().is_empty());
+        assert!(editor.set_different_first_page(true));
+        assert!(editor.working.different_first_page);
+        assert!(editor.set_starting_page_number(7));
+        assert!(editor.set_total_pages_offset(-2));
+        assert!(editor.set_starting_page_number(u32::MAX));
+        assert_eq!(editor.working.starting_page_number, MAX_PAGE_NUMBER);
+        assert!(!editor.set_starting_page_number(MAX_PAGE_NUMBER));
+        editor.apply_to_set(&mut set);
+        assert_eq!(set.starting_page_number, MAX_PAGE_NUMBER);
+        assert_eq!(set.total_pages_offset, -2);
+        assert!(set.different_first_page);
+        assert_eq!(set.header.len(), 3);
+    }
+
+    #[test]
+    fn header_footer_editor_formats_fields_math_and_images() {
+        use mathcrab_core::Expr;
+        use mathcrab_document::{HeaderFooterField, HeaderFooterItem};
+
+        let mut set = HeaderFooterSet {
+            header: vec![HeaderFooterItem::Text("Page ".into())],
+            ..HeaderFooterSet::default()
+        };
+        let mut editor = HeaderFooterEditor::begin(&set, HeaderFooterBand::Header, false);
+        assert!(editor.insert_inline_field(0, HeaderFooterField::PageNumber));
+        assert!(editor.update_item_style(0, |style| {
+            style.bold = true;
+            style.italic = true;
+            style.underline = true;
+            style.font_size = Some(14.0);
+            style.font_family = Some("Tahoma".into());
+            style.color = Some("#c00000".into());
+        }));
+        assert!(editor.set_item_alignment(0, TextAlignment::Center));
+        assert!(editor.insert_field(HeaderFooterField::TotalPages));
+        assert!(editor.insert_math(Statement::Evaluate(Expr::Number(2.0))));
+        assert!(editor.set_math_source(2, "x + 1").is_ok());
+        let image = ImageContent {
+            source: mathcrab_document::ImageSource::Path("logo.png".into()),
+            display_width: 30.0,
+            display_height: 12.0,
+            preserve_aspect_ratio: true,
+        };
+        assert!(editor.insert_image(image.clone()));
+        assert!(editor.item_ids.len() == 4);
+        editor.apply_to_set(&mut set);
+
+        let context =
+            HeaderFooterContext::new(&set, 1, 3, "beam.mcrab", ".../beam.mcrab", "2026-12-23");
+        let paragraphs = resolve_header_footer_items(&set.header, &context);
+        assert_eq!(paragraphs.len(), 2);
+        assert_eq!(paragraphs[0].alignment, TextAlignment::Center);
+        assert_eq!(paragraphs[0].runs.len(), 2);
+        let ResolvedHeaderFooterRun::Text { text, style } = &paragraphs[0].runs[0] else {
+            panic!("styled text expected");
+        };
+        assert_eq!(text, "Page ");
+        assert!(style.bold && style.italic && style.underline);
+        assert_eq!(style.font_size, Some(14.0));
+        assert_eq!(style.color.as_deref(), Some("#c00000"));
+        let ResolvedHeaderFooterRun::Field {
+            field,
+            value,
+            style,
+        } = &paragraphs[0].runs[1]
+        else {
+            panic!("inline field expected");
+        };
+        assert_eq!(*field, HeaderFooterField::PageNumber);
+        assert_eq!(value, "2");
+        assert!(style.bold);
+        let math = resolved_items_text(&paragraphs);
+        assert!(math.contains("Page"), "{math}");
+        assert!(math.contains('2'), "{math}");
+        assert!(math.contains("x + 1"), "{math}");
+        assert_eq!(paragraphs[1].runs.len(), 3);
+        assert_eq!(
+            paragraphs[1].runs[2],
+            ResolvedHeaderFooterRun::Image { image }
+        );
+        let rich = resolved_paragraph_to_rich_text(&paragraphs[0]);
+        assert_eq!(rich.paragraphs.len(), 1);
+        assert_eq!(rich.paragraphs[0].style.alignment, TextAlignment::Center);
+        assert_eq!(rich.paragraphs[0].inlines.len(), 2);
+        assert_eq!(
+            paragraphs[0].runs[0]
+                .style()
+                .unwrap()
+                .font_family
+                .as_deref(),
+            Some("Tahoma")
         );
     }
 }

@@ -155,11 +155,12 @@ use crate::settings::{
 };
 use crate::{
     Area, ComboRow, ControlKind, ControlRegion, GridSize, HeaderFooterField, HeaderFooterItem,
-    HeaderFooterSet, ImageContent, ImageFormat, ImageSource, IncludeWorksheet,
-    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins,
-    PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position, RadioOption, Region,
-    RegionKind, Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole,
-    TableColumn, TableData, UnitSystem, Worksheet,
+    HeaderFooterRichText, HeaderFooterRun, HeaderFooterRunContent, HeaderFooterSet, ImageContent,
+    ImageFormat, ImageSource, IncludeWorksheet, MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS,
+    MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins, PagePresentation, PageViewMode,
+    PlotAxisExpressions, PlotRegion, Position, RadioOption, Region, RegionKind, Settings, Size,
+    SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
+    UnitSystem, Worksheet,
 };
 
 /// Literal value of the top-level `format` field.
@@ -1510,6 +1511,41 @@ fn validate_header_footer_item(
             validate_image_content(image, path)?;
         }
         HeaderFooterItem::Field(_) => {}
+        HeaderFooterItem::RichText(rich) => {
+            validate_header_footer_rich_text(rich, path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_header_footer_rich_text(
+    rich: &HeaderFooterRichText,
+    path: &JsonPath<'_>,
+) -> Result<(), McrabError> {
+    let runs_path = child_path(path, "runs");
+    if rich.runs.len() > MAX_HEADER_FOOTER_ITEMS {
+        return Err(validation(
+            runs_path,
+            format!(
+                "run count {} exceeds maximum {MAX_HEADER_FOOTER_ITEMS}",
+                rich.runs.len()
+            ),
+        ));
+    }
+    for (index, run) in rich.runs.iter().enumerate() {
+        let run_path = index_path(&runs_path, index);
+        validate_text_run_style(&run.style, &child_path(&run_path, "style"))?;
+        if let HeaderFooterRunContent::Text(text) = &run.content
+            && text.len() > MAX_HEADER_FOOTER_TEXT_BYTES
+        {
+            return Err(validation(
+                child_path(&run_path, "text"),
+                format!(
+                    "header/footer text is {} bytes, exceeding maximum {MAX_HEADER_FOOTER_TEXT_BYTES} bytes",
+                    text.len()
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -2068,11 +2104,109 @@ fn parse_header_footer_item(
             })?;
             Ok(HeaderFooterItem::Field(field))
         }
+        "rich_text" => {
+            check_unknown_fields(object, &["kind", "alignment", "runs"], path)?;
+            let alignment = match object.get("alignment") {
+                None => TextAlignment::Left,
+                Some(JsonValue::String(token)) => TextAlignment::parse(token).ok_or_else(|| {
+                    validation(
+                        child_path(path, "alignment"),
+                        format!("unknown header/footer alignment {token:?}"),
+                    )
+                })?,
+                Some(_) => {
+                    return Err(validation(
+                        child_path(path, "alignment"),
+                        "expected a string",
+                    ));
+                }
+            };
+            let runs_path = child_path(path, "runs");
+            let runs_value = require_field(object, "runs", path)?;
+            let runs = runs_value
+                .as_array()
+                .ok_or_else(|| validation(runs_path, "expected an array of header/footer runs"))?;
+            if runs.len() > MAX_HEADER_FOOTER_ITEMS {
+                return Err(validation(
+                    runs_path,
+                    format!(
+                        "run count {} exceeds maximum {MAX_HEADER_FOOTER_ITEMS}",
+                        runs.len()
+                    ),
+                ));
+            }
+            let mut parsed = Vec::with_capacity(runs.len());
+            for (index, run) in runs.iter().enumerate() {
+                parsed.push(parse_header_footer_run(
+                    run,
+                    &index_path(&runs_path, index),
+                )?);
+            }
+            Ok(HeaderFooterItem::RichText(HeaderFooterRichText {
+                alignment,
+                runs: parsed,
+            }))
+        }
         other => Err(unsupported_feature(
             kind_path,
             format!("unknown or reserved header/footer item kind {other:?}"),
         )),
     }
+}
+
+fn parse_header_footer_run(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<HeaderFooterRun, McrabError> {
+    let object = expect_object(value, path)?;
+    let kind_path = child_path(path, "kind");
+    let kind = require_field(object, "kind", path)?
+        .as_str()
+        .ok_or_else(|| validation(kind_path, "expected a string"))?;
+    let style = match object.get("style") {
+        None => TextRunStyle::default(),
+        Some(value) => parse_text_run_style(value, &child_path(path, "style"))?,
+    };
+    let content = match kind {
+        "text" => {
+            check_unknown_fields(object, &["kind", "text", "style"], path)?;
+            let text = require_string(object, "text", path)?;
+            if text.len() > MAX_HEADER_FOOTER_TEXT_BYTES {
+                return Err(validation(
+                    child_path(path, "text"),
+                    format!(
+                        "header/footer text is {} bytes, exceeding maximum {MAX_HEADER_FOOTER_TEXT_BYTES} bytes",
+                        text.len()
+                    ),
+                ));
+            }
+            HeaderFooterRunContent::Text(text.to_string())
+        }
+        "field" => {
+            check_unknown_fields(object, &["kind", "field", "style"], path)?;
+            let field_path = child_path(path, "field");
+            let token = require_string(object, "field", path)?;
+            let field = HeaderFooterField::parse(token).ok_or_else(|| {
+                validation(field_path, format!("unknown header/footer field {token:?}"))
+            })?;
+            HeaderFooterRunContent::Field(field)
+        }
+        "math" => {
+            check_unknown_fields(object, &["kind", "statement", "style"], path)?;
+            let statement = parse_statement(
+                require_field(object, "statement", path)?,
+                &child_path(path, "statement"),
+            )?;
+            HeaderFooterRunContent::Math(statement)
+        }
+        other => {
+            return Err(unsupported_feature(
+                kind_path,
+                format!("unknown or reserved header/footer run kind {other:?}"),
+            ));
+        }
+    };
+    Ok(HeaderFooterRun { content, style })
 }
 
 fn parse_image_source(value: &JsonValue, path: &JsonPath<'_>) -> Result<ImageSource, McrabError> {
@@ -6623,7 +6757,92 @@ impl CanonicalWriter {
                 self.push_json_string(field.as_str(), &child_path(path, "field"))?;
                 self.out.push('\n');
             }
+            HeaderFooterItem::RichText(rich) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"rich_text\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"alignment\": ");
+                self.push_json_string(rich.alignment.as_str(), &child_path(path, "alignment"))?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"runs\": ");
+                let runs_path = child_path(path, "runs");
+                if rich.runs.is_empty() {
+                    self.out.push_str("[]\n");
+                } else {
+                    self.out.push_str("[\n");
+                    for (index, run) in rich.runs.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(",\n");
+                        }
+                        self.write_header_footer_run(
+                            run,
+                            field_indent + 1,
+                            json_depth + 1,
+                            &index_path(&runs_path, index),
+                        )?;
+                    }
+                    self.out.push('\n');
+                    self.push_indent(field_indent);
+                    self.out.push_str("]\n");
+                }
+            }
         }
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_header_footer_run(
+        &mut self,
+        run: &HeaderFooterRun,
+        indent: usize,
+        json_depth: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        check_json_depth(json_depth, path)?;
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        match &run.content {
+            HeaderFooterRunContent::Text(text) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"text\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"text\": ");
+                self.push_json_string(text, &child_path(path, "text"))?;
+                self.out.push_str(",\n");
+            }
+            HeaderFooterRunContent::Field(field) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"field\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"field\": ");
+                self.push_json_string(field.as_str(), &child_path(path, "field"))?;
+                self.out.push_str(",\n");
+            }
+            HeaderFooterRunContent::Math(statement) => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"math\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"statement\": ");
+                self.write_statement(
+                    statement,
+                    field_indent,
+                    json_depth + 1,
+                    &child_path(path, "statement"),
+                )?;
+                self.out.push_str(",\n");
+            }
+        }
+        self.push_indent(field_indent);
+        self.out.push_str("\"style\": ");
+        self.write_text_run_style(
+            &run.style,
+            field_indent,
+            json_depth + 1,
+            &child_path(path, "style"),
+        )?;
+        self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
         Ok(())

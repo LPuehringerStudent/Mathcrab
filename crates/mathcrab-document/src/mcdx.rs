@@ -95,10 +95,10 @@ use crate::settings::{
     TableCoordinate, TableSize, UnitFormatOverride, ZeroOverZeroPolicy,
 };
 use crate::{
-    Area, GridSize, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource,
-    IncludeWorksheet, Page, PageMargins, PlotAxisExpressions, PlotRegion, Position, Region,
-    RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
-    UnitSystem, Worksheet,
+    Area, GridSize, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText, HeaderFooterRun,
+    HeaderFooterRunContent, ImageContent, ImageFormat, ImageSource, IncludeWorksheet, Page,
+    PageMargins, PlotAxisExpressions, PlotRegion, Position, Region, RegionKind, Size, SolveBlock,
+    SolveBlockChild, SolveBlockRole, TableColumn, TableData, UnitSystem, Worksheet,
 };
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -4746,6 +4746,75 @@ fn parse_field_text<R: Read + Seek>(
     Ok(vec![HeaderFooterItem::Field(field)])
 }
 
+/// Convert one imported XAML text payload into header/footer items.
+///
+/// Plain default-formatted text keeps the legacy [`HeaderFooterItem::Text`]
+/// representation so existing `.mcdx` round-trips stay unchanged. Formatted or
+/// multi-paragraph text becomes one aligned [`HeaderFooterItem::RichText`] per
+/// paragraph, preserving run fonts, sizes, emphasis, colors and inline math.
+fn header_footer_items_from_text_document(document: &RichTextDocument) -> Vec<HeaderFooterItem> {
+    let paragraph_formatted = |paragraph: &Paragraph| -> bool {
+        if paragraph.style.alignment != TextAlignment::Left
+            || paragraph.style.list_kind != ListKind::None
+            || paragraph.style.style_name != NamedTextStyle::Normal
+            || paragraph.style.indent_level != 0
+        {
+            return true;
+        }
+        paragraph.inlines.iter().any(|inline| match inline {
+            InlineNode::Run { style, .. } => !style.is_default(),
+            InlineNode::Hyperlink { runs, .. } => runs.iter().any(|run| !run.style.is_default()),
+            InlineNode::EmbeddedMath { .. } => true,
+        })
+    };
+    let formatted =
+        document.paragraphs.len() > 1 || document.paragraphs.iter().any(paragraph_formatted);
+    if !formatted {
+        let text = document.plain_text();
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![HeaderFooterItem::Text(text)]
+        };
+    }
+    let mut items = Vec::with_capacity(document.paragraphs.len());
+    for paragraph in &document.paragraphs {
+        let mut runs = Vec::new();
+        for inline in &paragraph.inlines {
+            match inline {
+                InlineNode::Run { text, style } => {
+                    runs.push(HeaderFooterRun::new(
+                        HeaderFooterRunContent::Text(text.clone()),
+                        style.clone(),
+                    ));
+                }
+                InlineNode::Hyperlink { runs: linked, .. } => {
+                    for run in linked {
+                        runs.push(HeaderFooterRun::new(
+                            HeaderFooterRunContent::Text(run.text.clone()),
+                            run.style.clone(),
+                        ));
+                    }
+                }
+                InlineNode::EmbeddedMath { statement, .. } => {
+                    runs.push(HeaderFooterRun::new(
+                        HeaderFooterRunContent::Math(statement.clone()),
+                        TextRunStyle::default(),
+                    ));
+                }
+            }
+        }
+        if runs.is_empty() && paragraph.plain_text().is_empty() {
+            continue;
+        }
+        items.push(HeaderFooterItem::RichText(HeaderFooterRichText {
+            alignment: paragraph.style.alignment,
+            runs,
+        }));
+    }
+    items
+}
+
 fn parse_header_footer_root<R: Read + Seek>(
     root: Node<'_, '_>,
     part: &str,
@@ -4775,10 +4844,7 @@ fn parse_header_footer_root<R: Read + Seek>(
                     let doc = parse_text_document_from_node(
                         content, part, parts, warnings, region_id, 0,
                     )?;
-                    let text = doc.document.plain_text();
-                    if !text.is_empty() {
-                        items.push(HeaderFooterItem::Text(text));
-                    }
+                    items.extend(header_footer_items_from_text_document(&doc.document));
                 }
                 "math" => match parse_math_region(content) {
                     Ok((statement, _)) => items.push(HeaderFooterItem::Math(statement)),

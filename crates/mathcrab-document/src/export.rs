@@ -32,8 +32,8 @@ use crate::richtext::{
 };
 use crate::symbolic::{SymbolicSeeds, evaluate_symbolic};
 use crate::{
-    Area, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource, PlotRegion,
-    Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
+    Area, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent, ImageContent, ImageFormat,
+    ImageSource, PlotRegion, Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
 };
 
 /// Header/footer field context for HTML and RTF export.
@@ -529,6 +529,20 @@ fn render_header_footer_html(
     context: &ExportContext,
     out: &mut String,
 ) {
+    if items
+        .iter()
+        .any(|item| matches!(item, HeaderFooterItem::RichText(_)))
+    {
+        render_header_footer_html_formatted(
+            worksheet,
+            items,
+            page_index,
+            total_pages,
+            context,
+            out,
+        );
+        return;
+    }
     let mut pieces: Vec<(String, bool, bool)> = Vec::new();
     for item in items {
         match item {
@@ -550,10 +564,98 @@ fn render_header_footer_html(
             HeaderFooterItem::Image(image) => {
                 pieces.push((image_html(image), false, false));
             }
+            HeaderFooterItem::RichText(_) => {}
         }
     }
     for (html, _, _) in join_header_footer_pieces(pieces) {
         out.push_str(&html);
+    }
+}
+
+fn header_footer_alignment(token: TextAlignment) -> &'static str {
+    match token {
+        TextAlignment::Left => "left",
+        TextAlignment::Center => "center",
+        TextAlignment::Right => "right",
+        TextAlignment::Justify => "justify",
+    }
+}
+
+fn render_header_footer_html_formatted(
+    worksheet: &Worksheet,
+    items: &[HeaderFooterItem],
+    page_index: usize,
+    total_pages: usize,
+    context: &ExportContext,
+    out: &mut String,
+) {
+    let mut index = 0usize;
+    while index < items.len() {
+        if let HeaderFooterItem::RichText(rich) = &items[index] {
+            let _ = write!(
+                out,
+                "<div class=\"hf-paragraph\" style=\"text-align:{}\">",
+                header_footer_alignment(rich.alignment)
+            );
+            for run in &rich.runs {
+                match &run.content {
+                    HeaderFooterRunContent::Text(text) => {
+                        out.push_str(&html_run(text, &run.style));
+                    }
+                    HeaderFooterRunContent::Field(field) => {
+                        let value = field_text(worksheet, *field, page_index, total_pages, context);
+                        out.push_str(&html_run(&value, &run.style));
+                    }
+                    HeaderFooterRunContent::Math(statement) => {
+                        let css = html_style_css(&run.style);
+                        if css.is_empty() {
+                            out.push_str("<span class=\"inline-math\">");
+                        } else {
+                            let _ = write!(
+                                out,
+                                "<span class=\"inline-math\" style=\"{}\">",
+                                escape_attr(&css)
+                            );
+                        }
+                        out.push_str(&mathml_statement(statement));
+                        out.push_str("</span>");
+                    }
+                }
+            }
+            out.push_str("</div>\n");
+            index += 1;
+            continue;
+        }
+        let mut pieces: Vec<(String, bool, bool)> = Vec::new();
+        while index < items.len() && !matches!(items[index], HeaderFooterItem::RichText(_)) {
+            match &items[index] {
+                HeaderFooterItem::Text(text) => {
+                    let (starts, ends) = boundary_spaces(text);
+                    pieces.push((escape_html(text).into_owned(), starts, ends));
+                }
+                HeaderFooterItem::Math(statement) => {
+                    let mut html = String::from("<span class=\"inline-math\">");
+                    html.push_str(&mathml_statement(statement));
+                    html.push_str("</span>");
+                    pieces.push((html, false, false));
+                }
+                HeaderFooterItem::Field(field) => {
+                    let text = field_text(worksheet, *field, page_index, total_pages, context);
+                    let (starts, ends) = boundary_spaces(&text);
+                    pieces.push((escape_html(&text).into_owned(), starts, ends));
+                }
+                HeaderFooterItem::Image(image) => {
+                    pieces.push((image_html(image), false, false));
+                }
+                HeaderFooterItem::RichText(_) => {}
+            }
+            index += 1;
+        }
+        out.push_str("<div class=\"hf-paragraph\" style=\"text-align:left\">");
+        for (html, _, _) in join_header_footer_pieces(pieces) {
+            out.push_str(&html);
+        }
+        out.push_str("</div>\n");
     }
 }
 
@@ -570,6 +672,23 @@ fn render_header_footer_rtf_group(
     out: &mut String,
 ) {
     if items.is_empty() {
+        return;
+    }
+    if items
+        .iter()
+        .any(|item| matches!(item, HeaderFooterItem::RichText(_)))
+    {
+        render_header_footer_rtf_formatted(
+            worksheet,
+            group,
+            items,
+            page_index,
+            total_pages,
+            context,
+            options,
+            colors,
+            out,
+        );
         return;
     }
     let _ = write!(out, "{{\\{group}\\pard\\plain\\f0\\fs18\\cf1 ");
@@ -614,12 +733,123 @@ fn render_header_footer_rtf_group(
                     false,
                 ));
             }
+            HeaderFooterItem::RichText(_) => {}
         }
     }
     for (piece, _, _) in join_header_footer_pieces(pieces) {
         out.push_str(&piece);
     }
     out.push_str("\\par}\n");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_header_footer_rtf_formatted(
+    worksheet: &Worksheet,
+    group: &str,
+    items: &[HeaderFooterItem],
+    page_index: usize,
+    total_pages: usize,
+    context: &ExportContext,
+    options: &FormatOptions,
+    colors: &[(u8, u8, u8)],
+    out: &mut String,
+) {
+    let _ = write!(out, "{{\\{group} ");
+    let mut index = 0usize;
+    while index < items.len() {
+        if let HeaderFooterItem::RichText(rich) = &items[index] {
+            let align = match rich.alignment {
+                TextAlignment::Left => "\\ql",
+                TextAlignment::Center => "\\qc",
+                TextAlignment::Right => "\\qr",
+                TextAlignment::Justify => "\\qj",
+            };
+            let _ = write!(out, "\\pard\\plain\\f0\\fs18\\cf1{align} ");
+            for run in &rich.runs {
+                match &run.content {
+                    HeaderFooterRunContent::Text(text) => {
+                        out.push_str(&rtf_run(text, &run.style, colors));
+                    }
+                    HeaderFooterRunContent::Field(field) => {
+                        let value = field_text(worksheet, *field, page_index, total_pages, context);
+                        let styled = rtf_run(&value, &run.style, colors);
+                        match field {
+                            HeaderFooterField::PageNumber => {
+                                let _ = write!(
+                                    out,
+                                    "{{\\field{{\\*\\fldinst PAGE}}{{\\fldrslt {styled}}}}}"
+                                );
+                            }
+                            HeaderFooterField::TotalPages => {
+                                let _ = write!(
+                                    out,
+                                    "{{\\field{{\\*\\fldinst NUMPAGES}}{{\\fldrslt {styled}}}}}"
+                                );
+                            }
+                            _ => out.push_str(&styled),
+                        }
+                    }
+                    HeaderFooterRunContent::Math(statement) => {
+                        let source = statement_linear(statement, None, options);
+                        out.push_str(&rtf_run(&source, &run.style, colors));
+                    }
+                }
+            }
+            out.push_str("\\par ");
+            index += 1;
+            continue;
+        }
+        let _ = write!(out, "\\pard\\plain\\f0\\fs18\\cf1\\ql ");
+        let mut pieces: Vec<(String, bool, bool)> = Vec::new();
+        while index < items.len() && !matches!(items[index], HeaderFooterItem::RichText(_)) {
+            match &items[index] {
+                HeaderFooterItem::Text(text) => {
+                    let (starts, ends) = boundary_spaces(text);
+                    pieces.push((rtf_escape(text), starts, ends));
+                }
+                HeaderFooterItem::Math(statement) => {
+                    pieces.push((
+                        rtf_escape(&statement_linear(statement, None, options)),
+                        false,
+                        false,
+                    ));
+                }
+                HeaderFooterItem::Field(field) => {
+                    let value = field_text(worksheet, *field, page_index, total_pages, context);
+                    let (starts, ends) = boundary_spaces(&value);
+                    let rendered = match field {
+                        HeaderFooterField::PageNumber => format!(
+                            "{{\\field{{\\*\\fldinst PAGE}}{{\\fldrslt {}}}}}",
+                            rtf_escape(&value)
+                        ),
+                        HeaderFooterField::TotalPages => format!(
+                            "{{\\field{{\\*\\fldinst NUMPAGES}}{{\\fldrslt {}}}}}",
+                            rtf_escape(&value)
+                        ),
+                        _ => rtf_escape(&value),
+                    };
+                    pieces.push((rendered, starts, ends));
+                }
+                HeaderFooterItem::Image(image) => {
+                    pieces.push((
+                        rtf_escape(&format!(
+                            "[Image {:.0}x{:.0}pt]",
+                            image.display_width, image.display_height
+                        )),
+                        false,
+                        false,
+                    ));
+                }
+                HeaderFooterItem::RichText(_) => {}
+            }
+            index += 1;
+        }
+        for (piece, _, _) in join_header_footer_pieces(pieces) {
+            out.push_str(&piece);
+        }
+        out.push_str("\\par ");
+    }
+    out.push_str("}\n");
 }
 
 fn render_region_html(
@@ -956,6 +1186,19 @@ fn render_rich_text_html(
 }
 
 fn html_run(text: &str, style: &TextRunStyle) -> String {
+    let css = html_style_css(style);
+    if css.is_empty() {
+        escape_html(text).into_owned()
+    } else {
+        format!(
+            "<span style=\"{}\">{}</span>",
+            escape_attr(&css),
+            escape_html(text)
+        )
+    }
+}
+
+fn html_style_css(style: &TextRunStyle) -> String {
     let mut css = String::new();
     if let Some(family) = &style.font_family {
         let _ = write!(css, "font-family:{};", escape_css_value(family));
@@ -990,15 +1233,7 @@ fn html_run(text: &str, style: &TextRunStyle) -> String {
     if let Some(highlight) = &style.highlight {
         let _ = write!(css, "background-color:{};", css_color(highlight));
     }
-    if css.is_empty() {
-        escape_html(text).into_owned()
-    } else {
-        format!(
-            "<span style=\"{}\">{}</span>",
-            escape_attr(&css),
-            escape_html(text)
-        )
-    }
+    css
 }
 
 fn css_color(value: &str) -> String {
@@ -1985,6 +2220,20 @@ fn collect_rtf_colors(worksheet: &Worksheet) -> Vec<(u8, u8, u8)> {
     for region in worksheet.evaluation_order() {
         if let RegionKind::RichText(document) = &region.kind {
             collect_document(document, &mut colors);
+        }
+    }
+    for items in [
+        &worksheet.header_footer.header,
+        &worksheet.header_footer.footer,
+        &worksheet.header_footer.first_page_header,
+        &worksheet.header_footer.first_page_footer,
+    ] {
+        for item in items {
+            if let HeaderFooterItem::RichText(rich) = item {
+                for run in &rich.runs {
+                    collect_style(&run.style, &mut colors);
+                }
+            }
         }
     }
     colors

@@ -710,6 +710,10 @@ pub enum RibbonAction {
     EditHeader,
     /// Enter Header/Footer editing for the page footer band.
     EditFooter,
+    /// Enter Header/Footer editing for the first-page header slot.
+    EditFirstPageHeader,
+    /// Enter Header/Footer editing for the first-page footer slot.
+    EditFirstPageFooter,
     /// Insert a full-width collapsible area.
     InsertCollapsibleArea,
     /// Toggle collapse/expand of the selected collapsible area.

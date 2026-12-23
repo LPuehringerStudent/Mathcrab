@@ -2958,3 +2958,74 @@ fn shortcuts_and_about_dialogs_close_with_buttons_and_escape() {
     assert!(!harness.state().page_setup_dialog_open());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wp173_pdf_export_honors_formatted_aligned_header_footer_paragraphs() {
+    use mathcrab_document::{
+        HeaderFooterField, HeaderFooterItem, HeaderFooterRichText, HeaderFooterRun,
+        HeaderFooterRunContent, HeaderFooterSet, TextAlignment, TextRunStyle,
+    };
+
+    let mut ws = Worksheet::new("Formatted header PDF");
+    ws.header_footer = HeaderFooterSet {
+        header: vec![HeaderFooterItem::RichText(HeaderFooterRichText::new(
+            TextAlignment::Center,
+            vec![
+                HeaderFooterRun::new(
+                    HeaderFooterRunContent::Text("CenterBanner".into()),
+                    TextRunStyle {
+                        bold: true,
+                        font_size: Some(14.0),
+                        color: Some("#c00000".into()),
+                        ..TextRunStyle::default()
+                    },
+                ),
+                HeaderFooterRun::new(
+                    HeaderFooterRunContent::Field(HeaderFooterField::PageNumber),
+                    TextRunStyle {
+                        italic: true,
+                        ..TextRunStyle::default()
+                    },
+                ),
+            ],
+        ))],
+        footer: vec![HeaderFooterItem::RichText(HeaderFooterRichText::new(
+            TextAlignment::Right,
+            vec![HeaderFooterRun::new(
+                HeaderFooterRunContent::Text("RightFooter".into()),
+                TextRunStyle {
+                    underline: true,
+                    ..TextRunStyle::default()
+                },
+            )],
+        ))],
+        ..HeaderFooterSet::default()
+    };
+    let bytes = export_worksheet_pdf(&ws, PageSelection::AllPages).unwrap();
+    let pdf = parse_pdf(bytes);
+    let runs = &pdf.pages()[0].content.runs;
+    let header = runs
+        .iter()
+        .find(|run| run.text.contains("CenterBanner"))
+        .expect("formatted header run");
+    assert!((header.size - 14.0).abs() < 0.1, "{header:?}");
+    assert!(
+        header.x > 200.0 && header.x < 350.0,
+        "centered header expected near page center, got {header:?}"
+    );
+    assert!(header.y > 0.0 && header.y < 72.0, "{header:?}");
+    let page_field = runs
+        .iter()
+        .find(|run| run.text.trim() == "1")
+        .expect("inline page field");
+    assert!(page_field.x > header.x, "{page_field:?}");
+    let footer = runs
+        .iter()
+        .find(|run| run.text.contains("RightFooter"))
+        .expect("right-aligned footer run");
+    assert!(
+        footer.x > 450.0,
+        "right-aligned footer expected near right margin, got {footer:?}"
+    );
+    assert!(footer.y > 720.0 && footer.y < 792.0, "{footer:?}");
+}
