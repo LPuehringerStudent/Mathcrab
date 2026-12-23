@@ -8,7 +8,38 @@ use crate::command::SeriesResult;
 use crate::error::{CancelFlag, DomainError, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
+use crate::limits::may_vanish_by_oscillation;
+use crate::sampling;
 use crate::util;
+
+/// Extra working degrees granted to recover terms lost to cancellation.
+const MAX_EXTRA_DEGREE: i32 = 24;
+
+/// How the expansion variable `t` approaches zero.
+#[derive(Debug, Clone)]
+pub(crate) enum Expansion {
+    /// From both sides: only true Laurent series qualify.
+    TwoSided,
+    /// Through positive values, so `sqrt(t^2) = t` and `ln(t)` may be carried
+    /// along as the slowly varying coefficient `log`.
+    Right {
+        /// Expression standing for `ln(t)`.
+        log: SymbolicExpr,
+    },
+}
+
+impl Expansion {
+    const fn is_one_sided(&self) -> bool {
+        matches!(self, Self::Right { .. })
+    }
+}
+
+fn oscillating_divisor() -> SymbolicError {
+    SymbolicError::Unsupported {
+        operation: "limit",
+        reason: "an oscillating term passes through zero in a denominator".into(),
+    }
+}
 
 /// Internal Laurent series representation truncated at `max_degree` and
 /// bounded below by `-budget.max_series_order`.
@@ -16,7 +47,7 @@ use crate::util;
 pub(crate) struct LaurentSeries {
     /// Coefficients keyed by maybe-negative integer exponent.
     pub(crate) coeffs: BTreeMap<i32, SymbolicExpr>,
-    /// Largest retained exponent (inclusive).
+    /// Largest exponent whose coefficient is known (inclusive).
     pub(crate) max_degree: i32,
     /// Largest permitted negative exponent magnitude.
     min_allowed: i32,
@@ -33,7 +64,7 @@ impl LaurentSeries {
 
     fn constant(expr: SymbolicExpr, max_degree: i32, min_allowed: i32) -> Self {
         let mut coeffs = BTreeMap::new();
-        if !expr.is_zero() {
+        if max_degree >= 0 && !expr.is_zero() {
             coeffs.insert(0, expr);
         }
         Self {
@@ -53,6 +84,35 @@ impl LaurentSeries {
 
     fn leading(&self) -> Option<(i32, &SymbolicExpr)> {
         self.coeffs.iter().next().map(|(exp, coeff)| (*exp, coeff))
+    }
+
+    /// Smallest exponent that can carry a nonzero coefficient.
+    fn valuation(&self) -> i32 {
+        self.leading()
+            .map_or(self.max_degree.saturating_add(1), |(exp, _)| exp)
+    }
+
+    /// Drop leading coefficients that only simplification reveals to be zero,
+    /// such as `sqrt(2)^2 - 2`.
+    pub(crate) fn trimmed(
+        &self,
+        budget: &SymbolicBudget,
+        cancel: &dyn CancelFlag,
+    ) -> Result<Self, SymbolicError> {
+        let mut result = self.clone();
+        while let Some((exp, coeff)) = result.leading() {
+            if !matches!(coeff, SymbolicExpr::Add(_)) {
+                break;
+            }
+            let reduced = util::tidy(coeff, budget, cancel)?;
+            if reduced.is_zero() {
+                result.coeffs.remove(&exp);
+            } else {
+                result.coeffs.insert(exp, reduced);
+                break;
+            }
+        }
+        Ok(result)
     }
 
     fn insert(
@@ -101,7 +161,7 @@ impl LaurentSeries {
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
-        let mut result = Self::zero(self.max_degree, self.min_allowed);
+        let mut result = Self::zero(self.max_degree.min(rhs.max_degree), self.min_allowed);
         for (exp, coeff) in &self.coeffs {
             result.insert(*exp, coeff.clone(), budget, cancel)?;
         }
@@ -154,7 +214,14 @@ impl LaurentSeries {
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
-        let mut result = Self::zero(self.max_degree, self.min_allowed);
+        // `(a + O(t^(p+1))) * (b + O(t^(q+1)))` is known up to
+        // `min(p + val b, q + val a)`.
+        let max_degree = self
+            .max_degree
+            .saturating_add(rhs.valuation())
+            .min(rhs.max_degree.saturating_add(self.valuation()))
+            .min(self.max_degree.max(rhs.max_degree));
+        let mut result = Self::zero(max_degree, self.min_allowed);
         if self.is_zero() || rhs.is_zero() {
             return Ok(result);
         }
@@ -163,7 +230,7 @@ impl LaurentSeries {
             checkpoint(cancel)?;
             for (right_exp, right_coeff) in &rhs.coeffs {
                 let exponent = left_exp.saturating_add(*right_exp);
-                if exponent > self.max_degree {
+                if exponent > max_degree {
                     continue;
                 }
                 if exponent < self.min_allowed {
@@ -190,18 +257,29 @@ impl LaurentSeries {
         Ok(result)
     }
 
+    /// `self/c0 - 1` for a series with leading term `c0*t^0`. The constant is
+    /// dropped outright, as `c0/c0` stays unevaluated for a symbolic `c0`.
+    fn relative_tail(
+        &self,
+        inverse_leading: &SymbolicExpr,
+        budget: &SymbolicBudget,
+        cancel: &dyn CancelFlag,
+    ) -> Result<Self, SymbolicError> {
+        let mut tail = self.clone();
+        tail.coeffs.remove(&0);
+        tail.scalar_mul(inverse_leading, budget, cancel)
+    }
+
     fn shift_exp(
         &self,
         delta: i32,
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
-        let mut result = Self::zero(self.max_degree, self.min_allowed);
+        let max_degree = self.max_degree.saturating_add(delta);
+        let mut result = Self::zero(max_degree, self.min_allowed);
         for (exp, coeff) in &self.coeffs {
             let new_exp = exp.saturating_add(delta);
-            if new_exp > self.max_degree {
-                continue;
-            }
             result.insert(new_exp, coeff.clone(), budget, cancel)?;
         }
         Ok(result)
@@ -212,11 +290,15 @@ impl LaurentSeries {
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
-        let Some((leading_exp, leading_coeff)) = self.leading() else {
+        let base = self.trimmed(budget, cancel)?;
+        let Some((leading_exp, leading_coeff)) = base.leading() else {
             return Err(SymbolicError::Domain(DomainError::DivisionByZero));
         };
+        if may_vanish_by_oscillation(leading_coeff) {
+            return Err(oscillating_divisor());
+        }
         let leading_coeff = leading_coeff.clone();
-        if self.is_constant() {
+        if base.is_constant() {
             let inverse_leading = util::div(util::one(), leading_coeff, budget, cancel)?;
             return Ok(Self::constant(
                 inverse_leading,
@@ -225,25 +307,16 @@ impl LaurentSeries {
             ));
         }
         // Normalize base = t^e * c0 * (1 + u), with u having valuation >= 1.
-        let normalized = self.shift_exp(-leading_exp, budget, cancel)?;
+        let normalized = base.shift_exp(-leading_exp, budget, cancel)?;
         let inverse_leading = util::div(util::one(), leading_coeff.clone(), budget, cancel)?;
-        let u = normalized
-            .scalar_mul(&inverse_leading, budget, cancel)?
-            .sub(
-                &Self::constant(util::one(), self.max_degree, self.min_allowed),
-                budget,
-                cancel,
-            )?;
+        let u = normalized.relative_tail(&inverse_leading, budget, cancel)?;
         if u.is_zero() {
-            return Self::constant(inverse_leading, self.max_degree, self.min_allowed).shift_exp(
-                -leading_exp,
-                budget,
-                cancel,
-            );
+            return Self::constant(inverse_leading, normalized.max_degree, self.min_allowed)
+                .shift_exp(-leading_exp, budget, cancel);
         }
         // (1 + u)^-1 = sum_{k=0}^{max_degree} (-1)^k u^k.
-        let mut result = Self::constant(util::one(), self.max_degree, self.min_allowed);
-        let mut power = Self::constant(util::one(), self.max_degree, self.min_allowed);
+        let mut result = Self::constant(util::one(), normalized.max_degree, self.min_allowed);
+        let mut power = Self::constant(util::one(), normalized.max_degree, self.min_allowed);
         let negative_u = u.neg(budget, cancel)?;
         let max_terms = budget
             .max_series_order
@@ -300,6 +373,7 @@ impl LaurentSeries {
     fn pow_constant(
         &self,
         exponent: &SymbolicExpr,
+        mode: &Expansion,
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
@@ -313,7 +387,8 @@ impl LaurentSeries {
             };
             return self.pow_integer(integer, budget, cancel);
         }
-        let Some((leading_exp, leading_coeff)) = self.leading() else {
+        let base = self.trimmed(budget, cancel)?;
+        let Some((leading_exp, leading_coeff)) = base.leading() else {
             if let SymbolicExpr::Exact(value) = exponent
                 && value.is_positive()
             {
@@ -324,30 +399,43 @@ impl LaurentSeries {
                 reason: "series of zero raised to a non-positive or symbolic exponent".into(),
             });
         };
+        if may_vanish_by_oscillation(leading_coeff) {
+            return Err(oscillating_divisor());
+        }
         let leading_coeff = leading_coeff.clone();
         if leading_exp != 0 {
-            return Err(SymbolicError::Unsupported {
-                operation: "series",
-                reason: "series with a fractional or Puiseux leading exponent".into(),
-            });
+            // For t > 0, (t^e u)^p = t^(e p) u^p, still Laurent when e p is an
+            // integer.
+            let shifted = match exponent {
+                SymbolicExpr::Exact(power) if mode.is_one_sided() => power
+                    .mul(
+                        ExactRational::integer_with_budget(i128::from(leading_exp), budget)?,
+                        budget,
+                    )?
+                    .as_integer()
+                    .and_then(|value| i32::try_from(value).ok()),
+                _ => None,
+            };
+            let Some(delta) = shifted else {
+                return Err(SymbolicError::Unsupported {
+                    operation: "series",
+                    reason: "series with a fractional or Puiseux leading exponent".into(),
+                });
+            };
+            return base
+                .shift_exp(-leading_exp, budget, cancel)?
+                .pow_constant(exponent, mode, budget, cancel)?
+                .shift_exp(delta, budget, cancel);
         }
-        if self.is_constant() {
+        if base.is_constant() {
             return Ok(Self::constant(
                 scalar_power(&leading_coeff, exponent, budget, cancel)?,
                 self.max_degree,
                 self.min_allowed,
             ));
         }
-        let normalized = self.scalar_mul(
-            &util::div(util::one(), leading_coeff.clone(), budget, cancel)?,
-            budget,
-            cancel,
-        )?;
-        let u = normalized.sub(
-            &Self::constant(util::one(), self.max_degree, self.min_allowed),
-            budget,
-            cancel,
-        )?;
+        let inverse_leading = util::div(util::one(), leading_coeff.clone(), budget, cancel)?;
+        let u = base.relative_tail(&inverse_leading, budget, cancel)?;
         let scalar = scalar_power(&leading_coeff, exponent, budget, cancel)?;
         if u.is_zero() {
             return Ok(Self::constant(scalar, self.max_degree, self.min_allowed));
@@ -414,15 +502,42 @@ impl LaurentSeries {
         result.scalar_mul(&scale, budget, cancel)
     }
 
-    fn ln(&self, budget: &SymbolicBudget, cancel: &dyn CancelFlag) -> Result<Self, SymbolicError> {
-        let Some((exp, coeff)) = self.leading() else {
+    fn ln(
+        &self,
+        mode: &Expansion,
+        budget: &SymbolicBudget,
+        cancel: &dyn CancelFlag,
+    ) -> Result<Self, SymbolicError> {
+        let base = self.trimmed(budget, cancel)?;
+        let Some((exp, coeff)) = base.leading() else {
             return Err(SymbolicError::Domain(DomainError::DivisionByZero));
         };
-        if exp != 0 || coeff.is_zero() {
-            return Err(SymbolicError::Unsupported {
-                operation: "series",
-                reason: "logarithm of a vanishing or polar series is not Laurent".into(),
-            });
+        if may_vanish_by_oscillation(coeff) {
+            return Err(oscillating_divisor());
+        }
+        if exp != 0 {
+            let Expansion::Right { log } = mode else {
+                return Err(SymbolicError::Unsupported {
+                    operation: "series",
+                    reason: "logarithm of a vanishing or polar series is not Laurent".into(),
+                });
+            };
+            if sampling::constant_real(coeff).is_some_and(|value| value < 0.0) {
+                return Err(SymbolicError::Domain(DomainError::FunctionDomain {
+                    function: BuiltinFunction::Ln,
+                }));
+            }
+            // ln(t^e u) = e ln(t) + ln(u) for t > 0.
+            let shift = util::mul(
+                vec![util::integer(i128::from(exp), budget)?, log.clone()],
+                budget,
+                cancel,
+            )?;
+            let rest = base
+                .shift_exp(-exp, budget, cancel)?
+                .ln(mode, budget, cancel)?;
+            let shift = Self::constant(shift, rest.max_degree, rest.min_allowed);
+            return rest.add(&shift, budget, cancel);
         }
         let c0 = coeff.clone();
         let log_c0 = if matches!(c0, SymbolicExpr::Constant(Constant::E)) {
@@ -434,13 +549,8 @@ impl LaurentSeries {
         if self.is_constant() {
             return Ok(result);
         }
-        let normalized =
-            self.scalar_mul(&util::div(util::one(), c0, budget, cancel)?, budget, cancel)?;
-        let u = normalized.sub(
-            &Self::constant(util::one(), self.max_degree, self.min_allowed),
-            budget,
-            cancel,
-        )?;
+        let inverse_leading = util::div(util::one(), c0, budget, cancel)?;
+        let u = base.relative_tail(&inverse_leading, budget, cancel)?;
         if u.is_zero() {
             return Ok(result);
         }
@@ -494,6 +604,7 @@ struct SeriesCtx<'a> {
     budget: &'a SymbolicBudget,
     cancel: &'a dyn CancelFlag,
     steps: usize,
+    mode: &'a Expansion,
 }
 
 impl<'a> SeriesCtx<'a> {
@@ -520,7 +631,9 @@ impl<'a> SeriesCtx<'a> {
 
     fn t_series(&self) -> LaurentSeries {
         let mut series = self.zero();
-        series.coeffs.insert(1, util::one());
+        if self.max_degree >= 1 {
+            series.coeffs.insert(1, util::one());
+        }
         series
     }
 
@@ -584,11 +697,11 @@ impl<'a> SeriesCtx<'a> {
             SymbolicExpr::Pow { base, exponent } => {
                 let base_series = self.node(base, depth + 1)?;
                 if !exponent.contains_symbol(&self.temp) {
-                    return base_series.pow_constant(exponent, self.budget, self.cancel);
+                    return base_series.pow_constant(exponent, self.mode, self.budget, self.cancel);
                 }
                 // f(t)^g(t) = exp(g * ln f) when f has a nonzero value.
                 let exponent_series = self.node(exponent, depth + 1)?;
-                let log_series = base_series.ln(self.budget, self.cancel)?;
+                let log_series = base_series.ln(self.mode, self.budget, self.cancel)?;
                 let product = exponent_series.mul(&log_series, self.budget, self.cancel)?;
                 product.exp(self.budget, self.cancel)
             }
@@ -611,7 +724,7 @@ impl<'a> SeriesCtx<'a> {
                     });
                 }
                 let arg_series = self.node(&args[0], depth + 1)?;
-                self.call_series(*builtin, arg_series, &args[0])
+                self.call_series(*builtin, arg_series)
             }
         }
     }
@@ -620,29 +733,32 @@ impl<'a> SeriesCtx<'a> {
         &mut self,
         builtin: BuiltinFunction,
         arg: LaurentSeries,
-        _arg_expr: &SymbolicExpr,
     ) -> Result<LaurentSeries, SymbolicError> {
-        let abs_builtin = matches!(builtin, BuiltinFunction::Abs);
-        if abs_builtin {
-            let c0 = arg.coeffs.get(&0).cloned().unwrap_or_else(util::zero);
-            if let SymbolicExpr::Exact(value) = c0 {
-                if value.is_positive() {
-                    return Ok(arg);
-                }
-                if value.is_negative() {
-                    return arg.neg(self.budget, self.cancel);
-                }
-            }
-            return Err(SymbolicError::Unsupported {
-                operation: "series",
-                reason: "absolute value is not analytic around the expansion point".into(),
-            });
+        if matches!(builtin, BuiltinFunction::Abs | BuiltinFunction::Sign) {
+            let arg = arg.trimmed(self.budget, self.cancel)?;
+            let sign = arg
+                .leading()
+                .filter(|(exp, _)| *exp == 0 || self.mode.is_one_sided())
+                .and_then(|(_, coeff)| sampling::constant_real(coeff))
+                .filter(|value| value.abs() > 1.0e-9);
+            return match (sign, builtin) {
+                (Some(value), BuiltinFunction::Abs) if value > 0.0 => Ok(arg),
+                (Some(_), BuiltinFunction::Abs) => arg.neg(self.budget, self.cancel),
+                (Some(value), _) => Ok(self.constant(util::integer(
+                    if value > 0.0 { 1 } else { -1 },
+                    self.budget,
+                )?)),
+                (None, _) => Err(SymbolicError::Unsupported {
+                    operation: "series",
+                    reason: format!("{builtin} is not analytic around the expansion point"),
+                }),
+            };
         }
         match builtin {
             BuiltinFunction::Exp => arg.exp(self.budget, self.cancel),
-            BuiltinFunction::Ln => arg.ln(self.budget, self.cancel),
+            BuiltinFunction::Ln => arg.ln(self.mode, self.budget, self.cancel),
             BuiltinFunction::Log10 => {
-                let ln_series = arg.ln(self.budget, self.cancel)?;
+                let ln_series = arg.ln(self.mode, self.budget, self.cancel)?;
                 let ln_ten = util::builtin(
                     BuiltinFunction::Ln,
                     vec![util::integer(10, self.budget)?],
@@ -656,7 +772,7 @@ impl<'a> SeriesCtx<'a> {
                 )
             }
             BuiltinFunction::Log2 => {
-                let ln_series = arg.ln(self.budget, self.cancel)?;
+                let ln_series = arg.ln(self.mode, self.budget, self.cancel)?;
                 let ln_two = util::builtin(
                     BuiltinFunction::Ln,
                     vec![util::integer(2, self.budget)?],
@@ -671,11 +787,11 @@ impl<'a> SeriesCtx<'a> {
             }
             BuiltinFunction::Sqrt => {
                 let exponent = util::rational(1, 2, self.budget)?;
-                arg.pow_constant(&exponent, self.budget, self.cancel)
+                arg.pow_constant(&exponent, self.mode, self.budget, self.cancel)
             }
             BuiltinFunction::Cbrt => {
                 let exponent = util::rational(1, 3, self.budget)?;
-                arg.pow_constant(&exponent, self.budget, self.cancel)
+                arg.pow_constant(&exponent, self.mode, self.budget, self.cancel)
             }
             BuiltinFunction::Sin => self.trig_series(true, &arg),
             BuiltinFunction::Cos => self.trig_series(false, &arg),
@@ -911,14 +1027,14 @@ impl<'a> SeriesCtx<'a> {
         let u2 = arg.mul(arg, self.budget, self.cancel)?;
         let inside = one.sub(&u2, self.budget, self.cancel)?;
         let half = util::rational(1, 2, self.budget)?;
-        let root = inside.pow_constant(&half, self.budget, self.cancel)?;
+        let root = inside.pow_constant(&half, self.mode, self.budget, self.cancel)?;
         let iu = arg.scalar_mul(
             &SymbolicExpr::Constant(Constant::ImaginaryUnit),
             self.budget,
             self.cancel,
         )?;
         let sum = root.add(&iu, self.budget, self.cancel)?;
-        let log = sum.ln(self.budget, self.cancel)?;
+        let log = sum.ln(self.mode, self.budget, self.cancel)?;
         let negative_i = util::neg(
             SymbolicExpr::Constant(Constant::ImaginaryUnit),
             self.budget,
@@ -937,8 +1053,8 @@ impl<'a> SeriesCtx<'a> {
         )?;
         let minus = one.sub(&iu, self.budget, self.cancel)?;
         let plus = one.add(&iu, self.budget, self.cancel)?;
-        let log_minus = minus.ln(self.budget, self.cancel)?;
-        let log_plus = plus.ln(self.budget, self.cancel)?;
+        let log_minus = minus.ln(self.mode, self.budget, self.cancel)?;
+        let log_plus = plus.ln(self.mode, self.budget, self.cancel)?;
         let difference = log_minus.sub(&log_plus, self.budget, self.cancel)?;
         let half_i = util::div(
             SymbolicExpr::Constant(Constant::ImaginaryUnit),
@@ -954,9 +1070,9 @@ impl<'a> SeriesCtx<'a> {
         let u2 = arg.mul(arg, self.budget, self.cancel)?;
         let inside = one.add(&u2, self.budget, self.cancel)?;
         let half = util::rational(1, 2, self.budget)?;
-        let root = inside.pow_constant(&half, self.budget, self.cancel)?;
+        let root = inside.pow_constant(&half, self.mode, self.budget, self.cancel)?;
         let sum = arg.add(&root, self.budget, self.cancel)?;
-        sum.ln(self.budget, self.cancel)
+        sum.ln(self.mode, self.budget, self.cancel)
     }
 
     fn acosh_series(&mut self, arg: &LaurentSeries) -> Result<LaurentSeries, SymbolicError> {
@@ -964,17 +1080,17 @@ impl<'a> SeriesCtx<'a> {
         let u2 = arg.mul(arg, self.budget, self.cancel)?;
         let inside = u2.sub(&one, self.budget, self.cancel)?;
         let half = util::rational(1, 2, self.budget)?;
-        let root = inside.pow_constant(&half, self.budget, self.cancel)?;
+        let root = inside.pow_constant(&half, self.mode, self.budget, self.cancel)?;
         let sum = arg.add(&root, self.budget, self.cancel)?;
-        sum.ln(self.budget, self.cancel)
+        sum.ln(self.mode, self.budget, self.cancel)
     }
 
     fn atanh_series(&mut self, arg: &LaurentSeries) -> Result<LaurentSeries, SymbolicError> {
         let one = self.constant(util::one());
         let numerator = one.add(arg, self.budget, self.cancel)?;
         let denominator = one.sub(arg, self.budget, self.cancel)?;
-        let log_num = numerator.ln(self.budget, self.cancel)?;
-        let log_den = denominator.ln(self.budget, self.cancel)?;
+        let log_num = numerator.ln(self.mode, self.budget, self.cancel)?;
+        let log_den = denominator.ln(self.mode, self.budget, self.cancel)?;
         let difference = log_num.sub(&log_den, self.budget, self.cancel)?;
         difference.scalar_mul(
             &util::div(
@@ -990,13 +1106,15 @@ impl<'a> SeriesCtx<'a> {
 }
 
 /// Compute a Laurent series of `expr` around the finite `point` in a fresh
-/// shift variable `t`, truncated at `max_degree`. Coefficients are
-/// expressions independent of `t`.
+/// shift variable `t`, working to `max_degree`. Cancelling poles lose
+/// precision, so the result's own `max_degree` may be smaller. Coefficients
+/// are expressions independent of `t`.
 pub(crate) fn laurent_around(
     expr: &SymbolicExpr,
     variable: &Symbol,
     point: &SymbolicExpr,
     max_degree: i32,
+    mode: &Expansion,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<LaurentSeries, SymbolicError> {
@@ -1004,13 +1122,6 @@ pub(crate) fn laurent_around(
         return Err(SymbolicError::InvalidInput {
             message: "series/limit expansion point must not contain the expansion variable".into(),
         });
-    }
-    if max_degree < 0 || max_degree as u32 > budget.max_series_order {
-        return Err(SymbolicError::limit(
-            LimitKind::SeriesOrder,
-            max_degree.max(0) as usize,
-            budget.max_series_order as usize,
-        ));
     }
     let temp = choose_temp_symbol(expr, variable, point);
     let shift = util::add(
@@ -1027,6 +1138,7 @@ pub(crate) fn laurent_around(
         budget,
         cancel,
         steps: 0,
+        mode,
     };
     ctx.node(&shifted, 1)
 }
@@ -1069,14 +1181,38 @@ pub(crate) fn series_expression(
     })?;
     let canonical = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     let point_canonical = normalize_budgeted_cancel_ref(point, budget, cancel)?;
-    let series = laurent_around(
-        &canonical,
-        variable,
-        &point_canonical,
-        max_degree,
-        budget,
-        cancel,
-    )?;
+    let mut working = max_degree;
+    let mut series = loop {
+        checkpoint(cancel)?;
+        let attempt = laurent_around(
+            &canonical,
+            variable,
+            &point_canonical,
+            working,
+            &Expansion::TwoSided,
+            budget,
+            cancel,
+        );
+        let missing = match &attempt {
+            Ok(series) if series.max_degree >= max_degree => break attempt?,
+            Ok(series) => max_degree - series.max_degree,
+            // A denominator whose first terms cancel looks like zero until
+            // enough of them are kept.
+            Err(SymbolicError::Domain(DomainError::DivisionByZero)) => 4,
+            Err(error) => return Err(error.clone()),
+        };
+        working += missing;
+        if working > max_degree + MAX_EXTRA_DEGREE {
+            return Err(match attempt {
+                Err(error) => error,
+                Ok(_) => SymbolicError::Unsupported {
+                    operation: "series",
+                    reason: "too many leading terms cancel".into(),
+                },
+            });
+        }
+    };
+    series.coeffs.retain(|exponent, _| *exponent <= max_degree);
     let shift = util::sub(
         SymbolicExpr::Symbol(variable.clone()),
         point_canonical,
@@ -1101,7 +1237,8 @@ pub(crate) fn series_expression(
                 cancel,
             )?
         };
-        let term = util::mul(vec![coefficient.clone(), power], budget, cancel)?;
+        let coefficient = util::tidy(coefficient, budget, cancel)?;
+        let term = util::mul(vec![coefficient, power], budget, cancel)?;
         terms.push(term);
     }
     let polynomial = util::add(terms, budget, cancel)?;
@@ -1120,4 +1257,60 @@ pub(crate) fn leading_term(series: &LaurentSeries) -> Option<(i32, SymbolicExpr)
     series
         .leading()
         .map(|(exponent, coefficient)| (exponent, coefficient.clone()))
+}
+
+/// Terms `(coefficient, power)` of the continued fraction
+/// `c0 + a1*x^k1/(1 + a2*x^k2/(1 + ...))` at zero, with `c0` first.
+pub(crate) fn continued_fraction_terms(
+    expr: &SymbolicExpr,
+    variable: &Symbol,
+    count: u32,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<Vec<(SymbolicExpr, i32)>, SymbolicError> {
+    let mut working = i32::try_from(count).unwrap_or(i32::MAX).min(32) + 2;
+    'retry: loop {
+        let series = laurent_around(
+            expr,
+            variable,
+            &util::zero(),
+            working,
+            &Expansion::TwoSided,
+            budget,
+            cancel,
+        )?;
+        if series.leading().is_some_and(|(exponent, _)| exponent < 0) {
+            return Err(SymbolicError::Unsupported {
+                operation: "confrac",
+                reason: "the expression has a pole at zero".into(),
+            });
+        }
+        let constant = series.coeffs.get(&0).cloned().unwrap_or_else(util::zero);
+        let mut terms = vec![(util::tidy(&constant, budget, cancel)?, 0)];
+        let mut tail = series.clone();
+        tail.coeffs.remove(&0);
+        while terms.len() < count as usize {
+            tail = tail.trimmed(budget, cancel)?;
+            let Some((power, coefficient)) = tail.leading() else {
+                // Exhausted precision looks the same as an exact end.
+                if working < MAX_EXTRA_DEGREE + 32 && !series.is_constant() {
+                    working += 8;
+                    if working >= MAX_EXTRA_DEGREE + 32 {
+                        return Ok(terms);
+                    }
+                    continue 'retry;
+                }
+                return Ok(terms);
+            };
+            let coefficient = coefficient.clone();
+            terms.push((util::tidy(&coefficient, budget, cancel)?, power));
+            // tail = a x^k / (1 + next)
+            tail = tail
+                .shift_exp(-power, budget, cancel)?
+                .inverse(budget, cancel)?
+                .scalar_mul(&coefficient, budget, cancel)?;
+            tail.coeffs.remove(&0);
+        }
+        return Ok(terms);
+    }
 }

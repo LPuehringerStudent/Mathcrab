@@ -8,6 +8,8 @@ use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpo
 use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Symbol, SymbolicExpr, SymbolicFunction};
 
+pub(crate) use crate::present::tidy;
+
 /// Canonicalize an expression with the active budget and cancellation flag.
 pub(crate) fn normalize(
     expr: &SymbolicExpr,
@@ -474,4 +476,63 @@ pub(crate) fn infinity_symbol(expr: &SymbolicExpr) -> Option<i8> {
         }
         _ => None,
     }
+}
+
+/// Build an expression from a formula whose `$name` placeholders are bound to
+/// expressions. Placeholder names are single letters.
+pub(crate) fn formula(
+    source: &str,
+    bindings: &[(&str, &SymbolicExpr)],
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<SymbolicExpr, SymbolicError> {
+    let parsed = crate::parse::parse_symbolic(&source.replace('$', "__mc_arg_"))?;
+    let bindings: Vec<_> = bindings
+        .iter()
+        .map(|(name, value)| {
+            (
+                SymbolicExpr::symbol(format!("__mc_arg_{name}")),
+                (*value).clone(),
+            )
+        })
+        .collect();
+    crate::keywords::substitute_expression(parsed, &bindings, budget, cancel)
+}
+
+/// Square root of `expr` where the sign of the root does not matter, so
+/// `sqrt(4*a^2*b)` becomes `2*a*sqrt(b)` rather than keeping `sqrt(a^2)`.
+pub(crate) fn even_root(
+    expr: &SymbolicExpr,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<SymbolicExpr, SymbolicError> {
+    let factors = match expr {
+        SymbolicExpr::Mul(factors) => factors.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    let mut outside = Vec::new();
+    let mut inside = Vec::new();
+    for factor in factors {
+        match factor {
+            SymbolicExpr::Pow { base, exponent } => match exponent.as_ref() {
+                SymbolicExpr::Exact(value)
+                    if value.as_integer().is_some_and(|power| power % 2 == 0) =>
+                {
+                    let half = value.mul(ExactRational::new(1, 2)?, budget)?;
+                    outside.push(pow(
+                        (**base).clone(),
+                        SymbolicExpr::Exact(half),
+                        budget,
+                        cancel,
+                    )?);
+                }
+                _ => inside.push(factor.clone()),
+            },
+            _ => inside.push(factor.clone()),
+        }
+    }
+    if !inside.is_empty() {
+        outside.push(sqrt(mul(inside, budget, cancel)?, budget, cancel)?);
+    }
+    tidy(&mul(outside, budget, cancel)?, budget, cancel)
 }

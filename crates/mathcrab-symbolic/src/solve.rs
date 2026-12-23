@@ -8,6 +8,7 @@ use crate::command::{Solution, SolveResult};
 use crate::error::{CancelFlag, DomainError, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, Equation, Symbol, SymbolicExpr, SymbolicFunction};
+use crate::sampling;
 use crate::util;
 
 /// Solve modifier matching Mathcad's symbolic `solve` options.
@@ -21,7 +22,8 @@ pub enum SolveModifier {
     Real,
     /// Return all complex roots on principal branches.
     Complex,
-    /// Apply maximal simplification to root expressions.
+    /// Return complete solution families, writing periodic ones with the
+    /// integer parameter `_n`.
     Fully,
     /// Return all roots, including secondary inverse-trigonometric branches.
     All,
@@ -122,7 +124,10 @@ impl<'a> SolveCtx<'a> {
 
 fn condition_is_trivial(condition: &Condition) -> bool {
     match condition {
-        Condition::NonZero(expr) => expr.is_known_nonzero(),
+        Condition::NonZero(expr) => {
+            expr.is_known_nonzero()
+                || sampling::constant_value(expr).is_some_and(|value| value.abs() > 1.0e-9)
+        }
         Condition::Positive(expr) => {
             matches!(expr, SymbolicExpr::Exact(value) if value.is_positive())
         }
@@ -163,13 +168,23 @@ pub(crate) fn solve_equation(
     let mut ctx = SolveCtx::new(budget, cancel, modifier);
     let roots = ctx.solve_zero(&residual, variable, 1)?;
     let mut conditions: Vec<Condition> = ctx.conditions.into_iter().collect();
-    let roots = match modifier {
-        SolveModifier::Real => roots
-            .into_iter()
-            .filter(|(value, _)| is_definitely_real(value))
-            .collect::<Vec<_>>(),
-        _ => roots,
-    };
+    let mut kept = Vec::with_capacity(roots.len());
+    for (value, multiplicity) in roots {
+        if (modifier == SolveModifier::Real && !is_real_root(&value))
+            || is_extraneous(&residual, variable, &value, budget, cancel)?
+        {
+            continue;
+        }
+        if value.contains_symbol(&family_parameter()) {
+            let parameter = SymbolicExpr::Symbol(family_parameter());
+            let integer = Condition::Integer(parameter);
+            if !conditions.contains(&integer) {
+                conditions.push(integer);
+            }
+        }
+        kept.push((value, multiplicity));
+    }
+    let roots = kept;
     if roots.is_empty() {
         return Ok(SolveResult::NoSolution);
     }
@@ -182,6 +197,82 @@ pub(crate) fn solve_equation(
         conditions,
         residual: None,
     })
+}
+
+/// Integer parameter of a periodic solution family.
+fn family_parameter() -> Symbol {
+    Symbol::new("_n")
+}
+
+fn is_real_root(value: &SymbolicExpr) -> bool {
+    match sampling::constant_value(value) {
+        Some(number) => number.im.abs() <= 1.0e-9 * number.abs().max(1.0),
+        None => is_definitely_real(value),
+    }
+}
+
+/// Whether `root` numerically fails the equation. Squaring and inverting
+/// introduce such roots. With free parameters, only a failure for every trial
+/// assignment counts, because a branch may be valid for some signs only.
+fn is_extraneous(
+    residual: &SymbolicExpr,
+    variable: &Symbol,
+    root: &SymbolicExpr,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<bool, SymbolicError> {
+    let mut parameters = residual.symbols();
+    parameters.remove(variable);
+    parameters.extend(root.symbols());
+    let mut compared = false;
+    for (start, step) in [(13, 7), (6, 4), (-17, 5)] {
+        let mut equation = residual.clone();
+        let mut value = root.clone();
+        for (index, parameter) in parameters.iter().enumerate() {
+            let at = if *parameter == family_parameter() {
+                util::one()
+            } else {
+                util::rational(start + step * index as i128, 10, budget)?
+            };
+            equation = util::substitute_var(&equation, parameter, &at, budget, cancel)?;
+            value = match util::substitute_var(&value, parameter, &at, budget, cancel) {
+                Ok(value) => value,
+                Err(SymbolicError::Cancelled) => return Err(SymbolicError::Cancelled),
+                Err(_) => return Ok(false),
+            };
+        }
+        let Some(value) = sampling::constant_value(&value) else {
+            return Ok(false);
+        };
+        let terms = match &equation {
+            SymbolicExpr::Add(terms) => terms.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let mut sum = (0.0, 0.0);
+        let mut scale = 1.0_f64;
+        for term in terms {
+            let Some(term) = sampling::sample(term, variable, value) else {
+                // Undefined at the root but defined next to it, like
+                // x*ln(x) at 0: not a solution.
+                let near = sampling::Complex {
+                    re: value.re + 1.0e-6,
+                    ..value
+                };
+                let isolated = sampling::sample(term, variable, near).is_some();
+                return Ok(isolated && parameters.is_empty());
+            };
+            sum = (sum.0 + term.re, sum.1 + term.im);
+            scale = scale.max(term.abs());
+        }
+        if f64::hypot(sum.0, sum.1) <= 1.0e-6 * scale {
+            return Ok(false);
+        }
+        compared = true;
+        if parameters.is_empty() {
+            break;
+        }
+    }
+    Ok(compared)
 }
 
 fn finalize_roots(
@@ -311,6 +402,13 @@ impl<'a> SolveCtx<'a> {
         if let Some(atom) = find_radical_atom(&expr, variable) {
             return self.solve_radical(&expr, &atom, variable, depth);
         }
+        if let Some(roots) = self.solve_exponential(&expr, variable, depth)? {
+            return Ok(roots);
+        }
+        if let Some(roots) = self.solve_logarithm_sum(&expr, variable, depth)? {
+            return Ok(roots);
+        }
+        let expr = self.unify_sine_cosine(&expr, variable)?;
         // Transcendental principal branches.
         if let Some(atom) = find_transcendental_atom(&expr, variable) {
             return self.solve_transcendental(&expr, &atom, variable, depth);
@@ -331,11 +429,27 @@ impl<'a> SolveCtx<'a> {
             });
         };
         let degree = coefficients.keys().next_back().copied().unwrap_or(0);
+        let lowest = coefficients.keys().next().copied().unwrap_or(0);
+        if lowest > 0 && lowest < degree {
+            // x^k * p(x) = 0
+            let terms = coefficients
+                .iter()
+                .map(|(power, coefficient)| {
+                    let power = util::integer(i128::from(power - lowest), self.budget)?;
+                    let x = SymbolicExpr::Symbol(variable.clone());
+                    let power = util::pow(x, power, self.budget, self.cancel)?;
+                    util::mul(vec![coefficient.clone(), power], self.budget, self.cancel)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let rest = util::add(terms, self.budget, self.cancel)?;
+            let mut roots = self.solve_zero(&rest, variable, depth + 1)?;
+            roots.push((util::zero(), lowest));
+            return Ok(roots);
+        }
         match degree {
-            0 => Err(SymbolicError::Unsupported {
-                operation: "solve",
-                reason: "constant equation has no roots".into(),
-            }),
+            _ if degree == lowest => Ok(vec![(util::zero(), degree)]),
+            // The variable cancels and leaves a nonzero constant.
+            0 => Ok(Vec::new()),
             1 => self.solve_linear_coeffs(&coefficients),
             2 => self.solve_quadratic_coeffs(&coefficients),
             3 => self.solve_cubic_coeffs(&coefficients, variable),
@@ -399,7 +513,7 @@ impl<'a> SolveCtx<'a> {
             let root = util::div(negative_b, two_a, self.budget, self.cancel)?;
             return Ok(vec![(root, 2)]);
         }
-        let sqrt_discriminant = principal_sqrt(&discriminant, self.budget, self.cancel)?;
+        let sqrt_discriminant = self.symmetric_sqrt(&discriminant)?;
         let minus = util::sub(
             negative_b.clone(),
             sqrt_discriminant.clone(),
@@ -414,6 +528,15 @@ impl<'a> SolveCtx<'a> {
         let root_one = util::div(minus, two_a.clone(), self.budget, self.cancel)?;
         let root_two = util::div(plus, two_a, self.budget, self.cancel)?;
         Ok(vec![(root_one, 1), (root_two, 1)])
+    }
+
+    /// Square root whose negative is a root as well, so `sqrt(a^2)` may be `a`.
+    fn symmetric_sqrt(&self, arg: &SymbolicExpr) -> Result<SymbolicExpr, SymbolicError> {
+        if arg.symbols().is_empty() {
+            return principal_sqrt(arg, self.budget, self.cancel);
+        }
+        let arg = util::tidy(arg, self.budget, self.cancel)?;
+        util::even_root(&arg, self.budget, self.cancel)
     }
 
     fn solve_biquadratic_coeffs(
@@ -434,7 +557,7 @@ impl<'a> SolveCtx<'a> {
                 roots.push((util::zero(), multiplicity.saturating_mul(2)));
                 continue;
             }
-            let sqrt_y = principal_sqrt(&y, self.budget, self.cancel)?;
+            let sqrt_y = self.symmetric_sqrt(&y)?;
             let negative = util::neg(sqrt_y.clone(), self.budget, self.cancel)?;
             roots.push((sqrt_y, multiplicity));
             roots.push((negative, multiplicity));
@@ -447,6 +570,30 @@ impl<'a> SolveCtx<'a> {
         coefficients: &BTreeMap<u32, SymbolicExpr>,
         _variable: &Symbol,
     ) -> Result<Vec<(SymbolicExpr, u32)>, SymbolicError> {
+        if coefficients.keys().all(|degree| matches!(degree, 0 | 3))
+            && coefficients
+                .values()
+                .any(|value| !matches!(value, SymbolicExpr::Exact(_)))
+            && let (Some(a), Some(b)) = (coefficients.get(&3), coefficients.get(&0))
+        {
+            // a*x^3 + b = 0
+            if !a.is_known_nonzero() {
+                self.add_condition(Condition::NonZero(a.clone()))?;
+            }
+            let root = util::formula(
+                "cbrt(-$b/$a)",
+                &[("a", a), ("b", b)],
+                self.budget,
+                self.cancel,
+            )?;
+            let mut roots = vec![(root.clone(), 1)];
+            for conjugate in [false, true] {
+                let omega = omega_expr(conjugate, self.budget, self.cancel)?;
+                let turned = util::mul(vec![root.clone(), omega], self.budget, self.cancel)?;
+                roots.push((turned, 1));
+            }
+            return Ok(roots);
+        }
         let mut exact = Vec::with_capacity(4);
         for degree in 0..=3 {
             let coefficient = coefficients
@@ -807,6 +954,17 @@ impl<'a> SolveCtx<'a> {
         variable: &Symbol,
         depth: usize,
     ) -> Result<Vec<(SymbolicExpr, u32)>, SymbolicError> {
+        // Squaring a sum leaves cross terms that must be multiplied out.
+        let expanded = crate::keywords::expand_expression(expr, self.budget, self.cancel)?;
+        let expr = &crate::rewrite::simplify_expression(
+            &expanded,
+            &AssumptionSet::default(),
+            self.budget,
+            false,
+            false,
+            self.cancel,
+        )?
+        .expr;
         let temp = Symbol::new("__mc_radical");
         let replaced = util::replace_subexpr(
             expr,
@@ -858,23 +1016,31 @@ impl<'a> SolveCtx<'a> {
                 args,
             } if args.len() == 1 => (args[0].clone(), 3u32),
             SymbolicExpr::Pow { base, exponent } => {
-                if let SymbolicExpr::Exact(power) = exponent.as_ref() {
-                    if *power == ExactRational::new(1, 2)? {
-                        ((**base).clone(), 2)
-                    } else if *power == ExactRational::new(1, 3)? {
-                        ((**base).clone(), 3)
-                    } else {
-                        return Err(SymbolicError::Unsupported {
-                            operation: "solve",
-                            reason: "unsupported radical exponent".into(),
-                        });
+                let power = match exponent.as_ref() {
+                    SymbolicExpr::Exact(power) => *power,
+                    // base^n = t with a symbolic n: base = t^(1/n).
+                    symbolic => {
+                        self.add_condition(Condition::NonZero(symbolic.clone()))?;
+                        let inverse =
+                            util::div(util::one(), symbolic.clone(), self.budget, self.cancel)?;
+                        let value = util::pow(target, inverse, self.budget, self.cancel)?;
+                        let equation =
+                            util::sub((**base).clone(), value, self.budget, self.cancel)?;
+                        return self.solve_zero(&equation, variable, depth + 1);
                     }
-                } else {
+                };
+                let Some(root_kind) = u32::try_from(power.denominator_i128())
+                    .ok()
+                    .filter(|kind| *kind <= 12)
+                else {
                     return Err(SymbolicError::Unsupported {
                         operation: "solve",
                         reason: "unsupported radical exponent".into(),
                     });
-                }
+                };
+                let numerator = util::integer(power.numerator_i128(), self.budget)?;
+                let base = util::pow((**base).clone(), numerator, self.budget, self.cancel)?;
+                (base, root_kind)
             }
             _ => {
                 return Err(SymbolicError::Unsupported {
@@ -905,7 +1071,7 @@ impl<'a> SolveCtx<'a> {
         for (candidate, multiplicity) in candidates.drain(..) {
             let target_at_candidate =
                 util::substitute_var(&target, variable, &candidate, self.budget, self.cancel)?;
-            if root_kind == 2 {
+            if root_kind % 2 == 0 {
                 // Principal square root equality sqrt(base) == target needs
                 // target on the non-negative real branch.
                 if let SymbolicExpr::Exact(value) = &target_at_candidate
@@ -958,44 +1124,22 @@ impl<'a> SolveCtx<'a> {
             self.budget,
             self.cancel,
         )?;
-        let Some(coefficients) =
-            util::polynomial_coeffs(&replaced, &temp, 1, self.budget, self.cancel)?
-        else {
-            return Err(SymbolicError::Unsupported {
-                operation: "solve",
-                reason: "equation is not linear in the transcendental term".into(),
-            });
-        };
-        let coefficient = coefficients.get(&1).cloned().unwrap_or_else(util::zero);
-        let constant = coefficients.get(&0).cloned().unwrap_or_else(util::zero);
-        if coefficient.is_zero() {
-            return Err(SymbolicError::Unsupported {
-                operation: "solve",
-                reason: "transcendental term cancels out".into(),
-            });
-        }
-        if !coefficient.is_known_nonzero() {
-            self.add_condition(Condition::NonZero(coefficient.clone()))?;
-        }
-        if !util::is_free_of(&coefficient, variable) || !util::is_free_of(&constant, variable) {
+        if replaced.contains_symbol(variable) {
             return Err(SymbolicError::Unsupported {
                 operation: "solve",
                 reason: "mixed algebraic/transcendental equations are not supported".into(),
             });
         }
-        let target = util::div(
-            util::neg(constant, self.budget, self.cancel)?,
-            coefficient,
-            self.budget,
-            self.cancel,
-        )?;
+        // Any equation solvable in the atom itself, not only linear ones.
+        let targets = self.solve_zero(&replaced, &temp, depth + 1)?;
         let argument = &args[0];
-        let inverses = inverse_values(*builtin, &target, self.modifier, self.budget, self.cancel)?;
-        if inverses.is_empty() {
-            return Ok(Vec::new());
+        let mut inverses = Vec::new();
+        for (target, multiplicity) in &targets {
+            let values = inverse_values(*builtin, target, self.modifier, self.budget, self.cancel)?;
+            inverses.extend(values.into_iter().map(|value| (value, *multiplicity)));
         }
         let mut all_roots = Vec::new();
-        for inverse in inverses {
+        for (inverse, multiplicity) in inverses {
             if let Some(domain_condition) =
                 transcendental_domain_condition(*builtin, argument, self.budget, self.cancel)?
             {
@@ -1003,10 +1147,306 @@ impl<'a> SolveCtx<'a> {
             }
             let equation = util::sub(argument.clone(), inverse, self.budget, self.cancel)?;
             let roots = self.solve_zero(&equation, variable, depth + 1)?;
-            all_roots.extend(roots);
+            all_roots.extend(
+                roots
+                    .into_iter()
+                    .map(|(root, inner)| (root, inner.saturating_mul(multiplicity))),
+            );
         }
         Ok(all_roots)
     }
+
+    /// Equations polynomial in one exponential: `exp(2*x) - 3*exp(x) + 2`,
+    /// `4^x = 2^x + 2`.
+    fn solve_exponential(
+        &mut self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        depth: usize,
+    ) -> Result<Option<Vec<(SymbolicExpr, u32)>>, SymbolicError> {
+        let mut atoms = Vec::new();
+        collect_exponentials(expr, variable, &mut atoms);
+        if atoms.is_empty() {
+            return Ok(None);
+        }
+        let (budget, cancel) = (self.budget, self.cancel);
+        // Every atom is `base^(slope*x + offset)`; `exp` has no base entry.
+        let mut parts = Vec::new();
+        for atom in &atoms {
+            let (base, exponent) = match atom {
+                SymbolicExpr::Pow { base, exponent } => (Some((**base).clone()), &**exponent),
+                SymbolicExpr::Call { args, .. } => (None, &args[0]),
+                _ => return Ok(None),
+            };
+            let Some((slope, offset)) = util::split_linear(exponent, variable, budget, cancel)?
+            else {
+                return Ok(None);
+            };
+            parts.push((base, slope, offset));
+        }
+        let common_base = parts
+            .iter()
+            .map(|(base, _, _)| base.clone())
+            .min_by_key(|base| match base {
+                Some(SymbolicExpr::Exact(value)) => value.to_f64().map_or(i64::MAX, |v| v as i64),
+                _ => i64::MAX,
+            })
+            .flatten();
+        let reference = parts[0].1.clone();
+        let mut ratios = Vec::new();
+        for (base, slope, _) in &parts {
+            let scale = match (base, &common_base) {
+                (base, common) if base == common => ExactRational::one(),
+                (Some(SymbolicExpr::Exact(base)), Some(SymbolicExpr::Exact(common))) => {
+                    match exact_log(*base, *common, budget) {
+                        Some(power) => ExactRational::integer_with_budget(power, budget)?,
+                        None => return Ok(None),
+                    }
+                }
+                _ => return Ok(None),
+            };
+            let ratio = util::div(slope.clone(), reference.clone(), budget, cancel)?;
+            let SymbolicExpr::Exact(ratio) = util::tidy(&ratio, budget, cancel)? else {
+                return Ok(None);
+            };
+            ratios.push(ratio.mul(scale, budget)?);
+        }
+        let denominator = ratios.iter().fold(1_i128, |lcm, ratio| {
+            let (mut a, mut b) = (lcm, ratio.denominator_i128());
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            lcm / a * ratio.denominator_i128()
+        });
+        if denominator > 12 {
+            return Ok(None);
+        }
+        // u = common_base^(reference*x/denominator)
+        let u = Symbol::new("__mc_exponential");
+        let u_expr = SymbolicExpr::Symbol(u.clone());
+        let mut replaced = expr.clone();
+        for ((atom, (base, _, offset)), ratio) in atoms.iter().zip(&parts).zip(&ratios) {
+            let power = ratio.mul(ExactRational::new(denominator, 1)?, budget)?;
+            let factor = match base {
+                _ if offset.is_zero() => util::one(),
+                Some(base) => util::pow(base.clone(), offset.clone(), budget, cancel)?,
+                None => util::builtin(BuiltinFunction::Exp, vec![offset.clone()], budget, cancel)?,
+            };
+            let power = util::pow(u_expr.clone(), SymbolicExpr::Exact(power), budget, cancel)?;
+            let value = util::mul(vec![factor, power], budget, cancel)?;
+            replaced = util::replace_subexpr(&replaced, atom, &value, budget, cancel)?;
+        }
+        if replaced.contains_symbol(variable) {
+            return Ok(None);
+        }
+        let mut roots = Vec::new();
+        for (value, multiplicity) in self.solve_zero(&replaced, &u, depth + 1)? {
+            if value.is_zero() {
+                continue;
+            }
+            let exact = match (&value, &common_base) {
+                (SymbolicExpr::Exact(value), Some(SymbolicExpr::Exact(base))) => {
+                    exact_log(*value, *base, budget)
+                }
+                _ => None,
+            };
+            let mut log = match exact {
+                Some(power) => util::integer(power, budget)?,
+                None => {
+                    let ln = |value: SymbolicExpr| {
+                        util::builtin(BuiltinFunction::Ln, vec![value], budget, cancel)
+                    };
+                    match &common_base {
+                        Some(base) => {
+                            if !base.is_known_nonzero() {
+                                self.add_condition(Condition::Positive(base.clone()))?;
+                            }
+                            util::div(ln(value)?, ln(base.clone())?, budget, cancel)?
+                        }
+                        None => ln(value)?,
+                    }
+                }
+            };
+            if self.modifier == SolveModifier::Fully {
+                // The exponential has period 2*pi*i.
+                let base = match &common_base {
+                    Some(base) => base.clone(),
+                    None => SymbolicExpr::Constant(Constant::E),
+                };
+                log = util::formula(
+                    "$l + 2*pi*i*$n/ln($b)",
+                    &[
+                        ("l", &log),
+                        ("b", &base),
+                        ("n", &SymbolicExpr::Symbol(family_parameter())),
+                    ],
+                    budget,
+                    cancel,
+                )?;
+            }
+            if !reference.is_known_nonzero() {
+                self.add_condition(Condition::NonZero(reference.clone()))?;
+            }
+            let scale = util::integer(denominator, budget)?;
+            let root = util::formula(
+                "$d*$l/$r",
+                &[("d", &scale), ("l", &log), ("r", &reference)],
+                budget,
+                cancel,
+            )?;
+            roots.push((root, multiplicity));
+        }
+        Ok(Some(roots))
+    }
+
+    /// `ln(x) + ln(x - 1) = c` by multiplying the arguments.
+    fn solve_logarithm_sum(
+        &mut self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        depth: usize,
+    ) -> Result<Option<Vec<(SymbolicExpr, u32)>>, SymbolicError> {
+        let SymbolicExpr::Add(terms) = expr else {
+            return Ok(None);
+        };
+        let (budget, cancel) = (self.budget, self.cancel);
+        let mut constant = Vec::new();
+        let mut powers = Vec::new();
+        for term in terms {
+            if !term.contains_symbol(variable) {
+                constant.push(term.clone());
+                continue;
+            }
+            let (coefficient, call) = match term {
+                SymbolicExpr::Mul(factors) => match factors.as_slice() {
+                    [SymbolicExpr::Exact(value), call] if value.is_integer() => (*value, call),
+                    _ => return Ok(None),
+                },
+                call => (ExactRational::one(), call),
+            };
+            let SymbolicExpr::Call {
+                function: SymbolicFunction::Builtin(BuiltinFunction::Ln),
+                args,
+            } = call
+            else {
+                return Ok(None);
+            };
+            powers.push(util::pow(
+                args[0].clone(),
+                SymbolicExpr::Exact(coefficient),
+                budget,
+                cancel,
+            )?);
+        }
+        if powers.len() < 2 {
+            return Ok(None);
+        }
+        let product = util::mul(powers, budget, cancel)?;
+        let target = util::neg(util::add(constant, budget, cancel)?, budget, cancel)?;
+        let target = util::builtin(BuiltinFunction::Exp, vec![target], budget, cancel)?;
+        let target = util::tidy(&target, budget, cancel)?;
+        let equation = util::sub(product, target, budget, cancel)?;
+        self.solve_zero(&equation, variable, depth + 1).map(Some)
+    }
+
+    /// Eliminate whichever of `sin(u)` and `cos(u)` only occurs squared.
+    fn unify_sine_cosine(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let (budget, cancel) = (self.budget, self.cancel);
+        let Some(SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(BuiltinFunction::Sin | BuiltinFunction::Cos),
+            args,
+        }) = find_transcendental_atom(expr, variable)
+        else {
+            return Ok(expr.clone());
+        };
+        let call = |kind| util::builtin(kind, args.clone(), budget, cancel);
+        let sin = call(BuiltinFunction::Sin)?;
+        let cos = call(BuiltinFunction::Cos)?;
+        for (removed, kept) in [(&cos, &sin), (&sin, &cos)] {
+            let temp = Symbol::new("__mc_squared");
+            let replaced = util::replace_subexpr(
+                expr,
+                removed,
+                &SymbolicExpr::Symbol(temp.clone()),
+                budget,
+                cancel,
+            )?;
+            let Some(coefficients) = util::polynomial_coeffs(&replaced, &temp, 8, budget, cancel)?
+            else {
+                continue;
+            };
+            if coefficients.len() < 2 && !coefficients.contains_key(&2)
+                || coefficients.keys().any(|power| power % 2 != 0)
+                || !replaced.contains_symbol(variable)
+            {
+                continue;
+            }
+            let terms = coefficients
+                .iter()
+                .map(|(power, coefficient)| {
+                    let half = util::integer(i128::from(power / 2), budget)?;
+                    util::formula(
+                        "$c*(1 - $k^2)^$m",
+                        &[("c", coefficient), ("k", kept), ("m", &half)],
+                        budget,
+                        cancel,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return util::add(terms, budget, cancel);
+        }
+        Ok(expr.clone())
+    }
+}
+
+/// Exponentials `exp(..)` and `b^(..)` that depend on the variable.
+fn collect_exponentials(expr: &SymbolicExpr, variable: &Symbol, atoms: &mut Vec<SymbolicExpr>) {
+    if !expr.contains_symbol(variable) {
+        return;
+    }
+    match expr {
+        SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(BuiltinFunction::Exp),
+            ..
+        } => {
+            if !atoms.contains(expr) {
+                atoms.push(expr.clone());
+            }
+        }
+        SymbolicExpr::Pow { base, exponent }
+            if exponent.contains_symbol(variable) && !base.contains_symbol(variable) =>
+        {
+            if !atoms.contains(expr) {
+                atoms.push(expr.clone());
+            }
+        }
+        SymbolicExpr::Add(children)
+        | SymbolicExpr::Mul(children)
+        | SymbolicExpr::Call { args: children, .. } => {
+            for child in children {
+                collect_exponentials(child, variable, atoms);
+            }
+        }
+        SymbolicExpr::Pow { base, .. } => collect_exponentials(base, variable, atoms),
+        _ => {}
+    }
+}
+
+/// Integer `k` with `base^k = value`, for positive rationals.
+fn exact_log(value: ExactRational, base: ExactRational, budget: &SymbolicBudget) -> Option<i128> {
+    if !value.is_positive() || !base.is_positive() || base.is_one() {
+        return None;
+    }
+    let estimate = value.to_f64().ok()?.ln() / base.to_f64().ok()?.ln();
+    let power = estimate.round();
+    if (estimate - power).abs() > 1.0e-9 || power.abs() > 120.0 {
+        return None;
+    }
+    (base.pow_i32(power as i32, budget).ok()? == value).then_some(power as i128)
 }
 
 fn transcendental_domain_condition(
@@ -1049,7 +1489,35 @@ fn inverse_values(
             util::builtin(function, vec![arg], budget, cancel)
         };
     let mut values = Vec::new();
+    if modifier == SolveModifier::Fully {
+        let families: &[&str] = match builtin {
+            BuiltinFunction::Sin if target.is_zero() => &["pi*$n"],
+            BuiltinFunction::Cos if target.is_zero() => &["pi/2 + pi*$n"],
+            BuiltinFunction::Sin => &["asin($t) + 2*pi*$n", "pi - asin($t) + 2*pi*$n"],
+            BuiltinFunction::Cos => &["acos($t) + 2*pi*$n", "-acos($t) + 2*pi*$n"],
+            BuiltinFunction::Tan => &["atan($t) + pi*$n"],
+            _ => &[],
+        };
+        if !families.is_empty() {
+            let parameter = SymbolicExpr::Symbol(family_parameter());
+            return families
+                .iter()
+                .map(|family| {
+                    util::formula(family, &[("t", target), ("n", &parameter)], budget, cancel)
+                })
+                .collect();
+        }
+    }
     match builtin {
+        BuiltinFunction::Abs => {
+            if sampling::constant_real(target).is_some_and(|value| value < 0.0) {
+                return Ok(Vec::new());
+            }
+            values.push(target.clone());
+            if !target.is_zero() {
+                values.push(util::neg(target.clone(), budget, cancel)?);
+            }
+        }
         BuiltinFunction::Exp => {
             if target.is_zero() {
                 return Ok(Vec::new());
@@ -1154,9 +1622,8 @@ fn find_radical_atom(expr: &SymbolicExpr, variable: &Symbol) -> Option<SymbolicE
         } if args.len() == 1 && args[0].contains_symbol(variable) => Some(expr.clone()),
         SymbolicExpr::Pow { base, exponent } => {
             if base.contains_symbol(variable)
-                && let SymbolicExpr::Exact(value) = exponent.as_ref()
-                && (value == &ExactRational::new(1, 2).unwrap_or(ExactRational::zero())
-                    || value == &ExactRational::new(1, 3).unwrap_or(ExactRational::zero()))
+                && !exponent.contains_symbol(variable)
+                && !matches!(exponent.as_ref(), SymbolicExpr::Exact(value) if value.is_integer())
             {
                 return Some(expr.clone());
             }
@@ -1194,7 +1661,8 @@ fn find_transcendental_atom(expr: &SymbolicExpr, variable: &Symbol) -> Option<Sy
         } if args.len() == 1
             && matches!(
                 builtin,
-                BuiltinFunction::Exp
+                BuiltinFunction::Abs
+                    | BuiltinFunction::Exp
                     | BuiltinFunction::Ln
                     | BuiltinFunction::Log10
                     | BuiltinFunction::Log2
@@ -1769,12 +2237,12 @@ fn try_linear_system(
             rows.swap(found, pivot_row);
         }
         let pivot = rows[pivot_row][column].clone();
-        if !pivot.is_known_nonzero() {
-            conditions.insert(Condition::NonZero(pivot.clone()));
-        }
         let pivot_inverse = util::div(util::one(), pivot, budget, cancel)?;
-        for entry in rows[pivot_row].iter_mut().skip(column) {
-            *entry = util::mul(vec![entry.clone(), pivot_inverse.clone()], budget, cancel)?;
+        // Symbolic coefficients only show that they cancel once simplified.
+        rows[pivot_row][column] = util::one();
+        for entry in rows[pivot_row].iter_mut().skip(column + 1) {
+            let scaled = util::mul(vec![entry.clone(), pivot_inverse.clone()], budget, cancel)?;
+            *entry = util::tidy(&scaled, budget, cancel)?;
         }
         for row_index in 0..rows.len() {
             if row_index == pivot_row {
@@ -1792,8 +2260,8 @@ fn try_linear_system(
                     budget,
                     cancel,
                 )?;
-                rows[row_index][j] =
-                    util::sub(rows[row_index][j].clone(), product, budget, cancel)?;
+                let difference = util::sub(rows[row_index][j].clone(), product, budget, cancel)?;
+                rows[row_index][j] = util::tidy(&difference, budget, cancel)?;
             }
         }
         pivot_columns.push(column);
@@ -1827,7 +2295,30 @@ fn try_linear_system(
                 operation: "solve",
                 reason: "linear system did not reach reduced row-echelon form".into(),
             })?;
+        // Only what the solution divides by has to be nonzero; a vanishing
+        // pivot on the way would merely have changed the elimination order.
+        collect_divisors(&row[n], conditions);
         assignment.insert(variable.clone(), row[n].clone());
     }
     Ok(LinearSystemOutcome::Unique(assignment))
+}
+
+fn collect_divisors(expr: &SymbolicExpr, conditions: &mut BTreeSet<Condition>) {
+    match expr {
+        SymbolicExpr::Pow { base, exponent } => {
+            if matches!(exponent.as_ref(), SymbolicExpr::Exact(value) if value.is_negative()) {
+                let condition = Condition::NonZero((**base).clone());
+                if !condition_is_trivial(&condition) {
+                    conditions.insert(condition);
+                }
+            }
+            collect_divisors(base, conditions);
+        }
+        SymbolicExpr::Add(children) | SymbolicExpr::Mul(children) => {
+            for child in children {
+                collect_divisors(child, conditions);
+            }
+        }
+        _ => {}
+    }
 }

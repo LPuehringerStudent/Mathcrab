@@ -7,6 +7,8 @@ use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
 use crate::util;
 
+mod poles;
+
 /// Target family for `rewrite(expr, target)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RewriteTarget {
@@ -198,8 +200,19 @@ impl<'a> RewriteCtx<'a> {
                 self.norm(&SymbolicExpr::Mul(next))?
             }
             SymbolicExpr::Pow { base, exponent } => {
+                if let Some(result) = self.even_power_rule(base, exponent)? {
+                    return self.rewrite(&result, depth + 1);
+                }
                 let base = self.rewrite(base, depth + 1)?;
                 let exponent = self.rewrite(exponent, depth + 1)?;
+                if self.target == RewriteTarget::Exp && !exponent.symbols().is_empty() {
+                    return util::formula(
+                        "exp($n*ln($b))",
+                        &[("n", &exponent), ("b", &base)],
+                        self.budget,
+                        self.cancel,
+                    );
+                }
                 self.norm(&SymbolicExpr::Pow {
                     base: Box::new(base),
                     exponent: Box::new(exponent),
@@ -230,6 +243,45 @@ impl<'a> RewriteCtx<'a> {
         Ok(transformed)
     }
 
+    /// `cos(x)^2 = 1 - sin(x)^2` and its relatives, for even powers.
+    fn even_power_rule(
+        &self,
+        base: &SymbolicExpr,
+        exponent: &SymbolicExpr,
+    ) -> Result<Option<SymbolicExpr>, SymbolicError> {
+        let (
+            SymbolicExpr::Call {
+                function: SymbolicFunction::Builtin(builtin),
+                args,
+            },
+            SymbolicExpr::Exact(power),
+        ) = (base, exponent)
+        else {
+            return Ok(None);
+        };
+        let source = match (builtin, self.target) {
+            (BuiltinFunction::Cos, RewriteTarget::Sin) => "(1 - sin($x)^2)^$n",
+            (BuiltinFunction::Sin, RewriteTarget::Cos) => "(1 - cos($x)^2)^$n",
+            (BuiltinFunction::Cosh, RewriteTarget::Sinh) => "(1 + sinh($x)^2)^$n",
+            (BuiltinFunction::Sinh, RewriteTarget::Cosh) => "(cosh($x)^2 - 1)^$n",
+            _ => return Ok(None),
+        };
+        let (Some(power), [arg]) = (power.as_integer(), args.as_slice()) else {
+            return Ok(None);
+        };
+        if power % 2 != 0 {
+            return Ok(None);
+        }
+        let half = util::integer(power / 2, self.budget)?;
+        util::formula(
+            source,
+            &[("x", arg), ("n", &half)],
+            self.budget,
+            self.cancel,
+        )
+        .map(Some)
+    }
+
     fn rewrite_call(
         &mut self,
         function: &SymbolicFunction,
@@ -239,6 +291,20 @@ impl<'a> RewriteCtx<'a> {
             && args.len() == 1
         {
             let x = args[0].clone();
+            // exp(i*v) = cos(v) + i*sin(v)
+            let euler = match self.target {
+                RewriteTarget::Sin => Some("sin($v + pi/2) + i*sin($v)"),
+                RewriteTarget::Cos => Some("cos($v) + i*cos($v - pi/2)"),
+                _ => None,
+            };
+            if *builtin == BuiltinFunction::Exp
+                && contains_imaginary(&x)
+                && let Some(source) = euler
+            {
+                let v = util::formula("-i*$x", &[("x", &x)], self.budget, self.cancel)?;
+                let v = util::tidy(&v, self.budget, self.cancel)?;
+                return util::formula(source, &[("v", &v)], self.budget, self.cancel);
+            }
             if let Some(result) = self.call_rule(*builtin, &x)? {
                 return self.norm(&result);
             }
@@ -927,14 +993,40 @@ fn split_complex_parts(expr: &SymbolicExpr) -> Option<(SymbolicExpr, SymbolicExp
                 return Some((real, imaginary));
             }
             if !contains_imaginary(expr) {
-                Some((expr.clone(), util::zero()))
-            } else {
-                None
+                return Some((expr.clone(), util::zero()));
             }
+            let SymbolicExpr::Exact(value) = exponent.as_ref() else {
+                return None;
+            };
+            if value.as_integer().is_some_and(|power| power < 0) {
+                // 1/(a + i b) = (a - i b)/(a^2 + b^2)
+                let positive = SymbolicExpr::Pow {
+                    base: base.clone(),
+                    exponent: Box::new(SymbolicExpr::Exact(
+                        value.neg(&SymbolicBudget::default()).ok()?,
+                    )),
+                };
+                let (a, b) = split_complex_parts(&positive)?;
+                let part = |source| {
+                    util::formula(
+                        source,
+                        &[("a", &a), ("b", &b)],
+                        &SymbolicBudget::default(),
+                        &crate::error::NoCancel,
+                    )
+                    .ok()
+                };
+                return Some((part("$a/($a^2 + $b^2)")?, part("-$b/($a^2 + $b^2)")?));
+            }
+            None
         }
-        SymbolicExpr::Call { args, .. } => {
+        SymbolicExpr::Call { function, args } => {
             if args.iter().any(contains_imaginary) {
-                None
+                let (SymbolicFunction::Builtin(builtin), [arg]) = (function, args.as_slice())
+                else {
+                    return None;
+                };
+                split_complex_call(*builtin, arg)
             } else {
                 Some((expr.clone(), util::zero()))
             }
@@ -947,6 +1039,45 @@ fn split_complex_parts(expr: &SymbolicExpr) -> Option<(SymbolicExpr, SymbolicExp
             }
         }
     }
+}
+
+/// Real and imaginary part of a function of a complex argument.
+fn split_complex_call(
+    builtin: BuiltinFunction,
+    arg: &SymbolicExpr,
+) -> Option<(SymbolicExpr, SymbolicExpr)> {
+    let (a, b) = split_complex_parts(arg)?;
+    let (real, imaginary) = match builtin {
+        BuiltinFunction::Exp => ("exp($a)*cos($b)", "exp($a)*sin($b)"),
+        BuiltinFunction::Sin => ("sin($a)*cosh($b)", "cos($a)*sinh($b)"),
+        BuiltinFunction::Cos => ("cos($a)*cosh($b)", "-sin($a)*sinh($b)"),
+        BuiltinFunction::Sinh => ("sinh($a)*cos($b)", "cosh($a)*sin($b)"),
+        BuiltinFunction::Cosh => ("cosh($a)*cos($b)", "sinh($a)*sin($b)"),
+        BuiltinFunction::Ln => ("ln(sqrt($a^2 + $b^2))", "atan2($b, $a)"),
+        BuiltinFunction::Sqrt => {
+            // The sign of the imaginary part follows the argument's.
+            let below = crate::sampling::constant_real(&b)? < 0.0;
+            (
+                "sqrt((sqrt($a^2 + $b^2) + $a)/2)",
+                if below {
+                    "-sqrt((sqrt($a^2 + $b^2) - $a)/2)"
+                } else {
+                    "sqrt((sqrt($a^2 + $b^2) - $a)/2)"
+                },
+            )
+        }
+        _ => return None,
+    };
+    let part = |source| {
+        util::formula(
+            source,
+            &[("a", &a), ("b", &b)],
+            &SymbolicBudget::default(),
+            &crate::error::NoCancel,
+        )
+        .ok()
+    };
+    Some((part(real)?, part(imaginary)?))
 }
 
 fn contains_imaginary(expr: &SymbolicExpr) -> bool {
@@ -1003,6 +1134,7 @@ fn polar_rewrite(
         budget,
         cancel,
     )?;
+    let angle = util::tidy(&angle, budget, cancel)?;
     let exponent = util::mul(
         vec![SymbolicExpr::Constant(Constant::ImaginaryUnit), angle],
         budget,
@@ -1022,6 +1154,21 @@ pub(crate) fn rewrite_expression(
     let canonical = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     if target == RewriteTarget::Polar {
         return polar_rewrite(&canonical, budget, cancel);
+    }
+    if target == RewriteTarget::Rectangular
+        && contains_imaginary(&canonical)
+        && !matches!(&canonical, SymbolicExpr::Call { function, .. }
+            if *function == SymbolicFunction::Builtin(BuiltinFunction::Exp))
+        && let Some((real, imaginary)) = split_complex_parts(&canonical)
+    {
+        let real = util::tidy(&real, budget, cancel)?;
+        let imaginary = util::tidy(&imaginary, budget, cancel)?;
+        return util::formula(
+            "$a + i*$b",
+            &[("a", &real), ("b", &imaginary)],
+            budget,
+            cancel,
+        );
     }
     let mut ctx = RewriteCtx {
         target,
@@ -1055,6 +1202,9 @@ pub(crate) fn continued_fraction_expression(
     if let SymbolicExpr::Exact(value) = canonical {
         return continued_fraction_rational(value, max_terms, budget, cancel);
     }
+    if let Some(value) = crate::sampling::constant_real(&canonical) {
+        return continued_fraction_constant(value, terms, budget);
+    }
     let chosen;
     let variable = match variable {
         Some(variable) => variable,
@@ -1078,10 +1228,37 @@ pub(crate) fn continued_fraction_expression(
         }
     };
     let Some(rf) = crate::poly::RationalFunction::from_expr(&canonical, budget, cancel)? else {
-        return Err(SymbolicError::Unsupported {
-            operation: "confrac",
-            reason: "continued fraction requires a rational function".into(),
-        });
+        let Some(terms) = terms else {
+            return Err(SymbolicError::Unsupported {
+                operation: "confrac",
+                reason: "the continued fraction of this function is infinite; give a term count"
+                    .into(),
+            });
+        };
+        let mut parts =
+            crate::series::continued_fraction_terms(&canonical, variable, terms, budget, cancel)?;
+        let mut tail: Option<SymbolicExpr> = None;
+        let x = SymbolicExpr::Symbol(variable.clone());
+        while let Some((coefficient, power)) = parts.pop() {
+            let power = util::integer(i128::from(power), budget)?;
+            let bindings = [("c", &coefficient), ("x", &x), ("k", &power)];
+            let numerator = if power.is_zero() {
+                coefficient
+            } else {
+                util::formula("$c*$x^$k", &bindings, budget, cancel)?
+            };
+            tail = Some(match tail {
+                None => numerator,
+                Some(inner) if parts.is_empty() => {
+                    util::add(vec![numerator, inner], budget, cancel)?
+                }
+                Some(inner) => {
+                    let denominator = util::add(vec![util::one(), inner], budget, cancel)?;
+                    util::div(numerator, denominator, budget, cancel)?
+                }
+            });
+        }
+        return Ok(tail.unwrap_or_else(util::zero));
     };
     let mut variables = rf.numerator.variables();
     variables.extend(rf.denominator.variables());
@@ -1134,6 +1311,35 @@ pub(crate) fn continued_fraction_expression(
     Ok(tail)
 }
 
+/// Leading terms of the continued fraction of an irrational constant, as far
+/// as double precision determines them.
+fn continued_fraction_constant(
+    value: f64,
+    terms: Option<u32>,
+    budget: &SymbolicBudget,
+) -> Result<SymbolicExpr, SymbolicError> {
+    const DEFAULT_TERMS: usize = 6;
+    let wanted = terms.map_or(DEFAULT_TERMS, |terms| terms as usize);
+    let error = value.abs().max(1.0) * 8.0 * f64::EPSILON;
+    let (mut low, mut high) = (value - error, value + error);
+    let mut quotients = Vec::new();
+    while quotients.len() < wanted {
+        let quotient = low.floor();
+        if quotient != high.floor() || quotient.abs() > 1.0e9 || low == quotient {
+            return Err(SymbolicError::Unsupported {
+                operation: "confrac",
+                reason: format!(
+                    "only {} terms of this constant can be determined reliably",
+                    quotients.len()
+                ),
+            });
+        }
+        quotients.push(quotient as i128);
+        (low, high) = (1.0 / (high - quotient), 1.0 / (low - quotient));
+    }
+    nested_fraction(quotients, budget)
+}
+
 fn continued_fraction_rational(
     value: ExactRational,
     max_terms: u32,
@@ -1164,6 +1370,13 @@ fn continued_fraction_rational(
         numerator = remaining;
         remaining = remainder;
     }
+    nested_fraction(quotients, budget)
+}
+
+fn nested_fraction(
+    quotients: Vec<i128>,
+    budget: &SymbolicBudget,
+) -> Result<SymbolicExpr, SymbolicError> {
     // Build an unnormalized nested tree so exact rational arithmetic does not
     // collapse the continued fraction back to the original fraction.
     let mut iterator = quotients.into_iter().rev();
@@ -1227,11 +1440,8 @@ fn laplace_transform(
         let s2 = util::pow(s_expr, util::integer(2, budget)?, budget, cancel)?;
         return util::div(util::one(), s2, budget, cancel);
     }
-    if let SymbolicExpr::Pow { base, exponent } = &expr
-        && matches!(base.as_ref(), SymbolicExpr::Symbol(symbol) if symbol == t)
-        && let SymbolicExpr::Exact(power) = exponent.as_ref()
-    {
-        return laplace_power(*power, s, budget, cancel);
+    if let Some(power) = power_of(&expr, t) {
+        return laplace_power(power, s, budget, cancel);
     }
     // Polynomial in t with symbolic coefficients.
     if let Some(coefficients) =
@@ -1425,6 +1635,22 @@ fn laplace_transform(
             return util::add(terms, budget, cancel);
         }
     }
+    if let Some(sum) = crate::calculus::linearize_trigonometric(&expr, t, budget, cancel)?
+        .filter(|sum| *sum != expr)
+    {
+        return laplace_transform(&sum, t, s, budget, cancel, depth + 1);
+    }
+    // Powers of hyperbolic functions and products of sums, term by term.
+    let exponential = if matches!(&expr, SymbolicExpr::Pow { .. } | SymbolicExpr::Mul(_)) {
+        rewrite_expression(&expr, RewriteTarget::Exp, budget, cancel)?
+    } else {
+        expr.clone()
+    };
+    let expanded = crate::keywords::expand_expression(&exponential, budget, cancel)?;
+    let expanded = util::tidy(&expanded, budget, cancel)?;
+    if matches!(expanded, SymbolicExpr::Add(_)) && !contains_imaginary(&expanded) {
+        return laplace_transform(&expanded, t, s, budget, cancel, depth + 8);
+    }
     Err(SymbolicError::Unsupported {
         operation: "laplace",
         reason: "expression is outside the supported Laplace table and properties".into(),
@@ -1457,22 +1683,57 @@ fn laplace_power(
             cancel,
         );
     }
-    if power == ExactRational::new(1, 2)? {
+    if power.denominator_i128() == 2 && power.numerator_i128() >= -1 {
+        // Gamma(p + 1) = sqrt(pi) * (1/2)(3/2)...p
+        let mut gamma = ExactRational::one();
+        for odd in (1..=power.numerator_i128()).step_by(2) {
+            gamma = gamma.mul(ExactRational::new_with_budget(odd, 2, budget)?, budget)?;
+        }
         let sqrt_pi = util::sqrt(SymbolicExpr::Constant(Constant::Pi), budget, cancel)?;
-        let s3 = util::pow(s_expr, util::rational(3, 2, budget)?, budget, cancel)?;
-        let numerator = util::mul(vec![sqrt_pi], budget, cancel)?;
-        let denominator = util::mul(vec![util::integer(2, budget)?, s3], budget, cancel)?;
+        let numerator = util::integer(gamma.numerator_i128(), budget)?;
+        let numerator = util::mul(vec![numerator, sqrt_pi], budget, cancel)?;
+        let exponent = power.add(ExactRational::one(), budget)?;
+        let root = if power.is_negative() {
+            util::sqrt(s_expr, budget, cancel)?
+        } else {
+            util::pow(s_expr, SymbolicExpr::Exact(exponent), budget, cancel)?
+        };
+        let denominator = util::integer(gamma.denominator_i128(), budget)?;
+        let denominator = util::mul(vec![denominator, root], budget, cancel)?;
         return util::div(numerator, denominator, budget, cancel);
-    }
-    if power == ExactRational::new(-1, 2)? {
-        let sqrt_pi = util::sqrt(SymbolicExpr::Constant(Constant::Pi), budget, cancel)?;
-        let sqrt_s = util::sqrt(s_expr, budget, cancel)?;
-        return util::div(sqrt_pi, sqrt_s, budget, cancel);
     }
     Err(SymbolicError::Unsupported {
         operation: "laplace",
-        reason: "laplace table only includes integer and half-integer powers".into(),
+        reason: "powers must be integers or half-integers above -1".into(),
     })
+}
+
+/// Exponent `p` when `expr` is `t^p`, also written with `sqrt(t)`.
+fn power_of(expr: &SymbolicExpr, variable: &Symbol) -> Option<ExactRational> {
+    match expr {
+        SymbolicExpr::Symbol(symbol) if symbol == variable => Some(ExactRational::one()),
+        SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(BuiltinFunction::Sqrt),
+            args,
+        } => power_of(args.first()?, variable)?
+            .mul(ExactRational::new(1, 2).ok()?, &SymbolicBudget::default())
+            .ok(),
+        SymbolicExpr::Pow { base, exponent } => match exponent.as_ref() {
+            SymbolicExpr::Exact(power) => power_of(base, variable)?
+                .mul(*power, &SymbolicBudget::default())
+                .ok(),
+            _ => None,
+        },
+        SymbolicExpr::Mul(factors) => {
+            factors
+                .iter()
+                .try_fold(ExactRational::zero(), |sum, factor| {
+                    sum.add(power_of(factor, variable)?, &SymbolicBudget::default())
+                        .ok()
+                })
+        }
+        _ => None,
+    }
 }
 
 fn extract_exponential_factor(
@@ -1555,6 +1816,28 @@ fn inverse_laplace_transform(
             return util::mul(vec![coefficient, transformed], budget, cancel);
         }
     }
+    if let Some(power) = power_of(&expr, s)
+        && power.denominator_i128() == 2
+        && power.is_negative()
+    {
+        // s^(-p) -> t^(p-1)/Gamma(p)
+        let shifted = power.neg(budget)?.sub(ExactRational::one(), budget)?;
+        let forward = laplace_power(shifted, s, budget, cancel)?;
+        let scale = util::mul(
+            vec![forward, util::div(util::one(), expr, budget, cancel)?],
+            budget,
+            cancel,
+        )?;
+        let scale = util::tidy(&scale, budget, cancel)?;
+        let power = util::pow(
+            SymbolicExpr::Symbol(t.clone()),
+            SymbolicExpr::Exact(shifted),
+            budget,
+            cancel,
+        )?;
+        let result = util::div(power, scale, budget, cancel)?;
+        return util::tidy(&result, budget, cancel);
+    }
     // Decompose as numerator/denominator in s when rational in s.
     let Some((numerator, denominator)) =
         crate::solve::split_rational_expression(&expr, s, budget, cancel)?
@@ -1562,7 +1845,61 @@ fn inverse_laplace_transform(
         // Table forms like 1/s may already be Pow(s,-1).
         return inverse_laplace_rational(&expr, &util::one(), s, t, budget, cancel);
     };
+    if needs_pole_expansion(&numerator, &denominator, s, budget, cancel)? {
+        return poles::inverse_laplace(&expr, (&numerator, &denominator), s, t, budget, cancel);
+    }
     inverse_laplace_rational(&numerator, &denominator, s, t, budget, cancel)
+}
+
+/// Whether a proper rational function falls outside the direct table: above
+/// degree two, already factored, or a damped quadratic with rational poles.
+fn needs_pole_expansion(
+    numerator: &SymbolicExpr,
+    denominator: &SymbolicExpr,
+    variable: &Symbol,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<bool, SymbolicError> {
+    let coeffs = |expr| util::polynomial_coeffs(expr, variable, 16, budget, cancel);
+    let (Some(numerator), Some(bottom)) = (coeffs(numerator)?, coeffs(denominator)?) else {
+        return Ok(false);
+    };
+    let degree = |coeffs: &std::collections::BTreeMap<u32, SymbolicExpr>| {
+        coeffs.keys().next_back().copied().unwrap_or(0)
+    };
+    if degree(&numerator) >= degree(&bottom) {
+        return Ok(false);
+    }
+    if degree(&bottom) > 2 {
+        return Ok(true);
+    }
+    if degree(&bottom) < 2 || !bottom.contains_key(&1) {
+        return Ok(false);
+    }
+    let exact = |power| match bottom.get(&power) {
+        None => Some(ExactRational::zero()),
+        Some(SymbolicExpr::Exact(value)) => Some(*value),
+        Some(_) => None,
+    };
+    let (Some(c), Some(b), Some(a)) = (exact(0), exact(1), exact(2)) else {
+        // Symbolic poles are only known when the factors are.
+        return Ok(!matches!(
+            denominator,
+            SymbolicExpr::Add(_) | SymbolicExpr::Pow { .. }
+        ));
+    };
+    let four = ExactRational::new(4, 1)?;
+    let discriminant = b
+        .mul(b, budget)?
+        .sub(four.mul(a, budget)?.mul(c, budget)?, budget)?;
+    if !discriminant.is_positive() {
+        return Ok(false);
+    }
+    let root = util::sqrt(SymbolicExpr::Exact(discriminant), budget, cancel)?;
+    Ok(matches!(
+        util::tidy(&root, budget, cancel)?,
+        SymbolicExpr::Exact(_)
+    ))
 }
 
 fn inverse_laplace_rational(
@@ -1678,7 +2015,11 @@ fn inverse_laplace_rational(
             }
             Some(0) => (util::one(), t_expr),
             _ => {
-                let w = util::sqrt(a2.clone(), budget, cancel)?;
+                let w = if matches!(a2, SymbolicExpr::Exact(_)) {
+                    util::sqrt(a2.clone(), budget, cancel)?
+                } else {
+                    util::even_root(&util::tidy(&a2, budget, cancel)?, budget, cancel)?
+                };
                 let wt = util::mul(vec![w.clone(), t_expr], budget, cancel)?;
                 (
                     util::builtin(BuiltinFunction::Cos, vec![wt.clone()], budget, cancel)?,
@@ -1824,6 +2165,31 @@ fn fourier_transform(
     }
     if let Some(result) = lorentzian_fourier(&expr, t, w, budget, cancel)? {
         return Ok(result);
+    }
+    // t^n f(t) -> i^n d^n/dw^n F(w)
+    if let SymbolicExpr::Mul(factors) = &expr
+        && let Some((index, power)) = factors.iter().enumerate().find_map(|(index, factor)| {
+            let power = power_of(factor, t)?.as_integer()?;
+            Some((
+                index,
+                u32::try_from(power).ok().filter(|power| *power <= 8)?,
+            ))
+        })
+    {
+        let mut rest = factors.clone();
+        rest.remove(index);
+        let rest = util::mul(rest, budget, cancel)?;
+        let transformed = fourier_transform(&rest, t, w, budget, cancel, depth + 1)?;
+        let derivative =
+            crate::calculus::differentiate_expression(&transformed, w, power, budget, cancel)?.expr;
+        let turn = util::pow(
+            SymbolicExpr::Constant(Constant::ImaginaryUnit),
+            util::integer(i128::from(power), budget)?,
+            budget,
+            cancel,
+        )?;
+        let result = util::mul(vec![turn, derivative], budget, cancel)?;
+        return util::tidy(&result, budget, cancel);
     }
     Err(SymbolicError::Unsupported {
         operation: "fourier",
@@ -2636,11 +3002,24 @@ fn inverse_z_transform(
         },
     )?;
     let num_degree = num_coeffs.keys().next_back().copied().unwrap_or(0);
-    if num_degree != 1 || num_coeffs.contains_key(&0) {
+    let den_degree = util::polynomial_coeffs(&denominator, z, 16, budget, cancel)?
+        .and_then(|coeffs| coeffs.keys().next_back().copied())
+        .ok_or(SymbolicError::Unsupported {
+            operation: "invztrans",
+            reason: "inverse Z denominator is not polynomial in z".into(),
+        })?;
+    if num_degree > den_degree {
         return Err(SymbolicError::Unsupported {
             operation: "invztrans",
-            reason: "inverse Z transform requires numerator proportional to z".into(),
+            reason: "an improper fraction is not the transform of a causal sequence".into(),
         });
+    }
+    let single_pole = match &denominator {
+        SymbolicExpr::Pow { base, .. } => util::split_linear(base, z, budget, cancel)?.is_some(),
+        other => util::split_linear(other, z, budget, cancel)?.is_some(),
+    };
+    if num_degree != 1 || num_coeffs.contains_key(&0) || !single_pole {
+        return poles::inverse_z(&expr, (&numerator, &denominator), z, n, budget, cancel);
     }
     let numerator_coefficient = num_coeffs.get(&1).cloned().unwrap_or_else(util::zero);
     // Denominator must be (a*z+b)^k with a nonzero.
@@ -2719,12 +3098,16 @@ fn inverse_z_transform(
     } else {
         util::mul(falling_factors, budget, cancel)?
     };
-    let pole_shift_power = util::pow(
-        pole.clone(),
-        util::integer(i128::from(multiplicity.saturating_sub(1)), budget)?,
-        budget,
-        cancel,
-    )?;
+    let pole_shift_power = if multiplicity == 1 {
+        util::one()
+    } else {
+        util::pow(
+            pole.clone(),
+            util::integer(i128::from(multiplicity.saturating_sub(1)), budget)?,
+            budget,
+            cancel,
+        )?
+    };
     let denominator = util::mul(
         vec![SymbolicExpr::Exact(factorial), pole_shift_power],
         budget,
