@@ -2456,7 +2456,7 @@ fn malformed_startup_files_show_an_error_banner_and_keep_a_blank_document() {
                 .into_bytes(),
         ),
         ("deep.mcrab", "[".repeat(50_000).into_bytes()),
-        ("nul.mcrab", b"\0\0\0\0".to_vec()),
+        ("nul-bytes.mcrab", b"\0\0\0\0".to_vec()),
     ];
     let mut paths: Vec<PathBuf> = cases
         .iter()

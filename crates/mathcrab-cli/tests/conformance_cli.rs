@@ -2203,7 +2203,7 @@ fn hostile_inputs_never_panic_and_return_documented_exit_codes() {
         assert_no_panic(&out, name);
     }
 
-    // Odd/huge Unicode, NUL byte in text, UTF-8 BOM in text, very long line.
+    // Odd/huge Unicode, NUL byte in text, very long line.
     let long_valid_line = format!("{}1 =", "0 + ".repeat(4000));
     let unicode_ok = temp.write(
         "unicode_ok.txt",
@@ -2219,9 +2219,8 @@ fn hostile_inputs_never_panic_and_return_documented_exit_codes() {
     let json = parse_cli_json_stdout(&out, "unicode ok json");
     assert_eq!(json.as_object()["results"].as_array().len(), 2);
 
-    let odd_err_cases: [(&str, &[u8]); 6] = [
-        ("nul.txt", b"1 + \x00 2\n"),
-        ("bom.txt", "\u{feff}1 + 1\n".as_bytes()),
+    let odd_err_cases: [(&str, &[u8]); 5] = [
+        ("nul-bytes.txt", b"1 + \x00 2\n"),
         ("eof-str.txt", b"\"unterminated"),
         ("eof-call.txt", b"sin(1,"),
         ("eof-vec.txt", b"[1, 2"),
@@ -2337,4 +2336,49 @@ fn deep_recursion_on_large_stack_reports_clean_error_and_allows_deep_valid_calls
             .as_str()
             .contains("recursion limit of 256 exceeded while calling fact")
     );
+}
+
+#[test]
+fn file_functions_work_inside_the_worksheet_folder_only() {
+    let temp = TempDir::new("file-functions");
+    let folder = temp.path().join("sheet");
+    fs::create_dir(&folder).unwrap();
+    temp.write("secret.csv", "1");
+    let sheet = temp.write(
+        "sheet/io.txt",
+        "WRITECSV(\"out.csv\", [1, 2; 3, 4]) =\nREADCSV(\"out.csv\") =\nREADCSV(\"../secret.csv\") =\n",
+    );
+
+    for args in [vec!["run", utf8_path(&sheet)], vec![utf8_path(&sheet)]] {
+        let out = mathcrab(&args);
+        let stdout = stdout_text(&out);
+        assert_eq!(exit_code(&out), 1);
+        assert_eq!(stdout.matches("→ [1, 2; 3, 4]").count(), 2, "{stdout}");
+        assert!(stderr_text(&out).contains("line 3"));
+        assert!(folder.join("out.csv").is_file());
+    }
+}
+
+#[test]
+fn text_worksheet_may_start_with_a_byte_order_mark() {
+    let temp = TempDir::new("bom");
+    let sheet = temp.write("bom.txt", "\u{feff}1 + 1 =\r\n");
+    let out = mathcrab(&["run", utf8_path(&sheet)]);
+    assert_eq!(exit_code(&out), 0, "{}", stderr_text(&out));
+    assert!(stdout_text(&out).contains("→ 2"));
+}
+
+#[test]
+fn worksheet_origin_setting_applies() {
+    let temp = TempDir::new("origin");
+    let mut worksheet = Worksheet::new("origin");
+    worksheet.calculation.origin = 1;
+    worksheet.add(
+        Position { x: 0.0, y: 0.0 },
+        RegionKind::Math(mathcrab_parser::parse_statement("[5, 6, 7][1] =").unwrap()),
+    );
+    let path = temp.path().join("origin.mcrab");
+    mathcrab_document::write_mcrab_path(&path, &worksheet).unwrap();
+    let out = mathcrab(&["run", utf8_path(&path)]);
+    assert!(stdout_text(&out).contains("→ 5"), "{}", stdout_text(&out));
 }

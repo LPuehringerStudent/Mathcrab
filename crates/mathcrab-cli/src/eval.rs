@@ -7,8 +7,10 @@ use mathcrab_core::{
     format_value,
 };
 use mathcrab_document::{
-    ImportReport, McrabError, Worksheet, read_mcdx_bytes_with_report, read_mcrab_path,
+    ImportReport, McrabError, Worksheet, environment_for_settings, read_mcdx_bytes_with_report,
+    read_mcrab_path,
 };
+use mathcrab_io::IoPolicy;
 use mathcrab_parser::parse_statement;
 use mathcrab_symbolic::{
     CommandResult, NoCancel, SymbolicCommand, SymbolicContext, parse_command, render_canonical,
@@ -114,12 +116,14 @@ impl LoadError {
 pub(crate) fn read_text_worksheet(path: &Path) -> Result<String, LoadError> {
     let bytes = std::fs::read(path)
         .map_err(|error| LoadError::Io(format!("cannot read {}: {error}", path.display())))?;
-    String::from_utf8(bytes).map_err(|error| {
+    let text = String::from_utf8(bytes).map_err(|error| {
         LoadError::Io(format!(
             "cannot read {}: file is not valid UTF-8 ({error})",
             path.display()
         ))
-    })
+    })?;
+    // Windows editors may start the file with a byte-order mark.
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
 /// Read an `.mcdx` archive and map it into the worksheet document model along
@@ -336,9 +340,19 @@ fn execute_symbolic_command(
     }
 }
 
+/// Confine file functions such as `READCSV` to the worksheet's folder, like
+/// the desktop app does.
+pub(crate) fn worksheet_io_policy(path: &Path) -> IoPolicy {
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    IoPolicy::new(folder)
+}
+
 /// Evaluate a line-based text worksheet in reading (line) order.
-pub(crate) fn evaluate_text(src: &str) -> EvalReport {
-    let mut env = Environment::new();
+pub(crate) fn evaluate_text(src: &str, path: &Path) -> EvalReport {
+    let mut env = Environment::new().with_io_policy(worksheet_io_policy(path));
     let mut report = EvalReport::default();
     for (index, line) in src.lines().enumerate() {
         let line = line.trim();
@@ -367,8 +381,9 @@ pub(crate) fn evaluate_text(src: &str) -> EvalReport {
 ///
 /// This includes rich text inline embedded math at its exact paragraph/inline
 /// position and math regions nested inside collapsible areas or solve blocks.
-pub(crate) fn evaluate_worksheet(worksheet: &Worksheet) -> EvalReport {
-    let mut env = Environment::new();
+pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalReport {
+    let mut env =
+        environment_for_settings(&worksheet.calculation).with_io_policy(worksheet_io_policy(path));
     let mut report = EvalReport {
         options: worksheet_format_options(worksheet),
         ..EvalReport::default()
@@ -569,7 +584,10 @@ mod tests {
 
     #[test]
     fn text_evaluation_skips_comments_and_collects_errors() {
-        let report = evaluate_text("# comment\nx := 2\nmissing =\nx =\n");
+        let report = evaluate_text(
+            "# comment\nx := 2\nmissing =\nx =\n",
+            Path::new("sheet.txt"),
+        );
         assert_eq!(report.checked, 3);
         assert_eq!(report.successes.len(), 2);
         assert_eq!(report.failures.len(), 1);

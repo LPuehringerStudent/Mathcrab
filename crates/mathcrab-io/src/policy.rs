@@ -252,6 +252,14 @@ impl IoPolicy {
     }
 }
 
+/// Drop the UTF-8 byte-order mark that Excel and Notepad write on Windows.
+///
+/// Mathcad's file readers skip it too (`EfiIO` opens files with byte-order
+/// mark detection). Left in place it would corrupt the first value.
+pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 fn ensure_inside(resolved: &Path, original: &Path, base: &Path) -> Result<(), IoError> {
     if resolved.starts_with(base) {
         Ok(())
