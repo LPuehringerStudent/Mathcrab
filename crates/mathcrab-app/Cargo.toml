@@ -38,6 +38,9 @@ eframe = { version = "0.38.1", default-features = false, features = [
 ] }
 egui = "0.38.1"
 krilla = { version = "0.8.2", default-features = false, features = ["simple-text", "raster-images"] }
+# Reads installed font names, styles and glyph widths. Same version as egui, so
+# a font that parses here also parses in egui.
+skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
 rfd = "0.18.0"
 directories = "6.0.0"
 # PNG/JPEG decoding for the app icon, image regions and PDF export.

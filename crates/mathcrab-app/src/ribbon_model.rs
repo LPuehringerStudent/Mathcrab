@@ -152,18 +152,6 @@ pub struct ColorSwatch {
     pub hex: &'static str,
 }
 
-/// Font families offered by the Text Formatting Ribbon tab.
-pub const TEXT_FONT_FAMILIES: &[&str] = &[
-    "Liberation Sans",
-    "Arial",
-    "Calibri",
-    "Times New Roman",
-    "Georgia",
-    "Courier New",
-    "Verdana",
-    "Tahoma",
-];
-
 /// Font sizes in points offered by the Text Formatting Ribbon tab.
 pub const TEXT_FONT_SIZES: &[f32] = &[
     8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0, 32.0, 36.0, 48.0, 72.0,
@@ -1579,7 +1567,6 @@ mod tests {
         for &tool in InputControlTool::ALL {
             assert!(!tool.label().is_empty());
         }
-        assert!(!TEXT_FONT_FAMILIES.is_empty());
         assert!(!TEXT_FONT_SIZES.is_empty());
         assert!(!TEXT_COLOR_PALETTE.is_empty());
         assert!(!TEXT_HIGHLIGHT_PALETTE.is_empty());

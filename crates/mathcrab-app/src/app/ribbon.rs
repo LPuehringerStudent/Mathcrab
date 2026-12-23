@@ -1585,28 +1585,91 @@ fn text_formatting_tab(
     });
 }
 
-fn font_fields(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut RibbonOutput) {
-    let family = fmt
-        .and_then(|f| f.font_family.clone())
-        .unwrap_or_else(|| "Liberation Sans".to_string());
-    egui::ComboBox::from_id_salt("text_font_family")
-        .selected_text(family.clone())
+/// Searchable list of the fonts installed on this machine. Returns the family
+/// the user picked.
+fn font_family_picker(ui: &mut egui::Ui, current: Option<&str>) -> Option<String> {
+    const LIST_HEIGHT: f32 = 320.0;
+    let current = current.unwrap_or(DEFAULT_TEXT_FAMILY);
+    let query_id = ui.scope_id().with("text_font_query");
+    let mut picked = None;
+    let combo = egui::ComboBox::from_id_salt("text_font_family")
+        .selected_text(current)
         .width(128.0)
+        // Room for the search field above the list, which scrolls by itself.
+        .height(LIST_HEIGHT + 80.0)
+        .truncate()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
-            for &candidate in TEXT_FONT_FAMILIES {
-                if ui
-                    .selectable_label(family == candidate, candidate)
-                    .clicked()
-                {
-                    let family = Some(candidate.to_string());
-                    out.text_actions
-                        .push(TextFormatAction::SetFontFamily(family));
-                }
+            let fonts = system_fonts();
+            ui.set_min_width(240.0);
+            let opened_with = ui.data(|data| data.get_temp::<String>(query_id));
+            let just_opened = opened_with.is_none();
+            let mut query = opened_with.unwrap_or_default();
+            let search = ui
+                .add(
+                    egui::TextEdit::singleline(&mut query)
+                        .hint_text("Search fonts…")
+                        .desired_width(f32::INFINITY),
+                )
+                .accessible_name("Search fonts");
+            if just_opened {
+                search.request_focus();
             }
-        })
+            if !fonts.is_installed(current) {
+                let shown = fonts.resolve(Some(current), false, false).family;
+                ui.weak(format!("{current} is not installed; shown in {shown}."));
+            }
+            let matches = fonts.matching_families(&query);
+            if search.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                && !query.trim().is_empty()
+            {
+                picked = matches.first().map(|name| (*name).to_string());
+            }
+            if matches.is_empty() {
+                ui.weak("No matching fonts");
+            }
+            let row_height = ui.spacing().interact_size.y;
+            let mut list = egui::ScrollArea::vertical().max_height(LIST_HEIGHT);
+            if just_opened && let Some(row) = matches.iter().position(|name| *name == current) {
+                let step = row_height + ui.spacing().item_spacing.y;
+                list =
+                    list.vertical_scroll_offset((row as f32 * step - LIST_HEIGHT / 2.0).max(0.0));
+            } else if search.changed() {
+                list = list.vertical_scroll_offset(0.0);
+            }
+            list.show_rows(ui, row_height, matches.len(), |ui, rows| {
+                ui.set_min_width(ui.available_width());
+                for name in &matches[rows] {
+                    if ui.selectable_label(*name == current, *name).clicked() {
+                        picked = Some((*name).to_string());
+                    }
+                }
+            });
+            // The first, invisible pass only measures the popup and cannot take
+            // focus, so the list still counts as just opened after it.
+            if !ui.is_sizing_pass() {
+                ui.data_mut(|data| data.insert_temp(query_id, query));
+            }
+            if picked.is_some() {
+                ui.close();
+            }
+        });
+    combo
         .response
         .accessible_name("Font")
         .on_hover_text("Font family");
+    if combo.inner.is_none() {
+        ui.data_mut(|data| data.remove::<String>(query_id));
+    }
+    picked
+}
+
+fn font_fields(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut RibbonOutput) {
+    if let Some(family) = font_family_picker(ui, fmt.and_then(|f| f.font_family.as_deref())) {
+        out.text_actions
+            .push(TextFormatAction::SetFontFamily(Some(family)));
+    }
     let size = fmt
         .and_then(|f| f.font_size)
         .unwrap_or(DEFAULT_RICH_TEXT_FONT_SIZE);
