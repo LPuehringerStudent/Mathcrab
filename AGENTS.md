@@ -33,3 +33,9 @@ cargo test --workspace
 ```
 
 For user-visible changes, update `CHANGELOG.md` under `## [Unreleased]` and visually verify GUI changes in the running `mathcrab-app` binary.
+
+## Commit attribution
+
+Never credit an AI tool in commits or pull requests: no `Co-Authored-By` trailer for
+Claude, Codebuff or similar, and no "Generated with ..." line. The `attribution` CI job
+rejects such commits.
