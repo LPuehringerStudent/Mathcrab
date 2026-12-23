@@ -23,6 +23,7 @@ use mathcrab_render::{
 use crate::calculation::{UnitSystemSetting, environment_for_settings};
 use crate::controls::{control_definition, io_policy_for_base_dir};
 use crate::dependency::RegionId;
+use crate::display_cache::{DisplayCache, MathInputs};
 use crate::document_regions::{
     DocumentLayout, DocumentRegionDisplay, build_document_region_displays_with_statuses,
     compute_layout, disabled_region_ids, solve_block_child_ids, solve_block_role_of,
@@ -36,8 +37,7 @@ use crate::formatting::{
 use crate::include_sheets::{self, IncludeStatus};
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use crate::plot_ui::{
-    PlotRenderData, default_plot_size, environment_for_region_with_base, evaluate_plot_region,
-    plot_region_expressions,
+    PlotRenderData, default_plot_size, plot_region_expressions, walk_plot_scopes,
 };
 use crate::recalc::{
     IncrementalEngine, RegionEvaluation, RegionSpec, RegionState, full_recompute_with_settings,
@@ -46,9 +46,7 @@ use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
 use crate::solve_block_ui::{self, SolveBlockEvaluation};
 use crate::struct_editor::StructEditor;
-use crate::symbolic_bridge::{
-    SymbolicSeeds, evaluate_symbolic_statement_with_seeds, expr_to_symbolic_text,
-};
+use crate::symbolic_bridge::{SymbolicSeeds, expr_to_symbolic_text};
 use mathcrab_symbolic::{Symbol, parse_symbolic};
 
 /// Base font size for laid-out math regions, in points.
@@ -800,13 +798,11 @@ fn math_layout(
     source: Option<&str>,
     symbolic_result: Option<&str>,
     matrix_result: Option<&FormattedMatrix>,
-    defined: &HashSet<String>,
+    is_unit: &dyn Fn(&str) -> bool,
 ) -> MathLayout {
     let style = layout_style();
     let shaper = MathFontShaper;
-    let is_unit =
-        |name: &str| mathcrab_core::lookup_unit_info(name).is_some() && !defined.contains(name);
-    let options = LayoutOptions::with_unit_predicate(&is_unit);
+    let options = LayoutOptions::with_unit_predicate(is_unit);
     let body = match statement {
         Statement::SymbolicEval {
             expr,
@@ -838,7 +834,7 @@ fn math_layout(
                                     &style,
                                     &shaper,
                                     None,
-                                    Some(&is_unit),
+                                    Some(is_unit),
                                 )
                                 .0
                         })
@@ -856,7 +852,7 @@ fn math_layout(
             .and_then(|source| StructEditor::from_source(source).ok())
             .map(|editor| {
                 editor
-                    .to_layout_box_with_eval_and_units(&style, &shaper, None, Some(&is_unit))
+                    .to_layout_box_with_eval_and_units(&style, &shaper, None, Some(is_unit))
                     .0
             })
             .unwrap_or_else(|| layout_statement_with_options(statement, &style, &shaper, options)),
@@ -864,51 +860,119 @@ fn math_layout(
     MathLayout { head: None, body }
 }
 
-/// Collect variable/function names defined in reading order up to and
-/// including `target_region_id`, so worksheet names shadow physical unit
-/// symbols when styling labels.
-fn defined_names_up_to(
-    worksheet: &Worksheet,
-    editor: Option<&EditorSession>,
-    target_region_id: u64,
-) -> HashSet<String> {
-    let mut defined = HashSet::new();
-    for region in worksheet.evaluation_order() {
-        if let RegionKind::Control(control) = &region.kind {
-            defined.insert(control.variable.clone());
-        }
-        if let RegionKind::Table(table) = &region.kind {
-            for column in &table.columns {
-                defined.insert(column.name.clone());
-            }
-        }
-        if let RegionKind::Math(ws_stmt) = &region.kind {
-            let stmt = match editor.and_then(|e| e.region_parse_state(region.id)) {
-                Some(ParseState::Valid(parsed)) => Some(parsed),
-                Some(ParseState::Invalid(_)) => editor
-                    .and_then(|e| e.region_last_valid_statement(region.id))
-                    .or(Some(ws_stmt)),
-                Some(ParseState::Empty) | None => Some(ws_stmt),
+/// Facts gathered in one reading-order pass and shared by all region displays.
+struct ReadingOrder<'a> {
+    /// Reading position of each region.
+    positions: HashMap<u64, usize>,
+    /// Position of the first region defining each name. Worksheet names shadow
+    /// unit symbols from there on.
+    definitions: HashMap<&'a str, usize>,
+    /// Definitions visible to each symbolic evaluation.
+    seeds: HashMap<u64, SymbolicSeeds>,
+    /// Definitions visible after the last region.
+    final_seeds: SymbolicSeeds,
+}
+
+impl<'a> ReadingOrder<'a> {
+    fn new(worksheet: &'a Worksheet, editor: Option<&'a EditorSession>) -> Self {
+        let order = worksheet.evaluation_order();
+        let has_symbolic = order.iter().any(|region| {
+            region_statement(region, editor)
+                .is_some_and(|statement| matches!(statement, Statement::SymbolicEval { .. }))
+        });
+        let mut positions = HashMap::with_capacity(order.len());
+        let mut definitions = HashMap::new();
+        let mut seeds = HashMap::new();
+        let mut current = SymbolicSeeds::default();
+        for (position, region) in order.into_iter().enumerate() {
+            positions.entry(region.id).or_insert(position);
+            let mut define = |name: &'a str| {
+                definitions.entry(name).or_insert(position);
             };
-            if let Some(stmt) = stmt {
-                match stmt {
-                    Statement::Define { name, .. }
-                    | Statement::GlobalDefine { name, .. }
-                    | Statement::DefineFunction { name, .. } => {
-                        defined.insert(name.clone());
+            match &region.kind {
+                RegionKind::Control(control) => define(&control.variable),
+                RegionKind::Table(table) => {
+                    for column in &table.columns {
+                        define(&column.name);
                     }
-                    Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
                 }
-                if region.id == target_region_id {
-                    collect_statement_local_names(stmt, &mut defined);
+                _ => {}
+            }
+            let Some(statement) = region_statement(region, editor) else {
+                continue;
+            };
+            match statement {
+                Statement::Define { name, .. }
+                | Statement::GlobalDefine { name, .. }
+                | Statement::DefineFunction { name, .. } => define(name),
+                Statement::Evaluate(_) => {}
+                Statement::SymbolicEval { .. } => {
+                    seeds.entry(region.id).or_insert_with(|| current.clone());
                 }
             }
+            if has_symbolic && let Some(statement) = effective_statement(region, editor) {
+                seed_symbolic_definition(&mut current, statement);
+            }
         }
-        if region.id == target_region_id {
-            break;
+        Self {
+            positions,
+            definitions,
+            seeds,
+            final_seeds: current,
         }
     }
-    defined
+
+    /// Names defined up to and including `region_id`, plus the names local to
+    /// its own `statement`.
+    fn names_at(&self, region_id: u64, statement: Option<&Statement>) -> DefinedNames<'_> {
+        let mut local = HashSet::new();
+        if let Some(statement) = statement {
+            collect_statement_local_names(statement, &mut local);
+        }
+        DefinedNames {
+            definitions: &self.definitions,
+            // A region outside the reading order sees every definition.
+            position: self
+                .positions
+                .get(&region_id)
+                .copied()
+                .unwrap_or(usize::MAX),
+            local,
+        }
+    }
+}
+
+/// Worksheet names visible at one region.
+struct DefinedNames<'a> {
+    definitions: &'a HashMap<&'a str, usize>,
+    position: usize,
+    local: HashSet<String>,
+}
+
+impl DefinedNames<'_> {
+    fn contains(&self, name: &str) -> bool {
+        self.local.contains(name)
+            || self
+                .definitions
+                .get(name)
+                .is_some_and(|position| *position <= self.position)
+    }
+}
+
+/// Statement whose names count as defined: live, last valid, or persisted.
+fn region_statement<'a>(
+    region: &'a Region,
+    editor: Option<&'a EditorSession>,
+) -> Option<&'a Statement> {
+    let RegionKind::Math(persisted) = &region.kind else {
+        return None;
+    };
+    let live = editor.and_then(|editor| match editor.region_parse_state(region.id) {
+        Some(ParseState::Valid(parsed)) => Some(parsed),
+        Some(ParseState::Invalid(_)) => editor.region_last_valid_statement(region.id),
+        Some(ParseState::Empty) | None => None,
+    });
+    Some(live.unwrap_or(persisted))
 }
 
 fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
@@ -1262,45 +1326,27 @@ fn math_region_size(
     }
 }
 
-/// Collect symbolic scalar/function definitions from worksheet regions that
-/// precede `target_region_id` in evaluation order.
-fn symbolic_seeds_up_to(
-    worksheet: &Worksheet,
-    editor: Option<&EditorSession>,
-    target_region_id: u64,
-) -> SymbolicSeeds {
-    let mut seeds = SymbolicSeeds::default();
-    for region in worksheet.evaluation_order() {
-        if region.id == target_region_id {
-            break;
-        }
-        if !matches!(region.kind, RegionKind::Math(_)) {
-            continue;
-        }
-        let Some(statement) = effective_statement(region, editor) else {
-            continue;
-        };
-        match statement {
-            Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
-                let symbol = Symbol::new(&name);
-                let parsed = expr_to_symbolic_text(&expr)
-                    .ok()
-                    .and_then(|text| parse_symbolic(&text).ok());
-                if let Some(definition) = parsed {
-                    seeds.scalars.insert(symbol, definition);
-                    seeds.functions.remove(&name);
-                } else {
-                    seeds.scalars.remove(&symbol);
-                }
+/// Apply one definition to the `seeds` later symbolic evaluations see.
+fn seed_symbolic_definition(seeds: &mut SymbolicSeeds, statement: Statement) {
+    match statement {
+        Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
+            let symbol = Symbol::new(&name);
+            let parsed = expr_to_symbolic_text(&expr)
+                .ok()
+                .and_then(|text| parse_symbolic(&text).ok());
+            if let Some(definition) = parsed {
+                seeds.scalars.insert(symbol, definition);
+                seeds.functions.remove(&name);
+            } else {
+                seeds.scalars.remove(&symbol);
             }
-            Statement::DefineFunction { name, params, body } => {
-                seeds.scalars.remove(&Symbol::new(&name));
-                seeds.functions.insert(name, (params, body));
-            }
-            Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
         }
+        Statement::DefineFunction { name, params, body } => {
+            seeds.scalars.remove(&Symbol::new(&name));
+            seeds.functions.insert(name, (params, body));
+        }
+        Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
     }
-    seeds
 }
 
 /// Effective statement for a math region, preferring live editor content.
@@ -1593,19 +1639,44 @@ fn solve_block_has_solver(block: &SolveBlock) -> bool {
     })
 }
 
+/// Size of a plot region's content, falling back to the default of its kind.
+fn plot_content_size(worksheet: &Worksheet, region_id: u64, plot: &PlotRegion) -> (f32, f32) {
+    let (default_width, default_height) = default_plot_size(plot.plot.kind);
+    let explicit = worksheet.region_size(region_id);
+    let content_width = explicit.map_or(default_width, |size| {
+        let width = finite_positive(size.width);
+        if width > 0.0 { width } else { default_width }
+    });
+    let content_height = explicit.map_or(default_height, |size| {
+        let height = finite_positive(size.height);
+        if height > 0.0 { height } else { default_height }
+    });
+    (content_width, content_height)
+}
+
 /// Evaluate solve blocks encountered in reading order using the core solver.
+///
+/// Solutions bind into later definitions, so everything up to the last block is
+/// executed again; worksheets without solve blocks skip this entirely.
 fn evaluate_solve_blocks(
     worksheet: &Worksheet,
     editor: Option<&EditorSession>,
     opts: &FormatOptions,
     base_dir: Option<&Path>,
 ) -> BTreeMap<u64, Result<SolveBlockEvaluation, String>> {
+    let mut results = BTreeMap::new();
+    let order = worksheet.evaluation_order();
+    let Some(last) = order
+        .iter()
+        .rposition(|region| matches!(region.kind, RegionKind::SolveBlock(_)))
+    else {
+        return results;
+    };
     let disabled = disabled_region_ids(worksheet);
     let solve_children = solve_block_child_ids(worksheet);
     let mut env = environment_for_settings(&worksheet.calculation);
     env.set_io_policy(io_policy_for_base_dir(base_dir));
-    let mut results = BTreeMap::new();
-    for region in worksheet.evaluation_order() {
+    for region in order.into_iter().take(last + 1) {
         if disabled.contains(&region.id) || solve_children.contains(&region.id) {
             continue;
         }
@@ -1682,7 +1753,9 @@ fn build_region_display(
     unit_system: UnitSystemSetting,
     disabled: &BTreeSet<u64>,
     style: &LayoutStyle,
-    base_dir: Option<&Path>,
+    order: &ReadingOrder<'_>,
+    plots: &mut HashMap<u64, PlotRenderData>,
+    cache: &mut DisplayCache,
 ) -> Option<(RegionDisplay, Size)> {
     let is_disabled = disabled.contains(&region.id);
     match &region.kind {
@@ -1695,7 +1768,7 @@ fn build_region_display(
             };
             let (
                 source,
-                effective_statement,
+                mut effective_statement,
                 parse_error,
                 editing,
                 empty_source,
@@ -1758,8 +1831,8 @@ fn build_region_display(
             if !is_disabled {
                 match &effective_statement {
                     Some(Statement::SymbolicEval { expr, keywords, .. }) => {
-                        let seeds = symbolic_seeds_up_to(worksheet, editor, region.id);
-                        match evaluate_symbolic_statement_with_seeds(expr, keywords, &seeds) {
+                        let seeds = order.seeds.get(&region.id).unwrap_or(&order.final_seeds);
+                        match cache.symbolic(region.id, expr, keywords, seeds) {
                             Ok(text) => {
                                 let parseable = symbolic_result_expr(&text).is_some();
                                 symbolic_result = Some(text.clone());
@@ -1810,17 +1883,31 @@ fn build_region_display(
             } else if empty_source || effective_statement.is_none() {
                 placeholder_math_layout()
             } else {
-                let defined = defined_names_up_to(worksheet, editor, region.id);
-                let live_source = editor
-                    .filter(|editor| editor.region_source_is_synthetic(region.id) == Some(false))
-                    .map(|_| source.as_str());
-                math_layout(
-                    effective_statement.as_ref().unwrap_or(statement),
-                    live_source,
-                    symbolic_result.as_deref(),
-                    result_matrix.as_ref(),
-                    &defined,
-                )
+                let defined = order.names_at(region.id, region_statement(region, editor));
+                let inputs = MathInputs {
+                    statement: effective_statement
+                        .take()
+                        .unwrap_or_else(|| statement.clone()),
+                    source: editor
+                        .filter(|editor| {
+                            editor.region_source_is_synthetic(region.id) == Some(false)
+                        })
+                        .map(|_| source.clone()),
+                    symbolic_result,
+                    matrix_result: result_matrix.clone(),
+                };
+                let is_unit = |name: &str| {
+                    mathcrab_core::lookup_unit_info(name).is_some() && !defined.contains(name)
+                };
+                cache.math(region.id, inputs, &is_unit, |inputs, is_unit| {
+                    math_layout(
+                        &inputs.statement,
+                        inputs.source.as_deref(),
+                        inputs.symbolic_result.as_deref(),
+                        inputs.matrix_result.as_ref(),
+                        is_unit,
+                    )
+                })
             };
             let bounds = math_region_size(
                 &layout,
@@ -1891,24 +1978,8 @@ fn build_region_display(
             ))
         }
         RegionKind::Plot(plot) => {
-            let (default_width, default_height) = default_plot_size(plot.plot.kind);
-            let explicit = worksheet.region_size(region.id);
-            let content_width = explicit.map_or(default_width, |size| {
-                let width = finite_positive(size.width);
-                if width > 0.0 { width } else { default_width }
-            });
-            let content_height = explicit.map_or(default_height, |size| {
-                let height = finite_positive(size.height);
-                if height > 0.0 { height } else { default_height }
-            });
-            let env = environment_for_region_with_base(
-                worksheet,
-                region.id,
-                evaluations,
-                editor,
-                base_dir,
-            );
-            let render = evaluate_plot_region(plot, &env, content_width, content_height);
+            let (content_width, content_height) = plot_content_size(worksheet, region.id, plot);
+            let render = plots.remove(&region.id)?;
             let bounds = Size {
                 width: (content_width + 2.0 * REGION_PADDING).max(24.0),
                 height: (content_height + 2.0 * REGION_PADDING).max(20.0),
@@ -1967,17 +2038,27 @@ fn build_region_display(
                 }
                 outcomes.insert(embedded.id, outcome);
             }
-            let layout = crate::rich_text_editor::layout_rich_text(
-                &live_document,
-                content_width,
-                TEXT_FONT_SIZE,
-                &crate::system_fonts::CatalogTextMeasurer,
-                &crate::rich_text_editor::RichTextLayoutOptions {
+            let content_height = cache
+                .text_height(
+                    region.id,
+                    &live_document,
+                    content_width,
                     embedded_results,
-                    active_embedded: None,
-                },
-            );
-            let content_height = layout.height.max(TEXT_LINE_HEIGHT);
+                    |embedded_results| {
+                        crate::rich_text_editor::layout_rich_text(
+                            &live_document,
+                            content_width,
+                            TEXT_FONT_SIZE,
+                            &crate::system_fonts::CatalogTextMeasurer,
+                            &crate::rich_text_editor::RichTextLayoutOptions {
+                                embedded_results,
+                                active_embedded: None,
+                            },
+                        )
+                        .height
+                    },
+                )
+                .max(TEXT_LINE_HEIGHT);
             let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
             let bounds = Size {
                 width: (width + 2.0 * REGION_PADDING).max(24.0),
@@ -2034,12 +2115,51 @@ pub fn build_worksheet_displays_with_margins_and_base(
     margins: Margins,
     base_dir: Option<&Path>,
 ) -> WorksheetDisplays {
+    build_worksheet_displays_cached(
+        worksheet,
+        editor,
+        evaluations,
+        opts,
+        display_units,
+        margins,
+        base_dir,
+        &mut DisplayCache::default(),
+    )
+}
+
+/// Build complete display models, reusing the results `cache` holds for
+/// regions whose inputs did not change.
+#[allow(clippy::too_many_arguments)]
+fn build_worksheet_displays_cached(
+    worksheet: &Worksheet,
+    editor: Option<&EditorSession>,
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
+    opts: &FormatOptions,
+    display_units: &HashMap<u64, String>,
+    margins: Margins,
+    base_dir: Option<&Path>,
+    cache: &mut DisplayCache,
+) -> WorksheetDisplays {
     let style = layout_style();
     let disabled = disabled_region_ids(worksheet);
     let unit_system = UnitSystemSetting::from_worksheet(worksheet);
+    let order = ReadingOrder::new(worksheet, editor);
     let mut base_displays = Vec::new();
     let mut measured = BTreeMap::new();
-    for (region, page) in collect_math_text_regions(worksheet) {
+    let regions = collect_math_text_regions(worksheet);
+    let shown: HashSet<u64> = regions.iter().map(|(region, _)| region.id).collect();
+    cache.retain(|id| shown.contains(&id));
+    let mut plots = HashMap::new();
+    if regions
+        .iter()
+        .any(|(region, _)| matches!(region.kind, RegionKind::Plot(_)))
+    {
+        walk_plot_scopes(worksheet, evaluations, editor, base_dir, |id, plot, env| {
+            let size = plot_content_size(worksheet, id, plot);
+            plots.insert(id, cache.plot(id, plot, env, size));
+        });
+    }
+    for (region, page) in regions {
         if let Some((display, bounds)) = build_region_display(
             worksheet,
             region,
@@ -2051,7 +2171,9 @@ pub fn build_worksheet_displays_with_margins_and_base(
             unit_system,
             &disabled,
             &style,
-            base_dir,
+            &order,
+            &mut plots,
+            cache,
         ) {
             measured.insert(region.id, bounds);
             base_displays.push(display);
@@ -2300,7 +2422,7 @@ pub fn evaluate_worksheet_with_engine_config_and_base(
         engine.prepare_snapshot(&specs);
     }
     let evaluations = engine.evaluations_snapshot();
-    build_worksheet_displays_with_margins_and_base(
+    build_worksheet_displays_cached(
         worksheet,
         Some(editor),
         &evaluations,
@@ -2308,6 +2430,7 @@ pub fn evaluate_worksheet_with_engine_config_and_base(
         display_units,
         margins,
         base_dir,
+        &mut engine.display,
     )
 }
 

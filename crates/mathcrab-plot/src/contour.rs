@@ -8,10 +8,11 @@
 //! coordinates and then mapped to deterministic [`PlotDrawOp`] primitives for
 //! both the egui painter and vector PDF export.
 
-use std::collections::BTreeMap;
+use std::time::Instant;
 
 use mathcrab_core::{Dimension, Environment, Expr, Number, Value, lookup_unit_info};
 
+use crate::bindings::draws_random;
 use crate::error::PlotError;
 use crate::eval::{EvaluatedPlot, apply_named_function, parse_expression};
 use crate::geometry::{Point, Rect, TextMetrics, clip_polyline, measure_text};
@@ -20,6 +21,7 @@ use crate::layout::{
     draw_axes_xy, draw_grid_xy, draw_title, map_axis_value,
 };
 use crate::model::{Color, LineStyle, Plot, PlotLimits};
+use crate::parallel;
 
 /// Default contour sampling resolution per axis.
 pub const DEFAULT_CONTOUR_GRID_RESOLUTION: usize = 61;
@@ -494,25 +496,22 @@ pub struct EvaluatedContour {
     pub spec: ContourSpec,
 }
 
-/// Canonical edge identifier within one marching-squares level grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum EdgeKey {
-    /// Horizontal edge from `(ix, iy)` to `(ix + 1, iy)`.
-    Horizontal(usize, usize),
-    /// Vertical edge from `(ix, iy)` to `(ix, iy + 1)`.
-    Vertical(usize, usize),
-}
+/// Dense index of a grid edge: horizontal edges first, then vertical ones,
+/// each ordered by column and then row.
+type Edge = usize;
 
-fn edge_point(grid: &ContourGrid, key: EdgeKey, level: f64) -> Point {
-    let (a, b) = match key {
-        EdgeKey::Horizontal(ix, iy) => (
-            grid.nodes[iy * grid.nx + ix],
-            grid.nodes[iy * grid.nx + ix + 1],
-        ),
-        EdgeKey::Vertical(ix, iy) => (
-            grid.nodes[iy * grid.nx + ix],
-            grid.nodes[(iy + 1) * grid.nx + ix],
-        ),
+/// Marks an unused adjacency slot.
+const NO_SEGMENT: u32 = u32::MAX;
+
+/// Position where the contour crosses `edge`.
+fn edge_point(grid: &ContourGrid, edge: Edge, level: f64) -> Point {
+    let edges = grid.nx * grid.ny;
+    let (ix, iy) = ((edge % edges) / grid.ny, edge % grid.ny);
+    let a = grid.nodes[iy * grid.nx + ix];
+    let b = if edge < edges {
+        grid.nodes[iy * grid.nx + ix + 1]
+    } else {
+        grid.nodes[(iy + 1) * grid.nx + ix]
     };
     let denom = b.z - a.z;
     let t = if denom.abs() <= f64::EPSILON * a.z.abs().max(b.z.abs()).max(1.0) {
@@ -523,144 +522,128 @@ fn edge_point(grid: &ContourGrid, key: EdgeKey, level: f64) -> Point {
     Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
 }
 
+/// Corner nodes of the cell at `(ix, iy)`, counter-clockwise from the lowest
+/// indices, or `None` when a sample is missing.
+fn cell_corners(grid: &ContourGrid, ix: usize, iy: usize) -> Option<[ContourNode; 4]> {
+    Some([
+        grid.node(ix, iy)?,
+        grid.node(ix + 1, iy)?,
+        grid.node(ix + 1, iy + 1)?,
+        grid.node(ix, iy + 1)?,
+    ])
+}
+
 /// Extract isolines from `grid` for every level using marching squares.
 ///
 /// Degenerate missing cells are skipped; ambiguous saddle cases use the cell
 /// center average. Segments are stitched into open paths and closed loops.
 pub fn extract_isolines(grid: &ContourGrid, levels: &[f64]) -> Vec<ContourIsoline> {
-    let mut isolines = Vec::with_capacity(levels.len());
-    for &level in levels {
-        let mut segments: Vec<(EdgeKey, EdgeKey)> = Vec::new();
-        if grid.nx >= 2 && grid.ny >= 2 {
-            for iy in 0..grid.ny - 1 {
-                for ix in 0..grid.nx - 1 {
-                    let Some(p0) = grid.node(ix, iy) else {
+    let mut segments: Vec<Vec<(Edge, Edge)>> = vec![Vec::new(); levels.len()];
+    if grid.nx >= 2 && grid.ny >= 2 {
+        let vertical = grid.nx * grid.ny;
+        for iy in 0..grid.ny - 1 {
+            for ix in 0..grid.nx - 1 {
+                let Some(corners) = cell_corners(grid, ix, iy) else {
+                    continue;
+                };
+                let z = corners.map(|corner| corner.z);
+                let low = z.into_iter().fold(f64::INFINITY, f64::min);
+                let high = z.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                let center = (z[0] + z[1] + z[2] + z[3]) * 0.25;
+                let e0 = ix * grid.ny + iy;
+                let e1 = vertical + (ix + 1) * grid.ny + iy;
+                let e2 = ix * grid.ny + iy + 1;
+                let e3 = vertical + ix * grid.ny + iy;
+                for (level, segments) in levels.iter().zip(&mut segments) {
+                    // Only levels in `(low, high]` separate the corners.
+                    if !(low < *level && high >= *level) {
                         continue;
-                    };
-                    let Some(p1) = grid.node(ix + 1, iy) else {
-                        continue;
-                    };
-                    let Some(p2) = grid.node(ix + 1, iy + 1) else {
-                        continue;
-                    };
-                    let Some(p3) = grid.node(ix, iy + 1) else {
-                        continue;
-                    };
-                    let mut mask = 0u8;
-                    if p0.z >= level {
-                        mask |= 1;
                     }
-                    if p1.z >= level {
-                        mask |= 2;
+                    let mask = z
+                        .iter()
+                        .enumerate()
+                        .fold(0u8, |mask, (bit, z)| mask | (u8::from(z >= level) << bit));
+                    match (mask, center >= *level) {
+                        (1 | 14, _) => segments.push((e3, e0)),
+                        (2 | 13, _) => segments.push((e0, e1)),
+                        (3 | 12, _) => segments.push((e3, e1)),
+                        (4 | 11, _) => segments.push((e1, e2)),
+                        (6 | 9, _) => segments.push((e0, e2)),
+                        (7 | 8, _) => segments.push((e2, e3)),
+                        (5, true) | (10, false) => segments.extend([(e0, e1), (e2, e3)]),
+                        (5, false) | (10, true) => segments.extend([(e3, e0), (e1, e2)]),
+                        _ => {}
                     }
-                    if p2.z >= level {
-                        mask |= 4;
-                    }
-                    if p3.z >= level {
-                        mask |= 8;
-                    }
-                    let e0 = EdgeKey::Horizontal(ix, iy);
-                    let e1 = EdgeKey::Vertical(ix + 1, iy);
-                    let e2 = EdgeKey::Horizontal(ix, iy + 1);
-                    let e3 = EdgeKey::Vertical(ix, iy);
-                    let center_high = (p0.z + p1.z + p2.z + p3.z) * 0.25 >= level;
-                    let edges: &[(EdgeKey, EdgeKey)] = match mask {
-                        0 | 15 => &[],
-                        1 | 14 => &[(e3, e0)],
-                        2 | 13 => &[(e0, e1)],
-                        3 | 12 => &[(e3, e1)],
-                        4 | 11 => &[(e1, e2)],
-                        6 | 9 => &[(e0, e2)],
-                        7 | 8 => &[(e2, e3)],
-                        5 => {
-                            if center_high {
-                                &[(e0, e1), (e2, e3)]
-                            } else {
-                                &[(e3, e0), (e1, e2)]
-                            }
-                        }
-                        10 => {
-                            if center_high {
-                                &[(e3, e0), (e1, e2)]
-                            } else {
-                                &[(e0, e1), (e2, e3)]
-                            }
-                        }
-                        _ => &[],
-                    };
-                    segments.extend_from_slice(edges);
                 }
             }
         }
-        let paths = stitch_segments(grid, level, &segments);
-        isolines.push(ContourIsoline { level, paths });
     }
-    isolines
+    let mut adjacency = vec![[NO_SEGMENT; 2]; grid.nx * grid.ny * 2];
+    levels
+        .iter()
+        .zip(&segments)
+        .map(|(&level, segments)| ContourIsoline {
+            level,
+            paths: stitch_segments(grid, level, segments, &mut adjacency),
+        })
+        .collect()
 }
 
+/// Join segments sharing an edge into paths: open ones first, then loops.
+///
+/// An edge borders at most two cells and carries at most one segment in each,
+/// so two `adjacency` slots per edge suffice. All slots are unused on entry
+/// and on return.
 fn stitch_segments(
     grid: &ContourGrid,
     level: f64,
-    segments: &[(EdgeKey, EdgeKey)],
+    segments: &[(Edge, Edge)],
+    adjacency: &mut [[u32; 2]],
 ) -> Vec<Vec<Point>> {
-    if segments.is_empty() {
-        return Vec::new();
+    let mut crossed: Vec<Edge> = Vec::with_capacity(segments.len() + 1);
+    for (index, &(a, b)) in segments.iter().enumerate() {
+        for edge in [a, b] {
+            let slots = &mut adjacency[edge];
+            if slots[0] == NO_SEGMENT {
+                slots[0] = index as u32;
+                crossed.push(edge);
+            } else {
+                slots[1] = index as u32;
+            }
+        }
     }
-    let mut adjacency: BTreeMap<EdgeKey, Vec<usize>> = BTreeMap::new();
-    for (index, (a, b)) in segments.iter().enumerate() {
-        adjacency.entry(*a).or_default().push(index);
-        adjacency.entry(*b).or_default().push(index);
-    }
+    crossed.sort_unstable();
     let mut visited = vec![false; segments.len()];
     let mut paths = Vec::new();
-    let mut starts: Vec<EdgeKey> = adjacency
+    let open_ends = crossed
         .iter()
-        .filter(|(_, list)| list.len() == 1)
-        .map(|(key, _)| *key)
-        .collect();
-    starts.sort();
-    let other_keys: Vec<EdgeKey> = adjacency.keys().copied().collect();
-    starts.extend(other_keys);
-
-    for start in starts {
-        for &first_segment in adjacency.get(&start).into_iter().flatten() {
-            if visited[first_segment] {
+        .filter(|&&edge| adjacency[edge][1] == NO_SEGMENT);
+    for &start in open_ends.chain(&crossed) {
+        for first in adjacency[start] {
+            if first == NO_SEGMENT || visited[first as usize] {
                 continue;
             }
-            visited[first_segment] = true;
-            let (a, b) = segments[first_segment];
-            let mut current_key = if a == start { b } else { a };
-            let mut keys = vec![start, current_key];
-            loop {
-                let mut next = None;
-                if let Some(list) = adjacency.get(&current_key) {
-                    for &candidate in list {
-                        if !visited[candidate] {
-                            next = Some(candidate);
-                            break;
-                        }
-                    }
-                }
-                let Some(next_index) = next else {
-                    break;
-                };
-                visited[next_index] = true;
-                let (na, nb) = segments[next_index];
-                current_key = if na == current_key { nb } else { na };
-                keys.push(current_key);
-                if current_key == start && keys.len() > 2 && keys.first() == keys.last() {
+            let mut path = vec![edge_point(grid, start, level)];
+            let mut edge = start;
+            let mut next = Some(first);
+            while let Some(segment) = next {
+                visited[segment as usize] = true;
+                let (a, b) = segments[segment as usize];
+                edge = if a == edge { b } else { a };
+                path.push(edge_point(grid, edge, level));
+                if edge == start {
                     // Closed loop completed.
                     break;
                 }
-            }
-            if keys.len() >= 2 {
-                let points = keys
+                next = adjacency[edge]
                     .into_iter()
-                    .map(|key| edge_point(grid, key, level))
-                    .collect();
-                paths.push(points);
+                    .find(|&segment| segment != NO_SEGMENT && !visited[segment as usize]);
             }
+            paths.push(path);
         }
+    }
+    for edge in crossed {
+        adjacency[edge] = [NO_SEGMENT; 2];
     }
     paths
 }
@@ -671,53 +654,38 @@ fn stitch_segments(
 /// Sutherland-Hodgman clipping; the first and last bands also cover values
 /// below/above the outermost levels so the entire plot area is filled.
 pub fn extract_filled_bands(grid: &ContourGrid, levels: &[f64]) -> Vec<ContourBandPolygon> {
-    let mut out = Vec::new();
     if grid.nx < 2 || grid.ny < 2 || levels.len() < 2 {
-        return out;
+        return Vec::new();
     }
     let band_count = levels.len() - 1;
+    let mut out = Vec::with_capacity((grid.nx - 1) * (grid.ny - 1) * 2);
     for iy in 0..grid.ny - 1 {
         for ix in 0..grid.nx - 1 {
-            let Some(p0) = grid.node(ix, iy) else {
+            let Some(corners) = cell_corners(grid, ix, iy) else {
                 continue;
             };
-            let Some(p1) = grid.node(ix + 1, iy) else {
-                continue;
-            };
-            let Some(p2) = grid.node(ix + 1, iy + 1) else {
-                continue;
-            };
-            let Some(p3) = grid.node(ix, iy + 1) else {
-                continue;
-            };
-            let cell = [
-                (Point::new(p0.x, p0.y), p0.z),
-                (Point::new(p1.x, p1.y), p1.z),
-                (Point::new(p2.x, p2.y), p2.z),
-                (Point::new(p3.x, p3.y), p3.z),
-            ];
-            let cell_min = cell.iter().map(|(_, z)| *z).fold(f64::INFINITY, f64::min);
-            let cell_max = cell
-                .iter()
-                .map(|(_, z)| *z)
-                .fold(f64::NEG_INFINITY, f64::max);
+            let cell = corners.map(|corner| (Point::new(corner.x, corner.y), corner.z));
+            let z = corners.map(|corner| corner.z);
+            let low = z.into_iter().fold(f64::INFINITY, f64::min);
+            let high = z.into_iter().fold(f64::NEG_INFINITY, f64::max);
             for band in 0..band_count {
                 let lo = levels[band];
                 let hi = levels[band + 1];
-                if cell_max < lo || cell_min > hi {
+                if high < lo || low > hi {
                     continue;
                 }
-                let mut poly: Vec<(Point, f64)> = cell.to_vec();
-                if band > 0 {
-                    poly = clip_scalar(&poly, lo, true);
+                let mut polygon = CellPolygon::new(&cell);
+                if band > 0 && low < lo {
+                    polygon = polygon.clip(lo, true);
                 }
-                if band + 1 < band_count {
-                    poly = clip_scalar(&poly, hi, false);
+                if band + 1 < band_count && high > hi {
+                    polygon = polygon.clip(hi, false);
                 }
-                if poly.len() < 3 {
+                let corners = polygon.corners();
+                if corners.len() < 3 {
                     continue;
                 }
-                let points: Vec<Point> = poly.into_iter().map(|(p, _)| p).collect();
+                let points: Vec<Point> = corners.iter().map(|(point, _)| *point).collect();
                 if polygon_area(&points).abs() <= 1.0e-12 {
                     continue;
                 }
@@ -728,42 +696,66 @@ pub fn extract_filled_bands(grid: &ContourGrid, levels: &[f64]) -> Vec<ContourBa
     out
 }
 
-fn clip_scalar(poly: &[(Point, f64)], threshold: f64, keep_above: bool) -> Vec<(Point, f64)> {
-    if poly.is_empty() {
-        return Vec::new();
+/// Grid cell cut by at most two levels. Its corners form a cycle of `z`
+/// values, so a cut adds at most two corners.
+#[derive(Clone, Copy)]
+struct CellPolygon {
+    corners: [(Point, f64); 8],
+    len: usize,
+}
+
+impl CellPolygon {
+    fn new(cell: &[(Point, f64); 4]) -> Self {
+        let mut corners = [(Point::default(), 0.0); 8];
+        corners[..4].copy_from_slice(cell);
+        Self { corners, len: 4 }
     }
-    let inside = |z: f64| {
-        if keep_above {
-            z >= threshold
-        } else {
-            z <= threshold
-        }
-    };
-    let mut out = Vec::with_capacity(poly.len());
-    let mut prev = poly[poly.len() - 1];
-    let mut prev_in = inside(prev.1);
-    for &curr in poly {
-        let curr_in = inside(curr.1);
-        if curr_in != prev_in {
-            let dz = curr.1 - prev.1;
-            let t = if dz.abs() <= f64::EPSILON {
-                0.5
+
+    fn corners(&self) -> &[(Point, f64)] {
+        &self.corners[..self.len]
+    }
+
+    /// Keep the part above or below `threshold`.
+    fn clip(&self, threshold: f64, keep_above: bool) -> Self {
+        let mut out = Self {
+            corners: self.corners,
+            len: 0,
+        };
+        let mut push = |corner| {
+            out.corners[out.len] = corner;
+            out.len += 1;
+        };
+        let inside = |z: f64| {
+            if keep_above {
+                z >= threshold
             } else {
-                ((threshold - prev.1) / dz).clamp(0.0, 1.0)
-            };
-            let p = Point::new(
-                prev.0.x + (curr.0.x - prev.0.x) * t,
-                prev.0.y + (curr.0.y - prev.0.y) * t,
-            );
-            out.push((p, threshold));
+                z <= threshold
+            }
+        };
+        let Some(&(mut previous)) = self.corners().last() else {
+            return *self;
+        };
+        for &corner in self.corners() {
+            if inside(corner.1) != inside(previous.1) {
+                let dz = corner.1 - previous.1;
+                let t = if dz.abs() <= f64::EPSILON {
+                    0.5
+                } else {
+                    ((threshold - previous.1) / dz).clamp(0.0, 1.0)
+                };
+                let point = Point::new(
+                    previous.0.x + (corner.0.x - previous.0.x) * t,
+                    previous.0.y + (corner.0.y - previous.0.y) * t,
+                );
+                push((point, threshold));
+            }
+            if inside(corner.1) {
+                push(corner);
+            }
+            previous = corner;
         }
-        if curr_in {
-            out.push(curr);
-        }
-        prev = curr;
-        prev_in = curr_in;
+        out
     }
-    out
 }
 
 fn polygon_area(points: &[Point]) -> f64 {
@@ -787,20 +779,6 @@ fn is_domain_error(err: &mathcrab_core::ValueError) -> bool {
 struct ContourBudget {
     used: usize,
     max: usize,
-}
-
-impl ContourBudget {
-    fn tick(&mut self) -> Result<(), PlotError> {
-        self.used = self.used.saturating_add(1);
-        if self.used > self.max {
-            return Err(PlotError::LimitExceeded {
-                what: "evaluation calls",
-                limit: self.max,
-                requested: self.used,
-            });
-        }
-        Ok(())
-    }
 }
 
 fn scalar_parts(value: &Value) -> Result<Option<(f64, Dimension)>, PlotError> {
@@ -1216,83 +1194,107 @@ fn contour_grid_from_function(
     let y_dim = y_unit
         .as_ref()
         .map_or(Dimension::DIMENSIONLESS, |info| info.dim);
+    let bind = |local: &mut Environment, name: &str, value: f64, dim: Dimension| {
+        let value = if dim.is_dimensionless() {
+            Value::Number(Number::Real(value))
+        } else {
+            Value::quantity(Number::Real(value), dim, None).unwrap_or(Value::Undefined)
+        };
+        local.define(name, value);
+    };
     let nx = resolution;
     let ny = resolution;
-    let mut nodes = Vec::with_capacity(nx * ny);
-    let mut local = env.clone();
-    let mut hard_error: Option<PlotError> = None;
-    for iy in 0..ny {
-        let ty = if ny == 1 {
-            0.0
-        } else {
-            iy as f64 / (ny - 1) as f64
-        };
-        let y_disp = y_display.0 + (y_display.1 - y_display.0) * ty;
-        let y_si = match &y_unit {
-            Some(info) => info.scale.to_si(y_disp),
-            None => y_disp,
-        };
-        for ix in 0..nx {
-            let tx = if nx == 1 {
-                0.0
-            } else {
-                ix as f64 / (nx - 1) as f64
-            };
-            let x_disp = x_display.0 + (x_display.1 - x_display.0) * tx;
-            let x_si = match &x_unit {
-                Some(info) => info.scale.to_si(x_disp),
-                None => x_disp,
-            };
-            if hard_error.is_some() {
-                nodes.push(ContourNode {
-                    x: x_disp,
-                    y: y_disp,
-                    z: f64::NAN,
-                });
-                continue;
+    let nodes = sample_grid(
+        nx,
+        ny,
+        expr,
+        env,
+        &mut budget.used,
+        budget.max,
+        |local, ix, iy| {
+            let x = grid_coordinate(x_display, ix, nx);
+            let y = grid_coordinate(y_display, iy, ny);
+            if ix == 0 {
+                let y_si = y_unit.as_ref().map_or(y, |info| info.scale.to_si(y));
+                bind(local, "y", y_si, y_dim);
             }
-            let x_value = if x_dim.is_dimensionless() {
-                Value::Number(Number::Real(x_si))
-            } else {
-                Value::quantity(Number::Real(x_si), x_dim, None).unwrap_or(Value::Undefined)
-            };
-            let y_value = if y_dim.is_dimensionless() {
-                Value::Number(Number::Real(y_si))
-            } else {
-                Value::quantity(Number::Real(y_si), y_dim, None).unwrap_or(Value::Undefined)
-            };
-            local.define("x".to_string(), x_value);
-            local.define("y".to_string(), y_value);
-            budget.tick()?;
+            let x_si = x_unit.as_ref().map_or(x, |info| info.scale.to_si(x));
+            bind(local, "x", x_si, x_dim);
             let z = match local.eval(expr) {
-                Ok(value) => match scalar_parts(&value) {
-                    Ok(Some((z, _))) => z,
-                    Ok(None) => f64::NAN,
-                    Err(err) => {
-                        hard_error = Some(err);
-                        f64::NAN
-                    }
-                },
+                Ok(value) => scalar_parts(&value)?.map_or(f64::NAN, |(z, _)| z),
                 Err(err) if is_domain_error(&err) => f64::NAN,
                 Err(err) => {
-                    hard_error = Some(PlotError::Evaluation {
+                    return Err(PlotError::Evaluation {
                         context: "contour sample".to_string(),
                         message: err.to_string(),
                     });
-                    f64::NAN
                 }
             };
-            nodes.push(ContourNode {
-                x: x_disp,
-                y: y_disp,
-                z,
+            Ok(ContourNode { x, y, z })
+        },
+    )?;
+    Ok((ContourGrid { nx, ny, nodes }, x_display, y_display))
+}
+
+/// Coordinate of grid line `index` out of `count` spread over `range`.
+pub(crate) fn grid_coordinate(range: (f64, f64), index: usize, count: usize) -> f64 {
+    let t = if count == 1 {
+        0.0
+    } else {
+        index as f64 / (count - 1) as f64
+    };
+    range.0 + (range.1 - range.0) * t
+}
+
+/// Evaluate `sample(environment, column, row)` over a grid, row by row.
+///
+/// `sample` receives a scratch copy of `env` and visits every row from column
+/// zero, so it needs to bind the row coordinate only there. It must evaluate
+/// `expr` once per call; `used` counts those calls against `max`. Returns the
+/// samples in row-major order, or the first error in that order.
+pub(crate) fn sample_grid<T: Send>(
+    columns: usize,
+    rows: usize,
+    expr: &Expr,
+    env: &Environment,
+    used: &mut usize,
+    max: usize,
+    sample: impl Fn(&mut Environment, usize, usize) -> Result<T, PlotError> + Sync,
+) -> Result<Vec<T>, PlotError> {
+    let mut points = Vec::with_capacity(columns * rows);
+    let mut local = env.clone();
+    let clock = Instant::now();
+    for row in 0..rows {
+        let affordable = max.saturating_sub(*used) >= columns * (rows - row);
+        if row == 1
+            && affordable
+            && parallel::is_worthwhile(clock.elapsed(), row, rows - row)
+            && !draws_random(&[expr], env)
+        {
+            let rest = parallel::map(rows - row, env, |local, offset| {
+                (0..columns)
+                    .map(|column| sample(local, column, row + offset))
+                    .collect::<Result<Vec<T>, PlotError>>()
             });
+            for samples in rest {
+                points.extend(samples?);
+            }
+            *used += columns * (rows - row);
+            return Ok(points);
+        }
+        for column in 0..columns {
+            *used = used.saturating_add(1);
+            if *used > max {
+                return Err(PlotError::LimitExceeded {
+                    what: "evaluation calls",
+                    limit: max,
+                    requested: *used,
+                });
+            }
+            points.push(sample(&mut local, column, row)?);
         }
     }
-    if let Some(err) = hard_error {
-        return Err(err);
-    }
-    Ok((ContourGrid { nx, ny, nodes }, x_display, y_display))
+    Ok(points)
 }
 
 fn band_color(band: usize, levels: &[f64], colormap: ColorMap) -> Color {
@@ -1352,11 +1354,14 @@ pub(crate) fn layout_contour(
             Some(Point::new(px, py))
         };
         if contour.spec.filled && contour.spec.colormap != ColorMap::None {
+            let fills: Vec<Color> = (0..contour.levels.len())
+                .map(|band| band_color(band, &contour.levels, contour.spec.colormap))
+                .collect();
+            ops.reserve(contour.bands.len());
             for band in &contour.bands {
-                let Some(&level) = contour.levels.get(band.band) else {
+                let Some(&fill) = fills.get(band.band) else {
                     continue;
                 };
-                let _ = level;
                 let mut points = Vec::with_capacity(band.points.len());
                 let mut valid = true;
                 for &point in &band.points {
@@ -1369,7 +1374,6 @@ pub(crate) fn layout_contour(
                 if !valid || points.len() < 3 {
                     continue;
                 }
-                let fill = band_color(band.band, &contour.levels, contour.spec.colormap);
                 ops.push(PlotDrawOp::Polygon {
                     points,
                     fill,
@@ -1394,17 +1398,17 @@ pub(crate) fn layout_contour(
                     if clipped.len() < 2 {
                         continue;
                     }
-                    let length = polyline_length(&clipped);
+                    if contour.spec.show_labels {
+                        let length = polyline_length(&clipped);
+                        if length >= 36.0 && longest.as_ref().is_none_or(|(best, _)| length > *best)
+                        {
+                            longest = Some((length, clipped.clone()));
+                        }
+                    }
                     ops.push(PlotDrawOp::Polyline {
-                        points: clipped.clone(),
+                        points: clipped,
                         stroke,
                     });
-                    if contour.spec.show_labels
-                        && length >= 36.0
-                        && longest.as_ref().is_none_or(|(best, _)| length > *best)
-                    {
-                        longest = Some((length, clipped));
-                    }
                 }
             }
             if let Some((_, path)) = longest
