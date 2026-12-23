@@ -57,6 +57,8 @@ pub enum RibbonTab {
     Matrix,
     /// Collapsing, locking and border of the selected area.
     Area,
+    /// Content and page numbers of the header or footer being edited.
+    HeaderFooter,
 }
 
 impl RibbonTab {
@@ -71,7 +73,8 @@ impl RibbonTab {
     ];
 
     /// The tabs that appear with a selection, after [`Self::ALL`].
-    pub const CONTEXTUAL: &'static [Self] = &[Self::Plot, Self::Matrix, Self::Area];
+    pub const CONTEXTUAL: &'static [Self] =
+        &[Self::Plot, Self::Matrix, Self::Area, Self::HeaderFooter];
 
     /// Human-readable tab title.
     pub const fn label(self) -> &'static str {
@@ -85,6 +88,7 @@ impl RibbonTab {
             Self::Plot => "Plot",
             Self::Matrix => "Matrix",
             Self::Area => "Area",
+            Self::HeaderFooter => "Header and footer",
         }
     }
 
@@ -537,6 +541,8 @@ pub enum RibbonAction {
     PrevPage,
     /// Navigate to the next worksheet page.
     NextPage,
+    /// Show the page with this index.
+    GoToPage(usize),
     /// Open the Page Setup modal dialog.
     OpenPageSetup,
     /// Open the Display Settings modal dialog.
@@ -571,10 +577,6 @@ pub enum RibbonAction {
     EditHeader,
     /// Enter Header/Footer editing for the page footer band.
     EditFooter,
-    /// Enter Header/Footer editing for the first-page header slot.
-    EditFirstPageHeader,
-    /// Enter Header/Footer editing for the first-page footer slot.
-    EditFirstPageFooter,
     /// Insert a full-width collapsible area.
     InsertCollapsibleArea,
     /// Toggle collapse/expand of the selected collapsible area.

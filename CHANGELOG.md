@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The shortcuts window (`F1`) is grouped, in two columns, and has a search field
+  that finds names, keys and groups. It is made from the same table that runs
+  the keys, and the hints and menus take their keys from it too (#187).
+- The status bar says in plain words whether everything is calculated, how many
+  errors there are and how many blocks the worksheet has, with those inside
+  areas and solve blocks. Clicking "Not calculated" calculates, clicking the
+  errors goes to the next one, and clicking the page number opens a field to go
+  to any page (#187).
+- Headers and footers are edited with a Ribbon tab of their own, with the same
+  text tools as the Text tab (#187).
 - `Ctrl+Enter` and New page on the Insert and Page tabs and in the right-click
   menu add a page right after the current one, also between two pages, and
   continue on its first square. Nothing moves on the current page (#196).
@@ -113,6 +123,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- The list of symbolic keywords is short, alphabetical and shows what each one
+  does. It narrows down while typing; the arrow keys and `Enter` or `Tab` choose,
+  `Esc` closes it, and one click elsewhere closes it and places the cursor
+  there (#187).
+- Display settings, About, the table editor, links and the question before
+  closing a tab share the look of the other dialogs (#187).
+- Calculating no longer covers the status bar with a message (#187).
 - The Ribbon is reorganised by task instead of following Mathcad Prime's nine
   tabs: Insert, Math, Text, Results, Calculate and Page. Main commands are large
   icons with a name, details are small labelled buttons, a choice between many

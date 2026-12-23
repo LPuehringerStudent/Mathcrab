@@ -19,6 +19,7 @@ use super::chrome::{
     LARGE_TOOL_HEIGHT, TOOL_FONT_SIZE, TOOL_HEIGHT, Tool, fade_edges, paint_large_icon, segmented,
     sideways_wheel, tool_check, tool_menu, ui_font,
 };
+use super::header_footer_tab::{HeaderFooterAction, HeaderFooterView, header_footer_tab};
 use super::menus::{
     ListEntry, NumberField, Tile, TileArt, TileSection, TileShape, list_menu, matrix_size_picker,
     menu_heading, picture_menu, tile_menu,
@@ -61,6 +62,7 @@ pub(super) struct RibbonView {
     pub(super) error_count: usize,
     pub(super) functions_open: bool,
     pub(super) text: Option<CurrentTextFormat>,
+    pub(super) header_footer: Option<HeaderFooterView>,
 }
 
 /// Everything the user asked for in the Ribbon this frame.
@@ -70,12 +72,14 @@ pub(super) struct RibbonOutput {
     pub(super) text_actions: Vec<TextFormatAction>,
     pub(super) open_hyperlink: bool,
     pub(super) insert_inline_math: bool,
+    pub(super) header_footer: Vec<HeaderFooterAction>,
 }
 
 impl RibbonOutput {
     /// Add `tool` and record `action` when it is clicked.
     fn tool(&mut self, ui: &mut egui::Ui, tool: Tool<'_>, hint: &str, action: RibbonAction) {
-        if hinted(ui, tool, hint) {
+        let hint = shortcuts::with_keys(hint, shortcuts::keys_for(&action));
+        if hinted(ui, tool, &hint) {
             self.actions.push(action);
         }
     }
@@ -88,7 +92,8 @@ impl RibbonOutput {
         hint: &str,
         action: TextFormatAction,
     ) {
-        if hinted(ui, tool, hint) {
+        let keys = shortcuts::keys_of(&Run::Format(action.clone()));
+        if hinted(ui, tool, &shortcuts::with_keys(hint, keys)) {
             self.text_actions.push(action);
         }
     }
@@ -190,6 +195,11 @@ pub(super) fn show_ribbon(ui: &mut egui::Ui, view: &RibbonView, out: &mut Ribbon
                     RibbonTab::Plot => plot_tab(ui, view, out),
                     RibbonTab::Matrix => matrix_tab(ui, out),
                     RibbonTab::Area => area_tab(ui, view, out),
+                    RibbonTab::HeaderFooter => {
+                        if let Some(view) = &view.header_footer {
+                            header_footer_tab(ui, view, &mut out.header_footer);
+                        }
+                    }
                 }
             })
             .response
@@ -223,7 +233,7 @@ fn style_fields(ui: &mut egui::Ui, palette: &Palette) {
 
 /// One titled Ribbon section; a hairline separates it from the previous one.
 /// Large buttons and [`column`]s are placed side by side.
-fn group(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn group(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
     let palette = Palette::for_theme(ui.visuals().dark_mode);
     if ui.min_rect().width() > 1.0 {
         let size = Vec2::new(13.0, RIBBON_HEIGHT - PADDING_TOP * 2.0);
@@ -259,7 +269,7 @@ fn group(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// Up to three small controls below each other, as tall as a large button.
-fn column(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn column(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         content(ui);
@@ -268,7 +278,7 @@ fn column(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
 
 /// Two rows of small controls, centred on the height of a large button.
 /// `content` is called for row 0 and row 1.
-fn two_rows(ui: &mut egui::Ui, mut content: impl FnMut(&mut egui::Ui, usize)) {
+pub(super) fn two_rows(ui: &mut egui::Ui, mut content: impl FnMut(&mut egui::Ui, usize)) {
     column(ui, |ui| {
         for (index, gap) in [6.0, 8.0].into_iter().enumerate() {
             ui.add_space(gap);
@@ -278,7 +288,7 @@ fn two_rows(ui: &mut egui::Ui, mut content: impl FnMut(&mut egui::Ui, usize)) {
 }
 
 /// One row of small controls.
-fn row(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn row(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         ui.set_min_height(TOOL_HEIGHT);
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -380,7 +390,7 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         out.tool(
             ui,
             math,
-            "Click a page to place a math region · Ctrl/Cmd+Shift+M\nOr click an empty spot and start typing",
+            "Click a page to place a math region, or click an empty spot and start typing",
             RibbonAction::InsertMath,
         );
         let text = Tool::new(Icon::TextBox, "Text box")
@@ -391,7 +401,7 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         out.tool(
             ui,
             text,
-            "Text anywhere on the page, with formatting and inline math (Ctrl+T)",
+            "Text anywhere on the page, with formatting and inline math",
             RibbonAction::InsertTextBox,
         );
         large_tools(
@@ -402,7 +412,7 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                 Icon::TextBlock,
                 "Text block",
                 "Text block",
-                "Text across the full page width; content below moves down (Ctrl/Cmd+Shift+T)",
+                "Text across the full page width; content below moves down",
                 RibbonAction::InsertTextBlock,
             )],
         );
@@ -422,28 +432,28 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                     Icon::Table,
                     "Input table",
                     "Table",
-                    "Table for entering data; each column becomes a vector (Ctrl+6)",
+                    "Table for entering data; each column becomes a vector",
                     RibbonAction::InsertInputTable,
                 ),
                 (
                     Icon::SolveBlock,
                     "Solve block",
                     "Solve\nblock",
-                    "Solve equations with guess values, constraints and a solver (Ctrl+7)",
+                    "Solve equations with guess values, constraints and a solver",
                     RibbonAction::InsertSolveBlock,
                 ),
                 (
                     Icon::Area,
                     "Collapsible area",
                     "Area",
-                    "Full-width section that can be collapsed and locked (Ctrl+Shift+A)",
+                    "Full-width section that can be collapsed and locked",
                     RibbonAction::InsertCollapsibleArea,
                 ),
                 (
                     Icon::PageAdd,
                     "New page",
                     "New\npage",
-                    "Add a page after the current one and continue there (Ctrl+Enter)",
+                    "Add a page after the current one and continue there",
                     RibbonAction::AddPage,
                 ),
             ],
@@ -459,28 +469,28 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                     Icon::PlotXy,
                     "XY plot",
                     "XY",
-                    "Plot of one or more functions or data series (Ctrl+2)",
+                    "Plot of one or more functions or data series",
                     RibbonAction::InsertXyPlot,
                 ),
                 (
                     Icon::PlotPolar,
                     "Polar plot",
                     "Polar",
-                    "Plot of a radius over an angle (Ctrl+4)",
+                    "Plot of a radius over an angle",
                     RibbonAction::InsertPolarPlot,
                 ),
                 (
                     Icon::PlotContour,
                     "Contour",
                     "Contour",
-                    "Lines of equal value of a function of two variables (Ctrl+5)",
+                    "Lines of equal value of a function of two variables",
                     RibbonAction::InsertContourPlot,
                 ),
                 (
                     Icon::Plot3d,
                     "3D plot",
                     "3D",
-                    "Surface, mesh or points in space (Ctrl+3)",
+                    "Surface, mesh or points in space",
                     RibbonAction::InsertPlot3DPlot,
                 ),
             ],
@@ -523,13 +533,13 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                 (
                     Icon::Table,
                     DataImportKind::Excel.label(),
-                    "Read an Excel file into a matrix (Ctrl+Shift+E)",
+                    "Read an Excel file into a matrix",
                     RibbonAction::InsertDataImport(DataImportKind::Excel),
                 ),
                 (
                     Icon::Include,
                     "Worksheet…",
-                    "Use the definitions of another worksheet (Ctrl+Shift+W)",
+                    "Use the definitions of another worksheet",
                     RibbonAction::InsertIncludeWorksheet,
                 ),
             ],
@@ -553,7 +563,7 @@ fn math_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             out.math_tiles(ui, CALCULUS_TILES);
         });
         let tool = Tool::new(Icon::Matrix, "Matrices").large();
-        tool_menu(ui, tool, "New matrix (Ctrl+M) and matrix operators", |ui| {
+        tool_menu(ui, tool, "New matrix and matrix operators", |ui| {
             menu_heading(ui, "New matrix");
             if let Some((rows, cols)) = matrix_size_picker(ui) {
                 let insert = MathEditAction::InsertMatrix { rows, cols };
@@ -570,7 +580,7 @@ fn math_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         out.tool(
             ui,
             tool,
-            "Search all built-in functions in a side panel (F2)",
+            "Search all built-in functions in a side panel",
             RibbonAction::ToggleFunctionsBrowser,
         );
         let tool = Tool::new(Icon::Symbols, "Symbols").large();
@@ -609,11 +619,7 @@ fn symbols_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
         .iter()
         .map(|item| Tile {
             name: item.label,
-            shortcut: match item.symbol {
-                "π" => "Ctrl+Shift+P",
-                "∞" => "Ctrl+Shift+Z",
-                _ => "",
-            },
+            shortcut: shortcuts::keys_of(&Run::Symbol(item.symbol)),
             hint: item.label,
             art: TileArt::Glyph(item.symbol),
             value: RibbonAction::InsertConstant(item.symbol),
@@ -694,25 +700,27 @@ fn units_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
 fn programming_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
     use ProgramStatementKind as Kind;
     ui.set_min_width(240.0);
-    for (label, shortcut, statement) in [
-        ("Program block", "]", None),
-        ("Local assignment ←", "{", Some(Kind::LocalAssign)),
-        ("if", "}", Some(Kind::If)),
-        ("else if", "Ctrl+;", Some(Kind::ElseIf)),
-        ("also if", "Ctrl+Shift+)", Some(Kind::AlsoIf)),
-        ("else", "Ctrl+Shift+}", Some(Kind::Else)),
-        ("for", "Ctrl+Shift+\"", Some(Kind::For)),
-        ("while", "Ctrl+]", Some(Kind::While)),
-        ("return", "Ctrl+\\", Some(Kind::Return)),
-        ("break", "Ctrl+Shift+{", Some(Kind::Break)),
-        ("continue", "Ctrl+Shift+:", Some(Kind::Continue)),
-        ("try / on error", "Ctrl+[", Some(Kind::Try)),
+    for (label, statement) in [
+        ("Program block", None),
+        ("Local assignment ←", Some(Kind::LocalAssign)),
+        ("if", Some(Kind::If)),
+        ("else if", Some(Kind::ElseIf)),
+        ("also if", Some(Kind::AlsoIf)),
+        ("else", Some(Kind::Else)),
+        ("for", Some(Kind::For)),
+        ("while", Some(Kind::While)),
+        ("return", Some(Kind::Return)),
+        ("break", Some(Kind::Break)),
+        ("continue", Some(Kind::Continue)),
+        ("try / on error", Some(Kind::Try)),
     ] {
+        let action = statement.map_or(
+            RibbonAction::InsertProgram,
+            RibbonAction::InsertProgramStatement,
+        );
+        let shortcut = shortcuts::keys_for(&action);
         if ui.add(MenuRow::new(None, label, shortcut)).clicked() {
-            out.actions.push(statement.map_or(
-                RibbonAction::InsertProgram,
-                RibbonAction::InsertProgramStatement,
-            ));
+            out.actions.push(action);
             ui.close();
         }
     }
@@ -734,7 +742,7 @@ fn symbolics_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
     };
     let evaluation = ListEntry {
         name: "Symbolic evaluation →",
-        shortcut: "Ctrl+.",
+        shortcut: shortcuts::keys_for(&RibbonAction::InsertSymbolicEval),
         description: "Exact result instead of a decimal number",
         value: RibbonAction::InsertSymbolicEval,
     };
@@ -1403,64 +1411,13 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                 font_fields(ui, fmt, &mut |action| out.text_actions.push(action));
             });
         });
-        for (icon, name, caption, hint, highlight) in [
-            (Icon::TextColor, "A color", "Color", "Font color", false),
-            (
-                Icon::Highlight,
-                "Highlight",
-                "Highlight",
-                "Text highlight color",
-                true,
-            ),
-        ] {
-            let current = fmt.and_then(|f| {
-                let color = if highlight { &f.highlight } else { &f.color };
-                color.as_deref()
-            });
-            let tool = Tool::new(icon, name)
-                .caption(caption)
-                .large()
-                .icon_accent(current.and_then(color32_from_html))
-                .enabled(enabled);
-            tool_menu(ui, tool, hint, |ui| {
-                ui.set_min_width(172.0);
-                menu_heading(ui, hint);
-                let choice = if highlight {
-                    color_swatch_picker(
-                        ui,
-                        "text_highlight_grid",
-                        TEXT_HIGHLIGHT_PALETTE,
-                        "No highlight",
-                        current,
-                        "No highlight",
-                        "Remove text highlight",
-                    )
-                } else {
-                    color_swatch_picker(
-                        ui,
-                        "text_color_grid",
-                        TEXT_COLOR_PALETTE,
-                        "Automatic",
-                        current,
-                        "Automatic",
-                        "Automatic (default text color)",
-                    )
-                };
-                if let Some(choice) = choice {
-                    out.text_actions.push(if highlight {
-                        TextFormatAction::SetHighlight(choice)
-                    } else {
-                        TextFormatAction::SetColor(choice)
-                    });
-                    ui.close();
-                }
-            });
-        }
+        text_color_menu(ui, fmt, false, out);
+        text_color_menu(ui, fmt, true, out);
     });
     group(ui, "Paragraph", |ui| {
         two_rows(ui, |ui, index| {
             if index == 0 {
-                alignment_tools(ui, fmt, out);
+                alignment_tools(ui, fmt, enabled, true, out);
                 return;
             }
             for (icon, name, caption, hint, action) in [
@@ -1509,44 +1466,110 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
     });
     group(ui, "Insert into text", |ui| {
         let tool = Tool::new(Icon::Link, "Link…").caption("Link").large();
-        out.open_hyperlink |= hinted(
-            ui,
-            tool.enabled(enabled),
-            "Insert or edit a hyperlink (Ctrl+K)",
+        let hint = shortcuts::with_keys(
+            "Link the selected text",
+            shortcuts::keys_of(&Run::Hyperlink),
         );
+        out.open_hyperlink |= hinted(ui, tool.enabled(enabled), &hint);
         let tool = Tool::new(Icon::InlineMath, "Embedded math")
             .caption("Inline\nmath")
             .large();
-        out.insert_inline_math |= hinted(
-            ui,
-            tool.enabled(enabled),
-            "Insert live inline embedded math (Ctrl+Shift+M)",
+        let hint = shortcuts::with_keys(
+            "Calculate inside the text",
+            shortcuts::keys_of(&Run::InlineMath),
         );
+        out.insert_inline_math |= hinted(ui, tool.enabled(enabled), &hint);
+    });
+}
+
+/// Menu with the colors for the letters or, with `highlight`, for the marker
+/// behind them.
+pub(super) fn text_color_menu(
+    ui: &mut egui::Ui,
+    fmt: Option<&CurrentTextFormat>,
+    highlight: bool,
+    out: &mut RibbonOutput,
+) {
+    let (icon, name, caption, hint) = if highlight {
+        (
+            Icon::Highlight,
+            "Highlight",
+            "Highlight",
+            "Text highlight color",
+        )
+    } else {
+        (Icon::TextColor, "A color", "Color", "Font color")
+    };
+    let current = fmt.and_then(|f| {
+        let color = if highlight { &f.highlight } else { &f.color };
+        color.as_deref()
+    });
+    let tool = Tool::new(icon, name)
+        .caption(caption)
+        .large()
+        .icon_accent(current.and_then(color32_from_html))
+        .enabled(fmt.is_some());
+    tool_menu(ui, tool, hint, |ui| {
+        ui.set_min_width(172.0);
+        menu_heading(ui, hint);
+        let choice = if highlight {
+            color_swatch_picker(
+                ui,
+                "text_highlight_grid",
+                TEXT_HIGHLIGHT_PALETTE,
+                "No highlight",
+                current,
+                "No highlight",
+                "Remove text highlight",
+            )
+        } else {
+            color_swatch_picker(
+                ui,
+                "text_color_grid",
+                TEXT_COLOR_PALETTE,
+                "Automatic",
+                current,
+                "Automatic",
+                "Automatic (default text color)",
+            )
+        };
+        if let Some(choice) = choice {
+            out.text_actions.push(if highlight {
+                TextFormatAction::SetHighlight(choice)
+            } else {
+                TextFormatAction::SetColor(choice)
+            });
+            ui.close();
+        }
     });
 }
 
 /// Bold, italic and the other toggles for single characters.
-fn character_tools(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut RibbonOutput) {
+pub(super) fn character_tools(
+    ui: &mut egui::Ui,
+    fmt: Option<&CurrentTextFormat>,
+    out: &mut RibbonOutput,
+) {
     let on = |test: fn(&CurrentTextFormat) -> bool| fmt.is_some_and(test);
     for (icon, name, hint, selected, action) in [
         (
             Icon::Bold,
             "B",
-            "Bold (Ctrl+B)",
+            "Bold",
             on(|f| f.bold),
             TextFormatAction::ToggleBold,
         ),
         (
             Icon::Italic,
             "I",
-            "Italic (Ctrl+I)",
+            "Italic",
             on(|f| f.italic),
             TextFormatAction::ToggleItalic,
         ),
         (
             Icon::Underline,
             "U",
-            "Underline (Ctrl+U)",
+            "Underline",
             on(|f| f.underline),
             TextFormatAction::ToggleUnderline,
         ),
@@ -1580,7 +1603,13 @@ fn character_tools(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut
     }
 }
 
-fn alignment_tools(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut RibbonOutput) {
+pub(super) fn alignment_tools(
+    ui: &mut egui::Ui,
+    fmt: Option<&CurrentTextFormat>,
+    enabled: bool,
+    justify: bool,
+    out: &mut RibbonOutput,
+) {
     ui.add_space(4.0);
     segmented(ui, |ui| {
         for (value, icon, name, hint) in [
@@ -1599,10 +1628,13 @@ fn alignment_tools(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut
                 "Align both edges",
             ),
         ] {
+            if value == TextAlignment::Justify && !justify {
+                continue;
+            }
             let tool = Tool::new(icon, name)
                 .icon_only()
                 .selected(fmt.is_some_and(|f| f.alignment == value))
-                .enabled(fmt.is_some());
+                .enabled(enabled);
             out.text_tool(ui, tool, hint, TextFormatAction::SetAlignment(value));
         }
     });
@@ -1894,7 +1926,7 @@ fn settings_fields(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput)
 fn page_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
     group(ui, "Paper", |ui| {
         let hint = format!(
-            "Page size, orientation and margins (Ctrl/Cmd+Shift+P) · current: {}",
+            "Page size, orientation and margins · current: {}",
             view.page_setup_summary
         );
         large_tools(
@@ -1917,7 +1949,7 @@ fn page_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                 Icon::PageAdd,
                 "New page",
                 "New\npage",
-                "Add a page after the current one and continue there (Ctrl+Enter)",
+                "Add a page after the current one and continue there",
                 RibbonAction::AddPage,
             )],
         );
@@ -1956,27 +1988,6 @@ fn page_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                 ),
             ],
         );
-        column(ui, |ui| {
-            ui.add_space(TOOL_HEIGHT / 2.0);
-            for (icon, name, caption, hint, action) in [
-                (
-                    Icon::Header,
-                    "First page header",
-                    "First page header",
-                    "Give the first page a header of its own",
-                    RibbonAction::EditFirstPageHeader,
-                ),
-                (
-                    Icon::Footer,
-                    "First page footer",
-                    "First page footer",
-                    "Give the first page a footer of its own",
-                    RibbonAction::EditFirstPageFooter,
-                ),
-            ] {
-                out.tool(ui, Tool::new(icon, name).caption(caption), hint, action);
-            }
-        });
     });
     group(ui, "View", |ui| view_tools(ui, view, out));
     group(ui, "Arrange blocks", |ui| {
@@ -2100,7 +2111,7 @@ fn view_tools(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             Icon::Preferences,
             "Display…",
             "Display",
-            "Theme and reduce-motion preferences (Ctrl/Cmd+,)",
+            "Theme and reduce-motion preferences",
             RibbonAction::OpenDisplaySettings,
         )],
     );

@@ -694,6 +694,21 @@ impl NumberField<'_> {
         Self::id(name).with("text")
     }
 
+    /// Put the keyboard into the field when the menu around it opens. Call
+    /// this after [`Self::show`].
+    pub(super) fn focus_when_opened(&self, ui: &Ui) {
+        let id = Self::id(self.name).with("last pass");
+        let pass = ui.ctx().cumulative_pass_nr();
+        let last: Option<u64> = ui.data(|data| data.get_temp(id));
+        ui.data_mut(|data| data.insert_temp(id, pass));
+        // A pass without the menu in between means it was closed.
+        if last.is_none_or(|last| pass > last + 1) {
+            let text = Self::text_id(self.name);
+            ui.memory_mut(|memory| memory.request_focus(text));
+            select_all(ui, text, &format_number(self.value));
+        }
+    }
+
     /// Show the field with its label; returns the new value when it changes.
     pub(super) fn show(&self, ui: &mut Ui) -> Option<f64> {
         ui.horizontal_top(|ui| {
@@ -747,7 +762,7 @@ impl NumberField<'_> {
         let read = self.rule.read(&text);
         let mut changed = None;
         if response.gained_focus() {
-            select_all(ui, &response, &text);
+            select_all(ui, response.id, &text);
         }
         if response.has_focus() {
             ui.data_mut(|data| data.insert_temp(id, NumberDraft(text)));
@@ -834,14 +849,14 @@ impl NumberField<'_> {
 }
 
 /// Select the whole text, so typing replaces the old value.
-fn select_all(ui: &Ui, response: &Response, text: &str) {
-    let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+fn select_all(ui: &Ui, id: egui::Id, text: &str) {
+    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     let range = egui::text::CCursorRange::two(
         egui::text::CCursor::new(0),
         egui::text::CCursor::new(text.chars().count()),
     );
     state.cursor.set_char_range(Some(range));
-    state.store(ui.ctx(), response.id);
+    state.store(ui.ctx(), id);
 }
 
 /// Half of a stepper: a small triangle that lights up under the pointer.

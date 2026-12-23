@@ -2949,11 +2949,10 @@ fn shortcuts_and_about_dialogs_close_with_buttons_and_escape() {
     harness.run();
     assert!(harness.state().shortcuts_dialog_open());
     for shortcut in [
-        "Ctrl/Cmd+S save",
-        "Ctrl/Cmd+Alt+E export all pages",
-        "PDF menu: current page, print/open",
-        "Ctrl/Cmd+Shift+P page setup",
-        "Ctrl/Cmd+Z undo",
+        "Save: Ctrl+S",
+        "Export PDF: Ctrl+Alt+E",
+        "Page setup: Ctrl+Shift+P",
+        "Undo: Ctrl+Z",
     ] {
         assert!(
             harness.query_by_label_contains(shortcut).is_some(),

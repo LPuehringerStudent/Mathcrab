@@ -350,7 +350,7 @@ fn display_dialog_theme_and_reduce_motion_apply_and_persist() {
     harness.run();
     harness.get_by_label("Display…").click();
     harness.run();
-    assert!(harness.query_by_label("Display preferences").is_some());
+    assert!(harness.query_by_label("Display settings").is_some());
     let light = harness.get_by_label("Light");
     assert_eq!(
         light.accesskit_node().role(),
@@ -385,7 +385,7 @@ fn display_dialog_theme_and_reduce_motion_apply_and_persist() {
     // Ctrl/Cmd+, opens display preferences; Esc cancels without applying.
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Comma);
     harness.run();
-    assert!(harness.query_by_label("Display preferences").is_some());
+    assert!(harness.query_by_label("Display settings").is_some());
     harness.get_by_label("Dark").click();
     harness.run();
     harness.key_press(egui::Key::Escape);
@@ -455,13 +455,16 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
         let node = harness.get_by_label("Math region");
         let description = node.accesskit_node().description().unwrap_or_default();
         assert!(
-            description.contains("Ctrl/Cmd+Shift+M"),
-            "Math region description missing Ctrl/Cmd+Shift+M: {description}"
+            description.contains("Ctrl+Shift+M"),
+            "Math region description missing Ctrl+Shift+M: {description}"
         );
     }
     harness.get_by_label("File").click();
     harness.run();
-    for (label, description_fragment) in [("Save", "Ctrl/Cmd+S"), ("Export PDF…", "vector PDF")] {
+    for (label, description_fragment) in [
+        ("Save", "Save the worksheet"),
+        ("Export PDF…", "vector PDF"),
+    ] {
         let node = harness.get_by_label(label);
         let description = node.accesskit_node().description().unwrap_or_default();
         assert!(
@@ -809,23 +812,15 @@ fn status_errors_recovery_shortcuts_dialog_are_accessible() {
     // F1 opens the discoverable shortcuts dialog, Esc closes it.
     harness.key_press(egui::Key::F1);
     harness.run();
+    assert!(harness.query_by_label("Keyboard shortcuts").is_some());
     assert!(
         harness
-            .query_by_label_contains("Keyboard shortcuts")
-            .is_some()
-    );
-    assert!(
-        harness
-            .query_by_label_contains("Ctrl/Cmd+Shift+P page setup")
+            .query_by_label_contains("Page setup: Ctrl+Shift+P")
             .is_some()
     );
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(
-        harness
-            .query_by_label_contains("Keyboard shortcuts")
-            .is_none()
-    );
+    assert!(harness.query_by_label("Keyboard shortcuts").is_none());
 
     // Recovery banner buttons and status live region are exposed.
     let recovery = dir.join("recovery");
@@ -865,15 +860,17 @@ fn status_errors_recovery_shortcuts_dialog_are_accessible() {
             .contains("Delete")
     );
     restore.click();
-    harness.run();
+    // Two frames, long before the next autosave writes a new snapshot.
+    harness.step();
+    harness.step();
     assert!(harness.state().pending_recovery().is_empty());
     assert!(!Path::new(&snapshot.snapshot_path).exists());
     assert!(harness.state().document().dirty);
-    let summary = harness.get_by_label_contains("region(s)");
-    assert_eq!(
-        summary.accesskit_node().live(),
-        egui::accesskit::Live::Polite
-    );
+    harness.run();
+    let mut summary = harness.query_all_by_label_contains("block");
+    let polite = egui::accesskit::Live::Polite;
+    assert!(summary.any(|node| node.accesskit_node().live() == polite));
+    drop(summary);
 
     let _ = fs::remove_dir_all(&dir);
 }
