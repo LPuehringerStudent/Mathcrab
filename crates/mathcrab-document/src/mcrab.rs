@@ -2835,6 +2835,9 @@ fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegio
     let mut total = 0usize;
     let mut regions = Vec::with_capacity(array.len());
     for (index, value) in array.iter().enumerate() {
+        if is_page_break(value) {
+            continue;
+        }
         let path = index_path(&JsonPath::Root("regions"), index);
         let (region, size, page) =
             parse_region_object(value, &path, Some(page_count), &mut seen_ids, &mut total, 1)?;
@@ -2846,6 +2849,13 @@ fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegio
         });
     }
     Ok(regions)
+}
+
+/// Page break markers were removed: a new page takes their place. Files that
+/// still have them open without them.
+fn is_page_break(region: &JsonValue) -> bool {
+    matches!(region, JsonValue::Object(object)
+        if matches!(object.get("kind"), Some(JsonValue::String("page_break"))))
 }
 
 fn parse_region_object(
@@ -3013,6 +3023,9 @@ fn parse_region_body(
             }
             let mut children = Vec::with_capacity(children_array.len());
             for (index, child_value) in children_array.iter().enumerate() {
+                if is_page_break(child_value) {
+                    continue;
+                }
                 let child_path_value = index_path(&children_path, index);
                 let (child, _, _) = parse_region_object(
                     child_value,
@@ -3044,7 +3057,6 @@ fn parse_region_body(
                 RegionKind::Area(area),
             )
         }
-        "page_break" => (&[][..], RegionKind::PageBreak),
         "image" => {
             let image = parse_image_content_fields(object, path)?;
             validate_image_content(&image, path)?;
@@ -6350,7 +6362,7 @@ fn validate_region_model(
         )?;
     }
     match &region.kind {
-        RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::PageBreak => {}
+        RegionKind::Math(_) | RegionKind::Text(_) => {}
         RegionKind::RichText(document) => {
             let rich_text_path = child_path(path, "rich_text");
             validate_rich_text_document(document, &rich_text_path)?;
@@ -7144,9 +7156,6 @@ impl CanonicalWriter {
                     self.out.push(']');
                 }
                 self.out.push('\n');
-            }
-            RegionKind::PageBreak => {
-                self.out.push_str("\"page_break\"\n");
             }
             RegionKind::Image(image) => {
                 self.out.push_str("\"image\",\n");

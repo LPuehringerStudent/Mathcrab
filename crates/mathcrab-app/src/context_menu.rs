@@ -159,8 +159,18 @@ pub fn context_entries(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
 
 fn page_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
     let insert = vec![
-        entry(Icon::MathRegion, "Math", "", RibbonAction::InsertMath),
-        entry(Icon::TextBox, "Text box", "", RibbonAction::InsertTextBox),
+        entry(
+            Icon::MathRegion,
+            "Math",
+            "Ctrl+Shift+M",
+            RibbonAction::InsertMath,
+        ),
+        entry(
+            Icon::TextBox,
+            "Text box",
+            "Ctrl+T",
+            RibbonAction::InsertTextBox,
+        ),
         entry(
             Icon::TextBlock,
             "Text block",
@@ -168,7 +178,12 @@ fn page_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
             RibbonAction::InsertTextBlock,
         ),
         entry(Icon::Image, "Image…", "", RibbonAction::InsertImage),
-        entry(Icon::Table, "Table", "", RibbonAction::InsertInputTable),
+        entry(
+            Icon::Table,
+            "Table",
+            "Ctrl+6",
+            RibbonAction::InsertInputTable,
+        ),
         entry(
             Icon::PlotXy,
             "XY plot",
@@ -183,7 +198,7 @@ fn page_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
         ),
     ];
     if let Some(area) = info.area {
-        // Pages, page breaks and areas do not go inside an area.
+        // Pages and areas do not go inside an area.
         return vec![vec![PASTE], insert, area_entries(area)];
     }
     let page = vec![
@@ -194,12 +209,11 @@ fn page_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
             RibbonAction::InsertCollapsibleArea,
         ),
         entry(
-            Icon::PageBreak,
-            "Page break",
-            "",
-            RibbonAction::InsertPageBreak,
+            Icon::PageAdd,
+            "New page",
+            "Ctrl+Enter",
+            RibbonAction::AddPage,
         ),
-        entry(Icon::PageAdd, "New page", "", RibbonAction::AddPage),
     ];
     let grid = entry(
         Icon::Grid,

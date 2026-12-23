@@ -213,7 +213,7 @@ fn toolbar_placement_keyboard_authoring_move_resize_pages_and_undo() {
     // Page controls live on the Page Ribbon tab.
     harness.get_by_label("Page").click();
     harness.run();
-    harness.get_by_label("Add page").click();
+    harness.get_by_label("New page").click();
     harness.run();
     assert_eq!(harness.state().page_count(), 2);
     assert_eq!(harness.state().current_page(), 1);

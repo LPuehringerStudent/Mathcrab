@@ -1273,8 +1273,6 @@ pub enum RegionKind {
     RichText(RichTextDocument),
     /// Full-width collapsible area containing child regions.
     Area(Area),
-    /// Forced page break at [`Region::pos`]` .y`.
-    PageBreak,
     /// Embedded or path-referenced image.
     Image(ImageContent),
     /// Input table defining column vectors in reading order.
@@ -1808,6 +1806,30 @@ impl Worksheet {
         }
         let index = self.pages.len();
         self.pages.push(page);
+        Some(index)
+    }
+
+    /// Insert a page at zero-based `index`, moving it and all later pages with
+    /// their regions one page on.
+    ///
+    /// Returns `None` without modifying the worksheet for an invalid page or an
+    /// index past the end.
+    pub fn insert_page(&mut self, index: usize, page: Page) -> Option<usize> {
+        if !is_valid_page(page) || index > self.pages.len() {
+            return None;
+        }
+        if index == 0 {
+            // Regions of the first page have no entry.
+            for region in &self.regions {
+                self.region_pages.entry(region.id).or_insert(0);
+            }
+        }
+        for at in self.region_pages.values_mut() {
+            if *at >= index {
+                *at += 1;
+            }
+        }
+        self.pages.insert(index, page);
         Some(index)
     }
 

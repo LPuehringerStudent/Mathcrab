@@ -211,10 +211,10 @@ fn menu_key_and_shift_f10_open_the_menu() {
         let mut fixture = Fixture::with_math(&["x := 2"]);
         fixture.harness.key_press_modifiers(modifiers, key);
         fixture.harness.run();
-        assert!(fixture.offers("New page"), "the page menu");
+        assert!(fixture.offers("Hide grid"), "the page menu");
         fixture.harness.key_press(egui::Key::Escape);
         fixture.harness.run();
-        assert!(!fixture.offers("New page"), "Escape closes it");
+        assert!(!fixture.offers("Hide grid"), "Escape closes it");
 
         fixture.right_click_block(0);
         fixture.harness.key_press(egui::Key::Escape);
@@ -267,4 +267,82 @@ fn a_result_that_was_just_typed_can_hide_its_keywords() {
     fixture.right_click_block(1);
     fixture.choose("Hide keywords");
     assert_eq!(fixture.hidden_parts(id), (false, true));
+}
+
+/// The keys of a shortcut as the menus write it, such as `Ctrl+Shift+T`.
+fn keys(shortcut: &str) -> (egui::Modifiers, egui::Key) {
+    let mut modifiers = egui::Modifiers::NONE;
+    let mut key = None;
+    for part in shortcut.split('+') {
+        match part {
+            "Ctrl" => modifiers |= egui::Modifiers::COMMAND,
+            "Shift" => modifiers |= egui::Modifiers::SHIFT,
+            "Alt" => modifiers |= egui::Modifiers::ALT,
+            "Del" => key = Some(egui::Key::Delete),
+            name => key = egui::Key::from_name(name),
+        }
+    }
+    (modifiers, key.expect(shortcut))
+}
+
+/// What a command left behind: pages, blocks with their places, and whether
+/// one of them is being edited.
+fn outcome(fixture: &Fixture) -> (usize, Vec<String>, bool) {
+    let sheet = fixture.sheet();
+    let blocks = (sheet.regions().iter())
+        .map(|region| {
+            let page = sheet.region_page(region.id);
+            format!("{:?} {page:?} {:?}", region.pos, region.kind)
+        })
+        .collect();
+    let editing = fixture.harness.state().editing_region().is_some();
+    (sheet.pages.len(), blocks, editing)
+}
+
+#[test]
+fn every_shortcut_in_the_menus_does_what_its_row_does() {
+    use mathcrab_app::context_menu::{ContextInfo, ContextTarget, context_entries};
+    for target in [ContextTarget::Page, ContextTarget::Blocks] {
+        let info = ContextInfo {
+            target,
+            selected: 1,
+            calculates: true,
+            disabled: false,
+            show_border: false,
+            area: None,
+            symbolic: None,
+            in_matrix: false,
+            grid: true,
+        };
+        let mut checked = 0;
+        for entry in context_entries(&info).into_iter().flatten() {
+            // Copying and pasting arrive as events of their own.
+            if entry.shortcut.is_empty() || matches!(entry.label, "Cut" | "Copy" | "Paste") {
+                continue;
+            }
+            let results = [true, false].map(|by_menu| {
+                let mut fixture = Fixture::with_math(&["x := 2"]);
+                let before = outcome(&fixture);
+                match target {
+                    ContextTarget::Page => fixture.right_click_page(),
+                    _ => fixture.right_click_block(0),
+                }
+                if by_menu {
+                    fixture.choose(entry.label);
+                } else {
+                    let (modifiers, key) = keys(entry.shortcut);
+                    fixture.harness.key_press(egui::Key::Escape);
+                    fixture.harness.run();
+                    fixture.harness.key_press_modifiers(modifiers, key);
+                    fixture.harness.run();
+                }
+                let after = outcome(&fixture);
+                assert_ne!(after, before, "{} does nothing", entry.label);
+                after
+            });
+            assert_eq!(results[0], results[1], "{}", entry.shortcut);
+            checked += 1;
+        }
+        assert!(checked >= 2, "{target:?}");
+    }
 }

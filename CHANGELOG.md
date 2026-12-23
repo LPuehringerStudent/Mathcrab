@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Ctrl+Enter` and New page on the Insert and Page tabs and in the right-click
+  menu add a page right after the current one, also between two pages, and
+  continue on its first square. Nothing moves on the current page (#196).
+- `Enter` and `Down` on the last row of a page continue on the next page in the
+  same column, adding a page after the last one. `Up` on the first row goes back
+  to the page above (#196).
 - Page setup shows the page with its squares while you choose. It has all paper
   sizes of Mathcad (A1 to A5, Letter, Legal, Ledger), Narrow, Normal and Wide
   margins, and exact margins in mm or inches. It opens with the pages of the
@@ -101,6 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Space` after the first word of a new math region turns the region into text,
   so notes can be typed directly on the page. Undo brings the math region back.
 
+### Removed
+- The page break block. A new page does the same job. Older worksheets and
+  Mathcad files that contain one open without it, with the content in the same
+  place (#196).
+
 ### Changed
 - The Ribbon is reorganised by task instead of following Mathcad Prime's nine
   tabs: Insert, Math, Text, Results, Calculate and Page. Main commands are large
@@ -135,6 +146,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- The right-click menu shows the shortcuts of Math (`Ctrl+Shift+M`), Text box
+  (`Ctrl+T`) and Table (`Ctrl+6`), and the tooltip of the new tab button names
+  the right one, `Ctrl+Shift+N` (#196).
 - An exported PDF always has the paper of the worksheet. A file without stored
   margins used to be exported on the paper chosen for new worksheets.
 - `2(x+1)` and `(a+b)(c+d)` multiply instead of pulling the first factor into
@@ -382,7 +396,7 @@ software: verify results before relying on them for real engineering work.
 - Document and Calculation Ribbon workflows: multi-document tabs
   (`Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`), headers and footers in the canvas and PDF export,
   Page and Draft views with page-boundary scratch gutter, collapsible areas, region
-  align/separate arrangement, input tables, images, page breaks and solve blocks,
+  align/separate arrangement, input tables, images and solve blocks,
   calculation settings (`ORIGIN`, `TOL`, `CTOL`, random seed, unit systems,
   auto-calculation), and first/previous/next/last error tracing.
 - Derived SI unit simplification (e.g. `m·kg·s^-2` → `N`) and inline display-unit

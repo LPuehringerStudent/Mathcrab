@@ -583,8 +583,6 @@ pub enum RibbonAction {
     ToggleAreaBorder,
     /// Toggle lock state of the selected collapsible area.
     ToggleAreaLock,
-    /// Insert a forced page break.
-    InsertPageBreak,
     /// Insert an image region from a PNG/JPEG file.
     InsertImage,
     /// Insert an input table defining column vectors.

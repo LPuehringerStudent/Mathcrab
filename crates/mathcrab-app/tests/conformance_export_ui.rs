@@ -2752,7 +2752,7 @@ fn toolbar_buttons_expose_roles_descriptions_and_enabled_state() {
     harness.get_by_label("Page").click();
     harness.run();
     for label in [
-        "Add page",
+        "New page",
         "Remove page",
         "Prev page",
         "Next page",
@@ -2779,7 +2779,7 @@ fn toolbar_buttons_expose_roles_descriptions_and_enabled_state() {
             "{label} starts disabled"
         );
     }
-    harness.get_by_label("Add page").click();
+    harness.get_by_label("New page").click();
     harness.run();
     assert_eq!(harness.state().page_count(), 2);
     for label in ["Undo", "Remove page", "Prev page"] {

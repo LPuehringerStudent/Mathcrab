@@ -29,7 +29,7 @@ fn toolbar_buttons_keep_their_labels_with_icons() {
     }
     harness.get_by_label("Page").click();
     harness.run();
-    for label in ["Add page", "Display…"] {
+    for label in ["New page", "Display…"] {
         harness.get_by_label(label);
     }
 }

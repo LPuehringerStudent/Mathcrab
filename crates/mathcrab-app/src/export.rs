@@ -2198,7 +2198,6 @@ fn draw_document_region(
                 band_y += band_height;
             }
         }
-        DocumentRegionKind::PageBreak => {}
         DocumentRegionKind::Include { path, status } => {
             fill_rect_with(surface, Rect::new(x, y, width, height), 248);
             stroke_rect_with(surface, Rect::new(x, y, width, height), 0.5);
@@ -2610,9 +2609,7 @@ pub fn export_pdf_with_presentation(
                     add_text(error.len())?;
                 }
             }
-            DocumentRegionKind::Area { .. }
-            | DocumentRegionKind::Image { .. }
-            | DocumentRegionKind::PageBreak => {}
+            DocumentRegionKind::Area { .. } | DocumentRegionKind::Image { .. } => {}
         }
     }
     let sanitized_setup = setup.map(PageSetup::sanitized);
@@ -2741,8 +2738,7 @@ pub fn export_pdf_with_presentation(
             {
                 let z = match region.kind {
                     DocumentRegionKind::Area { .. } => 0,
-                    DocumentRegionKind::PageBreak => 1,
-                    _ => 2,
+                    _ => 1,
                 };
                 items.push((
                     z,

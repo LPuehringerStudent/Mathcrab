@@ -469,8 +469,6 @@ fn document_regions_evaluate_tables_solve_blocks_and_export_presentation_pdf() {
         })),
     )
     .unwrap();
-    let break_id =
-        document_regions::insert_page_break(&mut ws, 0, Position { x: 72.0, y: 620.0 }).unwrap();
 
     let path = write_worksheet(&dir, "beam.mcrab", &ws);
     let mut app = app_with_path(&path);
@@ -507,11 +505,10 @@ fn document_regions_evaluate_tables_solve_blocks_and_export_presentation_pdf() {
     );
     assert!(label.contains("Solve block"), "{label}");
 
-    // Document region displays include area, image, table, solve block, page break.
+    // Document region displays include area, image, table, solve block.
     assert!(app.sheet().document_region(area).is_some());
     assert!(app.sheet().document_region(image_id).is_some());
     assert!(app.sheet().document_region(table_id).is_some());
-    assert!(app.sheet().document_region(break_id).is_some());
 
     // Presentation PDF export includes images and resolved headers/footers.
     let pdf = app.export_pdf_bytes(PageSelection::AllPages).unwrap();
@@ -956,7 +953,7 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     // The Insert tab offers the blocks, the Page tab paper, view and arrangement.
     for label in [
         "Collapsible area",
-        "Page break",
+        "New page",
         "Image…",
         "Input table",
         "Solve block",

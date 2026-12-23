@@ -5,7 +5,7 @@
 //! - **Collapsible areas** (`Area`): full-width bands that push or pull down
 //!   regions below them while keeping children in evaluation order regardless
 //!   of collapse state (`Ptc.Controls.CollapsibleArea`).
-//! - **Page breaks** (`WorksheetPageBreak`), **image regions** (`ImageControl`),
+//! - **Image regions** (`ImageControl`),
 //!   **input tables** (`SpecTableControl`), **solve-block containers**
 //!   (`Ptc.Controls.SolveBlock`), and include placeholders.
 //! - Pure layout computations used by the canvas painter and PDF exporter.
@@ -43,9 +43,6 @@ pub const AREA_CHILD_INDENT_PT: f32 = 16.0;
 
 /// Padding below area content in points.
 pub const AREA_CONTENT_PADDING_PT: f32 = 8.0;
-
-/// Visual height of a page-break marker in points.
-pub const PAGE_BREAK_HEIGHT_PT: f32 = 6.0;
 
 /// Default display width for images in points.
 pub const DEFAULT_IMAGE_SIZE_PT: f32 = 120.0;
@@ -342,8 +339,6 @@ pub enum DocumentRegionKind {
         /// Core solver evaluation result, if computed.
         result: Option<Result<SolveBlockEvaluation, String>>,
     },
-    /// Forced page break marker.
-    PageBreak,
     /// Included worksheet placeholder with resolved status/warnings.
     Include {
         /// Relative path of the included worksheet.
@@ -432,7 +427,6 @@ impl DocumentRegionDisplay {
                 }
                 label
             }
-            DocumentRegionKind::PageBreak => format!("Page break region {}", self.id),
             DocumentRegionKind::Include { path, status } => {
                 format!(
                     "Included worksheet {}: {path} ({})",
@@ -647,23 +641,6 @@ pub fn compute_layout(
                             page: page_index,
                             pos: visual_pos,
                             bounds,
-                            hidden: false,
-                            depth: 0,
-                        },
-                    );
-                }
-                RegionKind::PageBreak => {
-                    layout.placements.insert(
-                        region.id,
-                        RegionPlacement {
-                            id: region.id,
-                            parent: None,
-                            page: page_index,
-                            pos: visual_pos,
-                            bounds: DisplaySize {
-                                width: (page_width - margins.left - margins.right).max(120.0),
-                                height: PAGE_BREAK_HEIGHT_PT,
-                            },
                             hidden: false,
                             depth: 0,
                         },
@@ -903,20 +880,6 @@ fn layout_area_children(
                 }
                 solve_blocks.insert(child.id, visual);
                 *max_bottom = max_bottom.max(local_pos.y + bounds.height);
-            }
-            RegionKind::PageBreak => {
-                placements.push(RegionPlacement {
-                    id: child.id,
-                    parent: Some(parent_id),
-                    page,
-                    pos: visual_pos,
-                    bounds: DisplaySize {
-                        width: 468.0,
-                        height: PAGE_BREAK_HEIGHT_PT,
-                    },
-                    hidden,
-                    depth,
-                });
             }
             RegionKind::Include(_) => {
                 placements.push(RegionPlacement {
@@ -1234,7 +1197,6 @@ pub fn build_document_region_displays_with_statuses(
                     sections: collect_sections(block),
                     result: solve_results.get(&region.id).cloned(),
                 },
-                RegionKind::PageBreak => DocumentRegionKind::PageBreak,
                 RegionKind::Include(include) => DocumentRegionKind::Include {
                     path: include.path.clone(),
                     status: include_statuses
@@ -1550,31 +1512,6 @@ pub fn toggle_area_locked(worksheet: &mut Worksheet, area_id: u64) -> Option<boo
     };
     area.locked = !area.locked;
     Some(area.locked)
-}
-
-/// Insert a page-break marker on `page` at `pos`.
-pub fn insert_page_break(worksheet: &mut Worksheet, page: usize, pos: Position) -> Option<u64> {
-    if page >= worksheet.pages.len() {
-        return None;
-    }
-    let page_info = worksheet.pages[page];
-    let pos = Position {
-        x: if pos.x.is_finite() {
-            pos.x.clamp(0.0, page_info.width)
-        } else {
-            0.0
-        },
-        y: if pos.y.is_finite() {
-            pos.y.clamp(0.0, page_info.height)
-        } else {
-            0.0
-        },
-    };
-    let id = worksheet.add(pos, RegionKind::PageBreak);
-    if page > 0 {
-        worksheet.set_region_page(id, page);
-    }
-    Some(id)
 }
 
 /// Insert an Include Worksheet region on `page` at `pos`.
@@ -2611,11 +2548,8 @@ mod tests {
     }
 
     #[test]
-    fn insert_page_break_image_and_table_regions() {
+    fn insert_image_and_table_regions() {
         let mut ws = sample_sheet();
-        let brk = insert_page_break(&mut ws, 0, Position { x: 72.0, y: 300.0 }).unwrap();
-        assert_eq!(ws.region(brk).unwrap().kind, RegionKind::PageBreak);
-
         let png = image_content_from_bytes(
             &decode_base64(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",

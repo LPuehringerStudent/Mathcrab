@@ -1,4 +1,4 @@
-//! WP-33 document-region tests: headers/footers, areas, page breaks, images,
+//! WP-33 document-region tests: headers/footers, areas, images,
 //! input tables, solve blocks, includes, and page presentation flags.
 
 use std::fs;
@@ -165,8 +165,6 @@ fn full_region_worksheet() -> Worksheet {
     };
     worksheet.add(Position { x: 0.0, y: 20.0 }, RegionKind::Area(area));
 
-    worksheet.add(Position { x: 0.0, y: 300.0 }, RegionKind::PageBreak);
-
     worksheet.add(
         Position { x: 40.0, y: 50.0 },
         RegionKind::Image(ImageContent {
@@ -294,7 +292,6 @@ fn all_new_regions_and_flags_round_trip_canonically() {
         "\"field\": \"file_path\"",
         "\"field\": \"saved_date\"",
         "\"kind\": \"area\"",
-        "\"kind\": \"page_break\"",
         "\"kind\": \"image\"",
         "\"kind\": \"table\"",
         "\"kind\": \"solve_block\"",
@@ -816,7 +813,7 @@ fn area_validation_children_order_and_depth_limits() {
 }
 
 #[test]
-fn table_solve_block_include_and_page_break_validation() {
+fn table_solve_block_and_include_validation() {
     let mut doc = minimal_doc();
     doc["regions"] = json!([{
         "id": 0,
@@ -824,9 +821,8 @@ fn table_solve_block_include_and_page_break_validation() {
         "position": {"x": 0.0, "y": 50.0},
         "kind": "page_break"
     }]);
-    let loaded = parse_doc(&doc).unwrap();
-    assert_eq!(loaded.regions()[0].kind, RegionKind::PageBreak);
-    assert_eq!(loaded.regions()[0].pos.y, 50.0);
+    // Older files with page break markers open without them.
+    assert!(parse_doc(&doc).unwrap().regions().is_empty());
 
     for (columns, rows, expected_path) in [
         (json!([]), json!([]), "regions[0].columns"),
@@ -955,10 +951,6 @@ fn table_solve_block_include_and_page_break_validation() {
 
     // Unknown fields on each new kind fail closed.
     for (region, expected_path) in [
-        (
-            json!({"id":0,"page":0,"position":{"x":0.0,"y":0.0},"kind":"page_break","extra":1}),
-            "regions[0].extra",
-        ),
         (
             json!({"id":0,"page":0,"position":{"x":0.0,"y":0.0},"kind":"area",
                    "collapsed":false,"height":1.0,"children":[],"extra":1}),

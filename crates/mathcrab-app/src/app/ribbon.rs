@@ -391,7 +391,7 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         out.tool(
             ui,
             text,
-            "Text anywhere on the page, with formatting and inline math",
+            "Text anywhere on the page, with formatting and inline math (Ctrl+T)",
             RibbonAction::InsertTextBox,
         );
         large_tools(
@@ -422,7 +422,7 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                     Icon::Table,
                     "Input table",
                     "Table",
-                    "Table for entering data; each column becomes a vector",
+                    "Table for entering data; each column becomes a vector (Ctrl+6)",
                     RibbonAction::InsertInputTable,
                 ),
                 (
@@ -440,11 +440,11 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                     RibbonAction::InsertCollapsibleArea,
                 ),
                 (
-                    Icon::PageBreak,
-                    "Page break",
-                    "Page\nbreak",
-                    "Move everything below to the next page",
-                    RibbonAction::InsertPageBreak,
+                    Icon::PageAdd,
+                    "New page",
+                    "New\npage",
+                    "Add a page after the current one and continue there (Ctrl+Enter)",
+                    RibbonAction::AddPage,
                 ),
             ],
         );
@@ -523,13 +523,13 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                 (
                     Icon::Table,
                     DataImportKind::Excel.label(),
-                    "Read an Excel file into a matrix",
+                    "Read an Excel file into a matrix (Ctrl+Shift+E)",
                     RibbonAction::InsertDataImport(DataImportKind::Excel),
                 ),
                 (
                     Icon::Include,
                     "Worksheet…",
-                    "Use the definitions of another worksheet",
+                    "Use the definitions of another worksheet (Ctrl+Shift+W)",
                     RibbonAction::InsertIncludeWorksheet,
                 ),
             ],
@@ -1915,9 +1915,9 @@ fn page_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             true,
             &[(
                 Icon::PageAdd,
-                "Add page",
-                "Add\npage",
-                "Add a page using the current page setup after the active page",
+                "New page",
+                "New\npage",
+                "Add a page after the current one and continue there (Ctrl+Enter)",
                 RibbonAction::AddPage,
             )],
         );

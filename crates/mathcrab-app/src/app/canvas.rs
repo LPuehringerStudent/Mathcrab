@@ -116,19 +116,13 @@ impl MathcrabApp {
     /// Whether the pointer can drag a region.
     pub(super) fn region_is_movable(&self, id: u64) -> bool {
         self.document.worksheet.region(id).is_some_and(|region| {
-            !matches!(
-                region.kind,
-                RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::PageBreak
-            )
+            !matches!(region.kind, RegionKind::Area(_) | RegionKind::SolveBlock(_))
         }) || document_regions::parent_area_of(&self.document.worksheet, id).is_some()
     }
 
     fn region_is_container(&self, id: u64) -> bool {
         self.document.worksheet.region(id).is_some_and(|region| {
-            matches!(
-                region.kind,
-                RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::PageBreak
-            )
+            matches!(region.kind, RegionKind::Area(_) | RegionKind::SolveBlock(_))
         })
     }
 
@@ -646,9 +640,34 @@ impl MathcrabApp {
             x: point.pos.x + snapped.x + dx * grid.cell,
             y: point.pos.y + snapped.y + dy * grid.cell,
         };
-        let Some((page, pos)) = self.crosshair_on_page(point.page, target) else {
-            return false;
+        let (page, target) = match step {
+            CrosshairStep::Down if self.leaves_page_below(point) => {
+                // Holding the key does not pile up empty pages.
+                let last = point.page + 1 == self.document.worksheet.pages.len();
+                let mut placements = self.sheet.layout.placements.values();
+                if last && point.page > 0 && placements.all(|at| at.page != point.page) {
+                    return false;
+                }
+                if last {
+                    return self.continue_on_next_page(point);
+                }
+                let y = self.page_grid(point.page + 1).origin.y;
+                (
+                    point.page + 1,
+                    mathcrab_document::Position { x: target.x, y },
+                )
+            }
+            CrosshairStep::Up if target.y < grid.origin.y - 0.5 => {
+                let Some(above) = point.page.checked_sub(1) else {
+                    return false;
+                };
+                let grid = self.page_grid(above);
+                let y = grid.rect().bottom() - grid.cell;
+                (above, mathcrab_document::Position { x: target.x, y })
+            }
+            _ => (point.page, target),
         };
+        let pos = self.snap_to_grid(page, target);
         let origin = self.sheet.page_origin(page);
         let doc = Point {
             x: origin.x + pos.x,
@@ -656,8 +675,6 @@ impl MathcrabApp {
         };
         let mut parent_area = None;
         if let Some(id) = self.sheet.hit_test(doc) {
-            let kind = document_regions::find_region(&self.document.worksheet, id)
-                .map(|region| &region.kind);
             let area_body = self
                 .sheet
                 .layout
@@ -665,7 +682,7 @@ impl MathcrabApp {
                 .filter(|area| *area == id);
             if area_body.is_some() {
                 parent_area = area_body;
-            } else if !matches!(kind, Some(RegionKind::PageBreak)) {
+            } else {
                 self.enter_region_from_crosshair(id, step);
                 self.current_page = page;
                 return true;
@@ -680,24 +697,21 @@ impl MathcrabApp {
         true
     }
 
-    /// Keep a crosshair position on the page stack: stepping over the top or
-    /// bottom edge continues on the neighboring page.
-    fn crosshair_on_page(
-        &self,
-        page: usize,
-        target: mathcrab_document::Position,
-    ) -> Option<(usize, mathcrab_document::Position)> {
-        let worksheet = &self.document.worksheet;
-        let height = worksheet.pages.get(page)?.height;
-        let (page, y) = if target.y < 0.0 {
-            (page.checked_sub(1)?, f32::MAX)
-        } else if target.y + INSERTION_BOX.height > height && page + 1 < worksheet.pages.len() {
-            (page + 1, 0.0)
-        } else {
-            (page, target.y)
-        };
-        let pos = self.snap_to_grid(page, mathcrab_document::Position { x: target.x, y });
-        Some((page, pos))
+    /// Whether a step down from `point` leaves the last row of its page.
+    fn leaves_page_below(&self, point: InsertionPoint) -> bool {
+        let grid = self.page_grid(point.page);
+        point.pos.y + grid.cell > grid.rect().bottom() - 0.5
+    }
+
+    /// Take the crosshair to the first row of the next page, in the same
+    /// column. After the last page, a page is added.
+    fn continue_on_next_page(&mut self, point: InsertionPoint) -> bool {
+        let next = point.page + 1;
+        if next == self.document.worksheet.pages.len() && !self.insert_page_after(point.page) {
+            return false;
+        }
+        self.start_page(next, Some(point.pos.x));
+        true
     }
 
     fn set_crosshair(&mut self, point: InsertionPoint) {
@@ -784,6 +798,9 @@ impl MathcrabApp {
         let Some(point) = self.insertion_point() else {
             return false;
         };
+        if point.parent_area.is_none() && self.leaves_page_below(point) {
+            return self.continue_on_next_page(point);
+        }
         let spacing = self.page_grid(point.page).cell;
         let below: Vec<u64> = self
             .sheet
@@ -809,9 +826,8 @@ impl MathcrabApp {
             x: point.pos.x,
             y: point.pos.y + spacing,
         };
-        let Some((page, pos)) = self.crosshair_on_page(point.page, target) else {
-            return false;
-        };
+        let page = point.page;
+        let pos = self.snap_to_grid(page, target);
         // The crosshair stays inside the area it is in.
         if point.parent_area.is_some()
             && self.sheet.layout.area_body_at(page, pos) != point.parent_area

@@ -155,7 +155,7 @@ fn page_setup_preferences_drive_blank_added_pages_and_pdf_export() {
             .contains("A4 landscape")
     );
 
-    harness.get_by_label("Add page").click();
+    harness.get_by_label("New page").click();
     harness.run();
     assert_eq!(harness.state().page_count(), 2);
     assert_eq!(
@@ -474,7 +474,7 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
     for (label, description_fragment) in [
         ("Page setup…", "Page size"),
         ("Display…", "reduce-motion"),
-        ("Add page", "page setup"),
+        ("New page", "after the current one"),
     ] {
         let node = harness.get_by_label(label);
         let description = node.accesskit_node().description().unwrap_or_default();
@@ -709,9 +709,9 @@ fn keyboard_only_walkthrough_creates_edits_moves_resizes_pages_saves_and_exports
     // Add a page through the focused Document-tab toolbar button.
     harness.get_by_label("Page").click();
     harness.run();
-    harness.get_by_label("Add page").focus();
+    harness.get_by_label("New page").focus();
     harness.run();
-    assert!(harness.get_by_label("Add page").is_focused());
+    assert!(harness.get_by_label("New page").is_focused());
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().page_count(), 2);
