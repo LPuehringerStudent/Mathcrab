@@ -351,7 +351,10 @@ fn dragging_region_and_resize_handle_move_resize_with_undo_redo() {
         .unwrap();
     assert_eq!(id, 0);
     let mut harness = build_harness(app);
-    // Leave the initial edit mode so drag starts a region move.
+    // Leave the initial edit mode so drag starts a region move. The block needs
+    // content, because leaving an empty one removes it.
+    harness.event(egui::Event::Text("note".into()));
+    harness.run();
     harness.key_press(egui::Key::Escape);
     harness.run();
     assert_eq!(harness.state().editing_region(), None);

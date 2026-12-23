@@ -234,6 +234,39 @@ fn commands_on_an_empty_block_act_on_it_instead_of_removing_it() {
     assert_eq!(count(&ui), 1);
 }
 
+#[test]
+fn unfinished_math_is_not_an_empty_block() {
+    for text in ["/", "+", "("] {
+        let mut ui = open();
+        let id = create(&mut ui, RegionTool::Math);
+        type_text(&mut ui, text);
+        press(&mut ui, Key::Escape);
+        press(&mut ui, Key::Escape);
+        assert!(
+            ui.state().document().worksheet.region(id).is_some(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn deleting_in_a_ribbon_field_keeps_the_empty_block() {
+    let mut ui = open();
+    let id = create(&mut ui, RegionTool::Math);
+    ui.get_by_label("Operators").click();
+    ui.run();
+    type_text(&mut ui, "a");
+    for key in [Key::Backspace, Key::Backspace, Key::Delete] {
+        press(&mut ui, key);
+        assert_eq!(ui.state().editing_region(), Some(id), "{key:?}");
+    }
+    type_text(&mut ui, "square root");
+    press(&mut ui, Key::Enter);
+    assert_eq!(count(&ui), 1);
+    assert_eq!(ui.state().editing_region(), Some(id));
+    assert_ne!(ui.state().editor().region_source(id), Some(""));
+}
+
 fn solve_block(ui: &Ui, id: u64) -> &SolveBlock {
     match &ui.state().document().worksheet.region(id).unwrap().kind {
         RegionKind::SolveBlock(block) => block,
