@@ -26,6 +26,10 @@ pub mod polyroots;
 pub mod root;
 pub mod solve_block;
 
+pub(crate) use ode::{
+    Derivative, StateMetas, adams_with, odesolve_with, radau_with, rkadapt_with, rkfixed_with,
+    store_derivative,
+};
 pub use ode::{
     OdeMethod, adams_value, interpolate_solution, odesolve_function, radau_value, rkadapt_value,
     rkfixed_value, sbval_value, stiffb_value,
@@ -96,6 +100,11 @@ pub(crate) struct ScalarMeta {
 }
 
 impl ScalarMeta {
+    /// Whether values are plain numbers without a unit.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.dim.is_dimensionless() && self.display.is_none()
+    }
+
     pub(crate) fn from_value(
         value: &Value,
         expected: &'static str,
