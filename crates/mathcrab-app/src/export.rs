@@ -74,6 +74,7 @@ pub fn export_worksheet_rtf(worksheet: &Worksheet) -> String {
 use crate::document_io::write_bytes_atomic;
 use crate::page_setup::{Margins, PageSetup};
 use crate::pdf_fonts::PdfFonts;
+use crate::plot_fields::PlotFieldBox;
 
 use crate::document_regions::{DocumentRegionDisplay, DocumentRegionKind};
 use crate::domain::{
@@ -1277,6 +1278,44 @@ fn draw_plot_symbol(
     }
 }
 
+/// Expression of a plot field, without the box it is edited in.
+fn draw_plot_field(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    field: &PlotFieldBox,
+    origin: Point,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    let Some(math) = &field.math else {
+        return Ok(());
+    };
+    if let Some(color) = field.swatch {
+        let y = f64::from(field.rect.y + field.rect.height * 0.5);
+        let x = f64::from(field.rect.x + 4.0);
+        let sample = PlotDrawOp::Polyline {
+            points: vec![
+                mathcrab_plot::Point::new(x, y),
+                mathcrab_plot::Point::new(x + 8.0, y),
+            ],
+            stroke: mathcrab_plot::Stroke {
+                color,
+                thickness: 1.8,
+                line_style: PlotLineStyle::Solid,
+            },
+        };
+        draw_plot_op(surface, fonts, &sample, origin, budget)?;
+    }
+    let start = field.math_origin();
+    let start = Point {
+        x: origin.x + start.x,
+        y: origin.y + start.y,
+    };
+    for op in layout_to_draw_ops(&math.layout, start) {
+        draw_draw_op(surface, fonts, &op, budget)?;
+    }
+    Ok(())
+}
+
 fn draw_plot_op(
     surface: &mut Surface<'_>,
     fonts: &PdfFonts,
@@ -1567,13 +1606,16 @@ fn draw_region(
             for op in &render.scene.ops {
                 draw_plot_op(surface, fonts, op, content_origin, budget)?;
             }
+            for field in &render.fields {
+                draw_plot_field(surface, fonts, field, content_origin, budget)?;
+            }
             if let Some(error) = &render.error {
                 draw_text_run(
                     surface,
                     fonts,
                     TextRunSpec {
-                        x: content_origin.x + 6.0,
-                        baseline: content_origin.y + 16.0,
+                        x: content_origin.x + render.scene.plot_area.x as f32 + 8.0,
+                        baseline: content_origin.y + render.scene.plot_area.y as f32 + 23.0,
                         text: &format!("Plot error: {error}"),
                         font_size: 9.0,
                         italic: false,

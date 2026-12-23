@@ -1220,12 +1220,14 @@ fn validate_plot_config(plot: &Plot, limits: &PlotLimits) -> Result<(), PlotErro
     for (index, trace) in plot.traces.iter().enumerate() {
         if !trace.thickness.is_finite() || trace.thickness <= 0.0 {
             return Err(PlotError::InvalidConfiguration(format!(
-                "trace {index} thickness must be finite and positive"
+                "trace {} thickness must be finite and positive",
+                index + 1
             )));
         }
         if !trace.symbol_size.is_finite() || trace.symbol_size <= 0.0 {
             return Err(PlotError::InvalidConfiguration(format!(
-                "trace {index} symbol_size must be finite and positive"
+                "trace {} symbol_size must be finite and positive",
+                index + 1
             )));
         }
     }
@@ -1388,11 +1390,11 @@ fn value_to_scalar_opt(
             Err(PlotError::NonScalar { trace, context })
         }
         Value::Error(err) => Err(PlotError::Evaluation {
-            context: format!("trace {trace} {context}"),
+            context: format!("trace {} {context}", trace.saturating_add(1)),
             message: err.to_string(),
         }),
         Value::Undefined => Err(PlotError::Evaluation {
-            context: format!("trace {trace} {context}"),
+            context: format!("trace {} {context}", trace.saturating_add(1)),
             message: "undefined value".to_string(),
         }),
     }
@@ -1434,7 +1436,7 @@ fn input_from_value(
             for index in 0..len {
                 budget.tick()?;
                 let item = range.element(index).map_err(|err| PlotError::Evaluation {
-                    context: format!("trace {trace} {context}"),
+                    context: format!("trace {} {context}", trace.saturating_add(1)),
                     message: err.to_string(),
                 })?;
                 out.push(value_to_scalar_opt(&item, trace, context)?);
@@ -1462,7 +1464,7 @@ fn eval_input(
         Err(ValueError::UndefinedVariable(name)) => Ok(InputEval::Undefined(name)),
         Err(err) if is_domain_error(&err) => Ok(InputEval::Gap),
         Err(err) => Err(PlotError::Evaluation {
-            context: format!("trace {trace} {context}"),
+            context: format!("trace {} {context}", trace.saturating_add(1)),
             message: err.to_string(),
         }),
     }
@@ -1481,11 +1483,11 @@ fn scalar_to_value(
     context: &'static str,
 ) -> Result<Value, PlotError> {
     let number = Number::real(scalar.value).map_err(|err| PlotError::Evaluation {
-        context: format!("trace {trace} {context}"),
+        context: format!("trace {} {context}", trace.saturating_add(1)),
         message: err.to_string(),
     })?;
     Value::quantity(number, scalar.dim, None).map_err(|err| PlotError::Evaluation {
-        context: format!("trace {trace} {context}"),
+        context: format!("trace {} {context}", trace.saturating_add(1)),
         message: err.to_string(),
     })
 }
@@ -1502,7 +1504,7 @@ fn eval_scalar_expr(
         Ok(value) => value_to_scalar_opt(&value, trace, context),
         Err(err) if is_domain_error(&err) => Ok(None),
         Err(err) => Err(PlotError::Evaluation {
-            context: format!("trace {trace} {context}"),
+            context: format!("trace {} {context}", trace.saturating_add(1)),
             message: err.to_string(),
         }),
     }

@@ -49,7 +49,7 @@ use mathcrab_plot::{
 };
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextRole, TextShaper, TextStyle, Width,
-    layout_statement_with_options, layout_with_shaper,
+    layout_statement_with_options,
 };
 
 use crate::branding::{self, APP_ICON_PNG};
@@ -71,7 +71,7 @@ use crate::domain::{
     RegionDisplayKind, ResultPlacement, SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT,
     display_result_layout, load_document, math_lines_for, symbolic_chain_layout,
 };
-use crate::editor::{EditBuffer, Template};
+use crate::editor::Template;
 use crate::error_tracing::{ErrorNavigation, ErrorTrace};
 use crate::export::{
     HeaderFooterExportContext, PageSelection, export_pdf_with_presentation,
@@ -152,6 +152,7 @@ mod header_footer_tab;
 mod keyword_list;
 mod menus;
 mod page_setup_dialog;
+mod plot_fields;
 mod ribbon;
 mod shortcuts;
 mod small_dialogs;
@@ -210,6 +211,25 @@ impl TextMeasurer for EguiShaper<'_> {
         // caret placement and headless region bounds share one metric source.
         crate::system_fonts::measure_default_text_width(text, font_size)
     }
+}
+
+/// Apply `action`. A plot holds plain expressions, so there whatever would
+/// turn the expression into a definition or a result is left out.
+fn apply_math(
+    editor: &mut StructEditor,
+    action: MathEditAction,
+    expression_only: bool,
+) -> MathEditOutcome {
+    if !expression_only {
+        return editor.apply(action);
+    }
+    let before = editor.clone();
+    let outcome = editor.apply(action);
+    if matches!(editor.stmt(), MathEditStmt::Bare(_)) {
+        return outcome;
+    }
+    *editor = before;
+    MathEditOutcome::NoOp
 }
 
 fn is_unit_symbol_in_scope(name: &str, defined: &HashSet<String>) -> bool {
@@ -1004,17 +1024,6 @@ impl TableEditorState {
     }
 }
 
-/// Active inline plot expression field editor.
-#[derive(Debug, Clone)]
-struct PlotFieldEdit {
-    region_id: u64,
-    field: PlotFieldId,
-    before: DocumentSnapshot,
-    buffer: EditBuffer,
-    original: String,
-    changed: bool,
-}
-
 /// Snapshot of active-plot ribbon state copied before building the ribbon UI.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PlotRibbonInfo {
@@ -1166,7 +1175,7 @@ pub struct MathcrabApp {
     focus_is_canvas: bool,
     pending_region_focus: Option<u64>,
     last_focused_region: Option<u64>,
-    plot_field_edit: Option<PlotFieldEdit>,
+    plot_field_edit: Option<plot_fields::PlotFieldEdit>,
     context_menu: Option<context_menu::OpenContextMenu>,
     plot_active_trace: usize,
     plot_crosshair: bool,
@@ -1675,7 +1684,7 @@ impl MathcrabApp {
 
     /// Active 2D structural math editor when a math region is being edited.
     pub fn struct_editor(&self) -> Option<&StructEditor> {
-        let active = self.editor.active_region()?;
+        let active = self.math_region()?;
         self.struct_editor
             .as_ref()
             .filter(|(id, _)| *id == active)
@@ -1809,13 +1818,6 @@ impl MathcrabApp {
             })
             .unwrap_or(0);
         self.plot_active_trace.min(trace_count.saturating_sub(1))
-    }
-
-    /// Currently edited inline plot field `(region_id, field_id)`, if any.
-    pub fn plot_field_editing(&self) -> Option<(u64, PlotFieldId)> {
-        self.plot_field_edit
-            .as_ref()
-            .map(|edit| (edit.region_id, edit.field))
     }
 
     /// Whether the hover coordinate crosshair readout is enabled.
@@ -3137,6 +3139,7 @@ impl MathcrabApp {
             self.document.mark_dirty();
         }
         self.rebuild_active_geometry();
+        self.refresh_edited_plot();
     }
 
     fn sync_sheet_if_needed(&mut self) {
@@ -3229,7 +3232,7 @@ impl MathcrabApp {
     fn active_math_editing(&self) -> bool {
         self.struct_editor
             .as_ref()
-            .is_some_and(|(id, _)| self.editor.active_region() == Some(*id))
+            .is_some_and(|(id, _)| self.math_region() == Some(*id))
     }
 
     fn init_struct_editor_for(&mut self, region_id: u64) {
@@ -3289,6 +3292,10 @@ impl MathcrabApp {
     }
 
     fn sync_struct_editor_to_session_inner(&mut self, record_history: bool) {
+        if self.plot_field_edit.is_some() {
+            self.sync_plot_field();
+            return;
+        }
         let Some((region_id, se)) = &self.struct_editor else {
             return;
         };
@@ -3366,15 +3373,19 @@ impl MathcrabApp {
             }
         }
         let outcome = {
-            let Some((region_id, se)) = &mut self.struct_editor else {
-                return MathEditOutcome::NoOp;
-            };
-            if self.editor.active_region() != Some(*region_id) {
+            if !self.active_math_editing() {
                 return MathEditOutcome::NoOp;
             }
-            se.apply(action)
+            let expression_only = self.plot_field_edit.is_some();
+            let Some((_, se)) = &mut self.struct_editor else {
+                return MathEditOutcome::NoOp;
+            };
+            apply_math(se, action, expression_only)
         };
         match outcome {
+            MathEditOutcome::CommitAndAdvance if self.plot_field_edit.is_some() => {
+                self.finish_plot_field_edit();
+            }
             MathEditOutcome::CommitAndAdvance => {
                 let active_region = self.editor.active_region();
                 let pruned = active_region.is_some_and(|region_id| {
@@ -3490,13 +3501,18 @@ impl MathcrabApp {
             let Some(ch_to_send) = effective_ch else {
                 continue;
             };
+            if ch_to_send == ',' && self.comma_starts_trace() {
+                any_changed = false;
+                continue;
+            }
             let outcome = {
-                let Some((region_id, se)) = &mut self.struct_editor else {
-                    return;
-                };
-                if self.editor.active_region() != Some(*region_id) {
+                if !self.active_math_editing() {
                     return;
                 }
+                let expression_only = self.plot_field_edit.is_some();
+                let Some((_, se)) = &mut self.struct_editor else {
+                    return;
+                };
                 if in_solve_block_constraint && ch_to_send == '=' {
                     // `==`, `<=`, and `>=` all map to a single comparison
                     // operator, so a second `=` completes the open one.
@@ -3506,7 +3522,7 @@ impl MathcrabApp {
                         se.apply(MathEditAction::InsertBoldEqual)
                     }
                 } else {
-                    se.apply(MathEditAction::InsertChar(ch_to_send))
+                    apply_math(se, MathEditAction::InsertChar(ch_to_send), expression_only)
                 }
             };
             if matches!(
@@ -3532,10 +3548,7 @@ impl MathcrabApp {
     }
 
     fn copy_math_selection(&self) -> Option<String> {
-        let (region_id, se) = self.struct_editor.as_ref()?;
-        if self.editor.active_region() != Some(*region_id) {
-            return None;
-        }
+        let se = self.struct_editor()?;
         if !self.struct_select_all && se.cursor().has_selection() {
             let path = se.selected_path();
             if let Some(node) = se.node_at(&path) {
@@ -3564,7 +3577,7 @@ impl MathcrabApp {
     }
 
     fn paste_math_text(&mut self, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() || self.paste_trace_list(text) {
             return;
         }
         let replace_all = self.struct_select_all
@@ -3605,7 +3618,7 @@ impl MathcrabApp {
             let in_band =
                 document_regions::solve_block_role_of(&self.document.worksheet, *region_id)
                     .is_some();
-            (!self.struct_select_all && !in_band)
+            (!self.struct_select_all && !in_band && self.plot_field_edit.is_none())
                 .then(|| se.lone_identifier())
                 .flatten()
                 .map(|name| (*region_id, name.to_string()))
@@ -5852,12 +5865,13 @@ impl MathcrabApp {
                 height: default_h + 2.0 * REGION_PADDING,
             },
         );
-        let plot = match kind {
+        let mut plot = match kind {
             PlotKind::Xy => PlotRegion::xy(),
             PlotKind::Polar => PlotRegion::polar(),
             PlotKind::Contour => PlotRegion::contour(),
             PlotKind::Plot3D => PlotRegion::plot3d(),
         };
+        plot_ui::set_field_expression(&mut plot, PlotFieldId::TraceY(0), "");
         let id = self
             .document
             .worksheet
@@ -5883,102 +5897,6 @@ impl MathcrabApp {
         self.ribbon_state.select_tab(RibbonTab::Plot);
         let _ = self.begin_plot_field_edit(id, PlotFieldId::TraceY(0));
         Some(id)
-    }
-
-    /// Begin editing one inline plot expression placeholder.
-    pub fn begin_plot_field_edit(&mut self, region_id: u64, field: PlotFieldId) -> bool {
-        let Some(region) = self.document.worksheet.region(region_id) else {
-            return false;
-        };
-        let mathcrab_document::RegionKind::Plot(plot) = &region.kind else {
-            return false;
-        };
-        let original = plot_ui::field_value(plot, field);
-        if self.plot_field_edit.is_some() {
-            self.finish_plot_field_edit();
-        }
-        if self.editor.is_editing() {
-            self.finish_editing();
-        }
-        let before = self.capture_snapshot();
-        let mut buffer = EditBuffer::from_source(&original);
-        buffer.set_caret(original.len());
-        self.plot_field_edit = Some(PlotFieldEdit {
-            region_id,
-            field,
-            before,
-            buffer,
-            original,
-            changed: false,
-        });
-        self.model.selected_region = Some(region_id);
-        if let Some(page) = self.document.worksheet.region_page(region_id) {
-            self.current_page = page;
-        }
-        if let PlotFieldId::TraceY(index) = field {
-            self.plot_active_trace = index;
-        }
-        self.history.break_coalescing();
-        true
-    }
-
-    fn apply_plot_field_value(&mut self, region_id: u64, field: PlotFieldId, value: &str) {
-        let Some(region) = self.document.worksheet.region_mut(region_id) else {
-            return;
-        };
-        let mathcrab_document::RegionKind::Plot(plot) = &mut region.kind else {
-            return;
-        };
-        plot_ui::set_field_value(plot, field, value);
-        self.structure_revision = self.structure_revision.wrapping_add(1);
-        self.sync_sheet_if_needed();
-        self.document.mark_dirty();
-    }
-
-    fn sync_plot_field_edit(&mut self) {
-        let Some((region_id, field, value)) = self
-            .plot_field_edit
-            .as_ref()
-            .map(|edit| (edit.region_id, edit.field, edit.buffer.text().to_string()))
-        else {
-            return;
-        };
-        if let Some(edit) = self.plot_field_edit.as_mut() {
-            edit.changed = value != edit.original;
-        }
-        self.apply_plot_field_value(region_id, field, &value);
-    }
-
-    /// Commit and close the active inline plot placeholder editor, recording
-    /// one structural undo transaction when the value changed.
-    pub fn finish_plot_field_edit(&mut self) -> bool {
-        let Some(edit) = self.plot_field_edit.take() else {
-            return false;
-        };
-        let value = edit.buffer.text().to_string();
-        self.apply_plot_field_value(edit.region_id, edit.field, &value);
-        self.finish_structural("edit plot expression", edit.before)
-    }
-
-    /// Programmatically set one inline plot expression field.
-    pub fn set_plot_field_value(
-        &mut self,
-        region_id: u64,
-        field: PlotFieldId,
-        value: &str,
-    ) -> bool {
-        self.finish_plot_field_edit();
-        self.finish_editing();
-        self.flush_editor_journal();
-        let before = self.capture_snapshot();
-        let Some(region) = self.document.worksheet.region_mut(region_id) else {
-            return false;
-        };
-        let mathcrab_document::RegionKind::Plot(plot) = &mut region.kind else {
-            return false;
-        };
-        plot_ui::set_field_value(plot, field, value);
-        self.finish_structural("edit plot expression", before)
     }
 
     fn plot_axis_midpoints(&self, region_id: u64) -> (f64, f64) {
@@ -7873,54 +7791,6 @@ impl MathcrabApp {
             self.process_header_footer_events(ctx);
             return;
         }
-        if self.plot_field_edit.is_some() {
-            let events = ctx.input(|input| input.events.clone());
-            for event in events {
-                match event {
-                    egui::Event::Text(text) => {
-                        if let Some(edit) = self.plot_field_edit.as_mut()
-                            && edit.buffer.insert_text(&text)
-                        {
-                            self.sync_plot_field_edit();
-                        }
-                    }
-                    egui::Event::Paste(text) => {
-                        if let Some(edit) = self.plot_field_edit.as_mut()
-                            && edit.buffer.paste(&text)
-                        {
-                            self.sync_plot_field_edit();
-                        }
-                    }
-                    egui::Event::Copy => {
-                        if let Some(edit) = self.plot_field_edit.as_ref()
-                            && let Some(text) = edit.buffer.copy_selection()
-                        {
-                            ctx.copy_text(text);
-                        }
-                    }
-                    egui::Event::Cut => {
-                        let copied = self
-                            .plot_field_edit
-                            .as_mut()
-                            .and_then(|edit| edit.buffer.cut_selection());
-                        if let Some(text) = copied {
-                            ctx.copy_text(text);
-                            self.sync_plot_field_edit();
-                        }
-                    }
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => {
-                        self.handle_plot_field_key(ctx, key, modifiers);
-                    }
-                    _ => {}
-                }
-            }
-            return;
-        }
         let events = ctx.input(|input| input.events.clone());
         if self.marquee.is_some() {
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -8062,7 +7932,7 @@ impl MathcrabApp {
                     }
                 }
                 egui::Event::Ime(ime) => {
-                    if self.editor.is_editing() {
+                    if self.editor.is_editing() || self.plot_field_edit.is_some() {
                         match ime {
                             egui::ImeEvent::Preedit { text, .. } => {
                                 self.editor.set_ime_preedit(&text);
@@ -8118,138 +7988,6 @@ impl MathcrabApp {
         }
         if self.editor.dirty() {
             self.document.mark_dirty();
-        }
-    }
-
-    fn handle_plot_field_key(
-        &mut self,
-        ctx: &egui::Context,
-        key: egui::Key,
-        modifiers: egui::Modifiers,
-    ) {
-        let command = modifiers.command || modifiers.ctrl;
-        let extend = modifiers.shift;
-        if command {
-            match key {
-                egui::Key::A => {
-                    if let Some(edit) = self.plot_field_edit.as_mut() {
-                        edit.buffer.select_all();
-                    }
-                }
-                egui::Key::C => {
-                    if let Some(edit) = self.plot_field_edit.as_ref()
-                        && let Some(text) = edit.buffer.copy_selection()
-                    {
-                        ctx.copy_text(text);
-                    }
-                }
-                egui::Key::X => {
-                    let copied = self
-                        .plot_field_edit
-                        .as_mut()
-                        .and_then(|edit| edit.buffer.cut_selection());
-                    if let Some(text) = copied {
-                        ctx.copy_text(text);
-                        self.sync_plot_field_edit();
-                    }
-                }
-                egui::Key::G => {
-                    let mut toggled_changed = false;
-                    if let Some(edit) = self.plot_field_edit.as_mut() {
-                        let text = edit.buffer.text().to_string();
-                        let caret = edit.buffer.caret();
-                        if let Some((updated, new_caret)) =
-                            crate::greek::toggle_greek_before_caret(&text, caret)
-                            && edit.buffer.replace_range(0..text.len(), &updated)
-                        {
-                            let clamped = new_caret.min(edit.buffer.text().len());
-                            edit.buffer.set_caret(clamped);
-                            toggled_changed = true;
-                        }
-                    }
-                    if toggled_changed {
-                        self.history.break_coalescing();
-                        self.sync_plot_field_edit();
-                    }
-                }
-                egui::Key::Z => {
-                    self.finish_plot_field_edit();
-                    if modifiers.shift {
-                        self.perform_redo();
-                    } else {
-                        self.perform_undo();
-                    }
-                }
-                egui::Key::Y => {
-                    self.finish_plot_field_edit();
-                    self.perform_redo();
-                }
-                _ => {}
-            }
-            return;
-        }
-        let mut mutated = false;
-        let mut finish = false;
-        let mut cycle: Option<bool> = None;
-        if let Some(edit) = self.plot_field_edit.as_mut() {
-            match key {
-                egui::Key::Escape | egui::Key::Enter => {
-                    finish = true;
-                }
-                egui::Key::Tab => {
-                    ctx.input_mut(|input| {
-                        input.consume_key(modifiers, key);
-                    });
-                    cycle = Some(modifiers.shift);
-                }
-                egui::Key::Backspace => mutated = edit.buffer.delete_backward(),
-                egui::Key::Delete => mutated = edit.buffer.delete_forward(),
-                egui::Key::ArrowLeft => mutated = edit.buffer.move_left(extend),
-                egui::Key::ArrowRight => mutated = edit.buffer.move_right(extend),
-                egui::Key::Home => mutated = edit.buffer.move_home(extend),
-                egui::Key::End => mutated = edit.buffer.move_end(extend),
-                _ => {}
-            }
-        }
-        if mutated {
-            self.history.break_coalescing();
-            self.sync_plot_field_edit();
-        }
-        if let Some(backwards) = cycle {
-            let Some(edit) = self.plot_field_edit.as_ref() else {
-                return;
-            };
-            let region_id = edit.region_id;
-            let current = edit.field;
-            self.finish_plot_field_edit();
-            let order = self
-                .document
-                .worksheet
-                .region(region_id)
-                .and_then(|region| match &region.kind {
-                    mathcrab_document::RegionKind::Plot(plot) => {
-                        Some(plot_ui::plot_field_order(plot))
-                    }
-                    _ => None,
-                })
-                .unwrap_or_default();
-            if order.is_empty() {
-                return;
-            }
-            let index = order
-                .iter()
-                .position(|field| *field == current)
-                .unwrap_or(0);
-            let next_index = if backwards {
-                (index + order.len() - 1) % order.len()
-            } else {
-                (index + 1) % order.len()
-            };
-            let _ = self.begin_plot_field_edit(region_id, order[next_index]);
-            return;
-        }
-        if finish {
-            self.finish_plot_field_edit();
         }
     }
 
@@ -8337,6 +8075,9 @@ impl MathcrabApp {
                 return;
             }
             if !modifiers.shift && self.keyword_list_key(ctx, key) {
+                return;
+            }
+            if self.plot_field_key(ctx, key, modifiers) {
                 return;
             }
             match key {
@@ -9716,7 +9457,14 @@ impl MathcrabApp {
         // Dragging inside the content being edited selects; the band around it
         // moves the region.
         let mut selecting = false;
-        if let Some((_, press_doc, Some((region_id, RegionChromeHit::Content)))) = press
+        if let Some((_, press_doc, _)) = press
+            && let Some(edited) = self.plot_field_editing()
+            && self.plot_field_at_doc(press_doc) == Some(edited)
+        {
+            selecting = true;
+            handled_region_drag = true;
+            self.begin_math_drag_selection(press_doc, &shaper);
+        } else if let Some((_, press_doc, Some((region_id, RegionChromeHit::Content)))) = press
             && self.placement.is_none()
             && self.editor.active_region() == Some(region_id)
         {
@@ -10089,10 +9837,7 @@ impl MathcrabApp {
             let target = self.region_target_at(doc_point, &shaper);
             let mut handled = false;
             let clicked_plot_field = self.plot_field_at_doc(doc_point);
-            let current_plot_field = self
-                .plot_field_edit
-                .as_ref()
-                .map(|edit| (edit.region_id, edit.field));
+            let current_plot_field = self.plot_field_editing();
             if self.plot_field_edit.is_some() && clicked_plot_field != current_plot_field {
                 self.finish_plot_field_edit();
             }
@@ -10100,6 +9845,10 @@ impl MathcrabApp {
                 if current_plot_field != Some((region_id, field)) || self.plot_field_edit.is_none()
                 {
                     self.begin_plot_field_edit(region_id, field);
+                }
+                self.place_plot_field_cursor(doc_point);
+                if response.double_clicked() {
+                    self.apply_math_action(MathEditAction::ExpandSelection);
                 }
                 if let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id) {
                     self.current_page = region.page;
@@ -11402,7 +11151,7 @@ impl MathcrabApp {
                 })
             };
             *id == region_id
-                && self.editor.active_region() == Some(region_id)
+                && self.math_region() == Some(region_id)
                 && (editor.has_placeholders() || keyword_begun())
         })
     }
@@ -12245,7 +11994,7 @@ impl MathcrabApp {
                     }
                 }
             }
-            RegionDisplayKind::Plot { plot, render } => {
+            RegionDisplayKind::Plot { render, .. } => {
                 let page_origin = self.sheet.page_origin(region.page);
                 let content_origin = Point {
                     x: page_origin.x + region.pos.x + REGION_PADDING,
@@ -12280,147 +12029,14 @@ impl MathcrabApp {
                     let galley = painter.layout_job(job);
                     painter.galley(error_screen, galley, palette.error);
                 }
-                if plot.show_axis_expressions {
-                    let active_edit = self
-                        .plot_field_edit
-                        .as_ref()
-                        .filter(|edit| edit.region_id == region.id);
-                    for field in &render.fields {
-                        let is_active = active_edit.is_some_and(|edit| edit.field == field.id);
-                        let slot_hint = limit_slot_hover
-                            .filter(|_| !is_active)
-                            .and_then(|hovered| plot_ui::limit_slot_hint(field, hovered));
-                        if !plot_ui::field_is_visible(field) && !is_active && slot_hint.is_none() {
-                            continue;
-                        }
-                        let field_doc = DocRect::new(
-                            content_origin.x + field.rect.x,
-                            content_origin.y + field.rect.y,
-                            field.rect.width,
-                            field.rect.height,
-                        );
-                        let field_screen =
-                            doc_rect_to_screen(&self.model.view, field_doc, canvas_min);
-                        if !field_screen.intersects(painter.clip_rect()) {
-                            continue;
-                        }
-                        if let Some(hint) = slot_hint {
-                            // Unfilled, so curves and grid lines show through.
-                            let named = hint == plot_ui::LimitSlotHint::Named;
-                            let opacity = if named { 1.0 } else { 0.45 };
-                            paint_dashed_rect(
-                                painter,
-                                field_screen.shrink(0.5),
-                                Stroke::new(1.0, palette.control_border.gamma_multiply(opacity)),
-                                (2.0 * zoom).clamp(1.5, 5.0),
-                            );
-                            if named {
-                                let font_pt = (field.rect.height * 0.72).clamp(6.0, 9.5);
-                                painter.text(
-                                    field_screen.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    &field.placeholder,
-                                    FontId::proportional((font_pt * zoom).max(1.0)),
-                                    palette.ink.gamma_multiply(0.58),
-                                );
-                            }
-                            continue;
-                        }
-                        // Fields sit on the light worksheet paper in every
-                        // selection state, so one paper-appropriate surface
-                        // stays readable in both dark and light UI themes.
-                        painter.rect_filled(field_screen, 2.0, palette.control_surface);
-                        let (border, border_width) = if is_active {
-                            (palette.selection_border, 1.5)
-                        } else {
-                            (palette.control_border, 1.0)
-                        };
-                        painter.rect_stroke(
-                            field_screen,
-                            2.0,
-                            Stroke::new(border_width, border),
-                            StrokeKind::Inside,
-                        );
-                        let editing_this = if is_active { active_edit } else { None };
-                        let raw_value =
-                            editing_this.map_or(field.value.as_str(), |edit| edit.buffer.text());
-                        let is_placeholder = raw_value.is_empty();
-                        let display = if is_placeholder {
-                            field.placeholder.as_str()
-                        } else {
-                            raw_value
-                        };
-                        let text_color = if is_placeholder {
-                            palette.ink.gamma_multiply(0.58)
-                        } else {
-                            palette.ink
-                        };
-                        let field_font_pt = (field.rect.height * 0.72).clamp(6.0, 9.5);
-                        let field_top_left_doc = Point {
-                            x: content_origin.x + field.rect.x,
-                            y: content_origin.y + field.rect.y,
-                        };
-                        let mut text_offset_doc = 5.0_f32;
-                        if let Some(color) = field.swatch {
-                            let swatch_x0 = field_screen.min.x + 4.0 * zoom;
-                            let swatch_x1 = swatch_x0 + 8.0 * zoom;
-                            let swatch_y = field_screen.center().y;
-                            painter.line_segment(
-                                [
-                                    Pos2::new(swatch_x0, swatch_y),
-                                    Pos2::new(swatch_x1, swatch_y),
-                                ],
-                                Stroke::new((1.8 * zoom).max(1.4), plot_color32(color)),
-                            );
-                            text_offset_doc += 13.0;
-                        }
-                        let text_offset_screen = text_offset_doc * zoom;
-                        let mut drew_typeset = false;
-                        if editing_this.is_none() && !is_placeholder {
-                            drew_typeset = paint_plot_field_typeset(
-                                painter,
-                                canvas_min,
-                                &self.model.view,
-                                palette,
-                                shaper,
-                                field_screen.shrink(0.5),
-                                field_top_left_doc,
-                                (field.rect.width, field.rect.height),
-                                text_offset_doc,
-                                display,
-                                field_font_pt,
-                                text_color,
-                            );
-                        }
-                        if !drew_typeset {
-                            let full_text = format!("{}{}", field.prefix, display);
-                            let job = LayoutJob::simple_singleline(
-                                full_text,
-                                FontId::proportional((field_font_pt * zoom).max(1.0)),
-                                text_color,
-                            );
-                            let galley = painter.layout_job(job);
-                            let text_x = field_screen.min.x + text_offset_screen;
-                            let text_y = field_screen.center().y - galley.size().y * 0.5;
-                            let clip_painter = painter.with_clip_rect(field_screen.shrink(1.0));
-                            clip_painter.galley(Pos2::new(text_x, text_y), galley, text_color);
-                        }
-                        if let Some(edit) = editing_this {
-                            let caret_byte = edit.buffer.caret().min(raw_value.len());
-                            let before = format!("{}{}", field.prefix, &raw_value[..caret_byte]);
-                            let caret_dx = shaper.measure_width(&before, field_font_pt) * zoom;
-                            let caret_x = (field_screen.min.x + text_offset_screen + caret_dx)
-                                .min(field_screen.max.x - 2.0);
-                            painter.line_segment(
-                                [
-                                    Pos2::new(caret_x, field_screen.min.y + 2.0),
-                                    Pos2::new(caret_x, field_screen.max.y - 2.0),
-                                ],
-                                Stroke::new((1.5 * zoom).max(1.0), palette.caret),
-                            );
-                        }
-                    }
-                }
+                self.paint_plot_fields(
+                    painter,
+                    canvas_min,
+                    palette,
+                    region,
+                    content_origin,
+                    limit_slot_hover,
+                );
                 if let Some(hover) = hover {
                     let area_doc = DocRect::new(
                         content_origin.x + render.scene.plot_area.x as f32,
@@ -14339,59 +13955,6 @@ fn paint_plot_symbol(
             );
         }
     }
-}
-
-/// Paint a committed plot field expression with the math typesetter, scaling
-/// it down to fit the available width. Returns `false` when the field is not
-/// parseable as a single expression so the caller can fall back to plain text.
-#[allow(clippy::too_many_arguments)]
-fn paint_plot_field_typeset(
-    painter: &egui::Painter,
-    canvas_min: Pos2,
-    view: &ViewState,
-    palette: Palette,
-    shaper: &EguiShaper<'_>,
-    screen_rect: egui::Rect,
-    field_top_left_doc: Point,
-    field_size: (f32, f32),
-    text_offset: f32,
-    text: &str,
-    font_size: f32,
-    color: Color32,
-) -> bool {
-    let Ok(expr) = mathcrab_plot::parse_expression(text) else {
-        return false;
-    };
-    let mut style = LayoutStyle::new(font_size);
-    let mut layout = layout_with_shaper(&expr, &style, shaper);
-    let available_width = (field_size.0 - text_offset - 3.0).max(4.0);
-    if layout.width().0 > available_width && layout.width().0 > 0.0 {
-        let scale = (available_width / layout.width().0).clamp(0.45, 1.0);
-        let scaled_size = (font_size * scale).max(5.0);
-        style = LayoutStyle::new(scaled_size);
-        layout = layout_with_shaper(&expr, &style, shaper);
-    }
-    let layout_height = layout.height().0.max(font_size * 0.8);
-    let origin = Point {
-        x: field_top_left_doc.x + text_offset,
-        y: field_top_left_doc.y + (field_size.1 - layout_height) * 0.5,
-    };
-    let ops = layout_to_draw_ops(&layout, origin);
-    let is_unit = |name: &str| mathcrab_core::lookup_unit_info(name).is_some();
-    let clipped = painter.with_clip_rect(screen_rect);
-    paint_draw_ops(
-        &clipped,
-        canvas_min,
-        view,
-        &ops,
-        palette,
-        DrawOpPaintStyle {
-            override_color: Some(color),
-            is_unit: &is_unit,
-            embedded_eval: None,
-        },
-    );
-    true
 }
 
 fn paint_plot_scene(

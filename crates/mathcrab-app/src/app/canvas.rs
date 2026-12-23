@@ -680,6 +680,9 @@ impl MathcrabApp {
 
     /// Place the caret of the edited math region at a worksheet point.
     pub(super) fn place_math_cursor(&mut self, point: Point, shaper: &EguiShaper<'_>) -> bool {
+        if self.plot_field_edit.is_some() {
+            return self.place_plot_field_cursor(point);
+        }
         let Some(region_id) = self.editor.active_region() else {
             return false;
         };
@@ -726,8 +729,7 @@ impl MathcrabApp {
         let Some((region_id, anchor)) = self.math_drag_anchor.clone() else {
             return;
         };
-        if self.editor.active_region() != Some(region_id) || !self.place_math_cursor(point, shaper)
-        {
+        if self.math_region() != Some(region_id) || !self.place_math_cursor(point, shaper) {
             return;
         }
         if let Some((_, se)) = &mut self.struct_editor {

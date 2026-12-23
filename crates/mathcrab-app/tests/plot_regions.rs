@@ -712,7 +712,8 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
         Some((plot_id, PlotFieldId::TraceY(0)))
     );
     assert_eq!(harness.state().active_plot_trace(), 0);
-    // Select all, replace with a comma-separated pair -> two traces live.
+    // Select all, replace with a comma-separated pair: the second expression
+    // gets a trace of its own in front of the one that was already there.
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.run();
     harness.event(egui::Event::Text("f(x) * 1 m, g(x) * 1 m".into()));
@@ -721,21 +722,21 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
     harness.run();
     assert_eq!(harness.state().plot_field_editing(), None);
     let (saved_plot, saved_render) = plot_display(harness.state(), plot_id);
-    assert_eq!(saved_plot.plot.traces.len(), 2);
+    assert_eq!(saved_plot.plot.traces.len(), 3);
     assert_eq!(
         saved_plot.plot.traces[0].y_expr.as_deref(),
         Some("f(x) * 1 m")
     );
     assert_eq!(
         saved_plot.plot.traces[1].y_expr.as_deref(),
-        Some("g(x) * 1 m")
+        Some("g(x) * 1 * m")
     );
     assert!(saved_render.is_ok(), "{:?}", saved_render.error);
-    assert_eq!(saved_render.evaluated.as_ref().unwrap().traces.len(), 2);
+    assert_eq!(saved_render.evaluated.as_ref().unwrap().traces.len(), 3);
     assert_eq!(
         saved_plot.plot.traces[1].color,
-        Color::palette(1),
-        "split traces receive deterministic palette colors"
+        Color::palette(2),
+        "a new trace gets the first color no other trace has"
     );
     let _ = plot;
 
@@ -765,7 +766,7 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
     harness.key_press(egui::Key::Enter);
     harness.run();
     let (saved_plot, saved_render) = plot_display(harness.state(), plot_id);
-    assert_eq!(saved_plot.axis_expressions.x_max.as_deref(), Some("3*pi"));
+    assert_eq!(saved_plot.axis_expressions.x_max.as_deref(), Some("3 * pi"));
     let x_max = saved_render.evaluated.as_ref().unwrap().x_axes[0].max;
     assert!((x_max - 3.0 * std::f64::consts::PI).abs() < 1e-4, "{x_max}");
 
@@ -788,8 +789,12 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
             .axis_expressions
             .x_max
             .as_deref(),
-        Some("3*pi")
+        Some("3 * pi")
     );
+
+    harness.state_mut().select_plot_trace(2);
+    let delete = RibbonAction::PlotDeleteTrace;
+    assert!(harness.state_mut().apply_plot_ribbon_action(delete));
 
     // Edit X expression placeholder to change the sampling parameter name.
     harness
@@ -1010,7 +1015,7 @@ fn inline_placeholders_click_edit_comma_split_axis_limits_hover_and_resize_headl
     let (reloaded_plot, reloaded_render) = plot_display(&reloaded, plot_id);
     assert_eq!(
         reloaded_plot.axis_expressions.x_max.as_deref(),
-        Some("3*pi")
+        Some("3 * pi")
     );
     assert_eq!(
         reloaded_plot.plot.traces[1].y_expr.as_deref(),
@@ -1118,7 +1123,7 @@ fn fresh_plot_add_and_remove_trace_controls_preserve_remaining_traces() {
     let id = app
         .create_plot_on_current_page(mathcrab_plot::PlotKind::Xy)
         .expect("create blank XY plot");
-    assert!(app.finish_plot_field_edit());
+    app.finish_plot_field_edit();
     let (initial, _) = plot_display(&app, id);
     assert_eq!(initial.plot.traces.len(), 1);
     assert!(initial.plot.traces[0].y_expr.is_none());
@@ -1180,7 +1185,7 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
 
     // Ctrl+G converts the Latin letter before the caret to Greek in a plot
     // expression field.
-    harness.event(egui::Event::Text("sin(q)".into()));
+    harness.event(egui::Event::Text("sin(q".into()));
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::G);
     harness.run();
@@ -1315,14 +1320,14 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
         harness.state().plot_field_editing(),
         Some((polar_id, PlotFieldId::TraceY(0)))
     );
-    harness.event(egui::Event::Text("1+cos(q)".into()));
+    harness.event(egui::Event::Text("1+cos(q".into()));
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::G);
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
     let (polar, polar_render) = plot_display(harness.state(), polar_id);
-    assert_eq!(polar.plot.traces[0].r_expr.as_deref(), Some("1+cos(θ)"));
+    assert_eq!(polar.plot.traces[0].r_expr.as_deref(), Some("1 + cos(θ)"));
     assert!(polar_render.is_ok(), "{:?}", polar_render.error);
     let evaluated = polar_render.evaluated.as_ref().unwrap();
     assert!(evaluated.traces[0].point_count > 32);
@@ -1350,7 +1355,7 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
     assert!(polar.plot.legend.visible);
     assert!(polar_render.scene.ops.iter().any(|op| matches!(
         op,
-        mathcrab_plot::PlotDrawOp::Text { text, .. } if text == "1+cos(θ)"
+        mathcrab_plot::PlotDrawOp::Text { text, .. } if text == "1 + cos(θ)"
     )));
 
     let _ = fs::remove_dir_all(&dir);
@@ -1455,14 +1460,20 @@ fn dragging_from_a_plot_field_moves_the_plot_and_clicking_edits_it() {
             "a click leaves the plot in place"
         );
 
-        // Dragging from the field being edited also moves the plot.
-        drag_at(&mut harness, target, target + egui::vec2(-20.0, 0.0));
-        assert_eq!(harness.state().plot_field_editing(), None, "{field:?}");
-        let moved = harness.state().document().worksheet.region(id).unwrap().pos;
-        assert!(
-            (moved.x - snap(after.x - 20.0 / zoom)).abs() < 0.01,
-            "{moved:?}"
+        // Inside the field being edited a drag marks math, as in any other
+        // math, and the plot stays where it is.
+        drag_at(&mut harness, target, target + egui::vec2(-8.0, 0.0));
+        assert_eq!(
+            harness.state().plot_field_editing(),
+            Some((id, field)),
+            "{field:?}"
         );
+        let unmoved = harness.state().document().worksheet.region(id).unwrap().pos;
+        assert_eq!(unmoved, after);
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        harness.key_press(egui::Key::Escape);
+        harness.run();
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1500,4 +1511,162 @@ fn new_plots_never_cover_other_blocks() {
     }
     assert!(app.document().worksheet.region(plots[3]).is_none());
     let _ = fs::remove_dir_all(dir);
+}
+
+/// Fields, plot area and evaluated curve while an expression is being typed.
+#[test]
+fn a_plot_expression_is_edited_like_any_other_math() {
+    let dir = temp_dir("math-fields");
+    let app = MathcrabApp::with_paths(
+        StartupOptions::default(),
+        Some(dir.join("preferences.conf")),
+        Some(dir.join("recovery")),
+    );
+    let mut harness = build_harness(app);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num2);
+    harness.run();
+    let type_text = |harness: &mut Harness<'_, MathcrabApp>, text: &str| {
+        for ch in text.chars() {
+            harness.event(egui::Event::Text(ch.to_string()));
+            harness.run();
+        }
+    };
+    let field = |app: &MathcrabApp, id| {
+        let fields = plot_display(app, 0).1.fields;
+        fields.into_iter().find(|field| field.id == id).unwrap()
+    };
+    let samples = |app: &MathcrabApp| {
+        let evaluated = plot_display(app, 0).1.evaluated.unwrap();
+        evaluated.traces.first().map(|trace| trace.segments.clone())
+    };
+
+    type_text(&mut harness, "sin(x)");
+    let one_line = field(harness.state(), PlotFieldId::TraceY(0));
+    let area = plot_display(harness.state(), 0).1.plot_area();
+    let sine = samples(harness.state());
+    assert!(sine.is_some());
+
+    // An unfinished fraction is drawn as one and the curve stays.
+    type_text(&mut harness, "/");
+    let fraction = field(harness.state(), PlotFieldId::TraceY(0));
+    assert!(matches!(
+        fraction.math.as_ref().unwrap().layout,
+        mathcrab_render::LayoutBox::Fraction(_)
+    ));
+    assert!(plot_display(harness.state(), 0).1.is_ok());
+    assert_eq!(samples(harness.state()), sine);
+    assert_eq!(
+        plot_display(harness.state(), 0).0.plot.traces[0]
+            .y_expr
+            .as_deref(),
+        Some("sin(x)"),
+        "the worksheet keeps the last complete expression"
+    );
+
+    // Its row is taller and the plot makes room for it.
+    type_text(&mut harness, "x");
+    let fraction = field(harness.state(), PlotFieldId::TraceY(0));
+    assert!(fraction.rect.height > one_line.rect.height + 5.0);
+    let math = fraction.math.as_ref().unwrap();
+    assert_eq!(math.font_size, one_line.font_size);
+    assert!(math.layout.height().0 <= fraction.rect.height);
+    let smaller = plot_display(harness.state(), 0).1.plot_area();
+    assert!(smaller.y > area.y && smaller.height < area.height);
+    assert_ne!(samples(harness.state()), sine, "the plot follows");
+
+    // A name that does not exist yet keeps the curve too, until it is left.
+    let good = samples(harness.state());
+    type_text(&mut harness, "yy");
+    assert_eq!(samples(harness.state()), good);
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+
+    // `:`, `=` and `→` have no meaning here.
+    type_text(&mut harness, ":=");
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Period);
+    harness.run();
+    assert_eq!(
+        field(harness.state(), PlotFieldId::TraceY(0)).value,
+        "sin(x) / x"
+    );
+
+    // Arrow keys walk from one expression into the next.
+    type_text(&mut harness, ",cos(x)");
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(1)))
+    );
+    harness.key_press(egui::Key::ArrowUp);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(0)))
+    );
+    // The first press leaves the denominator.
+    for _ in 0..2 {
+        harness.key_press(egui::Key::ArrowRight);
+        harness.run();
+    }
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(1)))
+    );
+
+    // Clearing an expression and pressing Backspace once more removes it.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    assert_eq!(plot_display(harness.state(), 0).0.plot.traces.len(), 2);
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    assert_eq!(plot_display(harness.state(), 0).0.plot.traces.len(), 1);
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(0)))
+    );
+
+    // Tab stops at empty boxes before it leaves for the next field.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    harness.event(egui::Event::Paste("▯ + ▯".into()));
+    harness.run();
+    harness.key_press(egui::Key::Home);
+    harness.run();
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::TraceY(0)))
+    );
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    assert_eq!(
+        harness.state().plot_field_editing(),
+        Some((0, PlotFieldId::XExpression))
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().plot_field_editing(), None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_a_plot_expression_does_not_change_the_worksheet() {
+    let dir = temp_dir("untouched-field");
+    let mut ws = Worksheet::new("Untouched");
+    let mut plot = PlotRegion::xy();
+    plot.plot.traces = vec![TraceSpec::function("2*sin(x)+1")];
+    let id = ws.add(Position { x: 100.0, y: 100.0 }, RegionKind::Plot(plot));
+    let (mut app, _) = app_for_worksheet(&dir, "untouched", &ws);
+    assert!(app.begin_plot_field_edit(id, PlotFieldId::TraceY(0)));
+    assert!(!app.finish_plot_field_edit());
+    assert!(!app.document().dirty);
+    let trace = &plot_display(&app, id).0.plot.traces[0];
+    assert_eq!(trace.y_expr.as_deref(), Some("2*sin(x)+1"));
+    let _ = fs::remove_dir_all(&dir);
 }
