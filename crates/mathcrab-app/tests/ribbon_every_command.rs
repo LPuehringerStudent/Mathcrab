@@ -314,7 +314,7 @@ fn matrix_tab() {
     let steps = [
         Step::Click("Math"),
         Step::Click("Matrices"),
-        Step::Click("Insert this size"),
+        Step::Click("Insert matrix"),
     ];
     check(&steps, "Matrix");
 }

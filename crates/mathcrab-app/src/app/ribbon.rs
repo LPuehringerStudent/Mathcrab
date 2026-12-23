@@ -1244,7 +1244,7 @@ fn results_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                 name: "Decimals",
                 hint: "Digits after the decimal point",
                 value: f64::from(format.precision),
-                default: f64::from(defaults.precision),
+                default: Some(f64::from(defaults.precision)),
                 rule: NumberRule::whole(0.0, 15.0),
                 label_width: 68.0,
             };
@@ -1278,7 +1278,7 @@ fn results_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
                 name,
                 hint,
                 value: f64::from(value),
-                default: f64::from(default),
+                default: Some(f64::from(default)),
                 rule: NumberRule::whole(0.0, max),
                 label_width: 78.0,
             };
@@ -1831,7 +1831,7 @@ fn settings_fields(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput)
             label_width: 60.0,
             hint: "Index of the first element of vectors and matrices, usually 0 or 1",
             value: f64::from(settings.origin),
-            default: f64::from(defaults.origin),
+            default: Some(f64::from(defaults.origin)),
             rule: NumberRule::whole(f64::from(i32::MIN), f64::from(i32::MAX)),
         };
         if let Some(value) = origin.show(ui) {
@@ -1842,7 +1842,7 @@ fn settings_fields(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput)
             label_width: 60.0,
             hint: "Convergence tolerance of integrals, derivatives, root and solve blocks",
             value: settings.tol,
-            default: defaults.tol,
+            default: Some(defaults.tol),
             rule: NumberRule::tolerance(),
         };
         if let Some(value) = tol.show(ui) {
@@ -1853,7 +1853,7 @@ fn settings_fields(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput)
             label_width: 60.0,
             hint: "How closely a solve block constraint must be met",
             value: settings.ctol,
-            default: defaults.ctol,
+            default: Some(defaults.ctol),
             rule: NumberRule::tolerance(),
         };
         if let Some(value) = ctol.show(ui) {
@@ -1866,7 +1866,7 @@ fn settings_fields(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput)
             label_width: 92.0,
             hint: "Start value of the random number functions",
             value: settings.random_seed as f64,
-            default: defaults.random_seed as f64,
+            default: Some(defaults.random_seed as f64),
             rule: NumberRule::whole(0.0, LARGEST_SEED),
         };
         if let Some(value) = seed.show(ui) {

@@ -627,7 +627,7 @@ fn matrices_tables_ribbon_edits_and_2d_matrix_results() {
     harness.run();
     harness.get_by_label("Matrices").click();
     harness.run();
-    assert!(harness.query_by_label("Choose a size").is_some());
+    assert!(harness.query_by_label("3 rows × 3 columns").is_some());
     for key in [
         egui::Key::ArrowDown,
         egui::Key::ArrowDown,

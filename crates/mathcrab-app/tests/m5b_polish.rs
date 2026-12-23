@@ -193,8 +193,20 @@ fn page_setup_preferences_drive_blank_added_pages_and_pdf_export() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Type a value into one of the fields of the Page setup window.
+fn type_margin(harness: &mut Harness<'_, MathcrabApp>, name: &str, value: &str) {
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, name)
+        .click();
+    harness.run();
+    harness.event(egui::Event::Text(value.to_owned()));
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+}
+
 #[test]
-fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_undoable() {
+fn page_setup_window_changes_the_worksheet_and_its_pdf_and_is_undoable() {
     let dir = temp_dir("page-setup-dialog");
     let source = dir.join("sheet.mcrab");
     fs::copy(fixture_path(), &source).unwrap();
@@ -220,11 +232,7 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
     );
     harness.run();
     assert!(harness.query_by_label("Page setup").is_some());
-    assert!(
-        harness
-            .query_by_label_contains("Preview: Letter portrait")
-            .is_some()
-    );
+    assert!(harness.query_by_label_contains("Letter portrait").is_some());
 
     let a4 = harness.get_by_label("A4");
     assert_eq!(
@@ -235,14 +243,7 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
     harness.run();
     harness.get_by_label("Landscape").click();
     harness.run();
-    let top_slider =
-        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Top margin (pt)");
-    assert_eq!(
-        top_slider.accesskit_node().role(),
-        egui::accesskit::Role::Slider
-    );
-    top_slider.set_value_accesskit(48.0);
-    harness.run();
+    type_margin(&mut harness, "Top margin", "18");
     assert!(
         harness.state().page_setup_dialog_open(),
         "dialog stays open until applied"
@@ -254,16 +255,22 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
         harness.query_by_label("A4").is_none(),
         "dialog closes after Apply"
     );
-    let saved = load_preferences(&prefs_path);
-    assert_eq!(saved.page_setup.size, PageSize::A4);
-    assert_eq!(saved.page_setup.orientation, PageOrientation::Landscape);
-    assert_eq!(saved.page_setup.margins.top, 48.0);
-    assert_eq!(saved.page_setup.margins.left, 72.0);
-
-    // Existing source document pages are untouched and remain clean.
-    let original_pages = harness.state().document().worksheet.pages.clone();
-    assert_eq!(original_pages, vec![mathcrab_document::Page::default(); 2]);
-    assert!(!harness.state().document().dirty);
+    // The file was changed as one undo step; the own default was not.
+    assert_eq!(
+        load_preferences(&prefs_path).page_setup,
+        PageSetup::default()
+    );
+    let worksheet = harness.state().document().worksheet.clone();
+    let setup = PageSetup {
+        size: PageSize::A4,
+        orientation: PageOrientation::Landscape,
+        ..PageSetup::default()
+    };
+    assert_eq!(worksheet.pages, vec![setup.page(); 2]);
+    let millimetre = 72.0 / 25.4;
+    let top = worksheet.page_margins.unwrap().top;
+    assert!((top - 18.0 * millimetre).abs() < 2.5 * millimetre, "{top}");
+    assert!(harness.state().document().dirty);
     let exported = harness
         .state_mut()
         .export_pdf_bytes(PageSelection::AllPages)
@@ -271,25 +278,36 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
     let boxes = media_boxes(&exported);
     assert_eq!(boxes.len(), 2);
     assert_a4_landscape_boxes(&boxes);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    let worksheet = &harness.state().document().worksheet;
+    assert_eq!(worksheet.pages, vec![mathcrab_document::Page::default(); 2]);
+    assert_eq!(worksheet.page_margins, None);
 
-    // Explicit application to document pages mutates them as one undo step.
+    // The PDF follows the worksheet, not the default for new ones.
+    assert!(!harness.state_mut().update_page_setup(setup, false));
+    let exported = harness
+        .state_mut()
+        .export_pdf_bytes(PageSelection::AllPages)
+        .unwrap();
+    assert_eq!(media_boxes(&exported)[0], (612.0, 792.0));
+
+    // "Use for new worksheets too" also stores it as the default.
     harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Page setup…").click();
     harness.run();
-    harness.get_by_label("Apply to document pages").click();
+    harness.get_by_label("Legal").click();
     harness.run();
-    assert!(harness.state().document().dirty);
+    harness.get_by_label("Use for new worksheets too").click();
+    harness.run();
+    harness.get_by_label("Apply").click();
+    harness.run();
+    let saved = load_preferences(&prefs_path);
+    assert_eq!(saved.page_setup.size, PageSize::Legal);
     assert_eq!(
         harness.state().document().worksheet.pages,
         vec![saved.page_setup.page(); 2]
-    );
-    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
-    harness.run();
-    assert_eq!(
-        harness.state().document().worksheet.pages,
-        original_pages,
-        "undo restores the previous page geometry"
     );
 
     // Esc cancels a dialog without applying changes.

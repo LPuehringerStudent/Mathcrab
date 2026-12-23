@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Page setup shows the page with its squares while you choose. It has all paper
+  sizes of Mathcad (A1 to A5, Letter, Legal, Ledger), Narrow, Normal and Wide
+  margins, and exact margins in mm or inches. It opens with the pages of the
+  current worksheet and changes them as one undo step; a check box also keeps
+  the setup for new worksheets.
 - The page grid only has whole squares: 5 mm on metric paper, 0.2 in on US
   paper, starting at the corner of the content area. New A4 pages get 32 × 49
   squares with 25 mm side and 26 mm top and bottom margins, new Letter pages
@@ -23,8 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tabs that only appear when they apply: Plot while a plot is selected, Matrix
   while the cursor is in a matrix, Area while an area is selected (#184, #186).
 - The matrix size picker is used by pointing, with the arrow keys or by typing
-  up to 50 rows and columns. It starts empty each time and inserts on the first
-  click (#184).
+  up to 50 rows and columns. The squares, a picture of the matrix, the two
+  fields and the button always show the same size. It starts over each time and
+  inserts on the first click (#184).
 - Zero, complex and scientific thresholds take exact typed values (#186).
 - The Functions panel has one searchable, alphabetical list with a line of
   explanation per function. A click inserts the function (#185).
@@ -129,6 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- An exported PDF always has the paper of the worksheet. A file without stored
+  margins used to be exported on the paper chosen for new worksheets.
 - `2(x+1)` and `(a+b)(c+d)` multiply instead of pulling the first factor into
   the new group.
 - Operators typed inside a name or number split it at the caret: `+` in `ab|cd`

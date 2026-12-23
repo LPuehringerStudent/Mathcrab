@@ -39,6 +39,7 @@ Related: [RFC 0003](rfcs/0003-gui-toolkit.md) (toolkit, fonts, theming requireme
   The rules for buttons, fields and menus are at the top of `src/app/ribbon.rs`
   and `src/app/menus.rs`. Screenshots: [light](images/ribbon-light.png),
   [dark](images/ribbon-dark.png), [Matrices menu](images/ribbon-matrices-menu.png),
+  [Page setup](images/page-setup.png),
   [right-click menus](images/context-menus.png).
 - Window icon and Wayland/X11 app id are set in `main.rs`; Linux `.desktop` + MIME
   files live in `packaging/linux/` (see `packaging/README.md`).

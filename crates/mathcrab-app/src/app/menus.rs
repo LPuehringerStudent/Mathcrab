@@ -16,7 +16,7 @@
 use eframe::egui::{self, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo};
 use mathcrab_render::LayoutStyle;
 
-use super::chrome::{TOOL_FONT_SIZE, TOOL_HEIGHT, paint_icon, ui_font};
+use super::chrome::{TOOL_FONT_SIZE, TOOL_HEIGHT, Tool, paint_icon, ui_font};
 use super::{DrawOpPaintStyle, EguiShaper, Palette, ViewState, paint_draw_ops};
 use crate::icons::Icon;
 use crate::math_palette::{MathTile, MathTileSection};
@@ -376,42 +376,53 @@ fn picture_tile<T>(ui: &mut Ui, shape: TileShape, tile: &Tile<'_, T>) -> Respons
 }
 
 /// Rows and columns of the clickable grid in the matrix size picker.
-const PICKER_GRID: (usize, usize) = (6, 8);
+const PICKER_GRID: (usize, usize) = (6, 9);
 /// Largest number of rows or columns the picker inserts.
 const PICKER_LIMIT: usize = 50;
 
-/// State of an open matrix size picker.
-#[derive(Debug, Clone, Copy, Default)]
+/// State of an open matrix size picker. Sizes are rows, then columns.
+#[derive(Debug, Clone, Copy)]
 struct PickerState {
-    /// Highlighted cells: rows and columns, zero before anything is chosen.
+    /// Size set with the fields or the arrow keys.
     size: (usize, usize),
-    /// Size typed into the two fields.
-    typed: (usize, usize),
+    /// Size under the pointer, shown instead of `size` while it is there.
+    pointed: Option<(usize, usize)>,
+    /// Whether the arrow keys chose `size`, so the squares show it.
+    keyed: bool,
     last_pass: u64,
 }
 
 /// Choose the size of a new matrix by pointing, with the arrow keys or by
-/// typing it. Returns rows and columns. It starts empty each time.
+/// typing it. Returns rows and columns. Everything shows the same size: the
+/// squares, the picture of the matrix, the two fields and the button. The
+/// picker forgets it when it closes.
 pub(super) fn matrix_size_picker(ui: &mut Ui) -> Option<(usize, usize)> {
-    const CELL: f32 = 22.0;
+    const CELL: f32 = 24.0;
     const STEP: f32 = CELL + 3.0;
+    const GAP: f32 = 20.0;
     let palette = Palette::for_theme(ui.visuals().dark_mode);
     let id = ui.scope_id().with("matrix-size");
     let pass = ui.ctx().cumulative_pass_nr();
-    let mut state: PickerState = ui.data(|data| data.get_temp(id)).unwrap_or_default();
-    let opened = state.last_pass == 0 || pass > state.last_pass + 1;
-    if opened {
-        state = PickerState {
-            typed: (3, 3),
-            ..PickerState::default()
-        };
-    }
+    let known: Option<PickerState> = ui.data(|data| data.get_temp(id));
+    let known = known.filter(|state| pass <= state.last_pass + 1);
+    let opened = known.is_none();
+    let mut state = known.unwrap_or(PickerState {
+        size: (3, 3),
+        pointed: None,
+        keyed: false,
+        last_pass: pass,
+    });
     state.last_pass = pass;
     let (max_rows, max_cols) = PICKER_GRID;
+    let grid_size = Vec2::new(
+        max_cols as f32 * STEP - (STEP - CELL),
+        max_rows as f32 * STEP - (STEP - CELL),
+    );
     let mut chosen = None;
-    ui.horizontal(|ui| {
-        let size = Vec2::new(max_cols as f32 * STEP, max_rows as f32 * STEP);
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    ui.add_space(2.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let (rect, response) = ui.allocate_exact_size(grid_size, Sense::click());
         response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, "Matrix size"));
         if opened {
             response.request_focus();
@@ -423,6 +434,11 @@ pub(super) fn matrix_size_picker(ui: &mut Ui) -> Option<(usize, usize)> {
                 cell(pos.x - rect.left(), max_cols),
             )
         });
+        let clicked = response.clicked_by(egui::PointerButton::Primary);
+        let moved = |event: &egui::Event| matches!(event, egui::Event::PointerMoved(_));
+        if ui.input(|input| input.events.iter().any(moved)) || clicked {
+            state.pointed = pointed;
+        }
         if response.has_focus() {
             let filter = egui::EventFilter {
                 horizontal_arrows: true,
@@ -431,46 +447,41 @@ pub(super) fn matrix_size_picker(ui: &mut Ui) -> Option<(usize, usize)> {
             };
             ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
             let pressed = |key| ui.input(|input| input.key_pressed(key));
-            let (rows, cols) = &mut state.size;
-            for (up, down, value, max) in [
-                (
-                    egui::Key::ArrowUp,
-                    egui::Key::ArrowDown,
-                    &mut *rows,
-                    max_rows,
-                ),
-                (
+            let before = state
+                .pointed
+                .or(state.keyed.then_some(state.size))
+                .unwrap_or_default();
+            let step = |value: usize, back, forward, max: usize| {
+                let forward = usize::from(pressed(forward));
+                (value + forward)
+                    .saturating_sub(usize::from(pressed(back)))
+                    .min(max)
+            };
+            let after = (
+                step(before.0, egui::Key::ArrowUp, egui::Key::ArrowDown, max_rows),
+                step(
+                    before.1,
                     egui::Key::ArrowLeft,
                     egui::Key::ArrowRight,
-                    &mut *cols,
                     max_cols,
                 ),
-            ] {
-                if pressed(down) {
-                    *value = (*value + 1).min(max);
-                } else if pressed(up) {
-                    *value = value.saturating_sub(1).max(1);
-                }
+            );
+            if after != before {
+                // The first arrow key always gives a valid size.
+                state.size = (after.0.max(1), after.1.max(1));
+                state.keyed = true;
+                state.pointed = None;
             }
-            // The first arrow key always gives a valid size.
-            if *rows + *cols > 0 {
-                *rows = (*rows).max(1);
-                *cols = (*cols).max(1);
-                if pressed(egui::Key::Enter) {
-                    chosen = Some(state.size);
-                }
+            if pressed(egui::Key::Enter) {
+                chosen = state.pointed.or(state.keyed.then_some(state.size));
             }
         }
-        let moved = |event: &egui::Event| matches!(event, egui::Event::PointerMoved(_));
-        if ui.input(|input| input.events.iter().any(moved))
-            || response.clicked_by(egui::PointerButton::Primary)
-        {
-            state.size = pointed.unwrap_or_default();
-        }
-        if response.clicked_by(egui::PointerButton::Primary) {
+        if clicked {
             chosen = pointed;
         }
-        let (rows, cols) = state.size;
+        let size = state.pointed.unwrap_or(state.size);
+        let marked = state.pointed.or(state.keyed.then_some(state.size));
+        let (rows, cols) = marked.unwrap_or_default();
         for row in 0..max_rows {
             for col in 0..max_cols {
                 let min = rect.min + Vec2::new(col as f32 * STEP, row as f32 * STEP);
@@ -482,47 +493,64 @@ pub(super) fn matrix_size_picker(ui: &mut Ui) -> Option<(usize, usize)> {
                 };
                 ui.painter().rect(
                     cell,
-                    3.0,
+                    4.0,
                     fill,
                     Stroke::new(1.0, border),
                     StrokeKind::Inside,
                 );
             }
         }
-        ui.add_space(14.0);
+        ui.add_space(GAP);
+        let width = MENU_WIDTH - grid_size.x - GAP;
         ui.vertical(|ui| {
-            let text = |rows: usize, cols: usize| {
-                let plural = |count: usize| if count == 1 { "" } else { "s" };
-                format!("{rows} row{} × {cols} column{}", plural(rows), plural(cols))
-            };
-            let title = if rows == 0 {
-                "Choose a size".to_owned()
-            } else {
-                text(rows, cols)
-            };
-            ui.label(
-                egui::RichText::new(title)
-                    .font(ui_font(15.0))
-                    .color(palette.chrome_ink),
+            ui.set_width(width);
+            let button_height = super::chrome::DIALOG_BUTTON_HEIGHT;
+            let preview = grid_size.y - 10.0 - TOOL_HEIGHT - 10.0 - button_height;
+            let (box_rect, _) = ui.allocate_exact_size(Vec2::new(width, preview), Sense::hover());
+            ui.painter().rect_filled(box_rect, 6.0, palette.field);
+            paint_matrix(
+                ui.painter(),
+                box_rect.with_max_y(box_rect.max.y - 22.0),
+                size,
+                &palette,
             );
-            ui.add_space(12.0);
-            menu_heading(ui, "Or type an exact size");
-            for (name, value) in [
-                ("Rows", &mut state.typed.0),
-                ("Columns", &mut state.typed.1),
-            ] {
-                let field = NumberField {
-                    name,
-                    hint: "Size of the new matrix",
-                    value: *value as f64,
-                    default: 3.0,
-                    rule: NumberRule::whole(1.0, PICKER_LIMIT as f64),
-                    label_width: 62.0,
+            let caption = box_rect.with_min_y(box_rect.max.y - 22.0);
+            let plural = |count: usize| if count == 1 { "" } else { "s" };
+            let (rows, cols) = size;
+            let text = format!("{rows} row{} × {cols} column{}", plural(rows), plural(cols));
+            ui.put(
+                caption,
+                egui::Label::new(
+                    egui::RichText::new(text)
+                        .font(ui_font(TOOL_FONT_SIZE))
+                        .color(palette.chrome_ink),
+                )
+                .selectable(false),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let field = |ui: &mut Ui, name, value: usize, label_width| {
+                    let field = NumberField {
+                        name,
+                        hint: "Size of the new matrix",
+                        value: value as f64,
+                        default: None,
+                        rule: NumberRule::whole(1.0, PICKER_LIMIT as f64),
+                        label_width,
+                    };
+                    field.show(ui).map(|typed| typed as usize)
                 };
-                if let Some(typed) = field.show(ui) {
-                    *value = typed as usize;
+                let typed_rows = field(ui, "Rows", rows, 40.0);
+                let columns_label = 62.0;
+                ui.add_space(ui.available_width() - columns_label - NumberField::BOX_WIDTH);
+                let typed_cols = field(ui, "Columns", cols, columns_label);
+                if typed_rows.is_some() || typed_cols.is_some() {
+                    state.size = (typed_rows.unwrap_or(rows), typed_cols.unwrap_or(cols));
+                    state.pointed = None;
+                    state.keyed = false;
                 }
-            }
+            });
             // Enter in a field inserts, unless the field refused its text.
             let field_focus = |test: fn(&egui::Memory, egui::Id) -> bool| {
                 let ids = ["Rows", "Columns"].map(NumberField::text_id);
@@ -532,20 +560,70 @@ pub(super) fn matrix_size_picker(ui: &mut Ui) -> Option<(usize, usize)> {
                 && field_focus(egui::Memory::had_focus_last_frame)
                 && !field_focus(egui::Memory::has_focus)
             {
-                chosen = Some(state.typed);
+                chosen = Some(state.size);
             }
-            let (rows, cols) = state.typed;
-            let insert = super::chrome::Tool::text("Insert this size").primary();
-            if ui.add(insert).on_hover_text(text(rows, cols)).clicked() {
-                chosen = Some(state.typed);
+            ui.add_space(10.0);
+            let (rows, cols) = state.pointed.unwrap_or(state.size);
+            let insert = Tool::text("Insert matrix")
+                .caption(format!("Insert {rows} × {cols} matrix"))
+                .primary()
+                .dialog()
+                .min_width(width);
+            if ui.add(insert).clicked() {
+                chosen = Some(state.size);
             }
         });
     });
+    ui.add_space(6.0);
     ui.data_mut(|data| data.insert_temp(id, state));
     if chosen.is_some() {
         ui.close();
     }
     chosen
+}
+
+/// Picture of an empty matrix of `size` (rows, columns) centred in `rect`.
+fn paint_matrix(painter: &egui::Painter, rect: Rect, size: (usize, usize), palette: &Palette) {
+    const LARGEST: f32 = 15.5;
+    const SMALLEST: f32 = 3.5;
+    let room = rect.shrink2(Vec2::new(22.0, 9.0)).size();
+    let pitch = (room.y / size.0 as f32)
+        .min(room.x / size.1 as f32)
+        .clamp(SMALLEST, LARGEST);
+    // Too many to draw one by one: as many as fit still show the shape.
+    let rows = size.0.min((room.y / pitch + 0.01) as usize);
+    let cols = size.1.min((room.x / pitch + 0.01) as usize);
+    let body = Rect::from_center_size(
+        rect.center(),
+        Vec2::new(cols as f32 * pitch, rows as f32 * pitch),
+    );
+    let side = pitch * 0.62;
+    for row in 0..rows {
+        for col in 0..cols {
+            let center =
+                body.min + Vec2::new((col as f32 + 0.5) * pitch, (row as f32 + 0.5) * pitch);
+            let slot = Rect::from_center_size(center, Vec2::splat(side));
+            if side >= 5.0 {
+                let stroke = Stroke::new(1.0, palette.icon_accent);
+                painter.rect_stroke(slot, 1.5, stroke, StrokeKind::Inside);
+            } else {
+                painter.rect_filled(slot, 0.0, palette.icon_accent);
+            }
+        }
+    }
+    let ink = Stroke::new(1.4, palette.chrome_ink);
+    let bracket = body.expand2(Vec2::new(5.0, 3.0));
+    for (x, tip) in [(bracket.left(), 4.0), (bracket.right(), -4.0)] {
+        painter.add(egui::Shape::line(
+            vec![
+                Pos2::new(x + tip, bracket.top()),
+                Pos2::new(x, bracket.top()),
+                Pos2::new(x, bracket.bottom()),
+                Pos2::new(x + tip, bracket.bottom()),
+            ],
+            ink,
+        ));
+    }
 }
 
 /// Typeset `tile` centred in `rect`, shrinking it if it would not fit.
@@ -592,7 +670,9 @@ pub(super) struct NumberField<'a> {
     pub(super) name: &'a str,
     pub(super) hint: &'a str,
     pub(super) value: f64,
-    pub(super) default: f64,
+    /// Value the reset button restores. `None` leaves the button out, and the
+    /// label then lines up with a heading above it.
+    pub(super) default: Option<f64>,
     pub(super) rule: NumberRule,
     /// Width reserved for the label, so stacked fields line up.
     pub(super) label_width: f32,
@@ -602,6 +682,8 @@ impl NumberField<'_> {
     const TEXT_WIDTH: f32 = 62.0;
     const STEPPER_WIDTH: f32 = 16.0;
     const RESET_WIDTH: f32 = 20.0;
+    /// Width of the box with its stepper.
+    pub(super) const BOX_WIDTH: f32 = Self::TEXT_WIDTH + Self::STEPPER_WIDTH;
 
     fn id(name: &str) -> egui::Id {
         egui::Id::unique(("number-field", name))
@@ -614,7 +696,7 @@ impl NumberField<'_> {
 
     /// Show the field with its label; returns the new value when it changes.
     pub(super) fn show(&self, ui: &mut Ui) -> Option<f64> {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             self.show_row(ui)
         })
@@ -623,20 +705,23 @@ impl NumberField<'_> {
 
     fn show_row(&self, ui: &mut Ui) -> Option<f64> {
         let palette = Palette::for_theme(ui.visuals().dark_mode);
-        let left = ui.cursor().left();
-        let label = super::chrome::tool_label(ui, self.name).on_hover_text(self.hint);
-        let padding = left + self.label_width - ui.cursor().left();
-        ui.add_space(padding);
-        let size = Vec2::new(
-            Self::TEXT_WIDTH + Self::STEPPER_WIDTH + Self::RESET_WIDTH,
-            TOOL_HEIGHT,
+        let label_size = Vec2::new(self.label_width, TOOL_HEIGHT);
+        let (label_rect, label) = ui.allocate_exact_size(label_size, Sense::hover());
+        label.widget_info(|| WidgetInfo::labeled(egui::Role::Label, true, self.name));
+        let inset = self.default.map_or(0.0, |_| 6.0);
+        ui.painter().text(
+            label_rect.left_center() + Vec2::new(inset, 0.0),
+            egui::Align2::LEFT_CENTER,
+            self.name,
+            ui_font(TOOL_FONT_SIZE),
+            palette.chrome_ink,
         );
+        let label = label.on_hover_text(self.hint);
+        let reset_width = self.default.map_or(0.0, |_| Self::RESET_WIDTH);
+        let size = Vec2::new(Self::BOX_WIDTH + reset_width, TOOL_HEIGHT);
         let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
-        let field = Rect::from_min_size(
-            outer.min,
-            Vec2::new(Self::TEXT_WIDTH + Self::STEPPER_WIDTH, TOOL_HEIGHT),
-        )
-        .shrink2(Vec2::new(0.0, 1.0));
+        let field = Rect::from_min_size(outer.min, Vec2::new(Self::BOX_WIDTH, TOOL_HEIGHT))
+            .shrink2(Vec2::new(0.0, 1.0));
         ui.painter().rect_filled(field, 4.0, palette.field);
 
         let id = Self::id(self.name);
@@ -701,8 +786,11 @@ impl NumberField<'_> {
             }
         }
         let reset = outer.with_min_x(outer.right() - Self::RESET_WIDTH);
-        if self.value != self.default && self.reset_button(ui, reset, id, &palette) {
-            changed = Some(self.default);
+        if let Some(default) = self.default
+            && self.value != default
+            && self.reset_button(ui, reset, id, default, &palette)
+        {
+            changed = Some(default);
         }
 
         match read {
@@ -722,7 +810,14 @@ impl NumberField<'_> {
         changed.filter(|value| *value != self.value)
     }
 
-    fn reset_button(&self, ui: &Ui, rect: Rect, id: egui::Id, palette: &Palette) -> bool {
+    fn reset_button(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        id: egui::Id,
+        default: f64,
+        palette: &Palette,
+    ) -> bool {
         let response = ui.interact(rect, id.with("reset"), Sense::click());
         let name = format!("Reset {}", self.name);
         response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, &name));
@@ -733,7 +828,7 @@ impl NumberField<'_> {
         };
         paint_icon(ui.painter(), Icon::Undo, rect.center(), ink, ink);
         response
-            .on_hover_text(format!("Reset to {}", format_number(self.default)))
+            .on_hover_text(format!("Reset to {}", format_number(default)))
             .clicked()
     }
 }
