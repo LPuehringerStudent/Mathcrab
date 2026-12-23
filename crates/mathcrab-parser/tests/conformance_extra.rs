@@ -749,7 +749,7 @@ fn identifier_lexing_ascii_underscore_and_unicode() {
     let invalid = parse_error("α$");
     assert_eq!(invalid.pos, 1, "{invalid}");
     assert!(
-        invalid.message.contains("unexpected character '$'"),
+        invalid.message.contains("unexpected character: $"),
         "{invalid}"
     );
 }
@@ -1316,7 +1316,7 @@ fn parse_error_character_positions_with_multibyte_prefix() {
     let unexpected = parse_error("α + $");
     assert_eq!(unexpected.pos, 4, "{unexpected}");
     assert!(
-        unexpected.message.contains("unexpected character '$'"),
+        unexpected.message.contains("unexpected character: $"),
         "{unexpected}"
     );
 
@@ -1325,7 +1325,7 @@ fn parse_error_character_positions_with_multibyte_prefix() {
     assert!(
         unexpected_emoji
             .message
-            .contains("unexpected character '😀'"),
+            .contains("unexpected character: 😀"),
         "{unexpected_emoji}"
     );
 
@@ -1335,6 +1335,43 @@ fn parse_error_character_positions_with_multibyte_prefix() {
     let escape = parse_error(r#""é\u{}""#);
     assert_eq!(escape.pos, 5, "{escape}");
     assert!(escape.message.contains("bad unicode escape"), "{escape}");
+}
+
+#[test]
+fn parse_error_character_messages_are_plain_and_escape_only_nonprintable() {
+    let apostrophe = parse_error("1 + '");
+    assert_eq!(apostrophe.pos, 4, "{apostrophe}");
+    assert_eq!(
+        apostrophe.to_string(),
+        "parse error at 4: unexpected character: '"
+    );
+    assert!(
+        !apostrophe.message.contains('\\') && !apostrophe.message.contains('"'),
+        "printable apostrophe must not be debug-escaped: {}",
+        apostrophe.message
+    );
+
+    let emoji = parse_error("😀");
+    assert_eq!(emoji.message, "unexpected character: 😀");
+
+    for (source, expected) in [
+        ("\u{0}", "\\u{0}"),
+        ("\u{7}", "\\u{7}"),
+        ("\u{1b}", "\\u{1b}"),
+        ("\u{200B}", "\\u{200b}"),
+    ] {
+        let error = parse_error(source);
+        assert_eq!(
+            error.message,
+            format!("unexpected character: {expected}"),
+            "source {source:?}"
+        );
+        assert!(
+            !error.message.chars().any(char::is_control),
+            "raw control character leaked into {source:?}: {:?}",
+            error.message
+        );
+    }
 }
 
 #[test]

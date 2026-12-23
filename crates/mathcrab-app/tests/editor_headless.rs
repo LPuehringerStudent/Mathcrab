@@ -468,3 +468,115 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     // Keep Template import exercised via the public API type as well.
     assert_eq!(Template::ALL.len(), 4);
 }
+
+#[test]
+fn invalid_apostrophe_preserves_math_source_on_reopen_and_history() {
+    let mut harness = build_harness(app_with_sample());
+    select_and_edit(&mut harness, "Math region 1:");
+    assert_eq!(harness.state().editing_region(), Some(1));
+
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.event(egui::Event::Text("u := 1/2 + 3".into()));
+    harness.run();
+    let valid_source = harness
+        .state()
+        .editor()
+        .active_source()
+        .expect("valid math source")
+        .to_string();
+    assert!(valid_source.contains("u :="), "{valid_source}");
+    assert!(matches!(
+        harness.state().editor().active_parse_state(),
+        Some(mathcrab_app::session::ParseState::Valid(_))
+    ));
+
+    // A trailing apostrophe is rejected by the parser but must stay stored
+    // alongside the last valid expression.
+    harness.event(egui::Event::Text("'".into()));
+    harness.run();
+    let invalid_source = harness
+        .state()
+        .editor()
+        .active_source()
+        .expect("invalid math source")
+        .to_string();
+    assert!(invalid_source.contains("3'"), "{invalid_source}");
+    assert!(invalid_source.contains("u :="), "{invalid_source}");
+    assert_ne!(invalid_source, valid_source);
+    assert_ne!(invalid_source, "'");
+    assert!(matches!(
+        harness.state().editor().active_parse_state(),
+        Some(mathcrab_app::session::ParseState::Invalid(_))
+    ));
+    assert_eq!(
+        harness.state().editor().region_last_valid_source(1),
+        Some(valid_source.as_str())
+    );
+    let RegionDisplayKind::Math { parse_error, .. } = math_region(&harness, 1) else {
+        panic!("expected math region");
+    };
+    assert!(parse_error.is_some());
+
+    // Leaving and re-opening edit mode restores the stored invalid source
+    // verbatim rather than an empty placeholder editor.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), None);
+    assert_eq!(
+        harness.state().editor().region_source(1),
+        Some(invalid_source.as_str())
+    );
+    assert_eq!(
+        harness.state().editor().region_last_valid_source(1),
+        Some(valid_source.as_str())
+    );
+    assert!(
+        harness
+            .state()
+            .editor()
+            .region_selection(1)
+            .is_some_and(|s| s.is_empty()),
+        "leaving edit mode must not keep a hidden selection"
+    );
+
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().editing_region(), Some(1));
+    let reopened = harness.state().struct_editor().expect("struct editor");
+    assert_eq!(reopened.to_canonical_source(), invalid_source);
+    assert!(!reopened.has_placeholders());
+    assert_eq!(reopened.cursor().caret, invalid_source.chars().count());
+
+    // Typing the apostrophe again appends to the stored expression instead of
+    // replacing the region with just that character.
+    harness.event(egui::Event::Text("'".into()));
+    harness.run();
+    let appended = format!("{invalid_source}'");
+    assert_eq!(
+        harness.state().editor().active_source(),
+        Some(appended.as_str())
+    );
+    assert!(appended.contains("u :="), "{appended}");
+    assert_eq!(
+        harness.state().editor().region_last_valid_source(1),
+        Some(valid_source.as_str())
+    );
+
+    // Structural undo restores the reopened invalid source, not an empty field.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(
+        harness.state().editor().active_source(),
+        Some(invalid_source.as_str())
+    );
+    let undone = harness.state().struct_editor().expect("struct editor");
+    assert_eq!(undone.to_canonical_source(), invalid_source);
+    assert!(
+        harness
+            .state()
+            .editor()
+            .region_last_valid_source(1)
+            .is_some_and(|source| source == valid_source)
+    );
+}

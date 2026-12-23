@@ -2944,6 +2944,27 @@ impl StructEditor {
         Ok(editor)
     }
 
+    /// Reopen a stored math source even when it is currently parse-invalid.
+    ///
+    /// Valid and placeholder-bearing sources are restored structurally through
+    /// [`Self::from_source`]. Any other stored source is kept verbatim in a
+    /// single leaf token positioned at the end so reopening an invalid region
+    /// never falls back to an empty placeholder editor or discards the
+    /// expression the user typed. Once the text becomes valid again the next
+    /// reopen (or history restore) rebuilds the structural tree.
+    pub fn from_stored_source(src: &str) -> Self {
+        if let Ok(editor) = Self::from_source(src) {
+            return editor;
+        }
+        let mut editor = Self::new_empty();
+        if src.trim().is_empty() {
+            return editor;
+        }
+        editor.stmt = MathEditStmt::Bare(MathEditNode::Token(src.to_string()));
+        editor.cursor = EditCursor::new(NodePath::single(PathStep::StmtBare), src.chars().count());
+        editor
+    }
+
     /// Parse canonical structural source that still contains placeholder slots,
     /// returning `None` for complete or unparseable sources.
     pub fn from_incomplete_source(src: &str) -> Option<Self> {
@@ -10718,6 +10739,32 @@ mod tests {
         ed.apply(MathEditAction::AddSymbolicKeyword("expand"));
         assert_eq!(ed.to_canonical_source(), "(x + 1)^3 → expand");
         assert_eq!(ed.symbolic_keyword_prefix(), Some("expand"));
+    }
+
+    #[test]
+    fn from_stored_source_preserves_invalid_source_and_caret() {
+        let invalid = "u := 1 / 2 + 3'";
+        let mut ed = StructEditor::from_stored_source(invalid);
+        assert_eq!(ed.to_canonical_source(), invalid);
+        assert_eq!(ed.cursor().caret, invalid.chars().count());
+        assert!(!ed.has_placeholders());
+        assert_eq!(
+            ed.apply(MathEditAction::InsertChar('\'')),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(ed.to_canonical_source(), "u := 1 / 2 + 3''");
+        assert_eq!(ed.undo(), MathEditOutcome::Changed);
+        assert_eq!(ed.to_canonical_source(), invalid);
+
+        // Valid sources still reopen structurally (the fraction stays 2-D).
+        let valid = StructEditor::from_stored_source("u := 1/2 + 3");
+        assert!(matches!(
+            valid.stmt(),
+            MathEditStmt::Define {
+                rhs: MathEditNode::Binary { .. },
+                ..
+            }
+        ));
     }
 
     #[test]
