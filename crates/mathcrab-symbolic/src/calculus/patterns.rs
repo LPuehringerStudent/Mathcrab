@@ -175,8 +175,14 @@ impl IntCtx<'_> {
             if sign_hint(&discriminant).is_none() {
                 self.add_condition(Condition::Positive(discriminant.clone()))?;
             }
-            let root = util::even_root(&discriminant, budget, cancel)?;
-            let root = self.formula("$s/(2*$a)", &[("s", &root), ("a", a)])?;
+            let root = if b.is_zero() {
+                let product = self.formula("$a*$c", &[("a", a), ("c", c)])?;
+                let root = util::even_root(&util::tidy(&product, budget, cancel)?, budget, cancel)?;
+                self.formula("$s/$a", &[("s", &root), ("a", a)])?
+            } else {
+                let root = util::even_root(&discriminant, budget, cancel)?;
+                self.formula("$s/(2*$a)", &[("s", &root), ("a", a)])?
+            };
             let root = util::tidy(&root, budget, cancel)?;
             let bindings = [("a", a), ("t", &root), ("x", &x), ("h", &shift)];
             self.formula("atan(($x + $h)/$t)/($a*$t)", &bindings)?

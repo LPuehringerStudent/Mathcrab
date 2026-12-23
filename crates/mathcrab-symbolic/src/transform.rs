@@ -7,6 +7,7 @@ use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
 use crate::util;
 
+mod generalized;
 mod poles;
 
 /// Target family for `rewrite(expr, target)`.
@@ -1413,6 +1414,7 @@ fn laplace_transform(
     expr: &SymbolicExpr,
     t: &Symbol,
     s: &Symbol,
+    signs: &AssumptionSet,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
     depth: usize,
@@ -1431,10 +1433,33 @@ fn laplace_transform(
         let s_expr = SymbolicExpr::Symbol(s.clone());
         return util::div(expr, s_expr, budget, cancel);
     }
+    if generalized::calls(
+        &expr,
+        t,
+        &[BuiltinFunction::Heaviside, BuiltinFunction::Dirac],
+    ) && !matches!(expr, SymbolicExpr::Add(_))
+    {
+        let rules = generalized::Rules {
+            operation: "laplace",
+            signs,
+            budget,
+            cancel,
+            depth,
+        };
+        return rules.laplace(&expr, t, s);
+    }
     if let SymbolicExpr::Add(terms) = &expr {
         let mut transforms = Vec::with_capacity(terms.len());
         for term in terms {
-            transforms.push(laplace_transform(term, t, s, budget, cancel, depth + 1)?);
+            transforms.push(laplace_transform(
+                term,
+                t,
+                s,
+                signs,
+                budget,
+                cancel,
+                depth + 1,
+            )?);
         }
         return util::add(transforms, budget, cancel);
     }
@@ -1572,7 +1597,7 @@ fn laplace_transform(
         if !constant_factors.is_empty() {
             let constant = util::mul(constant_factors, budget, cancel)?;
             let rest = util::mul(variable_factors, budget, cancel)?;
-            let transformed = laplace_transform(&rest, t, s, budget, cancel, depth + 1)?;
+            let transformed = laplace_transform(&rest, t, s, signs, budget, cancel, depth + 1)?;
             return util::mul(vec![constant, transformed], budget, cancel);
         }
         // Exponential shift: exp(a*t + b) * g(t) => exp(b) * G(s - a).
@@ -1589,11 +1614,11 @@ fn laplace_transform(
             if slope.is_zero() {
                 let exp_offset = util::builtin(BuiltinFunction::Exp, vec![offset], budget, cancel)?;
                 let rest = util::mul(remaining, budget, cancel)?;
-                let transformed = laplace_transform(&rest, t, s, budget, cancel, depth + 1)?;
+                let transformed = laplace_transform(&rest, t, s, signs, budget, cancel, depth + 1)?;
                 return util::mul(vec![exp_offset, transformed], budget, cancel);
             }
             let rest = util::mul(remaining, budget, cancel)?;
-            let transformed = laplace_transform(&rest, t, s, budget, cancel, depth + 1)?;
+            let transformed = laplace_transform(&rest, t, s, signs, budget, cancel, depth + 1)?;
             let shifted_target = util::sub(SymbolicExpr::Symbol(s.clone()), slope, budget, cancel)?;
             let shifted = util::substitute_var(&transformed, s, &shifted_target, budget, cancel)?;
             let exp_offset = util::builtin(BuiltinFunction::Exp, vec![offset], budget, cancel)?;
@@ -1614,7 +1639,8 @@ fn laplace_transform(
         {
             let polynomial_factor = variable_factors.remove(polynomial_factor_index);
             let remaining = util::mul(variable_factors, budget, cancel)?;
-            let transformed = laplace_transform(&remaining, t, s, budget, cancel, depth + 1)?;
+            let transformed =
+                laplace_transform(&remaining, t, s, signs, budget, cancel, depth + 1)?;
             let coefficients = util::polynomial_coeffs(&polynomial_factor, t, 8, budget, cancel)?
                 .ok_or(SymbolicError::Unsupported {
                 operation: "laplace",
@@ -1644,7 +1670,7 @@ fn laplace_transform(
     if let Some(sum) = crate::calculus::linearize_trigonometric(&expr, t, budget, cancel)?
         .filter(|sum| *sum != expr)
     {
-        return laplace_transform(&sum, t, s, budget, cancel, depth + 1);
+        return laplace_transform(&sum, t, s, signs, budget, cancel, depth + 1);
     }
     // Powers of hyperbolic functions and products of sums, term by term.
     let exponential = if matches!(&expr, SymbolicExpr::Pow { .. } | SymbolicExpr::Mul(_)) {
@@ -1655,7 +1681,7 @@ fn laplace_transform(
     let expanded = crate::keywords::expand_expression(&exponential, budget, cancel)?;
     let expanded = util::tidy(&expanded, budget, cancel)?;
     if matches!(expanded, SymbolicExpr::Add(_)) && !contains_imaginary(&expanded) {
-        return laplace_transform(&expanded, t, s, budget, cancel, depth + 8);
+        return laplace_transform(&expanded, t, s, signs, budget, cancel, depth + 8);
     }
     Err(SymbolicError::Unsupported {
         operation: "laplace",
@@ -1770,6 +1796,7 @@ fn inverse_laplace_transform(
     expr: &SymbolicExpr,
     s: &Symbol,
     t: &Symbol,
+    signs: &AssumptionSet,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
     depth: usize,
@@ -1791,6 +1818,7 @@ fn inverse_laplace_transform(
                 term,
                 s,
                 t,
+                signs,
                 budget,
                 cancel,
                 depth + 1,
@@ -1808,19 +1836,23 @@ fn inverse_laplace_transform(
                 rest.push(factor.clone());
             }
         }
-        if rest.is_empty() {
-            return Err(SymbolicError::Unsupported {
-                operation: "invlaplace",
-                reason: "constant in s corresponds to a Dirac delta distribution".into(),
-            });
-        }
-        if !constants.is_empty() {
+        if !constants.is_empty() && !rest.is_empty() {
             let coefficient = util::mul(constants, budget, cancel)?;
             let remaining = util::mul(rest, budget, cancel)?;
             let transformed =
-                inverse_laplace_transform(&remaining, s, t, budget, cancel, depth + 1)?;
+                inverse_laplace_transform(&remaining, s, t, signs, budget, cancel, depth + 1)?;
             return util::mul(vec![coefficient, transformed], budget, cancel);
         }
+    }
+    let rules = generalized::Rules {
+        operation: "invlaplace",
+        signs,
+        budget,
+        cancel,
+        depth,
+    };
+    if let Some(result) = rules.inverse_laplace(&expr, s, t)? {
+        return Ok(result);
     }
     if let Some(power) = power_of(&expr, s)
         && power.denominator_i128() == 2
@@ -2086,6 +2118,7 @@ fn fourier_transform(
     expr: &SymbolicExpr,
     t: &Symbol,
     w: &Symbol,
+    signs: &AssumptionSet,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
     depth: usize,
@@ -2100,12 +2133,27 @@ fn fourier_transform(
     if expr.is_zero() {
         return Ok(util::zero());
     }
+    let rules = generalized::Rules {
+        operation: "fourier",
+        signs,
+        budget,
+        cancel,
+        depth,
+    };
     if let SymbolicExpr::Add(terms) = &expr {
         let mut parts = Vec::with_capacity(terms.len());
         for term in terms {
-            parts.push(fourier_transform(term, t, w, budget, cancel, depth + 1)?);
+            parts.push(fourier_transform(
+                term,
+                t,
+                w,
+                signs,
+                budget,
+                cancel,
+                depth + 1,
+            )?);
         }
-        return util::add(parts, budget, cancel);
+        return rules.collect_deltas(&util::add(parts, budget, cancel)?, w);
     }
     if let SymbolicExpr::Mul(factors) = &expr {
         let mut constants = Vec::new();
@@ -2117,22 +2165,17 @@ fn fourier_transform(
                 rest.push(factor.clone());
             }
         }
-        if rest.is_empty() {
-            return Err(SymbolicError::Unsupported {
-                operation: "fourier",
-                reason: "Fourier transform of a nonzero constant is a Dirac delta".into(),
-            });
-        }
-        if !constants.is_empty() {
+        if !constants.is_empty() && !rest.is_empty() {
             let coefficient = util::mul(constants, budget, cancel)?;
             let remainder = util::mul(rest, budget, cancel)?;
-            let transformed = fourier_transform(&remainder, t, w, budget, cancel, depth + 1)?;
+            let transformed =
+                fourier_transform(&remainder, t, w, signs, budget, cancel, depth + 1)?;
             return util::mul(vec![coefficient, transformed], budget, cancel);
         }
     }
     // Gaussian factor: exp(-a*t^2).
     if let Some(a) = extract_gaussian(&expr, t, budget, cancel)? {
-        if !positive_parameter(&a, budget, cancel)? {
+        if rules.sign(&a)? <= 0 {
             return Err(SymbolicError::Unsupported {
                 operation: "fourier",
                 reason: "Gaussian Fourier transform requires a positive decay parameter".into(),
@@ -2156,7 +2199,7 @@ fn fourier_transform(
         && let Some((a, sign)) = abs_exponential_parameter(&args[0], t, budget, cancel)?
         && sign == -1
     {
-        if !positive_parameter(&a, budget, cancel)? {
+        if rules.sign(&a)? <= 0 {
             return Err(SymbolicError::Unsupported {
                 operation: "fourier",
                 reason: "exponential Fourier transform requires a positive decay parameter".into(),
@@ -2172,30 +2215,8 @@ fn fourier_transform(
     if let Some(result) = lorentzian_fourier(&expr, t, w, budget, cancel)? {
         return Ok(result);
     }
-    // t^n f(t) -> i^n d^n/dw^n F(w)
-    if let SymbolicExpr::Mul(factors) = &expr
-        && let Some((index, power)) = factors.iter().enumerate().find_map(|(index, factor)| {
-            let power = power_of(factor, t)?.as_integer()?;
-            Some((
-                index,
-                u32::try_from(power).ok().filter(|power| *power <= 8)?,
-            ))
-        })
-    {
-        let mut rest = factors.clone();
-        rest.remove(index);
-        let rest = util::mul(rest, budget, cancel)?;
-        let transformed = fourier_transform(&rest, t, w, budget, cancel, depth + 1)?;
-        let derivative =
-            crate::calculus::differentiate_expression(&transformed, w, power, budget, cancel)?.expr;
-        let turn = util::pow(
-            SymbolicExpr::Constant(Constant::ImaginaryUnit),
-            util::integer(i128::from(power), budget)?,
-            budget,
-            cancel,
-        )?;
-        let result = util::mul(vec![turn, derivative], budget, cancel)?;
-        return util::tidy(&result, budget, cancel);
+    if let Some(result) = rules.fourier(&expr, t, w)? {
+        return Ok(result);
     }
     Err(SymbolicError::Unsupported {
         operation: "fourier",
@@ -2390,6 +2411,7 @@ fn inverse_fourier_transform(
     expr: &SymbolicExpr,
     w: &Symbol,
     t: &Symbol,
+    signs: &AssumptionSet,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
     depth: usize,
@@ -2411,6 +2433,7 @@ fn inverse_fourier_transform(
                 term,
                 w,
                 t,
+                signs,
                 budget,
                 cancel,
                 depth + 1,
@@ -2428,11 +2451,11 @@ fn inverse_fourier_transform(
                 rest.push(factor.clone());
             }
         }
-        if !constants.is_empty() {
+        if !constants.is_empty() && !rest.is_empty() {
             let coefficient = util::mul(constants, budget, cancel)?;
             let remaining = util::mul(rest, budget, cancel)?;
             let transformed =
-                inverse_fourier_transform(&remaining, w, t, budget, cancel, depth + 1)?;
+                inverse_fourier_transform(&remaining, w, t, signs, budget, cancel, depth + 1)?;
             let product = util::mul(vec![coefficient, transformed], budget, cancel)?;
             let simplified = crate::rewrite::simplify_expression(
                 &product,
@@ -2535,10 +2558,14 @@ fn inverse_fourier_transform(
             return util::mul(vec![scale, exp], budget, cancel);
         }
     }
-    Err(SymbolicError::Unsupported {
+    generalized::Rules {
         operation: "invfourier",
-        reason: "expression is outside the supported inverse Fourier table".into(),
-    })
+        signs,
+        budget,
+        cancel,
+        depth,
+    }
+    .inverse_fourier(&expr, w, t)
 }
 
 // Z transforms -----------------------------------------------------------------
@@ -2547,6 +2574,7 @@ fn z_transform(
     expr: &SymbolicExpr,
     n: &Symbol,
     z: &Symbol,
+    signs: &AssumptionSet,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
     depth: usize,
@@ -2570,7 +2598,7 @@ fn z_transform(
     if let SymbolicExpr::Add(terms) = &expr {
         let mut parts = Vec::with_capacity(terms.len());
         for term in terms {
-            parts.push(z_transform(term, n, z, budget, cancel, depth + 1)?);
+            parts.push(z_transform(term, n, z, signs, budget, cancel, depth + 1)?);
         }
         return util::add(parts, budget, cancel);
     }
@@ -2580,6 +2608,20 @@ fn z_transform(
         let one_minus_z = util::sub(z_expr.clone(), util::one(), budget, cancel)?;
         let denominator = util::pow(one_minus_z, util::integer(2, budget)?, budget, cancel)?;
         return util::div(z_expr, denominator, budget, cancel);
+    }
+    if generalized::calls(
+        &expr,
+        n,
+        &[BuiltinFunction::Heaviside, BuiltinFunction::Kronecker],
+    ) {
+        let rules = generalized::Rules {
+            operation: "ztrans",
+            signs,
+            budget,
+            cancel,
+            depth,
+        };
+        return rules.z(&expr, n, z);
     }
     // Pure polynomial sequence n^k or sum thereof.
     if let Some(coefficients) =
@@ -2626,13 +2668,28 @@ fn z_transform(
             && !slope.is_zero()
         {
             if !offset.is_zero() {
-                return Err(SymbolicError::Unsupported {
-                    operation: "ztrans",
-                    reason: "ztransform table requires unshifted angle".into(),
-                });
+                // sin(a*n + b) and its relatives by their addition theorems.
+                let source = match builtin {
+                    BuiltinFunction::Sin => "sin($a*$n)*cos($b) + cos($a*$n)*sin($b)",
+                    BuiltinFunction::Cos => "cos($a*$n)*cos($b) - sin($a*$n)*sin($b)",
+                    BuiltinFunction::Sinh => "sinh($a*$n)*cosh($b) + cosh($a*$n)*sinh($b)",
+                    _ => "cosh($a*$n)*cosh($b) + sinh($a*$n)*sinh($b)",
+                };
+                let index = SymbolicExpr::Symbol(n.clone());
+                let sum = util::formula(
+                    source,
+                    &[("a", &slope), ("n", &index), ("b", &offset)],
+                    budget,
+                    cancel,
+                )?;
+                return z_transform(&sum, n, z, signs, budget, cancel, depth + 1);
             }
             return z_trig_transform(*builtin, &slope, z, budget, cancel);
         }
+    }
+    // p^(m*n + b) = p^b*(p^m)^n
+    if let Some(split) = split_shifted_powers(&expr, n, budget, cancel)? {
+        return z_transform(&split, n, z, signs, budget, cancel, depth + 1);
     }
     if let SymbolicExpr::Mul(factors) = &expr {
         let mut constants = Vec::new();
@@ -2647,7 +2704,7 @@ fn z_transform(
         if !constants.is_empty() {
             let coefficient = util::mul(constants, budget, cancel)?;
             let remainder = util::mul(rest, budget, cancel)?;
-            let transformed = z_transform(&remainder, n, z, budget, cancel, depth + 1)?;
+            let transformed = z_transform(&remainder, n, z, signs, budget, cancel, depth + 1)?;
             return util::mul(vec![coefficient, transformed], budget, cancel);
         }
         if rest.is_empty() {
@@ -2669,7 +2726,7 @@ fn z_transform(
             let mut remaining_factors = rest.clone();
             remaining_factors.remove(index);
             let remaining = util::mul(remaining_factors, budget, cancel)?;
-            let transformed = z_transform(&remaining, n, z, budget, cancel, depth + 1)?;
+            let transformed = z_transform(&remaining, n, z, signs, budget, cancel, depth + 1)?;
             let shifted = util::div(z_expr.clone(), base, budget, cancel)?;
             return util::substitute_var(&transformed, z, &shifted, budget, cancel);
         }
@@ -2683,7 +2740,7 @@ fn z_transform(
         }) {
             let polynomial = rest.remove(poly_index);
             let remaining = util::mul(rest, budget, cancel)?;
-            let transformed = z_transform(&remaining, n, z, budget, cancel, depth + 1)?;
+            let transformed = z_transform(&remaining, n, z, signs, budget, cancel, depth + 1)?;
             let coefficients = util::polynomial_coeffs(&polynomial, n, 8, budget, cancel)?.ok_or(
                 SymbolicError::Unsupported {
                     operation: "ztrans",
@@ -2728,6 +2785,46 @@ fn z_transform(
         operation: "ztrans",
         reason: "expression is outside the supported Z transform table and properties".into(),
     })
+}
+
+/// Rewrite `p^(m*n + b)` as `p^b*(p^m)^n`, or `None` without such a factor.
+fn split_shifted_powers(
+    expr: &SymbolicExpr,
+    n: &Symbol,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<Option<SymbolicExpr>, SymbolicError> {
+    let index = SymbolicExpr::Symbol(n.clone());
+    let factors = match expr {
+        SymbolicExpr::Mul(factors) => factors.clone(),
+        single => vec![single.clone()],
+    };
+    let mut constant = Vec::new();
+    let mut result = Vec::with_capacity(factors.len());
+    for factor in factors {
+        if let SymbolicExpr::Pow { base, exponent } = &factor
+            && util::is_free_of(base, n)
+            && exponent.as_ref() != &index
+            && let Some((slope, offset)) = util::split_linear(exponent, n, budget, cancel)?
+            && !slope.is_zero()
+        {
+            constant.push(util::pow((**base).clone(), offset, budget, cancel)?);
+            let base = util::pow((**base).clone(), slope, budget, cancel)?;
+            // Built directly: normalizing could merge the exponents again.
+            result.push(SymbolicExpr::Pow {
+                base: Box::new(util::tidy(&base, budget, cancel)?),
+                exponent: Box::new(index.clone()),
+            });
+        } else {
+            result.push(factor);
+        }
+    }
+    if constant.is_empty() {
+        return Ok(None);
+    }
+    constant.extend(result);
+    let split = util::mul(constant, budget, cancel)?;
+    Ok((split != *expr).then_some(split))
 }
 
 fn z_power_transform(
@@ -2986,12 +3083,22 @@ fn inverse_z_transform(
                 rest.push(factor.clone());
             }
         }
-        if !constants.is_empty() {
+        if !constants.is_empty() && !rest.is_empty() {
             let coefficient = util::mul(constants, budget, cancel)?;
             let remainder = util::mul(rest, budget, cancel)?;
             let transformed = inverse_z_transform(&remainder, z, n, budget, cancel, depth + 1)?;
             return util::mul(vec![coefficient, transformed], budget, cancel);
         }
+    }
+    if util::is_free_of(&expr, z) {
+        // A constant is an impulse at the start.
+        let index = SymbolicExpr::Symbol(n.clone());
+        return util::formula(
+            "$c*δ($n, 0)",
+            &[("c", &expr), ("n", &index)],
+            budget,
+            cancel,
+        );
     }
     let Some((numerator, denominator)) =
         crate::solve::split_rational_expression(&expr, z, budget, cancel)?
@@ -3128,9 +3235,8 @@ fn inverse_z_transform(
 pub(crate) fn transform_expression(
     expr: &SymbolicExpr,
     kind: TransformKind,
-    source: &Symbol,
-    target: &Symbol,
-    budget: &SymbolicBudget,
+    (source, target): (&Symbol, &Symbol),
+    (signs, budget): (&AssumptionSet, &SymbolicBudget),
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
     if source == target {
@@ -3138,16 +3244,30 @@ pub(crate) fn transform_expression(
             message: "transform source and target variables must differ".into(),
         });
     }
+    let polish = |operation, result: Result<SymbolicExpr, SymbolicError>| {
+        let rules = generalized::Rules {
+            operation,
+            signs,
+            budget,
+            cancel,
+            depth: 0,
+        };
+        rules.polish(result?, target)
+    };
     match kind {
-        TransformKind::Laplace => laplace_transform(expr, source, target, budget, cancel, 0),
+        TransformKind::Laplace => laplace_transform(expr, source, target, signs, budget, cancel, 0),
         TransformKind::InverseLaplace => {
-            inverse_laplace_transform(expr, source, target, budget, cancel, 0)
+            inverse_laplace_transform(expr, source, target, signs, budget, cancel, 0)
         }
-        TransformKind::Fourier => fourier_transform(expr, source, target, budget, cancel, 0),
-        TransformKind::InverseFourier => {
-            inverse_fourier_transform(expr, source, target, budget, cancel, 0)
-        }
-        TransformKind::Z => z_transform(expr, source, target, budget, cancel, 0),
+        TransformKind::Fourier => polish(
+            "fourier",
+            fourier_transform(expr, source, target, signs, budget, cancel, 0),
+        ),
+        TransformKind::InverseFourier => polish(
+            "invfourier",
+            inverse_fourier_transform(expr, source, target, signs, budget, cancel, 0),
+        ),
+        TransformKind::Z => z_transform(expr, source, target, signs, budget, cancel, 0),
         TransformKind::InverseZ => inverse_z_transform(expr, source, target, budget, cancel, 0),
     }
 }

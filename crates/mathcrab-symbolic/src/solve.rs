@@ -199,6 +199,21 @@ pub(crate) fn solve_equation(
     })
 }
 
+/// Every root of a polynomial with rational coefficients, given in ascending
+/// order, as `(value, multiplicity)`.
+pub(crate) fn polynomial_roots(
+    dense: &[ExactRational],
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<Vec<(SymbolicExpr, u32)>, SymbolicError> {
+    let coefficients = (0..)
+        .zip(dense)
+        .filter(|(_, value)| !value.is_zero())
+        .map(|(power, value)| (power, SymbolicExpr::Exact(*value)))
+        .collect();
+    SolveCtx::new(budget, cancel, SolveModifier::Default).solve_factored_exact(&coefficients)
+}
+
 /// Integer parameter of a periodic solution family.
 fn family_parameter() -> Symbol {
     Symbol::new("_n")
@@ -291,14 +306,21 @@ fn finalize_roots(
             false,
             modifier == SolveModifier::Fully,
             cancel,
-        )?;
-        for condition in simplified.conditions {
+        );
+        let (value, side_conditions) = match simplified {
+            Ok(simplified) => (simplified.expr, simplified.conditions),
+            // Radicals of general coefficients can be too large to rearrange.
+            Err(SymbolicError::Overflow { .. } | SymbolicError::LimitExceeded { .. }) => {
+                (value, Vec::new())
+            }
+            Err(error) => return Err(error),
+        };
+        for condition in side_conditions {
             let normalized = util::normalize_condition(&condition, budget, cancel)?;
             if !condition_is_trivial(&normalized) && !extra_conditions.contains(&normalized) {
                 extra_conditions.push(normalized);
             }
         }
-        let value = simplified.expr;
         if let Some(existing) = merged.iter_mut().find(|(other, _)| *other == value) {
             existing.1 = existing.1.saturating_add(multiplicity);
         } else {
@@ -452,11 +474,20 @@ impl<'a> SolveCtx<'a> {
             0 => Ok(Vec::new()),
             1 => self.solve_linear_coeffs(&coefficients),
             2 => self.solve_quadratic_coeffs(&coefficients),
-            3 => self.solve_cubic_coeffs(&coefficients, variable),
+            3 => self.solve_cubic_coeffs(&coefficients),
             4 => {
-                if coefficients
-                    .keys()
-                    .all(|degree| matches!(degree, 0 | 2 | 4))
+                // Complex squares have better roots through real quadratics.
+                let discriminant = match [4, 2, 0].map(|power| match coefficients.get(&power) {
+                    None => Some(0.0),
+                    Some(value) => sampling::constant_real(value),
+                }) {
+                    [Some(a), Some(b), Some(c)] => b * b - 4.0 * a * c,
+                    _ => 0.0,
+                };
+                if discriminant >= 0.0
+                    && coefficients
+                        .keys()
+                        .all(|degree| matches!(degree, 0 | 2 | 4))
                 {
                     self.solve_biquadratic_coeffs(&coefficients)
                 } else {
@@ -568,7 +599,6 @@ impl<'a> SolveCtx<'a> {
     fn solve_cubic_coeffs(
         &mut self,
         coefficients: &BTreeMap<u32, SymbolicExpr>,
-        _variable: &Symbol,
     ) -> Result<Vec<(SymbolicExpr, u32)>, SymbolicError> {
         if coefficients.keys().all(|degree| matches!(degree, 0 | 3))
             && coefficients
@@ -603,10 +633,7 @@ impl<'a> SolveCtx<'a> {
             if let SymbolicExpr::Exact(value) = coefficient {
                 exact.push(value);
             } else {
-                return Err(SymbolicError::Unsupported {
-                    operation: "solve",
-                    reason: "cubic solving currently requires exact rational coefficients".into(),
-                });
+                return self.symbolic_cubic(coefficients);
             }
         }
         let (_, factors) = crate::poly::factor_univariate_dense(&exact, self.budget, self.cancel)?;
@@ -888,13 +915,10 @@ impl<'a> SolveCtx<'a> {
         for (power, coefficient) in coefficients {
             if let SymbolicExpr::Exact(value) = coefficient {
                 exact[*power as usize] = *value;
+            } else if degree == 4 {
+                return self.symbolic_quartic(coefficients);
             } else {
-                return Err(SymbolicError::Unsupported {
-                    operation: "solve",
-                    reason: format!(
-                        "polynomial equations of degree {degree} require exact rational coefficients"
-                    ),
-                });
+                return self.symbolic_binomial_power(coefficients, degree);
             }
         }
         let (_, factors) = crate::poly::factor_univariate_dense(&exact, self.budget, self.cancel)?;
@@ -935,16 +959,249 @@ impl<'a> SolveCtx<'a> {
                     }
                 }
                 _ => {
-                    return Err(SymbolicError::Unsupported {
-                        operation: "solve",
-                        reason: format!(
-                            "irreducible polynomial factor of degree {factor_degree} is not supported"
-                        ),
-                    });
+                    let factor_roots = self.irreducible_roots(&factor)?;
+                    roots.extend(factor_roots.into_iter().map(|root| (root, multiplicity)));
                 }
             }
         }
         Ok(roots)
+    }
+
+    fn formula(
+        &self,
+        source: &str,
+        bindings: &[(&str, &SymbolicExpr)],
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let value = util::formula(source, bindings, self.budget, self.cancel)?;
+        util::tidy_or_keep(value, self.budget, self.cancel)
+    }
+
+    /// Roots of an irreducible polynomial of degree four or more: by radicals
+    /// where its shape allows, and as decimals otherwise. Most polynomials of
+    /// degree five and up have no solution by radicals.
+    fn irreducible_roots(
+        &mut self,
+        factor: &[ExactRational],
+    ) -> Result<Vec<SymbolicExpr>, SymbolicError> {
+        let degree = factor.len() - 1;
+        if degree == 4 {
+            let lower = [0, 1, 2, 3].map(|power| SymbolicExpr::Exact(factor[power]));
+            return self.quartic_roots(&lower);
+        }
+        // p(x^k) = 0 follows from p(y) = 0.
+        let step = (1..=degree)
+            .filter(|power| !factor[*power].is_zero())
+            .fold(0, |a, b| {
+                let (mut a, mut b) = (a, b);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                a
+            });
+        if step > 1 && degree / step <= 4 {
+            let inner: BTreeMap<u32, SymbolicExpr> = factor
+                .iter()
+                .step_by(step)
+                .zip(0..)
+                .filter(|(value, _)| !value.is_zero())
+                .map(|(value, power)| (power, SymbolicExpr::Exact(*value)))
+                .collect();
+            let mut roots = Vec::with_capacity(degree);
+            for (value, _) in self.solve_factored_exact(&inner)? {
+                roots.extend(self.nth_roots(&value, step as u32)?);
+            }
+            return Ok(roots);
+        }
+        let numeric = crate::roots::numeric_roots(factor).ok_or(SymbolicError::Unsupported {
+            operation: "solve",
+            reason: "the numeric root search did not converge".into(),
+        })?;
+        numeric.into_iter().map(|root| self.decimal(root)).collect()
+    }
+
+    fn decimal(&self, value: sampling::Complex) -> Result<SymbolicExpr, SymbolicError> {
+        let real = crate::roots::approximate(value.re)?;
+        if value.im == 0.0 {
+            return Ok(real);
+        }
+        let imaginary = util::mul(
+            vec![
+                crate::roots::approximate(value.im)?,
+                SymbolicExpr::Constant(Constant::ImaginaryUnit),
+            ],
+            self.budget,
+            self.cancel,
+        )?;
+        util::add(vec![real, imaginary], self.budget, self.cancel)
+    }
+
+    /// Every solution of `x^n = value`.
+    fn nth_roots(&self, value: &SymbolicExpr, n: u32) -> Result<Vec<SymbolicExpr>, SymbolicError> {
+        let count = util::integer(i128::from(n), self.budget)?;
+        // A negative number has the real root of its magnitude, half a turn on.
+        let negative = sampling::constant_real(value).is_some_and(|value| value < 0.0);
+        let radicand = if negative {
+            util::neg(value.clone(), self.budget, self.cancel)?
+        } else {
+            value.clone()
+        };
+        let modulus = self.formula("$v^(1/$n)", &[("v", &radicand), ("n", &count)])?;
+        (0..n)
+            .map(|k| {
+                let turns = util::rational(
+                    i128::from(2 * k + u32::from(negative)),
+                    i128::from(n),
+                    self.budget,
+                )?;
+                self.formula(
+                    "$m*(cos($t*pi) + i*sin($t*pi))",
+                    &[("m", &modulus), ("t", &turns)],
+                )
+            })
+            .collect()
+    }
+
+    /// Ferrari's method for a monic quartic given by its lower coefficients.
+    fn quartic_roots(
+        &mut self,
+        lower: &[SymbolicExpr; 4],
+    ) -> Result<Vec<SymbolicExpr>, SymbolicError> {
+        let (budget, cancel) = (self.budget, self.cancel);
+        let split = crate::roots::split_quartic(
+            lower,
+            |cubic| {
+                let coefficients = (0..).zip(cubic).filter(|(_, value)| !value.is_zero());
+                let roots = self.solve_cubic_coeffs(&coefficients.collect())?;
+                Ok(roots.into_iter().map(|(root, _)| root).collect())
+            },
+            budget,
+            cancel,
+        )?;
+        let mut roots = Vec::with_capacity(4);
+        for (discriminant, center) in [(&split.first, "-$u/2"), (&split.second, "$u/2")] {
+            // sqrt(-x) = i*sqrt(x) keeps real and imaginary parts apart.
+            let negative = sampling::constant_real(discriminant).is_some_and(|value| value < 0.0);
+            let root = if negative {
+                let positive = util::neg(discriminant.clone(), budget, cancel)?;
+                self.formula("i*sqrt($d)", &[("d", &positive)])?
+            } else {
+                self.formula("sqrt($d)", &[("d", discriminant)])?
+            };
+            for sign in ["-", "+"] {
+                roots.push(self.formula(
+                    &format!("{center} {sign} $r/2 - $s"),
+                    &[("u", &split.u), ("r", &root), ("s", &split.shift)],
+                )?);
+            }
+        }
+        Ok(roots)
+    }
+
+    /// Lower coefficients of the monic form of a polynomial.
+    fn monic<const N: usize>(
+        &mut self,
+        coefficients: &BTreeMap<u32, SymbolicExpr>,
+    ) -> Result<[SymbolicExpr; N], SymbolicError> {
+        let leading = coefficients
+            .get(&(N as u32))
+            .cloned()
+            .unwrap_or_else(util::one);
+        if !leading.is_known_nonzero() {
+            self.add_condition(Condition::NonZero(leading.clone()))?;
+        }
+        let mut lower: [SymbolicExpr; N] = std::array::from_fn(|_| util::zero());
+        for (power, slot) in (0..).zip(&mut lower) {
+            if let Some(value) = coefficients.get(&power) {
+                *slot = self.formula("$c/$a", &[("c", value), ("a", &leading)])?;
+            }
+        }
+        Ok(lower)
+    }
+
+    fn symbolic_quartic(
+        &mut self,
+        coefficients: &BTreeMap<u32, SymbolicExpr>,
+    ) -> Result<Vec<(SymbolicExpr, u32)>, SymbolicError> {
+        let lower = self.monic::<4>(coefficients)?;
+        let roots = self.quartic_roots(&lower)?;
+        Ok(roots.into_iter().map(|root| (root, 1)).collect())
+    }
+
+    /// Cardano's formula with one cube root `c`: the roots are
+    /// `c - p/(3*c)` for each of its three values.
+    fn symbolic_cubic(
+        &mut self,
+        coefficients: &BTreeMap<u32, SymbolicExpr>,
+    ) -> Result<Vec<(SymbolicExpr, u32)>, SymbolicError> {
+        let [d, c, b] = self.monic::<3>(coefficients)?;
+        let given = [("b", &b), ("c", &c), ("d", &d)];
+        let p = self.formula("$c - $b^2/3", &given)?;
+        let q = self.formula("2*$b^3/27 - $b*$c/3 + $d", &given)?;
+        let shift = self.formula("$b/3", &given)?;
+        if q.is_zero() {
+            // y^3 + p*y = 0
+            let root = self.formula("-$p", &[("p", &p)])?;
+            let root = self.symmetric_sqrt(&root)?;
+            return ["-$s", "$r - $s", "-$r - $s"]
+                .into_iter()
+                .map(|source| Ok((self.formula(source, &[("r", &root), ("s", &shift)])?, 1)))
+                .collect();
+        }
+        let radicand = if p.is_zero() {
+            self.formula("-$q", &[("q", &q)])?
+        } else {
+            self.formula("sqrt($q^2/4 + $p^3/27) - $q/2", &[("p", &p), ("q", &q)])?
+        };
+        let cube_root = self.formula("cbrt($r)", &[("r", &radicand)])?;
+        if !p.is_zero() {
+            self.add_condition(Condition::NonZero(p.clone()))?;
+        }
+        let mut roots = Vec::with_capacity(3);
+        for turn in [
+            util::one(),
+            omega_expr(false, self.budget, self.cancel)?,
+            omega_expr(true, self.budget, self.cancel)?,
+        ] {
+            let inverse = self.formula("1/$w", &[("w", &turn)])?;
+            let root = self.formula(
+                "$w*$c - $v*$p/(3*$c) - $s",
+                &[
+                    ("w", &turn),
+                    ("v", &inverse),
+                    ("c", &cube_root),
+                    ("p", &p),
+                    ("s", &shift),
+                ],
+            )?;
+            roots.push((root, 1));
+        }
+        Ok(roots)
+    }
+
+    /// `a*x^n + b = 0` with symbolic coefficients.
+    fn symbolic_binomial_power(
+        &mut self,
+        coefficients: &BTreeMap<u32, SymbolicExpr>,
+        degree: u32,
+    ) -> Result<Vec<(SymbolicExpr, u32)>, SymbolicError> {
+        let (Some(constant), Some(leading), 2) = (
+            coefficients.get(&0),
+            coefficients.get(&degree),
+            coefficients.len(),
+        ) else {
+            return Err(SymbolicError::Unsupported {
+                operation: "solve",
+                reason: format!(
+                    "polynomial equations of degree {degree} require exact rational coefficients"
+                ),
+            });
+        };
+        if !leading.is_known_nonzero() {
+            self.add_condition(Condition::NonZero(leading.clone()))?;
+        }
+        let value = self.formula("-$b/$a", &[("a", leading), ("b", constant)])?;
+        let roots = self.nth_roots(&value, degree)?;
+        Ok(roots.into_iter().map(|root| (root, 1)).collect())
     }
 
     fn solve_radical(

@@ -564,7 +564,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(TokenKind::RParen, "')'")?;
         if let Some(builtin) = BuiltinFunction::from_name(&name) {
-            if args.len() != builtin.arity() {
+            if !builtin.accepts(args.len()) {
                 return Err(SymbolicError::parse(
                     name_token.pos + 1,
                     format!(

@@ -573,10 +573,10 @@ fn symbolic_algebra_showcase_uses_supported_keywords_and_matrix_eigenanalysis() 
         .count();
     assert!(operators >= 6, "calculus operators with →: {operators}");
 
-    // The calculus and solving page is laid out without overlapping results.
+    // The calculus and solving pages are laid out without overlapping results.
     let mut displays = worksheet_displays(&worksheet, Margins::uniform(DEFAULT_MARGIN_PT)).regions;
-    displays.retain(|display| display.page == 1);
-    assert!(displays.len() > 20);
+    displays.retain(|display| display.page >= 1);
+    assert!(displays.len() > 40);
     let mut collisions = Vec::new();
     for (index, first) in displays.iter().enumerate() {
         assert!(
@@ -585,7 +585,8 @@ fn symbolic_algebra_showcase_uses_supported_keywords_and_matrix_eigenanalysis() 
             first.accessible_label()
         );
         for second in &displays[index + 1..] {
-            let apart = first.pos.x + first.bounds.width <= second.pos.x
+            let apart = first.page != second.page
+                || first.pos.x + first.bounds.width <= second.pos.x
                 || second.pos.x + second.bounds.width <= first.pos.x
                 || first.pos.y + first.bounds.height <= second.pos.y
                 || second.pos.y + second.bounds.height <= first.pos.y;

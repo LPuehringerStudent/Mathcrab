@@ -108,6 +108,22 @@ system font discovery, and major evaluation and UI performance improvements.
   `series, x = 1, 4`).
 - HTML and RTF export show symbolic results, and `mathcrab run` uses earlier
   worksheet definitions in symbolic statements, like the desktop app.
+- `solve` finds the roots of polynomials of any degree. Quartics are exact, also
+  with symbolic coefficients. From degree five on, roots that need more than
+  simple radicals are decimals.
+- `factor` and `parfrac` split polynomials completely over the rationals, such
+  as `x^4 + 4` into two quadratics.
+- Integrals of all rational functions with numeric coefficients, such as
+  `1/(x^4 + 1)`, and of rational functions of sine and cosine, such as
+  `1/(2 + cos(x))`, also across the poles of the half-angle tangent.
+- `assume` applies to the integrals and limits inside the expression, so
+  `∫ exp(-a*x)` from 0 to ∞ with `assume, a > 0` gives `1/a`. When a result
+  depends on an unknown sign, the error names it.
+- The unit step `Φ(x)`, the Dirac impulse `Δ(x)` with derivatives `Δ(n, x)`, and
+  the Kronecker delta `δ(m, n)` in symbolic derivatives, integrals and limits,
+  and in the Laplace, Fourier and Z transforms and their inverses. `Δ` exists
+  only in symbolic evaluation, and a worksheet's own `Φ`, `Δ` or `δ` comes first.
+- A third page in `symbolic_algebra.mcrab` shows these.
 - The Text Formatting font list shows the fonts installed on this computer
   (Linux, Windows and macOS), with a search field, instead of a fixed list of
   Windows names.
