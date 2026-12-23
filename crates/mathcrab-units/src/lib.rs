@@ -1245,12 +1245,19 @@ pub fn is_affine_symbol(symbol: &str) -> bool {
         && matches!(symbol, "degC" | "°C" | "℃" | "degF" | "°F" | "℉")
 }
 
+/// Invisible character behind a name that is a unit even where a variable of
+/// the same name exists.
+pub const UNIT_MARK: char = '\u{FE09}';
+
 /// Return metadata for a unit symbol or a metric-prefixed unit symbol.
 ///
 /// Exact symbols take precedence over prefix splits (`m` is metre, `min` is
 /// minute, `Pa` is pascal, `T` is tesla, `cd` is candela). Prefixes are tried
 /// longest-first and apply only to prefixable units.
+///
+/// The symbol may end with [`UNIT_MARK`].
 pub fn lookup_unit_info(symbol: &str) -> Option<UnitInfo> {
+    let symbol = symbol.strip_suffix(UNIT_MARK).unwrap_or(symbol);
     let (unit, prefix) = resolve(symbol)?;
     let (name, factor, scale) = match prefix {
         None => (

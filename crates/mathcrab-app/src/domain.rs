@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use mathcrab_core::{
-    EvalError, Expr, FormatOptions, NumericEval, Statement, SymbolicKeyword, Value,
+    EvalError, Expr, FormatOptions, NameLabel, NumericEval, Statement, SymbolicKeyword, Value,
 };
 use mathcrab_document::{
     McdxError, McdxWarning, McrabError, Page, PageViewMode, PlotRegion, Position, Region,
@@ -979,7 +979,7 @@ impl<'a> ReadingOrder<'a> {
         for (position, region) in order.into_iter().enumerate() {
             positions.entry(region.id).or_insert(position);
             let mut define = |name: &'a str| {
-                definitions.entry(name).or_insert(position);
+                definitions.entry(NameLabel::base(name)).or_insert(position);
             };
             match &region.kind {
                 RegionKind::Control(control) => define(&control.variable),
@@ -1027,6 +1027,10 @@ impl<'a> ReadingOrder<'a> {
         if let Some(statement) = statement {
             collect_statement_local_names(statement, &mut local);
         }
+        let local = local
+            .into_iter()
+            .map(|name| NameLabel::base(&name).to_string())
+            .collect();
         DefinedNames {
             definitions: &self.definitions,
             // A region outside the reading order sees every definition.

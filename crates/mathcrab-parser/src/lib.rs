@@ -62,8 +62,8 @@ use std::vec::IntoIter;
 use mathcrab_core::program::{ConditionalBranch, ProgramStep};
 use mathcrab_core::{
     BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
-    NumericEval, Statement, SymbolicKeyword, SymbolicSpec, is_affine_unit, is_reserved_name,
-    is_valid_identifier,
+    NameLabel, NumericEval, Statement, SymbolicKeyword, SymbolicSpec, is_affine_unit,
+    is_reserved_name, is_valid_identifier,
 };
 
 use lexer::{Tok, lex, string_text};
@@ -1387,9 +1387,10 @@ impl<'a> Parser<'a> {
         let n = *n;
         self.i += 1;
         if let Some(Tok::Ident(unit)) = self.peek()
+            && let (unit, None | Some(NameLabel::Unit)) = NameLabel::split(unit)
             && is_affine_unit(unit)
         {
-            let unit = (*unit).to_string();
+            let unit = unit.to_string();
             self.i += 1;
             return Ok(Expr::AffineQuantity { value: n, unit });
         }
@@ -1400,10 +1401,20 @@ impl<'a> Parser<'a> {
         if !self.eat_op('(') {
             return Ok(Expr::Ident(name.to_string()));
         }
-        if let Some(expr) = self.parse_special_call(name)? {
+        let builtin = match NameLabel::split(name) {
+            (base, Some(NameLabel::Function | NameLabel::Keyword)) => base,
+            _ => name,
+        };
+        if let Some(expr) = self.parse_special_call(builtin)? {
             return Ok(expr);
         }
         let args = self.parse_call_args()?;
+        // A word of the language, such as `if`, is never a definition.
+        let name = if NameLabel::of(name) == Some(NameLabel::Keyword) {
+            builtin
+        } else {
+            name
+        };
         Ok(Expr::Call {
             name: name.to_string(),
             args,

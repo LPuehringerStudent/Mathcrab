@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mathcrab_core::{
-    BinOp, CompareOp, Expr, LimitDirection as CoreDirection, Statement, SymbolicKeyword,
+    BinOp, CompareOp, Expr, LimitDirection as CoreDirection, NameLabel, Statement, SymbolicKeyword,
     is_valid_identifier, prime_derivative_bases,
 };
 use mathcrab_symbolic::{
@@ -106,13 +106,13 @@ impl SymbolicSeeds {
         };
         let mut seeds = self.clone();
         for hidden in params.iter().chain([name]) {
-            seeds.remove(hidden);
+            seeds.remove(NameLabel::base(hidden));
         }
         Cow::Owned(seeds)
     }
 
     fn remove(&mut self, name: &str) {
-        self.scalars.remove(&Symbol::new(name));
+        self.scalars.remove(&symbol(name));
         self.functions.remove(name);
         self.expanded.remove(name);
     }
@@ -125,7 +125,7 @@ impl SymbolicSeeds {
             && let Statement::Define { name, .. } | Statement::GlobalDefine { name, .. } = &**base
             && matches!(resolved.symbolic, Some(Ok(_)))
         {
-            self.expanded.insert(name.clone());
+            self.expanded.insert(NameLabel::base(name).to_string());
         }
     }
 
@@ -134,6 +134,7 @@ impl SymbolicSeeds {
     pub fn define(&mut self, statement: &Statement) {
         match statement {
             Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
+                let name = NameLabel::base(name);
                 self.expanded.remove(name);
                 let symbol = Symbol::new(name);
                 self.functions.remove(name);
@@ -150,9 +151,14 @@ impl SymbolicSeeds {
                 }
             }
             Statement::DefineFunction { name, params, body } => {
+                let name = NameLabel::base(name);
                 self.remove(name);
+                let params = params
+                    .iter()
+                    .map(|param| NameLabel::base(param).to_string())
+                    .collect();
                 self.functions
-                    .insert(name.clone(), (params.clone(), body.clone()));
+                    .insert(name.to_string(), (params, body.clone()));
             }
             Statement::SymbolicChain { .. } => {
                 let resolved = self.resolve(statement);
@@ -341,6 +347,20 @@ impl SymbolicValue {
     }
 }
 
+/// Name as the engine knows it. Units keep their label, so that they stay
+/// apart from a variable of the same name; every other label only confirms
+/// what the name means here.
+fn meaning(name: &str) -> &str {
+    match NameLabel::split(name) {
+        (_, Some(NameLabel::Unit)) => name,
+        (base, _) => base,
+    }
+}
+
+fn symbol(name: &str) -> Symbol {
+    Symbol::new(meaning(name))
+}
+
 /// Error text for the worksheet.
 fn text(error: SymbolicError) -> String {
     error.to_string()
@@ -367,10 +387,10 @@ pub fn evaluate_symbolic(
     // `solve, x` is about `x` itself, whatever it is defined as.
     for argument in steps.iter().flat_map(|step| &step.arguments) {
         match argument {
-            Expr::Ident(name) => lowering.bound.push(name.clone()),
+            Expr::Ident(name) => lowering.bound.push(meaning(name).to_string()),
             Expr::Compare { lhs, .. } => {
                 if let Expr::Ident(name) = &**lhs {
-                    lowering.bound.push(name.clone());
+                    lowering.bound.push(meaning(name).to_string());
                 }
             }
             _ => {}
@@ -649,7 +669,7 @@ fn variable_and_point<'a, 'b>(
 
 fn variable(keyword: &str, expr: &Expr) -> Result<Symbol, String> {
     match expr {
-        Expr::Ident(name) if is_valid_identifier(name) => Ok(Symbol::new(name)),
+        Expr::Ident(name) if is_valid_identifier(name) => Ok(symbol(name)),
         _ => Err(format!("{keyword} expects a variable name")),
     }
 }
@@ -890,7 +910,7 @@ impl<'a> Lowering<'a> {
 
     /// [`expression`](Self::expression) where `var` stands for itself.
     fn expression_over(&mut self, var: &str, expr: &Expr) -> Result<SymbolicExpr, String> {
-        self.bound.push(var.to_string());
+        self.bound.push(meaning(var).to_string());
         let value = self.expression(expr);
         self.bound.pop();
         value
@@ -974,7 +994,7 @@ impl<'a> Lowering<'a> {
                 };
                 let body = self.expression_over(var, body)?;
                 self.context
-                    .differentiate(&body, &Symbol::new(var), order, &NoCancel)
+                    .differentiate(&body, &symbol(var), order, &NoCancel)
                     .map_err(text)?
             }
             Expr::Integral {
@@ -988,13 +1008,7 @@ impl<'a> Lowering<'a> {
                 let lower = self.expression(lower)?;
                 let upper = self.expression(upper)?;
                 self.context
-                    .integrate(
-                        &body,
-                        &Symbol::new(var),
-                        Some(&lower),
-                        Some(&upper),
-                        &NoCancel,
-                    )
+                    .integrate(&body, &symbol(var), Some(&lower), Some(&upper), &NoCancel)
                     .map_err(text)?
             }
             Expr::Limit {
@@ -1010,7 +1024,7 @@ impl<'a> Lowering<'a> {
                     CoreDirection::Left => LimitDirection::Left,
                     CoreDirection::Right => LimitDirection::Right,
                 };
-                limit(self.context, &body, &Symbol::new(var), &target, direction)?
+                limit(self.context, &body, &symbol(var), &target, direction)?
             }
             // The antiderivative has no operator of its own in the worksheet.
             Expr::Call { name, args }
@@ -1022,10 +1036,11 @@ impl<'a> Lowering<'a> {
                 };
                 let body = self.expression_over(var, body)?;
                 self.context
-                    .integrate(&body, &Symbol::new(var), None, None, &NoCancel)
+                    .integrate(&body, &symbol(var), None, None, &NoCancel)
                     .map_err(text)?
             }
             Expr::Call { name, args } => {
+                let name = meaning(name);
                 if let Some(value) = self.expand_function(name, args)? {
                     return Ok(Some(value));
                 }
@@ -1035,9 +1050,11 @@ impl<'a> Lowering<'a> {
                 }
             }
             Expr::Ident(name)
-                if self.seeds.expanded.contains(name) && !self.bound.contains(name) =>
+                if let name = meaning(name)
+                    && self.seeds.expanded.contains(name)
+                    && !self.bound.iter().any(|bound| bound == name) =>
             {
-                return Ok(self.seeds.scalars.get(&Symbol::new(name)).cloned());
+                return Ok(self.seeds.scalars.get(&symbol(name)).cloned());
             }
             _ => return Ok(None),
         };
@@ -1081,7 +1098,7 @@ impl<'a> Lowering<'a> {
         })?;
         let derivative = self
             .context
-            .differentiate(&body, &Symbol::new(&slot), order, &NoCancel)
+            .differentiate(&body, &symbol(&slot), order, &NoCancel)
             .map_err(text)?;
         let argument = self.expression(argument)?;
         self.substitute(
@@ -1157,13 +1174,13 @@ fn bind(expr: &Expr, bindings: &BTreeMap<&str, &Expr>) -> Option<Expr> {
     // Inside an operator its variable hides a parameter of the same name.
     let scoped = |var: &str, body: &Expr| {
         let mut inner = bindings.clone();
-        inner.remove(var);
+        inner.remove(meaning(var));
         let captured = inner.values().any(|value| mentions(value, var));
         (!captured).then(|| bind(body, &inner).map(Box::new))?
     };
     Some(match expr {
         Expr::Ident(name) => bindings
-            .get(name.as_str())
+            .get(meaning(name))
             .map_or_else(|| expr.clone(), |value| (*value).clone()),
         Expr::Neg(inner) => Expr::Neg(boxed(inner)?),
         Expr::Binary { op, lhs, rhs } => Expr::Binary {
@@ -1184,7 +1201,7 @@ fn bind(expr: &Expr, bindings: &BTreeMap<&str, &Expr>) -> Option<Expr> {
                 .collect::<Option<Vec<_>>>()?,
         },
         Expr::Derivative { var, .. } | Expr::PartialDerivative { var, .. }
-            if bindings.contains_key(var.as_str()) =>
+            if bindings.contains_key(meaning(var)) =>
         {
             return None;
         }
@@ -1236,7 +1253,7 @@ fn bind(expr: &Expr, bindings: &BTreeMap<&str, &Expr>) -> Option<Expr> {
 /// Whether `name` may occur in `expr`; unknown forms count as mentioning it.
 fn mentions(expr: &Expr, name: &str) -> bool {
     match expr {
-        Expr::Ident(found) => found == name,
+        Expr::Ident(found) => meaning(found) == meaning(name),
         Expr::Number(_) | Expr::Bool(_) => false,
         Expr::Neg(inner) => mentions(inner, name),
         Expr::Binary { lhs, rhs, .. } => mentions(lhs, name) || mentions(rhs, name),
@@ -1260,7 +1277,7 @@ pub fn expr_to_symbolic_text(expr: &Expr) -> Result<String, String> {
         Expr::AffineQuantity { .. } => {
             Err("affine temperatures are not supported in symbolic evaluation".into())
         }
-        Expr::Ident(name) => Ok(match name.as_str() {
+        Expr::Ident(name) => Ok(match meaning(name) {
             "π" => "pi".into(),
             "∞" => "infinity".into(),
             other => other.into(),
@@ -1272,7 +1289,10 @@ pub fn expr_to_symbolic_text(expr: &Expr) -> Result<String, String> {
                 .iter()
                 .map(expr_to_symbolic_text)
                 .collect::<Result<Vec<_>, _>>()?;
-            let name = if name == "conjugate" { "conj" } else { name };
+            let name = match meaning(name) {
+                "conjugate" => "conj",
+                name => name,
+            };
             Ok(format!("{name}({})", args.join(", ")))
         }
         Expr::Binary { op, lhs, rhs } => {

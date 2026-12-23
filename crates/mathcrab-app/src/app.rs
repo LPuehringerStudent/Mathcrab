@@ -35,7 +35,7 @@ use eframe::egui::{
     self, Color32, FontId, Pos2, Stroke, StrokeKind, Vec2,
     text::{LayoutJob, TextFormat},
 };
-use mathcrab_core::{Expr, FormatOptions, Statement, Value, is_valid_identifier};
+use mathcrab_core::{Expr, FormatOptions, NameLabel, Statement, Value, is_valid_identifier};
 use mathcrab_document::{
     ComplexDisplay, ControlKind, ControlRegion, GridSize, HeaderFooterContent, ImageContent,
     InlineNode, ListKind, NamedTextStyle, NumberStyle, PageViewMode, PlotRegion, Radix, RegionKind,
@@ -1191,7 +1191,6 @@ pub struct MathcrabApp {
     plot_active_trace: usize,
     plot_crosshair: bool,
     plot_hover: Option<(u64, PlotHover)>,
-    active_label: IdentifierLabel,
     functions_browser: FunctionBrowser,
     /// Focus the function search field on the next frame (`F2`).
     functions_browser_focus_pending: bool,
@@ -1344,7 +1343,6 @@ impl MathcrabApp {
             plot_active_trace: 0,
             plot_crosshair: true,
             plot_hover: None,
-            active_label: IdentifierLabel::Auto,
             functions_browser: FunctionBrowser::new(),
             functions_browser_focus_pending: false,
             control_edit_before: None,
@@ -3125,7 +3123,14 @@ impl MathcrabApp {
                 break;
             }
         }
+        // Labels are settled before anyone asks what an unlabelled name is.
         defined
+            .into_iter()
+            .map(|name| match NameLabel::split(&name) {
+                (base, Some(_)) => base.to_string(),
+                _ => name,
+            })
+            .collect()
     }
 
     fn rebuild_sheet(&mut self, evaluate: bool) {
@@ -6708,7 +6713,10 @@ impl MathcrabApp {
                 .and_then(|id| document_regions::find_region(worksheet, id))
                 .is_some_and(|region| region.show_border),
             area,
-            label: self.active_label,
+            label: self
+                .struct_editor
+                .as_ref()
+                .and_then(|(_, editor)| editor.token_label()),
             unit_system: UnitSystemSetting::from_worksheet(worksheet),
             format_region: format_target.is_some(),
             format_override,
@@ -7338,7 +7346,6 @@ impl MathcrabApp {
                 }
             }
             RibbonAction::SetLabel(label) => {
-                self.active_label = label;
                 if self.ensure_math_editing() {
                     self.apply_math_action(MathEditAction::SetLabel(label));
                 }
@@ -11299,6 +11306,7 @@ impl MathcrabApp {
                     // Units and constants keep their colors where they are readable.
                     if ink != Color32::BLACK {
                         palette.unit_ink = ink;
+                        palette.constant_ink = ink;
                     }
                     palette.ink = ink;
                 }
@@ -13564,6 +13572,8 @@ struct Palette {
     grid_major: Color32,
     /// Upright Mathcad blue for physical units (`TextRole::Unit`).
     unit_ink: Color32,
+    /// Built-in constants such as `π`.
+    constant_ink: Color32,
     /// Crisp brand-orange border for an actively edited math region.
     active_math_border: Color32,
     /// Soft brand-orange fill for structural selection (`Space` expansion).
@@ -13643,6 +13653,7 @@ impl Palette {
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 30),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 58),
                 unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
+                constant_ink: Color32::from_rgb(0x55, 0x6b, 0x2f),
                 active_math_border: Color32::from_rgb(217, 86, 15),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 56),
                 placeholder_border: Color32::from_rgb(217, 86, 15),
@@ -13706,6 +13717,7 @@ impl Palette {
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 26),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 50),
                 unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
+                constant_ink: Color32::from_rgb(0x55, 0x6b, 0x2f),
                 active_math_border: Color32::from_rgb(217, 86, 15),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 56),
                 placeholder_border: Color32::from_rgb(217, 86, 15),
@@ -14264,6 +14276,7 @@ fn paint_draw_ops(
                 font_size,
                 italic,
                 bold,
+                label,
                 muted,
                 rotation_deg,
                 ..
@@ -14320,10 +14333,12 @@ fn paint_draw_ops(
                     embedded_eval.take().map_or(palette.result, |(_, c)| c)
                 } else if let Some(color) = override_color {
                     color
+                } else if *label == Some(NameLabel::Constant) {
+                    palette.constant_ink
                 } else if role == TextRole::Unit || bold_italic_unit {
                     palette.unit_ink
                 } else if matches!(text.as_str(), "π" | "∞" | "τ") {
-                    Color32::from_rgb(0x55, 0x6b, 0x2f)
+                    palette.constant_ink
                 } else {
                     palette.ink
                 };

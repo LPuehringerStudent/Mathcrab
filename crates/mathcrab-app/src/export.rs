@@ -46,6 +46,7 @@ use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
+use mathcrab_core::NameLabel;
 use mathcrab_document::{HeaderFooterSet, Page, Worksheet};
 use mathcrab_plot::{
     Color as PlotColor, LineStyle as PlotLineStyle, PlotDrawOp, SymbolKind as PlotSymbolKind,
@@ -707,6 +708,7 @@ fn draw_math_op(
             font_size,
             italic,
             bold,
+            label,
             muted,
             rotation_deg,
             ..
@@ -715,6 +717,8 @@ fn draw_math_op(
                 ink
             } else if *muted {
                 None
+            } else if *label == Some(NameLabel::Constant) {
+                Some(rgb::Color::new(0x55, 0x6b, 0x2f))
             } else if *italic && *bold {
                 Some(rgb::Color::new(0x00, 0x00, 0x8b))
             } else if matches!(text.as_str(), "π" | "∞" | "τ") {

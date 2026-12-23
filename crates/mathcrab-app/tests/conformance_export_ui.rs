@@ -230,6 +230,7 @@ fn math_region_with_style(
             layout: MathLayout {
                 head: None,
                 body: LayoutBox::Text(Text {
+                    label: None,
                     metrics: Metrics::new(Width(40.0), Height(14.0), Baseline(11.0)),
                     text: body_text.into(),
                     font_size: 12.0,

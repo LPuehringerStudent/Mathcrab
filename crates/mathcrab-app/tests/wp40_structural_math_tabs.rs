@@ -945,7 +945,7 @@ fn math_tab_exposes_calculus_programming_symbolics_constants_labels_and_unit_sys
         "Symbolics",
         "Matrices",
         "Symbols",
-        "Labels: Auto",
+        "Labels: Automatic",
         "Units",
     ] {
         assert!(
@@ -1002,10 +1002,16 @@ fn math_tab_exposes_calculus_programming_symbolics_constants_labels_and_unit_sys
     harness.key_press(egui::Key::Escape);
     harness.run();
 
-    harness.get_by_label("Labels: Auto").click();
+    harness.get_by_label("Labels: Automatic").click();
     harness.run();
     for label in [
-        "Auto", "Variable", "Unit", "Constant", "Function", "System", "Keyword",
+        "Automatic",
+        "Variable",
+        "Unit",
+        "Constant",
+        "Function",
+        "System",
+        "Keyword",
     ] {
         assert!(
             harness.query_by_label(label).is_some(),

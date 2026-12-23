@@ -309,6 +309,7 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 layout: MathLayout {
                     head: None,
                     body: LayoutBox::Text(Text {
+                        label: None,
                         metrics,
                         text: "Bold heading".into(),
                         font_size: 12.0,
@@ -345,6 +346,7 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 layout: MathLayout {
                     head: Some("f := ".into()),
                     body: LayoutBox::Text(Text {
+                        label: None,
                         metrics,
                         text: "x".into(),
                         font_size: 12.0,

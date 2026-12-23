@@ -1,5 +1,7 @@
 //! Canonical parser for expressions, commands and symbolic keywords.
 
+use mathcrab_units::UNIT_MARK;
+
 use crate::assume::parse_assumption_predicates;
 use crate::canonical::normalize_budgeted_cancel;
 use crate::command::{CombineKind, LimitDirection, SymbolicCommand};
@@ -116,6 +118,10 @@ fn lex(
                 if current.is_alphanumeric() || matches!(current, '_' | '\'' | '′') {
                     text.push(current);
                     pos += current.len_utf8();
+                } else if current == UNIT_MARK {
+                    text.push(current);
+                    pos += current.len_utf8();
+                    break;
                 } else {
                     break;
                 }

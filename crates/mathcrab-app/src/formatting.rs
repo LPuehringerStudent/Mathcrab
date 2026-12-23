@@ -8,7 +8,8 @@
 //! [`ResultFormatOverride`] schema from `mathcrab-document`.
 
 use mathcrab_core::{
-    BinOp, ComplexForm, Expr, FormatOptions, Number, Value, format_value, lookup_unit_info,
+    BinOp, ComplexForm, Expr, FormatOptions, NameLabel, Number, Value, format_value,
+    lookup_unit_info,
 };
 pub use mathcrab_document::symbolic::symbolic_result_expr;
 use mathcrab_document::{
@@ -34,7 +35,7 @@ pub enum IdentifierLabel {
     Constant,
     /// Function name such as `sin` (upright).
     Function,
-    /// System-defined constant or workspace symbol (bold italic).
+    /// Worksheet setting such as `TOL` (bold).
     System,
     /// Language keyword such as `if` or `true` (bold).
     Keyword,
@@ -55,13 +56,26 @@ impl IdentifierLabel {
     /// Human-readable label for Ribbon buttons and tooltips.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto",
+            Self::Auto => "Automatic",
             Self::Variable => "Variable",
             Self::Unit => "Unit",
             Self::Constant => "Constant",
             Self::Function => "Function",
             Self::System => "System",
             Self::Keyword => "Keyword",
+        }
+    }
+
+    /// Typical name with this label, for menus.
+    pub const fn example(self) -> &'static str {
+        match self {
+            Self::Auto => "as Mathcrab reads it",
+            Self::Variable => "x",
+            Self::Unit => "kg",
+            Self::Constant => "π",
+            Self::Function => "sin",
+            Self::System => "TOL",
+            Self::Keyword => "if",
         }
     }
 
@@ -74,8 +88,8 @@ impl IdentifierLabel {
         match self {
             Self::Auto | Self::Function => TextStyle::NORMAL,
             Self::Variable => TextStyle::ITALIC,
-            Self::Unit | Self::Constant | Self::System => TextStyle::BOLD_ITALIC,
-            Self::Keyword => TextStyle::BOLD,
+            Self::Unit | Self::Constant => TextStyle::BOLD_ITALIC,
+            Self::System | Self::Keyword => TextStyle::BOLD,
         }
     }
 
@@ -93,9 +107,44 @@ impl IdentifierLabel {
         }
     }
 
+    /// Label written into a name, `None` for `Auto`.
+    pub const fn name_label(self) -> Option<NameLabel> {
+        Some(match self {
+            Self::Auto => return None,
+            Self::Variable => NameLabel::Variable,
+            Self::Unit => NameLabel::Unit,
+            Self::Constant => NameLabel::Constant,
+            Self::Function => NameLabel::Function,
+            Self::System => NameLabel::System,
+            Self::Keyword => NameLabel::Keyword,
+        })
+    }
+
+    /// `name` with this label in place of the one it has.
+    pub fn on(self, name: &str) -> String {
+        match self.name_label() {
+            Some(label) => label.apply(name),
+            None => NameLabel::base(name).to_string(),
+        }
+    }
+
     /// True when this label is an explicit override rather than `Auto`.
     pub const fn is_explicit(self) -> bool {
         !matches!(self, Self::Auto)
+    }
+}
+
+impl From<Option<NameLabel>> for IdentifierLabel {
+    fn from(label: Option<NameLabel>) -> Self {
+        match label {
+            None => Self::Auto,
+            Some(NameLabel::Variable) => Self::Variable,
+            Some(NameLabel::Unit) => Self::Unit,
+            Some(NameLabel::Constant) => Self::Constant,
+            Some(NameLabel::Function) => Self::Function,
+            Some(NameLabel::System) => Self::System,
+            Some(NameLabel::Keyword) => Self::Keyword,
+        }
     }
 }
 
@@ -152,17 +201,7 @@ pub fn auto_label(text: &str, context: LabelContext<'_>) -> IdentifierLabel {
 }
 
 /// Resolve the visual [`TextStyle`] for an identifier token.
-pub fn resolved_label_style(
-    text: &str,
-    is_identifier: bool,
-    is_unit: bool,
-    explicit: Option<IdentifierLabel>,
-) -> TextStyle {
-    if let Some(label) = explicit
-        && label.is_explicit()
-    {
-        return label.text_style();
-    }
+pub fn resolved_label_style(text: &str, is_identifier: bool, is_unit: bool) -> TextStyle {
     if is_unit {
         return IdentifierLabel::Unit.text_style();
     }
@@ -1138,6 +1177,7 @@ impl FormattedMatrix {
 
 fn spacer_box(width: f32) -> LayoutBox {
     LayoutBox::Text(Text {
+        label: None,
         metrics: Metrics::new(Width(width.max(0.0)), Height::ZERO, Baseline::ZERO),
         text: "".into(),
         font_size: 0.0,
@@ -1181,6 +1221,7 @@ fn heading_text_box(
         (raw_width, raw_height, raw_baseline)
     };
     LayoutBox::Text(Text {
+        label: None,
         metrics: Metrics::new(
             Width(width.max(0.0)),
             Height(height.max(0.0)),
@@ -1294,6 +1335,7 @@ fn delimiter_box(
         base_metrics.baseline.0.clamp(0.0, height)
     };
     LayoutBox::Text(Text {
+        label: None,
         metrics: Metrics::new(
             base_metrics.width,
             Height(height.max(0.0)),
@@ -1331,6 +1373,7 @@ fn text_box(text: &str, font_size: f32, style: TextStyle, shaper: &dyn TextShape
         0.0
     };
     LayoutBox::Text(Text {
+        label: None,
         metrics: Metrics::new(Width(width), Height(height), Baseline(baseline)),
         text: text.into(),
         font_size,

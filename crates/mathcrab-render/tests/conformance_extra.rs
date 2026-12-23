@@ -246,26 +246,29 @@ fn is_paren_row(node: &LayoutBox) -> bool {
         return false;
     }
     matches!(
-        (&row.children[0], &row.children[2]),
-        (
-            LayoutBox::Text(Text {
-                text: open,
-                style: TextStyle::NORMAL,
-                source: None,
-                ..
-            }),
-            LayoutBox::Text(Text {
-                text: close,
-                style: TextStyle::NORMAL,
-                source: None,
-                ..
-            }),
-        ) if open == "(" && close == ")"
-    )
+            (&row.children[0], &row.children[2]),
+            (
+                LayoutBox::Text(Text {
+    label: None,
+                    text: open,
+                    style: TextStyle::NORMAL,
+                    source: None,
+                    ..
+                }),
+                LayoutBox::Text(Text {
+    label: None,
+                    text: close,
+                    style: TextStyle::NORMAL,
+                    source: None,
+                    ..
+                }),
+            ) if open == "(" && close == ")"
+        )
 }
 
 fn make_box(width: f32, height: f32, baseline: f32) -> LayoutBox {
     LayoutBox::Text(Text {
+        label: None,
         metrics: Metrics::new(Width(width), Height(height), Baseline(baseline)),
         text: "box".into(),
         font_size: height.max(0.0),

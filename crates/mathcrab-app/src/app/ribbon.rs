@@ -48,7 +48,8 @@ pub(super) struct RibbonView {
     pub(super) selected_show_border: bool,
     /// Collapsed and locked state of the selected area, if one is selected.
     pub(super) area: Option<(bool, bool)>,
-    pub(super) label: IdentifierLabel,
+    /// Label of the name at the cursor, `None` without one.
+    pub(super) label: Option<IdentifierLabel>,
     pub(super) unit_system: UnitSystemSetting,
     pub(super) format_region: bool,
     pub(super) format_override: bool,
@@ -603,14 +604,24 @@ fn math_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         tool_menu(ui, tool, "Attach a unit to a number", |ui| {
             units_menu(ui, out);
         });
-        let current = format!("Labels: {}", view.label.label());
+        let current = format!("Labels: {}", view.label.unwrap_or_default().label());
         let tool = Tool::new(Icon::Label, current).caption("Label").large();
         let hint = "Tell a unit, constant or function apart from a variable of the same name";
         tool_menu(ui, tool, hint, |ui| {
-            ui.set_min_width(200.0);
+            ui.set_min_width(250.0);
+            let title = match view.label {
+                Some(_) => "The name at the cursor is a",
+                None => "Put the cursor in a name first",
+            };
+            menu_heading(ui, title);
             for &label in IdentifierLabel::ALL {
-                let current = view.label == label;
-                out.choice(ui, current, label.label(), RibbonAction::SetLabel(label));
+                let row = MenuRow::choice(label.label(), view.label == Some(label))
+                    .example(label.example())
+                    .enabled(view.label.is_some());
+                if ui.add(row).clicked() {
+                    out.actions.push(RibbonAction::SetLabel(label));
+                    ui.close();
+                }
             }
         });
     });

@@ -66,7 +66,7 @@
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek};
@@ -74,8 +74,8 @@ use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, NumericEval, PRIME_OPERATOR, ProgramStep,
-    Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info,
+    IterationBounds, LimitDirection, LogicalOp, NameLabel, NumericEval, PRIME_OPERATOR,
+    ProgramStep, Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info,
 };
 use mathcrab_plot::{
     AxisScale, AxisSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
@@ -358,6 +358,7 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
     let mut archive = ZipArchive::new(reader).map_err(McdxError::Zip)?;
     let part_name = find_worksheet_part(&archive)?;
     let xml = read_worksheet_xml(&mut archive, &part_name)?;
+    let xml = mark_labels(xml)?;
     let mut parts = McdxParts::new(&mut archive)?;
     let document = Document::parse(&xml).map_err(McdxError::Xml)?;
     let root = document.root_element();
@@ -395,6 +396,104 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
         worksheet,
         warnings,
     })
+}
+
+/// Write the labels that matter into the names of a worksheet part.
+///
+/// Prime tells names apart by their label, and stores one with every name. The
+/// names where that makes a difference get a [`NameLabel`]: units and constants
+/// spelled like something else in the worksheet, and everything defined as
+/// neither variable nor function. Labels Prime worked out itself
+/// (`label-is-contextual`) follow from the worksheet again.
+fn mark_labels(xml: String) -> Result<String, McdxError> {
+    let document = Document::parse(&xml).map_err(McdxError::Xml)?;
+    let mut names = Vec::new();
+    // Names used as a variable or function, and those defined as something else.
+    let mut ordinary = HashSet::new();
+    let mut special = HashSet::new();
+    for node in document.descendants() {
+        if !node.is_element() || local_name(node) != "id" {
+            continue;
+        }
+        let Some(text) = node.first_child().filter(Node::is_text) else {
+            continue;
+        };
+        let name = text.text().unwrap_or_default().trim();
+        if name.is_empty() {
+            continue;
+        }
+        let label = explicit_label(node);
+        if label.is_none_or(NameLabel::names_definition) {
+            ordinary.insert(name);
+        } else if is_definition_target(node) {
+            special.insert(name);
+        }
+        if let Some(label) = label {
+            names.push((name, label, text.range()));
+        }
+    }
+    let mut marks = Vec::new();
+    for (name, label, range) in names {
+        let matters = if label.names_definition() {
+            special.contains(name)
+        } else {
+            special.contains(name)
+                || ordinary.contains(name) && matches!(label, NameLabel::Unit | NameLabel::Constant)
+        };
+        if matters && mathcrab_core::is_valid_identifier(name) {
+            // In front of white space around the name, if there is any.
+            let end = range.start + xml[range.clone()].trim_end().len();
+            marks.push((end, label.mark()));
+        }
+    }
+    drop(document);
+    if marks.is_empty() {
+        return Ok(xml);
+    }
+    let mut marked = String::with_capacity(xml.len() + marks.len() * 3);
+    let mut copied = 0;
+    for (end, mark) in marks {
+        marked.push_str(&xml[copied..end]);
+        marked.push(mark);
+        copied = end;
+    }
+    marked.push_str(&xml[copied..]);
+    Ok(marked)
+}
+
+/// Label stored with a name, unless Prime found it from the context.
+fn explicit_label(node: Node<'_, '_>) -> Option<NameLabel> {
+    if attr_local(node, "label-is-contextual") == Some("true") {
+        return None;
+    }
+    let label = attr_local(node, "labels").or_else(|| attr_local(node, "label"))?;
+    // Several labels mean that any of them will do.
+    Some(match label.trim().to_ascii_uppercase().as_str() {
+        "VARIABLE" => NameLabel::Variable,
+        "UNIT" => NameLabel::Unit,
+        "CONSTANT" => NameLabel::Constant,
+        "FUNCTION" => NameLabel::Function,
+        "SYSTEM" => NameLabel::System,
+        _ => return None,
+    })
+}
+
+/// Whether a name is what a definition defines.
+fn is_definition_target(id: Node<'_, '_>) -> bool {
+    let is_first = |node: Node<'_, '_>| {
+        node.prev_siblings()
+            .skip(1)
+            .all(|sibling| !sibling.is_element())
+    };
+    let mut node = id;
+    while let Some(parent) = node.parent().filter(|_| is_first(node)) {
+        match local_name(parent) {
+            "define" | "globalDefine" => return true,
+            "function" | "apply" => node = parent,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Upper bound on pages created while splitting continuous coordinates.

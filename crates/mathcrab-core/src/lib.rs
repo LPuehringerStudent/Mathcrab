@@ -5,6 +5,7 @@ pub mod calculus;
 pub mod error;
 pub mod eval;
 mod hash;
+pub mod label;
 pub mod linalg;
 mod numeric;
 mod ops;
@@ -24,6 +25,7 @@ pub use calculus::{
 };
 pub use error::{EvalError, ValueError};
 pub use eval::Environment;
+pub use label::NameLabel;
 pub use linalg::MAX_MATRIX_LEN;
 pub use mathcrab_units::{
     Dimension, Quantity, UnitError, UnitInfo, UnitScale, canonical_si_unit_for_dimension, convert,
