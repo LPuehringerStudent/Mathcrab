@@ -10,13 +10,21 @@ use super::chrome::{
     TOOL_FONT_SIZE, TOOL_HEIGHT, Tool, fade_edges, segmented, sideways_wheel, tool_check,
     tool_label, tool_menu, tool_note, ui_font,
 };
+use super::menus::{NumberField, tile_menu};
 use super::*;
+use crate::math_palette::{CALCULUS_TILES, MathTileSection, OPERATOR_TILES};
+use crate::number_entry::NumberRule;
 
 /// Height of the Ribbon body shared by all nine tabs.
 pub(super) const RIBBON_HEIGHT: f32 = 76.0;
 const ROW_GAP: f32 = 2.0;
 const PADDING_TOP: f32 = 6.0;
 const PADDING_X: f32 = 12.0;
+/// Label widths of the two columns of calculation variables.
+const SEED_LABEL: f32 = 88.0;
+const TOLERANCE_LABEL: f32 = 46.0;
+/// Largest whole number that `f64` still represents exactly.
+const LARGEST_SEED: f64 = 9_007_199_254_740_991.0;
 
 /// How many optional labels a Ribbon tab drops to fit the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -135,6 +143,13 @@ impl RibbonOutput {
         }
     }
 
+    /// Fill a menu with `sections` and record the operator that is chosen.
+    fn math_tiles(&mut self, ui: &mut egui::Ui, sections: &[MathTileSection]) {
+        if let Some(edit) = tile_menu(ui, sections) {
+            self.actions.push(RibbonAction::EditMath(edit));
+        }
+    }
+
     fn format(&mut self, edit: ResultFormatEdit) {
         self.actions.push(RibbonAction::ResultFormatEdit(edit));
     }
@@ -201,7 +216,7 @@ pub(super) fn show_ribbon(ui: &mut egui::Ui, view: &RibbonView, out: &mut Ribbon
                     RibbonTab::Plots => plots_tab(ui, view, density, out),
                     RibbonTab::Formatting => math_formatting_tab(ui, view, density, out),
                     RibbonTab::TextFormatting => text_formatting_tab(ui, view, density, out),
-                    RibbonTab::Calculation => calculation_tab(ui, view, density, out),
+                    RibbonTab::Calculation => calculation_tab(ui, view, out),
                     RibbonTab::Document => document_tab(ui, view, density, out),
                 }
             })
@@ -331,12 +346,12 @@ fn math_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
     group(ui, "Operators & Symbols", |ui| {
         row(ui, |ui| {
             tool_menu(ui, Tool::new(Icon::Operators, "Operators"), "", |ui| {
-                operators_menu(ui, out);
+                out.math_tiles(ui, OPERATOR_TILES);
             });
             let symbols = Tool::new(Icon::Symbols, "Symbols (α β π)").caption("Symbols");
             tool_menu(ui, symbols, "", |ui| greek_menu(ui, out));
             tool_menu(ui, Tool::new(Icon::Calculus, "Calculus"), "", |ui| {
-                calculus_menu(ui, out);
+                out.math_tiles(ui, CALCULUS_TILES);
             });
             tool_menu(ui, Tool::new(Icon::Programming, "Programming"), "", |ui| {
                 programming_menu(ui, out);
@@ -361,31 +376,6 @@ fn math_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
     });
 }
 
-fn operators_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
-    heading(ui, "Math Operators");
-    ui.separator();
-    egui::Grid::new("ribbon_operators_grid")
-        .num_columns(4)
-        .spacing([6.0, 6.0])
-        .show(ui, |ui| {
-            for (index, item) in OPERATOR_PALETTE.iter().enumerate() {
-                let button = egui::Button::new(format!("{}  {}", item.glyph, item.label))
-                    .min_size(Vec2::new(108.0, 24.0));
-                if ui
-                    .add(button)
-                    .on_hover_text(format!("{} (shortcut: {})", item.label, item.shortcut))
-                    .clicked()
-                {
-                    out.actions.push(RibbonAction::InsertOperator(item.kind));
-                    ui.close();
-                }
-                if (index + 1) % 4 == 0 {
-                    ui.end_row();
-                }
-            }
-        });
-}
-
 fn greek_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
     heading(ui, "Greek Letters (type Latin + Ctrl+G)");
     ui.separator();
@@ -408,91 +398,6 @@ fn greek_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
                     ui.close();
                 }
                 if (index + 1) % 8 == 0 {
-                    ui.end_row();
-                }
-            }
-        });
-}
-
-fn calculus_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
-    heading(ui, "Calculus");
-    for (label, action) in [
-        ("∫  Integral (Ctrl+Shift+I)", RibbonAction::InsertIntegral),
-        (
-            "d/dx  Derivative (Ctrl+Shift+D)",
-            RibbonAction::InsertDerivative { partial: false },
-        ),
-        (
-            "∂/∂x  Partial Derivative",
-            RibbonAction::InsertDerivative { partial: true },
-        ),
-        ("∑  Summation (Ctrl+Shift+4)", RibbonAction::InsertSummation),
-        ("∏  Product (Ctrl+Shift+3)", RibbonAction::InsertProduct),
-        ("lim  Limit", RibbonAction::InsertLimit),
-        ("∇  Gradient (Ctrl+Shift+G)", RibbonAction::InsertGradient),
-    ] {
-        out.entry(ui, label, action);
-    }
-    ui.separator();
-    heading(ui, "Symbolic Evaluation");
-    out.entry(
-        ui,
-        "→  Symbolic Evaluation (Ctrl+.)",
-        RibbonAction::InsertSymbolicEval,
-    );
-    out.entry(ui, "Hide LHS", RibbonAction::ToggleHideSymbolicLhs);
-    out.entry(
-        ui,
-        "Hide Keywords",
-        RibbonAction::ToggleHideSymbolicKeywords,
-    );
-    ui.separator();
-    heading(ui, "Extended Operators");
-    egui::Grid::new("ribbon_extended_ops_grid")
-        .num_columns(3)
-        .spacing([6.0, 4.0])
-        .show(ui, |ui| {
-            let postfix = RibbonAction::InsertPostfix;
-            for (index, (label, action)) in [
-                ("n!", postfix(PostfixKind::Factorial)),
-                ("f′ Prime (Ctrl+')", RibbonAction::InsertPrime),
-                ("%", postfix(PostfixKind::Percent)),
-                ("Mᵀ (Ctrl+Shift+T)", postfix(PostfixKind::Transpose)),
-                ("M⁻¹", postfix(PostfixKind::Inverse)),
-                ("x̄ Conjugate", postfix(PostfixKind::Conjugate)),
-                (
-                    "→v Vectorize (Ctrl+Shift+^)",
-                    postfix(PostfixKind::Vectorize),
-                ),
-                (
-                    "u × v Cross (Ctrl+8)",
-                    RibbonAction::InsertInfix(InfixKind::Cross),
-                ),
-                ("|M| Determinant", postfix(PostfixKind::Determinant)),
-                ("∑v Vector Sum", postfix(PostfixKind::VectorSum)),
-                (
-                    "M⟨r⟩ Row (Ctrl+Shift+R)",
-                    RibbonAction::InsertInfix(InfixKind::MatrixRow),
-                ),
-                (
-                    "M⟨c⟩ Column (Ctrl+Shift+C)",
-                    RibbonAction::InsertInfix(InfixKind::MatrixColumn),
-                ),
-                (
-                    "≡ Global Define (Ctrl+Shift+~)",
-                    RibbonAction::InsertGlobalDefine,
-                ),
-                ("= Bold Equality (Ctrl+=)", RibbonAction::InsertBoldEqual),
-                (
-                    "↵ Equation Break (Ctrl+Shift+Enter)",
-                    RibbonAction::ToggleEquationBreak,
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                out.entry(ui, label, action);
-                if (index + 1) % 3 == 0 {
                     ui.end_row();
                 }
             }
@@ -1697,7 +1602,7 @@ pub(super) fn font_fields(
         .on_hover_text("Font size");
 }
 
-fn calculation_tab(ui: &mut egui::Ui, view: &RibbonView, density: Density, out: &mut RibbonOutput) {
+fn calculation_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
     let settings = &view.calculation;
     group(ui, "Calculate", |ui| {
         row(ui, |ui| {
@@ -1751,54 +1656,53 @@ fn calculation_tab(ui: &mut egui::Ui, view: &RibbonView, density: Density, out: 
     });
     group(ui, "Variables", |ui| {
         row(ui, |ui| {
-            tool_label(ui, "ORIGIN");
-            segmented(ui, |ui| {
-                for origin in [0_i32, 1_i32] {
-                    out.tool(
-                        ui,
-                        Tool::text(origin.to_string()).selected(settings.origin == origin),
-                        &format!("Set built-in array ORIGIN to {origin}"),
-                        RibbonAction::SetOrigin(origin),
-                    );
-                }
-            });
-            for (label, value, hint, action) in [
-                (
-                    "TOL",
-                    settings.tol,
-                    "Convergence tolerance TOL (0..=1)",
-                    RibbonAction::SetTol as fn(f64) -> RibbonAction,
-                ),
-                (
-                    "CTOL",
-                    settings.ctol,
-                    "Solve-block constraint tolerance CTOL (0..=1)",
-                    RibbonAction::SetCtol,
-                ),
-            ] {
-                tool_label(ui, label);
-                let mut edited = value;
-                let field = egui::DragValue::new(&mut edited)
-                    .speed(0.0001)
-                    .range(0.0..=1.0)
-                    .fixed_decimals(6);
-                if ui.add(field).on_hover_text(hint).changed() {
-                    out.actions.push(action(edited));
-                }
+            let defaults = mathcrab_document::CalculationSettings::default();
+            let origin = NumberField {
+                name: "ORIGIN",
+                label_width: SEED_LABEL,
+                hint: "Index of the first element of vectors and matrices, usually 0 or 1",
+                value: f64::from(settings.origin),
+                default: f64::from(defaults.origin),
+                rule: NumberRule::whole(f64::from(i32::MIN), f64::from(i32::MAX)),
+            };
+            if let Some(value) = origin.show(ui) {
+                out.actions.push(RibbonAction::SetOrigin(value as i32));
+            }
+            let tol = NumberField {
+                name: "TOL",
+                label_width: TOLERANCE_LABEL,
+                hint: "Convergence tolerance of integrals, derivatives, root and solve blocks",
+                value: settings.tol,
+                default: defaults.tol,
+                rule: NumberRule::tolerance(),
+            };
+            if let Some(value) = tol.show(ui) {
+                out.actions.push(RibbonAction::SetTol(value));
             }
         });
         row(ui, |ui| {
-            tool_label(ui, "Random Seed");
-            let mut seed = settings.random_seed;
-            if ui
-                .add(egui::DragValue::new(&mut seed).speed(1.0))
-                .on_hover_text("Deterministic random seed")
-                .changed()
-            {
-                out.actions.push(RibbonAction::SetRandomSeed(seed));
+            let defaults = mathcrab_document::CalculationSettings::default();
+            let seed = NumberField {
+                name: "Random Seed",
+                label_width: SEED_LABEL,
+                hint: "Start value of the random number functions",
+                value: settings.random_seed as f64,
+                default: defaults.random_seed as f64,
+                rule: NumberRule::whole(0.0, LARGEST_SEED),
+            };
+            if let Some(value) = seed.show(ui) {
+                out.actions.push(RibbonAction::SetRandomSeed(value as u64));
             }
-            if density.shows(2) {
-                tool_note(ui, settings_summary(settings));
+            let ctol = NumberField {
+                name: "CTOL",
+                label_width: TOLERANCE_LABEL,
+                hint: "How closely a solve block constraint must be met",
+                value: settings.ctol,
+                default: defaults.ctol,
+                rule: NumberRule::tolerance(),
+            };
+            if let Some(value) = ctol.show(ui) {
+                out.actions.push(RibbonAction::SetCtol(value));
             }
         });
     });

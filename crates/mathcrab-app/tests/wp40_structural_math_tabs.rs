@@ -980,14 +980,14 @@ fn math_tab_exposes_calculus_programming_symbolics_constants_labels_and_unit_sys
     harness.get_by_label("Calculus").click();
     harness.run();
     for item in [
-        "∫  Integral (Ctrl+Shift+I)",
-        "d/dx  Derivative (Ctrl+Shift+D)",
-        "∂/∂x  Partial Derivative",
-        "∑  Summation (Ctrl+Shift+4)",
-        "∏  Product (Ctrl+Shift+3)",
-        "lim  Limit",
-        "∇  Gradient (Ctrl+Shift+G)",
-        "→  Symbolic Evaluation (Ctrl+.)",
+        "Derivative",
+        "Gradient",
+        "Partial derivative",
+        "Prime",
+        "Integral",
+        "Limit",
+        "Product",
+        "Summation",
     ] {
         assert!(
             harness.query_by_label(item).is_some(),
