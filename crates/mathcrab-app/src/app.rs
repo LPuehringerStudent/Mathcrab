@@ -160,8 +160,8 @@ use crate::ribbon_model::{
     CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, MATRIX_OPERATORS,
     MatrixOperatorKind, OPERATOR_PALETTE, OperatorPaletteKind, PLOT_COLORMAPS, PLOT_COLORS,
     PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState,
-    RibbonTab, TEXT_COLOR_PALETTE, TEXT_FONT_FAMILIES, TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE,
-    UNIT_PALETTE, UnitCategory,
+    RibbonTab, TEXT_COLOR_PALETTE, TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE,
+    UnitCategory,
 };
 use crate::rich_text_editor::{
     ActiveEmbeddedMath, CurrentTextFormat, DEFAULT_RICH_TEXT_FONT_SIZE, EMBEDDED_MATH_PAD_X,
@@ -181,6 +181,7 @@ use crate::struct_editor::{
 use crate::symbolic_bridge::{
     SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS, is_known_symbolic_name, symbolic_keyword_suggestions,
 };
+use crate::system_fonts::{DEFAULT_TEXT_FAMILY, SYNTHETIC_BOLD_EM, system_fonts};
 use crate::text_layout::{TextGeometry, TextMeasurer};
 use crate::view_model::{DEFAULT_PAN, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
@@ -253,7 +254,7 @@ impl TextMeasurer for EguiShaper<'_> {
         let scaled = (font_size * z).max(1.0);
         let job = LayoutJob::simple_singleline(
             text.to_string(),
-            FontId::new(scaled, rich_text_font_family(false, false)),
+            FontId::new(scaled, rich_text_font_family(None, false, false)),
             Color32::WHITE,
         );
         (self.painter.layout_job(job).size().x / z).max(0.0)
@@ -721,11 +722,6 @@ struct HyperlinkDialogState {
     focus_address: bool,
 }
 
-/// Rich text font families registered in `install_ui_font`.
-const TEXT_FONT_REGULAR_FAMILY: &str = "mathcrab-text-regular";
-const TEXT_FONT_BOLD_FAMILY: &str = "mathcrab-text-bold";
-const TEXT_FONT_ITALIC_FAMILY: &str = "mathcrab-text-italic";
-
 /// Serif math font families registered in `install_ui_font` (Mathcad-style
 /// Liberation Serif regular/italic/bold/bold-italic, with sans fallback for
 /// glyphs outside the serif face).
@@ -744,15 +740,92 @@ fn math_font_family(bold: bool, italic: bool) -> egui::FontFamily {
     egui::FontFamily::Name(name.into())
 }
 
-fn rich_text_font_family(bold: bool, italic: bool) -> egui::FontFamily {
-    let name = if bold {
-        TEXT_FONT_BOLD_FAMILY
-    } else if italic {
-        TEXT_FONT_ITALIC_FAMILY
-    } else {
-        TEXT_FONT_REGULAR_FAMILY
+/// Prefix of the egui family names that [`TextFontProvider`] resolves.
+const TEXT_FONT_PREFIX: &str = "mathcrab-text:";
+
+/// egui family that renders worksheet text in a document font. Any name is
+/// valid: [`TextFontProvider`] loads it, or a substitute, on first use.
+fn rich_text_font_family(family: Option<&str>, bold: bool, italic: bool) -> egui::FontFamily {
+    let style = match (bold, italic) {
+        (false, false) => "regular",
+        (true, false) => "bold",
+        (false, true) => "italic",
+        (true, true) => "bold-italic",
     };
-    egui::FontFamily::Name(name.into())
+    let family = family.unwrap_or(DEFAULT_TEXT_FAMILY);
+    egui::FontFamily::Name(format!("{TEXT_FONT_PREFIX}{style}:{family}").into())
+}
+
+/// Gives egui the installed font behind each [`rich_text_font_family`] name.
+///
+/// egui asks once per family, the first time text uses it, so choosing a font
+/// takes effect in the same frame and unused fonts are never read.
+struct TextFontProvider {
+    /// Bundled fonts for characters the chosen font lacks.
+    fallbacks: Vec<egui::epaint::text::FontInsert>,
+}
+
+impl egui::epaint::text::FontProvider for TextFontProvider {
+    fn fonts_for_family(&self, family: &egui::FontFamily) -> Vec<egui::epaint::text::FontInsert> {
+        let egui::FontFamily::Name(name) = family else {
+            return Vec::new();
+        };
+        let Some((style, family)) = name
+            .strip_prefix(TEXT_FONT_PREFIX)
+            .and_then(|rest| rest.split_once(':'))
+        else {
+            return Vec::new();
+        };
+        let font = system_fonts().resolve(
+            Some(family),
+            style.starts_with("bold"),
+            style.ends_with("italic"),
+        );
+        let mut data = egui::FontData::from_blob(font.data, font.index);
+        if let Some(weight) = font.weight_axis {
+            data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
+        }
+        let mut chain = vec![egui::epaint::text::FontInsert::new(
+            &font.key,
+            data,
+            Vec::new(),
+        )];
+        chain.extend(self.fallbacks.iter().cloned());
+        chain
+    }
+}
+
+/// Paint one line of worksheet text with its baseline at `origin.y`, so runs
+/// in different fonts line up with each other and with inline math.
+fn paint_rich_text(
+    painter: &egui::Painter,
+    origin: Pos2,
+    text: &str,
+    size: f32,
+    font: &RunFont<'_>,
+    color: Color32,
+) {
+    let resolved = system_fonts().resolve(font.family, font.bold, font.italic);
+    let mut format = TextFormat::simple(
+        FontId::new(
+            size,
+            rich_text_font_family(font.family, font.bold, font.italic),
+        ),
+        color,
+    );
+    format.italics = resolved.synthetic_italic;
+    let galley = painter.layout_job(LayoutJob::single_section(text.to_owned(), format));
+    let baseline = galley
+        .rows
+        .first()
+        .and_then(|row| row.glyphs.first().map(|glyph| row.pos.y + glyph.pos.y))
+        .unwrap_or(size);
+    let top_left = Pos2::new(origin.x, origin.y - baseline);
+    if resolved.synthetic_bold {
+        let offset = Vec2::new(size * SYNTHETIC_BOLD_EM, 0.0);
+        painter.galley(top_left + offset, galley.clone(), color);
+    }
+    painter.galley(top_left, galley, color);
 }
 
 /// Real font-metric measurer for rich text canvas layout.
@@ -775,7 +848,7 @@ impl RichTextMeasurer for CanvasRichTextMeasurer<'_> {
         let z = self.zoom.max(0.25);
         let font_id = FontId::new(
             self.scaled(font.size_pt),
-            rich_text_font_family(font.bold, font.italic),
+            rich_text_font_family(font.family, font.bold, font.italic),
         );
         let mut format = TextFormat::simple(font_id, Color32::WHITE);
         format.italics = false;
@@ -12218,9 +12291,11 @@ impl MathcrabApp {
             } else {
                 region_response
             };
-            let dialog_or_find_focused =
-                self.any_dialog_open() || (self.find_open && self.find_field_focused);
-            if !dialog_or_find_focused && (editing || pending_focus_id == Some(region.id)) {
+            // An open Ribbon list may have its own search field to type in.
+            let focus_is_elsewhere = self.any_dialog_open()
+                || (self.find_open && self.find_field_focused)
+                || egui::Popup::is_any_open(ui.ctx());
+            if !focus_is_elsewhere && (editing || pending_focus_id == Some(region.id)) {
                 region_response.request_focus();
             }
         }
@@ -12947,14 +13022,17 @@ impl MathcrabApp {
                             canvas_min,
                         )
                         .x;
-                        painter.text(
-                            Pos2::new(x_screen, baseline_screen - TEXT_FONT_SIZE * 0.8 * zoom),
-                            egui::Align2::LEFT_TOP,
+                        paint_rich_text(
+                            painter,
+                            Pos2::new(x_screen, baseline_screen),
                             &marker.text,
-                            FontId::new(
-                                (TEXT_FONT_SIZE * zoom).max(1.0),
-                                rich_text_font_family(true, false),
-                            ),
+                            (TEXT_FONT_SIZE * zoom).max(1.0),
+                            &RunFont {
+                                family: None,
+                                size_pt: TEXT_FONT_SIZE,
+                                bold: true,
+                                italic: false,
+                            },
                             palette.ink,
                         );
                     }
@@ -13005,20 +13083,22 @@ impl MathcrabApp {
                                     } else {
                                         palette.ink
                                     });
-                                let font_id = FontId::new(
-                                    size,
-                                    rich_text_font_family(style.bold, style.italic),
-                                );
+                                let font = RunFont {
+                                    family: style.font_family.as_deref(),
+                                    size_pt: segment.font_size,
+                                    bold: style.bold,
+                                    italic: style.italic,
+                                };
                                 for (chunk_dx, chunk) in segment.justified_chunks() {
-                                    painter.text(
+                                    paint_rich_text(
+                                        painter,
                                         Pos2::new(
                                             x_screen + chunk_dx * zoom,
-                                            segment_baseline_screen
-                                                - segment.font_size * 0.8 * zoom,
+                                            segment_baseline_screen,
                                         ),
-                                        egui::Align2::LEFT_TOP,
                                         chunk,
-                                        font_id.clone(),
+                                        size,
+                                        &font,
                                         color,
                                     );
                                 }
@@ -13287,7 +13367,7 @@ impl MathcrabApp {
                             preedit,
                             FontId::new(
                                 (TEXT_FONT_SIZE * zoom).max(1.0),
-                                rich_text_font_family(false, false),
+                                rich_text_font_family(None, false, false),
                             ),
                             palette.result,
                         );
@@ -13325,7 +13405,7 @@ impl MathcrabApp {
                 }
                 let size = (TEXT_FONT_SIZE * zoom).max(1.0);
                 // Same face as rich text regions and the PDF export.
-                let font = FontId::new(size, rich_text_font_family(false, false));
+                let font = FontId::new(size, rich_text_font_family(None, false, false));
                 for (index, line) in geometry.lines.iter().enumerate() {
                     if line.start >= line.end || line.end > text.len() {
                         continue;
@@ -13915,7 +13995,7 @@ fn paint_header_footer_items(
     let font_size = HEADER_FOOTER_FONT_SIZE_PT;
     let font = FontId::new(
         (font_size * zoom).max(1.0),
-        rich_text_font_family(false, false),
+        rich_text_font_family(None, false, false),
     );
     let mut cursor_x = origin.x;
     for item in items {
@@ -14846,24 +14926,19 @@ fn install_ui_font(ctx: &egui::Context) {
             crate::export::MATH_FALLBACK_BYTES,
         )),
     );
-    let mut regular_chain = vec!["LiberationSans-Regular".to_owned()];
-    regular_chain.extend(default_proportional.iter().cloned());
-    let mut bold_chain = vec!["LiberationSans-Bold".to_owned()];
-    bold_chain.extend(default_proportional.iter().cloned());
-    let mut italic_chain = vec!["LiberationSans-Italic".to_owned()];
-    italic_chain.extend(default_proportional.iter().cloned());
-    fonts.families.insert(
-        egui::FontFamily::Name(TEXT_FONT_REGULAR_FAMILY.into()),
-        regular_chain,
-    );
-    fonts.families.insert(
-        egui::FontFamily::Name(TEXT_FONT_BOLD_FAMILY.into()),
-        bold_chain,
-    );
-    fonts.families.insert(
-        egui::FontFamily::Name(TEXT_FONT_ITALIC_FAMILY.into()),
-        italic_chain,
-    );
+    let fallbacks = ["LiberationSans-Regular", "NotoSansMath-Regular"]
+        .into_iter()
+        .chain(default_proportional.iter().map(String::as_str))
+        .filter_map(|name| {
+            let data = fonts.font_data.get(name)?;
+            Some(egui::epaint::text::FontInsert::new(
+                name,
+                (**data).clone(),
+                Vec::new(),
+            ))
+        })
+        .collect();
+    ctx.add_font_provider(std::sync::Arc::new(TextFontProvider { fallbacks }));
     let fallback = default_proportional.clone();
     for (family_name, primary, fallback_sans) in [
         (
