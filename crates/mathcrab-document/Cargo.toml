@@ -22,6 +22,8 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate-flate
 # `MAX_JSON_DEPTH` itself).
 serde = { version = "1.0", default-features = false, features = ["std"] }
 serde_json = { version = "1.0", default-features = false, features = ["std", "unbounded_depth", "float_roundtrip"] }
+# Arena for the JSON tree of a worksheet, which has thousands of tiny nodes.
+bumpalo = "3.20.4"
 
 [lints]
 workspace = true

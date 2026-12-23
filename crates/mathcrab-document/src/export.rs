@@ -11,6 +11,7 @@
 //!   text, linear math notation with evaluated results, plot equation
 //!   summaries, tables, and header/footer fields.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -513,7 +514,7 @@ fn render_header_footer_html(
         match item {
             HeaderFooterItem::Text(text) => {
                 let (starts, ends) = boundary_spaces(text);
-                pieces.push((escape_html(text), starts, ends));
+                pieces.push((escape_html(text).into_owned(), starts, ends));
             }
             HeaderFooterItem::Math(statement) => {
                 let mut html = String::from("<span class=\"inline-math\">");
@@ -524,7 +525,7 @@ fn render_header_footer_html(
             HeaderFooterItem::Field(field) => {
                 let text = field_text(worksheet, *field, page_index, total_pages, context);
                 let (starts, ends) = boundary_spaces(&text);
-                pieces.push((escape_html(&text), starts, ends));
+                pieces.push((escape_html(&text).into_owned(), starts, ends));
             }
             HeaderFooterItem::Image(image) => {
                 pieces.push((image_html(image), false, false));
@@ -626,21 +627,22 @@ fn render_region_html_at(
         return;
     }
     let explicit = worksheet.region_size(region.id);
-    let base_style = if contained {
-        String::new()
-    } else {
-        let x = region.pos.x;
-        let y = region.pos.y;
-        let width_style = explicit
-            .map(|size| format!("width:{:.2}pt;height:{:.2}pt;", size.width, size.height))
-            .unwrap_or_default();
-        format!("left:{x:.2}pt;top:{y:.2}pt;{width_style}")
-    };
-    let style_attr = if base_style.is_empty() {
-        String::new()
-    } else {
-        format!(" style=\"{}\"", escape_attr(&base_style))
-    };
+    let mut style_attr = String::new();
+    if !contained {
+        style_attr.push_str(" style=\"");
+        let mut property = |name: &str, value: f32| {
+            style_attr.push_str(name);
+            push_fixed2(f64::from(value), &mut style_attr);
+            style_attr.push_str("pt;");
+        };
+        property("left:", region.pos.x);
+        property("top:", region.pos.y);
+        if let Some(size) = explicit {
+            property("width:", size.width);
+            property("height:", size.height);
+        }
+        style_attr.push('"');
+    }
     let class = |name: &str| {
         if contained {
             format!("region {name} contained")
@@ -926,7 +928,7 @@ fn html_run(text: &str, style: &TextRunStyle) -> String {
         let _ = write!(css, "background-color:{};", css_color(highlight));
     }
     if css.is_empty() {
-        escape_html(text)
+        escape_html(text).into_owned()
     } else {
         format!(
             "<span style=\"{}\">{}</span>",
@@ -1113,13 +1115,23 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
     for op in &scene.ops {
         match op {
             PlotDrawOp::Rect { rect, fill, stroke } => {
-                let _ = write!(
+                out.push_str("<rect");
+                push_lengths(
+                    [
+                        ("x", rect.x),
+                        ("y", rect.y),
+                        ("width", rect.width),
+                        ("height", rect.height),
+                    ],
                     out,
-                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\"",
-                    rect.x, rect.y, rect.width, rect.height
                 );
-                append_svg_fill(*fill, out);
-                append_svg_stroke(stroke.map(svg_stroke_attrs), out);
+                match fill {
+                    Some(color) => push_svg_fill(*color, out),
+                    None => out.push_str(" fill=\"none\""),
+                }
+                if let Some(stroke) = stroke {
+                    push_svg_stroke(*stroke, out);
+                }
                 out.push_str("/>\n");
             }
             PlotDrawOp::Polyline { points, stroke } => {
@@ -1129,19 +1141,17 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                 out.push_str("<polyline fill=\"none\" points=\"");
                 push_points(points, out);
                 out.push('"');
-                out.push_str(&svg_stroke_attrs(*stroke));
+                push_svg_stroke(*stroke, out);
                 out.push_str("/>\n");
             }
             PlotDrawOp::Line { from, to, stroke } | PlotDrawOp::Marker { from, to, stroke } => {
-                let _ = writeln!(
+                out.push_str("<line");
+                push_lengths(
+                    [("x1", from.x), ("y1", from.y), ("x2", to.x), ("y2", to.y)],
                     out,
-                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\"{} />",
-                    from.x,
-                    from.y,
-                    to.x,
-                    to.y,
-                    svg_stroke_attrs(*stroke)
                 );
+                push_svg_stroke(*stroke, out);
+                out.push_str(" />\n");
             }
             PlotDrawOp::Polygon {
                 points,
@@ -1154,28 +1164,25 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                 out.push_str("<polygon points=\"");
                 push_points(points, out);
                 out.push('"');
-                let _ = write!(
-                    out,
-                    " fill=\"{}\"{}",
-                    plot_color_hex(*fill),
-                    svg_opacity_attr(*fill)
-                );
+                push_svg_fill(*fill, out);
                 if let Some(stroke) = stroke {
-                    out.push_str(&svg_stroke_attrs(*stroke));
+                    push_svg_stroke(*stroke, out);
                 }
                 out.push_str("/>\n");
             }
             PlotDrawOp::Bar { rect, color } => {
-                let _ = writeln!(
+                out.push_str("<rect");
+                push_lengths(
+                    [
+                        ("x", rect.x),
+                        ("y", rect.y),
+                        ("width", rect.width),
+                        ("height", rect.height),
+                    ],
                     out,
-                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{}\"{}/>",
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    plot_color_hex(*color),
-                    svg_opacity_attr(*color)
                 );
+                push_svg_fill(*color, out);
+                out.push_str("/>\n");
             }
             PlotDrawOp::Point {
                 center,
@@ -1187,14 +1194,10 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                 let color_hex = plot_color_hex(*color);
                 match symbol {
                     PlotSymbolKind::Circle => {
-                        let _ = writeln!(
-                            out,
-                            "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{color_hex}\"{}/>",
-                            center.x,
-                            center.y,
-                            r,
-                            svg_opacity_attr(*color)
-                        );
+                        out.push_str("<circle");
+                        push_lengths([("cx", center.x), ("cy", center.y), ("r", r)], out);
+                        push_svg_fill(*color, out);
+                        out.push_str("/>\n");
                     }
                     PlotSymbolKind::Square => {
                         let _ = writeln!(
@@ -1271,15 +1274,15 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                     TextAnchor::Middle => "middle",
                     TextAnchor::End => "end",
                 };
+                out.push_str("<text");
+                push_lengths([("x", position.x), ("y", position.y)], out);
                 let _ = write!(
                     out,
-                    "<text x=\"{:.2}\" y=\"{:.2}\" fill=\"{}\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"{:.2}\" text-anchor=\"{anchor}\"{}",
-                    position.x,
-                    position.y,
-                    plot_color_hex(*color),
-                    font_size,
-                    svg_opacity_attr(*color)
+                    " fill=\"{}\" font-family=\"Helvetica, Arial, sans-serif\"",
+                    plot_color_hex(*color)
                 );
+                push_lengths([("font-size", *font_size)], out);
+                let _ = write!(out, " text-anchor=\"{anchor}\"{}", svg_opacity_attr(*color));
                 if rotation_deg.abs() > 1e-9 {
                     let _ = write!(
                         out,
@@ -1333,44 +1336,55 @@ fn push_fixed2(value: f64, out: &mut String) {
     out.extend(digits[split..].iter().copied().map(char::from));
 }
 
-fn append_svg_fill(fill: Option<PlotColor>, out: &mut String) {
-    if let Some(color) = fill {
-        let _ = write!(
-            out,
-            " fill=\"{}\"{}",
-            plot_color_hex(color),
-            svg_opacity_attr(color)
-        );
-    } else {
-        out.push_str(" fill=\"none\"");
+/// Append ` name="value"` pairs of lengths in points.
+fn push_lengths<const N: usize>(attributes: [(&str, f64); N], out: &mut String) {
+    for (name, value) in attributes {
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        push_fixed2(value, out);
+        out.push('"');
     }
 }
 
-fn append_svg_stroke(stroke: Option<String>, out: &mut String) {
-    if let Some(stroke) = stroke {
-        out.push_str(&stroke);
+fn push_svg_fill(color: PlotColor, out: &mut String) {
+    out.push_str(" fill=\"");
+    push_color_hex(color, out);
+    out.push('"');
+    if color.a != 255 {
+        out.push_str(&svg_opacity_attr(color));
     }
 }
 
-fn svg_stroke_attrs(stroke: PlotStroke) -> String {
-    let mut attrs = format!(
-        " stroke=\"{}\" stroke-width=\"{:.2}\"",
-        plot_color_hex(stroke.color),
-        stroke.thickness
-    );
-    attrs.push_str(&svg_opacity_attr(stroke.color));
+fn push_svg_stroke(stroke: PlotStroke, out: &mut String) {
+    out.push_str(" stroke=\"");
+    push_color_hex(stroke.color, out);
+    out.push('"');
+    push_lengths([("stroke-width", stroke.thickness)], out);
+    if stroke.color.a != 255 {
+        out.push_str(&svg_opacity_attr(stroke.color));
+    }
     let dash = stroke.line_style.dash_pattern();
     if !dash.is_empty() {
-        attrs.push_str(" stroke-dasharray=\"");
+        out.push_str(" stroke-dasharray=\"");
         for (index, value) in dash.iter().enumerate() {
             if index > 0 {
-                attrs.push(' ');
+                out.push(' ');
             }
-            let _ = write!(attrs, "{:.2}", value * stroke.thickness);
+            push_fixed2(value * stroke.thickness, out);
         }
-        attrs.push('"');
+        out.push('"');
     }
-    attrs
+}
+
+fn push_color_hex(color: PlotColor, out: &mut String) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    out.push('#');
+    for channel in [color.r, color.g, color.b] {
+        for digit in [channel >> 4, channel & 15] {
+            out.push(char::from(DIGITS[usize::from(digit)]));
+        }
+    }
 }
 
 fn svg_opacity_attr(color: PlotColor) -> String {
@@ -1386,14 +1400,20 @@ fn svg_opacity_attr(color: PlotColor) -> String {
 }
 
 fn plot_color_hex(color: PlotColor) -> String {
-    format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+    let mut hex = String::with_capacity(7);
+    push_color_hex(color, &mut hex);
+    hex
 }
 
 // ---------------------------------------------------------------------------
 // MathML typesetting
 // ---------------------------------------------------------------------------
 
-fn escape_xml(text: &str) -> String {
+fn escape_xml(text: &str) -> Cow<'_, str> {
+    let is_special = |byte: u8| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\'');
+    if !text.bytes().any(is_special) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -1405,14 +1425,14 @@ fn escape_xml(text: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
-fn escape_html(text: &str) -> String {
+fn escape_html(text: &str) -> Cow<'_, str> {
     escape_xml(text)
 }
 
-fn escape_attr(text: &str) -> String {
+fn escape_attr(text: &str) -> Cow<'_, str> {
     escape_xml(text)
 }
 

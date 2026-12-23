@@ -40,9 +40,9 @@ pub use layout::{
 };
 pub use shaper::{DeterministicShaper, TextShaper};
 pub use tree::{
-    Accent, AccentKind, BigOperatorBox, Box, DerivativeBox, Fraction, IntegralBox, LayoutBox,
-    LimitBox, Matrix, PLACEHOLDER_GLYPH, Placeholder, ProgramBox, ProgramLine, Radical, Row,
-    Subscript, Superscript, SymbolicBox, Text, TextRole, TextStyle,
+    Accent, AccentKind, BigOperatorBox, Box, DerivativeBox, Fraction, IntegralBox, Label,
+    LayoutBox, LimitBox, Matrix, PLACEHOLDER_GLYPH, Placeholder, ProgramBox, ProgramLine, Radical,
+    Row, Subscript, Superscript, SymbolicBox, Text, TextRole, TextStyle,
 };
 
 use mathcrab_core::{
@@ -111,6 +111,9 @@ impl RenderText for Statement {
 pub(crate) fn format_number(value: f64) -> String {
     if value == 0.0 {
         "0".to_string()
+    } else if value.fract() == 0.0 && value.abs() < 1.0e15 {
+        // Integers print the same way but much faster.
+        (value as i64).to_string()
     } else {
         value.to_string()
     }

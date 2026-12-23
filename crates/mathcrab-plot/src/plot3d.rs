@@ -14,6 +14,8 @@
 //!   lighting, and emits deterministic [`PlotDrawOp`] primitives that render
 //!   identically on egui and in vector PDF export.
 
+use std::cmp::Reverse;
+
 use mathcrab_core::{
     ConditionalBranch, Dimension, Environment, Expr, IterationBounds, Number, ProgramStep, Value,
     lookup_unit_info,
@@ -25,13 +27,15 @@ use crate::eval::{
     EvaluatedPlot, ResolvedAxis, apply_named_function, parse_expression, resolve_axis,
 };
 use crate::geometry::{
-    Point, Rect, clip_polygon, clip_polyline, clip_segment, measure_text, rects_overlap,
+    Point, PolygonPoints, Rect, clip_polygon_into, clip_polyline, clip_segment, measure_text,
+    points_close, rects_overlap,
 };
 use crate::layout::{
     PlotDrawOp, PlotLayoutOptions, PlotScene, Stroke, TextAnchor, inflate_rect, rect_inside,
     text_label_rect,
 };
 use crate::model::{AxisScale, AxisSpec, Color, Plot, PlotLimits};
+use crate::specialize::specialize;
 
 /// Default 3D grid resolution per parameter axis (Mathcad `m_gridNDefault`).
 pub const DEFAULT_PLOT3D_GRID_RESOLUTION: usize = 41;
@@ -421,21 +425,18 @@ pub struct ProjectedPoint {
 /// Larger depths (farther from the camera) come first. Ties keep original
 /// input order for deterministic output.
 pub fn depth_order_back_to_front(depths: &[f64]) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..depths.len()).collect();
-    indices.sort_by(|&a, &b| {
-        let da = if depths[a].is_finite() {
-            depths[a]
-        } else {
-            0.0
-        };
-        let db = if depths[b].is_finite() {
-            depths[b]
-        } else {
-            0.0
-        };
-        db.total_cmp(&da).then_with(|| a.cmp(&b))
-    });
-    indices
+    // Integers ordered like `f64::total_cmp`, compared without indirection.
+    let key = |depth: f64| {
+        let bits = if depth.is_finite() { depth } else { 0.0 }.to_bits() as i64;
+        Reverse(bits ^ (((bits >> 63) as u64) >> 1) as i64)
+    };
+    let mut order: Vec<_> = depths
+        .iter()
+        .enumerate()
+        .map(|(index, &depth)| (key(depth), index))
+        .collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, index)| index).collect()
 }
 
 fn dot(a: Point3, b: Point3) -> f64 {
@@ -1593,11 +1594,13 @@ fn evaluate_surface_xy3d(
     let y_unit = y_spec.unit.as_deref().and_then(lookup_unit_info);
     let nx = resolution;
     let ny = resolution;
+    let (env, [expr]) = specialize([expr], env, &[param_x, param_y]);
+    let expr = &expr;
     let points = sample_grid(
         nx,
         ny,
         expr,
-        env,
+        &env,
         &mut budget.used,
         budget.max,
         |local, ix, iy| {
@@ -1649,11 +1652,13 @@ fn evaluate_parametric_surface3d(
 ) -> Result<Trace3DGeometry, PlotError> {
     let nx = resolution;
     let ny = resolution;
+    let (env, [expr]) = specialize([expr], env, &[param_x, param_y]);
+    let expr = &expr;
     let points = sample_grid(
         nx,
         ny,
         expr,
-        env,
+        &env,
         &mut budget.used,
         budget.max,
         |local, ix, iy| {
@@ -1750,45 +1755,79 @@ fn evaluate_curve3d(
 // Layout and software rendering
 // ---------------------------------------------------------------------------
 
-/// Drawing operations tagged with their distance from the camera.
-#[derive(Default)]
-struct Primitives {
-    ops: Vec<PlotDrawOp>,
-    /// Depth of each primitive and the end of its operations in `ops`.
-    spans: Vec<(f64, usize)>,
+/// Something to paint once everything farther away is on the canvas.
+enum Primitive<'a> {
+    Op(PlotDrawOp),
+    /// Cell of a surface, painted from its projected corners.
+    Cell {
+        surface: &'a Surface<'a>,
+        ix: u32,
+        iy: u32,
+    },
 }
 
-impl Primitives {
-    fn push(&mut self, depth: f64, op: PlotDrawOp) {
-        self.ops.push(op);
-        self.close(depth);
+/// Primitives and their distances from the camera.
+#[derive(Default)]
+struct Primitives<'a> {
+    items: Vec<Primitive<'a>>,
+    depths: Vec<f64>,
+}
+
+impl<'a> Primitives<'a> {
+    fn push(&mut self, depth: f64, item: Primitive<'a>) {
+        self.items.push(item);
+        self.depths.push(depth);
     }
 
-    /// End the primitive made of all operations added since the last one.
-    fn close(&mut self, depth: f64) {
-        if self.ops.len() > self.spans.last().map_or(0, |(_, end)| *end) {
-            self.spans.push((depth, self.ops.len()));
+    /// Append the drawing operations to `out`, farthest primitives first.
+    fn paint(mut self, area: Rect, out: &mut Vec<PlotDrawOp>) {
+        let order = depth_order_back_to_front(&self.depths);
+        // Clip every filled triangle first: their corners share one buffer.
+        let mut corners = Vec::with_capacity(order.len() * 6);
+        let mut ends = Vec::with_capacity(order.len() * 2);
+        for &index in &order {
+            if let Primitive::Cell { surface, ix, iy } = self.items[index]
+                && surface.spec.surface_fill
+            {
+                for triangle in surface.triangles(ix as usize, iy as usize) {
+                    clip_polygon_into(&triangle, area, &mut corners);
+                    ends.push(corners.len());
+                }
+            }
         }
-    }
-
-    /// Move everything into `out`, farthest primitives first.
-    fn paint(mut self, out: &mut Vec<PlotDrawOp>) {
-        let depths: Vec<f64> = self.spans.iter().map(|(depth, _)| *depth).collect();
-        out.reserve(self.ops.len());
-        for index in depth_order_back_to_front(&depths) {
-            let start = index
-                .checked_sub(1)
-                .map_or(0, |before| self.spans[before].1);
-            for op in &mut self.ops[start..self.spans[index].1] {
-                let taken = PlotDrawOp::Rect {
-                    rect: Rect::default(),
-                    fill: None,
-                    stroke: None,
-                };
-                out.push(std::mem::replace(op, taken));
+        let mut triangles = PolygonPoints::split(corners, ends);
+        out.reserve(order.len() * 4);
+        for index in order {
+            match &mut self.items[index] {
+                Primitive::Op(op) => out.push(take_op(op)),
+                Primitive::Cell { surface, ix, iy } => {
+                    let (ix, iy) = (*ix as usize, *iy as usize);
+                    if surface.spec.surface_fill {
+                        let fill = surface.color(ix, iy);
+                        let visible = triangles.by_ref().take(2).filter(|part| !part.is_empty());
+                        out.extend(visible.map(|points| PlotDrawOp::Polygon {
+                            points,
+                            fill,
+                            stroke: None,
+                        }));
+                    }
+                    if surface.spec.wireframe {
+                        surface.paint_wires(ix, iy, area, out);
+                    }
+                }
             }
         }
     }
+}
+
+/// Move `op` out, leaving an operation that owns nothing.
+fn take_op(op: &mut PlotDrawOp) -> PlotDrawOp {
+    let nothing = PlotDrawOp::Rect {
+        rect: Rect::default(),
+        fill: None,
+        stroke: None,
+    };
+    std::mem::replace(op, nothing)
 }
 
 /// Lay out an evaluated 3D plot into deterministic drawing operations.
@@ -1858,22 +1897,24 @@ pub(crate) fn layout_plot3d(
     if spec.show_axes {
         draw_box_and_axes(evaluated, camera, area, label_bounds, options, &mut ops);
     }
+    let surfaces: Vec<Surface> = evaluated
+        .traces
+        .iter()
+        .filter_map(|trace| Surface::project(trace, evaluated, camera, area))
+        .collect();
+    let mut remaining_surfaces = surfaces.iter();
     let mut primitives = Primitives::default();
     for trace in &evaluated.traces {
         match &trace.geometry {
-            Trace3DGeometry::Surface { nx, ny, points } => {
-                render_surface(
-                    trace,
-                    *nx,
-                    *ny,
-                    points,
-                    spec,
-                    &evaluated.z_axis,
-                    bounds,
-                    camera,
-                    area,
-                    &mut primitives,
-                );
+            Trace3DGeometry::Surface { .. } => {
+                // Traces without a paintable grid have no surface.
+                let next = remaining_surfaces.as_slice().first();
+                if next.is_some_and(|surface| std::ptr::eq(surface.trace, trace)) {
+                    remaining_surfaces
+                        .next()
+                        .into_iter()
+                        .for_each(|surface| surface.collect_cells(&mut primitives));
+                }
             }
             Trace3DGeometry::Curve { segments } => {
                 for segment in segments {
@@ -1909,18 +1950,18 @@ pub(crate) fn layout_plot3d(
                     };
                     primitives.push(
                         p.depth,
-                        PlotDrawOp::Point {
+                        Primitive::Op(PlotDrawOp::Point {
                             center: p.point,
                             symbol: crate::model::SymbolKind::Circle,
                             size: (trace.thickness * 1.6).max(2.2),
                             color,
-                        },
+                        }),
                     );
                 }
             }
         }
     }
-    primitives.paint(&mut ops);
+    primitives.paint(area, &mut ops);
     if reserve_colorbar {
         let ticks: Vec<(String, f64)> = evaluated
             .z_axis
@@ -1973,7 +2014,7 @@ fn push_curve_segment(
     trace: &EvaluatedTrace3D,
     projected: &[(Point, f64)],
     area: Rect,
-    primitives: &mut Primitives,
+    primitives: &mut Primitives<'_>,
 ) {
     if projected.len() < 2 {
         if projected.len() == 1 {
@@ -1983,12 +2024,12 @@ fn push_curve_segment(
             }
             primitives.push(
                 depth,
-                PlotDrawOp::Point {
+                Primitive::Op(PlotDrawOp::Point {
                     center: point,
                     symbol: crate::model::SymbolKind::Circle,
                     size: (trace.thickness * 1.6).max(2.0),
                     color: trace.color,
-                },
+                }),
             );
         }
         return;
@@ -1999,119 +2040,142 @@ fn push_curve_segment(
     for clipped in clip_polyline(&points, area) {
         primitives.push(
             depth,
-            PlotDrawOp::Polyline {
+            Primitive::Op(PlotDrawOp::Polyline {
                 points: clipped,
                 stroke,
-            },
+            }),
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_surface(
-    trace: &EvaluatedTrace3D,
+/// Grid point of a [`Surface`].
+#[derive(Clone, Copy)]
+struct SurfacePoint {
+    /// Position in the normalized scene cube.
+    normalized: Point3,
+    screen: Point,
+    depth: f64,
+    visible: bool,
+}
+
+/// A surface trace projected onto the canvas.
+struct Surface<'a> {
+    trace: &'a EvaluatedTrace3D,
+    spec: &'a Plot3DSpec,
+    z_axis: &'a ResolvedAxis,
+    basis: CameraBasis,
     nx: usize,
     ny: usize,
-    points: &[Point3],
-    spec: &Plot3DSpec,
-    z_axis: &ResolvedAxis,
-    bounds: Bounds3,
-    camera: Camera3D,
-    area: Rect,
-    primitives: &mut Primitives,
-) {
-    if nx < 2 || ny < 2 || points.len() < nx * ny {
-        return;
+    /// Row-major samples in axis units.
+    samples: &'a [Point3],
+    points: Vec<SurfacePoint>,
+}
+
+impl<'a> Surface<'a> {
+    /// `None` when the trace is no surface or has no complete cell.
+    fn project(
+        trace: &'a EvaluatedTrace3D,
+        plot: &'a EvaluatedPlot3D,
+        camera: Camera3D,
+        area: Rect,
+    ) -> Option<Self> {
+        let Trace3DGeometry::Surface { nx, ny, points } = &trace.geometry else {
+            return None;
+        };
+        let (nx, ny) = (*nx, *ny);
+        if nx < 2 || ny < 2 {
+            return None;
+        }
+        let samples = points.get(..nx * ny)?;
+        let basis = camera.basis();
+        let project = |&sample: &Point3| {
+            let normalized = plot.bounds.normalize(sample);
+            let projected = camera.project_with(basis, normalized, area);
+            SurfacePoint {
+                normalized,
+                screen: projected.point,
+                depth: projected.depth,
+                visible: projected.visible && sample.is_finite(),
+            }
+        };
+        Some(Self {
+            trace,
+            spec: &plot.spec,
+            z_axis: &plot.z_axis,
+            basis,
+            nx,
+            ny,
+            samples,
+            points: samples.iter().map(project).collect(),
+        })
     }
-    let basis = camera.basis();
-    let (right, up, forward, _) = basis;
-    let light = normalize3(Point3::new(-0.35, 0.55, -0.76)).unwrap_or(Point3::new(0.0, 0.0, -1.0));
-    let mut normalized = Vec::with_capacity(nx * ny);
-    let mut projected = Vec::with_capacity(nx * ny);
-    for &point in points.iter().take(nx * ny) {
-        if point.is_finite() {
-            let n = bounds.normalize(point);
-            normalized.push(n);
-            projected.push(camera.project_with(basis, n, area));
-        } else {
-            normalized.push(Point3::new(f64::NAN, f64::NAN, f64::NAN));
-            projected.push(ProjectedPoint {
-                point: Point::default(),
-                view_x: 0.0,
-                view_y: 0.0,
-                view_z: 0.0,
-                depth: 0.0,
-                visible: false,
-            });
+
+    /// Indices of the corners of a cell, going around it.
+    fn corners(&self, ix: usize, iy: usize) -> [usize; 4] {
+        let a = iy * self.nx + ix;
+        let d = a + self.nx;
+        [a, a + 1, d + 1, d]
+    }
+
+    fn collect_cells(&'a self, primitives: &mut Primitives<'a>) {
+        let cells = (self.nx - 1) * (self.ny - 1);
+        primitives.items.reserve(cells);
+        primitives.depths.reserve(cells);
+        for iy in 0..self.ny - 1 {
+            for ix in 0..self.nx - 1 {
+                let [a, b, c, d] = self.corners(ix, iy).map(|index| &self.points[index]);
+                if a.visible && b.visible && c.visible && d.visible {
+                    let depth = (a.depth + b.depth + c.depth + d.depth) * 0.25;
+                    let (ix, iy) = (ix as u32, iy as u32);
+                    let surface = self;
+                    primitives.push(depth, Primitive::Cell { surface, ix, iy });
+                }
+            }
         }
     }
-    let cells = (nx - 1) * (ny - 1);
-    primitives.ops.reserve(cells * 4);
-    primitives.spans.reserve(cells);
-    let wire_stroke = Stroke::new(
-        Color::rgba(35, 35, 35, 200),
-        0.55,
-        crate::model::LineStyle::Solid,
-    );
-    for iy in 0..ny - 1 {
-        for ix in 0..nx - 1 {
-            let a = iy * nx + ix;
-            let b = a + 1;
-            let d = a + nx;
-            let c = d + 1;
-            let corners = [a, b, c, d];
-            if corners.iter().any(|&idx| !projected[idx].visible) {
-                continue;
-            }
-            let pa = projected[a];
-            let pb = projected[b];
-            let pc = projected[c];
-            let pd = projected[d];
-            let depth = (pa.depth + pb.depth + pc.depth + pd.depth) * 0.25;
-            let cell_ops = &mut primitives.ops;
-            if spec.surface_fill {
-                let z_avg = (points[a].z + points[b].z + points[c].z + points[d].z) * 0.25;
-                let t = normalize_z(z_avg, z_axis);
-                let base = if spec.use_colormap && spec.colormap != ColorMap::None {
-                    spec.colormap.sample(t)
-                } else {
-                    trace.color
-                };
-                let na = normalized[a];
-                let nb = normalized[b];
-                let nd = normalized[d];
-                let edge1 = Point3::new(nb.x - na.x, nb.y - na.y, nb.z - na.z);
-                let edge2 = Point3::new(nd.x - na.x, nd.y - na.y, nd.z - na.z);
-                let normal = normalize3(cross(edge1, edge2)).unwrap_or(Point3::new(0.0, 0.0, 1.0));
-                let n_view = Point3::new(dot(normal, right), dot(normal, up), dot(normal, forward));
-                let diffuse = dot(n_view, light).abs().clamp(0.0, 1.0);
-                let shade = 0.32 + 0.68 * diffuse;
-                let shaded = shade_color(base, shade);
-                for triangle in [
-                    [pa.point, pb.point, pc.point],
-                    [pa.point, pc.point, pd.point],
-                ] {
-                    let clipped = clip_polygon(&triangle, area);
-                    if clipped.len() >= 3 {
-                        cell_ops.push(PlotDrawOp::Polygon {
-                            points: clipped,
-                            fill: shaded,
-                            stroke: None,
-                        });
-                    }
-                }
-            }
-            if spec.wireframe {
-                push_clipped_line(cell_ops, pa.point, pb.point, wire_stroke, area);
-                push_clipped_line(cell_ops, pa.point, pd.point, wire_stroke, area);
-                if ix == nx - 2 {
-                    push_clipped_line(cell_ops, pb.point, pc.point, wire_stroke, area);
-                }
-                if iy == ny - 2 {
-                    push_clipped_line(cell_ops, pd.point, pc.point, wire_stroke, area);
-                }
-            }
-            primitives.close(depth);
+
+    fn triangles(&self, ix: usize, iy: usize) -> [[Point; 3]; 2] {
+        let [a, b, c, d] = self.corners(ix, iy).map(|index| self.points[index].screen);
+        [[a, b, c], [a, c, d]]
+    }
+
+    /// Shaded fill color of a cell.
+    fn color(&self, ix: usize, iy: usize) -> Color {
+        let corners = self.corners(ix, iy);
+        let base = if self.spec.use_colormap && self.spec.colormap != ColorMap::None {
+            let [a, b, c, d] = corners.map(|index| self.samples[index].z);
+            let z_avg = (a + b + c + d) * 0.25;
+            self.spec.colormap.sample(normalize_z(z_avg, self.z_axis))
+        } else {
+            self.trace.color
+        };
+        let [a, b, _, d] = corners.map(|index| self.points[index].normalized);
+        let edge1 = Point3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+        let edge2 = Point3::new(d.x - a.x, d.y - a.y, d.z - a.z);
+        let normal = normalize3(cross(edge1, edge2)).unwrap_or(Point3::new(0.0, 0.0, 1.0));
+        let (right, up, forward, _) = self.basis;
+        let n_view = Point3::new(dot(normal, right), dot(normal, up), dot(normal, forward));
+        let light =
+            normalize3(Point3::new(-0.35, 0.55, -0.76)).unwrap_or(Point3::new(0.0, 0.0, -1.0));
+        let diffuse = dot(n_view, light).abs().clamp(0.0, 1.0);
+        shade_color(base, 0.32 + 0.68 * diffuse)
+    }
+
+    /// Paint the grid lines a cell starts, and those closing the last cells.
+    fn paint_wires(&self, ix: usize, iy: usize, area: Rect, out: &mut Vec<PlotDrawOp>) {
+        let stroke = Stroke::new(
+            Color::rgba(35, 35, 35, 200),
+            0.55,
+            crate::model::LineStyle::Solid,
+        );
+        let [a, b, c, d] = self.corners(ix, iy).map(|index| self.points[index].screen);
+        push_clipped_line(out, a, b, stroke, area);
+        push_clipped_line(out, a, d, stroke, area);
+        if ix == self.nx - 2 {
+            push_clipped_line(out, b, c, stroke, area);
+        }
+        if iy == self.ny - 2 {
+            push_clipped_line(out, d, c, stroke, area);
         }
     }
 }
@@ -2123,8 +2187,14 @@ fn push_clipped_line(
     stroke: Stroke,
     area: Rect,
 ) {
-    if let Some((from, to)) = clip_segment(from, to, area)
-        && ((from.x - to.x).abs() > 1.0e-9 || (from.y - to.y).abs() > 1.0e-9)
+    // Segments inside the rectangle come back unchanged.
+    let clipped = if area.surrounds(from) && area.surrounds(to) {
+        Some((from, to))
+    } else {
+        clip_segment(from, to, area)
+    };
+    if let Some((from, to)) = clipped
+        && !points_close(from, to)
     {
         ops.push(PlotDrawOp::Line { from, to, stroke });
     }

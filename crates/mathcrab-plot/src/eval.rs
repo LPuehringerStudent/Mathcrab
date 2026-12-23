@@ -17,6 +17,7 @@ use crate::model::{
     PlotKind, PlotLimits, SamplingConfig, TraceDomain, TraceSpec, TraceStyle,
 };
 use crate::parallel;
+use crate::specialize::specialize;
 use crate::ticks::{
     auto_range_for_axis, format_tick, format_tick_with_step, linear_ticks_with_step, log10_ticks,
     nice_linear_step,
@@ -1624,12 +1625,13 @@ fn evaluate_xy_trace_raw(
                 });
             }
             let eval_params = AdaptiveParams::from_limits(limits)?;
+            let (env, [y_expr]) = specialize([&y_expr], env, &[&param_name]);
             let exprs = [&y_expr];
             adaptive_sample(
                 start,
                 end,
                 &eval_params,
-                env,
+                &env,
                 &exprs,
                 budget,
                 |local, budget, t_display| {
@@ -1842,12 +1844,14 @@ fn parametric_sample(
         })
         .unwrap_or_else(|| parameter.to_string());
     let eval_params = AdaptiveParams::from_limits(limits)?;
+    let (env, [x_expr, y_expr]) = specialize([x_expr, y_expr], env, &[&param_name]);
+    let (x_expr, y_expr) = (&x_expr, &y_expr);
     let exprs = [x_expr, y_expr];
     adaptive_sample(
         min,
         max,
         &eval_params,
-        env,
+        &env,
         &exprs,
         budget,
         |local, budget, t| {
@@ -1889,12 +1893,13 @@ fn evaluate_polar_trace_raw(
             let axis = &plot.x_axes[trace.x_axis];
             let (param_name, start, end) = polar_theta_domain(axis, trace, index)?;
             let eval_params = AdaptiveParams::from_limits(limits)?;
+            let (env, [r_expr]) = specialize([&r_expr], env, &[&param_name, "theta", "θ"]);
             let exprs = [&r_expr];
             adaptive_sample(
                 start,
                 end,
                 &eval_params,
-                env,
+                &env,
                 &exprs,
                 budget,
                 |local, budget, theta| {
@@ -2123,12 +2128,15 @@ fn parametric_polar_sample(
         })
         .unwrap_or_else(|| parameter.to_string());
     let eval_params = AdaptiveParams::from_limits(limits)?;
+    let parameters = [&param_name, "theta", "θ"];
+    let (env, [r_expr, theta_expr]) = specialize([r_expr, theta_expr], env, &parameters);
+    let (r_expr, theta_expr) = (&r_expr, &theta_expr);
     let exprs = [r_expr, theta_expr];
     adaptive_sample(
         min,
         max,
         &eval_params,
-        env,
+        &env,
         &exprs,
         budget,
         |local, budget, t| {

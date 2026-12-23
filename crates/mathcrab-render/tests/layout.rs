@@ -92,7 +92,7 @@ fn assert_invariants(node: &LayoutBox) {
 
 fn collect_text(node: &LayoutBox, out: &mut Vec<String>) {
     match node {
-        LayoutBox::Text(text) => out.push(text.text.clone()),
+        LayoutBox::Text(text) => out.push(text.text.to_string()),
         LayoutBox::Row(row) => {
             for child in &row.children {
                 collect_text(child, out);

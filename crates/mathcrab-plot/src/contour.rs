@@ -15,13 +15,14 @@ use mathcrab_core::{Dimension, Environment, Expr, Number, Value, lookup_unit_inf
 use crate::bindings::draws_random;
 use crate::error::PlotError;
 use crate::eval::{EvaluatedPlot, apply_named_function, parse_expression};
-use crate::geometry::{Point, Rect, TextMetrics, clip_polyline, measure_text};
+use crate::geometry::{Point, PolygonPoints, Rect, TextMetrics, clip_polyline, measure_text};
 use crate::layout::{
-    LayoutInfo, PlotDrawOp, PlotLayoutOptions, PlotScene, Stroke, TextAnchor, compute_layout,
-    draw_axes_xy, draw_grid_xy, draw_title, map_axis_value,
+    AxisMap, LayoutInfo, PlotDrawOp, PlotLayoutOptions, PlotScene, Stroke, TextAnchor,
+    compute_layout, draw_axes_xy, draw_grid_xy, draw_title,
 };
 use crate::model::{Color, LineStyle, Plot, PlotLimits};
 use crate::parallel;
+use crate::specialize::specialize;
 
 /// Default contour sampling resolution per axis.
 pub const DEFAULT_CONTOUR_GRID_RESOLUTION: usize = 61;
@@ -474,7 +475,7 @@ pub struct ContourBandPolygon {
     /// Band index into the sorted contour levels (`0..levels.len() - 1`).
     pub band: usize,
     /// Convex polygon vertices in grid data coordinates.
-    pub points: Vec<Point>,
+    pub points: PolygonPoints,
 }
 
 /// Fully evaluated contour data and generated geometry.
@@ -490,10 +491,17 @@ pub struct EvaluatedContour {
     pub levels: Vec<f64>,
     /// Extracted isolines in data coordinates.
     pub isolines: Vec<ContourIsoline>,
-    /// Filled band polygons in data coordinates.
-    pub bands: Vec<ContourBandPolygon>,
     /// Effective contour options used for evaluation/layout.
     pub spec: ContourSpec,
+}
+
+impl EvaluatedContour {
+    /// Filled band polygons in data coordinates.
+    pub fn bands(&self) -> Vec<ContourBandPolygon> {
+        self.grid
+            .as_ref()
+            .map_or_else(Vec::new, |grid| extract_filled_bands(grid, &self.levels))
+    }
 }
 
 /// Dense index of a grid edge: horizontal edges first, then vertical ones,
@@ -547,8 +555,7 @@ pub fn extract_isolines(grid: &ContourGrid, levels: &[f64]) -> Vec<ContourIsolin
                     continue;
                 };
                 let z = corners.map(|corner| corner.z);
-                let low = z.into_iter().fold(f64::INFINITY, f64::min);
-                let high = z.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                let (low, high) = z_extent(&corners);
                 let center = (z[0] + z[1] + z[2] + z[3]) * 0.25;
                 let e0 = ix * grid.ny + iy;
                 let e1 = vertical + (ix + 1) * grid.ny + iy;
@@ -654,89 +661,102 @@ fn stitch_segments(
 /// Sutherland-Hodgman clipping; the first and last bands also cover values
 /// below/above the outermost levels so the entire plot area is filled.
 pub fn extract_filled_bands(grid: &ContourGrid, levels: &[f64]) -> Vec<ContourBandPolygon> {
-    if grid.nx < 2 || grid.ny < 2 || levels.len() < 2 {
-        return Vec::new();
-    }
-    let band_count = levels.len() - 1;
-    let mut out = Vec::with_capacity((grid.nx - 1) * (grid.ny - 1) * 2);
-    for iy in 0..grid.ny - 1 {
-        for ix in 0..grid.nx - 1 {
-            let Some(corners) = cell_corners(grid, ix, iy) else {
-                continue;
-            };
-            let cell = corners.map(|corner| (Point::new(corner.x, corner.y), corner.z));
-            let z = corners.map(|corner| corner.z);
-            let low = z.into_iter().fold(f64::INFINITY, f64::min);
-            let high = z.into_iter().fold(f64::NEG_INFINITY, f64::max);
-            for band in 0..band_count {
-                let lo = levels[band];
-                let hi = levels[band + 1];
-                if high < lo || low > hi {
+    let BandPolygons { corners, polygons } = BandPolygons::extract(grid, levels, Some);
+    let ends = polygons.iter().map(|&(_, end)| end as usize);
+    PolygonPoints::split(corners, ends)
+        .zip(&polygons)
+        .map(|(points, &(band, _))| ContourBandPolygon {
+            band: band as usize,
+            points,
+        })
+        .collect()
+}
+
+/// Filled band polygons sharing one corner buffer.
+#[derive(Default)]
+struct BandPolygons {
+    corners: Vec<Point>,
+    /// Band and end of each polygon in `corners`.
+    polygons: Vec<(u32, u32)>,
+}
+
+impl BandPolygons {
+    /// Cut every cell of `grid` into bands and place the corners with `map`.
+    ///
+    /// Polygons with a corner that `map` cannot place are left out.
+    fn extract(grid: &ContourGrid, levels: &[f64], map: impl Fn(Point) -> Option<Point>) -> Self {
+        if grid.nx < 2 || grid.ny < 2 || levels.len() < 2 {
+            return Self::default();
+        }
+        let band_count = levels.len() - 1;
+        let cells = (grid.nx - 1) * (grid.ny - 1);
+        let mut out = Self {
+            corners: Vec::with_capacity(cells * 6),
+            polygons: Vec::with_capacity(cells * 3 / 2),
+        };
+        let (mut above, mut below) = (ClippedCell::default(), ClippedCell::default());
+        for iy in 0..grid.ny - 1 {
+            for ix in 0..grid.nx - 1 {
+                let Some(corners) = cell_corners(grid, ix, iy) else {
                     continue;
+                };
+                let cell = corners.map(|corner| (Point::new(corner.x, corner.y), corner.z));
+                let (low, high) = z_extent(&corners);
+                for (band, limits) in levels.windows(2).enumerate() {
+                    let (lo, hi) = (limits[0], limits[1]);
+                    if high < lo || low > hi {
+                        continue;
+                    }
+                    let mut polygon: &[(Point, f64)] = &cell;
+                    if band > 0 && low < lo {
+                        polygon = above.clip(polygon, lo, |z| z >= lo);
+                    }
+                    if band + 1 < band_count && high > hi {
+                        polygon = below.clip(polygon, hi, |z| z <= hi);
+                    }
+                    if polygon.len() < 3 || polygon_area(polygon).abs() <= 1.0e-12 {
+                        continue;
+                    }
+                    let start = out.corners.len();
+                    out.corners
+                        .extend(polygon.iter().map_while(|(point, _)| map(*point)));
+                    if out.corners.len() - start < polygon.len() {
+                        out.corners.truncate(start);
+                        continue;
+                    }
+                    out.polygons.push((band as u32, out.corners.len() as u32));
                 }
-                let mut polygon = CellPolygon::new(&cell);
-                if band > 0 && low < lo {
-                    polygon = polygon.clip(lo, true);
-                }
-                if band + 1 < band_count && high > hi {
-                    polygon = polygon.clip(hi, false);
-                }
-                let corners = polygon.corners();
-                if corners.len() < 3 {
-                    continue;
-                }
-                let points: Vec<Point> = corners.iter().map(|(point, _)| *point).collect();
-                if polygon_area(&points).abs() <= 1.0e-12 {
-                    continue;
-                }
-                out.push(ContourBandPolygon { band, points });
             }
         }
+        out
     }
-    out
 }
 
-/// Grid cell cut by at most two levels. Its corners form a cycle of `z`
-/// values, so a cut adds at most two corners.
-#[derive(Clone, Copy)]
-struct CellPolygon {
+/// Scratch space for a grid cell cut by at most two levels. Its corners form a
+/// cycle of `z` values, so a cut adds at most two corners.
+#[derive(Default)]
+struct ClippedCell {
     corners: [(Point, f64); 8],
-    len: usize,
 }
 
-impl CellPolygon {
-    fn new(cell: &[(Point, f64); 4]) -> Self {
-        let mut corners = [(Point::default(), 0.0); 8];
-        corners[..4].copy_from_slice(cell);
-        Self { corners, len: 4 }
-    }
-
-    fn corners(&self) -> &[(Point, f64)] {
-        &self.corners[..self.len]
-    }
-
-    /// Keep the part above or below `threshold`.
-    fn clip(&self, threshold: f64, keep_above: bool) -> Self {
-        let mut out = Self {
-            corners: self.corners,
-            len: 0,
-        };
+impl ClippedCell {
+    /// Keep the part of `polygon` that is `inside` the cut at `threshold`.
+    fn clip(
+        &mut self,
+        polygon: &[(Point, f64)],
+        threshold: f64,
+        inside: impl Fn(f64) -> bool,
+    ) -> &[(Point, f64)] {
+        let mut len = 0;
         let mut push = |corner| {
-            out.corners[out.len] = corner;
-            out.len += 1;
+            self.corners[len] = corner;
+            len += 1;
         };
-        let inside = |z: f64| {
-            if keep_above {
-                z >= threshold
-            } else {
-                z <= threshold
-            }
-        };
-        let Some(&(mut previous)) = self.corners().last() else {
-            return *self;
-        };
-        for &corner in self.corners() {
-            if inside(corner.1) != inside(previous.1) {
+        let mut previous = polygon[polygon.len() - 1];
+        let mut previous_inside = inside(previous.1);
+        for &corner in polygon {
+            let corner_inside = inside(corner.1);
+            if corner_inside != previous_inside {
                 let dz = corner.1 - previous.1;
                 let t = if dz.abs() <= f64::EPSILON {
                     0.5
@@ -749,20 +769,27 @@ impl CellPolygon {
                 );
                 push((point, threshold));
             }
-            if inside(corner.1) {
+            if corner_inside {
                 push(corner);
             }
             previous = corner;
+            previous_inside = corner_inside;
         }
-        out
+        &self.corners[..len]
     }
 }
 
-fn polygon_area(points: &[Point]) -> f64 {
+/// Lowest and highest corner value.
+fn z_extent(corners: &[ContourNode; 4]) -> (f64, f64) {
+    let [a, b, c, d] = corners.map(|corner| corner.z);
+    (a.min(b).min(c.min(d)), a.max(b).max(c.max(d)))
+}
+
+fn polygon_area(corners: &[(Point, f64)]) -> f64 {
     let mut sum = 0.0;
-    for index in 0..points.len() {
-        let a = points[index];
-        let b = points[(index + 1) % points.len()];
+    for index in 0..corners.len() {
+        let a = corners[index].0;
+        let b = corners[(index + 1) % corners.len()].0;
         sum += a.x * b.y - b.x * a.y;
     }
     sum * 0.5
@@ -899,7 +926,6 @@ pub fn evaluate_contour_plot(
                 z_max: 0.0,
                 levels: Vec::new(),
                 isolines: Vec::new(),
-                bands: Vec::new(),
                 spec,
             },
             x_axis,
@@ -1008,7 +1034,6 @@ pub fn evaluate_contour_plot(
         ));
     }
     let isolines = extract_isolines(&grid, &levels);
-    let bands = extract_filled_bands(&grid, &levels);
     Ok((
         EvaluatedContour {
             grid: Some(grid),
@@ -1016,7 +1041,6 @@ pub fn evaluate_contour_plot(
             z_max,
             levels,
             isolines,
-            bands,
             spec,
         },
         x_axis,
@@ -1204,11 +1228,13 @@ fn contour_grid_from_function(
     };
     let nx = resolution;
     let ny = resolution;
+    let (env, [expr]) = specialize([expr], env, &["x", "y"]);
+    let expr = &expr;
     let nodes = sample_grid(
         nx,
         ny,
         expr,
-        env,
+        &env,
         &mut budget.used,
         budget.max,
         |local, ix, iy| {
@@ -1348,38 +1374,31 @@ pub(crate) fn layout_contour(
     let x_axis = plot.x_axes.first();
     let y_axis = plot.y_axes.first();
     if let (Some(x_axis), Some(y_axis)) = (x_axis, y_axis) {
+        let maps = AxisMap::new(x_axis, area.left(), area.right()).zip(AxisMap::new(
+            y_axis,
+            area.bottom(),
+            area.top(),
+        ));
         let map_point = |point: Point| -> Option<Point> {
-            let px = map_axis_value(point.x, x_axis, area.left(), area.right())?;
-            let py = map_axis_value(point.y, y_axis, area.bottom(), area.top())?;
-            Some(Point::new(px, py))
+            let (x_map, y_map) = maps.as_ref()?;
+            Some(Point::new(x_map.map(point.x)?, y_map.map(point.y)?))
         };
         if contour.spec.filled && contour.spec.colormap != ColorMap::None {
             let fills: Vec<Color> = (0..contour.levels.len())
                 .map(|band| band_color(band, &contour.levels, contour.spec.colormap))
                 .collect();
-            ops.reserve(contour.bands.len());
-            for band in &contour.bands {
-                let Some(&fill) = fills.get(band.band) else {
-                    continue;
-                };
-                let mut points = Vec::with_capacity(band.points.len());
-                let mut valid = true;
-                for &point in &band.points {
-                    let Some(mapped) = map_point(point) else {
-                        valid = false;
-                        break;
-                    };
-                    points.push(mapped);
-                }
-                if !valid || points.len() < 3 {
-                    continue;
-                }
-                ops.push(PlotDrawOp::Polygon {
+            let BandPolygons { corners, polygons } = match &contour.grid {
+                Some(grid) => BandPolygons::extract(grid, &contour.levels, map_point),
+                None => BandPolygons::default(),
+            };
+            let ends = polygons.iter().map(|&(_, end)| end as usize);
+            ops.extend(PolygonPoints::split(corners, ends).zip(&polygons).map(
+                |(points, &(band, _))| PlotDrawOp::Polygon {
                     points,
-                    fill,
+                    fill: fills[band as usize],
                     stroke: None,
-                });
-            }
+                },
+            ));
         }
         let stroke = Stroke::new(
             contour.spec.line_color,

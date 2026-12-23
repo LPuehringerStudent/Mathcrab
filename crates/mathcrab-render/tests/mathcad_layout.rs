@@ -117,7 +117,7 @@ fn collect_texts(node: &LayoutBox, out: &mut Vec<Text>) {
 fn text_strings(node: &LayoutBox) -> Vec<String> {
     let mut runs = Vec::new();
     collect_texts(node, &mut runs);
-    runs.into_iter().map(|t| t.text).collect()
+    runs.into_iter().map(|t| t.text.into()).collect()
 }
 
 fn is_si_unit(name: &str) -> bool {

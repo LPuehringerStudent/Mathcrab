@@ -1778,7 +1778,7 @@ fn render_bridge_constants_rect_sanitization_and_unicode_width_estimate() {
 fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
     // Empty text box emits zero ops.
     let empty_text = LayoutBox::Text(Text {
-        text: String::new(),
+        text: "".into(),
         font_size: 12.0,
         style: TextStyle::NORMAL,
         metrics: Metrics::ZERO,
@@ -1790,7 +1790,7 @@ fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
 
     // Non-empty text preserves bold, italic, and source range.
     let styled_text = LayoutBox::Text(Text {
-        text: "λ".to_string(),
+        text: "λ".into(),
         font_size: 14.0,
         style: TextStyle {
             italic: true,
@@ -1868,7 +1868,7 @@ fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
 fn render_bridge_malformed_non_finite_boxes_never_panic_and_emit_finite_ops() {
     let nan_metrics = Metrics::new(Width(f32::NAN), Height(-5.0), Baseline(f32::INFINITY));
     let leaf = LayoutBox::Text(Text {
-        text: "a".to_string(),
+        text: "a".into(),
         font_size: f32::NAN,
         style: TextStyle::NORMAL,
         metrics: nan_metrics,
@@ -1914,7 +1914,7 @@ fn render_bridge_malformed_non_finite_boxes_never_panic_and_emit_finite_ops() {
             gap: Width(f32::INFINITY),
             sign_width: Width(f32::NAN),
         }),
-        LayoutBox::Matrix(Matrix {
+        LayoutBox::Matrix(Box::new(Matrix {
             metrics: nan_metrics,
             rows: vec![vec![], vec![]],
             column_widths: vec![],
@@ -1922,7 +1922,7 @@ fn render_bridge_malformed_non_finite_boxes_never_panic_and_emit_finite_ops() {
             row_baselines: vec![],
             column_gap: Width(f32::NAN),
             row_gap: Height(f32::NAN),
-        }),
+        })),
     ];
 
     for node in &boxes {
@@ -1994,7 +1994,7 @@ fn render_bridge_depth_cap_op_cap_and_matrix_dim_cap_are_enforced() {
 
     // Matrix with > MAX_MATRIX_DIM columns caps emitted ops at MAX_MATRIX_DIM.
     let wide_row = vec![leaf.clone(); MAX_MATRIX_DIM + 25];
-    let wide_matrix = LayoutBox::Matrix(Matrix {
+    let wide_matrix = LayoutBox::Matrix(Box::new(Matrix {
         metrics: Metrics::ZERO,
         rows: vec![wide_row],
         column_widths: vec![],
@@ -2002,7 +2002,7 @@ fn render_bridge_depth_cap_op_cap_and_matrix_dim_cap_are_enforced() {
         row_baselines: vec![],
         column_gap: Width(0.0),
         row_gap: Height(0.0),
-    });
+    }));
     assert_eq!(
         layout_to_draw_ops(&wide_matrix, Point::default()).len(),
         MAX_MATRIX_DIM
@@ -2010,7 +2010,7 @@ fn render_bridge_depth_cap_op_cap_and_matrix_dim_cap_are_enforced() {
 
     // Op cap: 60 rows * 4000 cells = 240_000 > MAX_DRAW_OPS (200_000).
     let row_4000 = vec![leaf; 4000];
-    let huge_matrix = LayoutBox::Matrix(Matrix {
+    let huge_matrix = LayoutBox::Matrix(Box::new(Matrix {
         metrics: Metrics::ZERO,
         rows: vec![row_4000; 60],
         column_widths: vec![],
@@ -2018,7 +2018,7 @@ fn render_bridge_depth_cap_op_cap_and_matrix_dim_cap_are_enforced() {
         row_baselines: vec![],
         column_gap: Width(0.0),
         row_gap: Height(0.0),
-    });
+    }));
     assert_eq!(
         layout_to_draw_ops(&huge_matrix, Point::default()).len(),
         MAX_DRAW_OPS
