@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use super::patterns::sign_hint;
 use super::{CalculusResult, IntCtx};
-use crate::assume::Condition;
+use crate::assume::{AssumptionSet, Condition};
 use crate::command::{LimitDirection, LimitResult};
 use crate::error::{CancelFlag, SymbolicBudget, SymbolicError, checkpoint};
 use crate::expr::{BuiltinFunction, Symbol, SymbolicExpr, SymbolicFunction};
@@ -19,6 +19,8 @@ use crate::util;
 
 /// Points scanned for interior poles.
 const SCAN_POINTS: usize = 400;
+/// Jumps of an antiderivative added up before giving up.
+const MAX_JUMPS: f64 = 100.0;
 /// Trial values for free parameters, as `(numerator step, offset)` over 10.
 const PARAMETER_SETS: [(i128, i128); 2] = [(7, 13), (4, 6)];
 
@@ -27,7 +29,7 @@ pub(super) fn definite_integral(
     variable: &Symbol,
     lower: &SymbolicExpr,
     upper: &SymbolicExpr,
-    budget: &SymbolicBudget,
+    (assumptions, budget): (&AssumptionSet, &SymbolicBudget),
     cancel: &dyn CancelFlag,
 ) -> Result<CalculusResult, SymbolicError> {
     let definite = Definite {
@@ -35,6 +37,7 @@ pub(super) fn definite_integral(
         variable,
         lower,
         upper,
+        assumptions,
         budget,
         cancel,
     };
@@ -52,6 +55,19 @@ pub(super) fn definite_integral(
     }
     let mut ctx = IntCtx::new(budget, cancel);
     let antiderivative = ctx.integrate(expr, variable, 1)?;
+    let jumps = definite.tangent_poles(&antiderivative)?;
+    if !jumps.is_empty() {
+        let value = definite.sum_between(&antiderivative, &jumps)?;
+        if !trials.is_empty() && trials.iter().all(|trial| trial.contradicts(&value)) {
+            return Err(unsupported(
+                "the antiderivative is not continuous on the integration interval",
+            ));
+        }
+        return Ok(CalculusResult {
+            expr: value,
+            conditions: ctx.conditions.into_iter().collect(),
+        });
+    }
     let at_upper = definite.endpoint(&antiderivative, upper, LimitDirection::Left)?;
     let at_lower = definite.endpoint(&antiderivative, lower, LimitDirection::Right)?;
     let value = match (at_upper, at_lower) {
@@ -95,6 +111,7 @@ struct Definite<'a> {
     variable: &'a Symbol,
     lower: &'a SymbolicExpr,
     upper: &'a SymbolicExpr,
+    assumptions: &'a AssumptionSet,
     budget: &'a SymbolicBudget,
     cancel: &'a dyn CancelFlag,
 }
@@ -141,9 +158,167 @@ impl Definite<'_> {
             self.variable,
             bound,
             direction,
-            self.budget,
+            (self.assumptions, self.budget),
             self.cancel,
         )
+    }
+
+    /// Poles of the tangents of an antiderivative between the bounds, both
+    /// included, in ascending order. An antiderivative in `tan(x/2)` jumps
+    /// there although the integrand is smooth.
+    fn tangent_poles(
+        &self,
+        antiderivative: &SymbolicExpr,
+    ) -> Result<Vec<SymbolicExpr>, SymbolicError> {
+        fn collect<'e>(
+            expr: &'e SymbolicExpr,
+            variable: &Symbol,
+            found: &mut Vec<&'e SymbolicExpr>,
+        ) {
+            match expr {
+                SymbolicExpr::Add(children)
+                | SymbolicExpr::Mul(children)
+                | SymbolicExpr::Call { args: children, .. } => {
+                    if let SymbolicExpr::Call {
+                        function: SymbolicFunction::Builtin(BuiltinFunction::Tan),
+                        args,
+                    } = expr
+                        && let [arg] = args.as_slice()
+                        && arg.contains_symbol(variable)
+                        && !found.contains(&arg)
+                    {
+                        found.push(arg);
+                    }
+                    for child in children {
+                        collect(child, variable, found);
+                    }
+                }
+                SymbolicExpr::Pow { base, exponent } => {
+                    collect(base, variable, found);
+                    collect(exponent, variable, found);
+                }
+                _ => {}
+            }
+        }
+        let (budget, cancel) = (self.budget, self.cancel);
+        let (Some(lower), Some(upper)) = (bound_value(self.lower), bound_value(self.upper)) else {
+            return Ok(Vec::new());
+        };
+        let (low, high) = (lower.min(upper), lower.max(upper));
+        let mut arguments = Vec::new();
+        collect(antiderivative, self.variable, &mut arguments);
+        let mut poles: Vec<(f64, SymbolicExpr)> = Vec::new();
+        for argument in arguments {
+            let Some((slope, offset)) =
+                util::split_linear(argument, self.variable, budget, cancel)?
+            else {
+                continue;
+            };
+            let (Some(a), Some(b)) = (
+                sampling::constant_real(&slope),
+                sampling::constant_real(&offset),
+            ) else {
+                continue;
+            };
+            // a*x + b = pi*(k + 1/2)
+            let turn = |x: f64| (a * x + b) / std::f64::consts::PI - 0.5;
+            let (first, last) = (turn(low).min(turn(high)), turn(low).max(turn(high)));
+            if last - first > MAX_JUMPS {
+                return Err(unsupported("the interval spans too many periods"));
+            }
+            for k in (first - 1.0e-9).ceil() as i128..=(last + 1.0e-9).floor() as i128 {
+                let half_turns = util::rational(2 * k + 1, 2, budget)?;
+                let pole = util::formula(
+                    "($k*pi - $b)/$a",
+                    &[("k", &half_turns), ("a", &slope), ("b", &offset)],
+                    budget,
+                    cancel,
+                )?;
+                let pole = util::tidy(&pole, budget, cancel)?;
+                let at = (std::f64::consts::PI * (k as f64 + 0.5) - b) / a;
+                if poles.iter().all(|(seen, _)| (seen - at).abs() > 1.0e-9) {
+                    poles.push((at, pole));
+                }
+            }
+        }
+        poles.sort_by(|left, right| left.0.total_cmp(&right.0));
+        Ok(poles.into_iter().map(|(_, pole)| pole).collect())
+    }
+
+    /// Sum of the differences of `antiderivative` over the pieces between its
+    /// jumps.
+    fn sum_between(
+        &self,
+        antiderivative: &SymbolicExpr,
+        jumps: &[SymbolicExpr],
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let (budget, cancel) = (self.budget, self.cancel);
+        let at = |bound: &SymbolicExpr| bound_value(bound).unwrap_or(0.0);
+        let reversed = at(self.lower) > at(self.upper);
+        let (low, high) = if reversed {
+            (self.upper, self.lower)
+        } else {
+            (self.lower, self.upper)
+        };
+        let strictly_inside =
+            |jump: &&SymbolicExpr| at(jump) - at(low) > 1.0e-9 && at(high) - at(jump) > 1.0e-9;
+        let inside: Vec<_> = jumps.iter().filter(strictly_inside).collect();
+        let ends = |bounds: Vec<&SymbolicExpr>, direction: LimitDirection| {
+            bounds
+                .into_iter()
+                .map(|bound| {
+                    let on_jump = jumps
+                        .iter()
+                        .any(|jump| (at(jump) - at(bound)).abs() <= 1.0e-9);
+                    let value = if on_jump {
+                        crate::limits::limit_expression(
+                            antiderivative,
+                            self.variable,
+                            bound,
+                            direction,
+                            (self.assumptions, budget),
+                            cancel,
+                        )?
+                    } else {
+                        LimitResult::Finite(util::substitute_var(
+                            antiderivative,
+                            self.variable,
+                            bound,
+                            budget,
+                            cancel,
+                        )?)
+                    };
+                    match value {
+                        LimitResult::Finite(value) => Ok(value),
+                        _ => Err(unsupported("the improper integral does not converge")),
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let starts = ends(
+            std::iter::once(low).chain(inside.iter().copied()).collect(),
+            LimitDirection::Right,
+        )?;
+        let stops = ends(
+            inside
+                .iter()
+                .copied()
+                .chain(std::iter::once(high))
+                .collect(),
+            LimitDirection::Left,
+        )?;
+        let sum = util::sub(
+            util::add(stops, budget, cancel)?,
+            util::add(starts, budget, cancel)?,
+            budget,
+            cancel,
+        )?;
+        let sum = if reversed {
+            util::neg(sum, budget, cancel)?
+        } else {
+            sum
+        };
+        util::tidy(&sum, budget, cancel)
     }
 
     /// Integrate `|a*x + b|` piecewise when its zero is inside the interval.
@@ -196,7 +371,14 @@ impl Definite<'_> {
             let sign = util::integer(i128::from(sign), budget)?;
             let branch = util::mul(vec![sign, args[0].clone()], budget, cancel)?;
             let expr = util::replace_subexpr(self.expr, call, &branch, budget, cancel)?;
-            definite_integral(&expr, self.variable, from, to, budget, cancel)
+            definite_integral(
+                &expr,
+                self.variable,
+                from,
+                to,
+                (self.assumptions, budget),
+                cancel,
+            )
         };
         if at <= lower {
             return piece(rising, self.lower, self.upper).map(Some);

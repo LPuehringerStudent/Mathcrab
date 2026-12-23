@@ -92,7 +92,7 @@ impl Poles<'_> {
         multiplicity: u32,
         poles: &mut Vec<Pole>,
     ) -> Result<(), SymbolicError> {
-        let mut push = |real: SymbolicExpr, imaginary: Option<SymbolicExpr>| {
+        let push = |poles: &mut Vec<Pole>, real: SymbolicExpr, imaginary: Option<SymbolicExpr>| {
             let real = util::tidy(&real, self.budget, self.cancel)?;
             match poles
                 .iter_mut()
@@ -109,7 +109,7 @@ impl Poles<'_> {
         };
         match dense {
             [_] => Ok(()),
-            [b, a] => push(self.formula("-$b/$a", &[("a", a), ("b", b)])?, None),
+            [b, a] => push(poles, self.formula("-$b/$a", &[("a", a), ("b", b)])?, None),
             [c, b, a] => {
                 let bindings = [("a", a), ("b", b), ("c", c)];
                 let discriminant = util::tidy(
@@ -119,14 +119,15 @@ impl Poles<'_> {
                 )?;
                 let center = self.formula("-$b/(2*$a)", &bindings)?;
                 if discriminant.is_zero() {
-                    push(center.clone(), None)?;
-                    return push(center, None);
+                    push(poles, center.clone(), None)?;
+                    return push(poles, center, None);
                 }
                 if sign_hint(&discriminant) == Some(-1) {
                     let negated = util::neg(discriminant, self.budget, self.cancel)?;
                     let root = util::even_root(&negated, self.budget, self.cancel)?;
                     for source in ["$m - $r/(2*$a)", "$m + $r/(2*$a)"] {
                         push(
+                            poles,
                             self.formula(source, &[("m", &center), ("r", &root), ("a", a)])?,
                             None,
                         )?;
@@ -139,10 +140,53 @@ impl Poles<'_> {
                     self.budget,
                     self.cancel,
                 )?;
-                push(center, Some(imaginary))
+                push(poles, center, Some(imaginary))
             }
             _ => {
-                Err(self.unsupported("the denominator has an irreducible factor above degree two"))
+                let exact: Option<Vec<ExactRational>> = dense
+                    .iter()
+                    .map(|value| match value {
+                        SymbolicExpr::Exact(value) => Some(*value),
+                        _ => None,
+                    })
+                    .collect();
+                let exact = exact.ok_or_else(|| {
+                    self.unsupported("the poles of this denominator have no closed form")
+                })?;
+                if let [d, c, b, a, leading] = dense
+                    && leading.is_one()
+                {
+                    let split = crate::roots::split_quartic(
+                        &[d.clone(), c.clone(), b.clone(), a.clone()],
+                        |_| Err(self.unsupported("the resolvent is not needed")),
+                        self.budget,
+                        self.cancel,
+                    );
+                    // Without the resolvent the coefficients stay short.
+                    if let Ok(split) = split {
+                        for (sign, constant) in [("+", &split.v), ("-", &split.w)] {
+                            let bindings = [("h", &split.shift), ("u", &split.u), ("v", constant)];
+                            let linear = self.formula(&format!("2*$h {sign} $u"), &bindings)?;
+                            let constant =
+                                self.formula(&format!("$h^2 {sign} $u*$h + $v"), &bindings)?;
+                            self.push_factor(
+                                &[constant, linear, util::one()],
+                                multiplicity,
+                                poles,
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                }
+                let roots = crate::roots::numeric_roots(&exact)
+                    .ok_or_else(|| self.unsupported("the poles could not be located"))?;
+                for root in roots.into_iter().filter(|root| root.im >= 0.0) {
+                    let imaginary = (root.im > 0.0)
+                        .then(|| crate::roots::approximate(root.im))
+                        .transpose()?;
+                    push(poles, crate::roots::approximate(root.re)?, imaginary)?;
+                }
+                Ok(())
             }
         }
     }
@@ -277,6 +321,30 @@ fn denominator_factors(expr: &SymbolicExpr, variable: &Symbol) -> Vec<(SymbolicE
     result
 }
 
+/// Real parts of the poles of a rational function, or `None` when `expr` is
+/// not one or its poles are out of reach.
+pub(super) fn real_parts(
+    expr: &SymbolicExpr,
+    variable: &Symbol,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<Option<Vec<SymbolicExpr>>, SymbolicError> {
+    if crate::solve::split_rational_expression(expr, variable, budget, cancel)?.is_none() {
+        return Ok(None);
+    }
+    let poles = Poles {
+        operation: "invfourier",
+        variable,
+        budget,
+        cancel,
+    };
+    match poles.find(&denominator_factors(expr, variable)) {
+        Ok(found) => Ok(Some(found.into_iter().map(|pole| pole.real).collect())),
+        Err(SymbolicError::Unsupported { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Inverse Laplace transform of the proper rational function `expr`, equal to
 /// `numerator/denominator`.
 pub(super) fn inverse_laplace(
@@ -324,8 +392,7 @@ pub(super) fn inverse_laplace(
     util::tidy(&sum, budget, cancel)
 }
 
-/// Inverse Z transform of a rational function, for causal sequences without
-/// an isolated impulse.
+/// Inverse Z transform of a rational function, for causal sequences.
 pub(super) fn inverse_z(
     expr: &SymbolicExpr,
     (numerator, denominator): (&SymbolicExpr, &SymbolicExpr),
@@ -361,9 +428,13 @@ pub(super) fn inverse_z(
     for pole in &found {
         for (order, real, imaginary) in poles.residues(&factored, pole)? {
             if pole.real.is_zero() && pole.imaginary.is_none() {
-                return Err(poles.unsupported(
-                    "the sequence contains an isolated impulse, which has no closed form here",
-                ));
+                // c*z^(-k) is an impulse at n = k.
+                let position = util::integer(i128::from(order) - 1, budget)?;
+                terms.push(poles.formula(
+                    "$a*δ($n, $k)",
+                    &[("a", &real), ("n", &index), ("k", &position)],
+                )?);
+                continue;
             }
             // C(n, j - 1) * p^(n - j + 1)
             let mut binomial = vec![util::one()];

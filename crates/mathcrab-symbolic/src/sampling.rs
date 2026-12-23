@@ -19,7 +19,7 @@ impl Complex {
         Self { re, im: 0.0 }
     }
 
-    const fn new(re: f64, im: f64) -> Self {
+    pub(crate) const fn new(re: f64, im: f64) -> Self {
         Self { re, im }
     }
 
@@ -27,15 +27,15 @@ impl Complex {
         self.re.hypot(self.im)
     }
 
-    fn add(self, rhs: Self) -> Self {
+    pub(crate) fn add(self, rhs: Self) -> Self {
         Self::new(self.re + rhs.re, self.im + rhs.im)
     }
 
-    fn sub(self, rhs: Self) -> Self {
+    pub(crate) fn sub(self, rhs: Self) -> Self {
         Self::new(self.re - rhs.re, self.im - rhs.im)
     }
 
-    fn mul(self, rhs: Self) -> Self {
+    pub(crate) fn mul(self, rhs: Self) -> Self {
         Self::new(
             self.re * rhs.re - self.im * rhs.im,
             self.re * rhs.im + self.im * rhs.re,
@@ -46,7 +46,7 @@ impl Complex {
         Self::new(self.re * factor, self.im * factor)
     }
 
-    fn div(self, rhs: Self) -> Self {
+    pub(crate) fn div(self, rhs: Self) -> Self {
         let norm = rhs.re * rhs.re + rhs.im * rhs.im;
         Self::new(
             (self.re * rhs.re + self.im * rhs.im) / norm,
@@ -275,7 +275,21 @@ fn call(builtin: BuiltinFunction, x: Complex, second: Option<Complex>) -> Option
         }
         BuiltinFunction::Floor if real => Complex::real(x.re.floor()),
         BuiltinFunction::Ceil if real => Complex::real(x.re.ceil()),
-        BuiltinFunction::Sign | BuiltinFunction::Floor | BuiltinFunction::Ceil => return None,
+        BuiltinFunction::Heaviside if real => Complex::real(if x.re == 0.0 {
+            0.5
+        } else {
+            f64::from(u8::from(x.re > 0.0))
+        }),
+        BuiltinFunction::Kronecker if real => {
+            Complex::real(f64::from(u8::from(second?.sub(x).abs() < 1.0e-9)))
+        }
+        // A delta has no point values worth comparing.
+        BuiltinFunction::Dirac
+        | BuiltinFunction::Heaviside
+        | BuiltinFunction::Kronecker
+        | BuiltinFunction::Sign
+        | BuiltinFunction::Floor
+        | BuiltinFunction::Ceil => return None,
     })
 }
 

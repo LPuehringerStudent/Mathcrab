@@ -294,7 +294,7 @@ fn exports_show_symbolic_results() {
         "f(x) := x^2*sin(x)",
         "diff(f(x), x) ->",
         "x^2 - 2 -> solve, x",
-        "x^5 - x + 1 -> solve, x",
+        "exp(x) + x -> solve, x",
     ]
     .into_iter()
     .enumerate()

@@ -104,7 +104,7 @@ fn solve_accepts_equations_systems_and_modifiers() {
         ("x^2 == -1 -> solve, x, real", "no solution"),
         ("x == x -> solve, x", "every value"),
         ("x^2 + x -> solve, y", "does not contain y"),
-        ("x^5 - x + 1 -> solve, x", "unsupported"),
+        ("exp(x) + x -> solve, x", "unsupported"),
     ] {
         let error = try_worksheet(&[source]).unwrap_err();
         assert!(error.contains(reason), "{source}: {error}");
@@ -160,5 +160,54 @@ fn malformed_keywords_are_errors() {
         "x^2 -> solve, 3",
     ] {
         assert!(try_worksheet(&[source]).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn higher_degree_equations_and_factors() {
+    check(&[
+        (
+            "x^4 - 10*x^2 + 1 -> solve, x, real",
+            "[sqrt(5 - 2*sqrt(6)), sqrt(5 + 2*sqrt(6)), -sqrt(5 - 2*sqrt(6)), -sqrt(5 + 2*sqrt(6))]",
+        ),
+        ("x^4 + 4 -> factor", "(x^2 - 2*x + 2)*(x^2 + 2*x + 2)"),
+        ("x^5 - x + 1 -> solve, x, real -> float, 6", "-1.1673"),
+        ("int(1/(x^4 + 1), x, 0, ∞) ->", "π*sqrt(2)/4"),
+        ("int(1/(2 + cos(x)), x, 0, 2*π) ->", "2*π*sqrt(3)/3"),
+    ]);
+}
+
+#[test]
+fn assumptions_reach_operators_inside_the_expression() {
+    check(&[
+        ("int(exp(-a*x), x, 0, ∞) -> assume, a > 0", "1/a"),
+        ("lim(exp(a*x), x, ∞) -> assume, a < 0", "0"),
+        // The order of the keywords does not matter.
+        ("exp(a*x) -> limit, x, ∞ -> assume, a > 0", "∞"),
+    ]);
+    let error = try_worksheet(&["lim(exp(a*x), x, ∞) ->"]).unwrap_err();
+    assert!(error.contains("assume"), "{error}");
+}
+
+#[test]
+fn step_and_impulse_functions() {
+    check(&[
+        ("Φ(t - 2) -> laplace", "exp(-2*s)/s"),
+        ("exp(-3*s)/s -> invlaplace", "Φ(t - 3)"),
+        ("1 -> invlaplace, s", "Δ(t)"),
+        ("Δ(t) -> fourier", "1"),
+        ("int(Δ(t - 3)*t^2, t, -∞, ∞) ->", "9"),
+        ("diff(Φ(t), t) ->", "Δ(t)"),
+        ("δ(n, 3) -> ztrans", "1/z^3"),
+    ]);
+}
+
+#[test]
+fn worksheet_definitions_replace_step_and_impulse_functions() {
+    for (definition, source, expected) in [
+        ("Δ(a, b) := b - a", "Δ(p, q) ->", "q - p"),
+        ("Φ(x) := x^2", "diff(Φ(x), x) ->", "2*x"),
+    ] {
+        assert_eq!(try_worksheet(&[definition, source]).unwrap(), expected);
     }
 }

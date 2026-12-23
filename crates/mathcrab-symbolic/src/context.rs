@@ -539,7 +539,7 @@ impl SymbolicContext {
             variable,
             lower.as_ref(),
             upper.as_ref(),
-            &self.limits,
+            (&self.assumptions, &self.limits),
             cancel,
         )
     }
@@ -585,7 +585,7 @@ impl SymbolicContext {
             variable,
             &point,
             direction,
-            &self.limits,
+            (&self.assumptions, &self.limits),
             cancel,
         )
     }
@@ -623,7 +623,13 @@ impl SymbolicContext {
         cancel: &dyn CancelFlag,
     ) -> Result<SymbolicExpr, SymbolicError> {
         let canonical = self.canonicalize(expr, cancel)?;
-        transform::transform_expression(&canonical, kind, source, target, &self.limits, cancel)
+        transform::transform_expression(
+            &canonical,
+            kind,
+            (source, target),
+            (&self.assumptions, &self.limits),
+            cancel,
+        )
     }
 
     /// Execute a parsed symbolic command.

@@ -358,6 +358,28 @@ pub fn eval_complex(expr: &SymbolicExpr, variable: &str, value: f64) -> Complex 
                 }
                 BuiltinFunction::Floor => Complex::new(first.re.floor(), 0.0),
                 BuiltinFunction::Ceil => Complex::new(first.re.ceil(), 0.0),
+                BuiltinFunction::Heaviside => Complex::new(
+                    if first.re > 0.0 {
+                        1.0
+                    } else if first.re < 0.0 {
+                        0.0
+                    } else {
+                        0.5
+                    },
+                    0.0,
+                ),
+                BuiltinFunction::Dirac => {
+                    assert!(first.re != 0.0, "the delta function has no value at 0");
+                    Complex::new(0.0, 0.0)
+                }
+                BuiltinFunction::Kronecker => Complex::new(
+                    if first.sub(values[1]).abs() < 1e-12 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                ),
             }
         }
         SymbolicExpr::Quantity { magnitude, .. } => eval_complex(magnitude, variable, value),
