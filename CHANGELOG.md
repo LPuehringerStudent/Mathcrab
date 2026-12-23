@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- Program loops, integrands, summands, limits, derivatives, ODE right-hand
+  sides and recursive functions of real numbers run in a compiled form, and
+  array elements are assigned in place instead of copying the array. Anything
+  that is not a plain real number continues in the general evaluator. Results
+  are bit-identical.
+- Unit arithmetic, dense linear algebra (`det`, `inv`, `lu`, `qr`, `svd`,
+  eigenvalues), `polyroots`, splines, FFTs and the ODE solvers are several times
+  faster.
+- The parser borrows from the source text and no longer re-parses nested call
+  arguments, which took exponential time in the nesting depth.
+- Symbolic `expand`, `factor`, `parfrac`, `simplify`, `collect` and
+  `substitute` use packed monomials, 64-bit exact arithmetic and canonical-form
+  detection.
+
 ### Changed
+- Exact `simplify` now returns a result for some inputs that used to fail with
+  "overflow in rational multiplication".
 - Redesigned the top chrome in Mathcrab's own style: a tab strip with folder
   tabs and an amber unsaved-changes dot, a command bar with a coral underline on
   the active Ribbon tab and a primary Calculate button, and a Ribbon with flat

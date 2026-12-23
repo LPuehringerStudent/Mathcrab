@@ -9,13 +9,14 @@ use crate::command::{CombineKind, ExplicitResult, ExplicitStep, Simplification};
 use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::{ApproxF64, ExactRational};
 use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
+use crate::monomials::Packing;
 use crate::numeric::round_significant;
 use crate::poly::{
     Poly, RationalFunction, factor_univariate_dense, uni_div_exact, uni_div_rem, uni_trim,
 };
 
 fn normalize(
-    expr: &SymbolicExpr,
+    expr: SymbolicExpr,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
@@ -36,7 +37,7 @@ pub(crate) fn expand_expression(
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
     let expanded = expand_inner(expr, budget, cancel, 1)?;
-    normalize(&expanded, budget, cancel)
+    normalize(expanded, budget, cancel)
 }
 
 fn expand_inner(
@@ -59,7 +60,7 @@ fn expand_inner(
             for term in terms {
                 expanded.push(expand_inner(term, budget, cancel, depth + 1)?);
             }
-            normalize(&SymbolicExpr::Add(expanded), budget, cancel)
+            normalize(SymbolicExpr::Add(expanded), budget, cancel)
         }
         SymbolicExpr::Mul(factors) => {
             let mut expanded = Vec::with_capacity(factors.len());
@@ -74,17 +75,7 @@ fn expand_inner(
                 };
                 terms = multiply_term_lists(&terms, &factor_terms, budget, cancel, depth)?;
             }
-            if terms.len() == 1 {
-                normalize(
-                    terms
-                        .first()
-                        .unwrap_or(&SymbolicExpr::Exact(ExactRational::one())),
-                    budget,
-                    cancel,
-                )
-            } else {
-                normalize(&SymbolicExpr::Add(terms), budget, cancel)
-            }
+            sum_of_terms(terms, budget, cancel)
         }
         SymbolicExpr::Pow { base, exponent } => {
             let expanded_base = expand_inner(base, budget, cancel, depth + 1)?;
@@ -99,7 +90,7 @@ fn expand_inner(
                 };
                 if integer == 0 {
                     return normalize(
-                        &SymbolicExpr::Pow {
+                        SymbolicExpr::Pow {
                             base: Box::new(expanded_base),
                             exponent: Box::new(expanded_exponent),
                         },
@@ -119,7 +110,7 @@ fn expand_inner(
                 }
             }
             normalize(
-                &SymbolicExpr::Pow {
+                SymbolicExpr::Pow {
                     base: Box::new(expanded_base),
                     exponent: Box::new(expanded_exponent),
                 },
@@ -133,7 +124,7 @@ fn expand_inner(
                 expanded.push(expand_inner(arg, budget, cancel, depth + 1)?);
             }
             normalize(
-                &SymbolicExpr::Call {
+                SymbolicExpr::Call {
                     function: function.clone(),
                     args: expanded,
                 },
@@ -147,7 +138,7 @@ fn expand_inner(
         } => {
             let expanded = expand_inner(magnitude, budget, cancel, depth + 1)?;
             normalize(
-                &SymbolicExpr::Quantity {
+                SymbolicExpr::Quantity {
                     magnitude: Box::new(expanded),
                     dimension: *dimension,
                 },
@@ -187,6 +178,9 @@ fn multiply_term_lists(
     if rhs.len() == 1 && rhs[0].is_one() {
         return Ok(lhs.to_vec());
     }
+    if let Some(terms) = multiply_monomials(lhs, rhs, budget) {
+        return Ok(terms);
+    }
     let mut raw_terms = Vec::with_capacity(product_len);
     for a in lhs {
         for b in rhs {
@@ -199,15 +193,39 @@ fn multiply_term_lists(
             .into_iter()
             .next()
             .unwrap_or(SymbolicExpr::Exact(ExactRational::zero()));
-        normalize(&term, budget, cancel)?
+        normalize(term, budget, cancel)?
     } else {
-        normalize(&SymbolicExpr::Add(raw_terms), budget, cancel)?
+        normalize(SymbolicExpr::Add(raw_terms), budget, cancel)?
     };
     let _ = depth;
     Ok(match combined {
         SymbolicExpr::Add(terms) => terms,
         other => vec![other],
     })
+}
+
+/// Product of two sums of monomials, or `None` when a term is not one.
+fn multiply_monomials(
+    lhs: &[SymbolicExpr],
+    rhs: &[SymbolicExpr],
+    budget: &SymbolicBudget,
+) -> Option<Vec<SymbolicExpr>> {
+    let packing = Packing::new(&[lhs, rhs], budget)?;
+    let product = packing
+        .pack(lhs, budget)?
+        .multiply(&packing.pack(rhs, budget)?, budget)?;
+    Some(packing.unpack(&product))
+}
+
+/// Power of a sum of monomials, or `None` when a term is not one.
+fn expand_monomial_power(
+    base: &[SymbolicExpr],
+    exponent: u32,
+    budget: &SymbolicBudget,
+) -> Option<Vec<SymbolicExpr>> {
+    let packing = Packing::new(&[base], budget)?;
+    let power = packing.pack(base, budget)?.power(exponent, budget)?;
+    Some(packing.unpack(&power))
 }
 
 fn expand_power(
@@ -220,9 +238,9 @@ fn expand_power(
     if exponent == 0 {
         return Ok(SymbolicExpr::Exact(ExactRational::one()));
     }
-    let base_terms = match &base {
-        SymbolicExpr::Add(terms) => terms.clone(),
-        _ => vec![base.clone()],
+    let base_terms = match base {
+        SymbolicExpr::Add(terms) => terms,
+        other => vec![other],
     };
     if base_terms.len() > 1 {
         let mut estimate = 1u64;
@@ -238,6 +256,9 @@ fn expand_power(
             }
         }
     }
+    if let Some(terms) = expand_monomial_power(&base_terms, exponent, budget) {
+        return sum_of_terms(terms, budget, cancel);
+    }
     let mut result_terms = vec![SymbolicExpr::Exact(ExactRational::one())];
     let mut power_terms = base_terms;
     let mut remaining = exponent;
@@ -251,17 +272,20 @@ fn expand_power(
             power_terms = multiply_term_lists(&power_terms, &power_terms, budget, cancel, depth)?;
         }
     }
-    if result_terms.len() == 1 {
-        normalize(
-            result_terms
-                .first()
-                .unwrap_or(&SymbolicExpr::Exact(ExactRational::one())),
-            budget,
-            cancel,
-        )
-    } else {
-        normalize(&SymbolicExpr::Add(result_terms), budget, cancel)
-    }
+    sum_of_terms(result_terms, budget, cancel)
+}
+
+/// Canonical sum of already expanded terms.
+fn sum_of_terms(
+    mut terms: Vec<SymbolicExpr>,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<SymbolicExpr, SymbolicError> {
+    let sum = match terms.len() {
+        1 => terms.swap_remove(0),
+        _ => SymbolicExpr::Add(terms),
+    };
+    normalize(sum, budget, cancel)
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +321,7 @@ pub(crate) fn factor_expression(
     } else {
         SymbolicExpr::Mul(factors)
     };
-    normalize(&result, budget, cancel)
+    normalize(result, budget, cancel)
 }
 
 fn append_poly_factors(
@@ -365,7 +389,7 @@ fn add_coefficient_maps(
         }
         if let Some(existing) = result.get(&degree).cloned() {
             let sum = normalize(
-                &SymbolicExpr::Add(vec![existing, coefficient]),
+                SymbolicExpr::Add(vec![existing, coefficient]),
                 budget,
                 cancel,
             )?;
@@ -409,7 +433,7 @@ fn mul_coefficient_maps(
                 lhs_coeff.clone()
             } else {
                 normalize(
-                    &SymbolicExpr::Mul(vec![lhs_coeff.clone(), rhs_coeff.clone()]),
+                    SymbolicExpr::Mul(vec![lhs_coeff.clone(), rhs_coeff.clone()]),
                     budget,
                     cancel,
                 )?
@@ -419,7 +443,7 @@ fn mul_coefficient_maps(
             }
             if let Some(existing) = result.get(&degree).cloned() {
                 let sum = normalize(
-                    &SymbolicExpr::Add(vec![existing, coefficient]),
+                    SymbolicExpr::Add(vec![existing, coefficient]),
                     budget,
                     cancel,
                 )?;
@@ -548,7 +572,7 @@ pub(crate) fn collect_expression(
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
     let Some(variable) = choose_variable(expr, variable) else {
-        return normalize(expr, budget, cancel);
+        return normalize(expr.clone(), budget, cancel);
     };
     let map = collect_map(expr, &variable, budget, cancel, 1)?;
     let mut terms = Vec::new();
@@ -582,13 +606,13 @@ pub(crate) fn collect_expression(
     } else if terms.len() == 1 {
         normalize(
             terms
-                .first()
-                .unwrap_or(&SymbolicExpr::Exact(ExactRational::zero())),
+                .pop()
+                .unwrap_or(SymbolicExpr::Exact(ExactRational::zero())),
             budget,
             cancel,
         )
     } else {
-        normalize(&SymbolicExpr::Add(terms), budget, cancel)
+        normalize(SymbolicExpr::Add(terms), budget, cancel)
     }
 }
 
@@ -599,7 +623,7 @@ pub(crate) fn coeffs_expression(
     cancel: &dyn CancelFlag,
 ) -> Result<Vec<SymbolicExpr>, SymbolicError> {
     let Some(variable) = choose_variable(expr, variable) else {
-        return Ok(vec![normalize(expr, budget, cancel)?]);
+        return Ok(vec![normalize(expr.clone(), budget, cancel)?]);
     };
     let map = collect_map(expr, &variable, budget, cancel, 1)?;
     let max_degree = map.keys().next_back().copied().unwrap_or(0);
@@ -635,11 +659,11 @@ pub(crate) fn substitute_expression(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    let mut current = normalize(expr, budget, cancel)?;
+    let mut current = normalize(expr.clone(), budget, cancel)?;
     for (lhs, rhs) in replacements {
         checkpoint(cancel)?;
-        let target = normalize(lhs, budget, cancel)?;
-        let replacement = normalize(rhs, budget, cancel)?;
+        let target = normalize(lhs.clone(), budget, cancel)?;
+        let replacement = normalize(rhs.clone(), budget, cancel)?;
         let (replaced, _) = substitute_once(&current, &target, &replacement, budget, cancel, 1)?;
         current = replaced;
     }
@@ -676,7 +700,7 @@ fn substitute_once(
                 next.push(value);
             }
             if changed {
-                Ok((normalize(&SymbolicExpr::Add(next), budget, cancel)?, true))
+                Ok((normalize(SymbolicExpr::Add(next), budget, cancel)?, true))
             } else {
                 Ok((expr.clone(), false))
             }
@@ -691,7 +715,7 @@ fn substitute_once(
                 next.push(value);
             }
             if changed {
-                Ok((normalize(&SymbolicExpr::Mul(next), budget, cancel)?, true))
+                Ok((normalize(SymbolicExpr::Mul(next), budget, cancel)?, true))
             } else {
                 Ok((expr.clone(), false))
             }
@@ -704,7 +728,7 @@ fn substitute_once(
             if base_changed || exponent_changed {
                 Ok((
                     normalize(
-                        &SymbolicExpr::Pow {
+                        SymbolicExpr::Pow {
                             base: Box::new(new_base),
                             exponent: Box::new(new_exponent),
                         },
@@ -729,7 +753,7 @@ fn substitute_once(
             if changed {
                 Ok((
                     normalize(
-                        &SymbolicExpr::Call {
+                        SymbolicExpr::Call {
                             function: function.clone(),
                             args: next,
                         },
@@ -751,7 +775,7 @@ fn substitute_once(
             if changed {
                 Ok((
                     normalize(
-                        &SymbolicExpr::Quantity {
+                        SymbolicExpr::Quantity {
                             magnitude: Box::new(new_magnitude),
                             dimension: *dimension,
                         },
@@ -799,13 +823,13 @@ pub(crate) fn parfrac_expression(
         });
     }
     if rf.denominator.is_one() {
-        return normalize(expr, budget, cancel);
+        return normalize(expr.clone(), budget, cancel);
     }
     let numerator = dense_in_variable(&rf.numerator, variable, budget)?;
     let mut denominator = dense_in_variable(&rf.denominator, variable, budget)?;
     uni_trim(&mut denominator);
     if denominator.len() <= 1 {
-        return normalize(expr, budget, cancel);
+        return normalize(expr.clone(), budget, cancel);
     }
     let denominator_degree = denominator.len() - 1;
     if denominator_degree > budget.max_solve_degree as usize {
@@ -853,7 +877,7 @@ fn parfrac_monic(
         });
     }
     if factors.is_empty() {
-        return normalize(expr, budget, cancel);
+        return normalize(expr.clone(), budget, cancel);
     }
     let degree = denominator.len() - 1;
 
@@ -983,7 +1007,7 @@ fn parfrac_monic(
                 denominator_power
             } else {
                 normalize(
-                    &SymbolicExpr::Mul(vec![numerator_expr, denominator_power]),
+                    SymbolicExpr::Mul(vec![numerator_expr, denominator_power]),
                     budget,
                     cancel,
                 )?
@@ -996,13 +1020,13 @@ fn parfrac_monic(
     } else if terms.len() == 1 {
         normalize(
             terms
-                .first()
-                .unwrap_or(&SymbolicExpr::Exact(ExactRational::zero())),
+                .pop()
+                .unwrap_or(SymbolicExpr::Exact(ExactRational::zero())),
             budget,
             cancel,
         )
     } else {
-        normalize(&SymbolicExpr::Add(terms), budget, cancel)
+        normalize(SymbolicExpr::Add(terms), budget, cancel)
     }
 }
 
@@ -1054,7 +1078,7 @@ pub(crate) fn combine_expression(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<Simplification, SymbolicError> {
-    let normalized = normalize(expr, budget, cancel)?;
+    let normalized = normalize(expr.clone(), budget, cancel)?;
     let mut current = normalized;
     let mut conditions: BTreeSet<Condition> = BTreeSet::new();
     let mut steps = 0usize;
@@ -1107,13 +1131,13 @@ fn normalize_condition_basic(
     cancel: &dyn CancelFlag,
 ) -> Result<Condition, SymbolicError> {
     Ok(match condition {
-        Condition::NonZero(expr) => Condition::NonZero(normalize(expr, budget, cancel)?),
-        Condition::Positive(expr) => Condition::Positive(normalize(expr, budget, cancel)?),
-        Condition::Real(expr) => Condition::Real(normalize(expr, budget, cancel)?),
-        Condition::Integer(expr) => Condition::Integer(normalize(expr, budget, cancel)?),
+        Condition::NonZero(expr) => Condition::NonZero(normalize(expr.clone(), budget, cancel)?),
+        Condition::Positive(expr) => Condition::Positive(normalize(expr.clone(), budget, cancel)?),
+        Condition::Real(expr) => Condition::Real(normalize(expr.clone(), budget, cancel)?),
+        Condition::Integer(expr) => Condition::Integer(normalize(expr.clone(), budget, cancel)?),
         Condition::NotEqual { lhs, rhs } => Condition::NotEqual {
-            lhs: normalize(lhs, budget, cancel)?,
-            rhs: normalize(rhs, budget, cancel)?,
+            lhs: normalize(lhs.clone(), budget, cancel)?,
+            rhs: normalize(rhs.clone(), budget, cancel)?,
         },
     })
 }
@@ -1150,7 +1174,7 @@ fn combine_node(
                 next.push(value);
             }
             if child_changed {
-                normalize_budgeted_cancel(&SymbolicExpr::Add(next), state.budget, state.cancel)?
+                normalize_budgeted_cancel(SymbolicExpr::Add(next), state.budget, state.cancel)?
             } else {
                 expr.clone()
             }
@@ -1163,7 +1187,7 @@ fn combine_node(
                 next.push(value);
             }
             if child_changed {
-                normalize_budgeted_cancel(&SymbolicExpr::Mul(next), state.budget, state.cancel)?
+                normalize_budgeted_cancel(SymbolicExpr::Mul(next), state.budget, state.cancel)?
             } else {
                 expr.clone()
             }
@@ -1174,7 +1198,7 @@ fn combine_node(
             child_changed = new_base != **base || new_exponent != **exponent;
             if child_changed {
                 normalize_budgeted_cancel(
-                    &SymbolicExpr::Pow {
+                    SymbolicExpr::Pow {
                         base: Box::new(new_base),
                         exponent: Box::new(new_exponent),
                     },
@@ -1194,7 +1218,7 @@ fn combine_node(
             }
             if child_changed {
                 normalize_budgeted_cancel(
-                    &SymbolicExpr::Call {
+                    SymbolicExpr::Call {
                         function: function.clone(),
                         args: next,
                     },
@@ -1212,7 +1236,7 @@ fn combine_node(
             let value = combine_node(magnitude, state, depth + 1)?;
             if value != **magnitude {
                 normalize_budgeted_cancel(
-                    &SymbolicExpr::Quantity {
+                    SymbolicExpr::Quantity {
                         magnitude: Box::new(value),
                         dimension: *dimension,
                     },
@@ -1314,7 +1338,7 @@ fn combine_ln(
             arg.clone()
         } else {
             normalize(
-                &SymbolicExpr::Pow {
+                SymbolicExpr::Pow {
                     base: Box::new(arg.clone()),
                     exponent: Box::new(SymbolicExpr::Exact(*coefficient)),
                 },
@@ -1331,7 +1355,7 @@ fn combine_ln(
             .unwrap_or_else(|| SymbolicExpr::Exact(ExactRational::one()))
     } else {
         normalize(
-            &SymbolicExpr::Mul(product_factors),
+            SymbolicExpr::Mul(product_factors),
             state.budget,
             state.cancel,
         )?
@@ -1350,13 +1374,13 @@ fn combine_ln(
     if remaining.len() == 1 {
         normalize(
             remaining
-                .first()
-                .unwrap_or(&SymbolicExpr::Exact(ExactRational::zero())),
+                .pop()
+                .unwrap_or(SymbolicExpr::Exact(ExactRational::zero())),
             state.budget,
             state.cancel,
         )
     } else {
-        normalize(&SymbolicExpr::Add(remaining), state.budget, state.cancel)
+        normalize(SymbolicExpr::Add(remaining), state.budget, state.cancel)
     }
 }
 
@@ -1415,7 +1439,7 @@ fn combine_exp(
                     exponent_terms.push(arg.clone());
                 } else {
                     exponent_terms.push(normalize(
-                        &SymbolicExpr::Mul(vec![SymbolicExpr::Exact(*coefficient), arg.clone()]),
+                        SymbolicExpr::Mul(vec![SymbolicExpr::Exact(*coefficient), arg.clone()]),
                         state.budget,
                         state.cancel,
                     )?);
@@ -1428,7 +1452,7 @@ fn combine_exp(
                     .unwrap_or(SymbolicExpr::Exact(ExactRational::zero()))
             } else {
                 normalize(
-                    &SymbolicExpr::Add(exponent_terms),
+                    SymbolicExpr::Add(exponent_terms),
                     state.budget,
                     state.cancel,
                 )?
@@ -1446,13 +1470,13 @@ fn combine_exp(
             next.push(new_factor);
             if next.len() == 1 {
                 normalize(
-                    next.first()
-                        .unwrap_or(&SymbolicExpr::Exact(ExactRational::one())),
+                    next.pop()
+                        .unwrap_or(SymbolicExpr::Exact(ExactRational::one())),
                     state.budget,
                     state.cancel,
                 )
             } else {
-                normalize(&SymbolicExpr::Mul(next), state.budget, state.cancel)
+                normalize(SymbolicExpr::Mul(next), state.budget, state.cancel)
             }
         }
         SymbolicExpr::Pow { exponent, .. } => {
@@ -1469,13 +1493,13 @@ fn combine_exp(
                 arg
             } else {
                 normalize(
-                    &SymbolicExpr::Mul(vec![SymbolicExpr::Exact(coefficient), arg]),
+                    SymbolicExpr::Mul(vec![SymbolicExpr::Exact(coefficient), arg]),
                     state.budget,
                     state.cancel,
                 )?
             };
             normalize(
-                &SymbolicExpr::Call {
+                SymbolicExpr::Call {
                     function: SymbolicFunction::Builtin(BuiltinFunction::Exp),
                     args: vec![product],
                 },
@@ -1521,7 +1545,7 @@ fn combine_trig(
                 return Ok(expr.clone());
             };
             let two_arg = normalize(
-                &SymbolicExpr::Add(vec![arg.clone(), arg.clone()]),
+                SymbolicExpr::Add(vec![arg.clone(), arg.clone()]),
                 state.budget,
                 state.cancel,
             )?;
@@ -1535,7 +1559,7 @@ fn combine_trig(
             ]);
             let second = if is_sin {
                 normalize(
-                    &SymbolicExpr::Mul(vec![
+                    SymbolicExpr::Mul(vec![
                         SymbolicExpr::Exact(rational_integer(-1, state.budget)?),
                         cos_term,
                     ]),
@@ -1543,10 +1567,10 @@ fn combine_trig(
                     state.cancel,
                 )?
             } else {
-                normalize(&cos_term, state.budget, state.cancel)?
+                normalize(cos_term, state.budget, state.cancel)?
             };
             normalize(
-                &SymbolicExpr::Add(vec![SymbolicExpr::Exact(half), second]),
+                SymbolicExpr::Add(vec![SymbolicExpr::Exact(half), second]),
                 state.budget,
                 state.cancel,
             )
@@ -1575,15 +1599,15 @@ fn combine_trig(
                 }
             }
             let sum_arg = normalize(
-                &SymbolicExpr::Add(vec![first_arg.clone(), second_arg.clone()]),
+                SymbolicExpr::Add(vec![first_arg.clone(), second_arg.clone()]),
                 state.budget,
                 state.cancel,
             )?;
             let diff_arg = normalize(
-                &SymbolicExpr::Add(vec![
+                SymbolicExpr::Add(vec![
                     first_arg.clone(),
                     normalize(
-                        &SymbolicExpr::Mul(vec![
+                        SymbolicExpr::Mul(vec![
                             SymbolicExpr::Exact(rational_integer(-1, state.budget)?),
                             second_arg.clone(),
                         ]),
@@ -1632,15 +1656,15 @@ fn combine_trig(
                     let sin_arg = second_arg.clone();
                     let cos_arg = first_arg.clone();
                     let sin_sum = normalize(
-                        &SymbolicExpr::Add(vec![sin_arg.clone(), cos_arg.clone()]),
+                        SymbolicExpr::Add(vec![sin_arg.clone(), cos_arg.clone()]),
                         state.budget,
                         state.cancel,
                     )?;
                     let sin_diff = normalize(
-                        &SymbolicExpr::Add(vec![
+                        SymbolicExpr::Add(vec![
                             sin_arg,
                             normalize(
-                                &SymbolicExpr::Mul(vec![
+                                SymbolicExpr::Mul(vec![
                                     SymbolicExpr::Exact(rational_integer(-1, state.budget)?),
                                     cos_arg,
                                 ]),
@@ -1671,7 +1695,7 @@ fn combine_trig(
              -> Result<SymbolicExpr, SymbolicError> {
                 let mut term_factors = vec![SymbolicExpr::Exact(coefficient), call];
                 term_factors.extend(other_factors.iter().cloned());
-                normalize(&SymbolicExpr::Mul(term_factors), state.budget, state.cancel)
+                normalize(SymbolicExpr::Mul(term_factors), state.budget, state.cancel)
             };
             let first_term = build_term(first_call, half, state)?;
             let second_coefficient = if second_negative {
@@ -1681,7 +1705,7 @@ fn combine_trig(
             };
             let second_term = build_term(second_call, second_coefficient, state)?;
             normalize(
-                &SymbolicExpr::Add(vec![first_term, second_term]),
+                SymbolicExpr::Add(vec![first_term, second_term]),
                 state.budget,
                 state.cancel,
             )
@@ -1709,7 +1733,7 @@ pub(crate) fn float_expression(
     }
     let converted = float_convert(expr, budget, cancel, 1)?;
     let rounded = convert_approx_leaves(&converted, digits, budget, cancel, 1)?;
-    normalize(&rounded, budget, cancel)
+    normalize(rounded, budget, cancel)
 }
 
 fn float_convert(
@@ -1743,7 +1767,7 @@ fn float_convert(
             for term in terms {
                 converted.push(float_convert(term, budget, cancel, depth + 1)?);
             }
-            let rebuilt = normalize(&SymbolicExpr::Add(converted), budget, cancel)?;
+            let rebuilt = normalize(SymbolicExpr::Add(converted), budget, cancel)?;
             maybe_evaluate(rebuilt, budget, cancel, depth)
         }
         SymbolicExpr::Mul(factors) => {
@@ -1751,14 +1775,14 @@ fn float_convert(
             for factor in factors {
                 converted.push(float_convert(factor, budget, cancel, depth + 1)?);
             }
-            let rebuilt = normalize(&SymbolicExpr::Mul(converted), budget, cancel)?;
+            let rebuilt = normalize(SymbolicExpr::Mul(converted), budget, cancel)?;
             maybe_evaluate(rebuilt, budget, cancel, depth)
         }
         SymbolicExpr::Pow { base, exponent } => {
             let converted_base = float_convert(base, budget, cancel, depth + 1)?;
             let converted_exponent = float_convert(exponent, budget, cancel, depth + 1)?;
             let rebuilt = normalize(
-                &SymbolicExpr::Pow {
+                SymbolicExpr::Pow {
                     base: Box::new(converted_base),
                     exponent: Box::new(converted_exponent),
                 },
@@ -1773,7 +1797,7 @@ fn float_convert(
                 converted.push(float_convert(arg, budget, cancel, depth + 1)?);
             }
             let rebuilt = normalize(
-                &SymbolicExpr::Call {
+                SymbolicExpr::Call {
                     function: function.clone(),
                     args: converted,
                 },
@@ -1788,7 +1812,7 @@ fn float_convert(
         } => {
             let converted = float_convert(magnitude, budget, cancel, depth + 1)?;
             normalize(
-                &SymbolicExpr::Quantity {
+                SymbolicExpr::Quantity {
                     magnitude: Box::new(converted),
                     dimension: *dimension,
                 },
@@ -1877,7 +1901,7 @@ fn convert_approx_leaves(
                     depth + 1,
                 )?);
             }
-            normalize(&SymbolicExpr::Add(converted), budget, cancel)
+            normalize(SymbolicExpr::Add(converted), budget, cancel)
         }
         SymbolicExpr::Mul(factors) => {
             let mut converted = Vec::with_capacity(factors.len());
@@ -1890,7 +1914,7 @@ fn convert_approx_leaves(
                     depth + 1,
                 )?);
             }
-            normalize(&SymbolicExpr::Mul(converted), budget, cancel)
+            normalize(SymbolicExpr::Mul(converted), budget, cancel)
         }
         SymbolicExpr::Pow { base, exponent } => {
             let converted_base =
@@ -1898,7 +1922,7 @@ fn convert_approx_leaves(
             let converted_exponent =
                 convert_approx_leaves(exponent, Some(digits), budget, cancel, depth + 1)?;
             normalize(
-                &SymbolicExpr::Pow {
+                SymbolicExpr::Pow {
                     base: Box::new(converted_base),
                     exponent: Box::new(converted_exponent),
                 },
@@ -1918,7 +1942,7 @@ fn convert_approx_leaves(
                 )?);
             }
             normalize(
-                &SymbolicExpr::Call {
+                SymbolicExpr::Call {
                     function: function.clone(),
                     args: converted,
                 },
@@ -1933,7 +1957,7 @@ fn convert_approx_leaves(
             let converted =
                 convert_approx_leaves(magnitude, Some(digits), budget, cancel, depth + 1)?;
             normalize(
-                &SymbolicExpr::Quantity {
+                SymbolicExpr::Quantity {
                     magnitude: Box::new(converted),
                     dimension: *dimension,
                 },
@@ -1958,7 +1982,7 @@ pub(crate) fn explicit_expression(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<ExplicitResult, SymbolicError> {
-    let original = normalize(expr, budget, cancel)?;
+    let original = normalize(expr.clone(), budget, cancel)?;
     let seeds: BTreeSet<Symbol> = if variables.is_empty() {
         original.symbols()
     } else {
@@ -2104,7 +2128,7 @@ fn resolve_definition(
                     depth + 1,
                 )?);
             }
-            normalize(&SymbolicExpr::Add(next), budget, cancel)
+            normalize(SymbolicExpr::Add(next), budget, cancel)
         }
         SymbolicExpr::Mul(factors) => {
             let mut next = Vec::with_capacity(factors.len());
@@ -2118,7 +2142,7 @@ fn resolve_definition(
                     depth + 1,
                 )?);
             }
-            normalize(&SymbolicExpr::Mul(next), budget, cancel)
+            normalize(SymbolicExpr::Mul(next), budget, cancel)
         }
         SymbolicExpr::Pow { base, exponent } => {
             let new_base =
@@ -2126,7 +2150,7 @@ fn resolve_definition(
             let new_exponent =
                 resolve_definition(exponent, target_order, resolved, budget, cancel, depth + 1)?;
             normalize(
-                &SymbolicExpr::Pow {
+                SymbolicExpr::Pow {
                     base: Box::new(new_base),
                     exponent: Box::new(new_exponent),
                 },
@@ -2147,7 +2171,7 @@ fn resolve_definition(
                 )?);
             }
             normalize(
-                &SymbolicExpr::Call {
+                SymbolicExpr::Call {
                     function: function.clone(),
                     args: next,
                 },
@@ -2162,7 +2186,7 @@ fn resolve_definition(
             let next =
                 resolve_definition(magnitude, target_order, resolved, budget, cancel, depth + 1)?;
             normalize(
-                &SymbolicExpr::Quantity {
+                SymbolicExpr::Quantity {
                     magnitude: Box::new(next),
                     dimension: *dimension,
                 },
