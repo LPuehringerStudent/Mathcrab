@@ -322,6 +322,13 @@ pub(crate) fn factor_expression(
     normalize(result, budget, cancel)
 }
 
+fn gcd(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.abs().max(1)
+}
+
 fn append_poly_factors(
     poly: &Poly,
     denominator: bool,
@@ -337,10 +344,34 @@ fn append_poly_factors(
         return Ok(());
     }
     let factors = poly.factor(budget, cancel)?;
+    let mut content = ExactRational::one();
+    let mut primitive = Vec::with_capacity(factors.len());
     for (factor, multiplicity) in factors {
-        if factor.is_one() {
+        if let Some(value) = factor.as_constant() {
+            content = content.mul(value, budget)?;
             continue;
         }
+        // Integer coefficients: `3*x^2 + 1` rather than `3*(x^2 + 1/3)`.
+        let mut scale = 1i128;
+        for (_, coefficient) in factor.terms() {
+            let denominator = coefficient.denominator_i128();
+            let common = gcd(scale, denominator);
+            scale = (scale / common)
+                .checked_mul(denominator)
+                .ok_or(SymbolicError::Overflow {
+                    what: "polynomial denominator",
+                })?;
+        }
+        let scale = rational_integer(scale, budget)?;
+        for _ in 0..multiplicity {
+            content = content.div(scale, budget)?;
+        }
+        primitive.push((factor.scale(scale, budget, cancel)?, multiplicity));
+    }
+    if content != ExactRational::one() {
+        primitive.push((Poly::constant(content), 1));
+    }
+    for (factor, multiplicity) in primitive {
         let factor_expr = factor.to_expr(budget, cancel)?;
         let signed_multiplicity = if denominator {
             -i128::from(multiplicity)
@@ -1772,14 +1803,22 @@ fn float_convert(
         SymbolicExpr::Mul(factors) => {
             let mut converted = Vec::with_capacity(factors.len());
             for factor in factors {
-                converted.push(float_convert(factor, budget, cancel, depth + 1)?);
+                // A sign stays exact so that it does not show up as `-1.0*x`.
+                converted.push(match factor {
+                    SymbolicExpr::Exact(value) if value.as_integer() == Some(-1) => factor.clone(),
+                    other => float_convert(other, budget, cancel, depth + 1)?,
+                });
             }
             let rebuilt = normalize(SymbolicExpr::Mul(converted), budget, cancel)?;
             maybe_evaluate(rebuilt, budget, cancel, depth)
         }
         SymbolicExpr::Pow { base, exponent } => {
             let converted_base = float_convert(base, budget, cancel, depth + 1)?;
-            let converted_exponent = float_convert(exponent, budget, cancel, depth + 1)?;
+            let converted_exponent = match exponent.as_ref() {
+                // `x^2` keeps its exponent.
+                SymbolicExpr::Exact(value) if value.is_integer() => (**exponent).clone(),
+                other => float_convert(other, budget, cancel, depth + 1)?,
+            };
             let rebuilt = normalize(
                 SymbolicExpr::Pow {
                     base: Box::new(converted_base),

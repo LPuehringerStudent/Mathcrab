@@ -1,0 +1,460 @@
+//! Definite integrals by the fundamental theorem of calculus, with improper
+//! end points taken as limits.
+//!
+//! An antiderivative from the table may jump inside the interval, and a pole
+//! there makes the integral divergent while the end-point difference still
+//! looks finite. Every result is therefore compared against the integrand
+//! numerically; a mismatch is reported as unsupported.
+
+use std::collections::BTreeSet;
+
+use super::patterns::sign_hint;
+use super::{CalculusResult, IntCtx};
+use crate::assume::Condition;
+use crate::command::{LimitDirection, LimitResult};
+use crate::error::{CancelFlag, SymbolicBudget, SymbolicError, checkpoint};
+use crate::expr::{BuiltinFunction, Symbol, SymbolicExpr, SymbolicFunction};
+use crate::sampling::{self, Complex};
+use crate::util;
+
+/// Points scanned for interior poles.
+const SCAN_POINTS: usize = 400;
+/// Trial values for free parameters, as `(numerator step, offset)` over 10.
+const PARAMETER_SETS: [(i128, i128); 2] = [(7, 13), (4, 6)];
+
+pub(super) fn definite_integral(
+    expr: &SymbolicExpr,
+    variable: &Symbol,
+    lower: &SymbolicExpr,
+    upper: &SymbolicExpr,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<CalculusResult, SymbolicError> {
+    let definite = Definite {
+        expr,
+        variable,
+        lower,
+        upper,
+        budget,
+        cancel,
+    };
+    let trials = definite.trials()?;
+    if !trials.is_empty() && trials.iter().all(Trial::has_interior_pole) {
+        return Err(unsupported(
+            "integrand has a discontinuity in the integration interval",
+        ));
+    }
+    if let Some(result) = definite.gaussian()? {
+        return Ok(result);
+    }
+    if let Some(result) = definite.split_at_absolute_value()? {
+        return Ok(result);
+    }
+    let mut ctx = IntCtx::new(budget, cancel);
+    let antiderivative = ctx.integrate(expr, variable, 1)?;
+    let at_upper = definite.endpoint(&antiderivative, upper, LimitDirection::Left)?;
+    let at_lower = definite.endpoint(&antiderivative, lower, LimitDirection::Right)?;
+    let value = match (at_upper, at_lower) {
+        (LimitResult::Finite(at_upper), LimitResult::Finite(at_lower)) => {
+            let value = util::sub(at_upper, at_lower, budget, cancel)?;
+            let value = util::tidy(&value, budget, cancel)?;
+            if !trials.is_empty() && trials.iter().all(|trial| trial.contradicts(&value)) {
+                return Err(unsupported(
+                    "the antiderivative is not continuous on the integration interval",
+                ));
+            }
+            value
+        }
+        (LimitResult::PositiveInfinity, LimitResult::NegativeInfinity)
+        | (LimitResult::PositiveInfinity, LimitResult::Finite(_))
+        | (LimitResult::Finite(_), LimitResult::NegativeInfinity) => {
+            SymbolicExpr::symbol("infinity")
+        }
+        (LimitResult::NegativeInfinity, LimitResult::PositiveInfinity)
+        | (LimitResult::NegativeInfinity, LimitResult::Finite(_))
+        | (LimitResult::Finite(_), LimitResult::PositiveInfinity) => {
+            util::neg(SymbolicExpr::symbol("infinity"), budget, cancel)?
+        }
+        _ => return Err(unsupported("the improper integral does not converge")),
+    };
+    Ok(CalculusResult {
+        expr: value,
+        conditions: ctx.conditions.into_iter().collect(),
+    })
+}
+
+fn unsupported(reason: &str) -> SymbolicError {
+    SymbolicError::Unsupported {
+        operation: "integrate",
+        reason: reason.into(),
+    }
+}
+
+struct Definite<'a> {
+    expr: &'a SymbolicExpr,
+    variable: &'a Symbol,
+    lower: &'a SymbolicExpr,
+    upper: &'a SymbolicExpr,
+    budget: &'a SymbolicBudget,
+    cancel: &'a dyn CancelFlag,
+}
+
+impl Definite<'_> {
+    /// Antiderivative at one end, from inside the interval.
+    fn endpoint(
+        &self,
+        antiderivative: &SymbolicExpr,
+        bound: &SymbolicExpr,
+        inside: LimitDirection,
+    ) -> Result<LimitResult, SymbolicError> {
+        if util::infinity_symbol(bound).is_none() {
+            let direct = util::substitute_var(
+                antiderivative,
+                self.variable,
+                bound,
+                self.budget,
+                self.cancel,
+            );
+            match direct {
+                // A bound with parameters is taken at face value.
+                Ok(value)
+                    if !value.symbols().is_empty()
+                        || sampling::constant_value(&value).is_some() =>
+                {
+                    return Ok(LimitResult::Finite(value));
+                }
+                Err(SymbolicError::Cancelled) => return Err(SymbolicError::Cancelled),
+                _ => {}
+            }
+        }
+        // Reversed bounds approach their ends from the other side.
+        let reversed = matches!(
+            (bound_value(self.lower), bound_value(self.upper)),
+            (Some(lower), Some(upper)) if lower > upper
+        );
+        let direction = match (inside, reversed) {
+            (LimitDirection::Left, false) | (LimitDirection::Right, true) => LimitDirection::Left,
+            _ => LimitDirection::Right,
+        };
+        crate::limits::limit_expression(
+            antiderivative,
+            self.variable,
+            bound,
+            direction,
+            self.budget,
+            self.cancel,
+        )
+    }
+
+    /// Integrate `|a*x + b|` piecewise when its zero is inside the interval.
+    fn split_at_absolute_value(&self) -> Result<Option<CalculusResult>, SymbolicError> {
+        fn find<'e>(expr: &'e SymbolicExpr, variable: &Symbol) -> Option<&'e SymbolicExpr> {
+            match expr {
+                SymbolicExpr::Call {
+                    function: SymbolicFunction::Builtin(BuiltinFunction::Abs),
+                    args,
+                } if args.first()?.contains_symbol(variable) => Some(expr),
+                SymbolicExpr::Add(children)
+                | SymbolicExpr::Mul(children)
+                | SymbolicExpr::Call { args: children, .. } => {
+                    children.iter().find_map(|child| find(child, variable))
+                }
+                SymbolicExpr::Pow { base, exponent } => {
+                    find(base, variable).or_else(|| find(exponent, variable))
+                }
+                _ => None,
+            }
+        }
+        let (budget, cancel) = (self.budget, self.cancel);
+        let Some(call) = find(self.expr, self.variable) else {
+            return Ok(None);
+        };
+        let SymbolicExpr::Call { args, .. } = call else {
+            return Ok(None);
+        };
+        let Some((slope, offset)) = util::split_linear(&args[0], self.variable, budget, cancel)?
+        else {
+            return Ok(None);
+        };
+        let root = util::neg(
+            util::div(offset, slope.clone(), budget, cancel)?,
+            budget,
+            cancel,
+        )?;
+        let (Some(rising), Some(at), Some(lower), Some(upper)) = (
+            sign_hint(&slope),
+            sampling::constant_real(&root),
+            bound_value(self.lower),
+            bound_value(self.upper),
+        ) else {
+            return Ok(None);
+        };
+        if lower > upper {
+            return Ok(None);
+        }
+        let piece = |sign: i8, from: &SymbolicExpr, to: &SymbolicExpr| {
+            let sign = util::integer(i128::from(sign), budget)?;
+            let branch = util::mul(vec![sign, args[0].clone()], budget, cancel)?;
+            let expr = util::replace_subexpr(self.expr, call, &branch, budget, cancel)?;
+            definite_integral(&expr, self.variable, from, to, budget, cancel)
+        };
+        if at <= lower {
+            return piece(rising, self.lower, self.upper).map(Some);
+        }
+        if at >= upper {
+            return piece(-rising, self.lower, self.upper).map(Some);
+        }
+        let mut result = piece(-rising, self.lower, &root)?;
+        let right = piece(rising, &root, self.upper)?;
+        let diverges = |expr: &SymbolicExpr| util::infinity_symbol(expr).is_some();
+        if diverges(&result.expr) || diverges(&right.expr) {
+            return Err(unsupported("the improper integral does not converge"));
+        }
+        result.expr = util::add(vec![result.expr, right.expr], budget, cancel)?;
+        result.expr = util::tidy(&result.expr, budget, cancel)?;
+        for condition in right.conditions {
+            if !result.conditions.contains(&condition) {
+                result.conditions.push(condition);
+            }
+        }
+        Ok(Some(result))
+    }
+
+    /// `x^m*exp(-a*x^2 + b*x + c)` over the real line or a half line.
+    fn gaussian(&self) -> Result<Option<CalculusResult>, SymbolicError> {
+        let (budget, cancel) = (self.budget, self.cancel);
+        let half_line = match (
+            util::infinity_symbol(self.lower),
+            util::infinity_symbol(self.upper),
+        ) {
+            (Some(-1), Some(1)) => false,
+            (Some(-1), None) if self.upper.is_zero() => true,
+            (None, Some(1)) if self.lower.is_zero() => true,
+            _ => return Ok(None),
+        };
+        let factors = match self.expr {
+            SymbolicExpr::Mul(factors) => factors.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let mut constants = Vec::new();
+        let mut power = 0_i128;
+        let mut exponent = None;
+        for factor in factors {
+            match factor {
+                factor if !factor.contains_symbol(self.variable) => constants.push(factor.clone()),
+                SymbolicExpr::Symbol(_) => power += 1,
+                SymbolicExpr::Pow { base, exponent }
+                    if **base == SymbolicExpr::Symbol(self.variable.clone()) =>
+                {
+                    match exponent.as_ref() {
+                        SymbolicExpr::Exact(value) => match value.as_integer() {
+                            Some(value @ 1..=16) => power += value,
+                            _ => return Ok(None),
+                        },
+                        _ => return Ok(None),
+                    }
+                }
+                SymbolicExpr::Call {
+                    function: SymbolicFunction::Builtin(BuiltinFunction::Exp),
+                    args,
+                } if args.len() == 1 && exponent.is_none() => exponent = Some(&args[0]),
+                _ => return Ok(None),
+            }
+        }
+        let Some(exponent) = exponent else {
+            return Ok(None);
+        };
+        let Some(mut coeffs) = util::polynomial_coeffs(exponent, self.variable, 2, budget, cancel)?
+        else {
+            return Ok(None);
+        };
+        let Some(square) = coeffs.remove(&2) else {
+            return Ok(None);
+        };
+        let linear = coeffs.remove(&1).unwrap_or_else(util::zero);
+        let offset = coeffs.remove(&0).unwrap_or_else(util::zero);
+        if power % 2 != 0 || (!linear.is_zero() && (half_line || power != 0)) {
+            return Ok(None);
+        }
+        let rate = util::neg(square, budget, cancel)?;
+        let conditions = match sign_hint(&rate) {
+            Some(1) => Vec::new(),
+            Some(_) => return Ok(None),
+            None => vec![Condition::Positive(rate.clone())],
+        };
+        // Moments: (m-1)!! / (2 a)^(m/2).
+        let double_factorial = (1..power).step_by(2).product::<i128>();
+        let double_factorial = util::integer(double_factorial, budget)?;
+        let half_power = util::integer(power / 2, budget)?;
+        let share = util::rational(1, if half_line { 2 } else { 1 }, budget)?;
+        let constant = util::mul(constants, budget, cancel)?;
+        let bindings = [
+            ("k", &constant),
+            ("s", &share),
+            ("f", &double_factorial),
+            ("m", &half_power),
+            ("a", &rate),
+            ("b", &linear),
+            ("c", &offset),
+        ];
+        let value = util::formula(
+            "$k*$s*$f*sqrt(pi)/(sqrt($a)*(2*$a)^$m)*exp($b^2/(4*$a) + $c)",
+            &bindings,
+            budget,
+            cancel,
+        )?;
+        Ok(Some(CalculusResult {
+            expr: util::tidy(&value, budget, cancel)?,
+            conditions,
+        }))
+    }
+
+    /// Numeric instances of the problem, one per parameter set.
+    fn trials(&self) -> Result<Vec<Trial>, SymbolicError> {
+        let mut parameters: BTreeSet<Symbol> = self.expr.symbols();
+        parameters.remove(self.variable);
+        for bound in [self.lower, self.upper] {
+            if util::infinity_symbol(bound).is_none() {
+                parameters.extend(bound.symbols());
+            }
+        }
+        if parameters.len() > 8 {
+            return Ok(Vec::new());
+        }
+        let sets = if parameters.is_empty() { 1 } else { 2 };
+        let mut trials = Vec::new();
+        for (step, start) in PARAMETER_SETS.into_iter().take(sets) {
+            checkpoint(self.cancel)?;
+            let values = parameters
+                .iter()
+                .enumerate()
+                .map(|(index, symbol)| {
+                    Ok((
+                        symbol.clone(),
+                        util::rational(start + step * index as i128, 10, self.budget)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, SymbolicError>>()?;
+            let fix = |expr: &SymbolicExpr| {
+                values
+                    .iter()
+                    .try_fold(expr.clone(), |expr, (symbol, value)| {
+                        util::substitute_var(&expr, symbol, value, self.budget, self.cancel)
+                    })
+            };
+            let bounds = (
+                bound_value(&fix(self.lower)?),
+                bound_value(&fix(self.upper)?),
+            );
+            let (Some(lower), Some(upper)) = bounds else {
+                continue;
+            };
+            trials.push(Trial {
+                expr: match fix(self.expr) {
+                    Ok(expr) => expr,
+                    Err(SymbolicError::Cancelled) => return Err(SymbolicError::Cancelled),
+                    Err(_) => continue,
+                },
+                variable: self.variable.clone(),
+                lower,
+                upper,
+                parameters: values,
+            });
+        }
+        Ok(trials)
+    }
+}
+
+fn bound_value(bound: &SymbolicExpr) -> Option<f64> {
+    match util::infinity_symbol(bound) {
+        Some(sign) => Some(f64::from(sign) * f64::INFINITY),
+        None => sampling::constant_real(bound),
+    }
+}
+
+struct Trial {
+    expr: SymbolicExpr,
+    variable: Symbol,
+    lower: f64,
+    upper: f64,
+    parameters: Vec<(Symbol, SymbolicExpr)>,
+}
+
+impl Trial {
+    fn magnitude(&self, at: f64) -> f64 {
+        sampling::sample(&self.expr, &self.variable, Complex::real(at))
+            .map_or(f64::INFINITY, Complex::abs)
+    }
+
+    /// Map `(0, 1)` onto the interval.
+    fn position(&self, t: f64) -> f64 {
+        let (low, high) = (self.lower.min(self.upper), self.lower.max(self.upper));
+        match (low.is_finite(), high.is_finite()) {
+            (true, true) => low + (high - low) * t,
+            (true, false) => low + t / (1.0 - t),
+            (false, true) => high - (1.0 - t) / t,
+            (false, false) => (2.0 * t - 1.0) / (t * (1.0 - t)),
+        }
+    }
+
+    /// Look for a non-integrable singularity strictly inside the interval by
+    /// climbing every local maximum of the magnitude.
+    fn has_interior_pole(&self) -> bool {
+        let grid: Vec<f64> = (0..SCAN_POINTS)
+            .map(|k| (k as f64 + 0.5) / SCAN_POINTS as f64)
+            .collect();
+        let values: Vec<f64> = grid
+            .iter()
+            .map(|t| self.magnitude(self.position(*t)))
+            .collect();
+        for k in 1..SCAN_POINTS - 1 {
+            if values[k] < values[k - 1] || values[k] < values[k + 1] {
+                continue;
+            }
+            let (mut low, mut high) = (grid[k - 1], grid[k + 1]);
+            for _ in 0..80 {
+                let third = (high - low) / 3.0;
+                let (left, right) = (low + third, high - third);
+                if self.magnitude(self.position(left)) < self.magnitude(self.position(right)) {
+                    low = left;
+                } else {
+                    high = right;
+                }
+            }
+            let peak = self.position(0.5 * (low + high));
+            let scale = peak.abs().max(1.0);
+            // |x - p|^(-1) grows a hundredfold between these distances.
+            for side in [-1.0, 1.0] {
+                let near = self.magnitude(peak + side * 1.0e-9 * scale);
+                let far = self.magnitude(peak + side * 1.0e-7 * scale);
+                if near.is_finite() && near > 1.0e4 && near > 30.0 * far {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether quadrature reliably disagrees with `value`.
+    fn contradicts(&self, value: &SymbolicExpr) -> bool {
+        let budget = SymbolicBudget::default();
+        let fixed = self
+            .parameters
+            .iter()
+            .try_fold(value.clone(), |expr, (symbol, at)| {
+                util::substitute_var(&expr, symbol, at, &budget, &crate::error::NoCancel)
+            });
+        let Some(expected) = fixed.ok().as_ref().and_then(sampling::constant_value) else {
+            return false;
+        };
+        let (low, high) = (self.lower.min(self.upper), self.lower.max(self.upper));
+        let Some((estimate, error)) = sampling::quadrature(&self.expr, &self.variable, low, high)
+        else {
+            return false;
+        };
+        let sign = if self.lower <= self.upper { 1.0 } else { -1.0 };
+        let scale = estimate.abs().max(1.0);
+        let difference = (estimate.re * sign - expected.re).hypot(estimate.im * sign - expected.im);
+        error < 1.0e-6 * scale && difference > 1.0e-4 * scale
+    }
+}

@@ -17,6 +17,7 @@ pub mod mcdx;
 pub mod mcrab;
 pub mod richtext;
 pub mod settings;
+pub mod symbolic;
 
 pub use export::{
     ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,

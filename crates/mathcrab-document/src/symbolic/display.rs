@@ -12,7 +12,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use mathcrab_symbolic::{ExactRational, SymbolicExpr, render_canonical};
+use mathcrab_symbolic::{Constant, ExactRational, SymbolicExpr, render_canonical};
 
 /// Binding strength of an emitted fragment, used to parenthesize operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,12 +59,29 @@ impl Fragment {
     }
 }
 
-/// Render `expr` the way Mathcad Prime displays a symbolic result.
-pub fn render_worksheet(expr: &SymbolicExpr) -> String {
-    fragment(expr).signed()
+/// Order of the terms of a sum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TermOrder {
+    /// `x^2 + x + 1`, the form of ordinary results.
+    #[default]
+    Descending,
+    /// `1 + x + x^2/2`, lowest powers first.
+    Series,
+    /// `1 + 1/(2 + x)`, the remaining fraction last.
+    ContinuedFraction,
 }
 
-fn fragment(expr: &SymbolicExpr) -> Fragment {
+/// Render `expr` the way Mathcad Prime displays a symbolic result.
+pub fn render_worksheet(expr: &SymbolicExpr) -> String {
+    render_worksheet_ordered(expr, TermOrder::Descending)
+}
+
+/// Like [`render_worksheet`] with a chosen order of terms.
+pub fn render_worksheet_ordered(expr: &SymbolicExpr, order: TermOrder) -> String {
+    fragment(expr, order).signed()
+}
+
+fn fragment(expr: &SymbolicExpr, order: TermOrder) -> Fragment {
     match expr {
         SymbolicExpr::Exact(value) => rational_fragment(*value),
         SymbolicExpr::Approx(value) => {
@@ -76,16 +93,19 @@ fn fragment(expr: &SymbolicExpr) -> Fragment {
                 strength: Strength::Atom,
             }
         }
-        SymbolicExpr::Add(terms) => sum_fragment(terms),
-        SymbolicExpr::Mul(factors) => product_fragment(factors),
+        SymbolicExpr::Add(terms) => sum_fragment(terms, order),
+        SymbolicExpr::Mul(factors) => product_fragment(factors, order),
         SymbolicExpr::Pow { base, exponent } => match exponent.as_ref() {
             SymbolicExpr::Exact(value) if value.is_negative() => {
-                product_fragment(std::slice::from_ref(expr))
+                product_fragment(std::slice::from_ref(expr), order)
             }
-            _ => power_fragment(base, exponent),
+            _ => power_fragment(base, exponent, order),
         },
         SymbolicExpr::Call { function, args } => {
-            let args: Vec<String> = args.iter().map(render_worksheet).collect();
+            let args: Vec<String> = args
+                .iter()
+                .map(|arg| fragment(arg, order).signed())
+                .collect();
             Fragment::atom(format!("{}({})", function.name(), args.join(", ")))
         }
         SymbolicExpr::Symbol(_) | SymbolicExpr::Constant(_) | SymbolicExpr::Quantity { .. } => {
@@ -120,29 +140,47 @@ fn rational_fragment(value: ExactRational) -> Fragment {
     }
 }
 
-fn power_fragment(base: &SymbolicExpr, exponent: &SymbolicExpr) -> Fragment {
+fn power_fragment(base: &SymbolicExpr, exponent: &SymbolicExpr, order: TermOrder) -> Fragment {
     if let SymbolicExpr::Exact(value) = exponent {
         if value.numerator_i128() == 1 && value.denominator_i128() == 2 {
-            return Fragment::atom(format!("sqrt({})", render_worksheet(base)));
+            return Fragment::atom(format!("sqrt({})", fragment(base, order).signed()));
         }
         if value.numerator_i128() == 1 && value.denominator_i128() == 1 {
-            return fragment(base);
+            return fragment(base, nested_order(base, order));
         }
     }
     Fragment {
         negative: false,
         text: format!(
             "{}^{}",
-            fragment(base).operand(Strength::Atom),
-            fragment(exponent).operand(Strength::Atom)
+            fragment(base, nested_order(base, order)).operand(Strength::Atom),
+            fragment(exponent, order).operand(Strength::Atom)
         ),
         strength: Strength::Power,
     }
 }
 
+/// Order inside an operand: a series around 1 is written in `x - 1`.
+fn nested_order(expr: &SymbolicExpr, order: TermOrder) -> TermOrder {
+    let SymbolicExpr::Add(terms) = expr else {
+        return order;
+    };
+    let polynomial = terms
+        .iter()
+        .all(|term| is_number(term) || !monomial_powers(term).is_empty());
+    if polynomial && !render_worksheet(expr).starts_with('-') {
+        TermOrder::Descending
+    } else {
+        order
+    }
+}
+
 /// Position of a term inside a sum: non-polynomial terms, then descending
-/// powers, then plain numbers.
+/// powers, then plain numbers, then imaginary parts.
 fn term_group(term: &SymbolicExpr, powers: &BTreeMap<String, i128>) -> u8 {
+    if is_imaginary(term) {
+        return 3;
+    }
     match (powers.is_empty(), is_number(term)) {
         (false, _) => 1,
         (true, true) => 2,
@@ -152,6 +190,44 @@ fn term_group(term: &SymbolicExpr, powers: &BTreeMap<String, i128>) -> u8 {
 
 fn is_number(expr: &SymbolicExpr) -> bool {
     matches!(expr, SymbolicExpr::Exact(_) | SymbolicExpr::Approx(_))
+}
+
+fn is_imaginary(term: &SymbolicExpr) -> bool {
+    flat_factors(term)
+        .iter()
+        .any(|factor| matches!(factor, SymbolicExpr::Constant(Constant::ImaginaryUnit)))
+}
+
+/// Whether a term is divided by a sum.
+fn has_reciprocal(term: &SymbolicExpr) -> bool {
+    flat_factors(term).into_iter().any(|factor| {
+        matches!(factor, SymbolicExpr::Pow { base, exponent }
+            if matches!(base.as_ref(), SymbolicExpr::Add(_))
+                && matches!(exponent.as_ref(), SymbolicExpr::Exact(value) if value.is_negative()))
+    })
+}
+
+/// Degree of a term counting powers of symbols and of sums such as `x - 1`.
+fn total_degree(term: &SymbolicExpr) -> f64 {
+    flat_factors(term)
+        .into_iter()
+        .map(|factor| {
+            let (base, exponent) = match factor {
+                SymbolicExpr::Pow { base, exponent } => (base.as_ref(), Some(exponent.as_ref())),
+                other => (other, None),
+            };
+            if !matches!(base, SymbolicExpr::Symbol(_) | SymbolicExpr::Add(_))
+                || base.symbols().is_empty()
+            {
+                return 0.0;
+            }
+            match exponent {
+                None => 1.0,
+                Some(SymbolicExpr::Exact(value)) => value.to_f64().unwrap_or(0.0),
+                Some(_) => 0.0,
+            }
+        })
+        .sum()
 }
 
 /// Factors of a product with nested products opened up.
@@ -205,18 +281,62 @@ fn compare_powers(left: &BTreeMap<String, i128>, right: &BTreeMap<String, i128>)
     Ordering::Equal
 }
 
-fn sum_fragment(terms: &[SymbolicExpr]) -> Fragment {
-    let mut keyed: Vec<_> = terms
-        .iter()
-        .map(|term| {
+/// Sort key of a term in descending order. Among terms that are no monomials
+/// the positive ones lead: `x*exp(x) - exp(x)`.
+#[derive(PartialEq, Eq)]
+struct DescendingKey {
+    group: u8,
+    powers: BTreeMap<String, i128>,
+    negative: bool,
+}
+
+impl Ord for DescendingKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.group
+            .cmp(&other.group)
+            .then_with(|| compare_powers(&self.powers, &other.powers))
+            .then_with(|| self.negative.cmp(&other.negative))
+    }
+}
+
+impl PartialOrd for DescendingKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn sum_fragment(terms: &[SymbolicExpr], order: TermOrder) -> Fragment {
+    let mut ordered: Vec<&SymbolicExpr> = terms.iter().collect();
+    match order {
+        TermOrder::Series | TermOrder::ContinuedFraction => ordered.sort_by(|a, b| {
+            let tail = |term| order == TermOrder::ContinuedFraction && has_reciprocal(term);
+            tail(a)
+                .cmp(&tail(b))
+                .then_with(|| total_degree(a).total_cmp(&total_degree(b)))
+                .then_with(|| is_number(b).cmp(&is_number(a)))
+        }),
+        // Plain numbers: `1 - sqrt(2)`, `-1/2 + sqrt(3)*i/2`.
+        TermOrder::Descending if terms.iter().all(|term| term.symbols().is_empty()) => {
+            ordered.sort_by_cached_key(|term| {
+                (
+                    is_imaginary(term),
+                    fragment(term, order).negative,
+                    !is_number(term),
+                )
+            });
+        }
+        TermOrder::Descending => ordered.sort_by_cached_key(|term| {
             let powers = monomial_powers(term);
-            (term_group(term, &powers), powers, term)
-        })
-        .collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| compare_powers(&a.1, &b.1)));
+            DescendingKey {
+                group: term_group(term, &powers),
+                powers,
+                negative: fragment(term, order).negative,
+            }
+        }),
+    }
     let mut text = String::new();
-    for (index, (_, _, term)) in keyed.into_iter().enumerate() {
-        let part = fragment(term);
+    for (index, term) in ordered.into_iter().enumerate() {
+        let part = fragment(term, order);
         match (index, part.negative) {
             (0, true) => text.push('-'),
             (0, false) => {}
@@ -243,19 +363,38 @@ fn sum_fragment(terms: &[SymbolicExpr]) -> Fragment {
 fn factor_group(factor: &SymbolicExpr) -> u8 {
     match factor {
         SymbolicExpr::Exact(_) | SymbolicExpr::Approx(_) => 0,
+        SymbolicExpr::Constant(Constant::ImaginaryUnit) => 7,
         SymbolicExpr::Constant(_) => 1,
         SymbolicExpr::Add(_) => 2,
         SymbolicExpr::Pow { base, .. } => factor_group(base),
         SymbolicExpr::Symbol(_) => 3,
         SymbolicExpr::Mul(_) => 4,
+        SymbolicExpr::Call { function, .. } if function.name() == "exp" => 6,
         SymbolicExpr::Call { .. } => 5,
-        SymbolicExpr::Quantity { .. } => 6,
+        SymbolicExpr::Quantity { .. } => 8,
     }
 }
 
-fn product_fragment(factors: &[SymbolicExpr]) -> Fragment {
+/// Name of a symbol or of the symbol raised to a power, empty otherwise.
+fn symbol_name(factor: &SymbolicExpr) -> &str {
+    match factor {
+        SymbolicExpr::Symbol(symbol) => symbol.as_str(),
+        SymbolicExpr::Pow { base, .. } => symbol_name(base),
+        _ => "",
+    }
+}
+
+fn product_fragment(factors: &[SymbolicExpr], order: TermOrder) -> Fragment {
     let mut ordered: Vec<&SymbolicExpr> = factors.iter().flat_map(flat_factors).collect();
-    ordered.sort_by_key(|factor| factor_group(factor));
+    let numeric = ordered.iter().all(|factor| factor.symbols().is_empty());
+    ordered.sort_by_key(|factor| {
+        let group = match factor {
+            // `i*sin(x)`, but `sqrt(3)*i/2`.
+            SymbolicExpr::Constant(Constant::ImaginaryUnit) if !numeric => 1,
+            other => factor_group(other),
+        };
+        (group, symbol_name(factor))
+    });
     let mut negative = false;
     let mut above: Vec<Fragment> = Vec::new();
     let mut below: Vec<Fragment> = Vec::new();
@@ -277,15 +416,15 @@ fn product_fragment(factors: &[SymbolicExpr]) -> Fragment {
                         ExactRational::new(-value.numerator_i128(), value.denominator_i128());
                     match positive {
                         Ok(positive) => {
-                            below.push(power_fragment(base, &SymbolicExpr::Exact(positive)));
+                            below.push(power_fragment(base, &SymbolicExpr::Exact(positive), order));
                         }
-                        Err(_) => above.push(power_fragment(base, exponent)),
+                        Err(_) => above.push(power_fragment(base, exponent, order)),
                     }
                 }
-                _ => above.push(power_fragment(base, exponent)),
+                _ => above.push(power_fragment(base, exponent, order)),
             },
             other => {
-                let mut part = fragment(other);
+                let mut part = fragment(other, nested_order(other, order));
                 negative ^= part.negative;
                 part.negative = false;
                 above.push(part);
@@ -362,6 +501,30 @@ mod tests {
         assert_eq!(shown("x^(-2)"), "1/x^2");
         assert_eq!(shown("2^(1/2)/2"), "sqrt(2)/2");
         assert_eq!(shown("(1+x)^(-1/2)*3/7"), "3/(7*sqrt(x + 1))");
+    }
+
+    #[test]
+    fn products_and_complex_numbers_read_naturally() {
+        assert_eq!(shown("2*y*x^3"), "2*x^3*y");
+        assert_eq!(shown("exp(i*pi/4)*sqrt(2)"), "sqrt(2)*exp(pi*i/4)");
+        assert_eq!(shown("2*i/5 - 1/5"), "-1/5 + 2*i/5");
+        assert_eq!(shown("sin(x)*i"), "i*sin(x)");
+        assert_eq!(shown("-sqrt(2) + 1"), "1 - sqrt(2)");
+        assert_eq!(shown("x*exp(x) - exp(x)"), "x*exp(x) - exp(x)");
+    }
+
+    #[test]
+    fn series_and_continued_fractions_ascend() {
+        let ordered =
+            |source, order| render_worksheet_ordered(&parse_symbolic(source).unwrap(), order);
+        let ascending = |source| ordered(source, TermOrder::Series);
+        assert_eq!(ascending("1 + x + x^2/2"), "1 + x + x^2/2");
+        assert_eq!(ascending("x^3 + x/6 + 1/x"), "1/x + x/6 + x^3");
+        assert_eq!(ascending("(x-1)^2/2 + 1"), "1 + (x - 1)^2/2");
+        assert_eq!(ascending("x + 1/(x+1)"), "1/(x + 1) + x");
+        for source in ["1 + 1/(2 + 1/(x + 3))", "x + 1/(x + 1)", "1 + x/(1 - x/2)"] {
+            assert_eq!(ordered(source, TermOrder::ContinuedFraction), source);
+        }
     }
 
     #[test]

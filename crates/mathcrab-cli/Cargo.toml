@@ -19,7 +19,6 @@ mathcrab-core.workspace = true
 mathcrab-document.workspace = true
 mathcrab-io = { path = "../mathcrab-io" }
 mathcrab-parser.workspace = true
-mathcrab-symbolic = { path = "../mathcrab-symbolic" }
 
 [lints]
 workspace = true

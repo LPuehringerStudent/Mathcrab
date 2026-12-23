@@ -2,19 +2,14 @@
 
 use std::path::Path;
 
-use mathcrab_core::{
-    BinOp, CompareOp, Environment, Expr, FormatOptions, Statement, SymbolicKeyword, Value,
-    format_value,
-};
+use mathcrab_core::{Environment, FormatOptions, Statement, Value, format_value};
+use mathcrab_document::symbolic::{SymbolicSeeds, evaluate_symbolic};
 use mathcrab_document::{
     ImportReport, McrabError, Worksheet, environment_for_settings, read_mcdx_bytes_with_report,
     read_mcrab_path,
 };
 use mathcrab_io::IoPolicy;
 use mathcrab_parser::parse_statement;
-use mathcrab_symbolic::{
-    CommandResult, NoCancel, SymbolicCommand, SymbolicContext, parse_command, render_canonical,
-};
 
 /// Format options matching the app's worksheet settings presentation rules.
 fn worksheet_format_options(worksheet: &Worksheet) -> FormatOptions {
@@ -147,197 +142,57 @@ pub(crate) fn read_mcrab_worksheet(path: &Path) -> Result<Worksheet, LoadError> 
     })
 }
 
-/// Parse and execute one text line against an environment, optionally
-/// producing a display override (used for symbolic evaluation results).
-pub(crate) fn eval_statement_with_display(
-    env: &mut Environment,
-    line: &str,
-) -> Result<(Value, Option<String>), String> {
-    let statement = parse_statement(line).map_err(|error| error.to_string())?;
-    match &statement {
-        Statement::SymbolicEval { expr, keywords, .. } => {
-            let result =
-                evaluate_symbolic_statement(expr, keywords).map_err(|error| error.to_string())?;
-            Ok((Value::String(result.clone()), Some(result)))
+/// Execution state shared by the statements of one worksheet.
+pub(crate) struct Session {
+    env: Environment,
+    /// Definitions seen so far; `None` when nothing is evaluated symbolically.
+    seeds: Option<SymbolicSeeds>,
+}
+
+impl Session {
+    /// A session keeping definitions for symbolic statements if `symbolic`.
+    pub(crate) fn new(env: Environment, symbolic: bool) -> Self {
+        Self {
+            env,
+            seeds: symbolic.then(SymbolicSeeds::default),
         }
-        _ => env
-            .exec(&statement)
-            .map(|value| (value, None))
-            .map_err(|error| error.to_string()),
+    }
+
+    /// A session for line-based source text.
+    pub(crate) fn for_text(env: Environment, source: &str) -> Self {
+        Self::new(env, source.contains("->") || source.contains('→'))
+    }
+
+    /// Execute one statement. The second value is the display text of a
+    /// symbolic result.
+    fn exec(&mut self, statement: &Statement) -> Result<(Value, Option<String>), String> {
+        if let Statement::SymbolicEval { expr, keywords, .. } = statement {
+            let seeds = self.seeds.get_or_insert_with(SymbolicSeeds::default);
+            let result = evaluate_symbolic(expr, keywords, seeds)?.canonical_text();
+            return Ok((Value::String(result.clone()), Some(result)));
+        }
+        let value = self
+            .env
+            .exec(statement)
+            .map_err(|error| error.to_string())?;
+        if let Some(seeds) = &mut self.seeds {
+            seeds.define(statement);
+        }
+        Ok((value, None))
+    }
+
+    /// Parse and execute one text line.
+    pub(crate) fn eval_line(&mut self, line: &str) -> Result<(Value, Option<String>), String> {
+        let statement = parse_statement(line).map_err(|error| error.to_string())?;
+        self.exec(&statement)
     }
 }
 
 /// Parse and execute one text line against an environment.
 #[cfg(test)]
 pub(crate) fn eval_statement(env: &mut Environment, line: &str) -> Result<Value, String> {
-    eval_statement_with_display(env, line).map(|(value, _)| value)
-}
-
-fn expr_to_symbolic_text(expr: &Expr) -> Result<String, String> {
-    match expr {
-        Expr::Number(value) => {
-            if !value.is_finite() {
-                return Err("symbolic expressions require finite numbers".into());
-            }
-            Ok(value.to_string())
-        }
-        Expr::Bool(flag) => Ok(if *flag { "true" } else { "false" }.into()),
-        Expr::String(_) => Err("strings are not supported in symbolic evaluation".into()),
-        Expr::AffineQuantity { .. } => {
-            Err("affine temperatures are not supported in symbolic evaluation".into())
-        }
-        Expr::Ident(name) => Ok(match name.as_str() {
-            "π" => "pi".into(),
-            other => other.into(),
-        }),
-        Expr::Neg(inner) => Ok(format!("-({})", expr_to_symbolic_text(inner)?)),
-        Expr::Not(_) => Err("logical not is not supported in symbolic evaluation".into()),
-        Expr::Call { name, args } => {
-            let mut rendered = Vec::with_capacity(args.len());
-            for arg in args {
-                rendered.push(expr_to_symbolic_text(arg)?);
-            }
-            let mapped = match name.as_str() {
-                "conjugate" => "conj",
-                "ln" => "ln",
-                "log10" => "log10",
-                other => other,
-            };
-            Ok(format!("{mapped}({})", rendered.join(", ")))
-        }
-        Expr::Binary { op, lhs, rhs } => {
-            let symbol = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Div => "/",
-                BinOp::Pow => "^",
-            };
-            Ok(format!(
-                "({} {symbol} {})",
-                expr_to_symbolic_text(lhs)?,
-                expr_to_symbolic_text(rhs)?
-            ))
-        }
-        Expr::Compare {
-            op: CompareOp::Eq,
-            lhs,
-            rhs,
-        } => Ok(format!(
-            "({} == {})",
-            expr_to_symbolic_text(lhs)?,
-            expr_to_symbolic_text(rhs)?
-        )),
-        Expr::Compare { .. } | Expr::Logical { .. } => {
-            Err("comparisons other than equality are not supported in symbolic evaluation".into())
-        }
-        Expr::Vector(_)
-        | Expr::Matrix { .. }
-        | Expr::Range { .. }
-        | Expr::Index { .. }
-        | Expr::Derivative { .. }
-        | Expr::PartialDerivative { .. }
-        | Expr::Integral { .. }
-        | Expr::Summation { .. }
-        | Expr::Product { .. }
-        | Expr::Gradient { .. }
-        | Expr::Limit { .. }
-        | Expr::Program(_) => {
-            Err("this expression form is not supported in symbolic evaluation".into())
-        }
-    }
-}
-
-fn expr_to_symbolic_argument(expr: &Expr) -> Result<String, String> {
-    match expr {
-        Expr::Compare { op, lhs, rhs } => {
-            let symbol = match op {
-                CompareOp::Eq => "=",
-                CompareOp::Ne => "!=",
-                CompareOp::Lt => "<",
-                CompareOp::Le => "<=",
-                CompareOp::Gt => ">",
-                CompareOp::Ge => ">=",
-            };
-            Ok(format!(
-                "{} {symbol} {}",
-                expr_to_symbolic_text(lhs)?,
-                expr_to_symbolic_text(rhs)?
-            ))
-        }
-        other => expr_to_symbolic_text(other),
-    }
-}
-
-fn evaluate_symbolic_statement(
-    expr: &Expr,
-    keywords: &[SymbolicKeyword],
-) -> Result<String, String> {
-    let mut current = expr_to_symbolic_text(expr)?;
-    let commands: Vec<SymbolicKeyword> = if keywords.is_empty() {
-        vec![SymbolicKeyword {
-            name: "simplify".into(),
-            arguments: Vec::new(),
-        }]
-    } else {
-        keywords.to_vec()
-    };
-    let mut context = SymbolicContext::default();
-    for keyword in &commands {
-        let name = keyword.name.as_str();
-        if name == "assume" {
-            let predicate_text = keyword
-                .arguments
-                .iter()
-                .map(expr_to_symbolic_argument)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ");
-            context
-                .assume_str(&predicate_text)
-                .map_err(|error| error.to_string())?;
-            continue;
-        }
-        if matches!(name, "simplify_max") {
-            let command_text = format!("simplify({current}, max)");
-            let result = execute_symbolic_command(&mut context, &command_text)?;
-            current = result;
-            continue;
-        }
-        let mut args = vec![current.clone()];
-        // `simplify, max` is parsed as simplify with modifier max.
-        for argument in &keyword.arguments {
-            args.push(expr_to_symbolic_argument(argument)?);
-        }
-        let command_text = format!("{name}({})", args.join(", "));
-        current = execute_symbolic_command(&mut context, &command_text)?;
-    }
-    Ok(current)
-}
-
-fn execute_symbolic_command(
-    context: &mut SymbolicContext,
-    command_text: &str,
-) -> Result<String, String> {
-    let command: SymbolicCommand =
-        parse_command(command_text).map_err(|error| error.to_string())?;
-    let result = context
-        .execute(&command, &NoCancel)
-        .map_err(|error| error.to_string())?;
-    match result {
-        CommandResult::Coefficients(values) => Ok(format!(
-            "[{}]",
-            values
-                .iter()
-                .map(render_canonical)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-        CommandResult::Assumptions(_) => Ok("assumed".into()),
-        other => other
-            .as_expr()
-            .map(render_canonical)
-            .ok_or_else(|| "symbolic command produced no expression result".to_string()),
-    }
+    let statement = parse_statement(line).map_err(|error| error.to_string())?;
+    env.exec(&statement).map_err(|error| error.to_string())
 }
 
 /// Confine file functions such as `READCSV` to the worksheet's folder, like
@@ -352,7 +207,8 @@ pub(crate) fn worksheet_io_policy(path: &Path) -> IoPolicy {
 
 /// Evaluate a line-based text worksheet in reading (line) order.
 pub(crate) fn evaluate_text(src: &str, path: &Path) -> EvalReport {
-    let mut env = Environment::new().with_io_policy(worksheet_io_policy(path));
+    let env = Environment::new().with_io_policy(worksheet_io_policy(path));
+    let mut session = Session::for_text(env, src);
     let mut report = EvalReport::default();
     for (index, line) in src.lines().enumerate() {
         let line = line.trim();
@@ -364,7 +220,7 @@ pub(crate) fn evaluate_text(src: &str, path: &Path) -> EvalReport {
             input: line.to_string(),
         };
         report.checked += 1;
-        match eval_statement_with_display(&mut env, line) {
+        match session.eval_line(line) {
             Ok((value, display)) => report.successes.push(Success {
                 location,
                 value,
@@ -382,13 +238,18 @@ pub(crate) fn evaluate_text(src: &str, path: &Path) -> EvalReport {
 /// This includes rich text inline embedded math at its exact paragraph/inline
 /// position and math regions nested inside collapsible areas or solve blocks.
 pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalReport {
-    let mut env =
+    let env =
         environment_for_settings(&worksheet.calculation).with_io_policy(worksheet_io_policy(path));
+    let items = worksheet.evaluation_order_math();
+    let symbolic = items
+        .iter()
+        .any(|item| matches!(item.statement(), Statement::SymbolicEval { .. }));
+    let mut session = Session::new(env, symbolic);
     let mut report = EvalReport {
         options: worksheet_format_options(worksheet),
         ..EvalReport::default()
     };
-    for item in worksheet.evaluation_order_math() {
+    for item in items {
         let region = item.region();
         let location = Location::Region {
             id: item.id(),
@@ -396,17 +257,7 @@ pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalRepo
             y: region.pos.y,
         };
         report.checked += 1;
-        let outcome = match item.statement() {
-            Statement::SymbolicEval { expr, keywords, .. } => {
-                evaluate_symbolic_statement(expr, keywords)
-                    .map(|result| (Value::String(result.clone()), Some(result)))
-            }
-            statement => env
-                .exec(statement)
-                .map(|value| (value, None))
-                .map_err(|error| error.to_string()),
-        };
-        match outcome {
+        match session.exec(item.statement()) {
             Ok((value, display)) => report.successes.push(Success {
                 location,
                 value,

@@ -1,0 +1,164 @@
+//! Symbolic statements as the app and the command line evaluate them.
+
+use mathcrab_core::Statement;
+use mathcrab_document::symbolic::{SymbolicSeeds, evaluate_symbolic};
+use mathcrab_parser::parse_statement;
+
+/// Evaluate the last line with the definitions before it.
+fn try_worksheet(lines: &[&str]) -> Result<String, String> {
+    let mut seeds = SymbolicSeeds::default();
+    let (last, definitions) = lines.split_last().expect("a statement");
+    for line in definitions {
+        seeds.define(&parse_statement(line).unwrap());
+    }
+    let statement = parse_statement(last).unwrap_or_else(|error| panic!("{last}: {error}"));
+    let Statement::SymbolicEval { expr, keywords, .. } = &statement else {
+        panic!("{last} is not symbolic");
+    };
+    let text = evaluate_symbolic(expr, keywords, &seeds)?.worksheet_text();
+    assert!(
+        matches!(parse_statement(&text), Ok(Statement::Evaluate(_))),
+        "the worksheet cannot typeset {text}"
+    );
+    Ok(text)
+}
+
+fn check(cases: &[(&str, &str)]) {
+    for (source, expected) in cases {
+        let shown = try_worksheet(&[source]).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(&shown, expected, "{source}");
+    }
+}
+
+#[test]
+fn calculus_operators_evaluate_exactly() {
+    check(&[
+        ("diff(x^3, x) ->", "3*x^2"),
+        ("diff(x^3*y^2, x, 2) ->", "6*x*y^2"),
+        ("pdiff(x^3*y^2, y) ->", "2*x^3*y"),
+        ("pdiff(sin(x*y), x, 2) ->", "-y^2*sin(x*y)"),
+        ("int(x^2, x, 0, 3) ->", "9"),
+        ("int(exp(-x^2), x, -∞, ∞) ->", "sqrt(π)"),
+        ("integrate(x*exp(x), x) ->", "x*exp(x) - exp(x)"),
+        ("lim(sin(x)/x, x, 0) ->", "1"),
+        ("lim((1+1/n)^n, n, ∞) ->", "e"),
+        ("lim(1/x, x, 0, right) ->", "∞"),
+        ("lim(1/x, x, 0, left) ->", "-∞"),
+        ("lim(1/x, x, 0) ->", "undefined"),
+        // Operators nest, and combine with ordinary arithmetic.
+        ("2*diff(x^3, x) + int(t, t, 0, 1) ->", "6*x^2 + 1/2"),
+        ("diff(int(x*t, t, 0, 1), x) ->", "1/2"),
+        ("diff((x+1)^4, x) -> expand", "4*x^3 + 12*x^2 + 12*x + 4"),
+        ("diff(x^3 + x, x) -> factor", "3*x^2 + 1"),
+    ]);
+}
+
+#[test]
+fn worksheet_functions_expand_around_operators() {
+    for (definition, source, expected) in [
+        (
+            "f(x) := x^2*sin(x)",
+            "diff(f(x), x) ->",
+            "2*x*sin(x) + x^2*cos(x)",
+        ),
+        // The derivative is taken before the argument is put in.
+        ("g(x) := diff(sin(x), x)", "g(2) ->", "cos(2)"),
+        ("F(t) := int(x^2, x, 0, t)", "F(3) ->", "9"),
+        // The argument's `x` is not the integration variable.
+        ("F(t) := int(x^2, x, 0, t)", "F(x) ->", "x^3/3"),
+        // This integral converges only for a known sign of `a`.
+        ("h(a) := int(exp(-a*x), x, 0, ∞)", "h(2) ->", "1/2"),
+        ("swap(a, b) := a - 2*b", "swap(b, a) ->", "b - 2*a"),
+    ] {
+        assert_eq!(
+            try_worksheet(&[definition, source]).as_deref(),
+            Ok(expected),
+            "{definition}; {source}"
+        );
+    }
+    // A function defined through itself stays a call instead of looping.
+    assert!(try_worksheet(&["r(n) := n*r(n-1)", "r(3) ->"]).is_ok());
+}
+
+#[test]
+fn solve_accepts_equations_systems_and_modifiers() {
+    check(&[
+        ("x^2 - 5*x + 6 -> solve, x", "[2, 3]"),
+        ("x^2 == 2 -> solve, x", "[sqrt(2), -sqrt(2)]"),
+        ("2*x + 6 -> solve", "-3"),
+        ("x^3 - 1 -> solve, x, real", "1"),
+        (
+            "x^3 - 1 -> solve, x",
+            "[1, -1/2 - sqrt(3)*i/2, -1/2 + sqrt(3)*i/2]",
+        ),
+        ("cos(x) == 0 -> solve, x, fully", "π/2 + π*_n"),
+        ("cos(x) == 0 -> solve x -> fully", "π/2 + π*_n"),
+        ("[x + y == 3, x - y == 1] -> solve, x, y", "[2, 1]"),
+        (
+            "[x^2 + y^2 == 5, x + y == 3] -> solve, x, y",
+            "[1, 2; 2, 1]",
+        ),
+        ("x^2 - 2 -> solve, x -> float, 5", "[1.4142, -1.4142]"),
+    ]);
+    for (source, reason) in [
+        ("x^2 == -1 -> solve, x, real", "no solution"),
+        ("x == x -> solve, x", "every value"),
+        ("x^2 + x -> solve, y", "does not contain y"),
+        ("x^5 - x + 1 -> solve, x", "unsupported"),
+    ] {
+        let error = try_worksheet(&[source]).unwrap_err();
+        assert!(error.contains(reason), "{source}: {error}");
+    }
+}
+
+#[test]
+fn series_limits_rewrites_and_fractions() {
+    check(&[
+        ("exp(x) -> series, x, 4", "1 + x + x^2/2 + x^3/6 + x^4/24"),
+        (
+            "exp(x) -> series, x = 1, 2",
+            "e + e*(x - 1) + e*(x - 1)^2/2",
+        ),
+        ("exp(x) -> series(x, 0, 2)", "1 + x + x^2/2"),
+        ("1/sin(x) -> series, x, 1", "1/x + x/6"),
+        ("sin(x)/x -> limit, x, 0", "1"),
+        ("1/x -> limit, x = 0, right", "∞"),
+        ("cos(x) -> rewrite, exp", "(exp(-i*x) + exp(i*x))/2"),
+        ("1+i -> rewrite, polar", "sqrt(2)*exp(π*i/4)"),
+        ("(1+2i)/(3-4i) -> complex", "-1/5 + 2*i/5"),
+        ("sqrt(2) -> confrac, 4", "1 + 1/(2 + 1/(2 + 1/2))"),
+        ("x^2/(x+1) -> confrac", "-1 + x + 1/(x + 1)"),
+        ("(x+1)^2 == 4 -> expand", "x^2 + 2*x + 1 == 4"),
+        ("1/(x^2-1) -> parfrac", "1/(2*(x - 1)) - 1/(2*(x + 1))"),
+    ]);
+}
+
+#[test]
+fn transforms_and_their_inverses() {
+    check(&[
+        ("exp(-a*t)*sin(w*t) -> laplace, t, s", "w/((s + a)^2 + w^2)"),
+        ("1/(s^2+4) -> invlaplace", "sin(2*t)/2"),
+        ("exp(-t^2) -> fourier", "sqrt(π)*exp(-w^2/4)"),
+        ("exp(-w^2/4) -> invfourier", "exp(-t^2)/sqrt(π)"),
+        ("2^n -> ztrans", "z/(z - 2)"),
+        ("z/(z-2) -> invztrans", "2^n"),
+        ("laplace(t^2, t, s) ->", "2/s^3"),
+        ("invlaplace(1/s^3, s, t) ->", "t^2/2"),
+        ("invztrans(z/(z-1), z, n) ->", "1"),
+    ]);
+}
+
+#[test]
+fn malformed_keywords_are_errors() {
+    for source in [
+        "x + 1 -> foo",
+        "exp(x) -> series, x, 1.5",
+        "exp(x) -> series, x, 100000",
+        "x + y -> limit, x",
+        "x*y -> series",
+        "x -> simplify, nonsense",
+        "x^2 -> solve, 3",
+    ] {
+        assert!(try_worksheet(&[source]).is_err(), "{source}");
+    }
+}

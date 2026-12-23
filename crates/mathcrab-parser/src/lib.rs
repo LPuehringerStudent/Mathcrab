@@ -1567,8 +1567,11 @@ fn is_symbolic_function_keyword(name: &str) -> bool {
             | "rewrite"
             | "confrac"
             | "laplace"
+            | "invlaplace"
             | "fourier"
+            | "invfourier"
             | "ztrans"
+            | "invztrans"
     )
 }
 

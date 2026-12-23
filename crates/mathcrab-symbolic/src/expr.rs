@@ -519,6 +519,24 @@ impl SymbolicExpr {
         false
     }
 
+    /// True when the expression calls `builtin` anywhere.
+    pub(crate) fn contains_call(&self, builtin: BuiltinFunction) -> bool {
+        match self {
+            Self::Add(children) | Self::Mul(children) => {
+                children.iter().any(|child| child.contains_call(builtin))
+            }
+            Self::Pow { base, exponent } => {
+                base.contains_call(builtin) || exponent.contains_call(builtin)
+            }
+            Self::Call { function, args } => {
+                *function == SymbolicFunction::Builtin(builtin)
+                    || args.iter().any(|arg| arg.contains_call(builtin))
+            }
+            Self::Quantity { magnitude, .. } => magnitude.contains_call(builtin),
+            Self::Exact(_) | Self::Approx(_) | Self::Symbol(_) | Self::Constant(_) => false,
+        }
+    }
+
     /// All free symbols in deterministic UTF-8 byte order.
     pub fn symbols(&self) -> BTreeSet<Symbol> {
         let mut symbols = BTreeSet::new();

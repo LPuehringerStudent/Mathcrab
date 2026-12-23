@@ -8,6 +8,7 @@ use crate::assume::{
     AssumptionPredicate, AssumptionSet, Condition, Domain, Sign, SymbolAssumptions,
     parse_assumption_predicates,
 };
+use crate::calculus::{self, CalculusResult};
 use crate::canonical::{normalize_budgeted_cancel, normalize_with_context};
 use crate::command::{
     CombineKind, CommandResult, ExplicitResult, LimitDirection, LimitResult, SeriesResult,
@@ -16,8 +17,12 @@ use crate::command::{
 use crate::error::{CancelFlag, NoCancel, SymbolicBudget, SymbolicError};
 use crate::expr::{Equation, Symbol, SymbolicExpr};
 use crate::keywords;
+use crate::limits;
 use crate::parse::{parse_command_with_budget, parse_symbolic_with_budget};
 use crate::rewrite::simplify_expression;
+use crate::series;
+use crate::solve::{self, SolveModifier, SolveSystemResult};
+use crate::transform::{self, RewriteTarget, TransformKind};
 
 /// Symbolic evaluation context: assumptions, limits and definitions, with no
 /// global mutable state.
@@ -442,6 +447,185 @@ impl SymbolicContext {
         )
     }
 
+    /// Solve an equation for one variable using the default modifier.
+    pub fn solve(
+        &self,
+        equation: &Equation,
+        variable: &Symbol,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SolveResult, SymbolicError> {
+        self.solve_with_modifier(equation, variable, SolveModifier::Default, cancel)
+    }
+
+    /// Solve an equation for one variable with an explicit solve modifier.
+    pub fn solve_with_modifier(
+        &self,
+        equation: &Equation,
+        variable: &Symbol,
+        modifier: SolveModifier,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SolveResult, SymbolicError> {
+        solve::solve_equation(equation, variable, modifier, &self.limits, cancel)
+    }
+
+    /// Solve a small linear or triangular polynomial system.
+    pub fn solve_system(
+        &self,
+        equations: &[Equation],
+        variables: &[Symbol],
+        modifier: SolveModifier,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SolveSystemResult, SymbolicError> {
+        solve::solve_system_equations(equations, variables, modifier, &self.limits, cancel)
+    }
+
+    /// Differentiate an expression `order` times.
+    pub fn differentiate(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        order: u32,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        Ok(self
+            .differentiate_detailed(expr, variable, order, cancel)?
+            .expr)
+    }
+
+    /// Differentiate an expression and return side conditions.
+    pub fn differentiate_detailed(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        order: u32,
+        cancel: &dyn CancelFlag,
+    ) -> Result<CalculusResult, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        calculus::differentiate_expression(&canonical, variable, order, &self.limits, cancel)
+    }
+
+    /// Integrate an expression indefinitely or over a definite interval.
+    pub fn integrate(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        lower: Option<&SymbolicExpr>,
+        upper: Option<&SymbolicExpr>,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        Ok(self
+            .integrate_detailed(expr, variable, lower, upper, cancel)?
+            .expr)
+    }
+
+    /// Integrate an expression and return side conditions.
+    pub fn integrate_detailed(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        lower: Option<&SymbolicExpr>,
+        upper: Option<&SymbolicExpr>,
+        cancel: &dyn CancelFlag,
+    ) -> Result<CalculusResult, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        let lower = lower
+            .map(|value| self.canonicalize(value, cancel))
+            .transpose()?;
+        let upper = upper
+            .map(|value| self.canonicalize(value, cancel))
+            .transpose()?;
+        calculus::integrate_expression(
+            &canonical,
+            variable,
+            lower.as_ref(),
+            upper.as_ref(),
+            &self.limits,
+            cancel,
+        )
+    }
+
+    /// Shorten a computed result for display: exact special values, collected
+    /// exponentials and roots, and the shorter of the factored and expanded
+    /// forms. The value is unchanged wherever the input is defined.
+    pub fn present(
+        &self,
+        expr: &SymbolicExpr,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        crate::present::tidy(expr, &self.limits, cancel)
+    }
+
+    /// Compute a truncated Taylor/Laurent series around a point.
+    pub fn series(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        point: &SymbolicExpr,
+        order: u32,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SeriesResult, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        let point = self.canonicalize(point, cancel)?;
+        series::series_expression(&canonical, variable, &point, order, &self.limits, cancel)
+    }
+
+    /// Compute a limit from the left, right or both sides.
+    pub fn limit(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        point: &SymbolicExpr,
+        direction: LimitDirection,
+        cancel: &dyn CancelFlag,
+    ) -> Result<LimitResult, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        let point = self.canonicalize(point, cancel)?;
+        limits::limit_expression(
+            &canonical,
+            variable,
+            &point,
+            direction,
+            &self.limits,
+            cancel,
+        )
+    }
+
+    /// Rewrite an expression into a target function or complex form family.
+    pub fn rewrite(
+        &self,
+        expr: &SymbolicExpr,
+        target: RewriteTarget,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        transform::rewrite_expression(&canonical, target, &self.limits, cancel)
+    }
+
+    /// Expand a rational expression as a nested continued fraction.
+    pub fn continued_fraction(
+        &self,
+        expr: &SymbolicExpr,
+        variable: Option<&Symbol>,
+        terms: Option<u32>,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        transform::continued_fraction_expression(&canonical, variable, terms, &self.limits, cancel)
+    }
+
+    /// Apply an integral transform family.
+    pub fn transform(
+        &self,
+        expr: &SymbolicExpr,
+        kind: TransformKind,
+        source: &Symbol,
+        target: &Symbol,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        transform::transform_expression(&canonical, kind, source, target, &self.limits, cancel)
+    }
+
     /// Execute a parsed symbolic command.
     pub fn execute(
         &mut self,
@@ -486,34 +670,87 @@ impl SymbolicContext {
                 self.assume_predicates(predicates)?;
                 Ok(CommandResult::Assumptions(predicates.clone()))
             }
-            SymbolicCommand::Solve { .. } => Err(SymbolicError::Unsupported {
-                operation: "solve",
-                reason: "symbolic solving is implemented in WP-30 (RFC 0004 WP-S2)".into(),
-            }),
-            SymbolicCommand::Differentiate { .. } => Err(SymbolicError::Unsupported {
-                operation: "diff",
-                reason: "differentiation is implemented in WP-30 (RFC 0004 WP-S2)".into(),
-            }),
-            SymbolicCommand::Integrate { .. } => Err(SymbolicError::Unsupported {
-                operation: "integrate",
-                reason: "integration is implemented in WP-30 (RFC 0004 WP-S2)".into(),
-            }),
-            SymbolicCommand::Series { .. } => Err(SymbolicError::Unsupported {
-                operation: "series",
-                reason: "series expansion is implemented in WP-30 (RFC 0004 WP-S2)".into(),
-            }),
-            SymbolicCommand::Limit { .. } => Err(SymbolicError::Unsupported {
-                operation: "limit",
-                reason: "limits are implemented in WP-30 (RFC 0004 WP-S2)".into(),
-            }),
+            SymbolicCommand::Solve { equation, variable } => Ok(CommandResult::Solved(
+                self.solve(equation, variable, cancel)?,
+            )),
+            SymbolicCommand::SolveWithModifier {
+                equation,
+                variable,
+                modifier,
+            } => Ok(CommandResult::Solved(
+                self.solve_with_modifier(equation, variable, *modifier, cancel)?,
+            )),
+            SymbolicCommand::SolveSystem {
+                equations,
+                variables,
+                modifier,
+            } => Ok(CommandResult::SolvedSystem(
+                self.solve_system(equations, variables, *modifier, cancel)?,
+            )),
+            SymbolicCommand::Differentiate {
+                expr,
+                variable,
+                order,
+            } => Ok(CommandResult::Differentiated(
+                self.differentiate(expr, variable, *order, cancel)?,
+            )),
+            SymbolicCommand::Integrate {
+                expr,
+                variable,
+                lower,
+                upper,
+            } => Ok(CommandResult::Integrated(self.integrate(
+                expr,
+                variable,
+                lower.as_ref(),
+                upper.as_ref(),
+                cancel,
+            )?)),
+            SymbolicCommand::Series {
+                expr,
+                variable,
+                point,
+                order,
+            } => Ok(CommandResult::Series(
+                self.series(expr, variable, point, *order, cancel)?,
+            )),
+            SymbolicCommand::Limit {
+                expr,
+                variable,
+                point,
+                direction,
+            } => Ok(CommandResult::Limit(
+                self.limit(expr, variable, point, *direction, cancel)?,
+            )),
+            SymbolicCommand::Rewrite { expr, target } => Ok(CommandResult::Rewritten(
+                self.rewrite(expr, *target, cancel)?,
+            )),
+            SymbolicCommand::ContinuedFraction {
+                expr,
+                variable,
+                terms,
+            } => Ok(CommandResult::ContinuedFraction(self.continued_fraction(
+                expr,
+                variable.as_ref(),
+                *terms,
+                cancel,
+            )?)),
+            SymbolicCommand::Transform {
+                kind,
+                expr,
+                source,
+                target,
+            } => Ok(CommandResult::Transformed(
+                self.transform(expr, *kind, source, target, cancel)?,
+            )),
         }
     }
 }
 
 /// The staged symbolic operation surface from RFC 0004.
 ///
-/// Algebraic operations are implemented in WP-29. Calculus and solving
-/// methods report `Unsupported` until WP-S2 (WP-30) lands.
+/// Algebraic, calculus, series, limit and solving methods are implemented in
+/// WP-29 and WP-30.
 pub trait SymbolicOps {
     /// Simplify an expression and report side conditions.
     fn simplify(
@@ -527,14 +764,14 @@ pub trait SymbolicOps {
         expr: &SymbolicExpr,
         cancel: &dyn CancelFlag,
     ) -> Result<SymbolicExpr, SymbolicError>;
-    /// Solve one equation in one variable (WP-30).
+    /// Solve one equation in one variable.
     fn solve(
         &self,
         equation: &Equation,
         variable: &Symbol,
         cancel: &dyn CancelFlag,
     ) -> Result<SolveResult, SymbolicError>;
-    /// Differentiate an expression (WP-30).
+    /// Differentiate an expression.
     fn differentiate(
         &self,
         expr: &SymbolicExpr,
@@ -542,7 +779,7 @@ pub trait SymbolicOps {
         order: u32,
         cancel: &dyn CancelFlag,
     ) -> Result<SymbolicExpr, SymbolicError>;
-    /// Integrate an expression (WP-30).
+    /// Integrate an expression.
     fn integrate(
         &self,
         expr: &SymbolicExpr,
@@ -551,7 +788,7 @@ pub trait SymbolicOps {
         upper: Option<&SymbolicExpr>,
         cancel: &dyn CancelFlag,
     ) -> Result<SymbolicExpr, SymbolicError>;
-    /// Compute a truncated series (WP-30).
+    /// Compute a truncated series.
     fn series(
         &self,
         expr: &SymbolicExpr,
@@ -560,7 +797,7 @@ pub trait SymbolicOps {
         order: u32,
         cancel: &dyn CancelFlag,
     ) -> Result<SeriesResult, SymbolicError>;
-    /// Compute a limit (WP-30).
+    /// Compute a limit.
     fn limit(
         &self,
         expr: &SymbolicExpr,
@@ -590,68 +827,53 @@ impl SymbolicOps for SymbolicContext {
 
     fn solve(
         &self,
-        _equation: &Equation,
-        _variable: &Symbol,
-        _cancel: &dyn CancelFlag,
+        equation: &Equation,
+        variable: &Symbol,
+        cancel: &dyn CancelFlag,
     ) -> Result<SolveResult, SymbolicError> {
-        Err(SymbolicError::Unsupported {
-            operation: "solve",
-            reason: "symbolic solving is implemented in WP-30 (RFC 0004 WP-S2)".into(),
-        })
+        SymbolicContext::solve(self, equation, variable, cancel)
     }
 
     fn differentiate(
         &self,
-        _expr: &SymbolicExpr,
-        _variable: &Symbol,
-        _order: u32,
-        _cancel: &dyn CancelFlag,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        order: u32,
+        cancel: &dyn CancelFlag,
     ) -> Result<SymbolicExpr, SymbolicError> {
-        Err(SymbolicError::Unsupported {
-            operation: "diff",
-            reason: "differentiation is implemented in WP-30 (RFC 0004 WP-S2)".into(),
-        })
+        SymbolicContext::differentiate(self, expr, variable, order, cancel)
     }
 
     fn integrate(
         &self,
-        _expr: &SymbolicExpr,
-        _variable: &Symbol,
-        _lower: Option<&SymbolicExpr>,
-        _upper: Option<&SymbolicExpr>,
-        _cancel: &dyn CancelFlag,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        lower: Option<&SymbolicExpr>,
+        upper: Option<&SymbolicExpr>,
+        cancel: &dyn CancelFlag,
     ) -> Result<SymbolicExpr, SymbolicError> {
-        Err(SymbolicError::Unsupported {
-            operation: "integrate",
-            reason: "integration is implemented in WP-30 (RFC 0004 WP-S2)".into(),
-        })
+        SymbolicContext::integrate(self, expr, variable, lower, upper, cancel)
     }
 
     fn series(
         &self,
-        _expr: &SymbolicExpr,
-        _variable: &Symbol,
-        _point: &SymbolicExpr,
-        _order: u32,
-        _cancel: &dyn CancelFlag,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        point: &SymbolicExpr,
+        order: u32,
+        cancel: &dyn CancelFlag,
     ) -> Result<SeriesResult, SymbolicError> {
-        Err(SymbolicError::Unsupported {
-            operation: "series",
-            reason: "series expansion is implemented in WP-30 (RFC 0004 WP-S2)".into(),
-        })
+        SymbolicContext::series(self, expr, variable, point, order, cancel)
     }
 
     fn limit(
         &self,
-        _expr: &SymbolicExpr,
-        _variable: &Symbol,
-        _point: &SymbolicExpr,
-        _direction: LimitDirection,
-        _cancel: &dyn CancelFlag,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        point: &SymbolicExpr,
+        direction: LimitDirection,
+        cancel: &dyn CancelFlag,
     ) -> Result<LimitResult, SymbolicError> {
-        Err(SymbolicError::Unsupported {
-            operation: "limit",
-            reason: "limits are implemented in WP-30 (RFC 0004 WP-S2)".into(),
-        })
+        SymbolicContext::limit(self, expr, variable, point, direction, cancel)
     }
 }

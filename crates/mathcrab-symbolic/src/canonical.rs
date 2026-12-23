@@ -127,6 +127,15 @@ fn normalize_validated(
     Ok(normalized)
 }
 
+/// Borrowed-input adapter for the owned canonicalizer.
+pub(crate) fn normalize_budgeted_cancel_ref(
+    expr: &SymbolicExpr,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<SymbolicExpr, SymbolicError> {
+    normalize_budgeted_cancel(expr.clone(), budget, cancel)
+}
+
 /// Canonicalize inside a context: optionally inject declared symbol
 /// dimensions and check cancellation.
 pub fn normalize_with_context(

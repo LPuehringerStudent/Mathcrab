@@ -6,6 +6,8 @@ use crate::command::{CombineKind, LimitDirection, SymbolicCommand};
 use crate::error::{CancelFlag, LimitKind, NoCancel, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::{ApproxF64, ExactRational};
 use crate::expr::{BuiltinFunction, Constant, Equation, Symbol, SymbolicExpr, SymbolicFunction};
+use crate::solve::SolveModifier;
+use crate::transform::{RewriteTarget, TransformKind};
 use crate::units_bridge::parse_unit_literal;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +22,8 @@ enum TokenKind {
     Caret,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     Comma,
     Equal,
     EqEq,
@@ -175,6 +179,8 @@ fn lex(
                 '^' => (TokenKind::Caret, 1),
                 '(' => (TokenKind::LParen, 1),
                 ')' => (TokenKind::RParen, 1),
+                '[' => (TokenKind::LBracket, 1),
+                ']' => (TokenKind::RBracket, 1),
                 ',' => (TokenKind::Comma, 1),
                 '=' => (TokenKind::Equal, 1),
                 '>' => (TokenKind::Gt, 1),
@@ -199,7 +205,7 @@ fn validate_token_nesting(tokens: &[Token], budget: &SymbolicBudget) -> Result<(
     let mut unary_run = 0usize;
     for token in tokens {
         match token.kind {
-            TokenKind::LParen => {
+            TokenKind::LParen | TokenKind::LBracket => {
                 parentheses = parentheses.saturating_add(1);
                 caret_chain = 0;
                 unary_run = 0;
@@ -211,7 +217,7 @@ fn validate_token_nesting(tokens: &[Token], budget: &SymbolicBudget) -> Result<(
                     });
                 }
             }
-            TokenKind::RParen | TokenKind::Comma => {
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::Comma => {
                 parentheses = parentheses.saturating_sub(1);
                 caret_chain = 0;
                 unary_run = 0;
@@ -726,17 +732,7 @@ impl<'a> Parser<'a> {
                 }
                 SymbolicCommand::Explicit { expr, variables }
             }
-            "solve" => {
-                let lhs = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
-                self.expect_punct(TokenKind::EqEq, "'=='")?;
-                let rhs = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
-                self.expect_punct(TokenKind::Comma, "','")?;
-                let variable = self.parse_symbol_argument()?;
-                SymbolicCommand::Solve {
-                    equation: Equation { lhs, rhs },
-                    variable,
-                }
-            }
+            "solve" => self.parse_solve_command()?,
             "diff" => {
                 let expr = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
                 self.expect_punct(TokenKind::Comma, "','")?;
@@ -777,10 +773,33 @@ impl<'a> Parser<'a> {
                 let expr = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
                 self.expect_punct(TokenKind::Comma, "','")?;
                 let variable = self.parse_symbol_argument()?;
-                self.expect_punct(TokenKind::Comma, "','")?;
-                let point = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
-                self.expect_punct(TokenKind::Comma, "','")?;
-                let order = self.parse_u32_argument("series order")?;
+                let (point, order) = if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                    let third = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                        let order = self.parse_u32_argument("series order")?;
+                        (third, order)
+                    } else if let SymbolicExpr::Exact(value) = third
+                        && value.is_integer()
+                        && !value.is_negative()
+                    {
+                        let order = value
+                            .as_integer()
+                            .and_then(|raw| u32::try_from(raw).ok())
+                            .ok_or_else(|| {
+                                SymbolicError::parse(
+                                    self.peek().pos + 1,
+                                    "series order is too large",
+                                )
+                            })?;
+                        (SymbolicExpr::Exact(ExactRational::zero()), order)
+                    } else {
+                        (third, 6)
+                    }
+                } else {
+                    (SymbolicExpr::Exact(ExactRational::zero()), 6)
+                };
                 SymbolicCommand::Series {
                     expr,
                     variable,
@@ -814,6 +833,69 @@ impl<'a> Parser<'a> {
                     direction,
                 }
             }
+            "rewrite" => {
+                let expr = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
+                self.expect_punct(TokenKind::Comma, "','")?;
+                let token = self.peek();
+                let target_name = match token.kind.clone() {
+                    TokenKind::Ident(name) | TokenKind::StringLit(name) => {
+                        self.advance();
+                        name
+                    }
+                    _ => return self.error(&token, "expected rewrite target"),
+                };
+                let target = RewriteTarget::from_name(&target_name).ok_or_else(|| {
+                    SymbolicError::parse(
+                        token.pos + 1,
+                        format!("unknown rewrite target '{target_name}'"),
+                    )
+                })?;
+                SymbolicCommand::Rewrite { expr, target }
+            }
+            "confrac" => {
+                let expr = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
+                let mut variable = None;
+                let mut terms = None;
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                    if matches!(self.peek().kind, TokenKind::Number(_)) {
+                        terms = Some(self.parse_u32_argument("continued fraction terms")?);
+                    } else {
+                        variable = Some(self.parse_symbol_argument()?);
+                        if self.peek().kind == TokenKind::Comma {
+                            self.advance();
+                            terms = Some(self.parse_u32_argument("continued fraction terms")?);
+                        }
+                    }
+                }
+                SymbolicCommand::ContinuedFraction {
+                    expr,
+                    variable,
+                    terms,
+                }
+            }
+            "laplace" | "invlaplace" | "fourier" | "invfourier" | "ztrans" | "invztrans" => {
+                let kind = TransformKind::from_name(&name).ok_or_else(|| {
+                    SymbolicError::parse(name_token.pos + 1, "unknown transform command")
+                })?;
+                let expr = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
+                let mut source = Symbol::new(kind.default_source());
+                let mut target = Symbol::new(kind.default_target());
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                    source = self.parse_symbol_argument()?;
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                        target = self.parse_symbol_argument()?;
+                    }
+                }
+                SymbolicCommand::Transform {
+                    kind,
+                    expr,
+                    source,
+                    target,
+                }
+            }
             _ => {
                 return self.error(&name_token, format!("unknown symbolic command '{name}'"));
             }
@@ -824,6 +906,98 @@ impl<'a> Parser<'a> {
             return self.error(&token, "unexpected trailing tokens");
         }
         Ok(command)
+    }
+
+    fn parse_solve_modifier(&mut self) -> Result<SolveModifier, SymbolicError> {
+        if self.peek().kind != TokenKind::Comma {
+            return Ok(SolveModifier::Default);
+        }
+        self.advance();
+        let token = self.peek();
+        let TokenKind::Ident(name) = token.kind.clone() else {
+            return self.error(
+                &token,
+                "expected solve modifier real, complex, fully or all",
+            );
+        };
+        self.advance();
+        SolveModifier::from_name(&name).ok_or_else(|| {
+            SymbolicError::parse(
+                token.pos + 1,
+                "expected solve modifier real, complex, fully or all",
+            )
+        })
+    }
+
+    fn parse_equation(&mut self) -> Result<Equation, SymbolicError> {
+        let lhs = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
+        if matches!(self.peek().kind, TokenKind::EqEq | TokenKind::Equal) {
+            self.advance();
+            let rhs = finish_expr(self.parse_expr(1)?, self.budget, self.cancel)?;
+            Ok(Equation { lhs, rhs })
+        } else {
+            Ok(Equation {
+                lhs,
+                rhs: SymbolicExpr::Exact(ExactRational::zero()),
+            })
+        }
+    }
+
+    fn parse_solve_command(&mut self) -> Result<SymbolicCommand, SymbolicError> {
+        if self.peek().kind == TokenKind::LBracket {
+            self.advance();
+            let mut equations = Vec::new();
+            if self.peek().kind != TokenKind::RBracket {
+                loop {
+                    equations.push(self.parse_equation()?);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(TokenKind::RBracket, "']'")?;
+            self.expect_punct(TokenKind::Comma, "','")?;
+            self.expect_punct(TokenKind::LBracket, "'['")?;
+            let mut variables = Vec::new();
+            if self.peek().kind != TokenKind::RBracket {
+                loop {
+                    variables.push(self.parse_symbol_argument()?);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(TokenKind::RBracket, "']'")?;
+            let modifier = self.parse_solve_modifier()?;
+            if equations.is_empty() || variables.is_empty() {
+                return Err(SymbolicError::parse(
+                    self.peek().pos + 1,
+                    "solve system requires non-empty equation and variable lists",
+                ));
+            }
+            return Ok(SymbolicCommand::SolveSystem {
+                equations,
+                variables,
+                modifier,
+            });
+        }
+        let equation = self.parse_equation()?;
+        self.expect_punct(TokenKind::Comma, "','")?;
+        let variable = self.parse_symbol_argument()?;
+        let modifier = self.parse_solve_modifier()?;
+        if modifier == SolveModifier::Default {
+            Ok(SymbolicCommand::Solve { equation, variable })
+        } else {
+            Ok(SymbolicCommand::SolveWithModifier {
+                equation,
+                variable,
+                modifier,
+            })
+        }
     }
 
     fn parse_assume_command(
