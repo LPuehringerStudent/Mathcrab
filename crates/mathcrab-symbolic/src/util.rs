@@ -167,7 +167,7 @@ pub(crate) fn replace_subexpr(
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
     crate::keywords::substitute_expression(
-        expr,
+        expr.clone(),
         &[(target.clone(), replacement.clone())],
         budget,
         cancel,

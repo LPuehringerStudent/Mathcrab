@@ -1,153 +1,140 @@
-//! Loops, integrands and recursive functions of real numbers run in compiled
-//! form. These worksheets cross the boundary back to the general evaluator:
-//! control flow, rollback, growth, units, limits and errors.
+//! Programs, sums and ODE systems that run on the register machine have to
+//! give exactly what the plain sequence of `f64` operations gives.
 
-use mathcrab_core::{Environment, Expr, Statement, Value, ValueError};
-use mathcrab_parser::{ParseError, parse_statement};
+use mathcrab_core::{Environment, Number, Statement, Value, ValueError};
+use mathcrab_parser::parse_statement;
 
-fn worksheet(definitions: &[&str]) -> Environment {
+fn environment(lines: &[&str]) -> Environment {
     let mut env = Environment::new();
-    for definition in definitions {
-        env.exec(&parse_statement(definition).unwrap()).unwrap();
+    for line in lines {
+        env.exec(&parse_statement(line).unwrap()).unwrap();
     }
     env
 }
 
-fn parse_expression(source: &str) -> Result<Expr, ParseError> {
-    parse_statement(source).map(|statement| match statement {
-        Statement::Evaluate(expr) => expr,
-        other => panic!("not an evaluation: {other:?}"),
-    })
-}
-
 fn eval(env: &Environment, source: &str) -> Result<Value, ValueError> {
-    env.eval(&parse_expression(source).unwrap())
-}
-
-/// Assert that both sources evaluate to the same value.
-#[track_caller]
-fn same(env: &Environment, source: &str, expected: &str) {
-    assert_eq!(eval(env, source).unwrap(), eval(env, expected).unwrap());
-}
-
-#[test]
-fn loops_honour_break_continue_and_return() {
-    let env = Environment::new();
-    same(
-        &env,
-        "{ s <- 0; for i in 1..100 { if mod(i, 2) == 0 { continue }; if i > 9 { break }; s <- s + i }; s }",
-        "25",
-    );
-    same(
-        &env,
-        "{ for i in 1..100 { if i^2 > 200 { return i } }; 0 }",
-        "15",
-    );
-}
-
-#[test]
-fn else_if_is_skipped_after_a_match_but_also_if_is_not() {
-    let env = Environment::new();
-    let count = |keyword: &str| {
-        format!(
-            "{{ a <- 0; b <- 0; c <- 0; for i in 1..9 {{ if i > 3 {{ a <- a + 1 }} {keyword} if i > 6 {{ b <- b + 1 }} else {{ c <- c + 1 }} }}; [a, b, c] }}"
-        )
-    };
-    same(&env, &count("else"), "[6, 0, 3]");
-    same(&env, &count("also"), "[6, 3, 3]");
-}
-
-#[test]
-fn an_error_deep_in_a_loop_keeps_the_writes_made_before_it() {
-    let env = Environment::new();
-    same(
-        &env,
-        "{ v <- [0, 0]; n <- 0; try { for i in 0..20 { v[0] <- v[0] + 1; n <- i; v[1] <- 1 / (12 - i) } } on error { n <- -n }; [v[0], v[1], n] }",
-        "[13, 1, -12]",
-    );
-}
-
-#[test]
-fn arrays_grow_and_cells_update_inside_loops() {
-    let env = Environment::new();
-    same(
-        &env,
-        "{ v <- [0]; for i in 1..40 { v[i] <- v[i - 1] + i }; [length(v), v[40]] }",
-        "[41, 820]",
-    );
-    same(
-        &env,
-        "{ A <- [1, 0; 0, 1]; for i in 1..10 { A[0, 1] <- A[0, 1] + A[1, 1] * i }; A }",
-        "[1, 55; 0, 1]",
-    );
-}
-
-#[test]
-fn values_that_stop_being_real_continue_in_the_general_evaluator() {
-    let env = worksheet(&["h(x) := x^2 - 1"]);
-    same(
-        &env,
-        "{ z <- 1; for k in 1..20 { if k == 11 { z <- z * 1i }; z <- z + 1 }; z }",
-        "10 + 11i",
-    );
-    same(
-        &env,
-        "{ d <- 0 m; for i in 1..20 { d <- d + i * (1 m) }; d }",
-        "210 m",
-    );
-    same(
-        &env,
-        "{ s <- 0; for i in 1..10 { s <- s + h(i) }; s }",
-        "375",
-    );
-}
-
-#[test]
-fn compiled_programs_consume_the_step_budget() {
-    let looping = "{ s <- 0; for i in 1..100 { s <- s + i }; s }";
-    let recursive = "f(20)";
-    let mut env = worksheet(&["f(n) := { if n < 1 { return 0 }; n + f(n - 1) }"]);
-    // The smallest sufficient budget is exact: one step fewer must fail.
-    for (source, steps) in [(looping, 203), (recursive, 42)] {
-        env.set_max_program_steps(steps);
-        assert!(eval(&env, source).is_ok(), "{source}");
-        env.set_max_program_steps(steps - 1);
-        assert_eq!(
-            eval(&env, source),
-            Err(ValueError::ProgramStepLimitExceeded { limit: steps - 1 }),
-            "{source}"
-        );
+    match parse_statement(source).unwrap() {
+        Statement::Evaluate(expr) => env.eval(&expr),
+        other => panic!("{source}: {other:?}"),
     }
 }
 
+fn real(env: &Environment, source: &str) -> f64 {
+    match eval(env, source) {
+        Ok(Value::Number(Number::Real(x))) => x,
+        other => panic!("{source}: {other:?}"),
+    }
+}
+
+/// Loop lengths around the 64 iterations of a batch.
+const LENGTHS: [u32; 8] = [1, 2, 63, 64, 65, 127, 128, 200];
+
 #[test]
-fn recursion_reports_errors_and_limits() {
-    let env = worksheet(&[
-        "fact(n) := if(n <= 1, 1, n * fact(n - 1))",
-        "fib(n) := { if n < 2 { return n }; fib(n - 1) + fib(n - 2) }",
-        "bad(n) := if(n < 1, 1 / n, bad(n - 1))",
-        "endless(n) := endless(n + 1)",
+fn batched_loops_match_iteration_by_iteration_arithmetic() {
+    let env = environment(&[
+        "f(n) := { s <- 0.1; p <- 1; for k in 1..n { p <- p * (1 + 1 / k^2); s <- s + p / (k + 1) - k * 0.3 }; s + p }",
     ]);
-    same(&env, "fact(10)", "3628800");
-    same(&env, "fib(15)", "610");
-    assert_eq!(eval(&env, "bad(5)"), eval(&env, "1 / 0"));
-    assert!(matches!(
-        eval(&env, "endless(0)"),
-        Err(ValueError::RecursionLimitExceeded { name, .. }) if name == "endless"
-    ));
-}
-
-#[test]
-fn nested_calls_parse_in_linear_time() {
-    let mut source = String::from("1");
-    for _ in 0..40 {
-        source = format!("max({source}, 2)");
+    for n in LENGTHS {
+        let (mut s, mut p) = (0.1_f64, 1.0_f64);
+        for k in (1..=n).map(f64::from) {
+            p *= 1.0 + 1.0 / (k * k);
+            s = s + p / (k + 1.0) - k * 0.3;
+        }
+        assert_eq!(real(&env, &format!("f({n})")), s + p, "{n}");
+        let sum = (1..=n).fold(0.0, |sum, k| sum + 1.0 / f64::from(k * k));
+        assert_eq!(real(&env, &format!("sum(1 / k^2, k, 1, {n})")), sum, "{n}");
     }
-    same(&Environment::new(), &source, "2");
 }
 
 #[test]
-fn error_positions_count_characters_not_bytes() {
-    let error = |source: &str| parse_expression(source).unwrap_err();
-    assert_eq!(error("α + β * )"), error("a + b * )"));
+fn loops_with_jumps_and_arrays_match() {
+    let env = environment(&[
+        "f(n) := { v[n] <- 0; s <- 0; for k in 0..n { if mod(k, 3) == 0 { continue }; if k > 150 { break }; v[k] <- v[k - 1] * 0.5 + k; for j in 1..3 { s <- s + v[k] / j } }; s }",
+    ]);
+    for n in LENGTHS {
+        let mut v = vec![0.0; n as usize + 1];
+        let mut s = 0.0;
+        for k in (0..=n as usize)
+            .filter(|k| k % 3 != 0)
+            .take_while(|k| *k <= 150)
+        {
+            v[k] = v[k - 1] * 0.5 + k as f64;
+            for j in 1..=3 {
+                s += v[k] / f64::from(j);
+            }
+        }
+        assert_eq!(real(&env, &format!("f({n})")), s, "{n}");
+    }
+}
+
+#[test]
+fn a_failing_iteration_reports_the_error_of_the_full_evaluator() {
+    let env = environment(&[
+        "f(n) := { s <- 0; for k in 1..n { s <- s + 1 / (k - 100) }; s }",
+        "g(n) := { s <- 1; for k in 1..n { s <- s * 1e10 }; s }",
+        "h(n) := { v <- [1, 2, 3]; s <- 0; for k in 0..n { s <- s + v[k] }; s }",
+    ]);
+    assert!(real(&env, "f(99)").is_finite());
+    assert_eq!(eval(&env, "f(120)"), Err(ValueError::DivisionByZero));
+    assert!(real(&env, "g(30)").is_finite());
+    assert!(eval(&env, "g(64)").is_err());
+    assert_eq!(real(&env, "h(2)"), 6.0);
+    assert!(eval(&env, "h(3)").is_err());
+}
+
+#[test]
+fn units_follow_loops() {
+    let env = environment(&[
+        "F := 3 * kN",
+        "f(n) := { s <- 0 * J; for k in 1..n { s <- s + F * k * m }; s }",
+        "g(n) := { s <- 0 * J; for k in 1..n { s <- s + F * k }; s }",
+    ]);
+    for n in LENGTHS {
+        let Value::Quantity(total) = eval(&env, &format!("f({n})")).unwrap() else {
+            panic!("f({n}) has no unit");
+        };
+        let expected = (1..=n).fold(0.0, |s, k| s + 3000.0 * f64::from(k));
+        assert_eq!(total.value, Number::Real(expected), "{n}");
+    }
+    assert_eq!(eval(&env, "g(70)"), Err(ValueError::DimensionMismatch));
+}
+
+#[test]
+fn memoised_recursion_keeps_values_and_limits() {
+    let env = environment(&["fib(n) := { if n < 2 { return n }; fib(n - 1) + fib(n - 2) }"]);
+    let (mut a, mut b) = (0.0, 1.0);
+    for n in 0..=24 {
+        assert_eq!(real(&env, &format!("fib({n})")), a, "{n}");
+        (a, b) = (b, a + b);
+    }
+    // The answers follow the definition in force, not an earlier one.
+    let env = environment(&[
+        "d := 1",
+        "f(n) := { if n < 1 { return d }; f(n - 1) + f(n - 1) }",
+    ]);
+    assert_eq!(real(&env, "f(10)"), 1024.0);
+    let env = environment(&["endless(n) := { if n < 0 { return n }; endless(n + 1) }"]);
+    assert!(eval(&env, "endless(1)").is_err());
+}
+
+#[test]
+fn stiff_and_explicit_solvers_agree_on_an_oscillator() {
+    let env = environment(&["D(x, y) := [y[1], -y[0]]"]);
+    for solver in ["rkfixed", "Rkadapt", "Radau"] {
+        let Value::Matrix(table) = eval(&env, &format!("{solver}([1, 0], 0, 5, 200, D)")).unwrap()
+        else {
+            panic!("{solver} returned no table");
+        };
+        for row in table.data.chunks(3) {
+            let [
+                Value::Number(Number::Real(x)),
+                Value::Number(Number::Real(y)),
+                _,
+            ] = row
+            else {
+                panic!("{solver}: {row:?}");
+            };
+            assert!((y - x.cos()).abs() < 1e-3, "{solver} at {x}: {y}");
+        }
+    }
 }

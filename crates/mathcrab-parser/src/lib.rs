@@ -65,7 +65,7 @@ use mathcrab_core::{
     Statement, SymbolicKeyword, is_affine_unit, is_reserved_name, is_valid_identifier,
 };
 
-use lexer::{Tok, lex};
+use lexer::{Tok, lex, string_text};
 
 /// Parse failure with character position and human-readable message.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,7 +97,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(toks: Vec<(usize, Tok<'a>)>, end: usize) -> Self {
         Self {
-            has_range: toks.iter().any(|(_, tok)| *tok == Tok::DotDot),
+            has_range: toks.iter().any(|(_, tok)| matches!(tok, Tok::DotDot)),
             toks,
             i: 0,
             end,
@@ -105,10 +105,12 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
     fn peek(&self) -> Option<&Tok<'a>> {
         self.toks.get(self.i).map(|(_, t)| t)
     }
 
+    #[inline]
     fn peek_at(&self, offset: usize) -> Option<&Tok<'a>> {
         self.toks.get(self.i + offset).map(|(_, t)| t)
     }
@@ -124,6 +126,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline]
     fn eat_op(&mut self, c: char) -> bool {
         if matches!(self.peek(), Some(Tok::Op(op)) if *op == c) {
             self.i += 1;
@@ -162,12 +165,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parse a whole expression.
+    ///
+    /// Each `*_rest` step continues an already parsed left operand at one
+    /// precedence level, so an operand followed by nothing of interest does
+    /// not descend through all levels first.
     fn expr(&mut self) -> Result<Expr, ParseError> {
-        self.logical_or()
+        let operand = self.unary()?;
+        let ends = match self.peek() {
+            None | Some(Tok::Op(')' | ']' | '}' | ';' | '=')) => true,
+            Some(Tok::Op(',')) => !self.has_range,
+            _ => false,
+        };
+        if ends {
+            return Ok(operand);
+        }
+        self.expr_rest(operand)
     }
 
-    fn logical_or(&mut self) -> Result<Expr, ParseError> {
-        let lhs = self.comparison()?;
+    fn expr_rest(&mut self, operand: Expr) -> Result<Expr, ParseError> {
+        let lhs = self.term_rest(operand)?;
+        let lhs = self.additive_rest(lhs)?;
+        let lhs = self.range_rest(lhs)?;
+        let lhs = self.comparison_rest(lhs)?;
         let has_more = matches!(
             self.peek(),
             Some(Tok::And | Tok::Xor | Tok::Or | Tok::Ident("xor"))
@@ -235,6 +255,11 @@ impl<'a> Parser<'a> {
 
     fn comparison(&mut self) -> Result<Expr, ParseError> {
         let lhs = self.range()?;
+        self.comparison_rest(lhs)
+    }
+
+    #[inline]
+    fn comparison_rest(&mut self, lhs: Expr) -> Result<Expr, ParseError> {
         match self.peek() {
             Some(Tok::ElementOf) => self.comparison_tail(lhs),
             Some(Tok::Compare(op)) if !(self.stop_at_gt && *op == CompareOp::Gt) => {
@@ -269,6 +294,11 @@ impl<'a> Parser<'a> {
 
     fn range(&mut self) -> Result<Expr, ParseError> {
         let start = self.additive()?;
+        self.range_rest(start)
+    }
+
+    #[inline]
+    fn range_rest(&mut self, start: Expr) -> Result<Expr, ParseError> {
         if matches!(self.peek(), Some(Tok::Op(',') | Tok::DotDot)) {
             self.range_tail(start)
         } else {
@@ -336,6 +366,11 @@ impl<'a> Parser<'a> {
 
     fn additive(&mut self) -> Result<Expr, ParseError> {
         let lhs = self.term()?;
+        self.additive_rest(lhs)
+    }
+
+    #[inline]
+    fn additive_rest(&mut self, lhs: Expr) -> Result<Expr, ParseError> {
         if matches!(
             self.peek(),
             Some(Tok::Op('+' | '-') | Tok::Cross | Tok::Polar)
@@ -398,6 +433,11 @@ impl<'a> Parser<'a> {
 
     fn term(&mut self) -> Result<Expr, ParseError> {
         let lhs = self.unary()?;
+        self.term_rest(lhs)
+    }
+
+    #[inline]
+    fn term_rest(&mut self, lhs: Expr) -> Result<Expr, ParseError> {
         if matches!(self.peek(), Some(Tok::Op('*' | '/' | '÷'))) || self.is_implicit_mul_start() {
             self.term_tail(lhs)
         } else {
@@ -1299,10 +1339,9 @@ impl<'a> Parser<'a> {
                 self.i += 1;
                 Ok(Expr::Bool(flag))
             }
-            Some(Tok::Str(text)) => {
-                let text = text.clone();
+            Some(&Tok::Str(literal)) => {
                 self.i += 1;
-                Ok(Expr::String(text))
+                string_text(literal).map(Expr::String)
             }
             Some(&Tok::Ident(name)) => {
                 self.i += 1;
