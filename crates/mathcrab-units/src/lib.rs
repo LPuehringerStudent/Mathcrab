@@ -19,8 +19,10 @@
 //! mapping (and is implemented by `mathcrab-core` for literals, `to_unit`, and
 //! display).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Div, Mul};
+use std::sync::LazyLock;
 
 pub mod systems;
 
@@ -30,6 +32,9 @@ pub use systems::{BaseUnitSystem, CustomUnitSystem, UnitSystem, canonical_unit_f
 /// length, mass, time, electric current, temperature, amount of substance, luminous intensity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Dimension(pub [i8; 7]);
+
+/// Sign bit of every byte lane used by the packed exponent arithmetic.
+const SIGN_BITS: u64 = 0x8080_8080_8080_8080;
 
 impl Dimension {
     pub const DIMENSIONLESS: Self = Self([0; 7]);
@@ -41,8 +46,9 @@ impl Dimension {
     pub const AMOUNT: Self = Self([0, 0, 0, 0, 0, 1, 0]);
     pub const LUMINOSITY: Self = Self([0, 0, 0, 0, 0, 0, 1]);
 
+    #[inline]
     pub fn is_dimensionless(self) -> bool {
-        self == Self::DIMENSIONLESS
+        self.lanes() == 0
     }
 
     /// Multiplies every exponent by `n`, saturating at `i8` bounds.
@@ -53,24 +59,36 @@ impl Dimension {
         Self(self.0.map(|e| e.saturating_mul(n)))
     }
 
+    /// The exponents as the low seven byte lanes of a word.
+    #[inline]
+    fn lanes(self) -> u64 {
+        let [a, b, c, d, e, f, g] = self.0.map(|exponent| exponent as u8);
+        u64::from_le_bytes([a, b, c, d, e, f, g, 0])
+    }
+
+    #[inline]
+    fn from_lanes(lanes: u64) -> Self {
+        let [a, b, c, d, e, f, g, _] = lanes.to_le_bytes();
+        Self([a, b, c, d, e, f, g].map(|byte| byte as i8))
+    }
+
     /// Checked component-wise addition of dimension exponents.
+    #[inline]
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
-        let mut out = [0i8; 7];
-        for (slot, (a, b)) in out.iter_mut().zip(self.0.into_iter().zip(rhs.0)) {
-            let sum = i32::from(a) + i32::from(b);
-            *slot = i8::try_from(sum).ok()?;
-        }
-        Some(Self(out))
+        // Add all lanes at once, keeping carries inside each byte.
+        let (a, b) = (self.lanes(), rhs.lanes());
+        let sum = ((a & !SIGN_BITS) + (b & !SIGN_BITS)) ^ ((a ^ b) & SIGN_BITS);
+        let overflow = !(a ^ b) & (a ^ sum) & SIGN_BITS;
+        (overflow == 0).then(|| Self::from_lanes(sum))
     }
 
     /// Checked component-wise subtraction of dimension exponents.
+    #[inline]
     pub fn checked_div(self, rhs: Self) -> Option<Self> {
-        let mut out = [0i8; 7];
-        for (slot, (a, b)) in out.iter_mut().zip(self.0.into_iter().zip(rhs.0)) {
-            let diff = i32::from(a) - i32::from(b);
-            *slot = i8::try_from(diff).ok()?;
-        }
-        Some(Self(out))
+        let (a, b) = (self.lanes(), rhs.lanes());
+        let difference = ((a | SIGN_BITS) - (b & !SIGN_BITS)) ^ ((a ^ !b) & SIGN_BITS);
+        let overflow = (a ^ b) & (a ^ difference) & SIGN_BITS;
+        (overflow == 0).then(|| Self::from_lanes(difference))
     }
 
     /// Checked multiplication of every exponent by an integer power.
@@ -141,8 +159,8 @@ impl Quantity {
     ///
     /// Returns [`UnitError::UnknownUnit`] if the symbol is unknown.
     pub fn from_unit(value: f64, symbol: &str) -> Result<Self, UnitError> {
-        let unit = lookup_unit_info(symbol).ok_or_else(|| UnitError::UnknownUnit(symbol.into()))?;
-        Ok(Self::new(value * unit.factor, unit.dimension))
+        let unit = lookup_unit(symbol).ok_or_else(|| UnitError::UnknownUnit(symbol.into()))?;
+        Ok(Self::new(value * unit.value, unit.dim))
     }
 
     /// Express this quantity as a number in `symbol` units.
@@ -150,14 +168,14 @@ impl Quantity {
     /// Returns [`UnitError::UnknownUnit`] for an unknown symbol or
     /// [`UnitError::IncompatibleDimensions`] when the dimensions do not match.
     pub fn to_unit(self, symbol: &str) -> Result<f64, UnitError> {
-        let unit = lookup_unit_info(symbol).ok_or_else(|| UnitError::UnknownUnit(symbol.into()))?;
-        if unit.dimension != self.dim {
+        let unit = lookup_unit(symbol).ok_or_else(|| UnitError::UnknownUnit(symbol.into()))?;
+        if unit.dim != self.dim {
             return Err(UnitError::IncompatibleDimensions {
                 expected: self.dim,
-                found: unit.dimension,
+                found: unit.dim,
             });
         }
-        Ok(self.value / unit.factor)
+        Ok(self.value / unit.value)
     }
 }
 
@@ -1162,15 +1180,19 @@ const UNITS: &[UnitDef] = &[
     },
 ];
 
+/// Unit definitions keyed by exact symbol; earlier table entries win.
+static UNIT_INDEX: LazyLock<HashMap<&'static str, &'static UnitDef>> = LazyLock::new(|| {
+    let mut index = HashMap::with_capacity(UNITS.len());
+    for unit in UNITS {
+        index.entry(unit.symbol).or_insert(unit);
+    }
+    index
+});
+
 fn find_base(symbol: &str) -> Option<&'static UnitDef> {
-    UNITS.iter().find(|u| u.symbol == symbol)
+    UNIT_INDEX.get(symbol).copied()
 }
 
-/// Return metadata for a unit symbol or a metric-prefixed unit symbol.
-///
-/// Exact symbols take precedence over prefix splits (`m` is metre, `min` is
-/// minute, `Pa` is pascal, `T` is tesla, `cd` is candela). Prefixes are tried
-/// longest-first and apply only to prefixable units.
 fn affine_scale(unit: &UnitDef, symbol: &str) -> UnitScale {
     if !unit.affine {
         return UnitScale::Linear(unit.factor);
@@ -1186,50 +1208,76 @@ fn affine_scale(unit: &UnitDef, symbol: &str) -> UnitScale {
     }
 }
 
-pub fn lookup_unit_info(symbol: &str) -> Option<UnitInfo> {
+/// Resolve a symbol to its unit definition and optional metric prefix.
+///
+/// Exact symbols take precedence over prefix splits (`m` is metre, `min` is
+/// minute, `Pa` is pascal, `T` is tesla, `cd` is candela). Prefixes are tried
+/// longest-first and apply only to prefixable units.
+fn resolve(symbol: &str) -> Option<(&'static UnitDef, Option<&'static PrefixDef>)> {
     if let Some(unit) = find_base(symbol) {
-        return Some(UnitInfo {
-            symbol: symbol.to_string(),
-            name: unit.name.to_string(),
-            factor: unit.factor,
-            dimension: unit.dim,
-            dim: unit.dim,
-            affine: unit.affine,
-            scale: affine_scale(unit, symbol),
-            prefixable: unit.prefixable,
-        });
+        return Some((unit, None));
     }
-    for prefix in PREFIXES {
-        let Some(rest) = symbol.strip_prefix(prefix.symbol) else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue;
+    PREFIXES.iter().find_map(|prefix| {
+        let rest = symbol.strip_prefix(prefix.symbol)?;
+        let unit = find_base(rest).filter(|unit| unit.prefixable)?;
+        Some((unit, Some(prefix)))
+    })
+}
+
+/// Scale and dimension of a unit symbol, without the descriptive metadata of
+/// [`lookup_unit_info`]. Never allocates, so evaluators can call it per
+/// operation.
+pub fn lookup_unit_scale(symbol: &str) -> Option<(UnitScale, Dimension)> {
+    let (unit, prefix) = resolve(symbol)?;
+    let scale = match prefix {
+        None => affine_scale(unit, symbol),
+        Some(prefix) => UnitScale::Linear(prefix.factor * unit.factor),
+    };
+    Some((scale, unit.dim))
+}
+
+/// True when `symbol` names an absolute (affine) temperature scale such as
+/// `°C` or `degF`.
+pub fn is_affine_symbol(symbol: &str) -> bool {
+    // Only degree-style spellings can be affine; reject the rest on one byte.
+    matches!(symbol.as_bytes().first(), Some(b'd' | 0xC2 | 0xE2))
+        && matches!(symbol, "degC" | "°C" | "℃" | "degF" | "°F" | "℉")
+}
+
+/// Return metadata for a unit symbol or a metric-prefixed unit symbol.
+///
+/// Exact symbols take precedence over prefix splits (`m` is metre, `min` is
+/// minute, `Pa` is pascal, `T` is tesla, `cd` is candela). Prefixes are tried
+/// longest-first and apply only to prefixable units.
+pub fn lookup_unit_info(symbol: &str) -> Option<UnitInfo> {
+    let (unit, prefix) = resolve(symbol)?;
+    let (name, factor, scale) = match prefix {
+        None => (
+            unit.name.to_string(),
+            unit.factor,
+            affine_scale(unit, symbol),
+        ),
+        Some(prefix) => {
+            let factor = prefix.factor * unit.factor;
+            let name = format!("{}{}", prefix.name, unit.name);
+            (name, factor, UnitScale::Linear(factor))
         }
-        let Some(unit) = find_base(rest) else {
-            continue;
-        };
-        if !unit.prefixable {
-            continue;
-        }
-        let factor = prefix.factor * unit.factor;
-        return Some(UnitInfo {
-            symbol: symbol.to_string(),
-            name: format!("{}{}", prefix.name, unit.name),
-            factor,
-            dimension: unit.dim,
-            dim: unit.dim,
-            affine: false,
-            scale: UnitScale::Linear(factor),
-            prefixable: unit.prefixable,
-        });
-    }
-    None
+    };
+    Some(UnitInfo {
+        symbol: symbol.to_string(),
+        name,
+        factor,
+        dimension: unit.dim,
+        dim: unit.dim,
+        affine: prefix.is_none() && unit.affine,
+        scale,
+        prefixable: unit.prefixable,
+    })
 }
 
 /// Look up a unit symbol (including metric prefixes), returning its SI value.
 pub fn lookup_unit(symbol: &str) -> Option<Quantity> {
-    lookup_unit_info(symbol).map(|unit| Quantity::new(unit.factor, unit.dimension))
+    lookup_unit_scale(symbol).map(|(scale, dim)| Quantity::new(scale.scale_factor(), dim))
 }
 
 /// List all canonical, unprefixed unit symbols.
@@ -1276,6 +1324,46 @@ mod tests {
     fn newton_is_kg_m_per_s2() {
         let n = lookup_unit("N").unwrap();
         assert_eq!(n.dim, Dimension([1, 1, -2, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn compact_lookups_match_full_metadata() {
+        let prefixed = PREFIXES.iter().flat_map(|p| {
+            UNITS
+                .iter()
+                .map(move |u| format!("{}{}", p.symbol, u.symbol))
+        });
+        let plain = UNITS.iter().map(|u| u.symbol.to_string());
+        for symbol in plain.chain(prefixed) {
+            let info = lookup_unit_info(&symbol);
+            let compact = lookup_unit_scale(&symbol);
+            assert_eq!(compact, info.as_ref().map(|i| (i.scale, i.dim)), "{symbol}");
+            assert_eq!(
+                is_affine_symbol(&symbol),
+                info.is_some_and(|i| i.affine),
+                "{symbol}"
+            );
+        }
+        assert_eq!(lookup_unit_scale("bogus"), None);
+    }
+
+    #[test]
+    fn packed_exponent_arithmetic_matches_each_lane() {
+        for a in i8::MIN..=i8::MAX {
+            for b in i8::MIN..=i8::MAX {
+                // Neighbouring lanes at the extremes expose stray carries.
+                let left = Dimension([0, a, -1, 0, 0, 1, a]);
+                let right = Dimension([0, b, 1, 0, 0, -1, b]);
+                let product = a
+                    .checked_add(b)
+                    .map(|sum| Dimension([0, sum, 0, 0, 0, 0, sum]));
+                let quotient = a
+                    .checked_sub(b)
+                    .map(|diff| Dimension([0, diff, -2, 0, 0, 2, diff]));
+                assert_eq!(left.checked_mul(right), product, "{a} + {b}");
+                assert_eq!(left.checked_div(right), quotient, "{a} - {b}");
+            }
+        }
     }
 
     #[test]

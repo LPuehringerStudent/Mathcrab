@@ -36,6 +36,7 @@ pub mod error;
 pub mod exact;
 pub mod expr;
 pub mod keywords;
+mod monomials;
 pub mod numeric;
 pub mod parse;
 pub mod poly;

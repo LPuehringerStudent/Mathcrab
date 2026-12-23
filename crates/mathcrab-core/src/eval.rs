@@ -1,6 +1,11 @@
 //! Evaluation of expressions against an environment of definitions.
 
-use std::cell::{Cell, RefCell};
+mod compiled;
+mod derivative;
+mod quick;
+
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{E, PI};
 use std::sync::Arc;
@@ -10,7 +15,9 @@ use mathcrab_io::{
     CellValue as IoCellValue, CsvReadOptions, CsvWriteOptions, ExcelSheet, IoPolicy,
     Matrix as IoMatrix,
 };
-use mathcrab_units::{Dimension, Quantity, UnitError, UnitScale, lookup_unit_info};
+use mathcrab_units::{
+    Dimension, Quantity, UnitError, UnitScale, lookup_unit_info, lookup_unit_scale,
+};
 
 use crate::ast::{
     BinOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp, Statement,
@@ -20,12 +27,15 @@ use crate::calculus::{
     self, DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_SUM_PRODUCT_ITERATIONS, RealBound,
 };
 pub use crate::error::{EvalError, ValueError};
+use crate::hash::FastHash;
 use crate::linalg::{self, MAX_MATRIX_LEN, MatrixNorm};
 use crate::numeric::{
-    Number, RoundMode, checked_atan2, checked_rem, checked_round, polar_components, real_sign,
+    Number, RoundMode, checked_atan2, checked_rem, checked_round, is_integer, polar_components,
+    real_sign,
 };
 use crate::ops::{
-    compare_values, logical_not, matrix_transpose, sentinel_single, validate_matrix, vector_dot,
+    compare_reals, compare_values, logical_not, matrix_transpose, sentinel_single, validate_matrix,
+    vector_dot,
 };
 use crate::program::{ConditionalBranch, ConditionalBranchKind, MAX_PROGRAM_STEPS, ProgramStep};
 use crate::solvers::{self, SolveBlockSpec, SolveResult};
@@ -33,17 +43,94 @@ use crate::value::{
     FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix, QuantityValue, RangeValue, Value,
     ValueKind, is_scalar_element,
 };
+use compiled::{CompiledLoop, Flow, Sampler};
+use derivative::UserDerivative;
 
 enum EvaluatedSequence {
     Values(Vec<Value>),
     Sentinel(Box<Value>),
 }
 
-/// Active user-function call frame: parameter bindings plus the function
-/// whose lexical capture and self-binding are in effect.
-struct CallFrame {
-    function: Arc<FunctionValue>,
-    params: HashMap<String, Value>,
+/// Result of evaluating a sub-expression without materialising it.
+///
+/// Bound variables are borrowed and real scalars stay unboxed, so arithmetic
+/// over them neither clones values nor allocates.
+enum Operand<'v> {
+    /// Finite real number with canonical zero.
+    Real(f64),
+    /// Value owned by a binding that outlives the evaluation.
+    Ref(&'v Value),
+    /// Freshly computed value.
+    Owned(Value),
+}
+
+impl<'v> Operand<'v> {
+    #[inline]
+    fn borrowed(value: &'v Value) -> Self {
+        match value {
+            Value::Number(Number::Real(x)) => Self::Real(*x),
+            other => Self::Ref(other),
+        }
+    }
+
+    #[inline]
+    fn number(number: Number) -> Self {
+        match number {
+            Number::Real(x) => Self::Real(x),
+            complex => Self::Owned(Value::Number(complex)),
+        }
+    }
+
+    #[inline]
+    fn into_value(self) -> Value {
+        match self {
+            Self::Real(x) => Value::Number(Number::Real(x)),
+            Self::Ref(value) => value.clone(),
+            Self::Owned(value) => value,
+        }
+    }
+
+    #[inline]
+    fn into_cow(self) -> Cow<'v, Value> {
+        match self {
+            Self::Real(x) => Cow::Owned(Value::Number(Number::Real(x))),
+            Self::Ref(value) => Cow::Borrowed(value),
+            Self::Owned(value) => Cow::Owned(value),
+        }
+    }
+}
+
+/// Finite value of a number literal.
+#[cfg_attr(debug_assertions, inline(never))]
+fn literal_operand<'v>(x: f64) -> Result<Operand<'v>, ValueError> {
+    Number::real(x).map(Operand::number)
+}
+
+/// Apply an operator to general operands. Kept apart from the recursive
+/// evaluator so that its temporaries do not add to every nesting level.
+#[inline(never)]
+fn combine_operands<'v>(
+    op: BinOp,
+    left: Operand<'v>,
+    right: Operand<'v>,
+) -> Result<Operand<'v>, ValueError> {
+    apply_binary_op(op, &left.into_cow(), &right.into_cow()).map(Operand::Owned)
+}
+
+/// A name resolved to something other than a constant or unit.
+enum Binding<'v> {
+    Value(&'v Value),
+    /// Implicit self-reference of the active user function.
+    Function(&'v Arc<FunctionValue>),
+}
+
+/// Active user-function call frame: arguments in parameter order plus the
+/// function whose lexical capture and self-binding are in effect.
+struct CallFrame<'a> {
+    function: &'a Arc<FunctionValue>,
+    args: Vec<Value>,
+    /// The call was made by the function itself.
+    recursive: bool,
 }
 
 /// Stack-allocated lexical binding for bound calculus variables (`x` in
@@ -54,20 +141,63 @@ struct LocalBinding<'a> {
     parent: Option<&'a LocalBinding<'a>>,
 }
 
+/// One local variable of a program block.
+struct ProgramLocal<'a> {
+    name: &'a str,
+    value: Value,
+    /// Every element is known to be a scalar, so assigning another scalar
+    /// element needs no revalidation of the whole array.
+    scalar_elements: bool,
+}
+
 /// Mutable lexical scope owned by one program block.
 ///
 /// Nested program blocks execute with a child scope that can read parent
-/// locals, while local assignments write only to the innermost scope.
+/// locals, while local assignments write only to the innermost scope. Blocks
+/// have few locals, so a linear scan beats hashing.
 struct ProgramScope<'a> {
-    vars: RefCell<HashMap<String, Value>>,
+    vars: Vec<ProgramLocal<'a>>,
     parent: Option<&'a ProgramScope<'a>>,
 }
 
 impl<'a> ProgramScope<'a> {
     fn new(parent: Option<&'a ProgramScope<'a>>) -> Self {
         Self {
-            vars: RefCell::new(HashMap::new()),
+            vars: Vec::new(),
             parent,
+        }
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.vars
+            .iter()
+            .position(|local| same_name(local.name, name))
+    }
+
+    /// Bind `name` in this scope, returning its slot.
+    fn set(&mut self, name: &'a str, value: Value) {
+        match self.position(name) {
+            Some(slot) => {
+                self.vars[slot].value = value;
+                self.vars[slot].scalar_elements = false;
+            }
+            None => self.vars.push(ProgramLocal {
+                name,
+                value,
+                scalar_elements: false,
+            }),
+        }
+    }
+
+    /// Undo a temporary binding such as a loop variable.
+    fn restore(&mut self, name: &'a str, previous: Option<Value>) {
+        match previous {
+            Some(value) => self.set(name, value),
+            None => {
+                if let Some(slot) = self.position(name) {
+                    self.vars.swap_remove(slot);
+                }
+            }
         }
     }
 }
@@ -100,7 +230,7 @@ impl ProgramBudget {
 /// program scope, safety budget, and call depth.
 #[derive(Clone, Copy, Default)]
 struct EvalContext<'a> {
-    frame: Option<&'a CallFrame>,
+    frame: Option<&'a CallFrame<'a>>,
     local: Option<&'a LocalBinding<'a>>,
     program: Option<&'a ProgramScope<'a>>,
     budget: Option<&'a ProgramBudget>,
@@ -114,6 +244,20 @@ impl<'a> EvalContext<'a> {
         Self {
             budget: Some(budget),
             ..Self::default()
+        }
+    }
+
+    /// Context of a function body called from `caller`: only the frame and
+    /// the worksheet are visible inside.
+    fn call(frame: &'a CallFrame<'a>, caller: &EvalContext<'a>) -> Self {
+        Self {
+            frame: Some(frame),
+            local: None,
+            program: None,
+            budget: caller.budget,
+            depth: caller.depth + 1,
+            program_depth: 0,
+            vectorized: false,
         }
     }
 
@@ -170,7 +314,7 @@ impl<'a> EvalContext<'a> {
 /// left-to-right, so a region only sees definitions above it.
 #[derive(Debug)]
 pub struct Environment {
-    vars: HashMap<String, Value>,
+    vars: HashMap<String, Value, FastHash>,
     origin: i64,
     tol: f64,
     ctol: f64,
@@ -196,7 +340,7 @@ impl Clone for Environment {
 impl Default for Environment {
     fn default() -> Self {
         Self {
-            vars: HashMap::new(),
+            vars: HashMap::default(),
             origin: 0,
             tol: DEFAULT_TOL,
             ctol: solvers::DEFAULT_CTOL,
@@ -366,8 +510,9 @@ impl Environment {
             }
             Statement::DefineFunction { name, params, body } => {
                 validate_function_signature(name, params)?;
-                let mut captured = self.vars.clone();
-                captured.remove(name);
+                let visible = self.vars.iter().filter(|(key, _)| *key != name);
+                let captured = visible.map(|(key, value)| (key.clone(), value.clone()));
+                let captured: HashMap<String, Value> = captured.collect();
                 let function = FunctionValue::new(
                     Some(name.clone()),
                     params.clone(),
@@ -392,19 +537,41 @@ impl Environment {
         self.eval_in(expr, &EvalContext::top_level(&budget))
     }
 
+    #[inline]
     fn eval_in(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+        if !ctx.vectorized
+            && let Some(value) = self.quick_value(expr, ctx)
+        {
+            return Ok(value);
+        }
+        self.eval_operand(expr, ctx).map(Operand::into_value)
+    }
+
+    fn eval_operand<'v>(
+        &'v self,
+        expr: &Expr,
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
         if ctx.vectorized {
-            return self.eval_vectorized(expr, ctx);
+            return self.eval_vectorized(expr, ctx).map(Operand::Owned);
         }
         match expr {
-            Expr::Number(n) => Number::real(*n).map(Value::Number),
-            Expr::Ident(name) => self.lookup_ident(name, ctx),
+            Expr::Number(n) => literal_operand(*n),
+            Expr::Ident(name) => self.lookup_operand(name, ctx),
             Expr::Call { name, args } => self.eval_call(name, args, ctx),
             Expr::Binary { op, lhs, rhs } => self.eval_binary(*op, lhs, rhs, ctx),
-            Expr::Compare { op, lhs, rhs } => self.eval_compare(*op, lhs, rhs, ctx),
-            Expr::Program(steps) => self.eval_program(steps, ctx),
-            other => self.eval_cold_expr(other, ctx),
+            Expr::Index { target, indices } => self.eval_index(target, indices, ctx),
+            other => self.eval_owned_operand(other, ctx),
         }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn eval_owned_operand<'v>(
+        &self,
+        expr: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Operand<'v>, ValueError> {
+        self.eval_cold_expr(expr, ctx).map(Operand::Owned)
     }
 
     /// Evaluate less-frequently used expression kinds without inflating the
@@ -412,6 +579,8 @@ impl Environment {
     #[inline(never)]
     fn eval_cold_expr(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
         match expr {
+            Expr::Compare { op, lhs, rhs } => self.eval_compare(*op, lhs, rhs, ctx),
+            Expr::Program(steps) => self.eval_program(steps, ctx),
             Expr::Bool(flag) => Ok(Value::Bool(*flag)),
             Expr::String(text) => Ok(Value::String(text.clone())),
             Expr::Logical { op, lhs, rhs } => self.eval_logical(*op, lhs, rhs, ctx),
@@ -421,7 +590,6 @@ impl Environment {
             Expr::Vector(elements) => self.eval_vector(elements, ctx),
             Expr::Matrix { rows, cols, data } => self.eval_matrix(*rows, *cols, data, ctx),
             Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end, ctx),
-            Expr::Index { target, indices } => self.eval_index(target, indices, ctx),
             Expr::Derivative { .. }
             | Expr::PartialDerivative { .. }
             | Expr::Integral { .. }
@@ -429,7 +597,7 @@ impl Environment {
             | Expr::Product { .. }
             | Expr::Gradient { .. }
             | Expr::Limit { .. } => self.eval_calculus_expr(expr, ctx),
-            _ => unreachable!("hot expression kind handled by eval_in"),
+            _ => unreachable!("hot expression kind handled by eval_operand"),
         }
     }
 
@@ -526,7 +694,9 @@ impl Environment {
                 EvaluatedSequence::Sentinel(sentinel) => Ok(*sentinel),
             },
             Expr::Range { start, next, end } => self.eval_range(start, next.as_deref(), end, ctx),
-            Expr::Index { target, indices } => self.eval_index(target, indices, ctx),
+            Expr::Index { target, indices } => self
+                .eval_index(target, indices, ctx)
+                .map(Operand::into_value),
         }
     }
 
@@ -536,9 +706,9 @@ impl Environment {
         args: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
-        let lowered = name.to_ascii_lowercase();
+        let lowered = lowercase_name(name);
         if matches!(
-            lowered.as_str(),
+            lowered.as_ref(),
             "vectorize" | "vectorise" | "→" | "op_vectorize"
         ) {
             if args.len() != 1 {
@@ -547,25 +717,19 @@ impl Environment {
             return self.eval_in(&args[0], ctx);
         }
         if lowered == "if" {
-            return self.eval_if(args, ctx);
+            return self.eval_if(args, ctx).map(Operand::into_value);
         }
         let values = match self.eval_sequence(args, ctx)? {
             EvaluatedSequence::Values(values) => values,
             EvaluatedSequence::Sentinel(sentinel) => return Ok(*sentinel),
         };
         if let Some(bound) = lookup_callable(name, ctx, &self.vars) {
-            let bound = bound_callable(bound)?;
-            return match bound {
+            return match bound_callable(bound)? {
                 BoundCallable::Sentinel(sentinel) => Ok(*sentinel),
                 BoundCallable::Function(function) => {
                     if values.iter().any(is_array_value) {
                         map_over_value_args(&values, |scalar_args| {
-                            self.call_function(
-                                name,
-                                Arc::clone(&function),
-                                scalar_args,
-                                &ctx.scalar(),
-                            )
+                            self.call_function(name, function, scalar_args, &ctx.scalar())
                         })
                     } else {
                         self.call_function(name, function, values, &ctx.scalar())
@@ -594,16 +758,19 @@ impl Environment {
     }
 
     #[inline(never)]
-    fn eval_binary(
-        &self,
+    fn eval_binary<'v>(
+        &'v self,
         op: BinOp,
         lhs: &Expr,
         rhs: &Expr,
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
-        let left = self.eval_in(lhs, ctx)?;
-        let right = self.eval_in(rhs, ctx)?;
-        apply_binary_op(op, &left, &right)
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
+        let left = self.eval_operand(lhs, ctx)?;
+        let right = self.eval_operand(rhs, ctx)?;
+        if let (Operand::Real(a), Operand::Real(b)) = (&left, &right) {
+            return real_binary_op(op, *a, *b).map(Operand::number);
+        }
+        combine_operands(op, left, right)
     }
 
     #[inline(never)]
@@ -614,9 +781,12 @@ impl Environment {
         rhs: &Expr,
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
-        let left = self.eval_in(lhs, ctx)?;
-        let right = self.eval_in(rhs, ctx)?;
-        compare_values(op, &left, &right)
+        let left = self.eval_operand(lhs, ctx)?;
+        let right = self.eval_operand(rhs, ctx)?;
+        if let (Operand::Real(a), Operand::Real(b)) = (&left, &right) {
+            return Ok(Value::Bool(compare_reals(op, *a, *b)));
+        }
+        compare_values(op, &left.into_cow(), &right.into_cow())
     }
 
     /// Compatibility adapter: execute a statement and convert to a legacy
@@ -659,30 +829,42 @@ impl Environment {
 
     #[inline(never)]
     fn lookup_ident(&self, name: &str, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
-        if let Some(value) = program_lookup(name, ctx) {
-            return Ok(value);
+        self.lookup_operand(name, ctx).map(Operand::into_value)
+    }
+
+    #[inline(never)]
+    fn lookup_operand<'v>(
+        &'v self,
+        name: &str,
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
+        match self.lookup_variable(name, ctx) {
+            Some(operand) => Ok(operand),
+            None => lookup_constant_or_unit(name).map(Operand::Owned),
         }
-        if let Some(value) = lookup_local(name, ctx) {
-            return Ok(value);
+    }
+
+    /// Resolve a name to a binding or worksheet setting, in scope order:
+    /// program locals, calculus bindings, the call frame, worksheet settings
+    /// and finally (outside functions) worksheet globals.
+    fn lookup_variable<'v>(&'v self, name: &str, ctx: &EvalContext<'v>) -> Option<Operand<'v>> {
+        match lookup_binding(name, ctx) {
+            Some(Binding::Value(value)) => return Some(Operand::borrowed(value)),
+            Some(Binding::Function(function)) => {
+                return Some(Operand::Owned(Value::Function(Arc::clone(function))));
+            }
+            None => {}
         }
-        if let Some(value) = lookup_scoped(name, ctx) {
-            return Ok(value);
+        match name {
+            "ORIGIN" => return Some(Operand::Real(self.origin as f64)),
+            "TOL" => return Some(Operand::Real(self.tol)),
+            "CTOL" => return Some(Operand::Real(self.ctol)),
+            _ => {}
         }
-        if name == "ORIGIN" {
-            return Number::real(self.origin as f64).map(Value::Number);
+        if ctx.frame.is_none() {
+            return self.vars.get(name).map(Operand::borrowed);
         }
-        if name == "TOL" {
-            return Number::real(self.tol).map(Value::Number);
-        }
-        if name == "CTOL" {
-            return Number::real(self.ctol).map(Value::Number);
-        }
-        if ctx.frame.is_none()
-            && let Some(value) = self.vars.get(name)
-        {
-            return Ok(value.clone());
-        }
-        lookup_constant_or_unit(name)
+        None
     }
 
     fn eval_vector(&self, elements: &[Expr], ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
@@ -790,17 +972,47 @@ impl Environment {
         RangeValue::new(start_ep.si, step, end_ep.si, start_ep.dim, display).map(Value::Range)
     }
 
-    fn eval_index(
-        &self,
+    #[inline(never)]
+    fn eval_index<'v>(
+        &'v self,
         target: &Expr,
         indices: &[Expr],
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
-        let target_value = self.eval_in(target, ctx)?;
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
+        let target = self.eval_operand(target, ctx)?;
+        if let ([index], Operand::Ref(Value::Vector(items))) = (indices, &target) {
+            let index = self.eval_operand(index, ctx)?;
+            if let Operand::Real(x) = index {
+                let index = Value::Number(Number::Real(x));
+                let index = checked_index(&index, "index", items.len(), self.origin)?;
+                return Ok(Operand::borrowed(&items[index]));
+            }
+            return self
+                .index_value(target.into_value(), &[index.into_value()])
+                .map(Operand::Owned);
+        }
         let mut index_values = Vec::with_capacity(indices.len());
         for index in indices {
             index_values.push(self.eval_in(index, ctx)?);
         }
+        if let ([row, col], Operand::Ref(Value::Matrix(matrix))) = (&index_values[..], &target)
+            && matches!((row, col), (Value::Number(_), Value::Number(_)))
+        {
+            validate_matrix(matrix)?;
+            let row = checked_index(row, "row", matrix.rows, self.origin)?;
+            let col = checked_index(col, "column", matrix.cols, self.origin)?;
+            return Ok(Operand::borrowed(&matrix.data[row * matrix.cols + col]));
+        }
+        self.index_value(target.into_value(), &index_values)
+            .map(Operand::Owned)
+    }
+
+    #[inline(never)]
+    fn index_value(
+        &self,
+        target_value: Value,
+        index_values: &[Value],
+    ) -> Result<Value, ValueError> {
         if let Some(sentinel) =
             sentinel_many(std::iter::once(&target_value).chain(index_values.iter()))
         {
@@ -896,17 +1108,17 @@ impl Environment {
     }
 
     #[inline(never)]
-    fn eval_call(
-        &self,
+    fn eval_call<'v>(
+        &'v self,
         name: &str,
         args: &[Expr],
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
         if name.eq_ignore_ascii_case("if") {
             return self.eval_if(args, ctx);
         }
         if is_vectorize_name(name) {
-            return self.eval_vectorize_call(args, ctx);
+            return self.eval_vectorize_call(args, ctx).map(Operand::Owned);
         }
         self.eval_regular_call(name, args, ctx)
     }
@@ -924,34 +1136,49 @@ impl Environment {
     }
 
     #[inline(never)]
-    fn eval_regular_call(
-        &self,
+    fn eval_regular_call<'v>(
+        &'v self,
         name: &str,
         args: &[Expr],
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
-        if name.eq_ignore_ascii_case("root") && lookup_callable(name, ctx, &self.vars).is_none() {
-            return self.eval_root_call(args, ctx);
-        }
-        match self.prepare_bound_call(name, args, ctx)? {
-            PreparedBoundCall::NotBound => self.eval_builtin_call(name, args, ctx),
-            PreparedBoundCall::Sentinel(sentinel) => Ok(*sentinel),
-            PreparedBoundCall::Function(function, values) => {
-                self.call_function(name, function, values, ctx)
-            }
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
+        let Some(bound) = lookup_callable(name, ctx, &self.vars) else {
+            return self.eval_unbound_call(name, args, ctx);
+        };
+        match self.prepare_bound_call(bound, args, ctx)? {
+            PreparedBoundCall::Sentinel(sentinel) => Ok(Operand::Owned(*sentinel)),
+            PreparedBoundCall::Function(function, values) => self
+                .call_function(name, function, values, ctx)
+                .map(Operand::Owned),
         }
     }
 
+    /// Call a builtin, or report a name nothing defines.
     #[inline(never)]
-    fn prepare_bound_call(
-        &self,
+    fn eval_unbound_call<'v>(
+        &'v self,
         name: &str,
         args: &[Expr],
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
+        if name.eq_ignore_ascii_case("root") {
+            return self.eval_root_call(args, ctx).map(Operand::Owned);
+        }
+        if let [arg] = args
+            && let Some(function) = fast_unary_builtin(name)
+        {
+            return self.eval_unary_builtin(name, function, arg, ctx);
+        }
+        self.eval_builtin_call(name, args, ctx).map(Operand::Owned)
+    }
+
+    #[inline(never)]
+    fn prepare_bound_call<'v>(
+        &self,
+        bound: Binding<'v>,
+        args: &[Expr],
         ctx: &EvalContext<'_>,
-    ) -> Result<PreparedBoundCall, ValueError> {
-        let Some(bound) = lookup_callable(name, ctx, &self.vars) else {
-            return Ok(PreparedBoundCall::NotBound);
-        };
+    ) -> Result<PreparedBoundCall<'v>, ValueError> {
         let bound = bound_callable(bound)?;
         let args = self.eval_call_args(args, ctx)?;
         match bound {
@@ -974,6 +1201,26 @@ impl Environment {
         }
     }
 
+    /// Call a one-argument numeric builtin without building an argument list.
+    #[inline(never)]
+    fn eval_unary_builtin<'v>(
+        &self,
+        name: &str,
+        function: UnaryBuiltin,
+        arg: &Expr,
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
+        let value = match self.eval_operand(arg, ctx)? {
+            Operand::Real(x) => return function(Number::Real(x)).map(Operand::number),
+            other => other.into_value(),
+        };
+        if let Some(sentinel) = sentinel_single(&value) {
+            return Ok(Operand::Owned(sentinel));
+        }
+        self.dispatch_builtin(name, name, &[value], ctx)
+            .map(Operand::Owned)
+    }
+
     #[inline(never)]
     fn eval_builtin_call(
         &self,
@@ -981,11 +1228,20 @@ impl Environment {
         args: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
+        let lowered = lowercase_name(name);
+        if let [arg] = args {
+            // Builtins only read their arguments, so a bound array can be
+            // passed without copying it.
+            let value = self.eval_operand(arg, ctx)?.into_cow();
+            return match sentinel_single(&value) {
+                Some(sentinel) => Ok(sentinel),
+                None => self.dispatch_builtin(name, &lowered, std::slice::from_ref(&*value), ctx),
+            };
+        }
         let values = match self.eval_call_args(args, ctx)? {
             EvaluatedSequence::Values(values) => values,
             EvaluatedSequence::Sentinel(sentinel) => return Ok(*sentinel),
         };
-        let lowered = name.to_ascii_lowercase();
         self.dispatch_builtin(name, &lowered, &values, ctx)
     }
 
@@ -1004,22 +1260,28 @@ impl Environment {
     fn call_function(
         &self,
         call_name: &str,
-        function: Arc<FunctionValue>,
+        function: &Arc<FunctionValue>,
         args: Vec<Value>,
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
-        check_call(&function, call_name, args.len(), ctx.depth)?;
-        let frame = build_call_frame(&function, args);
-        let inner = EvalContext {
-            frame: Some(&frame),
-            local: None,
-            program: None,
-            budget: ctx.budget,
-            depth: ctx.depth + 1,
-            program_depth: 0,
-            vectorized: false,
+        check_call(function, call_name, args.len(), ctx.depth)?;
+        let recursive = ctx
+            .frame
+            .is_some_and(|caller| Arc::ptr_eq(caller.function, function));
+        // The outermost self-call shows that a function is recursive. If the
+        // compiled form cannot finish it, everything below is interpreted.
+        if recursive
+            && ctx.frame.is_some_and(|caller| !caller.recursive)
+            && let Some(result) = compiled::call_recursive(self, function, &args, ctx)
+        {
+            return Ok(Value::Number(Number::Real(result)));
+        }
+        let frame = CallFrame {
+            function,
+            args,
+            recursive,
         };
-        self.eval_in(&function.body, &inner)
+        self.eval_in(&function.body, &EvalContext::call(&frame, ctx))
     }
 
     #[inline(never)]
@@ -1076,15 +1338,8 @@ impl Environment {
         if let Some(sentinel) = sentinel_single(&point) {
             return Ok(sentinel);
         }
-        calculus::numeric_derivative(&point, order, |sample_val| {
-            let binding = LocalBinding {
-                name: var,
-                value: sample_val,
-                parent: scalar_ctx.local,
-            };
-            let inner = scalar_ctx.with_local(&binding);
-            self.eval_in(body, &inner)
-        })
+        let sampler = Sampler::body(self, var, body, &scalar_ctx);
+        calculus::numeric_derivative(&point, order, |sample| sampler.sample(sample))
     }
 
     #[inline(never)]
@@ -1100,14 +1355,9 @@ impl Environment {
         let scalar_ctx = ctx.scalar();
         let lower = self.eval_real_bound(lower_expr, &scalar_ctx)?;
         let upper = self.eval_real_bound(upper_expr, &scalar_ctx)?;
-        calculus::numeric_integral(lower, upper, self.tol, algorithm, |sample_val| {
-            let binding = LocalBinding {
-                name: var,
-                value: sample_val,
-                parent: scalar_ctx.local,
-            };
-            let inner = scalar_ctx.with_local(&binding);
-            self.eval_in(body, &inner)
+        let sampler = Sampler::body(self, var, body, &scalar_ctx);
+        calculus::numeric_integral(lower, upper, self.tol, algorithm, |sample| {
+            sampler.sample(sample)
         })
     }
 
@@ -1121,27 +1371,43 @@ impl Environment {
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
         let scalar_ctx = ctx.scalar();
-        let mut acc: Option<Value> = None;
+        let mut acc: Option<Operand<'_>> = None;
+        let op = if is_product { BinOp::Mul } else { BinOp::Add };
 
+        let sampler = Sampler::body(self, var, body, &scalar_ctx);
         let mut step_value = |iter_val: Value| -> Result<Option<Value>, ValueError> {
-            let binding = LocalBinding {
-                name: var,
-                value: iter_val,
-                parent: scalar_ctx.local,
-            };
-            let inner = scalar_ctx.with_local(&binding);
-            let term = self.eval_in(body, &inner)?;
-            if let Some(sentinel) = sentinel_single(&term) {
-                return Ok(Some(sentinel));
-            }
-            acc = Some(match acc.take() {
-                None => term,
-                Some(prev) => {
-                    if is_product {
-                        prev.checked_mul(&term)?
-                    } else {
-                        prev.checked_add(&term)?
+            if let Value::Number(Number::Real(x)) = iter_val
+                && let Some(b) = sampler.real(x)
+            {
+                let total = match &acc {
+                    None => Some(b),
+                    Some(Operand::Real(a)) => {
+                        let total = if is_product { a * b } else { a + b };
+                        total.is_finite().then_some(total + 0.0)
                     }
+                    Some(_) => None,
+                };
+                if let Some(total) = total {
+                    acc = Some(Operand::Real(total));
+                    return Ok(None);
+                }
+            }
+            let term = match sampler.sample(iter_val)? {
+                Value::Number(Number::Real(x)) => Operand::Real(x),
+                value => {
+                    if let Some(sentinel) = sentinel_single(&value) {
+                        return Ok(Some(sentinel));
+                    }
+                    Operand::Owned(value)
+                }
+            };
+            acc = Some(match (acc.take(), term) {
+                (None, term) => term,
+                (Some(Operand::Real(a)), Operand::Real(b)) => {
+                    real_binary_op(op, a, b).map(Operand::number)?
+                }
+                (Some(prev), term) => {
+                    Operand::Owned(apply_binary_op(op, &prev.into_cow(), &term.into_cow())?)
                 }
             });
             Ok(None)
@@ -1220,11 +1486,9 @@ impl Environment {
             }
         }
 
-        Ok(acc.unwrap_or(Value::Number(Number::Real(if is_product {
-            1.0
-        } else {
-            0.0
-        }))))
+        Ok(acc
+            .unwrap_or(Operand::Real(if is_product { 1.0 } else { 0.0 }))
+            .into_value())
     }
 
     #[inline(never)]
@@ -1261,30 +1525,27 @@ impl Environment {
     ) -> Result<Value, ValueError> {
         let scalar_ctx = ctx.scalar();
         let target = self.eval_real_bound(target_expr, &scalar_ctx)?;
-        calculus::numeric_limit(target, direction, self.tol, |sample_val| {
-            let binding = LocalBinding {
-                name: var,
-                value: sample_val,
-                parent: scalar_ctx.local,
-            };
-            let inner = scalar_ctx.with_local(&binding);
-            self.eval_in(body, &inner)
-        })
+        let sampler = Sampler::body(self, var, body, &scalar_ctx);
+        calculus::numeric_limit(target, direction, self.tol, |sample| sampler.sample(sample))
     }
 
     #[inline(never)]
-    fn eval_if(&self, args: &[Expr], ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
+    fn eval_if<'v>(
+        &'v self,
+        args: &[Expr],
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
         if args.len() != 3 {
             return Err(wrong_arity("if", "3", args.len()));
         }
         match self.eval_if_condition(&args[0], ctx)? {
-            IfDecision::Return(value) => Ok(*value),
-            IfDecision::Vectorized(shape, condition) => {
-                self.eval_vectorized_if(shape, &condition, &args[1], &args[2], ctx)
-            }
+            IfDecision::Return(value) => Ok(Operand::Owned(*value)),
+            IfDecision::Vectorized(shape, condition) => self
+                .eval_vectorized_if(shape, &condition, &args[1], &args[2], ctx)
+                .map(Operand::Owned),
             IfDecision::Select(flag) => {
                 let branch = if flag { &args[1] } else { &args[2] };
-                self.eval_in(branch, ctx)
+                self.eval_operand(branch, ctx)
             }
         }
     }
@@ -1499,12 +1760,9 @@ impl Environment {
         let scalar_ctx = ctx.scalar();
         let call = |function: &Value, params: Vec<Value>| -> Result<Value, ValueError> {
             match function {
-                Value::Function(function) => self.call_function(
-                    "function argument",
-                    Arc::clone(function),
-                    params,
-                    &scalar_ctx,
-                ),
+                Value::Function(function) => {
+                    self.call_function("function argument", function, params, &scalar_ctx)
+                }
                 other => Err(ValueError::TypeMismatch {
                     expected: "a function",
                     found: other.kind(),
@@ -1710,7 +1968,7 @@ impl Environment {
         linalg::matrix_from_fn(&args[0], &args[1], |row, col| {
             self.call_function(
                 "matrix",
-                Arc::clone(&function),
+                &function,
                 vec![
                     Value::Number(Number::Real(row as f64)),
                     Value::Number(Number::Real(col as f64)),
@@ -1748,9 +2006,8 @@ impl Environment {
             1
         };
         let scalar_ctx = ctx.scalar();
-        calculus::numeric_derivative(&args[1], order, |sample_val| {
-            self.call_function(name, Arc::clone(&function), vec![sample_val], &scalar_ctx)
-        })
+        let sampler = Sampler::function(self, name, &function, &scalar_ctx);
+        calculus::numeric_derivative(&args[1], order, |sample| sampler.sample(sample))
     }
 
     #[inline(never)]
@@ -1779,8 +2036,9 @@ impl Environment {
         let lower = RealBound::from_value(&args[1])?;
         let upper = RealBound::from_value(&args[2])?;
         let scalar_ctx = ctx.scalar();
-        calculus::numeric_integral(lower, upper, self.tol, algorithm, |sample_val| {
-            self.call_function(name, Arc::clone(&function), vec![sample_val], &scalar_ctx)
+        let sampler = Sampler::function(self, name, &function, &scalar_ctx);
+        calculus::numeric_integral(lower, upper, self.tol, algorithm, |sample| {
+            sampler.sample(sample)
         })
     }
 
@@ -1809,9 +2067,8 @@ impl Environment {
         };
         let target = RealBound::from_value(&args[1])?;
         let scalar_ctx = ctx.scalar();
-        calculus::numeric_limit(target, direction, self.tol, |sample_val| {
-            self.call_function(name, Arc::clone(&function), vec![sample_val], &scalar_ctx)
-        })
+        let sampler = Sampler::function(self, name, &function, &scalar_ctx);
+        calculus::numeric_limit(target, direction, self.tol, |sample| sampler.sample(sample))
     }
 
     #[inline(never)]
@@ -1843,7 +2100,7 @@ impl Environment {
             let partial = calculus::numeric_derivative(&point[idx], 1, |sample_val| {
                 let mut call_args = point.to_vec();
                 call_args[idx] = sample_val;
-                self.call_function(name, Arc::clone(&function), call_args, &scalar_ctx)
+                self.call_function(name, &function, call_args, &scalar_ctx)
             })?;
             components.push(partial);
         }
@@ -1862,10 +2119,10 @@ impl Environment {
                 limit: MAX_CALL_DEPTH,
             });
         }
-        let scope = ProgramScope::new(ctx.program);
-        let mut inner = ctx.with_program(&scope);
-        inner.program_depth = ctx.program_depth + 1;
-        let flow = match self.exec_program_steps(steps, &inner) {
+        let mut scope = ProgramScope::new(ctx.program);
+        let mut inner = ctx.scalar();
+        inner.program_depth += 1;
+        let flow = match self.exec_program_steps(steps, &mut scope, &inner, true) {
             Ok(flow) => flow,
             Err(error) => return Err(*error),
         };
@@ -1880,15 +2137,40 @@ impl Environment {
         }
     }
 
+    // Program executors mutate `scope` between expression evaluations; every
+    // expression sees it through `ctx.with_program(scope)`. `wanted` is false
+    // when a later step always supersedes the value of the steps being run,
+    // which saves materialising results nobody can observe.
+
     #[inline(never)]
-    fn exec_program_steps(
+    fn exec_program_steps<'p>(
         &self,
-        steps: &[ProgramStep],
+        steps: &'p [ProgramStep],
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
+        wanted: bool,
     ) -> ProgramResult<StepFlow> {
+        let superseded_before = if wanted {
+            steps.iter().rposition(always_yields).unwrap_or(0)
+        } else {
+            steps.len()
+        };
         let mut last: Option<Box<Value>> = None;
-        for step in steps {
-            match self.exec_program_step(step, ctx)? {
+        for (index, step) in steps.iter().enumerate() {
+            consume_program_budget(ctx)?;
+            let wanted = index >= superseded_before;
+            if let ProgramStep::LocalAssign { target, expr } = step
+                && let Expr::Ident(name) = target
+                && let Some(x) = self.quick_real(expr, &ctx.with_program(scope))
+            {
+                let value = Value::Number(Number::Real(x));
+                if wanted {
+                    last = Some(Box::new(value.clone()));
+                }
+                scope.set(name, value);
+                continue;
+            }
+            match self.exec_program_step(step, scope, ctx, wanted)? {
                 StepFlow::Normal(value) => {
                     if value.is_some() {
                         last = value;
@@ -1901,97 +2183,107 @@ impl Environment {
     }
 
     #[inline(never)]
-    fn exec_program_step(
+    fn exec_program_step<'p>(
         &self,
-        step: &ProgramStep,
+        step: &'p ProgramStep,
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
+        wanted: bool,
     ) -> ProgramResult<StepFlow> {
-        consume_program_budget(ctx)?;
         match step {
             ProgramStep::LocalAssign { target, expr } => {
-                self.exec_program_local_assign(target, expr, ctx)
+                self.exec_program_local_assign(target, expr, scope, ctx, wanted)
             }
             ProgramStep::If {
                 condition,
                 then_body,
                 branches,
                 else_body,
-            } => self.exec_program_if(condition, then_body, branches, else_body.as_deref(), ctx),
+            } => {
+                let parts = (condition, then_body.as_slice());
+                self.exec_program_if(parts, branches, else_body.as_deref(), scope, ctx, wanted)
+            }
             ProgramStep::For {
                 var,
                 iterable,
                 body,
-            } => self.exec_program_for(var, iterable, body, ctx),
-            ProgramStep::While { condition, body } => self.exec_program_while(condition, body, ctx),
-            ProgramStep::Try { body, on_error } => self.exec_program_try(body, on_error, ctx),
+            } => self.exec_program_for(var, iterable, body, scope, ctx, wanted),
+            ProgramStep::While { condition, body } => {
+                self.exec_program_while(condition, body, scope, ctx, wanted)
+            }
+            ProgramStep::Try { body, on_error } => {
+                self.exec_program_try(body, on_error, scope, ctx, wanted)
+            }
             ProgramStep::Break => Ok(StepFlow::Break),
             ProgramStep::Continue => Ok(StepFlow::Continue),
-            ProgramStep::Return(expr) => self.exec_program_return(expr, ctx),
-            ProgramStep::Expr(expr) => self.exec_program_expr_step(expr, ctx),
+            ProgramStep::Return(expr) => self
+                .eval_program_expr(expr, scope, ctx)
+                .map(|value| StepFlow::Return(Box::new(value))),
+            ProgramStep::Expr(expr) => self
+                .eval_program_expr(expr, scope, ctx)
+                .map(|value| StepFlow::Normal(wanted.then(|| Box::new(value)))),
         }
     }
 
+    /// Evaluate an expression inside `scope`, raising inert error values.
     #[inline(never)]
-    fn exec_program_local_assign(
-        &self,
-        target: &Expr,
-        expr: &Expr,
-        ctx: &EvalContext<'_>,
-    ) -> ProgramResult<StepFlow> {
-        let value = match self.eval_in(expr, ctx) {
-            Ok(Value::Error(error)) => return Err(error),
-            Ok(value) => value,
-            Err(error) => return Err(Box::new(error)),
-        };
-        let assigned = self.assign_local_target(target, value, ctx)?;
-        Ok(StepFlow::Normal(Some(Box::new(assigned))))
-    }
-
-    #[inline(never)]
-    fn exec_program_return(&self, expr: &Expr, ctx: &EvalContext<'_>) -> ProgramResult<StepFlow> {
-        match self.eval_in(expr, ctx) {
-            Ok(Value::Error(error)) => Err(error),
-            Ok(value) => Ok(StepFlow::Return(Box::new(value))),
-            Err(error) => Err(Box::new(error)),
-        }
-    }
-
-    #[inline(never)]
-    fn exec_program_expr_step(
+    fn eval_program_expr(
         &self,
         expr: &Expr,
+        scope: &ProgramScope<'_>,
         ctx: &EvalContext<'_>,
-    ) -> ProgramResult<StepFlow> {
-        match self.eval_in(expr, ctx) {
-            Ok(Value::Error(error)) => Err(error),
-            Ok(value) => Ok(StepFlow::Normal(Some(Box::new(value)))),
-            Err(error) => Err(Box::new(error)),
-        }
+    ) -> ProgramResult<Value> {
+        program_value(self.eval_in(expr, &ctx.with_program(scope))?)
     }
 
     #[inline(never)]
-    fn exec_program_if(
+    fn exec_program_local_assign<'p>(
         &self,
-        condition: &Expr,
-        then_body: &[ProgramStep],
-        branches: &[ConditionalBranch],
-        else_body: Option<&[ProgramStep]>,
+        target: &'p Expr,
+        expr: &Expr,
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
+        wanted: bool,
+    ) -> ProgramResult<StepFlow> {
+        let value = self.eval_program_expr(expr, scope, ctx)?;
+        let result = wanted.then(|| Box::new(value.clone()));
+        self.assign_local_target(target, value, scope, ctx)?;
+        Ok(StepFlow::Normal(result))
+    }
+
+    #[inline(never)]
+    fn exec_program_if<'p>(
+        &self,
+        (condition, then_body): (&Expr, &'p [ProgramStep]),
+        branches: &'p [ConditionalBranch],
+        else_body: Option<&'p [ProgramStep]>,
+        scope: &mut ProgramScope<'p>,
+        ctx: &EvalContext<'_>,
+        wanted: bool,
     ) -> ProgramResult<StepFlow> {
         let mut matched = false;
         let mut last: Option<Box<Value>> = None;
-        if program_bool(self.eval_in(condition, ctx)?)? {
+        if self.eval_program_condition(condition, scope, ctx)? {
             matched = true;
-            let flow = self.exec_program_steps(then_body, ctx)?;
+            let flow = self.exec_program_steps(then_body, scope, ctx, wanted)?;
             if let Some(signal) = record_program_flow(&mut last, flow) {
                 return Ok(signal);
             }
         }
-        if let Some(signal) = self.exec_program_branches(branches, &mut matched, &mut last, ctx)? {
-            return Ok(signal);
+        for branch in branches {
+            if matched && branch.kind == ConditionalBranchKind::ElseIf {
+                continue;
+            }
+            if self.eval_program_condition(&branch.condition, scope, ctx)? {
+                matched = true;
+                let flow = self.exec_program_steps(&branch.body, scope, ctx, wanted)?;
+                if let Some(signal) = record_program_flow(&mut last, flow) {
+                    return Ok(signal);
+                }
+            }
         }
         if !matched && let Some(body) = else_body {
-            let flow = self.exec_program_steps(body, ctx)?;
+            let flow = self.exec_program_steps(body, scope, ctx, wanted)?;
             if let Some(signal) = record_program_flow(&mut last, flow) {
                 return Ok(signal);
             }
@@ -2000,66 +2292,60 @@ impl Environment {
     }
 
     #[inline(never)]
-    fn exec_program_branches(
+    fn eval_program_condition(
         &self,
-        branches: &[ConditionalBranch],
-        matched: &mut bool,
-        last: &mut Option<Box<Value>>,
+        condition: &Expr,
+        scope: &ProgramScope<'_>,
         ctx: &EvalContext<'_>,
-    ) -> ProgramResult<Option<StepFlow>> {
-        for branch in branches {
-            let should_evaluate = match branch.kind {
-                ConditionalBranchKind::ElseIf => !*matched,
-                ConditionalBranchKind::AlsoIf => true,
-            };
-            if !should_evaluate {
-                continue;
-            }
-            if program_bool(self.eval_in(&branch.condition, ctx)?)? {
-                *matched = true;
-                let flow = self.exec_program_steps(&branch.body, ctx)?;
-                if let Some(signal) = record_program_flow(last, flow) {
-                    return Ok(Some(signal));
-                }
-            }
+    ) -> ProgramResult<bool> {
+        let inner = ctx.with_program(scope);
+        if let Some(flag) = self.quick_bool(condition, &inner) {
+            return Ok(flag);
         }
-        Ok(None)
+        program_bool(self.eval_operand(condition, &inner)?.into_value())
     }
 
     #[inline(never)]
-    fn exec_program_for(
+    fn exec_program_for<'p>(
         &self,
-        var: &str,
+        var: &'p str,
         iterable: &Expr,
-        body: &[ProgramStep],
+        body: &'p [ProgramStep],
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
+        wanted: bool,
     ) -> ProgramResult<StepFlow> {
-        let source = program_value(self.eval_in(iterable, ctx)?)?;
-        let previous = program_get_current_local(var, ctx);
-        let outcome = self.run_for_source(var, &source, body, ctx);
-        program_restore_local(var, previous, ctx);
+        let source = self.eval_program_expr(iterable, scope, ctx)?;
+        let previous = scope
+            .position(var)
+            .map(|slot| scope.vars[slot].value.clone());
+        let outcome = self.run_for_source(var, source, body, scope, ctx, wanted);
+        scope.restore(var, previous);
         outcome
     }
 
     #[inline(never)]
-    fn run_for_source(
+    fn run_for_source<'p>(
         &self,
-        var: &str,
-        source: &Value,
-        body: &[ProgramStep],
+        var: &'p str,
+        source: Value,
+        body: &'p [ProgramStep],
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
+        wanted: bool,
     ) -> ProgramResult<StepFlow> {
         match source {
-            Value::Range(range) => {
-                let len = range.len();
-                self.run_for_items(var, (0..len).map(|index| range.element(index)), body, ctx)
-            }
+            Value::Range(range) => match range.real_elements() {
+                Some(items) => self.run_for_items(var, items, body, scope, ctx, wanted),
+                None => self.run_for_items(var, range.elements(), body, scope, ctx, wanted),
+            },
             Value::Vector(items) => {
-                self.run_for_items(var, items.iter().cloned().map(Ok), body, ctx)
+                self.run_for_items(var, items.into_iter().map(Ok), body, scope, ctx, wanted)
             }
             Value::Matrix(matrix) => {
-                validate_matrix(matrix)?;
-                self.run_for_items(var, matrix.data.iter().cloned().map(Ok), body, ctx)
+                validate_matrix(&matrix)?;
+                let items = matrix.data.into_iter().map(Ok);
+                self.run_for_items(var, items, body, scope, ctx, wanted)
             }
             other => Err(Box::new(ValueError::TypeMismatch {
                 expected: "a range, vector or matrix",
@@ -2069,18 +2355,30 @@ impl Environment {
     }
 
     #[inline(never)]
-    fn run_for_items(
+    fn run_for_items<'p>(
         &self,
-        var: &str,
-        items: impl Iterator<Item = Result<Value, ValueError>>,
-        body: &[ProgramStep],
+        var: &'p str,
+        items: impl Iterator<Item = impl LoopItem>,
+        body: &'p [ProgramStep],
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
+        wanted: bool,
     ) -> ProgramResult<StepFlow> {
         let mut last: Option<Box<Value>> = None;
+        let mut fast = FastLoop::new(wanted);
         for item in items {
+            if let Some(x) = item.real()
+                && let Some(flow) = fast.iterate(self, Some((var, x)), None, body, scope, ctx)
+            {
+                if flow == Flow::Break {
+                    break;
+                }
+                continue;
+            }
+            fast.pause(scope);
             consume_program_budget(ctx)?;
-            program_set_local(var, item?, ctx)?;
-            match self.exec_program_steps(body, ctx)? {
+            scope.set(var, item.into_value()?);
+            match self.exec_program_steps(body, scope, ctx, wanted)? {
                 StepFlow::Continue => {}
                 StepFlow::Break => break,
                 StepFlow::Return(value) => return Ok(StepFlow::Return(value)),
@@ -2091,23 +2389,34 @@ impl Environment {
                 }
             }
         }
+        fast.pause(scope);
         Ok(StepFlow::Normal(last))
     }
 
     #[inline(never)]
-    fn exec_program_while(
+    fn exec_program_while<'p>(
         &self,
         condition: &Expr,
-        body: &[ProgramStep],
+        body: &'p [ProgramStep],
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
+        wanted: bool,
     ) -> ProgramResult<StepFlow> {
         let mut last: Option<Box<Value>> = None;
+        let mut fast = FastLoop::new(wanted);
         loop {
+            if let Some(flow) = fast.iterate(self, None, Some(condition), body, scope, ctx) {
+                if flow == Flow::Break {
+                    break;
+                }
+                continue;
+            }
+            fast.pause(scope);
             consume_program_budget(ctx)?;
-            if !program_bool(self.eval_in(condition, ctx)?)? {
+            if !self.eval_program_condition(condition, scope, ctx)? {
                 break;
             }
-            match self.exec_program_steps(body, ctx)? {
+            match self.exec_program_steps(body, scope, ctx, wanted)? {
                 StepFlow::Continue => {}
                 StepFlow::Break => break,
                 StepFlow::Return(value) => return Ok(StepFlow::Return(value)),
@@ -2118,50 +2427,46 @@ impl Environment {
                 }
             }
         }
+        fast.pause(scope);
         Ok(StepFlow::Normal(last))
     }
 
     #[inline(never)]
-    fn exec_program_try(
+    fn exec_program_try<'p>(
         &self,
-        body: &[ProgramStep],
-        on_error: &[ProgramStep],
+        body: &'p [ProgramStep],
+        on_error: &'p [ProgramStep],
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
+        wanted: bool,
     ) -> ProgramResult<StepFlow> {
-        match self.exec_program_steps(body, ctx) {
+        match self.exec_program_steps(body, scope, ctx, wanted) {
             Ok(flow) => Ok(flow),
-            Err(error) if !is_fatal_program_error(&error) => self.exec_program_steps(on_error, ctx),
+            Err(error) if !is_fatal_program_error(&error) => {
+                self.exec_program_steps(on_error, scope, ctx, wanted)
+            }
             Err(error) => Err(error),
         }
     }
 
     #[inline(never)]
-    fn assign_local_target(
+    fn assign_local_target<'p>(
         &self,
-        target: &Expr,
+        target: &'p Expr,
         value: Value,
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
-    ) -> ProgramResult<Value> {
+    ) -> ProgramResult<()> {
         match target {
             Expr::Ident(name) => {
-                program_set_local(name, value.clone(), ctx)?;
-                Ok(value)
+                scope.set(name, value);
+                Ok(())
             }
             Expr::Index {
                 target: base,
                 indices,
-            } => {
-                let Expr::Ident(name) = base.as_ref() else {
-                    return Err(Box::new(ValueError::InvalidArgument(
-                        "local assignment target must be a variable or indexed variable".into(),
-                    )));
-                };
-                let index_values = self.eval_program_indices(indices, ctx)?;
-                let existing = self.lookup_value_optional(name, ctx);
-                let updated =
-                    assign_indexed_value(existing, &index_values, value.clone(), self.origin)?;
-                program_set_local(name, updated, ctx)?;
-                Ok(value)
+            } if let Expr::Ident(name) = base.as_ref() => {
+                self.assign_local_element(name, indices, value, scope, ctx)
             }
             _ => Err(Box::new(ValueError::InvalidArgument(
                 "local assignment target must be a variable or indexed variable".into(),
@@ -2169,44 +2474,62 @@ impl Environment {
         }
     }
 
+    /// `name[indices] ← value`: update a local array in place, or copy an
+    /// outer binding into the innermost scope before modifying it.
     #[inline(never)]
-    fn eval_program_indices(
+    fn assign_local_element<'p>(
         &self,
+        name: &'p str,
         indices: &[Expr],
+        value: Value,
+        scope: &mut ProgramScope<'p>,
         ctx: &EvalContext<'_>,
-    ) -> ProgramResult<Vec<Value>> {
+    ) -> ProgramResult<()> {
+        if let [index] = indices {
+            let index = self.eval_program_expr(index, scope, ctx)?;
+            return self.store_local_element(name, &[index], value, scope, ctx);
+        }
         let mut values = Vec::with_capacity(indices.len());
         for index in indices {
-            values.push(program_value(self.eval_in(index, ctx)?)?);
+            values.push(self.eval_program_expr(index, scope, ctx)?);
         }
-        Ok(values)
+        self.store_local_element(name, &values, value, scope, ctx)
     }
 
-    fn lookup_value_optional(&self, name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
-        if let Some(value) = program_lookup(name, ctx) {
-            return Some(value);
+    #[inline(never)]
+    fn store_local_element<'p>(
+        &self,
+        name: &'p str,
+        indices: &[Value],
+        value: Value,
+        scope: &mut ProgramScope<'p>,
+        ctx: &EvalContext<'_>,
+    ) -> ProgramResult<()> {
+        if let Some(slot) = scope.position(name) {
+            let ProgramLocal {
+                value: target,
+                scalar_elements,
+                ..
+            } = &mut scope.vars[slot];
+            assign_indexed_value(target, scalar_elements, indices, value, self.origin)?;
+            return Ok(());
         }
-        if let Some(value) = lookup_local(name, ctx) {
-            return Some(value);
-        }
-        if let Some(value) = lookup_scoped(name, ctx) {
-            return Some(value);
-        }
-        if name == "ORIGIN" {
-            return Number::real(self.origin as f64).map(Value::Number).ok();
-        }
-        if name == "TOL" {
-            return Number::real(self.tol).map(Value::Number).ok();
-        }
-        if name == "CTOL" {
-            return Number::real(self.ctol).map(Value::Number).ok();
-        }
-        if ctx.frame.is_none()
-            && let Some(value) = self.vars.get(name)
-        {
-            return Some(value.clone());
-        }
-        None
+        let outer = self
+            .lookup_variable(name, &ctx.with_program(scope))
+            .map(Operand::into_value);
+        let updated = match outer {
+            None => create_indexed_value(indices, value, self.origin)?,
+            Some(mut existing) => {
+                assign_indexed_value(&mut existing, &mut false, indices, value, self.origin)?;
+                existing
+            }
+        };
+        scope.vars.push(ProgramLocal {
+            name,
+            value: updated,
+            scalar_elements: true,
+        });
+        Ok(())
     }
 
     #[inline(never)]
@@ -2245,9 +2568,8 @@ impl Environment {
         let scalar_ctx = ctx.scalar();
         let first = self.eval_in(&args[0], &scalar_ctx);
         if let Ok(Value::Function(function)) = &first {
-            let eval_root = |sample: Value| {
-                self.call_function("root", Arc::clone(function), vec![sample], &scalar_ctx)
-            };
+            let sampler = Sampler::function(self, "root", function, &scalar_ctx);
+            let eval_root = |sample: Value| sampler.sample(sample);
             if args.len() == 2 {
                 let rest = match self.eval_sequence(&args[1..], &scalar_ctx)? {
                     EvaluatedSequence::Values(values) => values,
@@ -2293,15 +2615,8 @@ impl Environment {
                 name: function_name.clone(),
                 args: vec![Expr::Ident(var_name.clone())],
             };
-            let evaluate = |sample: Value| {
-                let binding = LocalBinding {
-                    name: var_name.as_str(),
-                    value: sample,
-                    parent: scalar_ctx.local,
-                };
-                let inner = scalar_ctx.with_local(&binding);
-                self.eval_in(&body, &inner)
-            };
+            let sampler = Sampler::body(self, &var_name, &body, &scalar_ctx);
+            let evaluate = |sample: Value| sampler.sample(sample);
             if args.len() == 2 {
                 let guess = match &args[1] {
                     Expr::Ident(var) => self.lookup_ident(var, &scalar_ctx)?,
@@ -2361,15 +2676,8 @@ impl Environment {
             (None, None)
         };
         let body = &args[0];
-        let evaluate = |sample: Value| {
-            let binding = LocalBinding {
-                name: var.as_str(),
-                value: sample,
-                parent: scalar_ctx.local,
-            };
-            let inner = scalar_ctx.with_local(&binding);
-            self.eval_in(body, &inner)
-        };
+        let sampler = Sampler::body(self, var, body, &scalar_ctx);
+        let evaluate = |sample: Value| sampler.sample(sample);
         if let (Some(low), Some(high)) = (&bounds.0, &bounds.1) {
             if let Ok(guess) = self.lookup_ident(var, &scalar_ctx)
                 && matches!(guess, Value::Number(_) | Value::Quantity(_))
@@ -2412,40 +2720,43 @@ impl Environment {
                 }
                 let n = parse_positive_count(&args[3], "rkfixed")?;
                 let function = require_function_arg(&args[4], "rkfixed")?;
-                solvers::rkfixed_value(&args[0], &args[1], &args[2], n, |x, y| {
-                    self.call_ode_function("rkfixed", &function, x, y, &scalar_ctx)
-                })
-            }
-            "rkadapt" => {
-                let (n, function, tol) = parse_ode_5_or_6_args("rkadapt", args, self.tol, 3)?;
-                solvers::rkadapt_value(
+                solvers::rkfixed_with(
                     &args[0],
                     &args[1],
                     &args[2],
                     n,
-                    |x, y| self.call_ode_function("rkadapt", &function, x, y, &scalar_ctx),
+                    UserDerivative::new(self, &scalar_ctx, "rkfixed", &function),
+                )
+            }
+            "rkadapt" => {
+                let (n, function, tol) = parse_ode_5_or_6_args("rkadapt", args, self.tol, 3)?;
+                solvers::rkadapt_with(
+                    &args[0],
+                    &args[1],
+                    &args[2],
+                    n,
+                    UserDerivative::new(self, &scalar_ctx, "rkadapt", &function),
                     tol,
                 )
             }
             "adams" => {
-                let (n, function, tol) = parse_ode_5_or_6_args("adams", args, self.tol, 3)?;
-                solvers::adams_value(
+                let (n, function, _tol) = parse_ode_5_or_6_args("adams", args, self.tol, 3)?;
+                solvers::adams_with(
                     &args[0],
                     &args[1],
                     &args[2],
                     n,
-                    |x, y| self.call_ode_function("adams", &function, x, y, &scalar_ctx),
-                    tol,
+                    UserDerivative::new(self, &scalar_ctx, "adams", &function),
                 )
             }
             "radau" => {
                 let (n, function, tol) = parse_ode_5_or_6_args("radau", args, self.tol, 3)?;
-                solvers::radau_value(
+                solvers::radau_with(
                     &args[0],
                     &args[1],
                     &args[2],
                     n,
-                    |x, y| self.call_ode_function("radau", &function, x, y, &scalar_ctx),
+                    UserDerivative::new(self, &scalar_ctx, "radau", &function),
                     tol,
                 )
             }
@@ -2473,12 +2784,12 @@ impl Environment {
                         tol,
                     )
                 } else {
-                    solvers::radau_value(
+                    solvers::radau_with(
                         &args[0],
                         &args[1],
                         &args[2],
                         n,
-                        |x, y| self.call_ode_function("stiffb", &function, x, y, &scalar_ctx),
+                        UserDerivative::new(self, &scalar_ctx, "stiffb", &function),
                         tol,
                     )
                 }
@@ -2528,12 +2839,12 @@ impl Environment {
                     }
                     _ => return Err(wrong_arity("odesolve", "4, 5 or 6", args.len())),
                 };
-                solvers::odesolve_function(
+                solvers::odesolve_with(
                     &args[0],
                     &args[1],
                     &args[2],
                     n,
-                    |x, y| self.call_ode_function("odesolve", &function, x, y, &scalar_ctx),
+                    UserDerivative::new(self, &scalar_ctx, "odesolve", &function),
                     method,
                     self.tol,
                 )
@@ -2641,31 +2952,18 @@ impl Environment {
                         Value::Number(Number::Real(u)),
                         Value::Number(Number::Real(v)),
                     ];
-                    let fx = self.call_function(
-                        "CreateMesh",
-                        Arc::clone(&functions[0]),
-                        uv.clone(),
-                        &scalar_ctx,
-                    )?;
-                    let fy = self.call_function(
-                        "CreateMesh",
-                        Arc::clone(&functions[1]),
-                        uv.clone(),
-                        &scalar_ctx,
-                    )?;
-                    let fz = self.call_function(
-                        "CreateMesh",
-                        Arc::clone(&functions[2]),
-                        uv,
-                        &scalar_ctx,
-                    )?;
+                    let fx =
+                        self.call_function("CreateMesh", &functions[0], uv.clone(), &scalar_ctx)?;
+                    let fy =
+                        self.call_function("CreateMesh", &functions[1], uv.clone(), &scalar_ctx)?;
+                    let fz = self.call_function("CreateMesh", &functions[2], uv, &scalar_ctx)?;
                     xs.push(mesh_real_value(&fx, "CreateMesh x")?);
                     ys.push(mesh_real_value(&fy, "CreateMesh y")?);
                     zs.push(mesh_real_value(&fz, "CreateMesh z")?);
                 } else {
                     let result = self.call_function(
                         "CreateMesh",
-                        Arc::clone(&functions[0]),
+                        &functions[0],
                         vec![
                             Value::Number(Number::Real(u)),
                             Value::Number(Number::Real(v)),
@@ -2777,32 +3075,24 @@ impl Environment {
             if func_count == 3 {
                 let x = self.call_function(
                     "CreateSpace",
-                    Arc::clone(&functions[0]),
+                    &functions[0],
                     vec![t_value.clone()],
                     &scalar_ctx,
                 )?;
                 let y = self.call_function(
                     "CreateSpace",
-                    Arc::clone(&functions[1]),
+                    &functions[1],
                     vec![t_value.clone()],
                     &scalar_ctx,
                 )?;
-                let z = self.call_function(
-                    "CreateSpace",
-                    Arc::clone(&functions[2]),
-                    vec![t_value],
-                    &scalar_ctx,
-                )?;
+                let z =
+                    self.call_function("CreateSpace", &functions[2], vec![t_value], &scalar_ctx)?;
                 xs.push(mesh_real_value(&x, "CreateSpace x")?);
                 ys.push(mesh_real_value(&y, "CreateSpace y")?);
                 zs.push(mesh_real_value(&z, "CreateSpace z")?);
             } else {
-                let result = self.call_function(
-                    "CreateSpace",
-                    Arc::clone(&functions[0]),
-                    vec![t_value],
-                    &scalar_ctx,
-                )?;
+                let result =
+                    self.call_function("CreateSpace", &functions[0], vec![t_value], &scalar_ctx)?;
                 if let Some([item_x, item_y, item_z]) = three_component_values(&result) {
                     xs.push(mesh_real_value(item_x, "CreateSpace x")?);
                     ys.push(mesh_real_value(item_y, "CreateSpace y")?);
@@ -2839,7 +3129,7 @@ impl Environment {
         } else {
             Value::vector(ys.to_vec())?
         };
-        self.call_function(name, Arc::clone(function), vec![x, y_value], ctx)
+        self.call_function(name, function, vec![x, y_value], ctx)
     }
 }
 
@@ -2916,16 +3206,120 @@ enum ValueArrayShape {
     Matrix(usize, usize),
 }
 
-enum PreparedBoundCall {
-    NotBound,
+enum PreparedBoundCall<'v> {
     Sentinel(Box<Value>),
-    Function(Arc<FunctionValue>, Vec<Value>),
+    Function(&'v Arc<FunctionValue>, Vec<Value>),
+}
+
+/// One item of a `for` loop.
+trait LoopItem {
+    /// The item when it is a real number.
+    fn real(&self) -> Option<f64>;
+    fn into_value(self) -> Result<Value, ValueError>;
+}
+
+impl LoopItem for f64 {
+    #[inline]
+    fn real(&self) -> Option<f64> {
+        Some(*self)
+    }
+
+    fn into_value(self) -> Result<Value, ValueError> {
+        Ok(Value::Number(Number::Real(self)))
+    }
+}
+
+impl LoopItem for Result<Value, ValueError> {
+    #[inline]
+    fn real(&self) -> Option<f64> {
+        match self {
+            Ok(Value::Number(Number::Real(x))) => Some(*x),
+            _ => None,
+        }
+    }
+
+    fn into_value(self) -> Result<Value, ValueError> {
+        self
+    }
+}
+
+/// Decides when a loop runs compiled.
+///
+/// The first iterations are interpreted, which gives every local its value and
+/// keeps very short loops free of compilation. An iteration the compiled body
+/// cannot finish is interpreted as well; after a few of those the loop stays
+/// interpreted.
+struct FastLoop<'k> {
+    compiled: Option<CompiledLoop<'k>>,
+    /// Iterations to interpret before the next attempt to compile.
+    warm_up: usize,
+    attempts_left: usize,
+}
+
+impl<'k> FastLoop<'k> {
+    /// A loop whose value is `wanted` has to materialise it and is always
+    /// interpreted.
+    fn new(wanted: bool) -> Self {
+        Self {
+            compiled: None,
+            warm_up: 2,
+            attempts_left: if wanted { 0 } else { 4 },
+        }
+    }
+
+    /// Run one iteration, or return `None` when it has to be interpreted; the
+    /// caller must then call [`Self::pause`] first.
+    #[inline]
+    fn iterate(
+        &mut self,
+        env: &'k Environment,
+        item: Option<(&str, f64)>,
+        condition: Option<&Expr>,
+        body: &[ProgramStep],
+        scope: &mut ProgramScope<'_>,
+        ctx: &EvalContext<'k>,
+    ) -> Option<Flow> {
+        if self.compiled.is_none() {
+            if self.attempts_left == 0 {
+                return None;
+            }
+            if self.warm_up > 0 {
+                self.warm_up -= 1;
+                return None;
+            }
+            self.attempts_left -= 1;
+            let variable = item.map(|(name, _)| name);
+            self.compiled = CompiledLoop::new(env, variable, condition, body, scope, ctx);
+            if self.compiled.is_none() {
+                self.attempts_left = 0;
+            }
+        }
+        let value = item.map(|(_, value)| value);
+        self.compiled.as_mut()?.iterate(value, scope, ctx.budget)
+    }
+
+    /// Hand the current values back to the interpreter.
+    #[inline]
+    fn pause(&mut self, scope: &mut ProgramScope<'_>) {
+        if let Some(compiled) = self.compiled.take() {
+            compiled.store(scope);
+            self.warm_up = 1;
+        }
+    }
 }
 
 enum IfDecision {
     Select(bool),
     Return(Box<Value>),
     Vectorized(ValueArrayShape, Box<Value>),
+}
+
+/// True for steps that either produce a value or leave the step list.
+fn always_yields(step: &ProgramStep) -> bool {
+    matches!(
+        step,
+        ProgramStep::LocalAssign { .. } | ProgramStep::Expr(_) | ProgramStep::Return(_)
+    )
 }
 
 /// Internal program-evaluation result with a boxed error so recursive
@@ -2990,6 +3384,19 @@ fn is_vectorize_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("vectorize")
         || name.eq_ignore_ascii_case("vectorise")
         || name.eq_ignore_ascii_case("op_vectorize")
+}
+
+/// Arithmetic on finite reals.
+#[inline]
+fn real_binary_op(op: BinOp, a: f64, b: f64) -> Result<Number, ValueError> {
+    match op {
+        BinOp::Add => Number::real(a + b),
+        BinOp::Sub => Number::real(a - b),
+        BinOp::Mul => Number::real(a * b),
+        BinOp::Div if b == 0.0 => Err(ValueError::DivisionByZero),
+        BinOp::Div => Number::real(a / b),
+        BinOp::Pow => Number::Real(a).checked_pow(Number::Real(b)),
+    }
 }
 
 #[inline(never)]
@@ -3262,7 +3669,7 @@ fn checked_origin_index(
 ) -> Result<usize, ValueError> {
     match value {
         Value::Number(Number::Real(x)) => {
-            if x.fract() != 0.0 {
+            if !is_integer(*x) {
                 return Err(ValueError::TypeMismatch {
                     expected: "an integer index",
                     found: ValueKind::Number,
@@ -3686,20 +4093,23 @@ fn arity_label(count: usize) -> &'static str {
         .unwrap_or("a different number of")
 }
 
-enum BoundCallable {
+enum BoundCallable<'v> {
     Sentinel(Box<Value>),
-    Function(Arc<FunctionValue>),
+    Function(&'v Arc<FunctionValue>),
 }
 
-fn bound_callable(bound: Value) -> Result<BoundCallable, ValueError> {
-    if let Some(sentinel) = sentinel_single(&bound) {
-        return Ok(BoundCallable::Sentinel(Box::new(sentinel)));
-    }
-    match bound {
-        Value::Function(function) => Ok(BoundCallable::Function(function)),
-        other => Err(ValueError::TypeMismatch {
+fn bound_callable(bound: Binding<'_>) -> Result<BoundCallable<'_>, ValueError> {
+    let value = match bound {
+        Binding::Function(function) | Binding::Value(Value::Function(function)) => {
+            return Ok(BoundCallable::Function(function));
+        }
+        Binding::Value(value) => value,
+    };
+    match sentinel_single(value) {
+        Some(sentinel) => Ok(BoundCallable::Sentinel(Box::new(sentinel))),
+        None => Err(ValueError::TypeMismatch {
             expected: "a function",
-            found: other.kind(),
+            found: value.kind(),
         }),
     }
 }
@@ -3734,88 +4144,116 @@ fn check_call(
     Ok(())
 }
 
-#[inline(never)]
-fn build_call_frame(function: &Arc<FunctionValue>, args: Vec<Value>) -> CallFrame {
-    let mut params = HashMap::with_capacity(function.params.len());
-    for (param, value) in function.params.iter().zip(args) {
-        params.insert(param.clone(), value);
-    }
-    CallFrame {
-        function: Arc::clone(function),
-        params,
-    }
-}
-
 /// Look up a bound name in local calculus bindings, the active call frame
 /// (parameters, captured snapshot, implicit self-binding), or at top level
 /// the global map.
-fn lookup_callable(
+fn lookup_callable<'v>(
     name: &str,
-    ctx: &EvalContext<'_>,
-    globals: &HashMap<String, Value>,
-) -> Option<Value> {
-    if let Some(value) = program_lookup(name, ctx) {
-        return Some(value);
-    }
-    if let Some(value) = lookup_local(name, ctx) {
-        return Some(value);
-    }
-    if ctx.frame.is_some() {
-        lookup_scoped(name, ctx)
-    } else {
-        globals.get(name).cloned()
-    }
-}
-
-fn lookup_local(name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
-    let mut current = ctx.local;
-    while let Some(binding) = current {
-        if binding.name == name {
-            return Some(binding.value.clone());
+    ctx: &EvalContext<'v>,
+    globals: &'v HashMap<String, Value, FastHash>,
+) -> Option<Binding<'v>> {
+    lookup_binding(name, ctx).or_else(|| {
+        if ctx.frame.is_some() {
+            return None;
         }
-        current = binding.parent;
-    }
-    None
+        globals.get(name).map(Binding::Value)
+    })
 }
 
-fn program_lookup(name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
+/// Resolve a name against program locals, calculus bindings and the active
+/// call frame, innermost first.
+fn lookup_binding<'v>(name: &str, ctx: &EvalContext<'v>) -> Option<Binding<'v>> {
     let mut scope = ctx.program;
     while let Some(current) = scope {
-        if let Some(value) = current.vars.borrow().get(name) {
-            return Some(value.clone());
+        if let Some(local) = current
+            .vars
+            .iter()
+            .find(|local| same_name(local.name, name))
+        {
+            return Some(Binding::Value(&local.value));
         }
         scope = current.parent;
     }
-    None
-}
-
-fn program_set_local(name: &str, value: Value, ctx: &EvalContext<'_>) -> Result<(), ValueError> {
-    let Some(scope) = ctx.program else {
-        return Err(ValueError::InvalidArgument(
-            "local assignment outside a program block".into(),
-        ));
-    };
-    scope.vars.borrow_mut().insert(name.to_string(), value);
-    Ok(())
-}
-
-fn program_get_current_local(name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
-    ctx.program
-        .and_then(|scope| scope.vars.borrow().get(name).cloned())
-}
-
-fn program_restore_local(name: &str, previous: Option<Value>, ctx: &EvalContext<'_>) {
-    if let Some(scope) = ctx.program {
-        let mut vars = scope.vars.borrow_mut();
-        match previous {
-            Some(value) => {
-                vars.insert(name.to_string(), value);
-            }
-            None => {
-                vars.remove(name);
-            }
+    let mut binding = ctx.local;
+    while let Some(current) = binding {
+        if same_name(current.name, name) {
+            return Some(Binding::Value(&current.value));
         }
+        binding = current.parent;
     }
+    let frame = ctx.frame?;
+    let function = frame.function;
+    if let Some(index) = function
+        .params
+        .iter()
+        .rposition(|param| same_name(param, name))
+    {
+        return frame.args.get(index).map(Binding::Value);
+    }
+    if let Some(value) = captured_value(&function.captured, name) {
+        return Some(Binding::Value(value));
+    }
+    (function.name.as_deref() == Some(name)).then_some(Binding::Function(function))
+}
+
+/// Look up a captured definition. Scanning a few names beats hashing one.
+fn captured_value<'v>(captured: &'v HashMap<String, Value>, name: &str) -> Option<&'v Value> {
+    if captured.len() > 6 {
+        return captured.get(name);
+    }
+    captured
+        .iter()
+        .find_map(|(key, value)| same_name(key, name).then_some(value))
+}
+
+/// Identifier equality tuned for short names, which a byte loop settles
+/// faster than a library comparison call.
+#[inline]
+fn same_name(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| x == y)
+}
+
+/// Lowercase spelling used for builtin dispatch.
+fn lowercase_name(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Special functions with a real kernel, under their usual spellings.
+fn fast_real_builtin(name: &str) -> Option<fn(f64) -> Result<f64, ValueError>> {
+    Some(match name {
+        "erf" => crate::stdlib::special::erf_real,
+        "Gamma" | "gamma" | "Γ" => crate::stdlib::special::gamma_real,
+        "J0" | "j0" => crate::stdlib::bessel::j0_real,
+        _ => return None,
+    })
+}
+
+/// Builtin mapping one dimensionless number to another.
+type UnaryBuiltin = fn(Number) -> Result<Number, ValueError>;
+
+/// Elementary functions whose behaviour on a real number is exactly the
+/// [`Number`] kernel; every other argument goes through `dispatch_builtin`.
+fn fast_unary_builtin(name: &str) -> Option<UnaryBuiltin> {
+    Some(match name.as_bytes() {
+        [b's', b'i', b'n'] => Number::sin,
+        [b'c', b'o', b's'] => Number::cos,
+        [b't', b'a', b'n'] => Number::tan,
+        [b'e', b'x', b'p'] => Number::exp,
+        [b'l', b'n'] => Number::ln,
+        [b's', b'q', b'r', b't'] => Number::sqrt,
+        [b'a', b'b', b's'] => Number::abs,
+        [b'a', b's', b'i', b'n'] => Number::asin,
+        [b'a', b'c', b'o', b's'] => Number::acos,
+        [b'a', b't', b'a', b'n'] => Number::atan,
+        [b's', b'i', b'n', b'h'] => Number::sinh,
+        [b'c', b'o', b's', b'h'] => Number::cosh,
+        [b't', b'a', b'n', b'h'] => Number::tanh,
+        _ => return None,
+    })
 }
 
 fn tol_from_value(value: &Value) -> Result<f64, ValueError> {
@@ -3847,20 +4285,6 @@ fn integer_bound(value: &Value, label: &str) -> Result<i64, ValueError> {
     Ok(raw as i64)
 }
 
-fn lookup_scoped(name: &str, ctx: &EvalContext<'_>) -> Option<Value> {
-    let frame = ctx.frame?;
-    if let Some(value) = frame.params.get(name) {
-        return Some(value.clone());
-    }
-    if let Some(value) = frame.function.captured.get(name) {
-        return Some(value.clone());
-    }
-    if frame.function.name.as_deref() == Some(name) {
-        return Some(Value::Function(Arc::clone(&frame.function)));
-    }
-    None
-}
-
 fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
     match name {
         "pi" | "π" => return Number::real(PI).map(Value::Number),
@@ -3875,17 +4299,21 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
         "ℂ" => return Ok(Value::String("the complex numbers".into())),
         _ => {}
     }
-    if let Some(info) = lookup_unit_info(name) {
-        if info.scale.is_affine() {
+    if let Some((scale, dim)) = lookup_unit_scale(name) {
+        if scale.is_affine() {
             return Err(ValueError::InvalidArgument(
                 "affine unit requires a temperature value".into(),
             ));
         }
-        let factor = info.scale.scale_factor();
-        if info.dim.is_dimensionless() {
+        let factor = scale.scale_factor();
+        if dim.is_dimensionless() {
             return Number::real(factor).map(Value::Number);
         }
-        return Value::quantity(Number::real(factor)?, info.dim, Some(name.to_string()));
+        return Ok(Value::linear_quantity(
+            Number::real(factor)?,
+            dim,
+            Some(name.to_string()),
+        ));
     }
     Err(ValueError::UndefinedVariable(name.to_string()))
 }
@@ -3896,8 +4324,8 @@ fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {
             Some(ValueKind::Number)
         }
         "ℤ" | "ℝ" | "ℚ" | "ℂ" => Some(ValueKind::String),
-        _ => lookup_unit_info(name).map(|info| {
-            if info.dim.is_dimensionless() {
+        _ => lookup_unit_scale(name).map(|(_, dim)| {
+            if dim.is_dimensionless() {
                 ValueKind::Number
             } else {
                 ValueKind::Quantity
@@ -4953,7 +5381,7 @@ fn array_limit_error() -> ValueError {
 fn assignment_index(value: &Value, axis: &'static str) -> Result<i64, ValueError> {
     match value {
         Value::Number(Number::Real(x)) => {
-            if x.fract() != 0.0 {
+            if !is_integer(*x) {
                 return Err(ValueError::TypeMismatch {
                     expected: "an integer index",
                     found: ValueKind::Number,
@@ -5002,15 +5430,19 @@ fn assignment_offset(
     usize::try_from(delta).map_err(|_| array_limit_error())
 }
 
+/// Assign one element of an existing array, growing it with zeros on demand.
+///
+/// `scalar_elements` states that every current element is a valid scalar and is
+/// set once that has been established. Nothing is modified on error.
 fn assign_indexed_value(
-    existing: Option<Value>,
+    target: &mut Value,
+    scalar_elements: &mut bool,
     indices: &[Value],
     value: Value,
     origin: i64,
-) -> Result<Value, ValueError> {
-    match existing {
-        None => create_indexed_value(indices, value, origin),
-        Some(Value::Vector(mut items)) => {
+) -> Result<(), ValueError> {
+    match target {
+        Value::Vector(items) => {
             if indices.len() != 1 {
                 return Err(ValueError::InvalidArgument(format!(
                     "vector indexing expects 1 index, got {}",
@@ -5020,51 +5452,87 @@ fn assign_indexed_value(
             let raw = assignment_index(&indices[0], "index")?;
             let offset = assignment_offset(raw, origin, "index", items.len())?;
             let required = offset.checked_add(1).ok_or_else(array_limit_error)?;
-            let new_len = items.len().max(required);
-            if new_len > MAX_MATRIX_LEN {
+            if items.len().max(required) > MAX_MATRIX_LEN {
                 return Err(array_limit_error());
             }
-            let fill = zero_fill_for(items.first(), &value);
-            items.resize(new_len, fill);
+            check_scalar_elements(items, offset, &value, *scalar_elements, "vector")?;
+            *scalar_elements = true;
+            if required > items.len() {
+                let fill = zero_fill_for(items.first(), &value);
+                items.resize(required, fill);
+            }
             items[offset] = value;
-            Value::vector(items)
+            Ok(())
         }
-        Some(Value::Matrix(matrix)) => {
+        Value::Matrix(matrix) => {
             if indices.len() != 2 {
                 return Err(ValueError::InvalidArgument(format!(
                     "matrix indexing expects 2 indices, got {}",
                     indices.len()
                 )));
             }
-            validate_matrix(&matrix)?;
+            validate_matrix(matrix)?;
             let raw_row = assignment_index(&indices[0], "row")?;
             let raw_col = assignment_index(&indices[1], "column")?;
-            let row_offset = assignment_offset(raw_row, origin, "row", matrix.rows)?;
-            let col_offset = assignment_offset(raw_col, origin, "column", matrix.cols)?;
-            let required_rows = row_offset.checked_add(1).ok_or_else(array_limit_error)?;
-            let required_cols = col_offset.checked_add(1).ok_or_else(array_limit_error)?;
-            let new_rows = matrix.rows.max(required_rows);
-            let new_cols = matrix.cols.max(required_cols);
-            let total = new_rows
-                .checked_mul(new_cols)
+            let row = assignment_offset(raw_row, origin, "row", matrix.rows)?;
+            let col = assignment_offset(raw_col, origin, "column", matrix.cols)?;
+            let required_rows = row.checked_add(1).ok_or_else(array_limit_error)?;
+            let required_cols = col.checked_add(1).ok_or_else(array_limit_error)?;
+            let rows = matrix.rows.max(required_rows);
+            let cols = matrix.cols.max(required_cols);
+            let total = rows
+                .checked_mul(cols)
                 .filter(|&count| count <= MAX_MATRIX_LEN)
                 .ok_or_else(array_limit_error)?;
-            let fill = zero_fill_for(matrix.data.first(), &value);
-            let mut data = vec![fill; total];
-            for row in 0..matrix.rows {
-                let source_start = row * matrix.cols;
-                let target_start = row * new_cols;
-                data[target_start..target_start + matrix.cols]
-                    .clone_from_slice(&matrix.data[source_start..source_start + matrix.cols]);
+            let replaced = if row < matrix.rows && col < matrix.cols {
+                row * matrix.cols + col
+            } else {
+                usize::MAX
+            };
+            check_scalar_elements(&matrix.data, replaced, &value, *scalar_elements, "matrix")?;
+            *scalar_elements = true;
+            if total != matrix.data.len() {
+                let fill = zero_fill_for(matrix.data.first(), &value);
+                let mut data = Vec::with_capacity(total);
+                let mut old = std::mem::take(&mut matrix.data).into_iter();
+                for _ in 0..matrix.rows {
+                    data.extend(old.by_ref().take(matrix.cols));
+                    data.resize(data.len() + cols - matrix.cols, fill.clone());
+                }
+                data.resize(total, fill);
+                *matrix = Matrix { rows, cols, data };
             }
-            data[row_offset * new_cols + col_offset] = value;
-            Value::matrix(new_rows, new_cols, data)
+            matrix.data[row * cols + col] = value;
+            Ok(())
         }
-        Some(other) => Err(ValueError::TypeMismatch {
+        other => Err(ValueError::TypeMismatch {
             expected: "a vector or matrix",
             found: other.kind(),
         }),
     }
+}
+
+/// Arrays hold scalars only: check the assigned element and, unless already
+/// known, every element that is not being replaced.
+fn check_scalar_elements(
+    items: &[Value],
+    replaced: usize,
+    value: &Value,
+    known: bool,
+    kind: &str,
+) -> Result<(), ValueError> {
+    let valid = is_scalar_element(value)
+        && (known
+            || items
+                .iter()
+                .enumerate()
+                .all(|(index, item)| index == replaced || is_scalar_element(item)));
+    if valid {
+        return Ok(());
+    }
+    Err(ValueError::InvalidArgument(format!(
+        "{kind} elements must be numbers, quantities, booleans or strings"
+    )))
 }
 
 fn create_indexed_value(indices: &[Value], value: Value, origin: i64) -> Result<Value, ValueError> {
@@ -5111,7 +5579,7 @@ fn checked_index(
 ) -> Result<usize, ValueError> {
     match value {
         Value::Number(Number::Real(x)) => {
-            if x.fract() != 0.0 {
+            if !is_integer(*x) {
                 return Err(ValueError::TypeMismatch {
                     expected: "an integer index",
                     found: ValueKind::Number,
