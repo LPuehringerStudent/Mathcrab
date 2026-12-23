@@ -46,8 +46,7 @@ use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
 use crate::solve_block_ui::{self, SolveBlockEvaluation};
 use crate::struct_editor::StructEditor;
-use crate::symbolic_bridge::{SymbolicSeeds, expr_to_symbolic_text};
-use mathcrab_symbolic::{Symbol, parse_symbolic};
+use crate::symbolic_bridge::SymbolicSeeds;
 
 /// Base font size for laid-out math regions, in points.
 pub const MATH_FONT_SIZE: f32 = 12.0;
@@ -911,7 +910,7 @@ impl<'a> ReadingOrder<'a> {
                 }
             }
             if has_symbolic && let Some(statement) = effective_statement(region, editor) {
-                seed_symbolic_definition(&mut current, statement);
+                current.define(&statement);
             }
         }
         Self {
@@ -1323,29 +1322,6 @@ fn math_region_size(
     Size {
         width: (width.max(explicit_width) + 2.0 * REGION_PADDING).max(24.0),
         height: (total_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
-    }
-}
-
-/// Apply one definition to the `seeds` later symbolic evaluations see.
-fn seed_symbolic_definition(seeds: &mut SymbolicSeeds, statement: Statement) {
-    match statement {
-        Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
-            let symbol = Symbol::new(&name);
-            let parsed = expr_to_symbolic_text(&expr)
-                .ok()
-                .and_then(|text| parse_symbolic(&text).ok());
-            if let Some(definition) = parsed {
-                seeds.scalars.insert(symbol, definition);
-                seeds.functions.remove(&name);
-            } else {
-                seeds.scalars.remove(&symbol);
-            }
-        }
-        Statement::DefineFunction { name, params, body } => {
-            seeds.scalars.remove(&Symbol::new(&name));
-            seeds.functions.insert(name, (params, body));
-        }
-        Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
     }
 }
 

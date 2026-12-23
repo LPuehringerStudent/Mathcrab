@@ -286,3 +286,36 @@ fn export_environment_honors_calculation_settings() {
     let html = worksheet_to_html(&limits);
     assert!(html.contains("lim"), "{html}");
 }
+
+#[test]
+fn exports_show_symbolic_results() {
+    let mut ws = Worksheet::new("Symbolics");
+    for (index, source) in [
+        "f(x) := x^2*sin(x)",
+        "diff(f(x), x) ->",
+        "x^2 - 2 -> solve, x",
+        "x^5 - x + 1 -> solve, x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ws.add(
+            Position {
+                x: 72.0,
+                y: 72.0 + 30.0 * index as f32,
+            },
+            RegionKind::Math(mathcrab_parser::parse_statement(source).unwrap()),
+        );
+    }
+    let html = worksheet_to_html(&ws);
+    assert!(html.contains("sqrt"), "{html}");
+    assert!(html.contains("class=\"result error\""), "{html}");
+
+    let rtf = worksheet_to_rtf(&ws);
+    assert!(rtf.contains("2*x*sin(x) + x^2*cos(x)"), "{rtf}");
+    assert!(rtf.contains("[sqrt(2), -sqrt(2)]"), "{rtf}");
+    assert!(
+        rtf.contains("error: unsupported operation 'solve'"),
+        "{rtf}"
+    );
+}

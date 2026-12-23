@@ -45,7 +45,13 @@ pub(crate) fn tidy(
     let expanded = crate::keywords::expand_expression(&factored, budget, cancel)
         .and_then(|expanded| presenter.settle(&expanded));
     match expanded {
-        Ok(expanded) if size(&expanded) < size(&factored) => Ok(expanded),
+        // Numbers read best as real plus imaginary part.
+        Ok(expanded)
+            if size(&expanded) < size(&factored)
+                || (size(&expanded) <= size(&factored) + 1 && expanded.symbols().is_empty()) =>
+        {
+            Ok(expanded)
+        }
         Err(SymbolicError::Cancelled) => Err(SymbolicError::Cancelled),
         _ => Ok(factored),
     }
