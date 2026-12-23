@@ -1380,6 +1380,16 @@ impl RichTextEditor {
         self.selection
     }
 
+    /// Whether the document holds nothing: one line without text or math.
+    pub fn is_blank(&self) -> bool {
+        matches!(self.document.paragraphs.as_slice(), [] | [_])
+            && self
+                .document
+                .paragraphs
+                .iter()
+                .all(|paragraph| paragraph_flat_len(paragraph) == 0)
+    }
+
     /// Current paragraph flattened plain text (for labels and accessibility).
     pub fn plain_text(&self) -> String {
         self.document.plain_text()

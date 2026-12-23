@@ -436,6 +436,9 @@ impl MathcrabApp {
     /// Finish the item being typed in. Without `force`, incomplete math keeps
     /// the item open and explains why; returns whether the item was left.
     pub(super) fn finish_header_footer_item(&mut self, force: bool) -> bool {
+        if self.remove_blank_header_footer_item() {
+            return true;
+        }
         let Some(edit) = self
             .header_footer_editor
             .as_mut()
@@ -472,6 +475,24 @@ impl MathcrabApp {
                 (None, None) => mode.crosshair,
             };
         }
+        self.history.break_coalescing();
+        true
+    }
+
+    /// Remove the item being typed in if it is empty and put the crosshair in
+    /// its place.
+    fn remove_blank_header_footer_item(&mut self) -> bool {
+        let Some(mode) = &mut self.header_footer_editor else {
+            return false;
+        };
+        let Some(edit) = mode.edit.take_if(|edit| edit.editor.is_blank()) else {
+            return false;
+        };
+        mode.crosshair = edit.position.or(mode.crosshair);
+        self.change_header_footer_slot("remove empty header/footer item", |items| {
+            crate::header_footer_editor::remove_items(items, &edit.items);
+            None
+        });
         self.history.break_coalescing();
         true
     }
@@ -524,7 +545,10 @@ impl MathcrabApp {
             });
         } else {
             mode.selected = None;
-            mode.crosshair = edit.position.or(Some(default_insertion_point()));
+            mode.crosshair = edit
+                .position
+                .or(mode.crosshair)
+                .or(Some(default_insertion_point()));
         }
     }
 
@@ -720,7 +744,11 @@ impl MathcrabApp {
             )
         };
         mode.selected = entry.items.first().copied();
-        mode.crosshair = None;
+        // An item without a position leaves the crosshair here when it is emptied.
+        mode.crosshair = Some(Position {
+            x: entry.rect.x - layout.band.x,
+            y: entry.rect.y - layout.band.y,
+        });
         mode.edit = Some(HeaderFooterItemEdit {
             items: entry.items.clone(),
             position,
@@ -1203,6 +1231,15 @@ impl MathcrabApp {
                         });
                     }
                 }
+                // A held key stops at the empty item, as in worksheet blocks.
+                egui::Event::Key {
+                    key: egui::Key::Backspace | egui::Key::Delete,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if !(modifiers.command || modifiers.ctrl || modifiers.alt)
+                    && self.remove_blank_header_footer_item() => {}
                 egui::Event::Key {
                     key,
                     pressed: true,

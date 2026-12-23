@@ -358,14 +358,26 @@ impl HeaderFooterItemEditor {
 
     /// Whether the math being edited is a new, untouched placeholder.
     pub fn is_empty_new_math(&self) -> bool {
+        self.editing_empty_math() && self.unfilled == self.editor.active_embedded_math_id()
+    }
+
+    fn editing_empty_math(&self) -> bool {
         use crate::struct_editor::{MathEditNode, MathEditStmt};
         self.editor.embedded_edit().is_some_and(|edit| {
-            self.unfilled == Some(edit.id)
-                && matches!(
-                    edit.editor.stmt(),
-                    MathEditStmt::Bare(MathEditNode::Placeholder)
-                )
+            matches!(
+                edit.editor.stmt(),
+                MathEditStmt::Bare(MathEditNode::Placeholder)
+            )
         })
+    }
+
+    /// Whether the item holds nothing at all.
+    pub fn is_blank(&self) -> bool {
+        if self.math_item {
+            self.editing_empty_math()
+        } else {
+            self.editor.is_blank()
+        }
     }
 
     /// Leave the math being edited.

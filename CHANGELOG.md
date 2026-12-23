@@ -63,6 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so notes can be typed directly on the page. Undo brings the math region back.
 
 ### Changed
+- `Backspace` or `Delete` in an already empty math or text block removes the
+  block and puts the crosshair in its place, so typing starts a new one there.
+  Header and footer items and a solve block without equations work the same way.
+  The key press that deletes the last character never removes the block, even
+  when the key is held down, and one undo brings the block back (#193).
+- Leaving an empty math or text block removes it, also when it is a text block or
+  had content before; so far only new math regions were removed (#193).
 - `Escape` in a math region first drops the selection; a second press leaves the
   region.
 - A letter typed after a number multiplies: both `3m` and `3 m` give `3 * m`.
