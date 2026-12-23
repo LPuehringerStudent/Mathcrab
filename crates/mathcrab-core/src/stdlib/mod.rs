@@ -7,7 +7,7 @@
 
 use std::sync::atomic::AtomicU64;
 
-mod bessel;
+pub(crate) mod bessel;
 mod dd;
 mod finance;
 pub(crate) mod fitting;
@@ -15,7 +15,7 @@ mod piecewise;
 mod prob;
 mod registry;
 mod signal;
-mod special;
+pub(crate) mod special;
 mod stats;
 mod strings;
 mod trig;

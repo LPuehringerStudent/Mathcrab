@@ -10,11 +10,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use mathcrab_units::{
-    Dimension, Quantity, UnitError, UnitScale, canonical_si_unit_for_dimension, lookup_unit_info,
+    Dimension, Quantity, UnitError, UnitScale, canonical_si_unit_for_dimension, is_affine_symbol,
+    lookup_unit_scale,
 };
 
 use crate::ast::Expr;
 pub use crate::error::{EvalError, ValueError};
+use crate::numeric::is_integer;
 pub use crate::numeric::{Complex, Number};
 
 /// Maximum number of elements a range may materialise.
@@ -91,12 +93,12 @@ impl QuantityValue {
             ));
         }
         if let Some(symbol) = &display {
-            let info = lookup_unit_info(symbol)
+            let (scale, unit_dim) = lookup_unit_scale(symbol)
                 .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(symbol.clone())))?;
-            if info.dim != dim {
+            if unit_dim != dim {
                 return Err(ValueError::DimensionMismatch);
             }
-            if info.scale.is_affine() {
+            if scale.is_affine() {
                 if dim != Dimension::TEMPERATURE {
                     return Err(ValueError::InvalidArgument(
                         "affine units are only defined for temperature".into(),
@@ -120,12 +122,20 @@ impl QuantityValue {
         })
     }
 
+    /// Build a quantity from parts that are already known to be valid: a
+    /// checked number, a physical dimension and a matching linear unit.
+    pub(crate) fn linear(value: Number, dim: Dimension, display: Option<String>) -> Self {
+        debug_assert!(!dim.is_dimensionless());
+        Self {
+            value,
+            dim,
+            display,
+        }
+    }
+
     /// True when this quantity is tagged as an affine temperature point.
     pub fn is_point(&self) -> bool {
-        self.display
-            .as_deref()
-            .and_then(lookup_unit_info)
-            .is_some_and(|info| info.scale.is_affine())
+        self.display.as_deref().is_some_and(is_affine_symbol)
     }
 
     /// Convert to the legacy linear real [`Quantity`] type.
@@ -242,12 +252,12 @@ impl RangeValue {
             ));
         }
         if let Some(symbol) = &display {
-            let info = lookup_unit_info(symbol)
+            let (scale, unit_dim) = lookup_unit_scale(symbol)
                 .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(symbol.clone())))?;
-            if info.dim != dim {
+            if unit_dim != dim {
                 return Err(ValueError::DimensionMismatch);
             }
-            if info.scale.is_affine() {
+            if scale.is_affine() {
                 return Err(ValueError::InvalidTemperatureOperation);
             }
         }
@@ -274,6 +284,34 @@ impl RangeValue {
     /// True when this range has no elements (currently never for valid ranges).
     pub fn is_empty(&self) -> bool {
         false
+    }
+
+    /// The elements as plain numbers, when they are dimensionless and walk
+    /// directly from the start.
+    pub(crate) fn real_elements(&self) -> Option<impl Iterator<Item = f64> + use<>> {
+        let len = self.len();
+        let last = self.start + len as f64 * self.step;
+        let direct = self.dim.is_dimensionless()
+            && self.start.is_finite()
+            && last.is_finite()
+            && !range_uses_interpolation(self.start, self.step, self.end, len);
+        let (start, step) = (self.start, self.step);
+        // Adding zero turns a negative zero into the canonical one.
+        direct.then(|| (0..len).map(move |index| start + index as f64 * step + 0.0))
+    }
+
+    /// Iterate over every element, as [`RangeValue::element`] yields them.
+    pub(crate) fn elements(&self) -> impl Iterator<Item = Result<Value, ValueError>> + '_ {
+        let len = self.len();
+        let plain = self.dim.is_dimensionless();
+        let interpolated = range_uses_interpolation(self.start, self.step, self.end, len);
+        (0..len).map(move |index| {
+            if plain && !interpolated {
+                Number::real(self.start + index as f64 * self.step).map(Value::Number)
+            } else {
+                self.element(index)
+            }
+        })
     }
 
     /// Materialise a single element without allocating the whole range.
@@ -307,7 +345,7 @@ fn finite_component(value: f64) -> Result<f64, ValueError> {
 /// True when this range uses Mathcad's `RngValInterpolate` endpoint-exact
 /// interpolation instead of a direct `start + i * step` walk.
 fn range_uses_interpolation(start: f64, step: f64, end: f64, len: usize) -> bool {
-    if len <= 1 || step.floor() == step {
+    if len <= 1 || is_integer(step) {
         return false;
     }
     let intervals = (len - 1) as f64;
@@ -332,8 +370,8 @@ fn range_count(start: f64, step: f64, end: f64) -> Result<usize, ValueError> {
         return Err(ValueError::NonFiniteResult);
     }
     // Mathcad RngVal.IncrRange: int(1.00000000001 * (last - first) / incr).
-    let num_f = (1.000_000_000_01 * steps).trunc();
-    if num_f < 0.0 {
+    let num_f = 1.000_000_000_01 * steps;
+    if num_f <= -1.0 {
         return Err(ValueError::InvalidRange(
             "range does not contain any elements".into(),
         ));
@@ -414,6 +452,16 @@ impl Value {
             return Ok(Self::Number(value));
         }
         QuantityValue::new(value, dim, display).map(Self::Quantity)
+    }
+
+    /// [`Value::quantity`] for a checked number and an optional linear unit
+    /// taken from an operand of the same dimension.
+    pub(crate) fn linear_quantity(value: Number, dim: Dimension, display: Option<String>) -> Self {
+        if dim.is_dimensionless() {
+            Self::Number(value)
+        } else {
+            Self::Quantity(QuantityValue::linear(value, dim, display))
+        }
     }
 
     /// Construct a validated vector of scalar elements.
@@ -612,7 +660,7 @@ pub fn format_value_in_unit(
     unit_symbol: &str,
     opts: &FormatOptions,
 ) -> Result<String, ValueError> {
-    let info = lookup_unit_info(unit_symbol)
+    let (scale, unit_dim) = lookup_unit_scale(unit_symbol)
         .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(unit_symbol.to_string())))?;
     let mut fmt_opts = *opts;
     fmt_opts.use_display_unit = true;
@@ -623,11 +671,11 @@ pub fn format_value_in_unit(
             Ok(format_quantity(&converted, &fmt_opts))
         }
         Value::Number(n) => {
-            if !info.dim.is_dimensionless() {
+            if !unit_dim.is_dimensionless() {
                 return Err(ValueError::DimensionMismatch);
             }
             let converted =
-                convert_number_to_scale(*n, info.scale).ok_or(ValueError::NonFiniteResult)?;
+                convert_number_to_scale(*n, scale).ok_or(ValueError::NonFiniteResult)?;
             let rendered = format_number(converted, &fmt_opts);
             if fmt_opts.show_units {
                 let unit = maybe_unicode_exponents(unit_symbol, &fmt_opts);
@@ -777,8 +825,8 @@ fn format_quantity(quantity: &QuantityValue, opts: &FormatOptions) -> String {
 
     if opts.use_display_unit {
         if let Some(symbol) = &quantity.display {
-            if let Some(info) = lookup_unit_info(symbol) {
-                if let Some(converted) = convert_number_to_scale(number, info.scale) {
+            if let Some((scale, _)) = lookup_unit_scale(symbol) {
+                if let Some(converted) = convert_number_to_scale(number, scale) {
                     number = converted;
                     if opts.show_units {
                         suffix = Some(symbol.clone());
@@ -842,10 +890,10 @@ fn format_range(range: &RangeValue, opts: &FormatOptions) -> String {
 
     if opts.use_display_unit
         && let Some(symbol) = &range.display
-        && let Some(info) = lookup_unit_info(symbol)
-        && let Some(converted_start) = convert_number_to_scale(Number::Real(start), info.scale)
-        && let Some(converted_next) = convert_number_to_scale(Number::Real(next_raw), info.scale)
-        && let Some(converted_end) = convert_number_to_scale(Number::Real(end), info.scale)
+        && let Some((scale, _)) = lookup_unit_scale(symbol)
+        && let Some(converted_start) = convert_number_to_scale(Number::Real(start), scale)
+        && let Some(converted_next) = convert_number_to_scale(Number::Real(next_raw), scale)
+        && let Some(converted_end) = convert_number_to_scale(Number::Real(end), scale)
         && let (Number::Real(a), Number::Real(b), Number::Real(c)) =
             (converted_start, converted_next, converted_end)
     {
@@ -1030,6 +1078,7 @@ fn trim_decimal(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mathcrab_units::lookup_unit_info;
 
     #[test]
     fn format_default_number_examples() {

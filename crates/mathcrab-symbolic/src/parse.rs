@@ -1057,7 +1057,7 @@ fn finish_expr(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    normalize_budgeted_cancel(&expr, budget, cancel)
+    normalize_budgeted_cancel(expr, budget, cancel)
 }
 
 /// Parse an expression with the default budget and no cancellation.

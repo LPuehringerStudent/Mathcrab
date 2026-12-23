@@ -328,7 +328,7 @@ impl SymbolicContext {
     ) -> Result<SymbolicExpr, SymbolicError> {
         let canonical = self.canonicalize(expr, cancel)?;
         let expanded = keywords::expand_expression(&canonical, &self.limits, cancel)?;
-        normalize_budgeted_cancel(&expanded, &self.limits, cancel)
+        normalize_budgeted_cancel(expanded, &self.limits, cancel)
     }
 
     /// Factor a polynomial or rational function over the rationals.
