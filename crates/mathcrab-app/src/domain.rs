@@ -990,6 +990,18 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
             collect_expr_local_names(expr, out);
             for keyword in keywords {
                 for arg in &keyword.arguments {
+                    // `laplace, t, s` makes `s` a variable, not seconds.
+                    match arg {
+                        Expr::Ident(name) => {
+                            out.insert(name.clone());
+                        }
+                        Expr::Compare { lhs, .. } => {
+                            if let Expr::Ident(name) = lhs.as_ref() {
+                                out.insert(name.clone());
+                            }
+                        }
+                        _ => {}
+                    }
                     collect_expr_local_names(arg, out);
                 }
             }

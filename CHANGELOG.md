@@ -76,6 +76,8 @@ system font discovery, and major evaluation and UI performance improvements.
   unused splash artwork and SVG icon drawings are no longer in the repository.
 
 ### Fixed
+- Symbolic `factor` returns integer coefficients (`3*x^2 + 1`, not
+  `3*(x^2 + 1/3)`), and `float` keeps integer exponents and signs.
 - Windows: worksheets with deeply recursive functions no longer crash the
   desktop app. Its main thread now has a 16 MiB stack instead of 1 MiB.
 - Windows: saving replaces the old file in one step instead of deleting it
@@ -93,6 +95,19 @@ system font discovery, and major evaluation and UI performance improvements.
   showing raw Unix seconds.
 
 ### Added
+- Symbolic calculus and solving (WP-30). Derivatives, partial derivatives,
+  definite integrals and limits followed by `→` are carried out exactly, also
+  inside larger expressions and worksheet functions. `integrate(f, x)` gives an
+  antiderivative.
+- The keywords `solve` (polynomial, rational, radical and transcendental
+  equations, systems, and the modifiers `fully`, `all`, `real` and `complex`),
+  `series` (Taylor and Laurent), `limit`, `rewrite`, `confrac`, `laplace`,
+  `fourier`, `ztrans` and their inverses `invlaplace`, `invfourier` and
+  `invztrans`. What has no closed form is reported as an error.
+- `,` and `=` on the symbolic arrow type keyword arguments (`solve, x` and
+  `series, x = 1, 4`).
+- HTML and RTF export show symbolic results, and `mathcrab run` uses earlier
+  worksheet definitions in symbolic statements, like the desktop app.
 - The Text Formatting font list shows the fonts installed on this computer
   (Linux, Windows and macOS), with a search field, instead of a fixed list of
   Windows names.

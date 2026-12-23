@@ -190,3 +190,26 @@ fn symbolic_assume_comparisons_and_modifiers_run_cleanly() {
     );
     assert_eq!(stderr(&out), "");
 }
+
+#[test]
+fn symbolic_calculus_uses_earlier_definitions() {
+    let scratch = Scratch::new();
+    let path = scratch.write(
+        "calculus.txt",
+        "f(x) := x^2 + 1\ndiff(f(x), x) ->\nint(f(x), x, 0, 3) ->\nf(x) - 5 -> solve, x\n",
+    );
+    let out = mathcrab(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let shown = stdout(&out);
+    for line in [
+        line_output("diff(f(x), x) ->", "2*x"),
+        line_output("int(f(x), x, 0, 3) ->", "12"),
+        line_output("f(x) - 5 -> solve, x", "[-2, 2]"),
+    ] {
+        assert!(shown.contains(&line), "{shown}");
+    }
+
+    let out = mathcrab(&["-e", "x^5 - x + 1 -> solve, x"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("unsupported"), "{}", stderr(&out));
+}
