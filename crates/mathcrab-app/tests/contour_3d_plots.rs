@@ -227,7 +227,7 @@ fn contour_and_3d_regions_evaluate_render_and_export_vector_pdf() {
     let evaluated = render.evaluated.as_ref().unwrap();
     let contour = evaluated.contour.as_ref().expect("contour data");
     assert!(contour.grid.is_some());
-    assert!(!contour.bands.is_empty());
+    assert!(!contour.bands().is_empty());
     assert!(!contour.isolines.is_empty());
     let polygon_count = render
         .scene

@@ -256,7 +256,7 @@ fn emit_layout(node: &LayoutBox, origin: Point, depth: usize, out: &mut Vec<Draw
             out.push(DrawOp::TextRun {
                 origin: run_origin,
                 baseline: run_baseline,
-                text: text.text.clone(),
+                text: text.text.to_string(),
                 font_size,
                 italic: text.style.italic,
                 bold: text.style.bold,
@@ -1365,7 +1365,7 @@ mod tests {
 
         // Hand-built malformed matrix: missing widths, heights, baselines, extra empty row.
         let cell = sample_number(9.0);
-        let malformed = LayoutBox::Matrix(Matrix {
+        let malformed = LayoutBox::Matrix(Box::new(Matrix {
             metrics: Metrics::new(Width(0.0), Height(0.0), Baseline(0.0)),
             rows: vec![vec![cell.clone()], vec![cell]],
             column_widths: vec![],
@@ -1373,7 +1373,7 @@ mod tests {
             row_baselines: vec![],
             column_gap: Width(f32::NAN),
             row_gap: Height(-1.0),
-        });
+        }));
         let ops = layout_to_draw_ops(&malformed, Point::default());
         assert!(!ops.is_empty());
     }

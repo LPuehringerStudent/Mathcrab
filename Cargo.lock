@@ -1895,6 +1895,7 @@ dependencies = [
 name = "mathcrab-document"
 version = "0.1.0"
 dependencies = [
+ "bumpalo",
  "mathcrab-core",
  "mathcrab-plot",
  "roxmltree",

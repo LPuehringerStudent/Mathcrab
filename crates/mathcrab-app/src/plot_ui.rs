@@ -14,8 +14,8 @@
 use mathcrab_core::{Environment, Number, Statement, Value, is_valid_identifier, lookup_unit_info};
 use mathcrab_document::{PlotRegion, RegionKind};
 use mathcrab_plot::{
-    AxisOverrideExpressions, AxisScale, AxisSpec, Color, EvaluatedPlot, Plot, PlotDrawOp, PlotKind,
-    PlotLayoutOptions, PlotLimits, PlotScene, Rect as PlotRect, Stroke, TraceCache, TraceSpec,
+    AxisOverrideExpressions, AxisScale, AxisSpec, Color, EvaluatedPlot, Plot, PlotKind,
+    PlotLayoutOptions, PlotLimits, PlotScene, Rect as PlotRect, TraceCache, TraceSpec,
     evaluate_plot_cached, evaluate_plot_with_env, layout_plot, resolve_axis_expressions,
 };
 
@@ -1262,13 +1262,15 @@ pub(crate) fn evaluate_plot_region_cached(
             return plot_error_render(region, width, height, scene_rect, error.to_string());
         }
     };
-    let scene = match layout_plot(&evaluated, &options) {
+    let mut scene = match layout_plot(&evaluated, &options) {
         Ok(scene) => scene,
         Err(error) => {
             return plot_error_render(region, width, height, scene_rect, error.to_string());
         }
     };
-    let scene = shift_scene(scene, scene_rect.x, scene_rect.y, width, height);
+    scene.shift(f64::from(scene_rect.x), f64::from(scene_rect.y));
+    scene.width = f64::from(width);
+    scene.height = f64::from(height);
     let fields = layout_plot_fields_for_area(region, width, height, scene.plot_area);
     PlotRenderData {
         scene,
@@ -1298,93 +1300,6 @@ fn plot_error_render(
         evaluated: None,
         fields,
         error: Some(error),
-    }
-}
-
-fn shift_point(point: mathcrab_plot::Point, dx: f64, dy: f64) -> mathcrab_plot::Point {
-    mathcrab_plot::Point::new(point.x + dx, point.y + dy)
-}
-
-fn shift_rect(rect: PlotRect, dx: f64, dy: f64) -> PlotRect {
-    PlotRect::new(rect.x + dx, rect.y + dy, rect.width, rect.height)
-}
-
-fn shift_stroke(stroke: Stroke) -> Stroke {
-    stroke
-}
-
-fn shift_scene(scene: PlotScene, dx: f32, dy: f32, width: f32, height: f32) -> PlotScene {
-    let dx = f64::from(dx);
-    let dy = f64::from(dy);
-    let mut ops = Vec::with_capacity(scene.ops.len());
-    for op in scene.ops {
-        let shifted = match op {
-            PlotDrawOp::Polyline { points, stroke } => PlotDrawOp::Polyline {
-                points: points.into_iter().map(|p| shift_point(p, dx, dy)).collect(),
-                stroke: shift_stroke(stroke),
-            },
-            PlotDrawOp::Point {
-                center,
-                symbol,
-                size,
-                color,
-            } => PlotDrawOp::Point {
-                center: shift_point(center, dx, dy),
-                symbol,
-                size,
-                color,
-            },
-            PlotDrawOp::Bar { rect, color } => PlotDrawOp::Bar {
-                rect: shift_rect(rect, dx, dy),
-                color,
-            },
-            PlotDrawOp::Marker { from, to, stroke } => PlotDrawOp::Marker {
-                from: shift_point(from, dx, dy),
-                to: shift_point(to, dx, dy),
-                stroke: shift_stroke(stroke),
-            },
-            PlotDrawOp::Line { from, to, stroke } => PlotDrawOp::Line {
-                from: shift_point(from, dx, dy),
-                to: shift_point(to, dx, dy),
-                stroke: shift_stroke(stroke),
-            },
-            PlotDrawOp::Rect { rect, fill, stroke } => PlotDrawOp::Rect {
-                rect: shift_rect(rect, dx, dy),
-                fill,
-                stroke: stroke.map(shift_stroke),
-            },
-            PlotDrawOp::Polygon {
-                points,
-                fill,
-                stroke,
-            } => PlotDrawOp::Polygon {
-                points: points.into_iter().map(|p| shift_point(p, dx, dy)).collect(),
-                fill,
-                stroke: stroke.map(shift_stroke),
-            },
-            PlotDrawOp::Text {
-                position,
-                text,
-                color,
-                font_size,
-                anchor,
-                rotation_deg,
-            } => PlotDrawOp::Text {
-                position: shift_point(position, dx, dy),
-                text,
-                color,
-                font_size,
-                anchor,
-                rotation_deg,
-            },
-        };
-        ops.push(shifted);
-    }
-    PlotScene {
-        width: f64::from(width),
-        height: f64::from(height),
-        plot_area: shift_rect(scene.plot_area, dx, dy),
-        ops,
     }
 }
 
@@ -1678,6 +1593,7 @@ mod tests {
     use mathcrab_document::mcrab::{from_mcrab_str, to_mcrab_string};
     use mathcrab_document::{PlotAxisExpressions, Position, RegionKind, Worksheet};
     use mathcrab_parser::parse_statement;
+    use mathcrab_plot::PlotDrawOp;
     use mathcrab_plot::{SymbolKind, TraceStyle};
 
     fn expect_plot(data: PlotRenderData) -> PlotRenderData {
