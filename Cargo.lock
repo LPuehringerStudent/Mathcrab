@@ -1880,7 +1880,6 @@ dependencies = [
  "mathcrab-document",
  "mathcrab-io",
  "mathcrab-parser",
- "mathcrab-symbolic",
 ]
 
 [[package]]
@@ -1897,7 +1896,9 @@ version = "1.0.0"
 dependencies = [
  "bumpalo",
  "mathcrab-core",
+ "mathcrab-parser",
  "mathcrab-plot",
+ "mathcrab-symbolic",
  "roxmltree",
  "serde",
  "serde_json",

@@ -49,7 +49,7 @@ cargo run -p mathcrab-cli -- convert input.mcdx output.mcrab
 |---|---|
 | [`mathcrab-units`](crates/mathcrab-units) | Dimensions, quantities, unit catalog and conversions |
 | [`mathcrab-core`](crates/mathcrab-core) | Expression AST, values (complex, arrays, functions), compiled VM and numerical solvers |
-| [`mathcrab-symbolic`](crates/mathcrab-symbolic) | Symbolic algebra engine (`simplify`, `expand`, `factor`, `parfrac`, `solve`, `series`, …) |
+| [`mathcrab-symbolic`](crates/mathcrab-symbolic) | Symbolic algebra and calculus engine (`simplify`, `factor`, `solve`, `series`, `limit`, derivatives, integrals, `laplace`, …) |
 | [`mathcrab-parser`](crates/mathcrab-parser) | Text input → AST |
 | [`mathcrab-document`](crates/mathcrab-document) | Worksheet model, `.mcdx` importer, native `.mcrab` format, HTML/RTF export |
 | [`mathcrab-io`](crates/mathcrab-io) | Sandboxed CSV, PRN, text, Excel and image worksheet I/O |

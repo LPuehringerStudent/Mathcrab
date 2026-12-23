@@ -538,18 +538,69 @@ fn symbolic_algebra_showcase_uses_supported_keywords_and_matrix_eigenanalysis() 
         "explicit",
         "assume",
         "combine",
+        "solve",
+        "series",
+        "limit",
+        "rewrite",
+        "rectangular",
+        "confrac",
+        "laplace",
+        "invlaplace",
+        "fourier",
+        "ztrans",
+        "invztrans",
     ] {
         assert!(
             keywords.contains(required),
             "missing symbolic keyword {required}: {keywords:?}"
         );
     }
-    for forbidden in ["solve", "series", "laplace"] {
+    let operators = worksheet
+        .regions()
+        .iter()
+        .filter(|region| {
+            matches!(
+                &region.kind,
+                RegionKind::Math(Statement::SymbolicEval {
+                    expr: Expr::Derivative { .. }
+                        | Expr::PartialDerivative { .. }
+                        | Expr::Integral { .. }
+                        | Expr::Limit { .. },
+                    ..
+                })
+            )
+        })
+        .count();
+    assert!(operators >= 6, "calculus operators with →: {operators}");
+
+    // The calculus and solving page is laid out without overlapping results.
+    let mut displays = worksheet_displays(&worksheet, Margins::uniform(DEFAULT_MARGIN_PT)).regions;
+    displays.retain(|display| display.page == 1);
+    assert!(displays.len() > 20);
+    let mut collisions = Vec::new();
+    for (index, first) in displays.iter().enumerate() {
         assert!(
-            !keywords.contains(forbidden),
-            "unsupported keyword {forbidden} should not be used on main"
+            first.pos.x + first.bounds.width <= worksheet.pages[first.page].width,
+            "{} runs off the page",
+            first.accessible_label()
         );
+        for second in &displays[index + 1..] {
+            let apart = first.pos.x + first.bounds.width <= second.pos.x
+                || second.pos.x + second.bounds.width <= first.pos.x
+                || first.pos.y + first.bounds.height <= second.pos.y
+                || second.pos.y + second.bounds.height <= first.pos.y;
+            if !apart {
+                collisions.push(format!(
+                    "{} (bottom {}) and {} (top {})",
+                    first.accessible_label(),
+                    first.pos.y + first.bounds.height,
+                    second.accessible_label(),
+                    second.pos.y
+                ));
+            }
+        }
     }
+    assert!(collisions.is_empty(), "{collisions:#?}");
     let explicit_args = worksheet
         .regions()
         .iter()

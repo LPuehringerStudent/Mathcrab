@@ -30,6 +30,7 @@ use mathcrab_plot::{
 use crate::richtext::{
     InlineNode, ListKind, Paragraph, RichTextDocument, TextAlignment, TextRunStyle,
 };
+use crate::symbolic::{SymbolicSeeds, evaluate_symbolic};
 use crate::{
     Area, HeaderFooterField, HeaderFooterItem, ImageContent, ImageFormat, ImageSource, PlotRegion,
     Region, RegionKind, SolveBlock, SolveBlockRole, TableData, Worksheet,
@@ -346,6 +347,8 @@ fn finite_positive(value: f32, fallback: f32) -> f32 {
 
 struct Evaluation {
     results: HashMap<u64, Result<Value, String>>,
+    /// Worksheet text of each symbolic result.
+    symbolic: HashMap<u64, Result<String, String>>,
     /// Rendered SVG of each plot region, empty unless plots were requested.
     plots: HashMap<u64, String>,
 }
@@ -378,23 +381,36 @@ fn export_environment(worksheet: &Worksheet) -> Environment {
 fn evaluate_worksheet(worksheet: &Worksheet, render_plots: bool) -> Evaluation {
     let mut env = export_environment(worksheet);
     let mut results = HashMap::new();
+    let mut symbolic = HashMap::new();
     let mut plots = HashMap::new();
+    // Definitions are kept in symbolic form only when something reads them.
+    let mut seeds = worksheet
+        .evaluation_order_math()
+        .iter()
+        .any(|item| matches!(item.statement(), Statement::SymbolicEval { .. }))
+        .then(SymbolicSeeds::default);
+    let mut run = |env: &mut Environment, id: u64, statement: &Statement| {
+        if let Statement::SymbolicEval { expr, keywords, .. } = statement {
+            let seeds = seeds.get_or_insert_with(SymbolicSeeds::default);
+            let outcome =
+                evaluate_symbolic(expr, keywords, seeds).map(|value| value.worksheet_text());
+            symbolic.insert(id, outcome);
+            return;
+        }
+        let outcome = env.exec(statement).map_err(|error| error.to_string());
+        if let Some(seeds) = &mut seeds
+            && outcome.is_ok()
+        {
+            seeds.define(statement);
+        }
+        results.insert(id, outcome);
+    };
     for region in worksheet.evaluation_order() {
         match &region.kind {
-            RegionKind::Math(statement) => {
-                if !matches!(statement, Statement::SymbolicEval { .. }) {
-                    let outcome = env.exec(statement).map_err(|error| error.to_string());
-                    results.insert(region.id, outcome);
-                }
-            }
+            RegionKind::Math(statement) => run(&mut env, region.id, statement),
             RegionKind::RichText(document) => {
                 for embedded in document.embedded_math() {
-                    if !matches!(embedded.statement, Statement::SymbolicEval { .. }) {
-                        let outcome = env
-                            .exec(embedded.statement)
-                            .map_err(|error| error.to_string());
-                        results.insert(embedded.id, outcome);
-                    }
+                    run(&mut env, embedded.id, embedded.statement);
                 }
             }
             RegionKind::Plot(plot) if render_plots => {
@@ -405,7 +421,11 @@ fn evaluate_worksheet(worksheet: &Worksheet, render_plots: bool) -> Evaluation {
             _ => {}
         }
     }
-    Evaluation { results, plots }
+    Evaluation {
+        results,
+        symbolic,
+        plots,
+    }
 }
 
 fn page_header_footer(
@@ -664,6 +684,9 @@ fn render_region_html_at(
             {
                 append_html_result(result, options, out);
             }
+            if let Some(result) = evaluation.symbolic.get(&region.id) {
+                append_html_symbolic_result(statement, result, out);
+            }
             out.push_str("</div>\n");
         }
         RegionKind::Text(text) => {
@@ -806,6 +829,43 @@ fn render_solve_block_html(
     }
 }
 
+/// Without keywords the statement already ends in the arrow.
+fn needs_result_arrow(statement: &Statement) -> bool {
+    matches!(statement, Statement::SymbolicEval { keywords, .. } if !keywords.is_empty())
+}
+
+/// Typeset a symbolic result behind the arrow of its keyword stack.
+fn append_html_symbolic_result(
+    statement: &Statement,
+    result: &Result<String, String>,
+    out: &mut String,
+) {
+    let arrow = if needs_result_arrow(statement) {
+        "<mo>→</mo>"
+    } else {
+        ""
+    };
+    match result {
+        Ok(text) => {
+            let body = match mathcrab_parser::parse_statement(text) {
+                Ok(Statement::Evaluate(expr)) => mathml_expr(&expr),
+                _ => format!("<mtext>{}</mtext>", escape_xml(text)),
+            };
+            let _ = write!(
+                out,
+                "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"inline\"><mrow>{arrow}{body}</mrow></math>"
+            );
+        }
+        Err(error) => {
+            let _ = write!(
+                out,
+                "<span class=\"result error\"> error: {}</span>",
+                escape_html(error)
+            );
+        }
+    }
+}
+
 fn append_html_result(result: &Result<Value, String>, options: &FormatOptions, out: &mut String) {
     match result {
         Ok(value) => {
@@ -883,6 +943,9 @@ fn render_rich_text_html(
                         && let Some(result) = evaluation.results.get(id)
                     {
                         append_html_result(result, options, out);
+                    }
+                    if let Some(result) = evaluation.symbolic.get(id) {
+                        append_html_symbolic_result(statement, result, out);
                     }
                     out.push_str("</span>");
                 }
@@ -2006,11 +2069,22 @@ fn render_region_rtf(
             } else {
                 None
             };
-            let _ = writeln!(
-                out,
-                "\\pard\\plain\\f0\\fs22 {}\\par",
-                rtf_escape(&statement_linear(statement, result, options))
-            );
+            let mut text = statement_linear(statement, result, options);
+            match evaluation.symbolic.get(&region.id) {
+                Some(Ok(result)) => {
+                    let arrow = if needs_result_arrow(statement) {
+                        " →"
+                    } else {
+                        ""
+                    };
+                    let _ = write!(text, "{arrow} {result}");
+                }
+                Some(Err(error)) => {
+                    let _ = write!(text, " (error: {error})");
+                }
+                None => {}
+            }
+            let _ = writeln!(out, "\\pard\\plain\\f0\\fs22 {}\\par", rtf_escape(&text));
         }
         RegionKind::Text(text) => {
             for line in text.split('\n') {

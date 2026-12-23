@@ -1679,8 +1679,7 @@ pub fn symbolic_result_layout(
 
 /// Parse a symbolic result string into a core [`Expr`] for embeddable layout.
 pub fn symbolic_result_expr(result_text: &str) -> Option<Expr> {
-    let normalized = result_text.replace("pi", "π");
-    match mathcrab_parser::parse_statement(&normalized) {
+    match mathcrab_parser::parse_statement(result_text) {
         Ok(mathcrab_core::Statement::Evaluate(expr)) => Some(expr),
         _ => None,
     }
