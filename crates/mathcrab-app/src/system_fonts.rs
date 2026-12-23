@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use skrifa::charmap::Charmap;
 use skrifa::instance::{Location, LocationRef, Size};
 use skrifa::metrics::GlyphMetrics;
+use skrifa::raw::TableProvider;
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider, Tag};
 
@@ -640,8 +641,13 @@ fn read_metadata_tables(file: &mut File, offset: u32) -> io::Result<Option<Vec<u
         return Ok(None);
     }
     let wanted: Vec<&[u8; 16]> = records()
-        .filter(|record| matches!(&record[..4], b"OS/2" | b"fvar" | b"head" | b"name"))
-        .filter(|record| be_u32(record, 12) <= MAX_METADATA_TABLE_BYTES)
+        .filter(|record| {
+            matches!(
+                &record[..4],
+                b"OS/2" | b"fvar" | b"head" | b"name" | b"post"
+            )
+        })
+        .filter(|record| be_u32(*record, 12) <= MAX_METADATA_TABLE_BYTES)
         .collect();
 
     let mut font = header.to_vec();
@@ -683,6 +689,10 @@ fn describe_face(tables: &[u8], path: &Path, index: u32) -> Option<FoundFace> {
     let attributes = font.attributes();
     let axis = font.axes().get_by_tag(Tag::new(b"wght"));
     let weight = attributes.weight.value();
+    // Some italics (Red Hat Display) set only the angle, not the style flag.
+    let slanted = font
+        .post()
+        .is_ok_and(|post| post.italic_angle().to_f64() != 0.0);
     Some(FoundFace {
         legacy_family: legacy.filter(|legacy| *legacy != family),
         family,
@@ -695,7 +705,7 @@ fn describe_face(tables: &[u8], path: &Path, index: u32) -> Option<FoundFace> {
                 (axis.min_value(), axis.max_value())
             }),
             variable_weight: axis.is_some(),
-            italic: attributes.style != skrifa::attribute::Style::Normal,
+            italic: slanted || attributes.style != skrifa::attribute::Style::Normal,
             stretch: attributes.stretch.ratio(),
         },
     })
@@ -819,6 +829,25 @@ mod tests {
             assert_eq!(Path::new(path_of(&font)), path);
             assert!(!font.synthetic_bold && !font.synthetic_italic);
         }
+    }
+
+    #[test]
+    fn italics_are_recognized_by_angle_without_the_style_flag() {
+        let mut italic = renamed(MATH_FONT_ITALIC_BYTES);
+        let table = |tag: &[u8]| {
+            let record = italic[12..].chunks(16).find(|r| r.starts_with(tag));
+            be_u32(record.unwrap(), 8) as usize
+        };
+        let (os2, head) = (table(b"OS/2"), table(b"head"));
+        italic[os2 + 62..os2 + 64].copy_from_slice(&0x40_u16.to_be_bytes());
+        italic[head + 44..head + 46].fill(0);
+
+        let dir = FontDir::new("angle");
+        // Sorts first, so it would win a tie against the upright face.
+        dir.write("a.ttf", &italic);
+        let upright = dir.write("b.ttf", &renamed(MATH_FONT_REGULAR_BYTES));
+        let font = dir.scan().resolve(Some(TEST_FAMILY), false, false);
+        assert_eq!(Path::new(path_of(&font)), upright);
     }
 
     #[test]
