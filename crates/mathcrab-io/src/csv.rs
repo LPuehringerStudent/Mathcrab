@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::error::IoError;
 use crate::matrix::{CellValue, Matrix, format_number};
-use crate::policy::IoPolicy;
+use crate::policy::{IoPolicy, strip_utf8_bom};
 
 /// How bare empty CSV fields are converted into matrix cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,7 +132,7 @@ pub fn read_csv(
 ) -> Result<Matrix, IoError> {
     validate_delimiter(options.delimiter)?;
     let bytes = policy.read_bytes(path)?;
-    let text = std::str::from_utf8(&bytes)
+    let text = std::str::from_utf8(strip_utf8_bom(&bytes))
         .map_err(|error| IoError::invalid(format!("CSV input is not valid UTF-8: {error}")))?;
 
     let mut records = parse_records(text, options.delimiter)?;

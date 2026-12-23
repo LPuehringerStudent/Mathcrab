@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::error::IoError;
 use crate::matrix::{CellValue, Matrix};
-use crate::policy::IoPolicy;
+use crate::policy::{IoPolicy, strip_utf8_bom};
 
 /// Options controlling PRN numeric formatting (`WRITEPRN` / `APPENDPRN`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +154,7 @@ fn format_prn(matrix: &Matrix, options: &PrnWriteOptions) -> Result<String, IoEr
 }
 
 fn parse_prn_bytes(bytes: &[u8]) -> Result<Matrix, IoError> {
-    let text = std::str::from_utf8(bytes)
+    let text = std::str::from_utf8(strip_utf8_bom(bytes))
         .map_err(|error| IoError::invalid(format!("PRN input is not valid UTF-8: {error}")))?;
     let mut rows: Vec<Vec<CellValue>> = Vec::new();
     let mut expected_cols: Option<usize> = None;
