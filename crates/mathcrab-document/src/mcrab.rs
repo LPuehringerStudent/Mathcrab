@@ -124,6 +124,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bumpalo::Bump;
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
     IterationBounds, LimitDirection, LogicalOp, ProgramStep, Statement, SymbolicKeyword,
@@ -499,7 +500,8 @@ pub fn from_mcrab_bytes(bytes: &[u8]) -> Result<Worksheet, McrabError> {
         return Err(McrabError::BomRejected);
     }
     let text = std::str::from_utf8(bytes).map_err(McrabError::InvalidUtf8)?;
-    let value = parse_strict_json(text)?;
+    let arena = Bump::with_capacity(text.len());
+    let value = parse_strict_json(text, &arena)?;
     let object = expect_object(&value, &JsonPath::Root("$"))?;
     parse_worksheet(object)
 }
@@ -768,8 +770,8 @@ fn validate_relative_path(
 // Strict JSON parsing
 // ---------------------------------------------------------------------------
 
-fn parse_strict_json(text: &str) -> Result<JsonValue<'_>, McrabError> {
-    json_value::parse_strict(text, MAX_JSON_DEPTH).map_err(map_json_error)
+fn parse_strict_json<'a>(text: &'a str, arena: &'a Bump) -> Result<JsonValue<'a>, McrabError> {
+    json_value::parse_strict(text, MAX_JSON_DEPTH, arena).map_err(map_json_error)
 }
 
 fn map_json_error(error: serde_json::Error) -> McrabError {
@@ -799,15 +801,15 @@ fn check_unknown_fields(
     allowed: &[&str],
     path: &JsonPath<'_>,
 ) -> Result<(), McrabError> {
-    for key in object.keys() {
-        if !allowed.contains(&key) {
-            return Err(validation(
-                child_path(path, key),
-                format!("unknown field {key:?}"),
-            ));
-        }
+    // Report the same field no matter how the keys are ordered.
+    let unknown = object.keys().filter(|key| !allowed.contains(key)).min();
+    match unknown {
+        Some(key) => Err(validation(
+            child_path(path, key),
+            format!("unknown field {key:?}"),
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn require_field<'a>(
@@ -2631,15 +2633,17 @@ fn check_region_fields(
         "result_format",
     ];
     let common = if nested { COMMON_NESTED } else { COMMON_TOP };
-    for key in object.keys() {
-        if !common.contains(&key) && !extra.contains(&key) {
-            return Err(validation(
-                child_path(path, key),
-                format!("unknown field {key:?}"),
-            ));
-        }
+    let unknown = object
+        .keys()
+        .filter(|key| !common.contains(key) && !extra.contains(key))
+        .min();
+    match unknown {
+        Some(key) => Err(validation(
+            child_path(path, key),
+            format!("unknown field {key:?}"),
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegion>, McrabError> {
@@ -3200,7 +3204,7 @@ fn parse_contour_spec(value: &JsonValue, path: &JsonPath<'_>) -> Result<ContourS
     let default = ContourSpec::default();
     let levels = match object.get("levels") {
         None | Some(JsonValue::Null) => ContourLevels::default(),
-        Some(JsonValue::String(token)) if token == "auto" => ContourLevels::default(),
+        Some(JsonValue::String(token)) if *token == "auto" => ContourLevels::default(),
         Some(JsonValue::Object(levels)) => {
             let levels_path = child_path(path, "levels");
             let mode = require_string(levels, "mode", &levels_path)?;
@@ -3423,7 +3427,7 @@ fn parse_plot_axis(value: &JsonValue, path: &JsonPath<'_>) -> Result<AxisSpec, M
     )?;
     let scale = match object.get("scale") {
         None | Some(JsonValue::Null) => AxisScale::Linear,
-        Some(JsonValue::String(token)) => match token.as_ref() {
+        Some(JsonValue::String(token)) => match *token {
             "linear" => AxisScale::Linear,
             "log10" => AxisScale::Log10,
             other => {
@@ -3439,7 +3443,7 @@ fn parse_plot_axis(value: &JsonValue, path: &JsonPath<'_>) -> Result<AxisSpec, M
     };
     let axis_style = match object.get("axis_style") {
         None | Some(JsonValue::Null) => AxisStyle::Boxed,
-        Some(JsonValue::String(token)) => match token.as_ref() {
+        Some(JsonValue::String(token)) => match *token {
             "boxed" => AxisStyle::Boxed,
             "crossed" => AxisStyle::Crossed,
             "zero_axes" => AxisStyle::ZeroAxes,
@@ -3507,7 +3511,7 @@ fn parse_plot_line_style(
 ) -> Result<LineStyle, McrabError> {
     match object.get(key) {
         None | Some(JsonValue::Null) => Ok(default),
-        Some(JsonValue::String(token)) => match token.as_ref() {
+        Some(JsonValue::String(token)) => match *token {
             "solid" => Ok(LineStyle::Solid),
             "dashed" => Ok(LineStyle::Dashed),
             "dotted" => Ok(LineStyle::Dotted),
@@ -3567,7 +3571,7 @@ fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec,
     )?;
     let style = match object.get("style") {
         None | Some(JsonValue::Null) => TraceStyle::Lines,
-        Some(JsonValue::String(token)) => match token.as_ref() {
+        Some(JsonValue::String(token)) => match *token {
             "lines" => TraceStyle::Lines,
             "points" => TraceStyle::Points,
             "lines_and_points" => TraceStyle::LinesAndPoints,
@@ -3587,7 +3591,7 @@ fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec,
     };
     let symbol = match object.get("symbol") {
         None | Some(JsonValue::Null) => SymbolKind::Circle,
-        Some(JsonValue::String(token)) => match token.as_ref() {
+        Some(JsonValue::String(token)) => match *token {
             "circle" => SymbolKind::Circle,
             "square" => SymbolKind::Square,
             "diamond" => SymbolKind::Diamond,
@@ -3657,7 +3661,7 @@ fn parse_plot_optional_usize(
 fn parse_plot_domain(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceDomain, McrabError> {
     match value {
         JsonValue::Null => Ok(TraceDomain::Auto),
-        JsonValue::String(token) if token == "auto" => Ok(TraceDomain::Auto),
+        JsonValue::String(token) if *token == "auto" => Ok(TraceDomain::Auto),
         JsonValue::Object(object) => {
             let kind = require_string(object, "kind", path)?;
             match kind {
@@ -3806,7 +3810,7 @@ fn parse_plot_legend(value: &JsonValue, path: &JsonPath<'_>) -> Result<LegendSpe
     let defaults = LegendSpec::default();
     let position = match object.get("position") {
         None | Some(JsonValue::Null) => defaults.position,
-        Some(JsonValue::String(token)) => match token.as_ref() {
+        Some(JsonValue::String(token)) => match *token {
             "top_right" => LegendPosition::TopRight,
             "top_left" => LegendPosition::TopLeft,
             "bottom_right" => LegendPosition::BottomRight,
@@ -5807,7 +5811,7 @@ fn parse_integral_expr(
     )?);
     let algorithm = match object.get("algorithm") {
         None => IntegralAlgorithm::Auto,
-        Some(JsonValue::String(token)) => match token.as_ref() {
+        Some(JsonValue::String(token)) => match *token {
             "auto" => IntegralAlgorithm::Auto,
             "adaptive" => IntegralAlgorithm::Adaptive,
             "romberg" => IntegralAlgorithm::Romberg,
@@ -5925,7 +5929,7 @@ fn parse_limit_expr(
     )?);
     let direction = match object.get("direction") {
         None => LimitDirection::TwoSided,
-        Some(JsonValue::String(token)) => match token.as_ref() {
+        Some(JsonValue::String(token)) => match *token {
             "two_sided" => LimitDirection::TwoSided,
             "left" => LimitDirection::Left,
             "right" => LimitDirection::Right,

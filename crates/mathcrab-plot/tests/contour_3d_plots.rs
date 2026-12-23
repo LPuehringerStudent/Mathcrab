@@ -128,7 +128,7 @@ fn contour_function_and_matrix_evaluate_and_lay_out() {
             .iter()
             .any(|isoline| !isoline.paths.is_empty())
     );
-    assert!(!contour.bands.is_empty());
+    assert!(!contour.bands().is_empty());
     let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).expect("layout");
     assert!(scene.plot_area.is_valid());
     let polygons = scene

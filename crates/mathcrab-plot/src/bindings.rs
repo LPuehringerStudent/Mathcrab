@@ -168,6 +168,19 @@ pub(crate) fn draws_random(exprs: &[&Expr], env: &Environment) -> bool {
     Bindings::capture(exprs.iter().copied(), env).is_none()
 }
 
+/// Every name `expr` mentions, including those it binds itself.
+pub(crate) fn mentioned_names(expr: &Expr) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut pending = vec![Node::Expr(expr)];
+    while let Some(node) = pending.pop() {
+        match node {
+            Node::Expr(expr) => visit_expr(expr, &mut pending, &mut names),
+            Node::Step(step) => visit_step(step, &mut pending, &mut names),
+        }
+    }
+    names
+}
+
 fn is_random(name: &str) -> bool {
     RANDOM_BUILTINS
         .iter()

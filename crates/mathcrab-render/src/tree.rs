@@ -5,7 +5,8 @@
 //! spacing parameters needed to paint or hit-test it. See `docs/typesetting.md`
 //! for the coordinate conventions and the exact geometry formulas.
 
-use std::ops::Range;
+use std::fmt;
+use std::ops::{Deref, Range};
 
 use crate::geometry::{Baseline, Height, Metrics, Width};
 
@@ -30,7 +31,9 @@ pub enum Box {
     /// A radical sign with an optional index and a radicand.
     Radical(Radical),
     /// A rectangular grid of boxes.
-    Matrix(Matrix),
+    ///
+    /// Boxed because it is by far the largest and one of the rarest nodes.
+    Matrix(std::boxed::Box<Matrix>),
     /// An expression with a conjugate overbar or vectorize arrow accent.
     Accent(Accent),
     /// A fraction-style derivative operator followed by its expression.
@@ -249,13 +252,113 @@ fn is_number_token(text: &str) -> bool {
     first.is_ascii_digit()
 }
 
+/// Text of a run, stored in place when it is short.
+///
+/// Most runs are operators, digits and names of a few letters, so typesetting
+/// rarely allocates for them. Dereferences to [`str`].
+#[derive(Clone)]
+pub struct Label(Repr);
+
+#[derive(Clone)]
+enum Repr {
+    Inline { len: u8, bytes: [u8; Label::INLINE] },
+    Heap(std::boxed::Box<str>),
+}
+
+impl Label {
+    /// Longest text in bytes that is stored in place.
+    const INLINE: usize = 22;
+
+    /// The text as a string slice.
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            // The bytes were copied from a string, so they are valid.
+            Repr::Inline { len, bytes } => {
+                std::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or_default()
+            }
+            Repr::Heap(text) => text,
+        }
+    }
+}
+
+impl From<&str> for Label {
+    fn from(text: &str) -> Self {
+        if text.len() > Self::INLINE {
+            return Self(Repr::Heap(text.into()));
+        }
+        let mut bytes = [0; Self::INLINE];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        let len = text.len() as u8;
+        Self(Repr::Inline { len, bytes })
+    }
+}
+
+impl From<String> for Label {
+    fn from(text: String) -> Self {
+        if text.len() > Self::INLINE {
+            Self(Repr::Heap(text.into()))
+        } else {
+            text.as_str().into()
+        }
+    }
+}
+
+impl From<Label> for String {
+    fn from(label: Label) -> Self {
+        match label.0 {
+            Repr::Heap(text) => text.into(),
+            Repr::Inline { .. } => label.as_str().to_string(),
+        }
+    }
+}
+
+impl Deref for Label {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for Label {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for Label {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq for Label {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Label {}
+
+impl PartialEq<str> for Label {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for Label {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
 /// A single-line text run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Text {
     /// Bounding metrics of the run.
     pub metrics: Metrics,
     /// The text content.
-    pub text: String,
+    pub text: Label,
     /// Font size in points used to shape the run.
     pub font_size: f32,
     /// Style flags for the run.
