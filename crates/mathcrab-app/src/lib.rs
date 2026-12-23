@@ -23,6 +23,7 @@ pub mod branding;
 pub mod calculation;
 pub mod controls;
 pub mod dependency;
+pub mod display_cache;
 pub mod document_history;
 pub mod document_io;
 pub mod document_regions;

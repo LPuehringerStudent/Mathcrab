@@ -46,15 +46,18 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bindings;
 pub mod contour;
 pub mod error;
 pub mod eval;
 pub mod geometry;
 pub mod layout;
 pub mod model;
+mod parallel;
 pub mod plot3d;
 pub mod ticks;
 
+pub use bindings::Bindings;
 pub use contour::{
     ColorMap, ContourBandPolygon, ContourGrid, ContourIsoline, ContourLevels, ContourNode,
     ContourSpec, DEFAULT_CONTOUR_GRID_RESOLUTION, EvaluatedContour, MAX_CONTOUR_GRID_RESOLUTION,
@@ -64,8 +67,8 @@ pub use contour::{
 pub use error::PlotError;
 pub use eval::{
     AxisOverrideExpressions, AxisTick, EvaluatedMarker, EvaluatedPlot, EvaluatedTrace, PlotPoint,
-    ResolvedAxis, evaluate_plot, evaluate_plot_default, evaluate_plot_with_env, parse_expression,
-    polar_to_cartesian, resolve_axis_expressions,
+    ResolvedAxis, TraceCache, evaluate_plot, evaluate_plot_cached, evaluate_plot_default,
+    evaluate_plot_with_env, parse_expression, polar_to_cartesian, resolve_axis_expressions,
 };
 pub use geometry::{
     Point, Rect, TextMetrics, clip_polygon, clip_polyline, clip_segment, measure_text,

@@ -20,6 +20,7 @@ use mathcrab_io::IoPolicy;
 
 use crate::calculation::environment_for_settings;
 use crate::dependency::{DependencyIndex, RegionId};
+use crate::display_cache::DisplayCache;
 use crate::document_regions::table_column_statements;
 
 /// Lifecycle state of one region's evaluation result.
@@ -357,6 +358,8 @@ pub struct IncrementalEngine {
     last_report: SyncReport,
     calculation: CalculationSettings,
     io_policy: Option<IoPolicy>,
+    /// Display results matching the cached evaluations.
+    pub(crate) display: DisplayCache,
 }
 
 impl IncrementalEngine {
@@ -894,6 +897,7 @@ impl IncrementalEngine {
         self.outdated.clear();
         self.eval_counts.clear();
         self.last_report = SyncReport::default();
+        self.display = DisplayCache::default();
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.generation = 1;
