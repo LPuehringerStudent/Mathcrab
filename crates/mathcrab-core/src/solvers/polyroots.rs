@@ -36,8 +36,9 @@ impl C64 {
     #[inline]
     fn new(re: f64, im: f64) -> Self {
         Self {
-            re: if re == 0.0 { 0.0 } else { re },
-            im: if im == 0.0 { 0.0 } else { im },
+            // Adding zero turns -0.0 into +0.0 without a branch.
+            re: re + 0.0,
+            im: im + 0.0,
         }
     }
 
@@ -530,9 +531,13 @@ pub fn polyroots(value: &Value) -> Result<Value, ValueError> {
         Ok(mut candidate) => {
             polish_roots(&coeffs, &mut candidate);
             let laguerre_residual = max_relative_residual(&coeffs, &candidate);
-            let companion = qr_eigenvalues(companion_matrix(&coeffs), degree).ok();
+            // The companion matrix is a far slower fallback, so consult it
+            // only when Laguerre's roots are poor.
+            let companion = (laguerre_residual > 1e-8)
+                .then(|| qr_eigenvalues(companion_matrix(&coeffs), degree).ok())
+                .flatten();
             match companion {
-                Some(mut comp) if laguerre_residual > 1e-8 => {
+                Some(mut comp) => {
                     polish_roots(&coeffs, &mut comp);
                     if max_relative_residual(&coeffs, &comp) < laguerre_residual {
                         comp
@@ -540,7 +545,7 @@ pub fn polyroots(value: &Value) -> Result<Value, ValueError> {
                         candidate
                     }
                 }
-                _ => candidate,
+                None => candidate,
             }
         }
         Err(_) => {

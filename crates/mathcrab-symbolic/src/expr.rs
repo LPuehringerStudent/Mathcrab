@@ -641,6 +641,54 @@ impl Equation {
 /// Validate node/depth/term limits on an arbitrary expression tree.
 pub fn validate_limits(expr: &SymbolicExpr, budget: &SymbolicBudget) -> Result<(), SymbolicError> {
     let mut nodes = 0usize;
+    if within_limits(expr, budget, budget.max_depth, &mut nodes) {
+        return Ok(());
+    }
+    limit_violation(expr, budget)
+}
+
+/// Allocation-free check of every limit; recursion is bounded by `max_depth`.
+fn within_limits(
+    expr: &SymbolicExpr,
+    budget: &SymbolicBudget,
+    depth_left: usize,
+    nodes: &mut usize,
+) -> bool {
+    *nodes = nodes.saturating_add(1);
+    if depth_left == 0 || *nodes > budget.max_nodes {
+        return false;
+    }
+    let mut all = |children: &[SymbolicExpr]| {
+        children
+            .iter()
+            .all(|child| within_limits(child, budget, depth_left - 1, nodes))
+    };
+    match expr {
+        SymbolicExpr::Add(children) | SymbolicExpr::Mul(children) => {
+            children.len() <= budget.max_terms && all(children)
+        }
+        SymbolicExpr::Call { args, .. } => all(args),
+        SymbolicExpr::Pow { base, exponent } => {
+            within_limits(base, budget, depth_left - 1, nodes)
+                && within_limits(exponent, budget, depth_left - 1, nodes)
+        }
+        SymbolicExpr::Quantity {
+            magnitude,
+            dimension,
+        } => {
+            *dimension != Dimension::DIMENSIONLESS
+                && within_limits(magnitude, budget, depth_left - 1, nodes)
+        }
+        SymbolicExpr::Exact(_)
+        | SymbolicExpr::Approx(_)
+        | SymbolicExpr::Symbol(_)
+        | SymbolicExpr::Constant(_) => true,
+    }
+}
+
+/// Report the first violated limit in the engine's traversal order.
+fn limit_violation(expr: &SymbolicExpr, budget: &SymbolicBudget) -> Result<(), SymbolicError> {
+    let mut nodes = 0usize;
     let mut stack = vec![(expr, 1usize)];
     while let Some((current, depth)) = stack.pop() {
         if depth > budget.max_depth {

@@ -219,42 +219,123 @@ fn spline_second_derivatives(
         return Ok(vec![0.0, 0.0]);
     }
     let h: Vec<f64> = (0..n - 1).map(|i| vx[i + 1] - vx[i]).collect();
-    let mut matrix = vec![vec![0.0; n]; n];
+    let mut matrix = BandMatrix::new(n);
     let mut rhs = vec![0.0; n];
     for i in 1..n - 1 {
-        matrix[i][i - 1] = h[i - 1];
-        matrix[i][i] = 2.0 * (h[i - 1] + h[i]);
-        matrix[i][i + 1] = h[i];
+        matrix[(i, i - 1)] = h[i - 1];
+        matrix[(i, i)] = 2.0 * (h[i - 1] + h[i]);
+        matrix[(i, i + 1)] = h[i];
         rhs[i] = 6.0 * ((vy[i + 1] - vy[i]) / h[i] - (vy[i] - vy[i - 1]) / h[i - 1]);
     }
     match kind {
         SplineKind::Linear => {
-            matrix[0][0] = 1.0;
-            matrix[n - 1][n - 1] = 1.0;
+            matrix[(0, 0)] = 1.0;
+            matrix[(n - 1, n - 1)] = 1.0;
         }
         SplineKind::Parabolic => {
-            matrix[0][0] = 1.0;
-            matrix[0][1] = -1.0;
-            matrix[n - 1][n - 1] = 1.0;
-            matrix[n - 1][n - 2] = -1.0;
+            matrix[(0, 0)] = 1.0;
+            matrix[(0, 1)] = -1.0;
+            matrix[(n - 1, n - 1)] = 1.0;
+            matrix[(n - 1, n - 2)] = -1.0;
         }
         SplineKind::Cubic => {
             if n == 3 {
-                matrix[0][0] = 1.0;
-                matrix[0][1] = -1.0;
-                matrix[n - 1][n - 1] = 1.0;
-                matrix[n - 1][n - 2] = -1.0;
+                matrix[(0, 0)] = 1.0;
+                matrix[(0, 1)] = -1.0;
+                matrix[(n - 1, n - 1)] = 1.0;
+                matrix[(n - 1, n - 2)] = -1.0;
             } else {
-                matrix[0][0] = -h[1];
-                matrix[0][1] = h[0] + h[1];
-                matrix[0][2] = -h[0];
-                matrix[n - 1][n - 3] = -h[n - 2];
-                matrix[n - 1][n - 2] = h[n - 3] + h[n - 2];
-                matrix[n - 1][n - 1] = -h[n - 3];
+                matrix[(0, 0)] = -h[1];
+                matrix[(0, 1)] = h[0] + h[1];
+                matrix[(0, 2)] = -h[0];
+                matrix[(n - 1, n - 3)] = -h[n - 2];
+                matrix[(n - 1, n - 2)] = h[n - 3] + h[n - 2];
+                matrix[(n - 1, n - 1)] = -h[n - 3];
             }
         }
     }
-    solve_dense(&matrix, &rhs)
+    matrix.solve(rhs)
+}
+
+/// Square matrix with two diagonals on either side of the main one, plus room
+/// for the two more that partial pivoting can fill in above.
+struct BandMatrix {
+    rows: Vec<[f64; Self::WIDTH]>,
+}
+
+impl BandMatrix {
+    const LOWER: usize = 2;
+    const UPPER: usize = 4;
+    const WIDTH: usize = Self::LOWER + 1 + Self::UPPER;
+
+    fn new(n: usize) -> Self {
+        Self {
+            rows: vec![[0.0; Self::WIDTH]; n],
+        }
+    }
+
+    /// Gaussian elimination with partial pivoting inside the band.
+    fn solve(mut self, mut b: Vec<f64>) -> Result<Vec<f64>, ValueError> {
+        let singular = || ValueError::InvalidArgument("matrix is singular".into());
+        let n = b.len();
+        for col in 0..n {
+            let below = col + 1..(col + 1 + Self::LOWER).min(n);
+            let right = col..(col + 1 + Self::UPPER).min(n);
+            let mut pivot = col;
+            for row in below.clone() {
+                if self[(row, col)].abs() > self[(pivot, col)].abs() {
+                    pivot = row;
+                }
+            }
+            if self[(pivot, col)].abs() < 1e-300 {
+                return Err(singular());
+            }
+            if pivot != col {
+                for k in right.clone() {
+                    let swapped = self[(pivot, k)];
+                    self[(pivot, k)] = self[(col, k)];
+                    self[(col, k)] = swapped;
+                }
+                b.swap(col, pivot);
+            }
+            for row in below {
+                let factor = self[(row, col)] / self[(col, col)];
+                if factor == 0.0 {
+                    continue;
+                }
+                for k in right.clone().skip(1) {
+                    let value = self[(col, k)];
+                    self[(row, k)] -= factor * value;
+                }
+                b[row] -= factor * b[col];
+            }
+        }
+        for row in (0..n).rev() {
+            let mut sum = b[row];
+            for col in row + 1..(row + 1 + Self::UPPER).min(n) {
+                sum -= self[(row, col)] * b[col];
+            }
+            b[row] = sum / self[(row, row)];
+        }
+        if b.iter().any(|v| !v.is_finite()) {
+            return Err(ValueError::NonFiniteResult);
+        }
+        Ok(b)
+    }
+}
+
+impl std::ops::Index<(usize, usize)> for BandMatrix {
+    type Output = f64;
+
+    fn index(&self, (row, col): (usize, usize)) -> &f64 {
+        &self.rows[row][col + Self::LOWER - row]
+    }
+}
+
+impl std::ops::IndexMut<(usize, usize)> for BandMatrix {
+    fn index_mut(&mut self, (row, col): (usize, usize)) -> &mut f64 {
+        &mut self.rows[row][col + Self::LOWER - row]
+    }
 }
 
 fn eval_cubic_spline(vx: &[f64], vy: &[f64], second: &[f64], x: f64) -> Result<f64, ValueError> {

@@ -141,18 +141,20 @@ fn normalize_condition(
 ) -> Result<Condition, SymbolicError> {
     Ok(match condition {
         Condition::NonZero(expr) => {
-            Condition::NonZero(normalize_budgeted_cancel(expr, budget, cancel)?)
+            Condition::NonZero(normalize_budgeted_cancel(expr.clone(), budget, cancel)?)
         }
         Condition::Positive(expr) => {
-            Condition::Positive(normalize_budgeted_cancel(expr, budget, cancel)?)
+            Condition::Positive(normalize_budgeted_cancel(expr.clone(), budget, cancel)?)
         }
-        Condition::Real(expr) => Condition::Real(normalize_budgeted_cancel(expr, budget, cancel)?),
+        Condition::Real(expr) => {
+            Condition::Real(normalize_budgeted_cancel(expr.clone(), budget, cancel)?)
+        }
         Condition::Integer(expr) => {
-            Condition::Integer(normalize_budgeted_cancel(expr, budget, cancel)?)
+            Condition::Integer(normalize_budgeted_cancel(expr.clone(), budget, cancel)?)
         }
         Condition::NotEqual { lhs, rhs } => Condition::NotEqual {
-            lhs: normalize_budgeted_cancel(lhs, budget, cancel)?,
-            rhs: normalize_budgeted_cancel(rhs, budget, cancel)?,
+            lhs: normalize_budgeted_cancel(lhs.clone(), budget, cancel)?,
+            rhs: normalize_budgeted_cancel(rhs.clone(), budget, cancel)?,
         },
     })
 }
@@ -182,7 +184,7 @@ fn rewrite_node(
             }
             if child_changed {
                 normalize_budgeted_cancel(
-                    &SymbolicExpr::Add(new_children),
+                    SymbolicExpr::Add(new_children),
                     state.budget,
                     state.cancel,
                 )?
@@ -199,7 +201,7 @@ fn rewrite_node(
             }
             if child_changed {
                 normalize_budgeted_cancel(
-                    &SymbolicExpr::Mul(new_children),
+                    SymbolicExpr::Mul(new_children),
                     state.budget,
                     state.cancel,
                 )?
@@ -213,7 +215,7 @@ fn rewrite_node(
             child_changed = new_base != **base || new_exponent != **exponent;
             if child_changed {
                 normalize_budgeted_cancel(
-                    &SymbolicExpr::Pow {
+                    SymbolicExpr::Pow {
                         base: Box::new(new_base),
                         exponent: Box::new(new_exponent),
                     },
@@ -233,7 +235,7 @@ fn rewrite_node(
             }
             if child_changed {
                 normalize_budgeted_cancel(
-                    &SymbolicExpr::Call {
+                    SymbolicExpr::Call {
                         function: function.clone(),
                         args: new_args,
                     },
@@ -251,7 +253,7 @@ fn rewrite_node(
             let new_magnitude = rewrite_node(magnitude, rules, state, depth + 1)?;
             if new_magnitude != **magnitude {
                 normalize_budgeted_cancel(
-                    &SymbolicExpr::Quantity {
+                    SymbolicExpr::Quantity {
                         magnitude: Box::new(new_magnitude),
                         dimension: *dimension,
                     },
@@ -283,7 +285,7 @@ fn rewrite_node(
         let Some(result) = rule.apply(&rebuilt, &mut context)? else {
             continue;
         };
-        let normalized = normalize_budgeted_cancel(&result.expr, state.budget, state.cancel)?;
+        let normalized = normalize_budgeted_cancel(result.expr, state.budget, state.cancel)?;
         if normalized == rebuilt {
             continue;
         }
@@ -1310,7 +1312,7 @@ impl RewriteRule for PythagoreanRule {
                     let replacement = SymbolicExpr::Exact(coeff_first);
                     remaining.push(replacement);
                     let rewritten = normalize_budgeted_cancel(
-                        &SymbolicExpr::Add(remaining),
+                        SymbolicExpr::Add(remaining),
                         context.budget,
                         context.cancel,
                     )?;

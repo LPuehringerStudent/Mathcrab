@@ -4,10 +4,12 @@ use mathcrab_core::CompareOp;
 
 use crate::ParseError;
 
+/// One token. Names borrow from the source text, so producing and comparing
+/// them never allocates.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Tok {
+pub(crate) enum Tok<'a> {
     Num(f64),
-    Ident(String),
+    Ident(&'a str),
     Str(String),
     Bool(bool),
     Op(char),
@@ -30,24 +32,36 @@ pub(crate) enum Tok {
     DotDot,
 }
 
-fn lex_string(chars: &[char], start: usize) -> Result<(String, usize), ParseError> {
+/// Character starting at byte offset `at`, if any.
+#[inline]
+fn char_at(src: &str, at: usize) -> Option<char> {
+    match src.as_bytes().get(at) {
+        Some(byte) if byte.is_ascii() => Some(char::from(*byte)),
+        Some(_) => src[at..].chars().next(),
+        None => None,
+    }
+}
+
+/// Decode the string literal whose opening quote is at byte `start`, returning
+/// its text and the offset after the closing quote.
+fn lex_string(src: &str, start: usize) -> Result<(String, usize), ParseError> {
+    let unterminated = || ParseError {
+        pos: start,
+        message: "unterminated string literal".into(),
+    };
     let mut out = String::new();
     let mut i = start + 1;
-    while i < chars.len() {
-        let c = chars[i];
-        i += 1;
-        if c == '"' {
+    loop {
+        // Copy the run up to the next quote or escape in one piece.
+        let run = src[i..].find(['"', '\\']).ok_or_else(unterminated)?;
+        out.push_str(&src[i..i + run]);
+        i += run + 1;
+        if src.as_bytes()[i - 1] == b'"' {
             return Ok((out, i));
         }
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        if i >= chars.len() {
-            break;
-        }
-        let escape = chars[i];
-        i += 1;
+        let escape = char_at(src, i).ok_or_else(unterminated)?;
+        let escape_pos = i;
+        i += escape.len_utf8();
         match escape {
             'n' => out.push('\n'),
             'r' => out.push('\r'),
@@ -56,26 +70,17 @@ fn lex_string(chars: &[char], start: usize) -> Result<(String, usize), ParseErro
             '\\' => out.push('\\'),
             '"' => out.push('"'),
             'u' => {
-                if chars.get(i) != Some(&'{') {
+                if src.as_bytes().get(i) != Some(&b'{') {
                     return Err(ParseError {
                         pos: i,
                         message: "expected '{' after \\u".into(),
                     });
                 }
-                i += 1;
-                let hex_start = i;
-                while i < chars.len() && chars[i] != '}' {
-                    i += 1;
-                }
-                if i >= chars.len() {
-                    return Err(ParseError {
-                        pos: start,
-                        message: "unterminated string literal".into(),
-                    });
-                }
-                let hex: String = chars[hex_start..i].iter().collect();
-                i += 1;
-                let code = u32::from_str_radix(&hex, 16).map_err(|_| ParseError {
+                let hex_start = i + 1;
+                let len = src[hex_start..].find('}').ok_or_else(unterminated)?;
+                let hex = &src[hex_start..hex_start + len];
+                i = hex_start + len + 1;
+                let code = u32::from_str_radix(hex, 16).map_err(|_| ParseError {
                     pos: hex_start,
                     message: format!("bad unicode escape {hex:?}"),
                 })?;
@@ -87,227 +92,169 @@ fn lex_string(chars: &[char], start: usize) -> Result<(String, usize), ParseErro
             }
             other => {
                 return Err(ParseError {
-                    pos: i - 1,
+                    pos: escape_pos,
                     message: format!("unknown escape sequence \\{other}"),
                 });
             }
         }
     }
-    Err(ParseError {
-        pos: start,
-        message: "unterminated string literal".into(),
-    })
 }
 
 fn is_ident_start(c: char) -> bool {
-    c != 'ᵀ' && (c.is_alphabetic() || matches!(c, '_' | '°' | '℃' | '℉' | '∂'))
+    c.is_ascii_alphabetic()
+        || (c != 'ᵀ' && (c.is_alphabetic() || matches!(c, '_' | '°' | '℃' | '℉' | '∂')))
 }
 
 fn is_ident_continue(c: char) -> bool {
-    c != 'ᵀ' && (c.is_alphanumeric() || matches!(c, '_' | '°' | '℃' | '℉' | '∂'))
+    c.is_ascii_digit() || is_ident_start(c) || (!c.is_ascii() && c.is_alphanumeric() && c != 'ᵀ')
 }
 
-pub(crate) fn lex(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
-    let chars: Vec<char> = src.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() || c == '\\' {
-            // Backslash is the Mathcad equation line-break marker and does not
-            // contribute an operand in linear source.
-            i += 1;
-        } else if c.is_ascii_digit()
-            || (c == '.' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
-        {
-            let start = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < chars.len() && chars[i] == '.' && !(i + 1 < chars.len() && chars[i + 1] == '.') {
-                i += 1;
-                while i < chars.len() && chars[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
-                let mut j = i + 1;
-                if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
-                    j += 1;
-                }
-                let mut has_digits = false;
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    j += 1;
-                    has_digits = true;
-                }
-                if !has_digits {
-                    return Err(ParseError {
-                        pos: start,
-                        message: "incomplete exponent in number literal".into(),
-                    });
-                }
-                i = j;
-            }
-            if chars.get(i) == Some(&'.') && chars.get(i + 1) != Some(&'.') {
-                return Err(ParseError {
-                    pos: i,
-                    message: "malformed number literal".into(),
-                });
-            }
-            let s: String = chars[start..i].iter().collect();
-            let n: f64 = s.parse().map_err(|_| ParseError {
-                pos: start,
-                message: format!("bad number {s:?}"),
-            })?;
-            if !n.is_finite() {
-                return Err(ParseError {
-                    pos: start,
-                    message: format!("number is not finite: {s}"),
-                });
-            }
-            out.push((start, Tok::Num(n)));
-        } else if is_ident_start(c) {
-            if c == '∂' && chars.get(i + 1).is_some_and(|n| !is_ident_continue(*n)) {
-                out.push((i, Tok::Ident("∂".into())));
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < chars.len() && is_ident_continue(chars[i]) {
-                i += 1;
-            }
-            let s: String = chars[start..i].iter().collect();
-            let tok = match s.as_str() {
-                "true" => Tok::Bool(true),
-                "false" => Tok::Bool(false),
-                _ => Tok::Ident(s),
-            };
-            out.push((start, tok));
-        } else if c == '"' {
-            let (value, next) = lex_string(&chars, i)?;
-            out.push((i, Tok::Str(value)));
-            i = next;
-        } else if c == '∞' {
-            out.push((i, Tok::Ident("∞".into())));
-            i += 1;
-        } else if c == 'ᵀ' {
-            out.push((i, Tok::Transpose));
-            i += 1;
-        } else if c == '⁻' && chars.get(i + 1) == Some(&'¹') {
-            out.push((i, Tok::Inverse));
-            i += 2;
-        } else if c == '≡' {
-            out.push((i, Tok::GlobalDefine));
-            i += 1;
-        } else if c == '=' && chars.get(i + 1) == Some(&'=') && chars.get(i + 2) == Some(&'=') {
-            out.push((i, Tok::GlobalDefine));
-            i += 3;
-        } else if c == ':' && chars.get(i + 1) == Some(&'=') {
-            out.push((i, Tok::Define));
-            i += 2;
-        } else if c == '=' {
-            if chars.get(i + 1) == Some(&'=') {
-                out.push((i, Tok::Compare(CompareOp::Eq)));
-                i += 2;
-            } else if chars.get(i + 1) == Some(&'≡') {
-                out.push((i, Tok::GlobalDefine));
-                i += 2;
-            } else {
-                out.push((i, Tok::Op('=')));
-                i += 1;
-            }
-        } else if c == '!' {
-            if chars.get(i + 1) == Some(&'=') {
-                out.push((i, Tok::Compare(CompareOp::Ne)));
-                i += 2;
-            } else {
-                out.push((i, Tok::Not));
-                i += 1;
-            }
-        } else if c == '<' {
-            if chars.get(i + 1) == Some(&'-') {
-                out.push((i, Tok::LocalAssign));
-                i += 2;
-            } else if chars.get(i + 1) == Some(&'=') {
-                out.push((i, Tok::Compare(CompareOp::Le)));
-                i += 2;
-            } else {
-                out.push((i, Tok::Compare(CompareOp::Lt)));
-                i += 1;
-            }
-        } else if c == '>' {
-            if chars.get(i + 1) == Some(&'=') {
-                out.push((i, Tok::Compare(CompareOp::Ge)));
-                i += 2;
-            } else {
-                out.push((i, Tok::Compare(CompareOp::Gt)));
-                i += 1;
-            }
-        } else if c == '-' && chars.get(i + 1) == Some(&'>') {
-            out.push((i, Tok::SymbolicArrow));
-            i += 2;
-        } else if c == '→' {
-            out.push((i, Tok::SymbolicArrow));
-            i += 1;
-        } else if c == '←' {
-            out.push((i, Tok::LocalAssign));
-            i += 1;
-        } else if c == '×' || c == '⨯' {
-            out.push((i, Tok::Cross));
-            i += 1;
-        } else if c == '∠' {
-            out.push((i, Tok::Polar));
-            i += 1;
-        } else if c == '⊕' {
-            out.push((i, Tok::Xor));
-            i += 1;
-        } else if c == '∈' {
-            out.push((i, Tok::ElementOf));
-            i += 1;
-        } else if matches!(c, '∫' | '∑' | '∏' | '∇') {
-            out.push((i, Tok::Symbol(c)));
-            i += 1;
-        } else if c == '≤' {
-            out.push((i, Tok::Compare(CompareOp::Le)));
-            i += 1;
-        } else if c == '≥' {
-            out.push((i, Tok::Compare(CompareOp::Ge)));
-            i += 1;
-        } else if c == '≠' {
-            out.push((i, Tok::Compare(CompareOp::Ne)));
-            i += 1;
-        } else if c == '&' && chars.get(i + 1) == Some(&'&') {
-            out.push((i, Tok::And));
-            i += 2;
-        } else if c == '|' {
-            if chars.get(i + 1) == Some(&'|') {
-                out.push((i, Tok::Or));
-                i += 2;
-            } else {
-                out.push((i, Tok::Op('|')));
-                i += 1;
-            }
-        } else if c == '.' && chars.get(i + 1) == Some(&'.') {
-            out.push((i, Tok::DotDot));
-            i += 2;
-        } else if c == '\u{0304}' || c == '\u{0305}' || c == '‾' || c == '¯' {
-            out.push((i, Tok::Conjugate));
-            i += 1;
-        } else if c == '÷' {
-            out.push((i, Tok::Op('÷')));
-            i += 1;
-        } else if c == '·' || c == '⋅' {
-            out.push((i, Tok::Op('*')));
-            i += 1;
-        } else if "+-*/^(),[];{}%=⟨⟩".contains(c) {
-            out.push((i, Tok::Op(c)));
-            i += 1;
-        } else {
+/// Byte offset of the first position at or after `from` that is not a digit.
+#[inline]
+fn skip_digits(bytes: &[u8], from: usize) -> usize {
+    from + bytes[from..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count()
+}
+
+/// Lex the number literal at byte `start`, returning its value and end offset.
+fn lex_number(src: &str, start: usize) -> Result<(f64, usize), ParseError> {
+    let bytes = src.as_bytes();
+    let mut i = skip_digits(bytes, start);
+    // A second dot makes this a range operator (`0..5`), not a fraction.
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1) != Some(&b'.') {
+        i = skip_digits(bytes, i + 1);
+    }
+    // Every integer below 2^53 is exact, so the general decimal conversion is
+    // only needed for fractions, exponents and longer digit runs.
+    let mut plain_integer = i - start <= 15 && !bytes[start..i].contains(&b'.');
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        plain_integer = false;
+        let digits = i + 1 + usize::from(matches!(bytes.get(i + 1), Some(b'+' | b'-')));
+        i = skip_digits(bytes, digits);
+        if i == digits {
             return Err(ParseError {
-                pos: i,
-                message: format!("unexpected character {c:?}"),
+                pos: start,
+                message: "incomplete exponent in number literal".into(),
             });
         }
+    }
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1) != Some(&b'.') {
+        return Err(ParseError {
+            pos: i,
+            message: "malformed number literal".into(),
+        });
+    }
+    let text = &src[start..i];
+    if plain_integer {
+        let value = text
+            .bytes()
+            .fold(0_u64, |value, digit| value * 10 + u64::from(digit - b'0'));
+        return Ok((value as f64, i));
+    }
+    let value: f64 = text.parse().map_err(|_| ParseError {
+        pos: start,
+        message: format!("bad number {text:?}"),
+    })?;
+    if !value.is_finite() {
+        return Err(ParseError {
+            pos: start,
+            message: format!("number is not finite: {text}"),
+        });
+    }
+    Ok((value, i))
+}
+
+/// Split `src` into tokens tagged with their byte offset. Error positions are
+/// byte offsets too; the caller converts them to character offsets.
+pub(crate) fn lex(src: &str) -> Result<Vec<(usize, Tok<'_>)>, ParseError> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(src.len() / 2 + 1);
+    let mut i = 0;
+    while let Some(c) = char_at(src, i) {
+        let after = i + c.len_utf8();
+        // Backslash is the Mathcad equation line-break marker and does not
+        // contribute an operand in linear source.
+        if c == ' ' || c == '\\' || c.is_whitespace() {
+            i = after;
+            continue;
+        }
+        if is_ident_start(c) {
+            let mut end = after;
+            while let Some(next) = char_at(src, end)
+                && is_ident_continue(next)
+            {
+                end += next.len_utf8();
+            }
+            let tok = match &src[i..end] {
+                "true" => Tok::Bool(true),
+                "false" => Tok::Bool(false),
+                name => Tok::Ident(name),
+            };
+            out.push((i, tok));
+            i = end;
+            continue;
+        }
+        let next = bytes.get(after).copied();
+        if c.is_ascii_digit() || (c == '.' && next.is_some_and(|n| n.is_ascii_digit())) {
+            let (value, end) = lex_number(src, i)?;
+            out.push((i, Tok::Num(value)));
+            i = end;
+            continue;
+        }
+        // `len` is the byte length of the whole operator.
+        let one = c.len_utf8();
+        let (tok, len) = match (c, next) {
+            ('"', _) => {
+                let (value, end) = lex_string(src, i)?;
+                (Tok::Str(value), end - i)
+            }
+            (':', Some(b'=')) => (Tok::Define, 2),
+            ('=', Some(b'=')) if bytes.get(after + 1) == Some(&b'=') => (Tok::GlobalDefine, 3),
+            ('=', Some(b'=')) => (Tok::Compare(CompareOp::Eq), 2),
+            ('=', _) if src[after..].starts_with('≡') => (Tok::GlobalDefine, 1 + '≡'.len_utf8()),
+            ('!', Some(b'=')) => (Tok::Compare(CompareOp::Ne), 2),
+            ('!', _) => (Tok::Not, 1),
+            ('<', Some(b'-')) => (Tok::LocalAssign, 2),
+            ('<', Some(b'=')) => (Tok::Compare(CompareOp::Le), 2),
+            ('<', _) => (Tok::Compare(CompareOp::Lt), 1),
+            ('>', Some(b'=')) => (Tok::Compare(CompareOp::Ge), 2),
+            ('>', _) => (Tok::Compare(CompareOp::Gt), 1),
+            ('-', Some(b'>')) => (Tok::SymbolicArrow, 2),
+            ('&', Some(b'&')) => (Tok::And, 2),
+            ('|', Some(b'|')) => (Tok::Or, 2),
+            ('.', Some(b'.')) => (Tok::DotDot, 2),
+            (
+                '+' | '-' | '*' | '/' | '^' | '(' | ')' | ',' | '[' | ']' | ';' | '{' | '}' | '%'
+                | '=' | '|' | '÷' | '⟨' | '⟩',
+                _,
+            ) => (Tok::Op(c), one),
+            ('·' | '⋅', _) => (Tok::Op('*'), one),
+            ('∞', _) => (Tok::Ident(&src[i..after]), one),
+            ('ᵀ', _) => (Tok::Transpose, one),
+            ('⁻', _) if src[after..].starts_with('¹') => (Tok::Inverse, one + '¹'.len_utf8()),
+            ('≡', _) => (Tok::GlobalDefine, one),
+            ('→', _) => (Tok::SymbolicArrow, one),
+            ('←', _) => (Tok::LocalAssign, one),
+            ('×' | '⨯', _) => (Tok::Cross, one),
+            ('∠', _) => (Tok::Polar, one),
+            ('⊕', _) => (Tok::Xor, one),
+            ('∈', _) => (Tok::ElementOf, one),
+            ('∫' | '∑' | '∏' | '∇', _) => (Tok::Symbol(c), one),
+            ('≤', _) => (Tok::Compare(CompareOp::Le), one),
+            ('≥', _) => (Tok::Compare(CompareOp::Ge), one),
+            ('≠', _) => (Tok::Compare(CompareOp::Ne), one),
+            ('\u{0304}' | '\u{0305}' | '‾' | '¯', _) => (Tok::Conjugate, one),
+            _ => {
+                return Err(ParseError {
+                    pos: i,
+                    message: format!("unexpected character {c:?}"),
+                });
+            }
+        };
+        out.push((i, tok));
+        i += len;
     }
     Ok(out)
 }

@@ -38,7 +38,7 @@ const BIP0: Dd = Dd {
 #[inline(never)]
 pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Result<Value, ValueError>> {
     Some(match name {
-        "j0" => unary_bessel("J0", args, |x| j_int(0, x)),
+        "j0" => unary_bessel("J0", args, j0_real),
         "j1" => unary_bessel("J1", args, |x| j_int(1, x)),
         "y0" => unary_bessel("Y0", args, |x| y_int(0, x)),
         "y1" => unary_bessel("Y1", args, |x| y_int(1, x)),
@@ -58,6 +58,11 @@ pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Result<Value, Value
         "dbi" => unary_airy("dBi", args, AiryKind::DBi),
         _ => return None,
     })
+}
+
+/// Bessel function of the first kind and order zero.
+pub(crate) fn j0_real(x: f64) -> Result<f64, ValueError> {
+    j_int(0, x)
 }
 
 fn unary_bessel(
@@ -220,6 +225,38 @@ fn j0_j1_y0_y1_series(x: f64) -> Result<(f64, f64, f64, f64), ValueError> {
     ))
 }
 
+/// `J_order(x)` for order 0 or 1 and small positive `x`.
+///
+/// Sums the same series as [`j0_j1_y0_y1_series`] with the same stopping rule,
+/// but tracks the other order only in plain precision and skips `Y` entirely.
+fn j01_series(order: u32, x: f64) -> Result<f64, ValueError> {
+    let half = Dd::new(x).div_f64(2.0);
+    let x2_4 = half.mul(half);
+    let first = f64::from(order);
+    let (mut term, other_first) = if order == 0 {
+        (Dd::new(1.0), half.hi)
+    } else {
+        (half, 1.0)
+    };
+    let mut other = other_first;
+    let mut sum = term;
+    let mut other_sum = other;
+    let mut max_abs = 1.0_f64;
+    for k in 1..=500 {
+        let kf = f64::from(k);
+        term = term.mul(x2_4).div_f64(kf * (kf + first)).neg();
+        sum = sum.add(term);
+        other *= -x2_4.hi / (kf * (kf + 1.0 - first));
+        other_sum += other;
+        max_abs = max_abs.max(sum.hi.abs()).max(other_sum.abs());
+        let limit = 1e-34 * max_abs;
+        if term.hi.abs() <= limit && other.abs() <= limit && k > 2 {
+            break;
+        }
+    }
+    require_finite_f64(sum.to_f64())
+}
+
 fn jy_asymptotic(nu: f64, x: f64) -> Result<(f64, f64), ValueError> {
     if x <= 0.0 || x.is_nan() {
         return Err(ValueError::InvalidArgument(
@@ -348,8 +385,12 @@ fn j_int(x_sign_abs: u32, x: f64) -> Result<f64, ValueError> {
     let sign = if x < 0.0 && n % 2 == 1 { -1.0 } else { 1.0 };
     let ax = x.abs();
     if n <= 1 {
-        let (j0, j1, _, _) = j0_j1_y0_y1(ax)?;
-        return Ok(sign * if n == 0 { j0 } else { j1 });
+        let value = if ax <= 15.0 {
+            j01_series(n, ax)?
+        } else {
+            jy_asymptotic(f64::from(n), ax)?.0
+        };
+        return Ok(sign * value);
     }
     if ax <= 30.0 {
         return j_series_int(n, ax).map(|v| sign * v);
