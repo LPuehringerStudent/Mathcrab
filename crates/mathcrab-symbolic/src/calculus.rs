@@ -8,7 +8,13 @@ use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpo
 use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
 use crate::poly::RationalFunction;
+use crate::sampling;
 use crate::util;
+
+mod definite;
+mod patterns;
+
+pub(crate) use patterns::sign_hint;
 
 /// Result of a symbolic calculus operation with side conditions that were
 /// required for the transformation to be valid.
@@ -594,21 +600,80 @@ impl<'a> IntCtx<'a> {
             let integrated = self.integrate(&rest, variable, depth + 1)?;
             return util::mul(vec![coefficient, integrated], self.budget, self.cancel);
         }
-        if let Some(result) = self.try_rational(&expr, variable)? {
-            return self.norm(&result);
+        match self.try_rational(&expr, variable) {
+            Ok(Some(result)) => return self.norm(&result),
+            Ok(None) | Err(SymbolicError::Unsupported { .. }) => {}
+            Err(error) => return Err(error),
         }
         if depth < self.max_depth {
+            if let Some(result) = self.try_linear_radical(&expr, variable, depth)? {
+                return self.norm(&result);
+            }
+            if let Some(result) = self.try_quadratic_denominator(&expr, variable)? {
+                return self.norm(&result);
+            }
+            if let Some(result) = self.try_linear_factors(&expr, variable)? {
+                return self.norm(&result);
+            }
             if let Some(result) = self.try_substitution(&expr, variable, depth)? {
+                return self.norm(&result);
+            }
+            if let Some(result) = self.try_quadratic_radical(&expr, variable)? {
                 return self.norm(&result);
             }
             if let Some(result) = self.try_parts(&expr, variable, depth)? {
                 return self.norm(&result);
+            }
+            if let Some(sum) = self.trig_product_to_sum(&expr, variable)?
+                && sum != expr
+            {
+                return self.integrate(&sum, variable, depth + 1);
+            }
+            // A product of sums may only be integrable term by term.
+            let expanded = util::tidy(&expr, self.budget, self.cancel).and_then(|tidied| {
+                crate::keywords::expand_expression(&tidied, self.budget, self.cancel)
+            })?;
+            if expanded != expr {
+                return self.integrate(&expanded, variable, depth + 4);
             }
         }
         Err(SymbolicError::Unsupported {
             operation: "integrate",
             reason: "no elementary antiderivative found in the supported subset".into(),
         })
+    }
+
+    /// Differentiate the result back and compare a few real samples.
+    fn check_antiderivative(
+        &self,
+        integral: &SymbolicExpr,
+        integrand: &SymbolicExpr,
+        variable: &Symbol,
+    ) -> Result<(), SymbolicError> {
+        let mut difference = [self.diff_once(integral, variable)?, integrand.clone()];
+        let mut parameters = integrand.symbols();
+        parameters.remove(variable);
+        for (index, parameter) in parameters.iter().enumerate() {
+            let value = util::rational(13 + 7 * index as i128, 10, self.budget)?;
+            for side in &mut difference {
+                *side = util::substitute_var(side, parameter, &value, self.budget, self.cancel)?;
+            }
+        }
+        for at in [0.37, 0.83, 1.71, 4.3, -0.61] {
+            let at = sampling::Complex::real(at);
+            let sample = |side: &SymbolicExpr| sampling::sample(side, variable, at);
+            let (Some(left), Some(right)) = (sample(&difference[0]), sample(&difference[1])) else {
+                continue;
+            };
+            let gap = (left.re - right.re).hypot(left.im - right.im);
+            if right.im == 0.0 && left.im == 0.0 && gap > 1.0e-6 * right.abs().max(1.0) {
+                return Err(SymbolicError::Unsupported {
+                    operation: "integrate",
+                    reason: "the candidate antiderivative failed verification".into(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn split_constant_factor(
@@ -1030,32 +1095,10 @@ impl<'a> IntCtx<'a> {
                         Some(util::sub(u_times, u, self.budget, self.cancel)?)
                     }
                     BuiltinFunction::Log10 => {
-                        let ten = util::integer(10, self.budget)?;
-                        let ln_ten = util::builtin(
-                            BuiltinFunction::Ln,
-                            vec![ten],
-                            self.budget,
-                            self.cancel,
-                        )?;
-                        let u_times =
-                            util::mul(vec![u.clone(), expr.clone()], self.budget, self.cancel)?;
-                        let diff = util::sub(u_times, u, self.budget, self.cancel)?;
-                        let denominator = util::integer(10, self.budget)?;
-                        let _ = denominator;
-                        Some(util::div(diff, ln_ten, self.budget, self.cancel)?)
+                        Some(self.formula("$u*log10($u) - $u/ln(10)", &[("u", &u)])?)
                     }
                     BuiltinFunction::Log2 => {
-                        let two = util::integer(2, self.budget)?;
-                        let ln_two = util::builtin(
-                            BuiltinFunction::Ln,
-                            vec![two],
-                            self.budget,
-                            self.cancel,
-                        )?;
-                        let u_times =
-                            util::mul(vec![u.clone(), expr.clone()], self.budget, self.cancel)?;
-                        let diff = util::sub(u_times, u, self.budget, self.cancel)?;
-                        Some(util::div(diff, ln_two, self.budget, self.cancel)?)
+                        Some(self.formula("$u*log2($u) - $u/ln(2)", &[("u", &u)])?)
                     }
                     BuiltinFunction::Sqrt => {
                         let u_pow = util::pow(
@@ -1085,27 +1128,7 @@ impl<'a> IntCtx<'a> {
                             self.cancel,
                         )?)
                     }
-                    BuiltinFunction::Abs => {
-                        let u_squared = util::pow(
-                            u.clone(),
-                            util::integer(2, self.budget)?,
-                            self.budget,
-                            self.cancel,
-                        )?;
-                        let abs_u = util::builtin(
-                            BuiltinFunction::Abs,
-                            vec![u.clone()],
-                            self.budget,
-                            self.cancel,
-                        )?;
-                        let product = util::mul(vec![u_squared, abs_u], self.budget, self.cancel)?;
-                        Some(util::div(
-                            product,
-                            util::integer(2, self.budget)?,
-                            self.budget,
-                            self.cancel,
-                        )?)
-                    }
+                    BuiltinFunction::Abs => Some(self.formula("$u*abs($u)/2", &[("u", &u)])?),
                     BuiltinFunction::Atan2
                     | BuiltinFunction::Sign
                     | BuiltinFunction::Floor
@@ -1197,7 +1220,7 @@ impl<'a> IntCtx<'a> {
                     self.cancel,
                 )?))
             }
-            _ => Ok(None),
+            _ => self.function_power(builtin, power, &u),
         }
     }
 
@@ -1500,10 +1523,20 @@ impl<'a> IntCtx<'a> {
                 });
             }
             if discriminant.is_positive() {
-                return Err(SymbolicError::Unsupported {
-                    operation: "integrate",
-                    reason: "quadratic factor has real roots and was not split".into(),
-                });
+                // Irrational roots: partial fractions stop at the quadratic.
+                let numerator = patterns::dense_to_expr(&numerator_scaled, variable, self)?;
+                let base = patterns::dense_to_expr(&factor_monic, variable, self)?;
+                let power = util::integer(i128::from(multiplicity), self.budget)?;
+                let term = self.formula(
+                    "$p/$q^$n",
+                    &[("p", &numerator), ("q", &base), ("n", &power)],
+                )?;
+                return self
+                    .try_quadratic_denominator(&term, variable)?
+                    .ok_or_else(|| SymbolicError::Unsupported {
+                        operation: "integrate",
+                        reason: "quadratic factor has irrational roots".into(),
+                    });
             }
             // Hermite-style reduction for repeated irreducible quadratic
             // factors: reduce powers via the standard I_k recurrence.
@@ -1727,8 +1760,25 @@ impl<'a> IntCtx<'a> {
             if du.is_zero() {
                 continue;
             }
-            let Some(remaining) = divide_by_factor(expr, &du, self.budget, self.cancel)? else {
-                continue;
+            let remaining = match divide_by_factor(expr, &du, self.budget, self.cancel)? {
+                Some(remaining) => remaining,
+                None if expr.node_count() > 60 => continue,
+                None => {
+                    // Cancel the polynomial part on its own; a transcendental
+                    // factor would keep the whole quotient unreduced.
+                    let factors = match expr {
+                        SymbolicExpr::Mul(factors) => factors.as_slice(),
+                        single => std::slice::from_ref(single),
+                    };
+                    let (algebraic, rest): (Vec<_>, Vec<_>) =
+                        factors.iter().cloned().partition(is_algebraic);
+                    let algebraic = util::mul(algebraic, self.budget, self.cancel)?;
+                    let ratio = util::div(algebraic, du, self.budget, self.cancel)?;
+                    let ratio = util::tidy(&ratio, self.budget, self.cancel)?;
+                    let rest = util::mul(rest, self.budget, self.cancel)?;
+                    let ratio = util::mul(vec![ratio, rest], self.budget, self.cancel)?;
+                    util::tidy(&ratio, self.budget, self.cancel)?
+                }
             };
             let temp = Symbol::new(format!("__mc_u{depth}"));
             let replaced = util::replace_subexpr(
@@ -1745,7 +1795,9 @@ impl<'a> IntCtx<'a> {
             }
             let integrated = match self.integrate(&replaced, &temp, depth + 1) {
                 Ok(value) => value,
-                Err(SymbolicError::Unsupported { .. }) => continue,
+                Err(SymbolicError::Unsupported { .. } | SymbolicError::Overflow { .. }) => {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             let substituted =
@@ -1832,7 +1884,7 @@ impl<'a> IntCtx<'a> {
         &mut self,
         expr: &SymbolicExpr,
         variable: &Symbol,
-        _depth: usize,
+        depth: usize,
     ) -> Result<SymbolicExpr, SymbolicError> {
         if let Some(result) = self.try_table(expr, variable)? {
             return self.norm(&result);
@@ -1841,8 +1893,11 @@ impl<'a> IntCtx<'a> {
             return self.norm(&result);
         }
         if let Some((coefficient, rest)) = self.split_constant_factor(expr, variable)? {
-            let integrated = self.integrate_table_or_rational(&rest, variable, _depth + 1)?;
+            let integrated = self.integrate_table_or_rational(&rest, variable, depth + 1)?;
             return util::mul(vec![coefficient, integrated], self.budget, self.cancel);
+        }
+        if let Some(result) = self.try_linear_radical(expr, variable, depth)? {
+            return self.norm(&result);
         }
         if let Some(result) = self.try_rational(expr, variable)? {
             return self.norm(&result);
@@ -1852,6 +1907,20 @@ impl<'a> IntCtx<'a> {
             reason: "integration-by-parts auxiliary integral is not elementary in this subset"
                 .into(),
         })
+    }
+}
+
+/// Numbers and symbols joined by sums, products and exact powers.
+fn is_algebraic(expr: &SymbolicExpr) -> bool {
+    match expr {
+        SymbolicExpr::Exact(_) | SymbolicExpr::Symbol(_) => true,
+        SymbolicExpr::Add(children) | SymbolicExpr::Mul(children) => {
+            children.iter().all(is_algebraic)
+        }
+        SymbolicExpr::Pow { base, exponent } => {
+            is_algebraic(base) && matches!(exponent.as_ref(), SymbolicExpr::Exact(_))
+        }
+        _ => false,
     }
 }
 
@@ -1869,6 +1938,9 @@ fn collect_candidates(expr: &SymbolicExpr, variable: &Symbol, output: &mut Vec<S
     }
     match expr {
         SymbolicExpr::Add(children) | SymbolicExpr::Mul(children) => {
+            if matches!(expr, SymbolicExpr::Add(_)) {
+                output.push(expr.clone());
+            }
             for child in children {
                 collect_candidates(child, variable, output);
             }
@@ -1994,11 +2066,31 @@ pub(crate) fn integrate_expression(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<CalculusResult, SymbolicError> {
+    integrate_checked(expr, variable, lower, upper, budget, cancel).map_err(|error| match error {
+        // Trial rewrites can outgrow exact integers without the integral
+        // itself being too large; report that as "not found".
+        SymbolicError::Overflow { .. } => SymbolicError::Unsupported {
+            operation: "integrate",
+            reason: "coefficients grew beyond exact arithmetic".into(),
+        },
+        other => other,
+    })
+}
+
+fn integrate_checked(
+    expr: &SymbolicExpr,
+    variable: &Symbol,
+    lower: Option<&SymbolicExpr>,
+    upper: Option<&SymbolicExpr>,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<CalculusResult, SymbolicError> {
     let normalized = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     match (lower, upper) {
         (None, None) => {
             let mut ctx = IntCtx::new(budget, cancel);
             let integrated = ctx.integrate(&normalized, variable, 1)?;
+            ctx.check_antiderivative(&integrated, &normalized, variable)?;
             Ok(CalculusResult {
                 expr: integrated,
                 conditions: ctx.conditions.into_iter().collect(),
@@ -2016,21 +2108,7 @@ pub(crate) fn integrate_expression(
                     conditions: Vec::new(),
                 });
             }
-            if has_discontinuity(&normalized, variable, lower, upper, budget, cancel)? {
-                return Err(SymbolicError::Unsupported {
-                    operation: "integrate",
-                    reason: "integrand has a discontinuity in the integration interval".into(),
-                });
-            }
-            let mut ctx = IntCtx::new(budget, cancel);
-            let antiderivative = ctx.integrate(&normalized, variable, 1)?;
-            let at_upper = util::substitute_var(&antiderivative, variable, upper, budget, cancel)?;
-            let at_lower = util::substitute_var(&antiderivative, variable, lower, budget, cancel)?;
-            let value = util::sub(at_upper, at_lower, budget, cancel)?;
-            Ok(CalculusResult {
-                expr: value,
-                conditions: ctx.conditions.into_iter().collect(),
-            })
+            definite::definite_integral(&normalized, variable, lower, upper, budget, cancel)
         }
         _ => Err(SymbolicError::InvalidInput {
             message: "both lower and upper integration bounds are required".into(),
@@ -2038,90 +2116,13 @@ pub(crate) fn integrate_expression(
     }
 }
 
-fn has_discontinuity(
+/// Replace products and powers of sines and cosines with linear arguments in
+/// `variable` by a sum of single ones, when there are any.
+pub(crate) fn linearize_trigonometric(
     expr: &SymbolicExpr,
     variable: &Symbol,
-    lower: &SymbolicExpr,
-    upper: &SymbolicExpr,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
-) -> Result<bool, SymbolicError> {
-    let Some(rf) = RationalFunction::from_expr(expr, budget, cancel)? else {
-        return Ok(false);
-    };
-    if rf.denominator.is_one() {
-        return Ok(false);
-    }
-    let mut variables = rf.numerator.variables();
-    variables.extend(rf.denominator.variables());
-    if variables.iter().any(|symbol| symbol != variable) {
-        return Ok(false);
-    }
-    let lower_value = crate::numeric::evaluate_f64(lower).ok();
-    let upper_value = crate::numeric::evaluate_f64(upper).ok();
-    let (Some(lower_value), Some(upper_value)) = (lower_value, upper_value) else {
-        return Ok(false);
-    };
-    let Some((_, denominator_dense)) = rf.denominator.to_univariate(budget)? else {
-        return Err(SymbolicError::Unsupported {
-            operation: "integrate",
-            reason: "cannot check discontinuities of a multivariate denominator".into(),
-        });
-    };
-    let (_, factors) = crate::poly::factor_univariate_dense(&denominator_dense, budget, cancel)?;
-    let tolerance = 1.0e-12 * (lower_value.abs().max(upper_value.abs()).max(1.0));
-    let (lo, hi) = if lower_value <= upper_value {
-        (lower_value, upper_value)
-    } else {
-        (upper_value, lower_value)
-    };
-    for (factor, _) in factors {
-        let degree = factor.len().saturating_sub(1);
-        let mut roots = Vec::new();
-        match degree {
-            0 => {}
-            1 => {
-                let c0 = factor[0];
-                let c1 = factor[1];
-                if let Ok(root) = c0.neg(budget)?.div(c1, budget)?.to_f64() {
-                    roots.push(root);
-                }
-            }
-            2 => {
-                let c0 = factor[0];
-                let c1 = factor[1];
-                let c2 = factor[2];
-                let discriminant = c1.mul(c1, budget)?.sub(
-                    ExactRational::integer_with_budget(4, budget)?
-                        .mul(c2, budget)?
-                        .mul(c0, budget)?,
-                    budget,
-                )?;
-                if !discriminant.is_negative()
-                    && let Ok(root) = discriminant.to_f64()
-                {
-                    let sqrt = root.sqrt();
-                    let two_c2 = ExactRational::integer_with_budget(2, budget)?.mul(c2, budget)?;
-                    let minus_b = c1.neg(budget)?;
-                    let denom = two_c2.to_f64()?;
-                    let base = minus_b.to_f64()?;
-                    roots.push((-base - sqrt) / denom);
-                    roots.push((-base + sqrt) / denom);
-                }
-            }
-            _ => {
-                return Err(SymbolicError::Unsupported {
-                    operation: "integrate",
-                    reason: "cannot verify discontinuity for rational denominator degree > 2"
-                        .into(),
-                });
-            }
-        }
-        for root in roots {
-            if root >= lo - tolerance && root <= hi + tolerance {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+) -> Result<Option<SymbolicExpr>, SymbolicError> {
+    IntCtx::new(budget, cancel).trig_product_to_sum(expr, variable)
 }

@@ -118,7 +118,7 @@ fn rewrite_rectangular_and_polar_forms() {
     assert_complex_close(value, Complex::new(1.0, 2.0), 1.0e-10);
     assert_eq!(render(&rewrite("-3", "polar")), "3*exp(pi*i)",);
     let context = SymbolicContext::default();
-    let result = context.rewrite(&parse("sin(i*x)"), RewriteTarget::Polar, &NoCancel);
+    let result = context.rewrite(&parse("f(i*x)"), RewriteTarget::Polar, &NoCancel);
     assert!(matches!(
         result,
         Err(SymbolicError::Unsupported {

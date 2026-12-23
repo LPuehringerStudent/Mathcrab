@@ -544,6 +544,17 @@ impl SymbolicContext {
         )
     }
 
+    /// Shorten a computed result for display: exact special values, collected
+    /// exponentials and roots, and the shorter of the factored and expanded
+    /// forms. The value is unchanged wherever the input is defined.
+    pub fn present(
+        &self,
+        expr: &SymbolicExpr,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        crate::present::tidy(expr, &self.limits, cancel)
+    }
+
     /// Compute a truncated Taylor/Laurent series around a point.
     pub fn series(
         &self,

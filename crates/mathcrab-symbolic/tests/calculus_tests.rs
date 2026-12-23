@@ -338,7 +338,6 @@ fn integration_unsupported_and_bounded() {
         "sin(x)/x",
         "ln(ln(x))",
         "exp(x)/x",
-        "sin(x)^3",
         "sin(x)/(1 + x^2)",
     ] {
         let result = context.integrate(&parse(input), &x(), None, None, &NoCancel);
