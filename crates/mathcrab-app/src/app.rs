@@ -143,7 +143,7 @@ use crate::icons::Icon;
 use crate::layout_map::MathGeometry;
 use crate::page_grid::PageGrid;
 use crate::page_presentation::{self, HeaderFooterBand};
-use crate::page_setup::{MAX_MARGIN_PT, Margins, PageOrientation, PageSetup, PageSize};
+use crate::page_setup::{Margins, PageSetup};
 use crate::plot_ui::{
     self, PlotFieldId, PlotHover, PlotRenderData, add_trace as plot_add_trace,
     remove_trace as plot_remove_trace,
@@ -195,10 +195,12 @@ use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 mod canvas;
 mod chrome;
 mod context_menu;
+mod dialogs;
 mod functions_panel;
 mod header_footer;
 mod header_footer_images;
 mod menus;
+mod page_setup_dialog;
 mod ribbon;
 
 use canvas::{CrosshairStep, RegionChromePaint, RegionDrag, paint_region_chrome};
@@ -1166,7 +1168,7 @@ pub struct MathcrabApp {
     error_trace: ErrorTrace,
     recovery_pending: Vec<RecoverySnapshot>,
     last_autosave_ms: u64,
-    page_setup_dialog: Option<PageSetup>,
+    page_setup_dialog: Option<page_setup_dialog::PageSetupDraft>,
     display_dialog: Option<DisplaySettingsDraft>,
     shortcuts_dialog_open: bool,
     about_dialog_open: bool,
@@ -2029,16 +2031,6 @@ impl MathcrabApp {
         self.finish_structural("page setup", before)
     }
 
-    /// Open the page-setup dialog with a draft of the current preferences.
-    pub fn open_page_setup_dialog(&mut self) {
-        self.finish_editing();
-        self.page_setup_dialog = Some(self.preferences.page_setup.sanitized());
-        self.display_dialog = None;
-        self.shortcuts_dialog_open = false;
-        self.about_dialog_open = false;
-        self.dialog_focus_pending = true;
-    }
-
     /// Open the display-preferences dialog with a draft of current settings.
     pub fn open_display_dialog(&mut self) {
         self.finish_editing();
@@ -2532,45 +2524,6 @@ impl MathcrabApp {
             .snap(position, (INSERTION_BOX.width, INSERTION_BOX.height))
     }
 
-    /// Page setup used for PDF export: document pages and worksheet margins
-    /// for imported documents, or the persisted page setup otherwise.
-    fn effective_export_page_setup(&self) -> Option<PageSetup> {
-        let worksheet = &self.document.worksheet;
-        if worksheet.page_margins.is_none() {
-            return Some(self.preferences.page_setup);
-        }
-        let page = worksheet.pages.first().copied().unwrap_or_default();
-        if !page.width.is_finite() || !page.height.is_finite() {
-            return None;
-        }
-        let (short, long) = if page.width <= page.height {
-            (page.width, page.height)
-        } else {
-            (page.height, page.width)
-        };
-        let size = if (short - PageSize::Letter.portrait_dimensions_pt().0).abs() < 1.0
-            && (long - PageSize::Letter.portrait_dimensions_pt().1).abs() < 1.0
-        {
-            PageSize::Letter
-        } else if (short - PageSize::A4.portrait_dimensions_pt().0).abs() < 1.0
-            && (long - PageSize::A4.portrait_dimensions_pt().1).abs() < 1.0
-        {
-            PageSize::A4
-        } else {
-            return None;
-        };
-        let orientation = if page.width > page.height {
-            PageOrientation::Landscape
-        } else {
-            PageOrientation::Portrait
-        };
-        Some(PageSetup {
-            size,
-            orientation,
-            margins: self.effective_margins(),
-        })
-    }
-
     fn export_context(&self) -> crate::export::ExportContext {
         crate::export::ExportContext {
             file_name: page_presentation::file_name_display(
@@ -2611,7 +2564,6 @@ impl MathcrabApp {
         let path = path.as_ref();
         self.sync_sheet_if_needed();
         let context = self.pdf_export_context();
-        let setup = self.effective_export_page_setup();
         match export_pdf_with_presentation_to_path(
             path,
             &self.document.worksheet.title,
@@ -2621,7 +2573,8 @@ impl MathcrabApp {
             &self.document.worksheet.header_footer,
             &context,
             selection,
-            setup.as_ref(),
+            // The pages of the worksheet are the paper: PDF and screen agree.
+            None,
         ) {
             Ok(report) => {
                 self.status_error = None;
@@ -2653,7 +2606,6 @@ impl MathcrabApp {
     ) -> Result<Vec<u8>, crate::export::ExportError> {
         self.sync_sheet_if_needed();
         let context = self.pdf_export_context();
-        let setup = self.effective_export_page_setup();
         export_pdf_with_presentation(
             &self.document.worksheet.title,
             &self.document.worksheet.pages,
@@ -2662,7 +2614,8 @@ impl MathcrabApp {
             &self.document.worksheet.header_footer,
             &context,
             selection,
-            setup.as_ref(),
+            // The pages of the worksheet are the paper: PDF and screen agree.
+            None,
         )
     }
 
@@ -2863,7 +2816,6 @@ impl MathcrabApp {
         let path = self.temp_pdf_path();
         self.sync_sheet_if_needed();
         let context = self.pdf_export_context();
-        let setup = self.effective_export_page_setup();
         match export_pdf_with_presentation_to_path(
             &path,
             &self.document.worksheet.title,
@@ -2873,7 +2825,8 @@ impl MathcrabApp {
             &self.document.worksheet.header_footer,
             &context,
             selection,
-            setup.as_ref(),
+            // The pages of the worksheet are the paper: PDF and screen agree.
+            None,
         ) {
             Ok(report) => {
                 self.status_error = None;
@@ -9617,121 +9570,6 @@ impl MathcrabApp {
         } else if cancel {
             self.cancel_close_pending();
         }
-    }
-
-    fn show_page_setup_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.page_setup_dialog else {
-            return;
-        };
-        let mut apply = false;
-        let mut apply_document = false;
-        let mut reset_defaults = false;
-        let mut cancel = false;
-        let focus_pending = self.dialog_focus_pending;
-        egui::Modal::new(egui::Id::unique("mathcrab-page-setup-dialog")).show(ctx, |ui| {
-            ui.set_min_width(380.0);
-            ui.heading("Page setup");
-            ui.label("Page size");
-            ui.horizontal(|ui| {
-                let letter = ui.radio_value(&mut draft.size, PageSize::Letter, "Letter");
-                if focus_pending {
-                    letter.request_focus();
-                }
-                ui.radio_value(&mut draft.size, PageSize::A4, "A4");
-            });
-            ui.label("Orientation");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut draft.orientation, PageOrientation::Portrait, "Portrait");
-                ui.radio_value(
-                    &mut draft.orientation,
-                    PageOrientation::Landscape,
-                    "Landscape",
-                );
-            });
-            ui.separator();
-            ui.label("Margins (points)");
-            ui.add(
-                egui::Slider::new(&mut draft.margins.top, 0.0..=MAX_MARGIN_PT)
-                    .text("Top margin (pt)"),
-            )
-            .on_hover_text("Distance from the top page edge to the content area");
-            ui.add(
-                egui::Slider::new(&mut draft.margins.right, 0.0..=MAX_MARGIN_PT)
-                    .text("Right margin (pt)"),
-            )
-            .on_hover_text("Distance from the right page edge to the content area");
-            ui.add(
-                egui::Slider::new(&mut draft.margins.bottom, 0.0..=MAX_MARGIN_PT)
-                    .text("Bottom margin (pt)"),
-            )
-            .on_hover_text("Distance from the bottom page edge to the content area");
-            ui.add(
-                egui::Slider::new(&mut draft.margins.left, 0.0..=MAX_MARGIN_PT)
-                    .text("Left margin (pt)"),
-            )
-            .on_hover_text("Distance from the left page edge to the content area");
-            let setup = draft.sanitized();
-            let grid = PageGrid::new(
-                setup.page(),
-                setup.margins.fitted_to_grid(setup.page()),
-                mathcrab_document::GridSize::Standard,
-            );
-            let square = if mathcrab_document::is_us_paper(setup.page()) {
-                "0.2 in"
-            } else {
-                "5 mm"
-            };
-            ui.label(format!(
-                "Preview: {setup}, {} × {} whole squares of {square}. The margins give or take less than \
-                 half a square so that none is cut off.",
-                grid.columns, grid.rows
-            ));
-            ui.label("Existing document pages are not changed unless you apply them below; the setup always drives PDF export.");
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Apply")
-                    .on_hover_text("Save page setup preferences and apply them to new, blank and future pages")
-                    .clicked()
-                {
-                    apply = true;
-                }
-                if ui
-                    .button("Apply to document pages")
-                    .on_hover_text("Also rewrite every page of the current document; recorded as one undo step")
-                    .clicked()
-                {
-                    apply_document = true;
-                }
-                if ui
-                    .button("Reset defaults")
-                    .on_hover_text("Restore Letter, Portrait and 72 pt margins in the dialog")
-                    .clicked()
-                {
-                    reset_defaults = true;
-                }
-                if ui
-                    .button("Cancel")
-                    .on_hover_text("Close without applying changes (Esc)")
-                    .clicked()
-                {
-                    cancel = true;
-                }
-            });
-        });
-        if reset_defaults {
-            draft = PageSetup::default();
-        }
-        if cancel {
-            self.close_dialogs();
-            return;
-        }
-        if apply || apply_document {
-            let _ = self.update_page_setup(draft, apply_document);
-            self.close_dialogs();
-            return;
-        }
-        self.page_setup_dialog = Some(draft);
-        self.dialog_focus_pending = false;
     }
 
     fn show_display_dialog(&mut self, ctx: &egui::Context) {

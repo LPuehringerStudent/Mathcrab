@@ -28,48 +28,149 @@ pub const MIN_CONTENT_HEIGHT_PT: f32 = 72.0;
 /// Tolerance used when comparing page dimensions in points.
 pub const PAGE_DIMENSION_EPSILON_PT: f32 = 0.01;
 
-/// Supported physical page sizes.
+/// Supported physical page sizes: those of Mathcad Prime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PageSize {
+    /// ISO A5, 148 x 210 mm.
+    A5,
+    /// ISO A4, 210 x 297 mm (595.276 x 841.89 pt portrait).
+    A4,
+    /// ISO A3, 297 x 420 mm.
+    A3,
+    /// ISO A2, 420 x 594 mm.
+    A2,
+    /// ISO A1, 594 x 841 mm.
+    A1,
     /// US Letter, 8.5 x 11 inches (612 x 792 pt portrait).
     #[default]
     Letter,
-    /// ISO A4, 210 x 297 mm (595.276 x 841.89 pt portrait).
-    A4,
+    /// US Legal, 8.5 x 14 inches.
+    Legal,
+    /// US Ledger, 11 x 17 inches.
+    Ledger,
 }
 
 impl PageSize {
+    /// Metric sizes, small to large.
+    pub const METRIC: [Self; 5] = [Self::A5, Self::A4, Self::A3, Self::A2, Self::A1];
+    /// US sizes, small to large.
+    pub const US: [Self; 3] = [Self::Letter, Self::Legal, Self::Ledger];
+
     /// Parse a preference token; unknown tokens return `None`.
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "letter" | "us-letter" => Some(Self::Letter),
-            "a4" => Some(Self::A4),
-            _ => None,
+        let value = value.trim().to_ascii_lowercase();
+        if value == "us-letter" {
+            return Some(Self::Letter);
         }
+        (Self::METRIC.into_iter())
+            .chain(Self::US)
+            .find(|size| size.as_str() == value)
     }
 
     /// Stable serialized preference token.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Letter => "letter",
+            Self::A5 => "a5",
             Self::A4 => "a4",
+            Self::A3 => "a3",
+            Self::A2 => "a2",
+            Self::A1 => "a1",
+            Self::Letter => "letter",
+            Self::Legal => "legal",
+            Self::Ledger => "ledger",
         }
     }
 
     /// Human-readable display label.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Letter => "Letter",
+            Self::A5 => "A5",
             Self::A4 => "A4",
+            Self::A3 => "A3",
+            Self::A2 => "A2",
+            Self::A1 => "A1",
+            Self::Letter => "Letter",
+            Self::Legal => "Legal",
+            Self::Ledger => "Ledger",
+        }
+    }
+
+    /// Whether the size is measured in inches.
+    pub fn is_us(self) -> bool {
+        Self::US.contains(&self)
+    }
+
+    /// Portrait dimensions as printed on the pack: millimetres or inches.
+    pub fn portrait_dimensions(self) -> (f32, f32) {
+        match self {
+            Self::A5 => (148.0, 210.0),
+            Self::A4 => (210.0, 297.0),
+            Self::A3 => (297.0, 420.0),
+            Self::A2 => (420.0, 594.0),
+            Self::A1 => (594.0, 841.0),
+            Self::Letter => (8.5, 11.0),
+            Self::Legal => (8.5, 14.0),
+            Self::Ledger => (11.0, 17.0),
         }
     }
 
     /// Portrait dimensions `(width, height)` in points.
     pub fn portrait_dimensions_pt(self) -> (f32, f32) {
-        match self {
-            Self::Letter => (LETTER_WIDTH_PT, LETTER_HEIGHT_PT),
-            Self::A4 => (A4_WIDTH_PT, A4_HEIGHT_PT),
+        if self == Self::A4 {
+            // Kept exactly as existing files store it.
+            return (A4_WIDTH_PT, A4_HEIGHT_PT);
         }
+        let (width, height) = self.portrait_dimensions();
+        let unit = self.unit_pt();
+        (width * unit, height * unit)
+    }
+
+    /// Points in the unit of the size: a millimetre or an inch.
+    pub fn unit_pt(self) -> f32 {
+        if self.is_us() {
+            72.0
+        } else {
+            mathcrab_document::POINTS_PER_CM / 10.0
+        }
+    }
+}
+
+/// Ready-made margins, as in Mathcad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarginPreset {
+    /// Half the normal margins.
+    Narrow,
+    /// 25 mm on metric paper, 1 in on US paper.
+    Normal,
+    /// Twice the normal margins.
+    Wide,
+}
+
+impl MarginPreset {
+    /// All presets, narrow to wide.
+    pub const ALL: [Self; 3] = [Self::Narrow, Self::Normal, Self::Wide];
+
+    /// Human-readable display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Narrow => "Narrow",
+            Self::Normal => "Normal",
+            Self::Wide => "Wide",
+        }
+    }
+
+    /// The margins this preset stands for on a paper size.
+    pub fn margins(self, size: PageSize) -> Margins {
+        let normal = if size.is_us() {
+            DEFAULT_MARGIN_PT
+        } else {
+            25.0 * size.unit_pt()
+        };
+        Margins::uniform(match self {
+            Self::Narrow => normal / 2.0,
+            Self::Normal => normal,
+            Self::Wide => normal * 2.0,
+        })
     }
 }
 
@@ -208,6 +309,47 @@ impl Default for PageSetup {
 }
 
 impl PageSetup {
+    /// Setup that describes an existing page, or `None` for a paper size the
+    /// app does not know.
+    pub fn of_page(page: Page, margins: Margins) -> Option<Self> {
+        (PageSize::METRIC.into_iter())
+            .chain(PageSize::US)
+            .flat_map(|size| {
+                [PageOrientation::Portrait, PageOrientation::Landscape].map(|orientation| Self {
+                    size,
+                    orientation,
+                    margins,
+                })
+            })
+            .find(|setup| {
+                let (width, height) = setup.page_dimensions_pt();
+                (page.width - width).abs() < 1.0 && (page.height - height).abs() < 1.0
+            })
+    }
+
+    /// The preset that gives the same page, if any.
+    pub fn margin_preset(&self) -> Option<MarginPreset> {
+        let fitted = |margins: Margins| {
+            let margins = margins.fitted_to_grid(self.page());
+            [margins.top, margins.right, margins.bottom, margins.left]
+        };
+        let own = fitted(self.margins);
+        MarginPreset::ALL.into_iter().find(|preset| {
+            let other = fitted(preset.margins(self.size));
+            (own.iter().zip(other)).all(|(a, b)| (a - b).abs() < 0.5)
+        })
+    }
+
+    /// Change the paper size. A margin preset stays the same preset.
+    pub fn with_size(mut self, size: PageSize) -> Self {
+        let preset = self.margin_preset();
+        self.size = size;
+        if let Some(preset) = preset {
+            self.margins = preset.margins(size);
+        }
+        self
+    }
+
     /// Clamp margins and reject invalid values deterministically.
     pub fn sanitized(&self) -> Self {
         let (width, height) = self.page_dimensions_pt();
@@ -394,7 +536,10 @@ mod tests {
     fn tokens_parse_and_round_trip() {
         assert_eq!(PageSize::parse("Letter"), Some(PageSize::Letter));
         assert_eq!(PageSize::parse(" a4 "), Some(PageSize::A4));
-        assert_eq!(PageSize::parse("legal"), None);
+        for size in PageSize::METRIC.into_iter().chain(PageSize::US) {
+            assert_eq!(PageSize::parse(size.as_str()), Some(size));
+        }
+        assert_eq!(PageSize::parse("legal-ish"), None);
         assert_eq!(
             PageOrientation::parse("LANDSCAPE"),
             Some(PageOrientation::Landscape)
@@ -402,6 +547,43 @@ mod tests {
         assert_eq!(PageOrientation::parse("sideways"), None);
         assert_eq!(PageSize::A4.as_str(), "a4");
         assert_eq!(PageOrientation::Landscape.as_str(), "landscape");
+    }
+
+    #[test]
+    fn margin_presets_survive_a_change_of_paper() {
+        for preset in MarginPreset::ALL {
+            let letter = PageSetup {
+                margins: preset.margins(PageSize::Letter),
+                ..PageSetup::default()
+            };
+            assert_eq!(letter.margin_preset(), Some(preset));
+            for size in PageSize::METRIC.into_iter().chain(PageSize::US) {
+                let changed = letter.with_size(size);
+                assert_eq!(changed.margin_preset(), Some(preset), "{size:?}");
+                // What a worksheet stores is recognised again.
+                let stored = PageSetup {
+                    margins: changed.margins.fitted_to_grid(changed.page()),
+                    ..changed
+                };
+                assert_eq!(stored.margin_preset(), Some(preset), "{size:?}");
+                let found = PageSetup::of_page(changed.page(), changed.margins);
+                assert_eq!(found, Some(changed));
+            }
+        }
+        let own = PageSetup {
+            margins: Margins {
+                left: 110.0,
+                ..Margins::uniform(DEFAULT_MARGIN_PT)
+            },
+            ..PageSetup::default()
+        };
+        assert_eq!(own.margin_preset(), None);
+        assert_eq!(own.with_size(PageSize::A4).margins, own.margins);
+        let odd = Page {
+            width: 500.0,
+            height: 500.0,
+        };
+        assert_eq!(PageSetup::of_page(odd, own.margins), None);
     }
 
     #[test]

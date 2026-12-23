@@ -2838,7 +2838,7 @@ fn toolbar_theme_button_cycles_system_light_dark_and_persists_each_step() {
 }
 
 #[test]
-fn page_setup_dialog_cancel_reset_and_slider_clamping() {
+fn page_setup_window_cancels_resets_and_refuses_impossible_margins() {
     let dir = temp_dir("page-setup-dialog");
     let prefs_path = dir.join("preferences.conf");
     let mut harness = build_harness(app_in(&dir, None));
@@ -2850,11 +2850,7 @@ fn page_setup_dialog_cancel_reset_and_slider_clamping() {
     harness.run();
     harness.get_by_label("A4").click();
     harness.run();
-    assert!(
-        harness
-            .query_by_label_contains("Preview: A4 portrait")
-            .is_some()
-    );
+    assert!(harness.query_by_label_contains("A4 portrait").is_some());
     harness.get_by_label("Cancel").click();
     harness.run();
     assert!(!harness.state().page_setup_dialog_open());
@@ -2863,32 +2859,33 @@ fn page_setup_dialog_cancel_reset_and_slider_clamping() {
         PageSetup::default()
     );
 
-    // Reset defaults restores Letter/Portrait/36 pt in the draft.
+    // Reset restores Letter, portrait and normal margins in the draft.
     harness.get_by_label("Page setup…").click();
     harness.run();
     harness.get_by_label("A4").click();
     harness.run();
     harness.get_by_label("Landscape").click();
     harness.run();
-    harness.get_by_label("Reset defaults").click();
+    harness.get_by_label("Reset").click();
     harness.run();
-    assert!(
-        harness
-            .query_by_label_contains("Preview: Letter portrait")
-            .is_some()
-    );
+    assert!(harness.query_by_label_contains("Letter portrait").is_some());
 
-    // Margin sliders cannot exceed the sanitized maximum, and the applied
-    // setup keeps a usable content area.
-    let slider = harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Left margin (pt)");
-    slider.set_value_accesskit(10_000.0);
-    harness.run();
+    // A margin that is too large is refused and the last good one stays.
+    for value in ["1.5", "90"] {
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Left margin")
+            .click();
+        harness.run();
+        harness.event(egui::Event::Text(value.to_owned()));
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+    }
     harness.get_by_label("Apply").click();
     harness.run();
+    assert!(!harness.state().page_setup_dialog_open());
     let applied = harness.state().preferences().page_setup;
-    assert_eq!(applied, applied.sanitized(), "applied setup is sanitized");
-    assert!(applied.margins.left <= 144.0, "{applied:?}");
-    assert!(applied.margins.left > 36.0, "slider moved: {applied:?}");
+    assert_eq!(applied.margins.left, 108.0, "{applied:?}");
     assert_eq!(load_preferences(&prefs_path).page_setup, applied);
     let _ = fs::remove_dir_all(&dir);
 }

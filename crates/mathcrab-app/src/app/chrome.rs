@@ -25,6 +25,8 @@ pub(super) const TOOL_HEIGHT: f32 = 22.0;
 pub(super) const LARGE_TOOL_HEIGHT: f32 = TOOL_HEIGHT * 3.0;
 /// Font size of Ribbon controls.
 pub(super) const TOOL_FONT_SIZE: f32 = 12.0;
+/// Height of the buttons that finish a dialog or a menu.
+pub(super) const DIALOG_BUTTON_HEIGHT: f32 = 30.0;
 /// Font size of command-bar controls and tabs.
 pub(super) const BAR_FONT_SIZE: f32 = 12.5;
 
@@ -175,6 +177,7 @@ pub(super) struct Tool<'a> {
     keycap: Option<&'static str>,
     font_size: f32,
     min_width: f32,
+    dialog: bool,
 }
 
 impl<'a> Tool<'a> {
@@ -193,6 +196,7 @@ impl<'a> Tool<'a> {
             keycap: None,
             font_size: TOOL_FONT_SIZE,
             min_width: 0.0,
+            dialog: false,
         }
     }
 
@@ -276,6 +280,14 @@ impl<'a> Tool<'a> {
         self
     }
 
+    /// Taller button that finishes a dialog or a menu; outlined unless it is
+    /// the [primary](Self::primary) one.
+    pub(super) fn dialog(mut self) -> Self {
+        self.dialog = true;
+        self.font_size = BAR_FONT_SIZE;
+        self
+    }
+
     /// Width this button will occupy in `ui`.
     pub(super) fn width(&self, ui: &Ui) -> f32 {
         self.measure(ui).width
@@ -291,7 +303,11 @@ impl<'a> Tool<'a> {
             .then(|| layout(self.text.as_ref().unwrap_or(&self.name), self.font_size));
         let keycap = self.keycap.map(|key| layout(key, 10.0));
         let icon_only = label.is_none() && keycap.is_none();
-        let padding = if icon_only { 5.0 } else { 7.0 };
+        let padding = match (self.dialog, icon_only) {
+            (true, _) => 16.0,
+            (false, true) => 5.0,
+            (false, false) => 7.0,
+        };
         let mut width = padding * 2.0;
         if self.icon.is_some() {
             width += GRID;
@@ -314,11 +330,17 @@ impl<'a> Tool<'a> {
         if let Look::Field(field_width) = self.look {
             width = field_width;
         }
+        let full_width = width.max(self.min_width).ceil();
         ToolLayout {
             label,
             keycap,
-            padding,
-            width: width.max(self.min_width).ceil(),
+            // The content of a stretched dialog button is centred.
+            padding: if self.dialog {
+                padding + (full_width - width) / 2.0
+            } else {
+                padding
+            },
+            width: full_width,
         }
     }
 
@@ -403,8 +425,13 @@ impl<'a> Tool<'a> {
             return self.paint_large(ui);
         }
         let layout = self.measure(ui);
+        let height = if self.dialog {
+            DIALOG_BUTTON_HEIGHT
+        } else {
+            TOOL_HEIGHT
+        };
         let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(layout.width, TOOL_HEIGHT), Sense::click());
+            ui.allocate_exact_size(Vec2::new(layout.width, height), Sense::click());
         let enabled = ui.is_enabled();
         response.widget_info(|| {
             WidgetInfo::selected(egui::Role::Button, enabled, self.selected, &self.name)
@@ -455,6 +482,10 @@ impl<'a> Tool<'a> {
             );
         } else {
             painter.rect_filled(rect, TOOL_RADIUS, fill);
+            if self.dialog && !primary {
+                let border = Stroke::new(1.0, palette.field_border);
+                painter.rect_stroke(rect, TOOL_RADIUS, border, StrokeKind::Inside);
+            }
         }
         let mut x = rect.left() + layout.padding;
         let center_y = rect.center().y;

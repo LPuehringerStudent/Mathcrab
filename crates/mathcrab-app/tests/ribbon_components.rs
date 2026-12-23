@@ -224,8 +224,8 @@ fn matrix_picker_inserts_the_pointed_or_typed_size() {
     fixture.click("Math");
     fixture.click("Matrices");
     let grid = fixture.harness.get_by_label("Matrix size").rect();
-    // Cells are 25 points apart: second row, fourth column.
-    let cell = grid.min + egui::vec2(3.5 * 25.0, 1.5 * 25.0);
+    // Second row, fourth column of the 6 × 9 squares.
+    let cell = grid.min + grid.size() * egui::vec2(3.5 / 9.0, 1.5 / 6.0);
     fixture.harness.hover_at(cell);
     fixture.harness.run();
     assert!(
@@ -234,6 +234,14 @@ fn matrix_picker_inserts_the_pointed_or_typed_size() {
             .query_by_label("2 rows × 4 columns")
             .is_some()
     );
+    let field = |fixture: &Fixture, name| {
+        let field = fixture
+            .harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, name);
+        field.accesskit_node().value()
+    };
+    assert_eq!(field(&fixture, "Rows").as_deref(), Some("2"));
+    assert_eq!(field(&fixture, "Columns").as_deref(), Some("4"));
     for pressed in [true, false] {
         fixture.harness.event(egui::Event::PointerButton {
             pos: cell,
@@ -283,7 +291,7 @@ fn contextual_tab_disappears_with_its_selection() {
     assert!(fixture.harness.query_by_label("Matrix").is_none());
     fixture.click("Math");
     fixture.click("Matrices");
-    fixture.click("Insert this size");
+    fixture.click("Insert matrix");
     fixture.click("Matrix");
     assert!(fixture.harness.query_by_label("Insert above").is_some());
     fixture.press(egui::Key::Escape);
