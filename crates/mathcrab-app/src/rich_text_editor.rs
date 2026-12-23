@@ -2919,6 +2919,24 @@ impl RichTextEditor {
         edit.editor.apply(MathEditAction::MoveRight) != MathEditOutcome::NoOp
     }
 
+    /// Move the embedded math caret up through structural slots / lines.
+    pub fn move_embedded_edit_up(&mut self, _extend: bool) -> bool {
+        let Some(edit) = self.embedded_edit.as_mut() else {
+            return false;
+        };
+        edit.select_all = false;
+        edit.editor.apply(MathEditAction::MoveUp) != MathEditOutcome::NoOp
+    }
+
+    /// Move the embedded math caret down through structural slots / lines.
+    pub fn move_embedded_edit_down(&mut self, _extend: bool) -> bool {
+        let Some(edit) = self.embedded_edit.as_mut() else {
+            return false;
+        };
+        edit.select_all = false;
+        edit.editor.apply(MathEditAction::MoveDown) != MathEditOutcome::NoOp
+    }
+
     /// Select all source inside the active embedded math editor.
     pub fn select_all_embedded_edit(&mut self) -> bool {
         let Some(edit) = self.embedded_edit.as_mut() else {
