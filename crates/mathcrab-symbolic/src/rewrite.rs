@@ -193,7 +193,8 @@ fn rewrite_node(
         SymbolicExpr::Exact(_)
         | SymbolicExpr::Approx(_)
         | SymbolicExpr::Symbol(_)
-        | SymbolicExpr::Constant(_) => {}
+        // No rule rewrites a leaf.
+        | SymbolicExpr::Constant(_) => return Ok(false),
     }
     if changed {
         let rebuilt = std::mem::replace(expr, SymbolicExpr::Constant(Constant::Pi));
