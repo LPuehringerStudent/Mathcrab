@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::assume::Condition;
+use crate::assume::{AssumptionSet, Condition};
 use crate::canonical::normalize_budgeted_cancel_ref;
 use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
@@ -11,6 +11,7 @@ use crate::poly::RationalFunction;
 use crate::sampling;
 use crate::util;
 
+mod algebraic;
 mod definite;
 mod patterns;
 
@@ -287,6 +288,25 @@ impl<'a> DiffCtx<'a> {
             self.add_condition(Condition::NonZero(denominator.clone()))?;
             return util::div(numerator, denominator, self.budget, self.cancel);
         }
+        if *builtin == BuiltinFunction::Dirac
+            && let Some(inner) = args.last()
+        {
+            // Δ(n, u)' = Δ(n + 1, u) * u'
+            let inner_derivative = self.diff(inner, variable, depth + 1)?;
+            let order = if args.len() == 2 {
+                argument
+            } else {
+                util::zero()
+            };
+            let order = util::add(vec![order, util::one()], self.budget, self.cancel)?;
+            let raised = util::builtin(
+                BuiltinFunction::Dirac,
+                vec![order, inner.clone()],
+                self.budget,
+                self.cancel,
+            )?;
+            return util::mul(vec![raised, inner_derivative], self.budget, self.cancel);
+        }
         let du = self.diff(&argument, variable, depth + 1)?;
         if du.is_zero() {
             return Ok(util::zero());
@@ -446,13 +466,18 @@ impl<'a> DiffCtx<'a> {
                 util::builtin(BuiltinFunction::Sign, vec![u], self.budget, self.cancel)?
             }
             BuiltinFunction::Sign => util::zero(),
-            BuiltinFunction::Floor | BuiltinFunction::Ceil => {
+            BuiltinFunction::Heaviside => {
+                util::builtin(BuiltinFunction::Dirac, vec![u], self.budget, self.cancel)?
+            }
+            BuiltinFunction::Floor | BuiltinFunction::Ceil | BuiltinFunction::Kronecker => {
                 return Err(SymbolicError::Unsupported {
                     operation: "diff",
                     reason: format!("{builtin} is not differentiable symbolically"),
                 });
             }
-            BuiltinFunction::Atan2 => unreachable!("atan2 handled above"),
+            BuiltinFunction::Atan2 | BuiltinFunction::Dirac => {
+                unreachable!("two-argument functions are handled above")
+            }
         };
         util::mul(vec![outer, du], self.budget, self.cancel)
     }
@@ -600,6 +625,9 @@ impl<'a> IntCtx<'a> {
             let integrated = self.integrate(&rest, variable, depth + 1)?;
             return util::mul(vec![coefficient, integrated], self.budget, self.cancel);
         }
+        if let Some(result) = self.try_step_or_delta(&expr, variable, depth)? {
+            return self.norm(&result);
+        }
         match self.try_rational(&expr, variable) {
             Ok(Some(result)) => return self.norm(&result),
             Ok(None) | Err(SymbolicError::Unsupported { .. }) => {}
@@ -618,6 +646,11 @@ impl<'a> IntCtx<'a> {
             if let Some(result) = self.try_substitution(&expr, variable, depth)? {
                 return self.norm(&result);
             }
+            if algebraic::divides_by_trigonometric_sum(&expr, variable)
+                && let Some(result) = self.try_half_angle(&expr, variable, depth)?
+            {
+                return self.norm(&result);
+            }
             if let Some(result) = self.try_quadratic_radical(&expr, variable)? {
                 return self.norm(&result);
             }
@@ -628,6 +661,9 @@ impl<'a> IntCtx<'a> {
                 && sum != expr
             {
                 return self.integrate(&sum, variable, depth + 1);
+            }
+            if let Some(result) = self.try_half_angle(&expr, variable, depth)? {
+                return self.norm(&result);
             }
             // A product of sums may only be integrable term by term.
             let expanded = util::tidy(&expr, self.budget, self.cancel).and_then(|tidied| {
@@ -1130,6 +1166,9 @@ impl<'a> IntCtx<'a> {
                     }
                     BuiltinFunction::Abs => Some(self.formula("$u*abs($u)/2", &[("u", &u)])?),
                     BuiltinFunction::Atan2
+                    | BuiltinFunction::Heaviside
+                    | BuiltinFunction::Dirac
+                    | BuiltinFunction::Kronecker
                     | BuiltinFunction::Sign
                     | BuiltinFunction::Floor
                     | BuiltinFunction::Ceil => None,
@@ -1547,10 +1586,7 @@ impl<'a> IntCtx<'a> {
                 variable,
             );
         }
-        Err(SymbolicError::Unsupported {
-            operation: "integrate",
-            reason: "irreducible rational factor of degree greater than two".into(),
-        })
+        self.integrate_irreducible_power(&numerator_scaled, &factor_monic, multiplicity, variable)
     }
 
     fn dense_linear_expr(
@@ -2063,18 +2099,20 @@ pub(crate) fn integrate_expression(
     variable: &Symbol,
     lower: Option<&SymbolicExpr>,
     upper: Option<&SymbolicExpr>,
-    budget: &SymbolicBudget,
+    (assumptions, budget): (&AssumptionSet, &SymbolicBudget),
     cancel: &dyn CancelFlag,
 ) -> Result<CalculusResult, SymbolicError> {
-    integrate_checked(expr, variable, lower, upper, budget, cancel).map_err(|error| match error {
-        // Trial rewrites can outgrow exact integers without the integral
-        // itself being too large; report that as "not found".
-        SymbolicError::Overflow { .. } => SymbolicError::Unsupported {
-            operation: "integrate",
-            reason: "coefficients grew beyond exact arithmetic".into(),
+    integrate_checked(expr, variable, lower, upper, (assumptions, budget), cancel).map_err(
+        |error| match error {
+            // Trial rewrites can outgrow exact integers without the integral
+            // itself being too large; report that as "not found".
+            SymbolicError::Overflow { .. } => SymbolicError::Unsupported {
+                operation: "integrate",
+                reason: "coefficients grew beyond exact arithmetic".into(),
+            },
+            other => other,
         },
-        other => other,
-    })
+    )
 }
 
 fn integrate_checked(
@@ -2082,7 +2120,7 @@ fn integrate_checked(
     variable: &Symbol,
     lower: Option<&SymbolicExpr>,
     upper: Option<&SymbolicExpr>,
-    budget: &SymbolicBudget,
+    (assumptions, budget): (&AssumptionSet, &SymbolicBudget),
     cancel: &dyn CancelFlag,
 ) -> Result<CalculusResult, SymbolicError> {
     let normalized = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
@@ -2108,11 +2146,25 @@ fn integrate_checked(
                     conditions: Vec::new(),
                 });
             }
-            definite::definite_integral(&normalized, variable, lower, upper, budget, cancel)
+            definite::definite_integral(
+                &normalized,
+                variable,
+                lower,
+                upper,
+                (assumptions, budget),
+                cancel,
+            )
         }
         _ => Err(SymbolicError::InvalidInput {
             message: "both lower and upper integration bounds are required".into(),
         }),
+    }
+}
+
+fn not_found() -> SymbolicError {
+    SymbolicError::Unsupported {
+        operation: "integrate",
+        reason: "no elementary antiderivative found in the supported subset".into(),
     }
 }
 

@@ -734,7 +734,10 @@ impl<'a> SeriesCtx<'a> {
         builtin: BuiltinFunction,
         arg: LaurentSeries,
     ) -> Result<LaurentSeries, SymbolicError> {
-        if matches!(builtin, BuiltinFunction::Abs | BuiltinFunction::Sign) {
+        if matches!(
+            builtin,
+            BuiltinFunction::Abs | BuiltinFunction::Sign | BuiltinFunction::Heaviside
+        ) {
             let arg = arg.trimmed(self.budget, self.cancel)?;
             let sign = arg
                 .leading()
@@ -744,6 +747,9 @@ impl<'a> SeriesCtx<'a> {
             return match (sign, builtin) {
                 (Some(value), BuiltinFunction::Abs) if value > 0.0 => Ok(arg),
                 (Some(_), BuiltinFunction::Abs) => arg.neg(self.budget, self.cancel),
+                (Some(value), BuiltinFunction::Heaviside) => {
+                    Ok(self.constant(util::integer(i128::from(value > 0.0), self.budget)?))
+                }
                 (Some(value), _) => Ok(self.constant(util::integer(
                     if value > 0.0 { 1 } else { -1 },
                     self.budget,
@@ -852,6 +858,9 @@ impl<'a> SeriesCtx<'a> {
             | BuiltinFunction::Sign
             | BuiltinFunction::Floor
             | BuiltinFunction::Ceil
+            | BuiltinFunction::Heaviside
+            | BuiltinFunction::Dirac
+            | BuiltinFunction::Kronecker
             | BuiltinFunction::Atan2 => Err(SymbolicError::Unsupported {
                 operation: "series",
                 reason: format!("{builtin} is not analytic for a series expansion"),

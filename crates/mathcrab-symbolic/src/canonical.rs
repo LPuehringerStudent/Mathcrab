@@ -1024,7 +1024,7 @@ fn normalize_quantity(
 
 fn normalize_call(
     function: &SymbolicFunction,
-    args: Vec<SymbolicExpr>,
+    mut args: Vec<SymbolicExpr>,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
     depth: usize,
@@ -1096,9 +1096,33 @@ fn normalize_call(
         }
         _ => {}
     }
+    if *builtin == BuiltinFunction::Dirac
+        && matches!(args.last(), Some(SymbolicExpr::Exact(value)) if !value.is_zero())
+    {
+        return Ok(SymbolicExpr::Exact(ExactRational::zero()));
+    }
+    if *builtin == BuiltinFunction::Dirac
+        && args.len() == 2
+        && matches!(&args[0], SymbolicExpr::Exact(order) if order.is_zero())
+    {
+        args.remove(0);
+    }
+    if let (BuiltinFunction::Kronecker, [SymbolicExpr::Exact(m), SymbolicExpr::Exact(n)]) =
+        (builtin, args.as_slice())
+    {
+        return Ok(SymbolicExpr::Exact(ExactRational::integer(i128::from(
+            m == n,
+        ))?));
+    }
     if args.len() == 1 && !has_quantity {
         if let SymbolicExpr::Exact(value) = args[0] {
             match builtin {
+                BuiltinFunction::Heaviside => {
+                    return Ok(SymbolicExpr::Exact(ExactRational::new(
+                        1 + i128::from(value.signum()),
+                        2,
+                    )?));
+                }
                 BuiltinFunction::Abs => {
                     return Ok(SymbolicExpr::Exact(value.abs(budget)?));
                 }

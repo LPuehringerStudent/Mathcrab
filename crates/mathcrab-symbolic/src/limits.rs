@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use crate::assume::{AssumptionSet, Sign};
 use crate::canonical::normalize_budgeted_cancel_ref;
 use crate::command::{LimitDirection, LimitResult};
 use crate::error::{CancelFlag, DomainError, SymbolicBudget, SymbolicError, checkpoint};
@@ -34,12 +35,12 @@ pub(crate) fn limit_expression(
     variable: &Symbol,
     point: &SymbolicExpr,
     direction: LimitDirection,
-    budget: &SymbolicBudget,
+    (assumptions, budget): (&AssumptionSet, &SymbolicBudget),
     cancel: &dyn CancelFlag,
 ) -> Result<LimitResult, SymbolicError> {
     let expr = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     let point = normalize_budgeted_cancel_ref(point, budget, cancel)?;
-    let solver = LimitCtx::new(budget, cancel);
+    let solver = LimitCtx::new(assumptions, budget, cancel);
     let result = if let Some(sign) = util::infinity_symbol(&point) {
         solver.at_infinity(&expr, variable, sign)?
     } else {
@@ -135,6 +136,7 @@ impl Fastest {
 }
 
 struct LimitCtx<'a> {
+    assumptions: &'a AssumptionSet,
     budget: &'a SymbolicBudget,
     cancel: &'a dyn CancelFlag,
     /// The variable tending to `+infinity`.
@@ -146,8 +148,13 @@ struct LimitCtx<'a> {
 }
 
 impl<'a> LimitCtx<'a> {
-    fn new(budget: &'a SymbolicBudget, cancel: &'a dyn CancelFlag) -> Self {
+    fn new(
+        assumptions: &'a AssumptionSet,
+        budget: &'a SymbolicBudget,
+        cancel: &'a dyn CancelFlag,
+    ) -> Self {
         Self {
+            assumptions,
             budget,
             cancel,
             y: Symbol::new("__mc_lim_y"),
@@ -362,6 +369,12 @@ impl<'a> LimitCtx<'a> {
                 util::pow(base, exponent, budget, cancel)
             }
             SymbolicExpr::Call { function, args } => {
+                if let (SymbolicFunction::Builtin(BuiltinFunction::Dirac), [_, arg]) =
+                    (function, args.as_slice())
+                {
+                    // Derivatives of the delta vanish where the delta does.
+                    return self.prepare_call(BuiltinFunction::Dirac, self.prepare(arg)?);
+                }
                 let (SymbolicFunction::Builtin(builtin), [arg]) = (function, args.as_slice())
                 else {
                     return Err(unsupported(format!("no asymptotics known for {function}")));
@@ -418,6 +431,11 @@ impl<'a> LimitCtx<'a> {
             BuiltinFunction::Sign => {
                 return util::integer(i128::from(self.sign(&arg)?), budget);
             }
+            BuiltinFunction::Heaviside => {
+                return util::rational(1 + i128::from(self.sign(&arg)?), 2, budget);
+            }
+            // Zero away from its peak.
+            BuiltinFunction::Dirac if self.sign(&arg)? != 0 => return Ok(util::zero()),
             _ => {}
         }
         let diverges = match self.limit(&arg)? {
@@ -554,9 +572,14 @@ impl<'a> LimitCtx<'a> {
         match sampling::constant_real(expr) {
             Some(value) if value > 1.0e-12 => Ok(1),
             Some(value) if value < -1.0e-12 => Ok(-1),
-            _ => Err(unsupported(format!(
-                "the result depends on the sign of `{expr}`"
-            ))),
+            _ => match self.assumptions.sign_of(expr) {
+                Sign::Positive => Ok(1),
+                Sign::Negative => Ok(-1),
+                Sign::Zero => Ok(0),
+                _ => Err(unsupported(format!(
+                    "the result depends on the sign of `{expr}`; state it with assume"
+                ))),
+            },
         }
     }
 

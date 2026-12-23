@@ -118,7 +118,7 @@ fn finite_f64(value: f64) -> Result<f64, SymbolicError> {
 }
 
 fn evaluate_builtin_f64(builtin: BuiltinFunction, args: &[f64]) -> Result<f64, SymbolicError> {
-    if args.len() != builtin.arity() {
+    if !builtin.accepts(args.len()) {
         return Err(SymbolicError::InvalidInput {
             message: format!(
                 "function '{builtin}' expects {} argument(s), found {}",
@@ -191,6 +191,22 @@ fn evaluate_builtin_f64(builtin: BuiltinFunction, args: &[f64]) -> Result<f64, S
         }
         BuiltinFunction::Floor => first.floor(),
         BuiltinFunction::Ceil => first.ceil(),
+        BuiltinFunction::Heaviside => {
+            if first == 0.0 {
+                0.5
+            } else {
+                f64::from(u8::from(first > 0.0))
+            }
+        }
+        BuiltinFunction::Dirac => {
+            if args[args.len() - 1] == 0.0 {
+                return Err(SymbolicError::Domain(DomainError::FunctionDomain {
+                    function: builtin,
+                }));
+            }
+            0.0
+        }
+        BuiltinFunction::Kronecker => f64::from(u8::from(first == args[1])),
     };
     if result.is_nan() {
         Err(SymbolicError::Domain(DomainError::FunctionDomain {
