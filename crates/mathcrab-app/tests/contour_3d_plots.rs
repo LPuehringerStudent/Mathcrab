@@ -337,7 +337,7 @@ fn ribbon_insert_toggles_and_shortcuts_create_contour_and_3d_plots() {
     let (contour, render) = plot_display(harness.state(), 0);
     assert_eq!(
         contour.plot.traces[0].data_expr.as_deref(),
-        Some("sin(x)*cos(y)")
+        Some("sin(x) * cos(y)")
     );
     assert!(render.is_ok(), "{:?}", render.error);
     assert!(render.evaluated.unwrap().contour.unwrap().grid.is_some());
@@ -349,7 +349,7 @@ fn ribbon_insert_toggles_and_shortcuts_create_contour_and_3d_plots() {
     let (plot3d, render) = plot_display(harness.state(), 1);
     assert_eq!(plot3d.plot.kind, mathcrab_plot::PlotKind::Plot3D);
     assert!(render.is_ok(), "{:?}", render.error);
-    harness.event(egui::Event::Text("sin(sqrt(x^2 + y^2))".into()));
+    harness.event(egui::Event::Paste("sin(sqrt(x^2 + y^2))".into()));
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();

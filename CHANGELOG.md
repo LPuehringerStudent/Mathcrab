@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The expressions and limits around a plot are real math: `sin(x)/x` is a
+  fraction while it is typed, and all shortcuts, templates and symbols of the
+  Math tab work there. The row of a tall expression grows and the plot makes
+  room for it; many expressions go side by side. The curve follows as soon as
+  the expression is complete and stays as it was until then (#199).
+- In a plot, `,` starts the next expression, the arrow keys walk from one to the
+  next, `Tab` goes through empty boxes and then to the next field, and
+  `Backspace` in an empty expression removes it (#199).
 - The caret can go behind the result of `→` with `Right`, `End` or a click.
   `Backspace` there removes the arrow with its result, and so does `Delete` in
   front of it; `=` works the same way. If keywords were typed, the first press
@@ -179,6 +187,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Plots in an exported PDF have the expressions and limits that are around them
+  on screen, and an error is no longer printed on top of the expression (#199).
+- Opening an expression of a plot and leaving it again no longer marks the
+  worksheet as changed.
 - Curves are never joined across a jump, however small it is (`floor(x)`), and
   steep continuous curves are not cut (#198).
 - Only the new plot is selected after inserting it, no longer the block before

@@ -3493,6 +3493,13 @@ impl StructEditor {
         &self.stmt
     }
 
+    /// The empty boxes from left to right.
+    pub fn placeholder_paths(&self) -> Vec<NodePath> {
+        let mut paths = self.leaf_paths();
+        paths.retain(|path| matches!(self.node_at(path), Some(MathEditNode::Placeholder)));
+        paths
+    }
+
     /// Borrow the current edit cursor.
     pub fn cursor(&self) -> &EditCursor {
         &self.cursor
@@ -4853,16 +4860,25 @@ impl StructEditor {
     /// Up/Down: the nearest 2D structure first, then the program line above
     /// or below.
     fn move_line(&mut self, up: bool) -> MathEditOutcome {
+        let start = self.cursor.clone();
         let entered = self.enter_from_after_structure();
         let mut outcome = self.move_vertical(up);
         if outcome == MathEditOutcome::NoOp {
             outcome = self.program_move_line(up);
         }
-        if entered {
-            MathEditOutcome::Changed
-        } else {
-            outcome
+        if entered && outcome == MathEditOutcome::NoOp {
+            let one_line = self.cursor.path.0[start.path.len()..].iter().all(|step| {
+                use PathStep::{BinaryLhs, BinaryRhs, CallArg, ParensInner};
+                matches!(step, BinaryLhs | BinaryRhs | CallArg(_) | ParensInner)
+            });
+            if one_line {
+                // Nothing above or below: stay behind the structure.
+                self.cursor = start;
+            } else {
+                outcome = MathEditOutcome::Changed;
+            }
         }
+        outcome
     }
 
     fn move_vertical(&mut self, up: bool) -> MathEditOutcome {

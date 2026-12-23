@@ -48,6 +48,7 @@ pub mod page_presentation;
 pub mod page_setup;
 mod pdf_fonts;
 pub mod platform;
+pub mod plot_fields;
 pub mod plot_ui;
 pub mod prefs;
 pub mod recalc;

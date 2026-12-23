@@ -46,7 +46,7 @@ impl MathcrabApp {
         let slot = self
             .struct_editor
             .as_ref()
-            .filter(|(id, _)| self.editor.active_region() == Some(*id))
+            .filter(|(id, _)| self.math_region() == Some(*id))
             .and_then(|(id, editor)| {
                 Some(Slot {
                     region_id: *id,
