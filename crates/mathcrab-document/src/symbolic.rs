@@ -257,15 +257,17 @@ pub fn evaluate_symbolic(
         // A definition beyond the engine's limits only disables `explicit`.
         let _ = context.define(symbol, definition.clone());
     }
+    let steps = stack(keywords);
+    // An operator inside the expression may need the assumptions, wherever
+    // the statement gives them.
+    for step in steps.iter().filter(|step| step.name == "assume") {
+        assume(&mut context, step)?;
+    }
     let mut lowering = Lowering::new(&context, seeds);
     let mut current = lowering.value(expr)?;
     let evaluated_operator = lowering.evaluated_operator;
-    let steps = stack(keywords);
     let raw = steps.iter().any(|step| step.has("raw"));
     if steps.iter().all(|step| step.name == "assume") {
-        for step in &steps {
-            assume(&mut context, step)?;
-        }
         if evaluated_operator {
             return if raw {
                 Ok(current)
@@ -277,7 +279,6 @@ pub fn evaluate_symbolic(
     }
     for step in &steps {
         if step.name == "assume" {
-            assume(&mut context, step)?;
             continue;
         }
         current = apply(&mut context, current, step)?;
