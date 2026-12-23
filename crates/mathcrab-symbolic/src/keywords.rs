@@ -36,8 +36,7 @@ pub(crate) fn expand_expression(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    let expanded = expand_inner(expr, budget, cancel, 1)?;
-    normalize(expanded, budget, cancel)
+    expand_inner(expr, budget, cancel, 1)
 }
 
 fn expand_inner(
@@ -257,7 +256,7 @@ fn expand_power(
         }
     }
     if let Some(terms) = expand_monomial_power(&base_terms, exponent, budget) {
-        return sum_of_terms(terms, budget, cancel);
+        return Ok(sum(terms));
     }
     let mut result_terms = vec![SymbolicExpr::Exact(ExactRational::one())];
     let mut power_terms = base_terms;
@@ -275,17 +274,20 @@ fn expand_power(
     sum_of_terms(result_terms, budget, cancel)
 }
 
+fn sum(mut terms: Vec<SymbolicExpr>) -> SymbolicExpr {
+    match terms.len() {
+        1 => terms.swap_remove(0),
+        _ => SymbolicExpr::Add(terms),
+    }
+}
+
 /// Canonical sum of already expanded terms.
 fn sum_of_terms(
-    mut terms: Vec<SymbolicExpr>,
+    terms: Vec<SymbolicExpr>,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    let sum = match terms.len() {
-        1 => terms.swap_remove(0),
-        _ => SymbolicExpr::Add(terms),
-    };
-    normalize(sum, budget, cancel)
+    normalize(sum(terms), budget, cancel)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,57 +1,71 @@
 //! Sparse multivariate polynomials and rational functions over exact rationals.
 
 use std::cmp::Ordering;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::canonical::normalize_budgeted_cancel;
 use crate::error::{CancelFlag, DomainError, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
-use crate::exact::{ExactRational, gcd_u128};
+use crate::exact::{ExactRational, check_rational_bits, divide, gcd_u128};
 use crate::expr::{Symbol, SymbolicExpr};
+
+/// Factor list of a monomial. Most monomials have at most one factor, which is
+/// stored in place; `Many` always holds at least two.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Factors {
+    Unit,
+    One([(Symbol, u32); 1]),
+    Many(Vec<(Symbol, u32)>),
+}
 
 /// A monomial key: a sorted map of symbols to non-negative integer exponents.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Monomial {
-    factors: Vec<(Symbol, u32)>,
+    factors: Factors,
 }
 
 impl Monomial {
     /// Construct a canonical monomial, combining duplicate symbols.
     pub fn new(mut factors: Vec<(Symbol, u32)>) -> Result<Self, SymbolicError> {
+        factors.retain(|(_, exponent)| *exponent != 0);
         factors.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut combined: Vec<(Symbol, u32)> = Vec::new();
-        for (symbol, exponent) in factors {
-            if exponent == 0 {
-                continue;
+        let mut overflow = false;
+        factors.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                match kept.1.checked_add(next.1) {
+                    Some(sum) => kept.1 = sum,
+                    None => overflow = true,
+                }
             }
-            if let Some(last) = combined.last_mut()
-                && last.0 == symbol
-            {
-                last.1 = last
-                    .1
-                    .checked_add(exponent)
-                    .ok_or(SymbolicError::Overflow {
-                        what: "monomial exponent",
-                    })?;
-                continue;
-            }
-            combined.push((symbol, exponent));
+            same
+        });
+        if overflow {
+            return Err(SymbolicError::Overflow {
+                what: "monomial exponent",
+            });
         }
-        Ok(Self { factors: combined })
+        Ok(Self::from_sorted(factors))
+    }
+
+    /// Monomial of strictly ascending symbols with nonzero exponents.
+    fn from_sorted(mut factors: Vec<(Symbol, u32)>) -> Self {
+        let factors = match factors.len() {
+            0 | 1 => factors.pop().map_or(Factors::Unit, |f| Factors::One([f])),
+            _ => Factors::Many(factors),
+        };
+        Self { factors }
     }
 
     /// The unit monomial `1`.
     pub const fn one() -> Self {
         Self {
-            factors: Vec::new(),
+            factors: Factors::Unit,
         }
     }
 
     /// Monomial `symbol`.
     pub fn symbol(symbol: &Symbol) -> Self {
-        Self {
-            factors: vec![(symbol.clone(), 1)],
-        }
+        Self::power(symbol, 1)
     }
 
     /// Monomial `symbol^exponent`.
@@ -60,19 +74,27 @@ impl Monomial {
             Self::one()
         } else {
             Self {
-                factors: vec![(symbol.clone(), exponent)],
+                factors: Factors::One([(symbol.clone(), exponent)]),
             }
         }
     }
 
+    fn is_unit(&self) -> bool {
+        matches!(self.factors, Factors::Unit)
+    }
+
     /// Sorted `(symbol, exponent)` pairs.
     pub fn factors(&self) -> &[(Symbol, u32)] {
-        &self.factors
+        match &self.factors {
+            Factors::Unit => &[],
+            Factors::One(factor) => factor,
+            Factors::Many(factors) => factors,
+        }
     }
 
     /// Total degree.
     pub fn total_degree(&self) -> u64 {
-        self.factors
+        self.factors()
             .iter()
             .map(|(_, exponent)| u64::from(*exponent))
             .sum()
@@ -80,15 +102,15 @@ impl Monomial {
 
     /// Exponent of a symbol (`0` when absent).
     pub fn exponent(&self, symbol: &Symbol) -> u32 {
-        self.factors
-            .binary_search_by(|(candidate, _)| candidate.cmp(symbol))
-            .ok()
-            .map_or(0, |index| self.factors[index].1)
+        self.factors()
+            .iter()
+            .find(|(candidate, _)| candidate == symbol)
+            .map_or(0, |(_, exponent)| *exponent)
     }
 
     /// Symbols occurring in the monomial.
     pub fn variables(&self) -> BTreeSet<Symbol> {
-        self.factors
+        self.factors()
             .iter()
             .map(|(symbol, _)| symbol.clone())
             .collect()
@@ -96,15 +118,19 @@ impl Monomial {
 
     /// Product of two monomials.
     pub fn multiply(&self, rhs: &Self) -> Result<Self, SymbolicError> {
-        if rhs.factors.is_empty() {
-            return Ok(self.clone());
-        }
-        if self.factors.is_empty() {
-            return Ok(rhs.clone());
-        }
+        let (mut lhs, mut rhs) = match (&self.factors, &rhs.factors) {
+            (_, Factors::Unit) => return Ok(self.clone()),
+            (Factors::Unit, _) => return Ok(rhs.clone()),
+            (Factors::One([(symbol, a)]), Factors::One([(other, b)])) if symbol == other => {
+                let exponent = a.checked_add(*b).ok_or(SymbolicError::Overflow {
+                    what: "monomial exponent",
+                })?;
+                return Ok(Self::power(symbol, exponent));
+            }
+            _ => (self.factors(), rhs.factors()),
+        };
         // Merge the two sorted factor lists.
-        let mut factors = Vec::with_capacity(self.factors.len() + rhs.factors.len());
-        let (mut lhs, mut rhs) = (self.factors.as_slice(), rhs.factors.as_slice());
+        let mut factors = Vec::with_capacity(lhs.len() + rhs.len());
         while let ([a, lhs_rest @ ..], [b, rhs_rest @ ..]) = (lhs, rhs) {
             match a.0.cmp(&b.0) {
                 Ordering::Less => {
@@ -126,13 +152,13 @@ impl Monomial {
         }
         factors.extend_from_slice(lhs);
         factors.extend_from_slice(rhs);
-        Ok(Self { factors })
+        Ok(Self::from_sorted(factors))
     }
 
     /// Monomial power.
     pub fn pow(&self, exponent: u32) -> Result<Self, SymbolicError> {
-        let mut factors = Vec::with_capacity(self.factors.len());
-        for (symbol, power) in &self.factors {
+        let mut factors = Vec::with_capacity(self.factors().len());
+        for (symbol, power) in self.factors() {
             factors.push((
                 symbol.clone(),
                 power.checked_mul(exponent).ok_or(SymbolicError::Overflow {
@@ -145,7 +171,7 @@ impl Monomial {
 
     /// True when `self` divides `rhs`.
     pub fn divides(&self, rhs: &Self) -> bool {
-        self.factors
+        self.factors()
             .iter()
             .all(|(symbol, exponent)| rhs.exponent(symbol) >= *exponent)
     }
@@ -155,27 +181,30 @@ impl Monomial {
         if !rhs.divides(self) {
             return None;
         }
-        let mut factors = Vec::with_capacity(self.factors.len());
-        for (symbol, exponent) in &self.factors {
-            let remaining = exponent - rhs.exponent(symbol);
-            if remaining > 0 {
-                factors.push((symbol.clone(), remaining));
-            }
+        if let Factors::One([(symbol, exponent)]) = &self.factors {
+            return Some(Self::power(symbol, exponent - rhs.exponent(symbol)));
         }
-        Some(Self { factors })
+        let factors = self
+            .factors()
+            .iter()
+            .map(|(symbol, exponent)| (symbol, exponent - rhs.exponent(symbol)))
+            .filter(|(_, remaining)| *remaining > 0)
+            .map(|(symbol, remaining)| (symbol.clone(), remaining))
+            .collect();
+        Some(Self::from_sorted(factors))
     }
 
     /// Monomial gcd (component-wise minimum exponents).
     pub fn gcd(&self, rhs: &Self) -> Result<Self, SymbolicError> {
         let mut factors = Vec::new();
-        for (symbol, exponent) in &self.factors {
+        for (symbol, exponent) in self.factors() {
             let other = rhs.exponent(symbol);
             let min = (*exponent).min(other);
             if min > 0 {
                 factors.push((symbol.clone(), min));
             }
         }
-        Ok(Self { factors })
+        Ok(Self::from_sorted(factors))
     }
 }
 
@@ -189,7 +218,8 @@ impl Ord for Monomial {
         }
         // Both factor lists are sorted by symbol, so the first position where
         // they differ holds the earliest symbol with different exponents.
-        for ((lhs, lhs_exponent), (rhs, rhs_exponent)) in self.factors.iter().zip(&other.factors) {
+        for ((lhs, lhs_exponent), (rhs, rhs_exponent)) in self.factors().iter().zip(other.factors())
+        {
             match lhs.cmp(rhs) {
                 Ordering::Less => return Ordering::Less,
                 Ordering::Greater => return Ordering::Greater,
@@ -210,30 +240,32 @@ impl PartialOrd for Monomial {
     }
 }
 
+type Term = (Monomial, ExactRational);
+
 /// Sparse multivariate polynomial over exact rationals.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Poly {
-    terms: BTreeMap<Monomial, ExactRational>,
+    /// Nonzero terms in strictly ascending monomial order.
+    terms: Vec<Term>,
 }
 
-fn check_coeff_bits(value: ExactRational, budget: &SymbolicBudget) -> Result<(), SymbolicError> {
-    let bits = value
-        .numerator()
-        .bit_length()
-        .max(value.denominator().bit_length());
-    if bits > budget.max_integer_bits {
-        Err(SymbolicError::LimitExceeded {
-            kind: LimitKind::IntegerBits,
-            observed: u64::from(bits),
-            allowed: u64::from(budget.max_integer_bits),
-        })
-    } else {
-        Ok(())
+/// Longest sum added to another one term by term instead of by merging.
+const MAX_INSERTED_TERMS: usize = 8;
+
+fn term_limit(len: usize, budget: &SymbolicBudget) -> Result<(), SymbolicError> {
+    if len > budget.max_terms {
+        return Err(SymbolicError::limit(
+            LimitKind::Terms,
+            len,
+            budget.max_terms,
+        ));
     }
+    Ok(())
 }
 
+/// Add one term to a sorted term list.
 fn insert_term(
-    map: &mut BTreeMap<Monomial, ExactRational>,
+    terms: &mut Vec<Term>,
     monomial: Monomial,
     coefficient: ExactRational,
     budget: &SymbolicBudget,
@@ -241,29 +273,79 @@ fn insert_term(
     if coefficient.is_zero() {
         return Ok(());
     }
-    check_coeff_bits(coefficient, budget)?;
-    let len = map.len();
-    match map.entry(monomial) {
-        Entry::Occupied(mut entry) => {
-            let sum = entry.get().add(coefficient, budget)?;
+    check_rational_bits(coefficient, budget)?;
+    // Terms mostly arrive in ascending order.
+    let position = match terms.last().map(|(last, _)| last.cmp(&monomial)) {
+        None | Some(Ordering::Less) => Err(terms.len()),
+        Some(Ordering::Equal) => Ok(terms.len() - 1),
+        Some(Ordering::Greater) => terms.binary_search_by(|(other, _)| other.cmp(&monomial)),
+    };
+    match position {
+        Ok(index) => {
+            let sum = terms[index].1.add(coefficient, budget)?;
             if sum.is_zero() {
-                entry.remove();
+                terms.remove(index);
             } else {
-                entry.insert(sum);
+                terms[index].1 = sum;
             }
         }
-        Entry::Vacant(entry) => {
-            if len >= budget.max_terms {
-                return Err(SymbolicError::limit(
-                    LimitKind::Terms,
-                    len.saturating_add(1),
-                    budget.max_terms,
-                ));
-            }
-            entry.insert(coefficient);
+        Err(index) => {
+            term_limit(terms.len().saturating_add(1), budget)?;
+            terms.insert(index, (monomial, coefficient));
         }
     }
     Ok(())
+}
+
+/// Collect `count` terms in any order into a sorted list, adding the
+/// coefficients of equal monomials.
+fn collect_terms(
+    terms: impl Iterator<Item = Result<Term, SymbolicError>>,
+    count: usize,
+    budget: &SymbolicBudget,
+) -> Result<Vec<Term>, SymbolicError> {
+    if count > budget.max_terms {
+        // Only distinct monomials count towards the limit, so keep no more
+        // than that many alive.
+        let mut map: BTreeMap<Monomial, ExactRational> = BTreeMap::new();
+        for term in terms {
+            let (monomial, coefficient) = term?;
+            check_rational_bits(coefficient, budget)?;
+            let total = map.entry(monomial).or_insert(ExactRational::zero());
+            *total = total.add(coefficient, budget)?;
+            if map.len() > budget.max_terms {
+                map.retain(|_, coefficient| !coefficient.is_zero());
+                term_limit(map.len(), budget)?;
+            }
+        }
+        map.retain(|_, coefficient| !coefficient.is_zero());
+        return Ok(map.into_iter().collect());
+    }
+    let mut collected: Vec<Term> = Vec::with_capacity(count);
+    for term in terms {
+        let term = term?;
+        check_rational_bits(term.1, budget)?;
+        collected.push(term);
+    }
+    if !collected.is_sorted_by(|a, b| a.0 < b.0) {
+        collected.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut failure = None;
+        collected.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same && failure.is_none() {
+                match kept.1.add(next.1, budget) {
+                    Ok(sum) => kept.1 = sum,
+                    Err(error) => failure = Some(error),
+                }
+            }
+            same
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+    }
+    collected.retain(|(_, coefficient)| !coefficient.is_zero());
+    Ok(collected)
 }
 
 impl Poly {
@@ -283,7 +365,7 @@ impl Poly {
             Self::zero()
         } else {
             Self {
-                terms: BTreeMap::from([(Monomial::one(), coefficient)]),
+                terms: vec![(Monomial::one(), coefficient)],
             }
         }
     }
@@ -294,7 +376,7 @@ impl Poly {
             Self::zero()
         } else {
             Self {
-                terms: BTreeMap::from([(monomial, coefficient)]),
+                terms: vec![(monomial, coefficient)],
             }
         }
     }
@@ -306,17 +388,35 @@ impl Poly {
 
     /// Build a polynomial from a term list, combining like terms.
     pub fn from_terms(terms: Vec<(Monomial, ExactRational)>) -> Result<Self, SymbolicError> {
-        let budget = SymbolicBudget::default();
-        let mut map = BTreeMap::new();
-        for (monomial, coefficient) in terms {
-            insert_term(&mut map, monomial, coefficient, &budget)?;
-        }
-        Ok(Self { terms: map })
+        let count = terms.len();
+        let terms = collect_terms(terms.into_iter().map(Ok), count, &SymbolicBudget::default())?;
+        Ok(Self { terms })
     }
 
     /// Term map in canonical monomial order.
     pub fn terms(&self) -> impl Iterator<Item = (&Monomial, &ExactRational)> {
-        self.terms.iter()
+        self.terms
+            .iter()
+            .map(|(monomial, coefficient)| (monomial, coefficient))
+    }
+
+    fn monomials(&self) -> impl Iterator<Item = &Monomial> {
+        self.terms.iter().map(|(monomial, _)| monomial)
+    }
+
+    /// The variable of a univariate polynomial; `None` for constants and for
+    /// several variables.
+    fn sole_variable(&self) -> Option<&Symbol> {
+        let mut variable = None;
+        for monomial in self.monomials() {
+            match (&monomial.factors, variable) {
+                (Factors::Unit, _) => {}
+                (Factors::One([(symbol, _)]), None) => variable = Some(symbol),
+                (Factors::One([(symbol, _)]), Some(known)) if known == symbol => {}
+                _ => return None,
+            }
+        }
+        variable
     }
 
     /// Number of nonzero terms.
@@ -336,18 +436,13 @@ impl Poly {
 
     /// True when the polynomial is the constant one.
     pub fn is_one(&self) -> bool {
-        self.terms.len() == 1
-            && self
-                .terms
-                .get(&Monomial::one())
-                .is_some_and(|value| *value == ExactRational::one())
+        matches!(self.terms.as_slice(), [(monomial, value)] if monomial.is_unit() && value.is_one())
     }
 
     /// True when the polynomial has degree zero (including zero).
     pub fn is_constant(&self) -> bool {
-        self.terms
-            .keys()
-            .all(|monomial| monomial.total_degree() == 0)
+        // The unit monomial sorts first.
+        self.terms.last().is_none_or(|(last, _)| last.is_unit())
     }
 
     /// Constant value when the polynomial is constant.
@@ -356,7 +451,7 @@ impl Poly {
             return Some(ExactRational::zero());
         }
         if self.is_constant() {
-            self.terms.get(&Monomial::one()).copied()
+            self.leading_coefficient()
         } else {
             None
         }
@@ -365,17 +460,15 @@ impl Poly {
     /// Total degree (`0` for constants and zero).
     pub fn total_degree(&self) -> u32 {
         self.terms
-            .keys()
-            .map(|monomial| monomial.total_degree())
-            .max()
+            .last()
+            .map(|(last, _)| last.total_degree())
             .and_then(|degree| u32::try_from(degree).ok())
             .unwrap_or(0)
     }
 
     /// Degree in one variable.
     pub fn degree_in(&self, variable: &Symbol) -> u32 {
-        self.terms
-            .keys()
+        self.monomials()
             .map(|monomial| monomial.exponent(variable))
             .max()
             .unwrap_or(0)
@@ -384,7 +477,7 @@ impl Poly {
     /// All variables occurring in the polynomial.
     pub fn variables(&self) -> BTreeSet<Symbol> {
         let mut set = BTreeSet::new();
-        for monomial in self.terms.keys() {
+        for monomial in self.monomials() {
             for (symbol, _) in monomial.factors() {
                 set.insert(symbol.clone());
             }
@@ -395,8 +488,7 @@ impl Poly {
     /// Leading term under graded lexicographic order.
     pub fn leading_term(&self) -> Option<(&Monomial, ExactRational)> {
         self.terms
-            .iter()
-            .next_back()
+            .last()
             .map(|(monomial, coefficient)| (monomial, *coefficient))
     }
 
@@ -414,7 +506,7 @@ impl Poly {
         let Some(leading) = self.leading_coefficient() else {
             return Ok(Self::zero());
         };
-        if leading == ExactRational::one() {
+        if leading.is_one() {
             return Ok(self.clone());
         }
         let reciprocal = leading.recip(budget)?;
@@ -431,13 +523,12 @@ impl Poly {
         if factor.is_zero() || self.is_zero() {
             return Ok(Self::zero());
         }
-        let mut map = BTreeMap::new();
+        let mut terms = Vec::with_capacity(self.terms.len());
         for (monomial, coefficient) in &self.terms {
             checkpoint(cancel)?;
-            let scaled = coefficient.mul(factor, budget)?;
-            insert_term(&mut map, monomial.clone(), scaled, budget)?;
+            terms.push((monomial.clone(), coefficient.mul(factor, budget)?));
         }
-        Ok(Self { terms: map })
+        Ok(Self { terms })
     }
 
     /// Negate all coefficients.
@@ -471,10 +562,34 @@ impl Poly {
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<(), SymbolicError> {
+        if rhs.terms.len() <= MAX_INSERTED_TERMS {
+            for (monomial, coefficient) in &rhs.terms {
+                checkpoint(cancel)?;
+                insert_term(&mut self.terms, monomial.clone(), *coefficient, budget)?;
+            }
+            return Ok(());
+        }
+        let mut merged: Vec<Term> = Vec::with_capacity(self.terms.len() + rhs.terms.len());
+        let mut lhs = std::mem::take(&mut self.terms).into_iter().peekable();
         for (monomial, coefficient) in &rhs.terms {
             checkpoint(cancel)?;
-            insert_term(&mut self.terms, monomial.clone(), *coefficient, budget)?;
+            while let Some(term) = lhs.next_if(|(other, _)| other < monomial) {
+                merged.push(term);
+            }
+            let sum = match lhs.next_if(|(other, _)| other == monomial) {
+                Some((_, existing)) => existing.add(*coefficient, budget)?,
+                None => {
+                    check_rational_bits(*coefficient, budget)?;
+                    *coefficient
+                }
+            };
+            if !sum.is_zero() {
+                merged.push((monomial.clone(), sum));
+            }
         }
+        merged.extend(lhs);
+        term_limit(merged.len(), budget)?;
+        self.terms = merged;
         Ok(())
     }
 
@@ -505,16 +620,16 @@ impl Poly {
         if self.is_one() {
             return Ok(rhs.clone());
         }
-        let mut map = BTreeMap::new();
-        for (lhs_monomial, lhs_coeff) in &self.terms {
-            checkpoint(cancel)?;
-            for (rhs_monomial, rhs_coeff) in &rhs.terms {
-                let monomial = lhs_monomial.multiply(rhs_monomial)?;
-                let coefficient = lhs_coeff.mul(*rhs_coeff, budget)?;
-                insert_term(&mut map, monomial, coefficient, budget)?;
-            }
-        }
-        Ok(Self { terms: map })
+        let products = self.terms.iter().flat_map(|lhs| {
+            rhs.terms.iter().map(move |rhs| {
+                checkpoint(cancel)?;
+                Ok((lhs.0.multiply(&rhs.0)?, lhs.1.mul(rhs.1, budget)?))
+            })
+        });
+        let count = self.terms.len().saturating_mul(rhs.terms.len());
+        Ok(Self {
+            terms: collect_terms(products, count, budget)?,
+        })
     }
 
     /// Polynomial integer power.
@@ -557,11 +672,9 @@ impl Poly {
         let Some((divisor_monomial, divisor_coeff)) = divisor.leading_term() else {
             return Err(SymbolicError::Domain(DomainError::DivisionByZero));
         };
-        let mut quotient = BTreeMap::new();
+        let mut quotient = Vec::new();
         let mut steps = 0usize;
-        while let Some((rem_monomial, rem_coeff)) =
-            remainder.iter().next_back().map(|(m, c)| (m.clone(), *c))
-        {
+        while let Some((rem_monomial, rem_coeff)) = remainder.last() {
             checkpoint(cancel)?;
             steps = steps.saturating_add(1);
             if steps > budget.max_rewrite_steps {
@@ -575,31 +688,18 @@ impl Poly {
                 break;
             };
             let quotient_coeff = rem_coeff.div(divisor_coeff, budget)?;
-            insert_term(
-                &mut quotient,
-                quotient_monomial.clone(),
-                quotient_coeff,
-                budget,
-            )?;
-            for (term_monomial, term_coeff) in &divisor.terms {
+            term_limit(quotient.len() + 1, budget)?;
+            for (term_monomial, term_coeff) in divisor.terms.iter().rev() {
                 let product_monomial = quotient_monomial.multiply(term_monomial)?;
                 let product_coeff = quotient_coeff.mul(*term_coeff, budget)?;
-                let negative = product_coeff.neg(budget)?;
-                let current = remainder.get(&product_monomial).copied();
-                match current {
-                    Some(existing) => {
-                        let next = existing.add(negative, budget)?;
-                        if next.is_zero() {
-                            remainder.remove(&product_monomial);
-                        } else {
-                            remainder.insert(product_monomial, next);
-                        }
-                    }
-                    None => {
-                        insert_term(&mut remainder, product_monomial, negative, budget)?;
-                    }
-                }
+                insert_term(
+                    &mut remainder,
+                    product_monomial,
+                    product_coeff.neg(budget)?,
+                    budget,
+                )?;
             }
+            quotient.push((quotient_monomial, quotient_coeff));
             if remainder.len() > budget.max_terms {
                 return Err(SymbolicError::limit(
                     LimitKind::Terms,
@@ -615,6 +715,8 @@ impl Poly {
                 ));
             }
         }
+        // Leading terms were eliminated from the top down.
+        quotient.reverse();
         Ok((Self { terms: quotient }, Self { terms: remainder }))
     }
 
@@ -661,7 +763,7 @@ impl Poly {
 
     /// Monomial gcd of all terms.
     pub fn monomial_gcd(&self) -> Option<Monomial> {
-        let mut iter = self.terms.keys();
+        let mut iter = self.monomials();
         let first = iter.next()?.clone();
         let mut current = first;
         for monomial in iter {
@@ -673,10 +775,10 @@ impl Poly {
     fn divide_by_monomial(
         &self,
         monomial: &Monomial,
-        budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
-        let mut map = BTreeMap::new();
+        // Division by a common factor keeps the order of the terms.
+        let mut terms = Vec::with_capacity(self.terms.len());
         for (term_monomial, coeff) in &self.terms {
             checkpoint(cancel)?;
             let divided = term_monomial
@@ -684,24 +786,25 @@ impl Poly {
                 .ok_or(SymbolicError::InvalidInput {
                     message: "monomial does not divide polynomial".into(),
                 })?;
-            insert_term(&mut map, divided, *coeff, budget)?;
+            terms.push((divided, *coeff));
         }
-        Ok(Self { terms: map })
+        Ok(Self { terms })
     }
 
     fn split_in_var(&self, variable: &Symbol) -> BTreeMap<u32, Poly> {
         let mut coefficients: BTreeMap<u32, Poly> = BTreeMap::new();
         for (monomial, coefficient) in &self.terms {
             let exponent = monomial.exponent(variable);
-            let mut reduced = monomial.clone();
-            reduced.factors.retain(|(symbol, _)| symbol != variable);
+            let reduced = monomial
+                .divide(&Monomial::power(variable, exponent))
+                .unwrap_or_else(Monomial::one);
             // Terms of one power of `variable` are distinct monomials, so what
-            // is left of them is distinct too.
+            // is left of them is distinct too, and in the same order.
             coefficients
                 .entry(exponent)
                 .or_insert_with(Poly::zero)
                 .terms
-                .insert(reduced, *coefficient);
+                .push((reduced, *coefficient));
         }
         coefficients.retain(|_, poly| !poly.is_zero());
         coefficients
@@ -713,19 +816,18 @@ impl Poly {
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
     ) -> Result<Self, SymbolicError> {
-        let mut map = BTreeMap::new();
+        let mut terms = Vec::new();
         for (exponent, poly) in coefficients {
             checkpoint(cancel)?;
-            if poly.is_zero() {
-                continue;
-            }
             let var_monomial = Monomial::power(variable, exponent);
             for (monomial, coefficient) in &poly.terms {
-                let product = monomial.multiply(&var_monomial)?;
-                insert_term(&mut map, product, *coefficient, budget)?;
+                terms.push((monomial.multiply(&var_monomial)?, *coefficient));
             }
         }
-        Ok(Self { terms: map })
+        let count = terms.len();
+        Ok(Self {
+            terms: collect_terms(terms.into_iter().map(Ok), count, budget)?,
+        })
     }
 
     fn content_in_var(
@@ -858,17 +960,10 @@ impl Poly {
         &self,
         budget: &SymbolicBudget,
     ) -> Result<Option<(Symbol, Vec<ExactRational>)>, SymbolicError> {
-        if self.is_zero() {
-            return Ok(None);
-        }
-        let variables = self.variables();
-        if variables.len() != 1 {
-            return Ok(None);
-        }
-        let Some(variable) = variables.into_iter().next() else {
+        let Some(variable) = self.sole_variable() else {
             return Ok(None);
         };
-        let degree = self.degree_in(&variable) as usize;
+        let degree = self.total_degree() as usize;
         let length = degree.checked_add(1).ok_or(SymbolicError::Overflow {
             what: "polynomial degree",
         })?;
@@ -881,10 +976,9 @@ impl Poly {
         }
         let mut coefficients = vec![ExactRational::zero(); length];
         for (monomial, coefficient) in &self.terms {
-            let exponent = monomial.exponent(&variable) as usize;
-            coefficients[exponent] = *coefficient;
+            coefficients[monomial.total_degree() as usize] = *coefficient;
         }
-        Ok(Some((variable, coefficients)))
+        Ok(Some((variable.clone(), coefficients)))
     }
 
     /// Build a polynomial from dense univariate ascending coefficients.
@@ -900,7 +994,7 @@ impl Poly {
                 budget.max_terms,
             ));
         }
-        let mut map = BTreeMap::new();
+        let mut terms = Vec::with_capacity(coefficients.len());
         for (exponent, coefficient) in coefficients.iter().enumerate() {
             if coefficient.is_zero() {
                 continue;
@@ -908,14 +1002,10 @@ impl Poly {
             let exponent = u32::try_from(exponent).map_err(|_| SymbolicError::Overflow {
                 what: "polynomial degree",
             })?;
-            insert_term(
-                &mut map,
-                Monomial::power(variable, exponent),
-                *coefficient,
-                budget,
-            )?;
+            check_rational_bits(*coefficient, budget)?;
+            terms.push((Monomial::power(variable, exponent), *coefficient));
         }
-        Ok(Self { terms: map })
+        Ok(Self { terms })
     }
 
     /// Square-free factorization for a univariate polynomial.
@@ -966,13 +1056,7 @@ impl Poly {
         if self.is_constant() {
             return Ok(vec![(self.clone(), 1)]);
         }
-        let variables = self.variables();
-        if variables.len() == 1 {
-            let Some((variable, coefficients)) = self.to_univariate(budget)? else {
-                return Err(SymbolicError::InvalidInput {
-                    message: "univariate conversion failed".into(),
-                });
-            };
+        if let Some((variable, coefficients)) = self.to_univariate(budget)? {
             let (content, dense_factors) = factor_univariate_dense(&coefficients, budget, cancel)?;
             let mut output = Vec::new();
             if content != ExactRational::one() {
@@ -997,7 +1081,7 @@ impl Poly {
         } else {
             Poly::monomial(monomial.clone(), ExactRational::one())
         };
-        let residual = self.divide_by_monomial(&monomial, budget, cancel)?;
+        let residual = self.divide_by_monomial(&monomial, cancel)?;
         let mut output = Vec::new();
         if !monomial_poly.is_one() {
             output.push((monomial_poly, 1));
@@ -1009,7 +1093,7 @@ impl Poly {
             }
             return Ok(output);
         }
-        if residual.variables().len() == 1 {
+        if residual.sole_variable().is_some() {
             let factors = residual.factor(budget, cancel)?;
             output.extend(factors);
             return Ok(output);
@@ -1054,7 +1138,15 @@ impl Poly {
             let number = SymbolicExpr::Exact(*coefficient);
             terms.push(match product {
                 None => number,
-                Some(product) if *coefficient == ExactRational::one() => product,
+                // A product on its own is flat; in a sum the coefficient stays
+                // beside the monomial.
+                Some(SymbolicExpr::Mul(mut factors))
+                    if self.terms.len() == 1 && !coefficient.is_one() =>
+                {
+                    factors.insert(0, number);
+                    SymbolicExpr::Mul(factors)
+                }
+                Some(product) if coefficient.is_one() => product,
                 Some(product) => SymbolicExpr::Mul(vec![number, product]),
             });
         }
@@ -1066,6 +1158,28 @@ impl Poly {
             SymbolicExpr::Add(terms)
         };
         normalize_budgeted_cancel(raw, budget, cancel)
+    }
+
+    /// Polynomial of a sum whose terms are all numbers times powers of
+    /// symbols, or `None` when the general conversion has to decide.
+    fn from_monomial_sum(
+        terms: &[SymbolicExpr],
+        budget: &SymbolicBudget,
+        cancel: &dyn CancelFlag,
+    ) -> Option<Self> {
+        if terms.len() > budget.max_terms {
+            return None;
+        }
+        let terms = terms.iter().map(|term| {
+            checkpoint(cancel)?;
+            let mut coefficient = ExactRational::one();
+            let monomial = monomial_of(term, &mut coefficient, budget);
+            let monomial = monomial.ok_or(SymbolicError::Overflow { what: "monomial" })?;
+            Ok((monomial, coefficient))
+        });
+        let count = terms.len();
+        let terms = collect_terms(terms, count, budget).ok()?;
+        Some(Self { terms })
     }
 
     /// Convert a canonical expression to an unreduced rational function when
@@ -1083,6 +1197,38 @@ impl Poly {
         } else {
             Ok(None)
         }
+    }
+}
+
+/// Monomial of a product of numbers and positive powers of symbols; numbers
+/// are multiplied into `coefficient`.
+fn monomial_of(
+    expr: &SymbolicExpr,
+    coefficient: &mut ExactRational,
+    budget: &SymbolicBudget,
+) -> Option<Monomial> {
+    match expr {
+        SymbolicExpr::Exact(value) => {
+            *coefficient = coefficient.mul(*value, budget).ok()?;
+            Some(Monomial::one())
+        }
+        SymbolicExpr::Symbol(symbol) => Some(Monomial::symbol(symbol)),
+        SymbolicExpr::Pow { base, exponent } => match (base.as_ref(), exponent.as_ref()) {
+            (SymbolicExpr::Symbol(symbol), SymbolicExpr::Exact(power)) => {
+                let power = i32::try_from(power.as_integer()?).ok()?;
+                let power = u32::try_from(power).ok().filter(|power| *power > 0)?;
+                Some(Monomial::power(symbol, power))
+            }
+            _ => None,
+        },
+        SymbolicExpr::Mul(factors) => {
+            factors.iter().try_fold(Monomial::one(), |product, factor| {
+                product
+                    .multiply(&monomial_of(factor, coefficient, budget)?)
+                    .ok()
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1117,20 +1263,24 @@ fn gcd_recursive(
     if lhs.is_constant() || rhs.is_constant() {
         return Ok(Poly::one());
     }
-    let lhs_vars = lhs.variables();
-    let rhs_vars = rhs.variables();
-    let common: BTreeSet<Symbol> = lhs_vars.intersection(&rhs_vars).cloned().collect();
-    if common.is_empty() {
-        return Ok(Poly::one());
-    }
     // Two polynomials in one variable: the monic gcd is unique, so Euclid's
     // algorithm on dense coefficients gives the same answer as the general
     // pseudo-remainder sequence. A limit hit on the way falls through to it.
-    if lhs_vars.len() == 1
-        && rhs_vars.len() == 1
-        && let Some(gcd) = univariate_gcd(lhs, rhs, budget, cancel)
-    {
-        return Ok(gcd);
+    if let (Some(lhs_variable), Some(rhs_variable)) = (lhs.sole_variable(), rhs.sole_variable()) {
+        if lhs_variable != rhs_variable {
+            return Ok(Poly::one());
+        }
+        if let Some(gcd) = univariate_gcd(lhs, rhs, budget, cancel) {
+            return Ok(gcd);
+        }
+    }
+    let common: BTreeSet<Symbol> = lhs
+        .variables()
+        .intersection(&rhs.variables())
+        .cloned()
+        .collect();
+    if common.is_empty() {
+        return Ok(Poly::one());
     }
     // Extract a common monomial factor first.
     let monomial = lhs
@@ -1144,8 +1294,8 @@ fn gcd_recursive(
         Poly::monomial(monomial.clone(), ExactRational::one())
     };
     if !monomial_poly.is_one() {
-        let lhs_reduced = lhs.divide_by_monomial(&monomial, budget, cancel)?;
-        let rhs_reduced = rhs.divide_by_monomial(&monomial, budget, cancel)?;
+        let lhs_reduced = lhs.divide_by_monomial(&monomial, cancel)?;
+        let rhs_reduced = rhs.divide_by_monomial(&monomial, cancel)?;
         if lhs_reduced.is_constant() || rhs_reduced.is_constant() {
             return monomial_poly.monic(budget, cancel);
         }
@@ -1222,7 +1372,7 @@ fn uni_is_zero(coefficients: &[ExactRational]) -> bool {
 }
 
 fn uni_is_one(coefficients: &[ExactRational]) -> bool {
-    coefficients.len() == 1 && coefficients[0] == ExactRational::one()
+    coefficients.len() == 1 && coefficients[0].is_one()
 }
 
 fn uni_scale(
@@ -1246,7 +1396,7 @@ fn uni_monic(
         return Ok(Vec::new());
     };
     let leading = coefficients[degree];
-    if leading == ExactRational::one() {
+    if leading.is_one() {
         let mut result = coefficients[..=degree].to_vec();
         uni_trim(&mut result);
         return Ok(result);
@@ -1260,31 +1410,23 @@ fn uni_monic(
     Ok(result)
 }
 
-pub(crate) fn uni_div_rem(
-    dividend: &[ExactRational],
+/// Replace `remainder` by its remainder modulo `divisor`, passing every
+/// quotient coefficient to `quotient` from the highest power down.
+fn uni_reduce(
+    remainder: &mut Vec<ExactRational>,
     divisor: &[ExactRational],
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
-) -> Result<(Vec<ExactRational>, Vec<ExactRational>), SymbolicError> {
+    mut quotient: impl FnMut(usize, ExactRational),
+) -> Result<(), SymbolicError> {
     let Some(divisor_degree) = uni_degree(divisor) else {
         return Err(SymbolicError::Domain(DomainError::DivisionByZero));
     };
-    let mut remainder = dividend.to_vec();
-    uni_trim(&mut remainder);
-    let Some(dividend_degree) = uni_degree(&remainder) else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    if dividend_degree < divisor_degree {
-        return Ok((Vec::new(), remainder));
-    }
-    let divisor_leading = divisor[divisor_degree];
-    let mut quotient = vec![ExactRational::zero(); dividend_degree - divisor_degree + 1];
+    let leading = divisor[divisor_degree];
+    uni_trim(remainder);
     let mut steps = 0usize;
-    while let Some(current_degree) = uni_degree(&remainder) {
+    while remainder.len() > divisor_degree {
         checkpoint(cancel)?;
-        if current_degree < divisor_degree {
-            break;
-        }
         steps = steps.saturating_add(1);
         if steps > budget.max_rewrite_steps {
             return Err(SymbolicError::limit(
@@ -1293,27 +1435,42 @@ pub(crate) fn uni_div_rem(
                 budget.max_rewrite_steps,
             ));
         }
-        let shift = current_degree - divisor_degree;
-        let factor = remainder[current_degree].div(divisor_leading, budget)?;
-        quotient[shift] = factor;
-        for (index, value) in divisor.iter().enumerate() {
-            if value.is_zero() {
-                continue;
+        let shift = remainder.len() - 1 - divisor_degree;
+        let Some(top) = remainder.pop() else { break };
+        let factor = if leading.is_one() {
+            top
+        } else {
+            top.div(leading, budget)?
+        };
+        quotient(shift, factor);
+        for (target, value) in remainder[shift..]
+            .iter_mut()
+            .zip(&divisor[..divisor_degree])
+        {
+            if !value.is_zero() {
+                *target = target.sub(factor.mul(*value, budget)?, budget)?;
             }
-            let product = factor.mul(*value, budget)?;
-            let target = shift + index;
-            remainder[target] = remainder[target].sub(product, budget)?;
         }
-        uni_trim(&mut remainder);
+        uni_trim(remainder);
     }
+    Ok(())
+}
+
+pub(crate) fn uni_div_rem(
+    dividend: &[ExactRational],
+    divisor: &[ExactRational],
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<(Vec<ExactRational>, Vec<ExactRational>), SymbolicError> {
+    let mut remainder = dividend.to_vec();
+    uni_trim(&mut remainder);
+    let quotient_len = (remainder.len() + 1).saturating_sub(uni_degree(divisor).unwrap_or(0) + 1);
+    let mut quotient = vec![ExactRational::zero(); quotient_len];
+    uni_reduce(&mut remainder, divisor, budget, cancel, |power, value| {
+        quotient[power] = value;
+    })?;
     uni_trim(&mut quotient);
-    if quotient.len() > budget.max_terms {
-        return Err(SymbolicError::limit(
-            LimitKind::Terms,
-            quotient.len(),
-            budget.max_terms,
-        ));
-    }
+    term_limit(quotient.len(), budget)?;
     Ok((quotient, remainder))
 }
 
@@ -1331,6 +1488,22 @@ pub(crate) fn uni_div_exact(
             message: "univariate polynomial division is not exact".into(),
         })
     }
+}
+
+/// Divide by `x - root` in place, where `root` is a root (synthetic division).
+fn deflate(
+    coefficients: &mut Vec<ExactRational>,
+    root: ExactRational,
+    budget: &SymbolicBudget,
+) -> Result<(), SymbolicError> {
+    let mut carry = ExactRational::zero();
+    for coefficient in coefficients.iter_mut().rev() {
+        let next = coefficient.add(carry.mul(root, budget)?, budget)?;
+        *coefficient = carry;
+        carry = next;
+    }
+    uni_trim(coefficients);
+    Ok(())
 }
 
 fn uni_derivative(
@@ -1370,9 +1543,8 @@ fn uni_gcd(
                 budget.max_rewrite_steps,
             ));
         }
-        let (_, remainder) = uni_div_rem(&a, &b, budget, cancel)?;
-        a = b;
-        b = remainder;
+        uni_reduce(&mut a, &b, budget, cancel, |_, _| {})?;
+        std::mem::swap(&mut a, &mut b);
     }
     if uni_is_zero(&a) {
         return Ok(Vec::new());
@@ -1423,6 +1595,65 @@ fn scaled_value(coefficients: &[ExactRational], value: ExactRational) -> Option<
     Some(total)
 }
 
+/// Whether the monic polynomial is certain to have no repeated factor.
+///
+/// Its derivative is coprime to it modulo a prime only when the same holds
+/// over the rationals, and residues neither grow nor need reducing to lowest
+/// terms. `false` means undecided.
+fn is_square_free_modulo_prime(coefficients: &[ExactRational]) -> bool {
+    const PRIME: u64 = (1 << 31) - 1;
+    fn inverse(value: u64) -> u64 {
+        let (mut result, mut base, mut exponent) = (1, value, PRIME - 2);
+        while exponent > 0 {
+            if exponent & 1 == 1 {
+                result = result * base % PRIME;
+            }
+            base = base * base % PRIME;
+            exponent >>= 1;
+        }
+        result
+    }
+    fn trim(residues: &mut Vec<u64>) {
+        while residues.last() == Some(&0) {
+            residues.pop();
+        }
+    }
+    let residue = |value: i128| value.rem_euclid(i128::from(PRIME)) as u64;
+    let mut a = Vec::with_capacity(coefficients.len());
+    for value in coefficients {
+        let denominator = residue(value.denominator_i128());
+        if denominator == 0 {
+            return false;
+        }
+        let numerator = residue(value.numerator_i128());
+        a.push(if denominator == 1 {
+            numerator
+        } else {
+            numerator * inverse(denominator) % PRIME
+        });
+    }
+    let mut b: Vec<u64> = (1_u64..)
+        .zip(&a[1..])
+        .map(|(power, value)| power % PRIME * value % PRIME)
+        .collect();
+    trim(&mut b);
+    while b.len() > 1 {
+        let reciprocal = inverse(b[b.len() - 1]);
+        while a.len() >= b.len() {
+            let shift = a.len() - b.len();
+            let Some(top) = a.pop() else { return false };
+            let factor = PRIME - top * reciprocal % PRIME;
+            for (target, value) in a[shift..].iter_mut().zip(&b) {
+                *target = (*target + factor * value) % PRIME;
+            }
+            trim(&mut a);
+        }
+        std::mem::swap(&mut a, &mut b);
+    }
+    // A nonzero constant remainder: the two are coprime.
+    b.len() == 1
+}
+
 fn uni_square_free(
     coefficients: &[ExactRational],
     budget: &SymbolicBudget,
@@ -1434,6 +1665,9 @@ fn uni_square_free(
         return Ok(Vec::new());
     }
     let f = uni_monic(&f, budget)?;
+    if is_square_free_modulo_prime(&f) {
+        return Ok(vec![(f, 1)]);
+    }
     let derivative = uni_derivative(&f, budget)?;
     let c = uni_gcd(&f, &derivative, budget, cancel)?;
     let mut w = uni_div_exact(&f, &c, budget, cancel)?;
@@ -1521,13 +1755,15 @@ fn primitive_integer_form(
     coefficients: &[ExactRational],
     budget: &SymbolicBudget,
 ) -> Result<(ExactRational, Vec<i128>), SymbolicError> {
-    let mut coeffs = coefficients.to_vec();
-    uni_trim(&mut coeffs);
-    if coeffs.is_empty() {
+    let Some(degree) = uni_degree(coefficients) else {
         return Ok((ExactRational::zero(), vec![0]));
-    }
+    };
+    let coeffs = &coefficients[..=degree];
     let mut lcm = 1u128;
-    for value in &coeffs {
+    for value in coeffs {
+        if value.is_integer() {
+            continue;
+        }
         let denominator = value.denominator_i128().unsigned_abs();
         let gcd = gcd_u128(lcm, denominator);
         lcm = (lcm / gcd)
@@ -1548,8 +1784,8 @@ fn primitive_integer_form(
         what: "polynomial denominator lcm",
     })?;
     let mut integers = Vec::with_capacity(coeffs.len());
-    for value in &coeffs {
-        let scale = lcm_i128 / value.denominator_i128();
+    for value in coeffs {
+        let scale = divide(lcm_i128, value.denominator_i128());
         let integer = value
             .numerator_i128()
             .checked_mul(scale)
@@ -1575,7 +1811,7 @@ fn primitive_integer_form(
     };
     let mut primitive = Vec::with_capacity(integers.len());
     for integer in integers {
-        let value = integer / gcd_i128;
+        let value = divide(integer, gcd_i128);
         primitive.push(if sign < 0 {
             value.checked_neg().ok_or(SymbolicError::Overflow {
                 what: "primitive polynomial sign",
@@ -1589,95 +1825,100 @@ fn primitive_integer_form(
     Ok((content, primitive))
 }
 
-/// Enumerate all positive divisors of `value`, or `None` when the bounded
-/// trial-division factorization cannot complete within the budget.
+/// Enumerate all positive divisors of `value` in ascending order, or `None`
+/// when the bounded trial-division factorization cannot complete within the
+/// budget.
 fn bounded_divisors(
     value: u128,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<Option<Vec<u128>>, SymbolicError> {
+    let mut divisors = vec![1u128];
+    // Multiply the divisors found so far by every power of a new prime.
+    let mut extend = |prime: u128, exponent: u32| {
+        let count = divisors.len();
+        for index in 0..count * exponent as usize {
+            divisors.push(divisors[index] * prime);
+        }
+        divisors.len() <= budget.max_terms
+    };
     let mut remaining = value;
-    let mut factors: Vec<(u128, u32)> = Vec::new();
     let trial_limit = (budget.max_rewrite_steps as u64).min(200_000);
     let mut attempts = 0u64;
     let mut candidate = 2u128;
-    while candidate <= remaining / candidate {
+    // The quotient is only computed for divisors, and in 64 bits when it fits.
+    let divides = |divisor: u128, value: u128| match u64::try_from(value) {
+        Ok(value) => value.is_multiple_of(divisor as u64),
+        Err(_) => value.is_multiple_of(divisor),
+    };
+    while candidate * candidate <= remaining {
         checkpoint(cancel)?;
         if attempts >= trial_limit {
             return Ok(None);
         }
         attempts += 1;
-        if remaining.is_multiple_of(candidate) {
-            let mut exponent = 0u32;
-            while remaining.is_multiple_of(candidate) {
-                remaining /= candidate;
-                exponent += 1;
-            }
-            factors.push((candidate, exponent));
+        let mut exponent = 0u32;
+        while divides(candidate, remaining) {
+            remaining /= candidate;
+            exponent += 1;
+        }
+        if exponent > 0 && !extend(candidate, exponent) {
+            return Ok(None);
         }
         candidate = if candidate == 2 { 3 } else { candidate + 2 };
     }
-    if remaining > 1 {
-        factors.push((remaining, 1));
-    }
-    let mut divisors = vec![1u128];
-    for (prime, exponent) in factors {
-        let mut next = Vec::new();
-        let mut power = 1u128;
-        for _ in 0..=exponent {
-            for divisor in &divisors {
-                let value = divisor.checked_mul(power).ok_or(SymbolicError::Overflow {
-                    what: "divisor enumeration",
-                })?;
-                next.push(value);
-            }
-            power = match power.checked_mul(prime) {
-                Some(value) => value,
-                None => break,
-            };
-        }
-        if next.len() > budget.max_terms {
-            return Ok(None);
-        }
-        next.sort_unstable();
-        next.dedup();
-        divisors = next;
+    if remaining > 1 && !extend(remaining, 1) {
+        return Ok(None);
     }
     divisors.sort_unstable();
     Ok(Some(divisors))
 }
 
+/// Every rational that can be a root of an integer polynomial with these
+/// constant and leading coefficients, in ascending order.
 fn rational_root_candidates(
     constant: i128,
     leading: i128,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<Option<Vec<ExactRational>>, SymbolicError> {
-    let Some(constant_divisors) = bounded_divisors(constant.unsigned_abs(), budget, cancel)? else {
+    let Some(numerators) = bounded_divisors(constant.unsigned_abs(), budget, cancel)? else {
         return Ok(None);
     };
-    let Some(leading_divisors) = bounded_divisors(leading.unsigned_abs(), budget, cancel)? else {
+    let Some(denominators) = bounded_divisors(leading.unsigned_abs(), budget, cancel)? else {
         return Ok(None);
     };
-    let mut candidates = BTreeSet::new();
-    for numerator in &constant_divisors {
-        let Ok(numerator_i128) = i128::try_from(*numerator) else {
-            return Ok(None);
-        };
-        for denominator in &leading_divisors {
-            let Ok(denominator_i128) = i128::try_from(*denominator) else {
+    let mut positive = Vec::new();
+    for numerator in &numerators {
+        for denominator in &denominators {
+            // Other pairs repeat a candidate that is in lowest terms.
+            if gcd_u128(*numerator, *denominator) != 1 {
+                continue;
+            }
+            let (Ok(numerator), Ok(denominator)) =
+                (i128::try_from(*numerator), i128::try_from(*denominator))
+            else {
                 return Ok(None);
             };
-            let positive =
-                ExactRational::new_with_budget(numerator_i128, denominator_i128, budget)?;
-            candidates.insert(positive);
-            candidates.insert(positive.neg(budget)?);
-            if candidates.len() > budget.max_terms {
+            positive.push(ExactRational::new_with_budget(
+                numerator,
+                denominator,
+                budget,
+            )?);
+            if positive.len() > budget.max_terms / 2 {
                 return Ok(None);
             }
         }
     }
-    Ok(Some(candidates.into_iter().collect()))
+    if denominators.len() > 1 {
+        positive.sort_unstable();
+    }
+    let mut candidates = Vec::with_capacity(2 * positive.len());
+    for value in positive.iter().rev() {
+        candidates.push(value.neg(budget)?);
+    }
+    candidates.append(&mut positive);
+    Ok(Some(candidates))
 }
 
 fn factor_squarefree_part(
@@ -1709,9 +1950,8 @@ fn factor_squarefree_part(
                     break;
                 }
                 if is_root(&current, root, budget)? {
-                    let negative = root.neg(budget)?;
-                    let linear = vec![negative, ExactRational::one()];
-                    current = uni_div_exact(&current, &linear, budget, cancel)?;
+                    deflate(&mut current, root, budget)?;
+                    let linear = vec![root.neg(budget)?, ExactRational::one()];
                     output.push((linear, multiplicity));
                 }
             }
@@ -1892,7 +2132,7 @@ impl RationalFunction {
         let leading = denominator
             .leading_coefficient()
             .ok_or(SymbolicError::Domain(DomainError::DivisionByZero))?;
-        if leading == ExactRational::one() {
+        if leading.is_one() {
             return Ok(Self {
                 numerator,
                 denominator,
@@ -2083,6 +2323,12 @@ impl RationalFunction {
                 budget,
             )?)),
             SymbolicExpr::Add(terms) => {
+                if let Some(sum) = Poly::from_monomial_sum(terms, budget, cancel) {
+                    return Ok(Some(Self {
+                        numerator: sum,
+                        denominator: Poly::one(),
+                    }));
+                }
                 let mut accumulator = Self::zero();
                 for term in terms {
                     checkpoint(cancel)?;

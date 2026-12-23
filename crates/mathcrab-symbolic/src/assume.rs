@@ -480,6 +480,13 @@ impl AssumptionSet {
         self.assumptions_for(symbol).dimension
     }
 
+    /// Whether any symbol, or every symbol by default, has a physical
+    /// dimension.
+    pub(crate) fn declares_dimensions(&self) -> bool {
+        self.global.dimension.is_some()
+            || self.entries.values().any(|entry| entry.dimension.is_some())
+    }
+
     /// True when an expression is provably real.
     pub fn is_real(&self, expr: &SymbolicExpr) -> bool {
         self.is_real_inner(expr, 0)
