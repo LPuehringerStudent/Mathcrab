@@ -1833,7 +1833,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mathcrab-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "directories",
  "eframe",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "mathcrab-bench"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "mathcrab-app",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "mathcrab-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mathcrab-core",
  "mathcrab-document",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "mathcrab-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mathcrab-io",
  "mathcrab-units",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "mathcrab-document"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bumpalo",
  "mathcrab-core",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "mathcrab-io"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "image",
  "roxmltree",
@@ -1915,14 +1915,14 @@ dependencies = [
 
 [[package]]
 name = "mathcrab-parser"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mathcrab-core",
 ]
 
 [[package]]
 name = "mathcrab-plot"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mathcrab-core",
  "mathcrab-parser",
@@ -1931,21 +1931,21 @@ dependencies = [
 
 [[package]]
 name = "mathcrab-render"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mathcrab-core",
 ]
 
 [[package]]
 name = "mathcrab-symbolic"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mathcrab-units",
 ]
 
 [[package]]
 name = "mathcrab-testkit"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mathcrab-core",
  "mathcrab-document",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "mathcrab-units"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "memchr"
