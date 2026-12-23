@@ -147,19 +147,9 @@ impl Scalar for C64 {
     }
 }
 
-/// Real parts of `data` when no element has an imaginary part.
-pub(super) fn real_parts(data: &[C64]) -> Option<Vec<f64>> {
-    data.iter()
-        .all(|c| c.im == 0.0)
-        .then(|| data.iter().map(|c| c.re).collect())
-}
-
-pub(super) fn to_complex<T: Scalar>(data: Vec<T>) -> Vec<C64> {
-    data.into_iter().map(T::to_c64).collect()
-}
-
 fn all_finite<T: Scalar>(data: &[T]) -> bool {
-    data.iter().all(|c| c.is_finite())
+    // Without early exits the compiler can check several elements at once.
+    data.iter().fold(true, |finite, c| finite & c.is_finite())
 }
 
 fn identity<T: Scalar>(n: usize) -> Vec<T> {
@@ -170,20 +160,45 @@ fn identity<T: Scalar>(n: usize) -> Vec<T> {
     out
 }
 
-fn transposed<T: Scalar>(rows: usize, cols: usize, data: &[T]) -> Vec<T> {
+pub(super) fn transposed<T: Scalar>(rows: usize, cols: usize, data: &[T]) -> Vec<T> {
     let mut out = Vec::with_capacity(data.len());
     for col in 0..cols {
-        out.extend((0..rows).map(|row| data[row * cols + col]));
+        out.extend(data[col..].iter().step_by(cols).take(rows));
     }
     out
 }
 
+/// Conjugate transpose of a `rows × cols` matrix.
+pub(super) fn adjoint<T: Scalar>(rows: usize, cols: usize, data: &[T]) -> Vec<T> {
+    let mut out = transposed(rows, cols, data);
+    conjugate(&mut out);
+    out
+}
+
+fn conjugate<T: Scalar>(values: &mut [T]) {
+    for value in values {
+        *value = value.conj();
+    }
+}
+
 /// Largest finite magnitude in `data`.
 pub(super) fn max_abs<T: Scalar>(data: &[T]) -> f64 {
-    data.iter()
-        .map(|c| c.abs())
-        .filter(|v| v.is_finite())
-        .fold(0.0, f64::max)
+    let larger = |max: f64, value: f64| {
+        if value > max && value < f64::INFINITY {
+            value
+        } else {
+            max
+        }
+    };
+    let (chunks, rest) = data.as_chunks::<4>();
+    let mut lanes = [0.0; 4];
+    for chunk in chunks {
+        for (lane, value) in lanes.iter_mut().zip(chunk) {
+            *lane = larger(*lane, value.abs());
+        }
+    }
+    let rest = rest.iter().map(|value| value.abs());
+    rest.chain(lanes).fold(0.0, larger)
 }
 
 /// `target -= factor * source`.
@@ -194,59 +209,174 @@ fn subtract_scaled<T: Scalar>(target: &mut [T], factor: T, source: &[T]) {
     }
 }
 
-/// `target += factor * source`.
-#[inline]
-fn add_scaled<T: Scalar>(target: &mut [T], factor: T, source: &[T]) {
-    for (slot, &value) in target.iter_mut().zip(source) {
-        *slot = slot.add(factor.mul(value));
+/// Rows combined per pass over a target row. Keeping the target in a register
+/// across several terms saves most of the loads and stores of an elimination.
+const BLOCK: usize = 4;
+
+/// `target ← step(…step(target, f₀, s₀)…, fₙ, sₙ)` element by element, with
+/// the sources taken from column `from` on of consecutive `width`-wide rows.
+#[inline(always)]
+fn combine_rows<T: Scalar>(
+    target: &mut [T],
+    factors: &[T],
+    (sources, width, from): (&[T], usize, usize),
+    step: impl Fn(T, T, T) -> T,
+) {
+    let len = target.len();
+    let row = |index: usize| &sources[index * width + from..][..len];
+    let (blocks, rest) = factors.as_chunks::<BLOCK>();
+    for (index, &[a, b, c, d]) in blocks.iter().enumerate() {
+        let first = index * BLOCK;
+        let pairs = row(first).iter().zip(row(first + 1));
+        let others = row(first + 2).iter().zip(row(first + 3));
+        for ((slot, (&s0, &s1)), (&s2, &s3)) in target.iter_mut().zip(pairs).zip(others) {
+            *slot = step(step(step(step(*slot, a, s0), b, s1), c, s2), d, s3);
+        }
+    }
+    for (index, &factor) in rest.iter().enumerate() {
+        let source = row(blocks.len() * BLOCK + index);
+        for (slot, &value) in target.iter_mut().zip(source) {
+            *slot = step(*slot, factor, value);
+        }
     }
 }
 
-/// `Σ conj(a[i]) * b[i]`, accumulated front to back.
+/// `target -= Σ factors[i] * sources[i]`.
+#[inline]
+fn subtract_rows<T: Scalar>(target: &mut [T], factors: &[T], sources: (&[T], usize, usize)) {
+    combine_rows(target, factors, sources, |sum, factor, value| {
+        sum.sub(factor.mul(value))
+    });
+}
+
+/// `target += Σ factors[i] * sources[i]`.
+#[inline]
+fn add_rows<T: Scalar>(target: &mut [T], factors: &[T], sources: (&[T], usize, usize)) {
+    combine_rows(target, factors, sources, |sum, factor, value| {
+        sum.add(factor.mul(value))
+    });
+}
+
+/// `Σ f(a[i], b[i])` summed in independent lanes.
+#[inline]
+fn sum_pairs<T: Scalar>(a: &[T], b: &[T], f: impl Fn(T, T) -> T) -> T {
+    const LANES: usize = 8;
+    let len = a.len().min(b.len());
+    let (a_chunks, a_rest) = a[..len].as_chunks::<LANES>();
+    let (b_chunks, b_rest) = b[..len].as_chunks::<LANES>();
+    let mut lanes = [T::ZERO; LANES];
+    for (xs, ys) in a_chunks.iter().zip(b_chunks) {
+        for ((lane, &x), &y) in lanes.iter_mut().zip(xs).zip(ys) {
+            *lane = lane.add(f(x, y));
+        }
+    }
+    let tail = a_rest
+        .iter()
+        .zip(b_rest)
+        .fold(T::ZERO, |sum, (&x, &y)| sum.add(f(x, y)));
+    lanes.into_iter().fold(tail, T::add)
+}
+
+/// `Σ conj(a[i]) * b[i]`.
 #[inline]
 fn dot<T: Scalar>(a: &[T], b: &[T]) -> T {
-    a.iter()
-        .zip(b)
-        .fold(T::ZERO, |sum, (&x, &y)| sum.add(x.conj().mul(y)))
+    sum_pairs(a, b, |x, y| x.conj().mul(y))
 }
 
 fn norm<T: Scalar>(values: &[T]) -> f64 {
     values.iter().map(|c| c.norm2()).sum::<f64>().sqrt()
 }
 
-/// Two distinct rows of a row-major matrix, in argument order.
+/// Rows `a < b` of a row-major matrix.
 fn two_rows<T>(data: &mut [T], width: usize, a: usize, b: usize) -> (&mut [T], &mut [T]) {
-    debug_assert_ne!(a, b);
-    let (low, high) = (a.min(b), a.max(b));
-    let (head, tail) = data.split_at_mut(high * width);
-    let low_row = &mut head[low * width..(low + 1) * width];
-    let high_row = &mut tail[..width];
-    if a < b {
-        (low_row, high_row)
-    } else {
-        (high_row, low_row)
-    }
+    let (head, tail) = data.split_at_mut(b * width);
+    (&mut head[a * width..][..width], &mut tail[..width])
 }
 
-fn swap_rows<T>(data: &mut [T], width: usize, a: usize, b: usize) {
-    if a != b {
-        let (first, second) = two_rows(data, width, a, b);
-        first.swap_with_slice(second);
+/// `A B` for `A` with `inner` columns.
+pub(super) fn product<T: Scalar>(inner: usize, a: &[T], cols: usize, b: &[T]) -> Vec<T> {
+    let mut out = vec![T::ZERO; a.len() / inner * cols];
+    for (row, target) in a.chunks_exact(inner).zip(out.chunks_exact_mut(cols)) {
+        add_rows(target, row, (b, cols, 0));
     }
+    out
 }
 
-/// Row at or below `k` holding the largest entry of column `k`.
-fn find_pivot<T: Scalar>(data: &[T], rows: usize, cols: usize, k: usize) -> (usize, f64) {
-    let mut pivot = k;
-    let mut max = data[k * cols + k].abs();
-    for row in k + 1..rows {
-        let value = data[row * cols + k].abs();
-        if value > max {
-            max = value;
-            pivot = row;
+// ---------------------------------------------------------------------------
+// Elimination
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`eliminate`].
+struct Pivots {
+    /// Original index of the row now at each position.
+    order: Vec<usize>,
+    /// Number of row exchanges is odd.
+    odd: bool,
+    /// Every pivot was finite and larger than the tolerance.
+    regular: bool,
+}
+
+/// Replace `m` by its LU factors under partial pivoting: `U` on and above the
+/// diagonal, the multipliers of `L` below it.
+///
+/// Columns are factored in panels so that every row below a panel receives
+/// its updates in one pass, in the same order as column by column.
+fn eliminate<T: Scalar>(m: &mut [T], rows: usize, cols: usize, tol: f64) -> Pivots {
+    let mut pivots = Pivots {
+        order: (0..rows).collect(),
+        odd: false,
+        regular: true,
+    };
+    let steps = rows.min(cols);
+    for start in (0..steps).step_by(BLOCK) {
+        let end = (start + BLOCK).min(steps);
+        for k in start..end {
+            let mut pivot = k;
+            let mut max = m[k * cols + k].abs();
+            for row in k + 1..rows {
+                let value = m[row * cols + k].abs();
+                if value > max {
+                    max = value;
+                    pivot = row;
+                }
+            }
+            if max <= tol || !max.is_finite() {
+                pivots.regular = false;
+                if max == 0.0 || !max.is_finite() {
+                    continue;
+                }
+            }
+            if pivot != k {
+                let (first, second) = two_rows(m, cols, k, pivot);
+                first.swap_with_slice(second);
+                pivots.order.swap(k, pivot);
+                pivots.odd = !pivots.odd;
+            }
+            let (head, below) = m.split_at_mut((k + 1) * cols);
+            let pivot_row = &head[k * cols + k..][..end - k];
+            for row in below.chunks_exact_mut(cols) {
+                let row = &mut row[k..end];
+                let factor = row[0].div(pivot_row[0]);
+                row[0] = factor;
+                subtract_scaled(&mut row[1..], factor, &pivot_row[1..]);
+            }
+        }
+        for k in start + 1..end {
+            let (head, row) = m.split_at_mut(k * cols);
+            let (factors, tail) = row[start..cols].split_at_mut(end - start);
+            subtract_rows(
+                tail,
+                &factors[..k - start],
+                (&head[start * cols..], cols, end),
+            );
+        }
+        let (head, below) = m.split_at_mut(end * cols);
+        for row in below.chunks_exact_mut(cols) {
+            let (factors, tail) = row[start..].split_at_mut(end - start);
+            subtract_rows(tail, factors, (&head[start * cols..], cols, end));
         }
     }
-    (pivot, max)
+    pivots
 }
 
 pub(super) fn determinant<T: Scalar>(n: usize, data: &[T]) -> Result<T, ValueError> {
@@ -254,127 +384,213 @@ pub(super) fn determinant<T: Scalar>(n: usize, data: &[T]) -> Result<T, ValueErr
         return Err(ValueError::NonFiniteResult);
     }
     let mut m = data.to_vec();
-    let mut det = T::ONE;
-    for k in 0..n {
-        let (pivot, max) = find_pivot(&m, n, n, k);
-        if max == 0.0 || !max.is_finite() {
-            return Ok(T::ZERO);
-        }
-        if pivot != k {
-            swap_rows(&mut m, n, k, pivot);
-            det = det.neg();
-        }
-        let (head, below) = m.split_at_mut((k + 1) * n);
-        let pivot_row = &head[k * n..];
-        let diagonal = pivot_row[k];
-        det = det.mul(diagonal);
-        for row in below.chunks_exact_mut(n) {
-            let factor = row[k].div(diagonal);
-            if factor != T::ZERO {
-                subtract_scaled(&mut row[k + 1..], factor, &pivot_row[k + 1..]);
-            }
-        }
+    let pivots = eliminate(&mut m, n, n, 0.0);
+    if !pivots.regular {
+        return Ok(T::ZERO);
     }
+    let sign = if pivots.odd { T::ONE.neg() } else { T::ONE };
+    let det = m.iter().step_by(n + 1).fold(sign, |det, &d| det.mul(d));
     if !det.is_finite() {
         return Err(ValueError::NonFiniteResult);
     }
     Ok(det)
 }
 
-/// Solve `A X = B` for `rhs_cols` right-hand sides by Gauss-Jordan elimination
-/// with partial pivoting.
+/// LU factors of a matrix that is regular to working precision.
+fn regular_factors<T: Scalar>(n: usize, a: &[T]) -> Result<(Vec<T>, Vec<usize>), ValueError> {
+    if !all_finite(a) {
+        return Err(ValueError::NonFiniteResult);
+    }
+    let tol = max_abs(a) * 1e-14 * n.max(1) as f64;
+    let mut m = a.to_vec();
+    let pivots = eliminate(&mut m, n, n, tol);
+    if !pivots.regular {
+        return Err(invalid_argument("matrix is singular"));
+    }
+    Ok((m, pivots.order))
+}
+
+/// Overwrite `x` with the solution of `U X = x` for the upper triangle `U`
+/// of `factors`.
+fn back_substitute<T: Scalar>(
+    n: usize,
+    factors: &[T],
+    width: usize,
+    x: &mut [T],
+) -> Result<(), ValueError> {
+    for (k, upper) in factors.chunks_exact(n).enumerate().rev() {
+        let (head, solved) = x.split_at_mut((k + 1) * width);
+        let row = &mut head[k * width..];
+        subtract_rows(row, &upper[k + 1..], (solved, width, 0));
+        for value in row {
+            *value = value.div(upper[k]);
+        }
+    }
+    if !all_finite(x) {
+        return Err(ValueError::NonFiniteResult);
+    }
+    Ok(())
+}
+
+/// Solve `A X = B` for `width` right-hand sides by elimination with partial
+/// pivoting.
 pub(super) fn solve<T: Scalar>(
     n: usize,
     a: &[T],
-    rhs_cols: usize,
+    width: usize,
     b: &[T],
 ) -> Result<Vec<T>, ValueError> {
-    if !all_finite(a) || !all_finite(b) {
+    if !all_finite(b) {
         return Err(ValueError::NonFiniteResult);
     }
-    let scale = max_abs(a);
-    if scale == 0.0 {
-        return Err(invalid_argument("matrix is singular"));
+    let (factors, order) = regular_factors(n, a)?;
+    let mut x = Vec::with_capacity(b.len());
+    for &row in &order {
+        x.extend_from_slice(&b[row * width..][..width]);
     }
-    let tol = scale * 1e-14 * n.max(1) as f64;
-    let mut m = a.to_vec();
-    let mut x = b.to_vec();
-    for k in 0..n {
-        let (pivot, max) = find_pivot(&m, n, n, k);
-        if max <= tol || !max.is_finite() {
-            return Err(invalid_argument("matrix is singular"));
-        }
-        swap_rows(&mut m, n, k, pivot);
-        swap_rows(&mut x, rhs_cols, k, pivot);
-        // Columns up to `k` are unit vectors already and never read again.
-        let diagonal = m[k * n + k];
-        for value in &mut m[k * n + k + 1..(k + 1) * n] {
-            *value = value.div(diagonal);
-        }
-        for value in &mut x[k * rhs_cols..(k + 1) * rhs_cols] {
-            *value = value.div(diagonal);
-        }
-        for i in (0..n).filter(|&i| i != k) {
-            let factor = m[i * n + k];
-            if factor == T::ZERO {
-                continue;
-            }
-            let (row, pivot_row) = two_rows(&mut m, n, i, k);
-            subtract_scaled(&mut row[k + 1..], factor, &pivot_row[k + 1..]);
-            let (row, pivot_row) = two_rows(&mut x, rhs_cols, i, k);
-            subtract_scaled(row, factor, pivot_row);
-        }
+    for (k, lower) in factors.chunks_exact(n).enumerate() {
+        let (solved, rest) = x.split_at_mut(k * width);
+        subtract_rows(&mut rest[..width], &lower[..k], (solved, width, 0));
     }
-    if !all_finite(&x) {
-        return Err(ValueError::NonFiniteResult);
-    }
+    back_substitute(n, &factors, width, &mut x)?;
     Ok(x)
 }
 
-pub(super) fn inverse<T: Scalar>(n: usize, data: &[T]) -> Result<Vec<T>, ValueError> {
-    solve(n, data, n, &identity(n))
+pub(super) fn inverse<T: Scalar>(n: usize, a: &[T]) -> Result<Vec<T>, ValueError> {
+    let (factors, order) = regular_factors(n, a)?;
+    // The inverse of `L` is lower triangular as well.
+    let mut x = identity(n);
+    for (k, lower) in factors.chunks_exact(n).enumerate() {
+        let (solved, rest) = x.split_at_mut(k * n);
+        for first in (0..k).step_by(BLOCK) {
+            let last = (first + BLOCK).min(k);
+            let sources = (&solved[first * n..], n, 0);
+            subtract_rows(&mut rest[..last], &lower[first..last], sources);
+        }
+    }
+    back_substitute(n, &factors, n, &mut x)?;
+    // A⁻¹ = U⁻¹ L⁻¹ P
+    let mut out = vec![T::ZERO; n * n];
+    for (row, target) in x.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+        for (&value, &col) in row.iter().zip(&order) {
+            target[col] = value;
+        }
+    }
+    Ok(out)
 }
 
 /// Pivoted LU factors `(P, L, U)` with `P A = L U`.
 pub(super) fn lu<T: Scalar>(rows: usize, cols: usize, a: &[T]) -> (Vec<T>, Vec<T>, Vec<T>) {
     let k = rows.min(cols);
     let mut u = a.to_vec();
-    let mut l = vec![T::ZERO; rows * k];
-    for i in 0..k {
-        l[i * k + i] = T::ONE;
-    }
-    let mut perm: Vec<usize> = (0..rows).collect();
-    for col in 0..k {
-        let (pivot, max) = find_pivot(&u, rows, cols, col);
-        if max == 0.0 || !max.is_finite() {
-            continue;
-        }
-        if pivot != col {
-            swap_rows(&mut u, cols, col, pivot);
-            perm.swap(col, pivot);
-            let (first, second) = two_rows(&mut l, k, col, pivot);
-            first[..col].swap_with_slice(&mut second[..col]);
-        }
-        let (head, below) = u.split_at_mut((col + 1) * cols);
-        let pivot_row = &head[col * cols..];
-        let diagonal = pivot_row[col];
-        let lower = l.chunks_exact_mut(k).skip(col + 1);
-        for (row, lower_row) in below.chunks_exact_mut(cols).zip(lower) {
-            let factor = row[col].div(diagonal);
-            lower_row[col] = factor;
-            row[col] = T::ZERO;
-            if factor != T::ZERO {
-                subtract_scaled(&mut row[col + 1..], factor, &pivot_row[col + 1..]);
-            }
-        }
-    }
+    let pivots = eliminate(&mut u, rows, cols, 0.0);
     let mut p = vec![T::ZERO; rows * rows];
-    for (row, &col) in perm.iter().enumerate() {
+    let mut l = vec![T::ZERO; rows * k];
+    for (row, &col) in pivots.order.iter().enumerate() {
         p[row * rows + col] = T::ONE;
+        let lower = row.min(k);
+        l[row * k..][..lower].copy_from_slice(&u[row * cols..][..lower]);
+        if row < k {
+            l[row * k + row] = T::ONE;
+            u[row * cols..][..lower].fill(T::ZERO);
+        }
     }
     u.truncate(k * cols);
     (p, l, u)
 }
+
+/// Lower-triangular Cholesky factor of a Hermitian positive definite matrix.
+pub(super) fn cholesky<T: Scalar>(n: usize, a: &[T]) -> Result<Vec<T>, ValueError> {
+    if !all_finite(a) {
+        return Err(ValueError::NonFiniteResult);
+    }
+    let scale = max_abs(a).max(1.0);
+    if !is_hermitian(n, a) {
+        return Err(invalid_argument(
+            "matrix must be symmetric or Hermitian positive definite",
+        ));
+    }
+    // Row `j` of `lt` holds column `j` of the factor.
+    let mut lt = vec![T::ZERO; n * n];
+    let mut factors = Vec::with_capacity(n);
+    for j in 0..n {
+        let (done, rest) = lt.split_at_mut(j * n);
+        let column = &mut rest[j..n];
+        for (slot, &value) in column.iter_mut().zip(a[j * n + j..].iter().step_by(n)) {
+            *slot = value;
+        }
+        factors.clear();
+        factors.extend(done.chunks_exact(n).map(|previous| previous[j].conj()));
+        subtract_rows(column, &factors, (done, n, j));
+        let diagonal = column[0];
+        if diagonal.im().abs() > 1e-10 * scale {
+            return Err(invalid_argument(
+                "matrix must be Hermitian positive definite",
+            ));
+        }
+        if diagonal.re() <= 0.0 || !diagonal.re().is_finite() {
+            return Err(invalid_argument("non-positive definite matrix"));
+        }
+        let root = T::ONE.scale(diagonal.re().sqrt());
+        column[0] = root;
+        for value in &mut column[1..] {
+            *value = value.div(root);
+        }
+    }
+    Ok(transposed(n, n, &lt))
+}
+
+/// Reduced row echelon form in place, with the numerical rank.
+pub(super) fn rref<T: Scalar>(rows: usize, cols: usize, m: &mut [T]) -> usize {
+    let tol = 1e-12 * max_abs(m).max(1.0) * rows.max(cols) as f64;
+    let mut rank = 0;
+    let mut pivot_row = Vec::with_capacity(cols);
+    for col in 0..cols {
+        if rank == rows {
+            break;
+        }
+        let mut best = rank;
+        let mut max = m[rank * cols + col].abs();
+        for row in rank + 1..rows {
+            let value = m[row * cols + col].abs();
+            if value > max {
+                max = value;
+                best = row;
+            }
+        }
+        if max <= tol || !max.is_finite() {
+            continue;
+        }
+        if best != rank {
+            let (first, second) = two_rows(m, cols, rank, best);
+            first.swap_with_slice(second);
+        }
+        let row = &mut m[rank * cols..][..cols];
+        let pivot = row[col];
+        for value in row.iter_mut() {
+            *value = value.div(pivot);
+        }
+        pivot_row.clear();
+        pivot_row.extend_from_slice(row);
+        for (index, row) in m.chunks_exact_mut(cols).enumerate() {
+            let factor = row[col];
+            if index != rank && factor != T::ZERO {
+                subtract_scaled(row, factor, &pivot_row);
+            }
+        }
+        rank += 1;
+    }
+    for value in m {
+        if value.abs() <= tol * 1e-3 {
+            *value = T::ZERO;
+        }
+    }
+    rank
+}
+
+// ---------------------------------------------------------------------------
+// Orthogonal reductions
+// ---------------------------------------------------------------------------
 
 /// Turn the column `x` into the Householder vector that maps it onto a
 /// multiple of the first unit vector, returning `2 / |v|²`, or `None` when no
@@ -409,14 +625,66 @@ fn reflect_rows<T: Scalar>(
 ) {
     dots.clear();
     dots.resize(width - from, T::ZERO);
-    for (row, &weight) in rows.chunks_exact(width).zip(v) {
-        add_scaled(dots, weight.conj(), &row[from..]);
-    }
+    combine_rows(dots, v, (rows, width, from), |sum, weight, value| {
+        sum.add(weight.conj().mul(value))
+    });
     for value in dots.iter_mut() {
         *value = value.scale(beta);
     }
     for (row, &weight) in rows.chunks_exact_mut(width).zip(v) {
         subtract_scaled(&mut row[from..], weight, dots);
+    }
+}
+
+/// Reflectors `I - beta v v^H` of a reduction, where `v` of step `k` starts at
+/// row `k + shift`.
+struct Reflectors<T> {
+    n: usize,
+    shift: usize,
+    vectors: Vec<T>,
+    betas: Vec<f64>,
+}
+
+impl<T: Scalar> Reflectors<T> {
+    fn new(n: usize, shift: usize) -> Self {
+        Self {
+            n,
+            shift,
+            vectors: Vec::with_capacity(n * n),
+            betas: Vec::with_capacity(n),
+        }
+    }
+
+    /// Reflector mapping column `step` of the `n`-row matrix `m` onto a
+    /// multiple of a unit vector.
+    fn push(&mut self, m: &[T], width: usize) -> Option<(&[T], f64)> {
+        let step = self.betas.len();
+        let start = self.vectors.len();
+        self.vectors.resize(start + step, T::ZERO);
+        let column = m[step..].iter().step_by(width).skip(step + self.shift);
+        self.vectors.extend(column);
+        self.vectors.resize(start + self.n, T::ZERO);
+        let len = self.n - self.shift - step;
+        let v = &mut self.vectors[start + step..][..len];
+        let beta = householder(v);
+        self.betas.push(beta.unwrap_or(0.0));
+        beta.map(|beta| (&*v, beta))
+    }
+
+    /// Product of all reflectors in order of creation.
+    fn product(&self, dots: &mut Vec<T>) -> Vec<T> {
+        let n = self.n;
+        let mut q = identity::<T>(n);
+        // Backwards, the part a reflector acts on is still an identity
+        // outside its trailing block.
+        for (step, &beta) in self.betas.iter().enumerate().rev() {
+            if beta != 0.0 {
+                let from = step + self.shift;
+                let v = &self.vectors[step * n + step..][..n - from];
+                reflect_rows(&mut q[from * n..], n, from, (v, beta), dots);
+            }
+        }
+        q
     }
 }
 
@@ -430,216 +698,167 @@ pub(super) fn qr<T: Scalar>(
         return Err(ValueError::NonFiniteResult);
     }
     let mut r = a.to_vec();
-    // Accumulating Q^T turns the column updates of Q into row updates.
-    let mut qt = identity::<T>(rows);
-    let mut v = Vec::with_capacity(rows);
+    let mut reflectors = Reflectors::new(rows, 0);
     let mut dots = Vec::with_capacity(rows.max(cols));
     for step in 0..rows.min(cols) {
-        v.clear();
-        v.extend((step..rows).map(|row| r[row * cols + step]));
-        let Some(beta) = householder(&mut v) else {
-            continue;
-        };
-        reflect_rows(&mut r[step * cols..], cols, step, (&v, beta), &mut dots);
-        for row in step + 1..rows {
-            r[row * cols + step] = T::ZERO;
+        if let Some(reflector) = reflectors.push(&r, cols) {
+            reflect_rows(&mut r[step * cols..], cols, step, reflector, &mut dots);
+            for value in r[step..].iter_mut().step_by(cols).skip(step + 1) {
+                *value = T::ZERO;
+            }
         }
-        for value in &mut v {
-            *value = value.conj();
-        }
-        reflect_rows(&mut qt[step * rows..], rows, 0, (&v, beta), &mut dots);
     }
-    if !all_finite(&qt) || !all_finite(&r) {
+    let q = reflectors.product(&mut dots);
+    if !all_finite(&q) || !all_finite(&r) {
         return Err(ValueError::NonFiniteResult);
     }
-    Ok((transposed(rows, rows, &qt), r))
+    Ok((q, r))
 }
 
 /// Reduce a square matrix to upper Hessenberg form by similarity.
 pub(super) fn hessenberg<T: Scalar>(n: usize, a: &[T]) -> Vec<T> {
     let mut h = a.to_vec();
-    let mut v = Vec::with_capacity(n);
+    let mut reflectors = Reflectors::new(n, 1);
     let mut dots = Vec::with_capacity(n);
     for k in 0..n.saturating_sub(2) {
-        v.clear();
-        v.extend((k + 1..n).map(|row| h[row * n + k]));
-        let Some(beta) = householder(&mut v) else {
+        let Some((v, beta)) = reflectors.push(&h, n) else {
             continue;
         };
-        reflect_rows(&mut h[(k + 1) * n..], n, 0, (&v, beta), &mut dots);
-        // Right multiplication; four rows at a time hide the latency of the
-        // strictly ordered sums.
-        let mut blocks = h.chunks_exact_mut(4 * n);
-        for block in &mut blocks {
-            let mut sums = [T::ZERO; 4];
-            for (j, &weight) in v.iter().enumerate() {
-                for (row, sum) in sums.iter_mut().enumerate() {
-                    *sum = sum.add(block[row * n + k + 1 + j].mul(weight));
-                }
-            }
-            for (row, sum) in block.chunks_exact_mut(n).zip(sums) {
-                reflect_tail(&mut row[k + 1..], sum.scale(beta), &v);
-            }
-        }
-        for row in blocks.into_remainder().chunks_exact_mut(n) {
+        reflect_rows(&mut h[(k + 1) * n..], n, k, (v, beta), &mut dots);
+        for row in h.chunks_exact_mut(n) {
             let tail = &mut row[k + 1..];
-            let sum = tail
-                .iter()
-                .zip(&v)
-                .fold(T::ZERO, |sum, (&x, &weight)| sum.add(x.mul(weight)));
-            reflect_tail(tail, sum.scale(beta), &v);
+            let sum = sum_pairs(tail, v, T::mul).scale(beta);
+            for (slot, &weight) in tail.iter_mut().zip(v) {
+                *slot = slot.sub(sum.mul(weight.conj()));
+            }
         }
-        for row in k + 2..n {
-            h[row * n + k] = T::ZERO;
+        for value in h[k..].iter_mut().step_by(n).skip(k + 2) {
+            *value = T::ZERO;
         }
     }
     h
 }
 
-/// `row -= factor * v^H`.
-#[inline]
-fn reflect_tail<T: Scalar>(row: &mut [T], factor: T, v: &[T]) {
-    for (slot, &weight) in row.iter_mut().zip(v) {
-        *slot = slot.sub(factor.mul(weight.conj()));
+/// One shifted QR step `H - μI = QR`, `H ← RQ + μI` on the leading `m × m`
+/// block of an upper Hessenberg matrix whose rows start `n` elements apart.
+///
+/// The similarity leaves out the last sign change of `Q`, which does not
+/// affect the eigenvalues.
+pub(super) fn hessenberg_qr_step<T: Scalar>(
+    n: usize,
+    m: usize,
+    h: &mut [T],
+    shift: T,
+) -> Result<(), ValueError> {
+    for i in 0..m {
+        h[i * n + i] = h[i * n + i].sub(shift);
+    }
+    // `R` replaces row after row from the top; its columns are final, and can
+    // take the reflection from the right, two rows behind.
+    let mut pending: Option<([T; 2], f64)> = None;
+    for step in 0..m {
+        let mut current = None;
+        if step + 1 < m {
+            let mut v = [h[step * n + step], h[(step + 1) * n + step]];
+            if let Some(beta) = householder(&mut v) {
+                let (upper, lower) = h[step * n..].split_at_mut(n);
+                for (x, y) in upper[step..m].iter_mut().zip(&mut lower[step..m]) {
+                    let sum = v[0].conj().mul(*x).add(v[1].conj().mul(*y)).scale(beta);
+                    *x = x.sub(v[0].mul(sum));
+                    *y = y.sub(v[1].mul(sum));
+                }
+                lower[step] = T::ZERO;
+                current = Some((v, beta));
+            }
+        }
+        if let Some((v, beta)) = pending {
+            for row in h.chunks_mut(n).take(step + 1) {
+                let [x, y] = [row[step - 1], row[step]];
+                let sum = x.mul(v[0]).add(y.mul(v[1])).scale(beta);
+                row[step - 1] = x.sub(sum.mul(v[0].conj()));
+                row[step] = y.sub(sum.mul(v[1].conj()));
+            }
+        }
+        pending = current;
+    }
+    let mut finite = true;
+    for (i, row) in h.chunks_mut(n).take(m).enumerate() {
+        row[i] = row[i].add(shift);
+        finite &= all_finite(&row[..m]);
+    }
+    if finite {
+        Ok(())
+    } else {
+        Err(ValueError::NonFiniteResult)
     }
 }
 
-/// One QR step `H = QR → RQ` on an upper Hessenberg matrix of order `m`.
-///
-/// Only two entries of every reflector are non-zero and `Q` is Hessenberg
-/// again, so the step skips the terms known to vanish.
-pub(super) fn hessenberg_qr_step<T: Scalar>(m: usize, r: &mut [T]) -> Result<Vec<T>, ValueError> {
-    if !all_finite(r) {
-        return Err(ValueError::NonFiniteResult);
-    }
-    let mut q = identity::<T>(m);
-    let mut dots = Vec::with_capacity(m);
-    for step in 0..m {
-        let len = (m - step).min(2);
-        let mut column = [r[step * m + step], T::ZERO];
-        if len == 2 {
-            column[1] = r[(step + 1) * m + step];
-        }
-        let v = &mut column[..len];
-        let Some(beta) = householder(v) else {
-            continue;
-        };
-        let pair = &mut r[step * m..(step + len) * m];
-        reflect_rows(pair, m, step, (v, beta), &mut dots);
-        if len == 2 {
-            r[(step + 1) * m + step] = T::ZERO;
-        }
-        for row in q.chunks_exact_mut(m).take(step + len) {
-            let tail = &mut row[step..step + len];
-            let sum = tail
-                .iter()
-                .zip(v.iter())
-                .fold(T::ZERO, |sum, (&x, &weight)| sum.add(x.mul(weight)));
-            reflect_tail(tail, sum.scale(beta), v);
-        }
-    }
-    if !all_finite(&q) || !all_finite(r) {
-        return Err(ValueError::NonFiniteResult);
-    }
-    let mut next = vec![T::ZERO; m * m];
-    for (i, out) in next.chunks_exact_mut(m).enumerate() {
-        for k in i..m {
-            let from = k.saturating_sub(1);
-            add_scaled(
-                &mut out[from..],
-                r[i * m + k],
-                &q[k * m + from..(k + 1) * m],
-            );
-        }
-    }
-    if !all_finite(&next) {
-        return Err(ValueError::NonFiniteResult);
-    }
-    Ok(next)
-}
+// ---------------------------------------------------------------------------
+// Hermitian eigenvalues and singular values
+// ---------------------------------------------------------------------------
 
 pub(super) fn is_hermitian<T: Scalar>(n: usize, a: &[T]) -> bool {
     let tol = 1e-11 * max_abs(a).max(1.0);
     (0..n).all(|i| {
-        a[i * n + i].im().abs() <= tol
-            && (i + 1..n).all(|j| a[i * n + j].sub(a[j * n + i].conj()).abs() <= tol)
+        let row = &a[i * n + i..(i + 1) * n];
+        let column = a[i * n + i..].iter().step_by(n);
+        row[0].im().abs() <= tol
+            && row
+                .iter()
+                .zip(column)
+                .skip(1)
+                .all(|(x, y)| x.sub(y.conj()).abs() <= tol)
     })
 }
 
-/// Largest off-diagonal magnitude of every row of the upper triangle.
-///
-/// Finding the next Jacobi pivot only needs these maxima, and one rotation
-/// touches two rows and two columns, so keeping them current costs `O(n)`
-/// instead of a full scan. Ties keep the leftmost entry of the topmost row.
-struct RowMaxima {
-    entries: Vec<(f64, usize)>,
+/// Largest order solved with Jacobi rotations, which are accurate and need no
+/// set-up but take several times longer than a reduction for larger matrices.
+const MAX_JACOBI_ORDER: usize = 16;
+
+/// Eigenvalues of a Hermitian matrix in descending order.
+pub(super) fn hermitian_eigenvalues<T: Scalar>(n: usize, a: &[T]) -> Result<Vec<f64>, ValueError> {
+    if n <= MAX_JACOBI_ORDER {
+        return hermitian_eigen(n, a).map(|(values, _)| values);
+    }
+    let mut tridiagonal = Tridiagonal::new(n, a);
+    tridiagonal.diagonalise::<T>(&mut [])?;
+    let mut values = tridiagonal.diagonal;
+    values.sort_by(|x, y| y.total_cmp(x));
+    Ok(values)
 }
 
-impl RowMaxima {
-    fn new<T: Scalar>(n: usize, m: &[T]) -> Self {
-        Self {
-            entries: (0..n).map(|row| Self::scan(n, m, row)).collect(),
-        }
-    }
-
-    fn scan<T: Scalar>(n: usize, m: &[T], row: usize) -> (f64, usize) {
-        const LANES: usize = 4;
-        let larger = |a: f64, b: f64| if b > a { b } else { a };
-        let values = &m[row * n + row + 1..(row + 1) * n];
-        // Independent lanes let the compiler use vector maxima.
-        let mut lanes = [0.0; LANES];
-        let (chunks, rest) = values.as_chunks::<LANES>();
-        for chunk in chunks {
-            for (lane, value) in lanes.iter_mut().zip(chunk) {
-                *lane = larger(*lane, value.abs());
-            }
-        }
-        let max = rest
-            .iter()
-            .map(|value| value.abs())
-            .chain(lanes)
-            .fold(0.0, larger);
-        let position = values.iter().position(|value| value.abs() == max);
-        (max, position.map_or(0, |index| row + 1 + index))
-    }
-
-    fn pivot(&self) -> (f64, usize, usize) {
-        let mut best = (0.0, 0, 0);
-        for (row, &(value, col)) in self.entries.iter().enumerate() {
-            if value > best.0 {
-                best = (value, row, col);
-            }
-        }
-        best
-    }
-
-    /// Refresh after a rotation in the plane `(p, q)` with `p < q`.
-    fn update<T: Scalar>(&mut self, n: usize, m: &[T], p: usize, q: usize) {
-        for row in 0..=q {
-            if row == p || row == q || [p, q].contains(&self.entries[row].1) {
-                self.entries[row] = Self::scan(n, m, row);
-                continue;
-            }
-            for col in [p, q] {
-                if col <= row {
-                    continue;
-                }
-                let value = m[row * n + col].abs();
-                let (max, at) = self.entries[row];
-                if value > max || (value == max && value > 0.0 && col < at) {
-                    self.entries[row] = (value, col);
-                }
-            }
-        }
-    }
-}
-
-/// Eigenvalues of a Hermitian matrix and its eigenvectors as rows, found with
-/// the classical Jacobi method.
+/// Eigenvalues of a Hermitian matrix in descending order with the matching
+/// eigenvectors as rows.
 pub(super) fn hermitian_eigen<T: Scalar>(
     n: usize,
     a: &[T],
 ) -> Result<(Vec<f64>, Vec<T>), ValueError> {
+    let (values, vectors) = if n <= MAX_JACOBI_ORDER {
+        jacobi(n, a)
+    } else {
+        let mut tridiagonal = Tridiagonal::new(n, a);
+        let mut vectors = tridiagonal.basis();
+        tridiagonal.diagonalise(&mut vectors)?;
+        (tridiagonal.diagonal, vectors)
+    };
+    if !all_finite(&vectors) {
+        return Err(ValueError::NonFiniteResult);
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| {
+        values[j]
+            .partial_cmp(&values[i])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut sorted = Vec::with_capacity(n * n);
+    for &index in &order {
+        sorted.extend_from_slice(&vectors[index * n..(index + 1) * n]);
+    }
+    Ok((order.iter().map(|&index| values[index]).collect(), sorted))
+}
+
+/// `a` with exact Hermitian symmetry.
+fn symmetrised<T: Scalar>(n: usize, a: &[T]) -> Vec<T> {
     let mut m = a.to_vec();
     for i in 0..n {
         m[i * n + i] = T::ONE.scale(m[i * n + i].re());
@@ -649,12 +868,24 @@ pub(super) fn hermitian_eigen<T: Scalar>(
             m[j * n + i] = average.conj();
         }
     }
+    m
+}
+
+/// Unordered eigenvalues, and eigenvectors as rows, by the classical Jacobi
+/// method.
+fn jacobi<T: Scalar>(n: usize, a: &[T]) -> (Vec<f64>, Vec<T>) {
+    let mut m = symmetrised(n, a);
     let mut vectors = identity::<T>(n);
     let tol = 1e-14 * max_abs(&m).max(1.0);
-    let max_rotations = 200usize.saturating_mul(n).saturating_mul(n).max(32);
-    let mut maxima = RowMaxima::new(n, &m);
-    for _ in 0..max_rotations {
-        let (max, p, q) = maxima.pivot();
+    for _ in 0..(200 * n * n).max(32) {
+        let (mut max, mut p, mut q) = (0.0, 0, 0);
+        for (row, values) in m.chunks_exact(n).enumerate() {
+            for (col, value) in values.iter().enumerate().skip(row + 1) {
+                if value.abs() > max {
+                    (max, p, q) = (value.abs(), row, col);
+                }
+            }
+        }
         if max <= tol || !max.is_finite() {
             break;
         }
@@ -679,13 +910,9 @@ pub(super) fn hermitian_eigen<T: Scalar>(
         let left = (phase.scale(-s), phase.scale(c));
         rotate_rows(two_rows(&mut m, n, p, q), (c, s), left);
         rotate_rows(two_rows(&mut vectors, n, p, q), (c, s), (right_p, right_q));
-        maxima.update(n, &m, p, q);
-    }
-    if !all_finite(&vectors) {
-        return Err(ValueError::NonFiniteResult);
     }
     let values = (0..n).map(|i| m[i * n + i].re()).collect();
-    Ok((values, vectors))
+    (values, vectors)
 }
 
 /// `(x, y) ← (c x + wp y, s x + wq y)` element by element.
@@ -698,80 +925,177 @@ fn rotate_rows<T: Scalar>((xs, ys): (&mut [T], &mut [T]), (c, s): (f64, f64), (w
     }
 }
 
-/// [`hermitian_eigen`] ordered by descending eigenvalue.
-pub(super) fn sorted_hermitian_eigen<T: Scalar>(
-    n: usize,
-    a: &[T],
-) -> Result<(Vec<f64>, Vec<T>), ValueError> {
-    let (values, vectors) = hermitian_eigen(n, a)?;
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| {
-        values[j]
-            .partial_cmp(&values[i])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut sorted = Vec::with_capacity(n * n);
-    for &index in &order {
-        sorted.extend_from_slice(&vectors[index * n..(index + 1) * n]);
-    }
-    Ok((order.iter().map(|&index| values[index]).collect(), sorted))
+/// Householder reduction `A = Q T Q^H` of a Hermitian matrix to a real
+/// symmetric tridiagonal one.
+struct Tridiagonal<T> {
+    /// Divided out beforehand so that squares can neither overflow nor vanish.
+    scale: f64,
+    diagonal: Vec<f64>,
+    /// Entry `k` couples rows `k` and `k + 1`; the last one is padding.
+    off_diagonal: Vec<f64>,
+    reflectors: Reflectors<T>,
+    /// Unit factors that make the off-diagonal of `T` real.
+    phases: Vec<T>,
 }
 
-/// Lower-triangular Cholesky factor of a Hermitian positive definite matrix.
-pub(super) fn cholesky<T: Scalar>(n: usize, a: &[T]) -> Result<Vec<T>, ValueError> {
-    if !all_finite(a) {
-        return Err(ValueError::NonFiniteResult);
+impl<T: Scalar> Tridiagonal<T> {
+    fn new(n: usize, a: &[T]) -> Self {
+        let mut m = symmetrised(n, a);
+        let scale = match max_abs(&m) {
+            0.0 => 1.0,
+            max => max,
+        };
+        for value in &mut m {
+            *value = value.scale(1.0 / scale);
+        }
+        let mut reflectors = Reflectors::new(n, 1);
+        let mut w = Vec::with_capacity(n);
+        let mut phases = vec![T::ONE; n];
+        let mut off_diagonal = vec![0.0; n];
+        for k in 0..n - 1 {
+            let mut coupling = m[(k + 1) * n + k];
+            if k + 2 < n
+                && let Some((v, beta)) = reflectors.push(&m, n)
+            {
+                let from = k + 1;
+                // H x = x - v, as v^H x = |v|² / 2.
+                coupling = coupling.sub(v[0]);
+                // conj(w) = beta conj(A v) - …, from the rows of A = A^H.
+                w.clear();
+                w.resize(v.len(), T::ZERO);
+                let trailing = &mut m[from * n..];
+                combine_rows(&mut w, v, (trailing, n, from), |sum, weight, value| {
+                    sum.add(weight.conj().mul(value))
+                });
+                let overlap = sum_pairs(&w, v, T::mul).re();
+                for (slot, &x) in w.iter_mut().zip(v) {
+                    let centred = slot.sub(x.conj().scale(0.5 * beta * overlap));
+                    *slot = centred.scale(beta);
+                }
+                // A ← A - v w^H - w v^H
+                for (row, (&x, &y)) in trailing.chunks_exact_mut(n).zip(v.iter().zip(&w)) {
+                    let y = y.conj();
+                    for (slot, (&right, &left)) in row[from..].iter_mut().zip(w.iter().zip(v)) {
+                        *slot = slot.sub(x.mul(right)).sub(y.mul(left.conj()));
+                    }
+                }
+            }
+            let length = coupling.abs();
+            off_diagonal[k] = length;
+            phases[k + 1] = if length == 0.0 {
+                phases[k]
+            } else {
+                phases[k].mul(coupling.scale(1.0 / length))
+            };
+        }
+        Self {
+            scale,
+            diagonal: m.iter().step_by(n + 1).map(|value| value.re()).collect(),
+            off_diagonal,
+            reflectors,
+            phases,
+        }
     }
-    let scale = max_abs(a).max(1.0);
-    if !is_hermitian(n, a) {
-        return Err(invalid_argument(
-            "matrix must be symmetric or Hermitian positive definite",
-        ));
+
+    /// Columns of `Q`, as rows.
+    fn basis(&self) -> Vec<T> {
+        let n = self.diagonal.len();
+        let q = self.reflectors.product(&mut Vec::with_capacity(n));
+        let mut basis = transposed(n, n, &q);
+        for (row, &phase) in basis.chunks_exact_mut(n).zip(&self.phases) {
+            for value in row {
+                *value = value.mul(phase);
+            }
+        }
+        basis
     }
-    // Row `j` of `lt` holds column `j` of the factor.
-    let mut lt = vec![T::ZERO; n * n];
-    for j in 0..n {
-        let (done, rest) = lt.split_at_mut(j * n);
-        let column = &mut rest[j..n];
-        for (slot, row) in column.iter_mut().zip(j..n) {
-            *slot = a[row * n + j];
+
+    /// Implicit QL iteration, applying every rotation to the rows of
+    /// `vectors`, which may be empty.
+    fn diagonalise<V: Scalar>(&mut self, vectors: &mut [V]) -> Result<(), ValueError> {
+        const MAX_ITERATIONS: usize = 60;
+        let (d, e) = (&mut self.diagonal, &mut self.off_diagonal);
+        let n = d.len();
+        for l in 0..n {
+            let mut iterations = 0;
+            loop {
+                let negligible =
+                    |k: &usize| e[*k].abs() <= f64::EPSILON * (d[*k].abs() + d[*k + 1].abs());
+                let end = (l..n - 1).find(negligible).unwrap_or(n - 1);
+                if end == l {
+                    break;
+                }
+                iterations += 1;
+                if iterations > MAX_ITERATIONS {
+                    return Err(invalid_argument(
+                        "matrix eigenvalue iteration did not converge",
+                    ));
+                }
+                let ratio = (d[l + 1] - d[l]) / (2.0 * e[l]);
+                let root = ratio.hypot(1.0);
+                let mut g = d[end] - d[l] + e[l] / (ratio + root.copysign(ratio));
+                let (mut c, mut s, mut p) = (1.0, 1.0, 0.0);
+                let mut split = false;
+                for i in (l..end).rev() {
+                    let f = s * e[i];
+                    let b = c * e[i];
+                    let r = (f * f + g * g).sqrt();
+                    e[i + 1] = r;
+                    if r == 0.0 {
+                        d[i + 1] -= p;
+                        e[end] = 0.0;
+                        split = true;
+                        break;
+                    }
+                    s = f / r;
+                    c = g / r;
+                    let shifted = d[i + 1] - p;
+                    let r = (d[i] - shifted) * s + 2.0 * c * b;
+                    p = s * r;
+                    d[i + 1] = shifted + p;
+                    g = c * r - b;
+                    if !vectors.is_empty() {
+                        let (lower, upper) = two_rows(vectors, n, i, i + 1);
+                        for (x, y) in lower.iter_mut().zip(upper) {
+                            let (a, b) = (*x, *y);
+                            *y = a.scale(s).add(b.scale(c));
+                            *x = a.scale(c).sub(b.scale(s));
+                        }
+                    }
+                }
+                if !split {
+                    d[l] -= p;
+                    e[l] = g;
+                    e[end] = 0.0;
+                }
+            }
         }
-        for previous in done.chunks_exact(n) {
-            subtract_scaled(column, previous[j].conj(), &previous[j..]);
+        for value in d.iter_mut() {
+            *value *= self.scale;
         }
-        let diagonal = column[0];
-        if diagonal.im().abs() > 1e-10 * scale {
-            return Err(invalid_argument(
-                "matrix must be Hermitian positive definite",
-            ));
-        }
-        if diagonal.re() <= 0.0 || !diagonal.re().is_finite() {
-            return Err(invalid_argument("non-positive definite matrix"));
-        }
-        let root = T::ONE.scale(diagonal.re().sqrt());
-        column[0] = root;
-        for value in &mut column[1..] {
-            *value = value.div(root);
+        if all_finite(d) {
+            Ok(())
+        } else {
+            Err(ValueError::NonFiniteResult)
         }
     }
-    Ok(transposed(n, n, &lt))
 }
 
 /// Singular values with the factors `U` and `V^H`.
 pub(super) type SvdParts<T> = (Vec<f64>, Vec<T>, Vec<T>);
 
-/// Thin singular value decomposition through the Gram matrix `A^H A`.
-pub(super) fn svd<T: Scalar>(rows: usize, cols: usize, a: &[T]) -> Result<SvdParts<T>, ValueError> {
+/// `A^H A`.
+fn gram<T: Scalar>(cols: usize, a: &[T]) -> Result<Vec<T>, ValueError> {
     if !all_finite(a) {
         return Err(ValueError::NonFiniteResult);
     }
-    if cols == 0 {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
-    }
     let mut gram = vec![T::ZERO; cols * cols];
-    for row in a.chunks_exact(cols) {
+    let mut factors = Vec::with_capacity(BLOCK);
+    for rows in a.chunks(BLOCK * cols) {
         for (i, out) in gram.chunks_exact_mut(cols).enumerate() {
-            add_scaled(&mut out[i..], row[i].conj(), &row[i..]);
+            factors.clear();
+            factors.extend(rows[i..].iter().step_by(cols).map(|x| x.conj()));
+            add_rows(&mut out[i..], &factors, (rows, cols, i));
         }
     }
     for i in 0..cols {
@@ -779,27 +1103,56 @@ pub(super) fn svd<T: Scalar>(rows: usize, cols: usize, a: &[T]) -> Result<SvdPar
             gram[i * cols + j] = gram[j * cols + i].conj();
         }
     }
-    // Singular vectors are rows of `vt` and `ut` from here on.
-    let (values, mut vt) = sorted_hermitian_eigen(cols, &gram)?;
-    let s: Vec<f64> = values.iter().map(|value| value.max(0.0).sqrt()).collect();
+    Ok(gram)
+}
+
+fn singular_value(eigenvalue: f64) -> f64 {
+    eigenvalue.max(0.0).sqrt()
+}
+
+/// Singular values in descending order.
+pub(super) fn singular_values<T: Scalar>(cols: usize, a: &[T]) -> Result<Vec<f64>, ValueError> {
+    let mut values = hermitian_eigenvalues(cols, &gram(cols, a)?)?;
+    for value in &mut values {
+        *value = singular_value(*value);
+    }
+    if !all_finite(&values) {
+        return Err(ValueError::NonFiniteResult);
+    }
+    Ok(values)
+}
+
+/// Unit vector `v` minimising `|A v|`.
+pub(super) fn least_direction<T: Scalar>(cols: usize, a: &[T]) -> Result<Vec<T>, ValueError> {
+    let (_, mut vectors) = hermitian_eigen(cols, &gram(cols, a)?)?;
+    Ok(vectors.split_off((cols - 1) * cols))
+}
+
+/// Thin singular value decomposition through the Gram matrix `A^H A`, with
+/// the singular vectors as rows of the results.
+fn svd_rows<T: Scalar>(rows: usize, cols: usize, a: &[T]) -> Result<SvdParts<T>, ValueError> {
+    let (mut s, vt) = hermitian_eigen(cols, &gram(cols, a)?)?;
+    for value in &mut s {
+        *value = singular_value(*value);
+    }
     let zero_tol = s[0] * 1e-13;
     let at = transposed(rows, cols, a);
     let mut ut = vec![T::ZERO; cols * rows];
+    let mut overlaps = Vec::with_capacity(cols);
     for j in 0..cols {
         if s[j] <= zero_tol || s[j] == 0.0 {
             continue;
         }
         let (previous, rest) = ut.split_at_mut(j * rows);
         let column = &mut rest[..rows];
-        for (source, &weight) in at.chunks_exact(rows).zip(&vt[j * cols..]) {
-            add_scaled(column, weight, source);
-        }
+        add_rows(column, &vt[j * cols..][..cols], (&at, rows, 0));
         for value in column.iter_mut() {
             *value = value.scale(1.0 / s[j]);
         }
-        for other in previous.chunks_exact(rows) {
-            let overlap = dot(other, column);
-            subtract_scaled(column, overlap, other);
+        for block in previous.chunks(BLOCK * rows) {
+            overlaps.clear();
+            overlaps.extend(block.chunks_exact(rows).map(|other| dot(other, column)));
+            subtract_rows(column, &overlaps, (block, rows, 0));
         }
         let length = norm(column);
         if length > 0.0 {
@@ -809,13 +1162,49 @@ pub(super) fn svd<T: Scalar>(rows: usize, cols: usize, a: &[T]) -> Result<SvdPar
         }
     }
     complete_basis(rows, cols, &mut ut)?;
-    for value in &mut vt {
-        *value = value.conj();
-    }
-    if s.iter().any(|x| !x.is_finite()) || !all_finite(&ut) || !all_finite(&vt) {
+    if !all_finite(&s) || !all_finite(&ut) || !all_finite(&vt) {
         return Err(ValueError::NonFiniteResult);
     }
+    Ok((s, ut, vt))
+}
+
+/// Thin singular value decomposition `A = U diag(s) V^H` with `rows ≥ cols`.
+pub(super) fn svd<T: Scalar>(rows: usize, cols: usize, a: &[T]) -> Result<SvdParts<T>, ValueError> {
+    let (s, ut, mut vt) = svd_rows(rows, cols, a)?;
+    conjugate(&mut vt);
     Ok((s, transposed(cols, rows, &ut), vt))
+}
+
+/// Moore-Penrose inverse, `cols × rows`.
+pub(super) fn pseudoinverse<T: Scalar>(
+    rows: usize,
+    cols: usize,
+    a: &[T],
+) -> Result<Vec<T>, ValueError> {
+    if rows < cols {
+        let wide = pseudoinverse(cols, rows, &adjoint(rows, cols, a))?;
+        return Ok(adjoint(rows, cols, &wide));
+    }
+    let (s, mut ut, vt) = svd_rows(rows, cols, a)?;
+    conjugate(&mut ut);
+    let tol = s[0] * 1e-12 * rows as f64;
+    let mut out = vec![T::ZERO; cols * rows];
+    let mut factors = Vec::with_capacity(cols);
+    for (i, target) in out.chunks_exact_mut(rows).enumerate() {
+        factors.clear();
+        factors.extend(vt[i..].iter().step_by(cols).zip(&s).map(|(v, &s)| {
+            if s <= tol || s == 0.0 {
+                T::ZERO
+            } else {
+                v.scale(1.0 / s)
+            }
+        }));
+        add_rows(target, &factors, (&ut, rows, 0));
+    }
+    if !all_finite(&out) {
+        return Err(ValueError::NonFiniteResult);
+    }
+    Ok(out)
 }
 
 /// Replace vanishing rows of `ut`, which belong to zero singular values, so
@@ -871,17 +1260,6 @@ mod tests {
             .collect()
     }
 
-    fn product<T: Scalar>(rows: usize, inner: usize, a: &[T], b: &[T]) -> Vec<T> {
-        let cols = b.len() / inner;
-        let mut out = vec![T::ZERO; rows * cols];
-        for (row, target) in a.chunks_exact(inner).zip(out.chunks_exact_mut(cols)) {
-            for (&factor, source) in row.iter().zip(b.chunks_exact(cols)) {
-                add_scaled(target, factor, source);
-            }
-        }
-        out
-    }
-
     fn assert_close<T: Scalar>(left: &[T], right: &[T]) {
         assert_eq!(left.len(), right.len());
         for (a, b) in left.iter().zip(right) {
@@ -891,12 +1269,12 @@ mod tests {
 
     fn check_factorisations<T: Scalar>(rows: usize, cols: usize, a: &[T]) {
         let (q, r) = qr(rows, cols, a).unwrap();
-        assert_close(&product(rows, rows, &q, &r), a);
+        assert_close(&product(rows, &q, cols, &r), a);
 
         let (p, l, u) = lu(rows, cols, a);
         assert_close(
-            &product(rows, rows, &p, a),
-            &product(rows, rows.min(cols), &l, &u),
+            &product(rows, &p, cols, a),
+            &product(rows.min(cols), &l, cols, &u),
         );
 
         let (s, u, vh) = svd(rows, cols, a).unwrap();
@@ -906,17 +1284,17 @@ mod tests {
                 *entry = entry.scale(value);
             }
         }
-        assert_close(&product(rows, cols, &u, &scaled), a);
+        assert_close(&product(cols, &u, cols, &scaled), a);
 
         if rows == cols {
             let inverse = inverse(rows, a).unwrap();
-            assert_close(&product(rows, rows, a, &inverse), &identity::<T>(rows));
+            assert_close(&product(rows, a, rows, &inverse), &identity::<T>(rows));
         }
     }
 
     #[test]
     fn factorisations_reproduce_the_matrix() {
-        for (rows, cols) in [(1, 1), (5, 5), (7, 4), (9, 9)] {
+        for (rows, cols) in [(1, 1), (5, 5), (7, 4), (9, 9), (24, 21)] {
             check_factorisations(rows, cols, &samples(rows * cols, 0.7));
             check_factorisations(rows, cols, &complex_samples(rows * cols));
         }
@@ -927,7 +1305,7 @@ mod tests {
         let a = [1.0, 2.0, 2.0, 4.0, 3.0, 6.0];
         let (s, u, _) = svd(3, 2, &a).unwrap();
         assert!(s[1] < 1e-7);
-        let gram = product(2, 3, &transposed(3, 2, &u), &u);
+        let gram = product(3, &transposed(3, 2, &u), 2, &u);
         assert_close(&gram, &identity::<f64>(2));
     }
 
@@ -937,39 +1315,75 @@ mod tests {
         let mut h = hessenberg(n, &complex_samples(n * n));
         let trace = |m: &[C64]| (0..n).fold(C64::ZERO, |sum, i| sum.add(m[i * n + i]));
         let before = (trace(&h), determinant(n, &h).unwrap());
-        let next = hessenberg_qr_step(n, &mut h).unwrap();
-        let after = (trace(&next), determinant(n, &next).unwrap());
+        hessenberg_qr_step(n, n, &mut h, C64::new(0.3, -0.2)).unwrap();
+        let after = (trace(&h), determinant(n, &h).unwrap());
         assert_close(&[before.0, before.1], &[after.0, after.1]);
         for row in 2..n {
-            assert!(next[row * n..row * n + row - 1].iter().all(|c| c.is_zero()));
+            assert!(h[row * n..row * n + row - 1].iter().all(|c| c.is_zero()));
+        }
+    }
+
+    fn check_hermitian_eigen<T: Scalar>(n: usize, a: &[T]) {
+        let a = symmetrised(n, a);
+        let (values, rows) = hermitian_eigen(n, &a).unwrap();
+        assert!(values.is_sorted_by(|x, y| x >= y));
+        let mut scaled = rows.clone();
+        for (row, &value) in scaled.chunks_exact_mut(n).zip(&values) {
+            for entry in row {
+                *entry = entry.scale(value);
+            }
+        }
+        conjugate(&mut scaled);
+        assert_close(&product(n, &transposed(n, n, &rows), n, &scaled), &a);
+        let alone = hermitian_eigenvalues(n, &a).unwrap();
+        assert_close(&values, &alone);
+    }
+
+    #[test]
+    fn hermitian_eigenvectors_diagonalise_both_solver_ranges() {
+        for n in [1, 2, MAX_JACOBI_ORDER, MAX_JACOBI_ORDER + 1, 40] {
+            check_hermitian_eigen(n, &samples(n * n, 2.3));
+            check_hermitian_eigen(n, &complex_samples(n * n));
+            check_hermitian_eigen(n, &identity::<f64>(n));
+            check_hermitian_eigen(n, &vec![1.0; n * n]);
         }
     }
 
     #[test]
-    fn row_maxima_track_rotated_planes() {
-        let n = 7;
-        // Coarse values provoke ties between entries.
-        let mut m: Vec<f64> = samples(n * n, 1.9)
-            .iter()
-            .map(|x| (x * 3.0).round())
-            .collect();
-        let mut maxima = RowMaxima::new(n, &m);
-        for round in 0..200 {
-            let p = round % (n - 1);
-            let q = p + 1 + round % (n - 1 - p);
-            for (i, value) in samples(n, round as f64).into_iter().enumerate() {
-                let value = (value * 3.0).round();
-                m[i * n + p] = value;
-                m[p * n + i] = value;
-                m[i * n + q] = -value;
-                m[q * n + i] = -value;
-            }
-            maxima.update(n, &m, p, q);
-            assert_eq!(
-                maxima.pivot(),
-                RowMaxima::new(n, &m).pivot(),
-                "round {round}"
-            );
+    fn eigenvalues_of_extreme_magnitude_stay_finite() {
+        let n = MAX_JACOBI_ORDER + 4;
+        for scale in [1e-200, 1e200] {
+            let a: Vec<f64> = samples(n * n, 5.1).iter().map(|x| x * scale).collect();
+            let a = symmetrised(n, &a);
+            let sum: f64 = hermitian_eigenvalues(n, &a).unwrap().iter().sum();
+            let trace: f64 = a.iter().step_by(n + 1).sum();
+            assert!((sum - trace).abs() < 1e-12 * scale);
+        }
+    }
+
+    #[test]
+    fn solving_agrees_with_the_inverse_and_rejects_singular_matrices() {
+        for n in [1, 3, 4, 9, 22] {
+            let (a, b) = (samples(n * n, 0.9), samples(n * 2, 1.7));
+            let x = solve(n, &a, 2, &b).unwrap();
+            assert_close(&product(n, &inverse(n, &a).unwrap(), 2, &b), &x);
+            assert_close(&product(n, &a, 2, &x), &b);
+        }
+        let ones = vec![1.0; 36];
+        assert!(solve(6, &ones, 6, &ones).is_err());
+        assert!(inverse(6, &ones).is_err());
+        assert_eq!(determinant(6, &ones).unwrap(), 0.0);
+        let (p, l, u) = lu(6, 6, &ones);
+        assert_close(&product(6, &l, 6, &u), &product(6, &p, 6, &ones));
+    }
+
+    #[test]
+    fn pseudoinverse_satisfies_the_penrose_equation() {
+        for (rows, cols) in [(7, 4), (4, 7), (5, 5)] {
+            let a = complex_samples(rows * cols);
+            let inverse = pseudoinverse(rows, cols, &a).unwrap();
+            let projector = product(cols, &a, rows, &inverse);
+            assert_close(&product(rows, &projector, cols, &a), &a);
         }
     }
 }

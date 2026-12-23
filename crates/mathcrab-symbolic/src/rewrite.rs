@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::assume::{AssumptionSet, Condition};
-use crate::canonical::normalize_budgeted_cancel;
+use crate::canonical::{normalize_budgeted_cancel, normalize_root};
 use crate::command::Simplification;
 use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
-use crate::expr::{BuiltinFunction, Constant, SymbolicExpr, SymbolicFunction};
+use crate::expr::{BuiltinFunction, Constant, SymbolicExpr, SymbolicFunction, validate_limits};
 use crate::poly::{Poly, RationalFunction};
 
 /// Result of one rule application.
@@ -72,22 +72,21 @@ pub(crate) fn simplify_expression(
         cancel,
     )?;
     let rules = builtin_rules(max_mode);
+    let mut current = canonical.clone();
     let mut state = SimplifyState {
         budget,
         assumptions,
         cancel,
         steps: 0,
-        seen: BTreeSet::from([canonical.clone()]),
+        seen: BTreeSet::from([canonical]),
         conditions: BTreeSet::new(),
         changed_in_pass: false,
     };
-    let mut current = canonical;
     loop {
         checkpoint(cancel)?;
         state.consume_step(LimitKind::RewriteSteps)?;
         state.changed_in_pass = false;
-        let next = rewrite_node(&current, &rules, &mut state, 1)?;
-        current = next;
+        rewrite_node(&mut current, rules, &mut state, 1)?;
         if !state.changed_in_pass {
             break;
         }
@@ -159,12 +158,14 @@ fn normalize_condition(
     })
 }
 
+/// Rewrite the children of `expr` and then `expr` itself in place, reporting
+/// whether anything changed. Unchanged nodes are neither copied nor compared.
 fn rewrite_node(
-    expr: &SymbolicExpr,
-    rules: &[Box<dyn RewriteRule>],
+    expr: &mut SymbolicExpr,
+    rules: &[&dyn RewriteRule],
     state: &mut SimplifyState<'_>,
     depth: usize,
-) -> Result<SymbolicExpr, SymbolicError> {
+) -> Result<bool, SymbolicError> {
     if depth > state.budget.max_depth {
         return Err(SymbolicError::LimitExceeded {
             kind: LimitKind::Depth,
@@ -173,103 +174,33 @@ fn rewrite_node(
         });
     }
     checkpoint(state.cancel)?;
-    let mut child_changed = false;
-    let rebuilt = match expr {
-        SymbolicExpr::Add(children) => {
-            let mut new_children = Vec::with_capacity(children.len());
+    let mut changed = false;
+    match expr {
+        SymbolicExpr::Add(children)
+        | SymbolicExpr::Mul(children)
+        | SymbolicExpr::Call { args: children, .. } => {
             for child in children {
-                let new_child = rewrite_node(child, rules, state, depth + 1)?;
-                child_changed |= new_child != *child;
-                new_children.push(new_child);
-            }
-            if child_changed {
-                normalize_budgeted_cancel(
-                    SymbolicExpr::Add(new_children),
-                    state.budget,
-                    state.cancel,
-                )?
-            } else {
-                expr.clone()
-            }
-        }
-        SymbolicExpr::Mul(children) => {
-            let mut new_children = Vec::with_capacity(children.len());
-            for child in children {
-                let new_child = rewrite_node(child, rules, state, depth + 1)?;
-                child_changed |= new_child != *child;
-                new_children.push(new_child);
-            }
-            if child_changed {
-                normalize_budgeted_cancel(
-                    SymbolicExpr::Mul(new_children),
-                    state.budget,
-                    state.cancel,
-                )?
-            } else {
-                expr.clone()
+                changed |= rewrite_node(child, rules, state, depth + 1)?;
             }
         }
         SymbolicExpr::Pow { base, exponent } => {
-            let new_base = rewrite_node(base, rules, state, depth + 1)?;
-            let new_exponent = rewrite_node(exponent, rules, state, depth + 1)?;
-            child_changed = new_base != **base || new_exponent != **exponent;
-            if child_changed {
-                normalize_budgeted_cancel(
-                    SymbolicExpr::Pow {
-                        base: Box::new(new_base),
-                        exponent: Box::new(new_exponent),
-                    },
-                    state.budget,
-                    state.cancel,
-                )?
-            } else {
-                expr.clone()
-            }
+            changed |= rewrite_node(base, rules, state, depth + 1)?;
+            changed |= rewrite_node(exponent, rules, state, depth + 1)?;
         }
-        SymbolicExpr::Call { function, args } => {
-            let mut new_args = Vec::with_capacity(args.len());
-            for arg in args {
-                let new_arg = rewrite_node(arg, rules, state, depth + 1)?;
-                child_changed |= new_arg != *arg;
-                new_args.push(new_arg);
-            }
-            if child_changed {
-                normalize_budgeted_cancel(
-                    SymbolicExpr::Call {
-                        function: function.clone(),
-                        args: new_args,
-                    },
-                    state.budget,
-                    state.cancel,
-                )?
-            } else {
-                expr.clone()
-            }
-        }
-        SymbolicExpr::Quantity {
-            magnitude,
-            dimension,
-        } => {
-            let new_magnitude = rewrite_node(magnitude, rules, state, depth + 1)?;
-            if new_magnitude != **magnitude {
-                normalize_budgeted_cancel(
-                    SymbolicExpr::Quantity {
-                        magnitude: Box::new(new_magnitude),
-                        dimension: *dimension,
-                    },
-                    state.budget,
-                    state.cancel,
-                )?
-            } else {
-                expr.clone()
-            }
+        SymbolicExpr::Quantity { magnitude, .. } => {
+            changed |= rewrite_node(magnitude, rules, state, depth + 1)?;
         }
         SymbolicExpr::Exact(_)
         | SymbolicExpr::Approx(_)
         | SymbolicExpr::Symbol(_)
-        | SymbolicExpr::Constant(_) => expr.clone(),
-    };
-    if child_changed {
+        // No rule rewrites a leaf.
+        | SymbolicExpr::Constant(_) => return Ok(false),
+    }
+    if changed {
+        normalize_root(expr, state.budget, state.cancel, depth)?;
+        if depth == 1 {
+            validate_limits(expr, state.budget)?;
+        }
         state.changed_in_pass = true;
     }
     for rule in rules {
@@ -282,11 +213,11 @@ fn rewrite_node(
             budget: state.budget,
             cancel: state.cancel,
         };
-        let Some(result) = rule.apply(&rebuilt, &mut context)? else {
+        let Some(result) = rule.apply(expr, &mut context)? else {
             continue;
         };
         let normalized = normalize_budgeted_cancel(result.expr, state.budget, state.cancel)?;
-        if normalized == rebuilt {
+        if normalized == *expr {
             continue;
         }
         if state.seen.contains(&normalized) {
@@ -297,21 +228,30 @@ fn rewrite_node(
         state.add_conditions(&result.conditions)?;
         state.seen.insert(normalized.clone());
         state.changed_in_pass = true;
-        return Ok(normalized);
+        *expr = normalized;
+        return Ok(true);
     }
-    Ok(rebuilt)
+    Ok(changed)
 }
 
-fn builtin_rules(max_mode: bool) -> Vec<Box<dyn RewriteRule>> {
-    vec![
-        Box::new(RationalCancelRule),
-        Box::new(ZeroPowerRule),
-        Box::new(RadicalRule { max: max_mode }),
-        Box::new(ExpLogRule { max: max_mode }),
-        Box::new(TrigSpecialRule),
-        Box::new(TrigParityRule),
-        Box::new(PythagoreanRule),
+const fn rules(max: &'static (RadicalRule, ExpLogRule)) -> [&'static dyn RewriteRule; 7] {
+    [
+        &RationalCancelRule,
+        &ZeroPowerRule,
+        &max.0,
+        &max.1,
+        &TrigSpecialRule,
+        &TrigParityRule,
+        &PythagoreanRule,
     ]
+}
+
+fn builtin_rules(max_mode: bool) -> &'static [&'static dyn RewriteRule] {
+    static STANDARD: [&dyn RewriteRule; 7] =
+        rules(&(RadicalRule { max: false }, ExpLogRule { max: false }));
+    static MAX: [&dyn RewriteRule; 7] =
+        rules(&(RadicalRule { max: true }, ExpLogRule { max: true }));
+    if max_mode { &MAX } else { &STANDARD }
 }
 
 fn negate_raw(expr: SymbolicExpr, budget: &SymbolicBudget) -> Result<SymbolicExpr, SymbolicError> {
@@ -364,12 +304,15 @@ impl RewriteRule for RationalCancelRule {
         expr: &SymbolicExpr,
         context: &mut RuleContext<'_>,
     ) -> Result<Option<RewriteResult>, SymbolicError> {
-        let contains_fraction = contains_negative_power(expr);
+        // A polynomial has no denominator to cancel.
+        if !is_fraction(expr) {
+            return Ok(None);
+        }
         let Some(rf) = RationalFunction::from_expr(expr, context.budget, context.cancel)? else {
             return Ok(None);
         };
         if rf.denominator.is_one() {
-            if contains_fraction && rf.numerator.is_zero() {
+            if rf.numerator.is_zero() {
                 return Ok(Some(RewriteResult {
                     expr: SymbolicExpr::Exact(ExactRational::zero()),
                     conditions: Vec::new(),
@@ -401,26 +344,27 @@ impl RewriteRule for RationalCancelRule {
     }
 }
 
-fn contains_negative_power(expr: &SymbolicExpr) -> bool {
-    let mut stack = vec![expr];
-    while let Some(current) = stack.pop() {
-        match current {
-            SymbolicExpr::Pow { base, exponent } => {
-                if matches!(exponent.as_ref(), SymbolicExpr::Exact(value) if value.is_negative()) {
-                    return true;
-                }
-                stack.push(base);
-                stack.push(exponent);
-            }
+/// Whether `expr` consists of numbers, symbols, sums, products and integer
+/// powers, at least one of them negative.
+fn is_fraction(expr: &SymbolicExpr) -> bool {
+    fn visit(expr: &SymbolicExpr, negative: &mut bool) -> bool {
+        match expr {
+            SymbolicExpr::Exact(_) | SymbolicExpr::Symbol(_) => true,
             SymbolicExpr::Add(children) | SymbolicExpr::Mul(children) => {
-                stack.extend(children.iter());
+                children.iter().all(|child| visit(child, negative))
             }
-            SymbolicExpr::Call { args, .. } => stack.extend(args.iter()),
-            SymbolicExpr::Quantity { magnitude, .. } => stack.push(magnitude),
-            _ => {}
+            SymbolicExpr::Pow { base, exponent } => match exponent.as_ref() {
+                SymbolicExpr::Exact(value) if value.is_integer() && !value.is_zero() => {
+                    *negative |= value.is_negative();
+                    visit(base, negative)
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
-    false
+    let mut negative = false;
+    visit(expr, &mut negative) && negative
 }
 
 fn conditions_for_gcd(
