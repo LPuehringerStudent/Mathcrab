@@ -5,7 +5,9 @@
 //! `font_size` (in em units), so changing the font size scales the entire
 //! layout uniformly. No glyph data, fonts or GUI toolkit are used.
 
+use std::collections::HashSet;
 use std::fmt;
+use std::sync::OnceLock;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IterationBounds,
@@ -15,9 +17,9 @@ use mathcrab_core::{
 use crate::geometry::{Baseline, Height, Metrics, Width};
 use crate::shaper::{DeterministicShaper, TextShaper};
 use crate::tree::{
-    Accent, AccentKind, BigOperatorBox, DerivativeBox, Fraction, IntegralBox, LayoutBox, LimitBox,
-    Matrix, PLACEHOLDER_GLYPH, ProgramBox, ProgramLine, Radical, Row, Subscript, Superscript,
-    SymbolicBox, Text, TextRole, TextStyle,
+    Accent, AccentKind, BigOperatorBox, DerivativeBox, Fraction, IntegralBox, Label, LayoutBox,
+    LimitBox, Matrix, PLACEHOLDER_GLYPH, ProgramBox, ProgramLine, Radical, Row, Subscript,
+    Superscript, SymbolicBox, Text, TextRole, TextStyle,
 };
 
 /// Thin space (`U+2009`) used between numeric values and unit symbols.
@@ -347,7 +349,7 @@ pub fn layout_statement_with_options(
                     ));
                 }
                 head_children.push(text_box(
-                    param.clone(),
+                    param.as_str(),
                     style.font_size,
                     TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
                     shaper,
@@ -408,7 +410,7 @@ pub fn layout_placeholder(style: &LayoutStyle, slot_id: Option<usize>) -> Layout
     ));
     LayoutBox::Text(Text {
         metrics,
-        text: PLACEHOLDER_GLYPH.to_string(),
+        text: PLACEHOLDER_GLYPH.into(),
         font_size: style.font_size,
         style: TextStyle::for_role(TextRole::Placeholder, style.italic_identifiers),
         muted: false,
@@ -427,7 +429,11 @@ pub fn layout_fraction(
     denominator: LayoutBox,
     style: &LayoutStyle,
 ) -> LayoutBox {
-    fraction_box(numerator, denominator, &style.normalized())
+    fraction_box(
+        std::boxed::Box::new(numerator),
+        std::boxed::Box::new(denominator),
+        &style.normalized(),
+    )
 }
 
 /// Build a [`Superscript`] box from already laid-out base and script boxes.
@@ -437,7 +443,11 @@ pub fn layout_fraction(
 /// script box's own font size is the caller's responsibility (the AST engine
 /// scales it by `script_scale`).
 pub fn layout_superscript(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> LayoutBox {
-    superscript_box(base, script, &style.normalized())
+    superscript_box(
+        std::boxed::Box::new(base),
+        std::boxed::Box::new(script),
+        &style.normalized(),
+    )
 }
 
 /// Build a [`Subscript`] box from already laid-out base and script boxes.
@@ -445,7 +455,11 @@ pub fn layout_superscript(base: LayoutBox, script: LayoutBox, style: &LayoutStyl
 /// The script baseline is lowered by `subscript_shift * style.font_size`, or
 /// far enough to stay at the bottom corner of a taller base.
 pub fn layout_subscript(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> LayoutBox {
-    subscript_box(base, script, &style.normalized())
+    subscript_box(
+        std::boxed::Box::new(base),
+        std::boxed::Box::new(script),
+        &style.normalized(),
+    )
 }
 
 /// Build a [`Radical`] box from an already laid-out radicand and optional index.
@@ -454,7 +468,11 @@ pub fn layout_radical(
     index: Option<LayoutBox>,
     style: &LayoutStyle,
 ) -> LayoutBox {
-    radical_box(radicand, index, &style.normalized())
+    radical_box(
+        std::boxed::Box::new(radicand),
+        index.map(std::boxed::Box::new),
+        &style.normalized(),
+    )
 }
 
 /// Build a [`Matrix`] box from already laid-out cell boxes.
@@ -464,7 +482,7 @@ pub fn layout_radical(
 /// row heights. The matrix is centred on the math axis, so a
 /// single row shares the baseline of the text beside it.
 pub fn layout_matrix(rows: &[Vec<LayoutBox>], style: &LayoutStyle) -> LayoutBox {
-    matrix_box(rows, &style.normalized())
+    matrix_box(rows.to_vec(), &style.normalized())
 }
 
 #[inline(never)]
@@ -545,13 +563,17 @@ fn layout_identifier(
         && !suffix.is_empty()
     {
         let text_style = TextStyle::for_role(role, style.italic_identifiers);
-        let base_box = text_box(base.to_string(), style.font_size, text_style, shaper, None);
+        let base_box = text_box(base, style.font_size, text_style, shaper, None);
         let script_size = style.font_size * style.script_scale;
-        let script_box = text_box(suffix.to_string(), script_size, text_style, shaper, None);
-        return layout_subscript(base_box, script_box, style);
+        let script_box = text_box(suffix, script_size, text_style, shaper, None);
+        return subscript_box(
+            std::boxed::Box::new(base_box),
+            std::boxed::Box::new(script_box),
+            style,
+        );
     }
     text_box(
-        name.to_string(),
+        name,
         style.font_size,
         TextStyle::for_role(role, style.italic_identifiers),
         shaper,
@@ -565,7 +587,7 @@ fn layout_identifier(
 fn layout_function_name(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
     if is_builtin_function(name) {
         return text_box(
-            name.to_string(),
+            name,
             style.font_size,
             TextStyle::for_role(TextRole::Function, style.italic_identifiers),
             shaper,
@@ -577,7 +599,15 @@ fn layout_function_name(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper
 
 /// True when `name` is spelled exactly like a function of the built-in library.
 pub fn is_builtin_function(name: &str) -> bool {
-    mathcrab_core::function_doc(name).is_some_and(|doc| doc.name == name)
+    static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            mathcrab_core::all_function_docs()
+                .iter()
+                .map(|doc| doc.name)
+                .collect()
+        })
+        .contains(name)
 }
 
 #[inline(never)]
@@ -599,12 +629,12 @@ fn layout_neg(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
-    let mut operand = layout_expr_boxed(operand_expr, style, shaper, options, depth);
+    let mut operand = layout_expr(operand_expr, style, shaper, options, depth);
     if needs_neg_parens(operand_expr) {
-        *operand = wrapped_parentheses(*operand, style, shaper);
+        operand = wrapped_parentheses(operand, style, shaper);
     }
     let minus = text_box("−", style.font_size, TextStyle::NORMAL, shaper, None);
-    let children = vec![minus, *operand];
+    let children = vec![minus, operand];
     row_box(children, Width::ZERO)
 }
 
@@ -643,7 +673,7 @@ fn layout_sqrt_call(
     depth: usize,
 ) -> LayoutBox {
     let radicand = layout_expr_boxed(radicand_expr, style, shaper, options, depth);
-    radical_box(*radicand, None, style)
+    radical_box(radicand, None, style)
 }
 
 #[inline(never)]
@@ -654,8 +684,8 @@ fn layout_abs_call(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
-    let inner = layout_expr_boxed(inner_expr, style, shaper, options, depth);
-    delimited_box(*inner, "|", "|", style, shaper)
+    let inner = layout_expr(inner_expr, style, shaper, options, depth);
+    delimited_box(inner, "|", "|", style, shaper)
 }
 
 #[inline(never)]
@@ -670,7 +700,7 @@ fn layout_nthroot_call(
     let script_style = style.script_style();
     let index = layout_expr_boxed(index_expr, &script_style, shaper, options, depth);
     let radicand = layout_expr_boxed(radicand_expr, style, shaper, options, depth);
-    radical_box(*radicand, Some(*index), style)
+    radical_box(radicand, Some(index), style)
 }
 
 #[inline(never)]
@@ -694,7 +724,7 @@ fn layout_generic_call(
                 None,
             ));
         }
-        arg_children.push(*layout_expr_boxed(arg, style, shaper, options, depth));
+        arg_children.push(layout_expr(arg, style, shaper, options, depth));
     }
     let args_box = row_box(arg_children, Width::ZERO);
     let delimited = delimited_box(args_box, "(", ")", style, shaper);
@@ -817,7 +847,7 @@ fn layout_affine_quantity(
     );
     let space_box = text_box(THIN_SPACE, style.font_size, TextStyle::NORMAL, shaper, None);
     let unit_box = text_box(
-        unit.to_string(),
+        unit,
         style.font_size,
         TextStyle::for_role(TextRole::Unit, style.italic_identifiers),
         shaper,
@@ -835,12 +865,12 @@ fn layout_not(
     depth: usize,
 ) -> LayoutBox {
     let operand_expr = inner;
-    let mut operand = layout_expr_boxed(operand_expr, style, shaper, options, depth);
+    let mut operand = layout_expr(operand_expr, style, shaper, options, depth);
     if rich_precedence(operand_expr) < 6 {
-        *operand = wrapped_parentheses(*operand, style, shaper);
+        operand = wrapped_parentheses(operand, style, shaper);
     }
     let not_op = text_box("¬", style.font_size, TextStyle::NORMAL, shaper, None);
-    let children = vec![not_op, *operand];
+    let children = vec![not_op, operand];
     row_box(children, Width::ZERO)
 }
 
@@ -854,13 +884,13 @@ fn layout_compare(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
-    let mut left = layout_expr_boxed(lhs, style, shaper, options, depth);
+    let mut left = layout_expr(lhs, style, shaper, options, depth);
     if rich_precedence(lhs) <= 2 {
-        *left = wrapped_parentheses(*left, style, shaper);
+        left = wrapped_parentheses(left, style, shaper);
     }
-    let mut right = layout_expr_boxed(rhs, style, shaper, options, depth);
+    let mut right = layout_expr(rhs, style, shaper, options, depth);
     if rich_precedence(rhs) <= 2 {
-        *right = wrapped_parentheses(*right, style, shaper);
+        right = wrapped_parentheses(right, style, shaper);
     }
     let glyph = match op {
         CompareOp::Eq => "=",
@@ -877,7 +907,7 @@ fn layout_compare(
     };
     let operator = text_box(glyph, style.font_size, op_style, shaper, None);
     let gap = Width(style.em(style.operator_gap));
-    let children = vec![*left, operator, *right];
+    let children = vec![left, operator, right];
     row_box(children, gap)
 }
 
@@ -891,13 +921,13 @@ fn layout_logical(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
-    let mut left = layout_expr_boxed(lhs, style, shaper, options, depth);
+    let mut left = layout_expr(lhs, style, shaper, options, depth);
     if matches!(op, LogicalOp::And) && rich_precedence(lhs) < 1 {
-        *left = wrapped_parentheses(*left, style, shaper);
+        left = wrapped_parentheses(left, style, shaper);
     }
-    let mut right = layout_expr_boxed(rhs, style, shaper, options, depth);
+    let mut right = layout_expr(rhs, style, shaper, options, depth);
     if matches!(op, LogicalOp::And) && rich_precedence(rhs) < 1 {
-        *right = wrapped_parentheses(*right, style, shaper);
+        right = wrapped_parentheses(right, style, shaper);
     }
     let glyph = match op {
         LogicalOp::And => "∧",
@@ -905,7 +935,7 @@ fn layout_logical(
     };
     let operator = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
     let gap = Width(style.em(style.operator_gap));
-    let children = vec![*left, operator, *right];
+    let children = vec![left, operator, right];
     row_box(children, gap)
 }
 
@@ -920,19 +950,19 @@ fn layout_range(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
-    let start_box = layout_expr_boxed(start, style, shaper, options, depth);
+    let start_box = layout_expr(start, style, shaper, options, depth);
     let dots_box = text_box("..", style.font_size, TextStyle::NORMAL, shaper, None);
-    let end_box = layout_expr_boxed(end, style, shaper, options, depth);
+    let end_box = layout_expr(end, style, shaper, options, depth);
     let gap = Width(style.em(style.operator_gap));
     match next {
         Some(next_expr) => {
             let comma = text_box(", ", style.font_size, TextStyle::NORMAL, shaper, None);
-            let next_box = layout_expr_boxed(next_expr, style, shaper, options, depth);
-            let head = vec![*start_box, comma, *next_box];
+            let next_box = layout_expr(next_expr, style, shaper, options, depth);
+            let head = vec![start_box, comma, next_box];
             let lhs = row_box(head, Width::ZERO);
-            row_box(vec![lhs, dots_box, *end_box], gap)
+            row_box(vec![lhs, dots_box, end_box], gap)
         }
-        None => row_box(vec![*start_box, dots_box, *end_box], gap),
+        None => row_box(vec![start_box, dots_box, end_box], gap),
     }
 }
 
@@ -946,11 +976,9 @@ fn layout_vector(
 ) -> LayoutBox {
     let mut rows = Vec::with_capacity(items.len());
     for item in items {
-        rows.push(vec![*layout_expr_boxed(
-            item, style, shaper, options, depth,
-        )]);
+        rows.push(vec![layout_expr(item, style, shaper, options, depth)]);
     }
-    bracketed_matrix(&rows, style, shaper)
+    bracketed_matrix(rows, style, shaper)
 }
 
 #[inline(never)]
@@ -969,7 +997,7 @@ fn layout_matrix_expr(
             let start = row * cols;
             let mut cells = Vec::with_capacity(cols);
             for cell in &data[start..start + cols] {
-                cells.push(*layout_expr_boxed(cell, style, shaper, options, depth));
+                cells.push(layout_expr(cell, style, shaper, options, depth));
             }
             grid.push(cells);
         }
@@ -979,11 +1007,11 @@ fn layout_matrix_expr(
     } else {
         let mut cells = Vec::with_capacity(data.len());
         for cell in data {
-            cells.push(*layout_expr_boxed(cell, style, shaper, options, depth));
+            cells.push(layout_expr(cell, style, shaper, options, depth));
         }
         vec![cells]
     };
-    bracketed_matrix(&grid_rows, style, shaper)
+    bracketed_matrix(grid_rows, style, shaper)
 }
 
 #[inline(never)]
@@ -1022,17 +1050,11 @@ fn layout_index(
                     None,
                 ));
             }
-            children.push(*layout_expr_boxed(
-                item,
-                &script_style,
-                shaper,
-                options,
-                depth,
-            ));
+            children.push(layout_expr(item, &script_style, shaper, options, depth));
         }
         std::boxed::Box::new(row_box(children, Width::ZERO))
     };
-    subscript_box(*base, *script, style)
+    subscript_box(base, script, style)
 }
 
 /// Lay out a symbolic evaluation `expr → keyword ...` with an optional result.
@@ -1089,7 +1111,7 @@ fn layout_symbolic_box(
     // Prime writes `keyword, argument` at full size above the arrow.
     let keyword_text = |text: &str| {
         text_box(
-            text.to_string(),
+            text,
             style.font_size,
             TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
             shaper,
@@ -1212,7 +1234,7 @@ pub fn compact_symbolic_arrow(arrow: LayoutBox, font_size: f32) -> LayoutBox {
 #[inline(never)]
 fn ident_box(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
     text_box(
-        name.to_string(),
+        name,
         style.font_size,
         TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
         shaper,
@@ -1233,8 +1255,14 @@ fn delimiter_box(
     style: &LayoutStyle,
     shaper: &dyn TextShaper,
 ) -> LayoutBox {
-    let base = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
-    let base_metrics = base.metrics();
+    let base = text_run(
+        glyph.into(),
+        style.font_size,
+        TextStyle::NORMAL,
+        shaper,
+        None,
+    );
+    let base_metrics = base.metrics;
     let final_height = base_metrics.height.0.max(height.0);
     let final_baseline = if final_height > 0.0 {
         // Centre the delimiter on its content; a one-row matrix sits on the
@@ -1254,12 +1282,7 @@ fn delimiter_box(
             Height(final_height),
             Baseline(final_baseline),
         )),
-        text: glyph.to_string(),
-        font_size: style.font_size,
-        style: TextStyle::NORMAL,
-        muted: false,
-        rotation_deg: 0.0,
-        source: None,
+        ..base
     })
 }
 
@@ -1341,12 +1364,12 @@ fn layout_postfix_operator_call(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> std::boxed::Box<LayoutBox> {
-    let mut operand = layout_expr_boxed(arg, style, shaper, options, depth);
+    let mut operand = layout_expr(arg, style, shaper, options, depth);
     if rich_precedence(arg) < 8 {
-        *operand = wrapped_parentheses(*operand, style, shaper);
+        operand = wrapped_parentheses(operand, style, shaper);
     }
     let op = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
-    let children = vec![*operand, op];
+    let children = vec![operand, op];
     std::boxed::Box::new(row_box(children, Width(style.em(0.03))))
 }
 
@@ -1371,7 +1394,11 @@ fn layout_script_operator_call(
         shaper,
         None,
     );
-    std::boxed::Box::new(superscript_box(*base, script_box, style))
+    std::boxed::Box::new(superscript_box(
+        base,
+        std::boxed::Box::new(script_box),
+        style,
+    ))
 }
 
 #[inline(never)]
@@ -1396,16 +1423,16 @@ fn layout_infix_call(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> std::boxed::Box<LayoutBox> {
-    let mut left = layout_expr_boxed(lhs, style, shaper, options, depth);
+    let mut left = layout_expr(lhs, style, shaper, options, depth);
     if rich_precedence(lhs) < 5 {
-        *left = wrapped_parentheses(*left, style, shaper);
+        left = wrapped_parentheses(left, style, shaper);
     }
-    let mut right = layout_expr_boxed(rhs, style, shaper, options, depth);
+    let mut right = layout_expr(rhs, style, shaper, options, depth);
     if rich_precedence(rhs) < 5 {
-        *right = wrapped_parentheses(*right, style, shaper);
+        right = wrapped_parentheses(right, style, shaper);
     }
     let operator = text_box(glyph, style.font_size, TextStyle::NORMAL, shaper, None);
-    let children = vec![*left, operator, *right];
+    let children = vec![left, operator, right];
     std::boxed::Box::new(row_box(children, Width(style.em(style.operator_gap))))
 }
 
@@ -1446,8 +1473,8 @@ fn layout_bars(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> std::boxed::Box<LayoutBox> {
-    let inner = layout_expr_boxed(expr, style, shaper, options, depth);
-    std::boxed::Box::new(delimited_box(*inner, "|", "|", style, shaper))
+    let inner = layout_expr(expr, style, shaper, options, depth);
+    std::boxed::Box::new(delimited_box(inner, "|", "|", style, shaper))
 }
 
 #[inline(never)]
@@ -1483,7 +1510,7 @@ fn layout_matrix_selector(
     );
     let script_children = vec![open, *index_box, close];
     let script = row_box(script_children, Width::ZERO);
-    std::boxed::Box::new(superscript_box(*base, script, style))
+    std::boxed::Box::new(superscript_box(base, std::boxed::Box::new(script), style))
 }
 
 #[inline(never)]
@@ -1503,7 +1530,11 @@ fn layout_derivative_part(
         row_box(vec![glyph_box, var_box], Width::ZERO)
     };
     let result = match order {
-        Some(order_box) => superscript_box(base, order_box.clone(), style),
+        Some(order_box) => superscript_box(
+            std::boxed::Box::new(base),
+            std::boxed::Box::new(order_box.clone()),
+            style,
+        ),
         None => base,
     };
     std::boxed::Box::new(result)
@@ -1713,17 +1744,17 @@ fn layout_iteration_bounds(
     let var_box = ident_box(var, &script_style, shaper);
     match bounds {
         IterationBounds::Bounds { lower, upper } => {
-            let lower_val = layout_expr_boxed(lower, &script_style, shaper, options, depth + 1);
+            let lower_val = layout_expr(lower, &script_style, shaper, options, depth + 1);
             let equals = text_box("=", script_style.font_size, TextStyle::NORMAL, shaper, None);
-            let lower_children = vec![var_box, equals, *lower_val];
+            let lower_children = vec![var_box, equals, lower_val];
             let lower_row = row_box(lower_children, small_gap);
             let upper_val = layout_expr_boxed(upper, &script_style, shaper, options, depth + 1);
             (Some(std::boxed::Box::new(lower_row)), Some(upper_val))
         }
         IterationBounds::Range(range) => {
-            let range_box = layout_expr_boxed(range, &script_style, shaper, options, depth + 1);
+            let range_box = layout_expr(range, &script_style, shaper, options, depth + 1);
             let belongs = text_box("∈", script_style.font_size, TextStyle::NORMAL, shaper, None);
-            let lower_children = vec![var_box, belongs, *range_box];
+            let lower_children = vec![var_box, belongs, range_box];
             let lower_row = row_box(lower_children, small_gap);
             (Some(std::boxed::Box::new(lower_row)), None)
         }
@@ -1780,9 +1811,13 @@ fn layout_gradient(
         var_children.push(ident_box(var, &script_style, shaper));
     }
     let vars_box = row_box(var_children, Width::ZERO);
-    let operator = subscript_box(nabla, vars_box, style);
-    let body = layout_expr_boxed(body_expr, style, shaper, options, depth + 1);
-    let children = vec![operator, *body];
+    let operator = subscript_box(
+        std::boxed::Box::new(nabla),
+        std::boxed::Box::new(vars_box),
+        style,
+    );
+    let body = layout_expr(body_expr, style, shaper, options, depth + 1);
+    let children = vec![operator, body];
     row_box(children, Width(style.em(style.operator_gap)))
 }
 
@@ -1809,8 +1844,8 @@ fn layout_limit_expr(
     let small_gap = Width(style.em(0.12));
     let var_box = ident_box(var, &script_style, shaper);
     let arrow = text_box("→", script_style.font_size, TextStyle::NORMAL, shaper, None);
-    let target_box = layout_expr_boxed(target, &script_style, shaper, options, depth + 1);
-    let mut cond_children = vec![var_box, arrow, *target_box];
+    let target_box = layout_expr(target, &script_style, shaper, options, depth + 1);
+    let mut cond_children = vec![var_box, arrow, target_box];
     match direction {
         LimitDirection::TwoSided => {}
         LimitDirection::Left => cond_children.push(text_box(
@@ -2169,7 +2204,7 @@ fn layout_program_expr_step(
 
 #[inline(never)]
 fn bracketed_matrix(
-    rows: &[Vec<LayoutBox>],
+    rows: Vec<Vec<LayoutBox>>,
     style: &LayoutStyle,
     shaper: &dyn TextShaper,
 ) -> LayoutBox {
@@ -2250,7 +2285,7 @@ fn layout_binary_div(
 ) -> LayoutBox {
     let numerator = layout_expr_boxed(lhs, style, shaper, options, depth);
     let denominator = layout_expr_boxed(rhs, style, shaper, options, depth);
-    fraction_box(*numerator, *denominator, style)
+    fraction_box(numerator, denominator, style)
 }
 
 #[inline(never)]
@@ -2270,7 +2305,7 @@ fn layout_binary_pow(
     }
     let script_style = style.script_style();
     let script = layout_expr_boxed(rhs, &script_style, shaper, options, depth);
-    superscript_box(*base, *script, style)
+    superscript_box(base, script, style)
 }
 
 #[inline(never)]
@@ -2284,13 +2319,13 @@ fn layout_binary_add_sub_mul(
     options: &LayoutOptions<'_>,
     depth: usize,
 ) -> LayoutBox {
-    let mut left = layout_expr_boxed(lhs, style, shaper, options, depth);
+    let mut left = layout_expr(lhs, style, shaper, options, depth);
     if needs_parens(lhs, op, Side::Left, options.rich_2d) {
-        *left = wrapped_parentheses(*left, style, shaper);
+        left = wrapped_parentheses(left, style, shaper);
     }
-    let mut right = layout_expr_boxed(rhs, style, shaper, options, depth);
+    let mut right = layout_expr(rhs, style, shaper, options, depth);
     if needs_parens(rhs, op, Side::Right, options.rich_2d) {
-        *right = wrapped_parentheses(*right, style, shaper);
+        right = wrapped_parentheses(right, style, shaper);
     }
     if op == BinOp::Mul
         && options.is_unit.is_some()
@@ -2298,7 +2333,7 @@ fn layout_binary_add_sub_mul(
         && is_unit_expr(rhs, options)
     {
         let thin_space = text_box(THIN_SPACE, style.font_size, TextStyle::NORMAL, shaper, None);
-        let children = vec![*left, thin_space, *right];
+        let children = vec![left, thin_space, right];
         return row_box(children, Width::ZERO);
     }
     let glyph = match op {
@@ -2315,7 +2350,7 @@ fn layout_binary_add_sub_mul(
     };
     let operator = text_box(glyph, style.font_size, weight, shaper, None);
     let gap = Width(style.em(style.operator_gap));
-    let children = vec![*left, operator, *right];
+    let children = vec![left, operator, right];
     row_box(children, gap)
 }
 
@@ -2497,24 +2532,33 @@ fn delimited_box(
 
 #[inline(never)]
 fn text_box(
-    text: impl Into<String>,
+    text: impl Into<Label>,
     font_size: f32,
     style: TextStyle,
     shaper: &dyn TextShaper,
     source: Option<std::ops::Range<usize>>,
 ) -> LayoutBox {
-    let text = text.into();
+    LayoutBox::Text(text_run(text.into(), font_size, style, shaper, source))
+}
+
+#[inline(never)]
+fn text_run(
+    text: Label,
+    font_size: f32,
+    style: TextStyle,
+    shaper: &dyn TextShaper,
+    source: Option<std::ops::Range<usize>>,
+) -> Text {
     let font_size = non_negative(font_size);
-    let metrics = normalize_metrics(shaper.measure(&text, font_size, style));
-    LayoutBox::Text(Text {
-        metrics,
+    Text {
+        metrics: normalize_metrics(shaper.measure(&text, font_size, style)),
         text,
         font_size,
         style,
         muted: false,
         rotation_deg: 0.0,
         source,
-    })
+    }
 }
 
 #[inline(never)]
@@ -2551,7 +2595,11 @@ fn row_metrics(children: &[LayoutBox], gap: f32) -> Metrics {
 }
 
 #[inline(never)]
-fn fraction_box(numerator: LayoutBox, denominator: LayoutBox, style: &LayoutStyle) -> LayoutBox {
+fn fraction_box(
+    numerator: std::boxed::Box<LayoutBox>,
+    denominator: std::boxed::Box<LayoutBox>,
+    style: &LayoutStyle,
+) -> LayoutBox {
     let numerator_metrics = numerator.metrics();
     let denominator_metrics = denominator.metrics();
     let gap = Height(style.em(style.fraction_gap));
@@ -2575,8 +2623,8 @@ fn fraction_box(numerator: LayoutBox, denominator: LayoutBox, style: &LayoutStyl
             Height(height),
             Baseline(baseline),
         )),
-        numerator: std::boxed::Box::new(numerator),
-        denominator: std::boxed::Box::new(denominator),
+        numerator,
+        denominator,
         gap,
         rule_thickness,
         padding,
@@ -2584,7 +2632,11 @@ fn fraction_box(numerator: LayoutBox, denominator: LayoutBox, style: &LayoutStyl
 }
 
 #[inline(never)]
-fn superscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> LayoutBox {
+fn superscript_box(
+    base: std::boxed::Box<LayoutBox>,
+    script: std::boxed::Box<LayoutBox>,
+    style: &LayoutStyle,
+) -> LayoutBox {
     let base_metrics = base.metrics();
     let script_metrics = script.metrics();
     // Keep the script at the top corner of a tall base such as `(a/b)²`.
@@ -2613,15 +2665,19 @@ fn superscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> L
             Height(ascent + descent),
             Baseline(ascent),
         )),
-        base: std::boxed::Box::new(base),
-        script: std::boxed::Box::new(script),
+        base,
+        script,
         shift,
         gap,
     })
 }
 
 #[inline(never)]
-fn subscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> LayoutBox {
+fn subscript_box(
+    base: std::boxed::Box<LayoutBox>,
+    script: std::boxed::Box<LayoutBox>,
+    style: &LayoutStyle,
+) -> LayoutBox {
     let base_metrics = base.metrics();
     let script_metrics = script.metrics();
     // Keep the script at the bottom corner of a tall base.
@@ -2647,17 +2703,21 @@ fn subscript_box(base: LayoutBox, script: LayoutBox, style: &LayoutStyle) -> Lay
             Height(ascent + descent),
             Baseline(ascent),
         )),
-        base: std::boxed::Box::new(base),
-        script: std::boxed::Box::new(script),
+        base,
+        script,
         shift,
         gap,
     })
 }
 
 #[inline(never)]
-fn radical_box(radicand: LayoutBox, index: Option<LayoutBox>, style: &LayoutStyle) -> LayoutBox {
+fn radical_box(
+    radicand: std::boxed::Box<LayoutBox>,
+    index: Option<std::boxed::Box<LayoutBox>>,
+    style: &LayoutStyle,
+) -> LayoutBox {
     let radicand_metrics = radicand.metrics();
-    let index_metrics = index.as_ref().map(LayoutBox::metrics);
+    let index_metrics = index.as_ref().map(|index| index.metrics());
 
     let rule_thickness = Height(style.em(style.radical_rule_thickness));
     let clearance = Height(style.em(style.radical_clearance));
@@ -2689,8 +2749,8 @@ fn radical_box(radicand: LayoutBox, index: Option<LayoutBox>, style: &LayoutStyl
             Height(height),
             Baseline(baseline),
         )),
-        radicand: std::boxed::Box::new(radicand),
-        index: index.map(std::boxed::Box::new),
+        radicand,
+        index,
         rule_thickness,
         clearance,
         sign_width: Width(sign_width),
@@ -2699,28 +2759,28 @@ fn radical_box(radicand: LayoutBox, index: Option<LayoutBox>, style: &LayoutStyl
 }
 
 #[inline(never)]
-fn matrix_box(rows: &[Vec<LayoutBox>], style: &LayoutStyle) -> LayoutBox {
+fn matrix_box(rows: Vec<Vec<LayoutBox>>, style: &LayoutStyle) -> LayoutBox {
     let column_gap = Width(style.em(style.matrix_column_gap));
     let row_gap = Height(style.em(style.matrix_row_gap));
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
 
     if rows.is_empty() || columns == 0 {
-        return LayoutBox::Matrix(Matrix {
+        return LayoutBox::Matrix(std::boxed::Box::new(Matrix {
             metrics: Metrics::ZERO,
-            rows: rows.to_vec(),
+            rows,
             column_widths: Vec::new(),
             row_heights: Vec::new(),
             row_baselines: Vec::new(),
             column_gap,
             row_gap,
-        });
+        }));
     }
 
     let mut column_widths = vec![0.0_f32; columns];
     let mut row_heights = Vec::with_capacity(rows.len());
     let mut row_baselines = Vec::with_capacity(rows.len());
 
-    for row in rows {
+    for row in &rows {
         let mut ascent = 0.0_f32;
         let mut descent = 0.0_f32;
         for (column, cell) in row.iter().enumerate() {
@@ -2748,19 +2808,19 @@ fn matrix_box(rows: &[Vec<LayoutBox>], style: &LayoutStyle) -> LayoutBox {
         / rows.len() as f32;
     let baseline = total_height / 2.0 + axis_drop.max(0.0);
 
-    LayoutBox::Matrix(Matrix {
+    LayoutBox::Matrix(std::boxed::Box::new(Matrix {
         metrics: normalize_metrics(Metrics::new(
             Width(total_width),
             Height(total_height),
             Baseline(baseline),
         )),
-        rows: rows.to_vec(),
+        rows,
         column_widths: column_widths.into_iter().map(Width).collect(),
         row_heights,
         row_baselines,
         column_gap,
         row_gap,
-    })
+    }))
 }
 
 fn non_negative(value: f32) -> f32 {

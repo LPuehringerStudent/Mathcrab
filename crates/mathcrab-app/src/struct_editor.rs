@@ -6641,7 +6641,7 @@ fn make_text_annotated(
     AnnotatedBox {
         layout: LayoutBox::Text(Text {
             metrics,
-            text,
+            text: text.into(),
             font_size,
             style,
             muted: false,
@@ -6757,7 +6757,7 @@ fn make_delimiter_annotated(
                 Height(final_height),
                 Baseline(final_baseline),
             )),
-            text: glyph.to_string(),
+            text: glyph.into(),
             font_size,
             style: TextStyle::NORMAL,
             muted: false,
@@ -7802,7 +7802,7 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
                     ),
                 ];
                 AnnotatedBox {
-                    layout: LayoutBox::Matrix(matrix),
+                    layout: LayoutBox::Matrix(Box::new(matrix)),
                     path: Some(path.clone()),
                     font_size: style.font_size,
                     is_leaf: false,
@@ -9627,7 +9627,7 @@ mod tests {
         let mut texts = Vec::new();
         fn collect_texts(b: &LayoutBox, out: &mut Vec<(String, bool)>) {
             match b {
-                LayoutBox::Text(t) => out.push((t.text.clone(), t.style.italic)),
+                LayoutBox::Text(t) => out.push((t.text.to_string(), t.style.italic)),
                 LayoutBox::Row(r) => {
                     for c in &r.children {
                         collect_texts(c, out);
@@ -10288,12 +10288,12 @@ mod tests {
         let row_texts = |row: &[LayoutBox]| -> Vec<String> {
             row.iter()
                 .filter_map(|cell| match cell {
-                    LayoutBox::Text(text) => Some(text.text.clone()),
+                    LayoutBox::Text(text) => Some(text.text.to_string()),
                     LayoutBox::Row(row) => Some(
                         row.children
                             .iter()
                             .filter_map(|child| match child {
-                                LayoutBox::Text(text) => Some(text.text.clone()),
+                                LayoutBox::Text(text) => Some(text.text.to_string()),
                                 _ => None,
                             })
                             .collect::<String>(),
@@ -10481,7 +10481,7 @@ mod tests {
             ed.to_layout_box_with_eval_and_units(&style, &shaper, None, Some(&unit_pred));
         fn collect(node: &LayoutBox, out: &mut Vec<(String, bool)>) {
             match node {
-                LayoutBox::Text(text) => out.push((text.text.clone(), text.style.italic)),
+                LayoutBox::Text(text) => out.push((text.text.to_string(), text.style.italic)),
                 LayoutBox::Row(row) => {
                     for child in &row.children {
                         collect(child, out);

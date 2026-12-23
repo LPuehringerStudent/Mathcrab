@@ -307,6 +307,9 @@ fn is_hangul_syllable(c: char) -> bool {
 /// CRLF, combining marks and variation selectors, emoji modifiers, ZWJ
 /// sequences, regional indicator pairs and Hangul jamo/syllable clusters.
 pub fn grapheme_boundaries(text: &str) -> Vec<usize> {
+    if text.bytes().all(|byte| byte.is_ascii() && byte != b'\r') {
+        return (0..=text.len()).collect();
+    }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut boundaries = Vec::with_capacity(chars.len() + 1);
     boundaries.push(0);

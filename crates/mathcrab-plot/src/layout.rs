@@ -5,7 +5,8 @@ use mathcrab_core::{Environment, lookup_unit_info};
 use crate::error::PlotError;
 use crate::eval::{EvaluatedPlot, EvaluatedTrace, ResolvedAxis, evaluate_plot_with_env};
 use crate::geometry::{
-    Point, Rect, TextMetrics, clip_polyline, clip_segment, measure_text, rects_overlap,
+    Point, PolygonPoints, Rect, TextMetrics, clip_polyline, clip_segment, measure_text,
+    rects_overlap,
 };
 use crate::model::{
     AxisScale, AxisStyle, Color, LegendPosition, LineStyle, MarkerOrientation, Plot, PlotKind,
@@ -108,7 +109,7 @@ pub enum PlotDrawOp {
     /// A filled and/or stroked polygon (contour band, 3D shaded triangle).
     Polygon {
         /// Polygon vertices in paint order.
-        points: Vec<Point>,
+        points: PolygonPoints,
         /// Interior fill color.
         fill: Color,
         /// Optional outline stroke.
@@ -185,6 +186,42 @@ pub struct PlotScene {
     pub plot_area: Rect,
     /// Deterministic drawing operations in paint order.
     pub ops: Vec<PlotDrawOp>,
+}
+
+impl PlotScene {
+    /// Move the plot area and every drawing operation by `(dx, dy)` document
+    /// points. The canvas size stays as it is.
+    pub fn shift(&mut self, dx: f64, dy: f64) {
+        let shift_rect =
+            |rect: &mut Rect| *rect = Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+        shift_rect(&mut self.plot_area);
+        let shift = |point: &mut Point| *point = Point::new(point.x + dx, point.y + dy);
+        let mut corners = Vec::new();
+        let mut ends = Vec::new();
+        for op in &mut self.ops {
+            match op {
+                PlotDrawOp::Polyline { points, .. } => points.iter_mut().for_each(shift),
+                PlotDrawOp::Polygon { points, .. } => {
+                    corners.extend(points.iter().map(|p| Point::new(p.x + dx, p.y + dy)));
+                    ends.push(corners.len());
+                }
+                PlotDrawOp::Point { center, .. } => shift(center),
+                PlotDrawOp::Marker { from, to, .. } | PlotDrawOp::Line { from, to, .. } => {
+                    shift(from);
+                    shift(to);
+                }
+                PlotDrawOp::Bar { rect, .. } | PlotDrawOp::Rect { rect, .. } => shift_rect(rect),
+                PlotDrawOp::Text { position, .. } => shift(position),
+            }
+        }
+        let polygons = self.ops.iter_mut().filter_map(|op| match op {
+            PlotDrawOp::Polygon { points, .. } => Some(points),
+            _ => None,
+        });
+        for (points, shifted) in polygons.zip(PolygonPoints::split(corners, ends)) {
+            *points = shifted;
+        }
+    }
 }
 
 /// Evaluate and lay out a plot with an empty environment.
@@ -1204,20 +1241,22 @@ fn map_trace_xy(
     y_axis: &ResolvedAxis,
     area: Rect,
 ) -> Vec<Vec<Point>> {
+    let (Some(x_map), Some(y_map)) = (
+        AxisMap::new(x_axis, area.left(), area.right()),
+        AxisMap::new(y_axis, area.bottom(), area.top()),
+    ) else {
+        return vec![Vec::new(); trace.segments.len()];
+    };
     trace
         .segments
         .iter()
         .map(|segment| {
             let mut out = Vec::with_capacity(segment.len());
-            for point in segment {
-                let Some(px) = map_axis_value(point.x, x_axis, area.left(), area.right()) else {
-                    continue;
-                };
-                let Some(py) = map_axis_value(point.y, y_axis, area.bottom(), area.top()) else {
-                    continue;
-                };
-                out.push(Point::new(px, py));
-            }
+            out.extend(
+                segment
+                    .iter()
+                    .filter_map(|point| Some(Point::new(x_map.map(point.x)?, y_map.map(point.y)?))),
+            );
             out
         })
         .collect()
@@ -1414,35 +1453,56 @@ fn draw_legend(
 }
 
 pub(crate) fn map_axis_value(value: f64, axis: &ResolvedAxis, start: f64, end: f64) -> Option<f64> {
-    if !value.is_finite() || !axis.min.is_finite() || !axis.max.is_finite() {
-        return None;
-    }
-    if axis.min >= axis.max {
-        return None;
-    }
-    let t = match axis.spec.scale {
-        AxisScale::Linear => (value - axis.min) / (axis.max - axis.min),
-        AxisScale::Log10 => {
-            if value <= 0.0 || axis.min <= 0.0 || axis.max <= 0.0 {
-                return None;
-            }
-            let lv = value.log10();
-            let lmin = axis.min.log10();
-            let lmax = axis.max.log10();
-            if lmax == lmin {
-                return None;
-            }
-            (lv - lmin) / (lmax - lmin)
+    AxisMap::new(axis, start, end)?.map(value)
+}
+
+/// Mapping of an axis range onto document points, for mapping many values.
+pub(crate) struct AxisMap {
+    is_log: bool,
+    /// Lower axis limit and span, as logarithms on a logarithmic axis.
+    min: f64,
+    span: f64,
+    start: f64,
+    length: f64,
+}
+
+impl AxisMap {
+    /// `None` when the axis range cannot be mapped at all.
+    pub(crate) fn new(axis: &ResolvedAxis, start: f64, end: f64) -> Option<Self> {
+        if !axis.min.is_finite() || !axis.max.is_finite() || axis.min >= axis.max {
+            return None;
         }
-    };
-    if !t.is_finite() {
-        return None;
+        let is_log = axis.spec.scale == AxisScale::Log10;
+        let (min, max) = if is_log {
+            if axis.min <= 0.0 {
+                return None;
+            }
+            (axis.min.log10(), axis.max.log10())
+        } else {
+            (axis.min, axis.max)
+        };
+        (max != min).then_some(Self {
+            is_log,
+            min,
+            span: max - min,
+            start,
+            length: end - start,
+        })
     }
-    let mapped = start + (end - start) * t;
-    if mapped.is_finite() {
-        Some(mapped)
-    } else {
-        None
+
+    /// Position of `value`, or `None` when the axis cannot show it.
+    pub(crate) fn map(&self, value: f64) -> Option<f64> {
+        let value = if self.is_log {
+            if value <= 0.0 {
+                return None;
+            }
+            value.log10()
+        } else {
+            value
+        };
+        // Non-finite values stay non-finite or become NaN.
+        let mapped = self.start + self.length * ((value - self.min) / self.span);
+        mapped.is_finite().then_some(mapped)
     }
 }
 
