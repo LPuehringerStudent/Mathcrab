@@ -1143,7 +1143,13 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
         RegionDisplayKind::Plot { .. } => {}
         RegionDisplayKind::Text { text, .. } => {
             let wrap_width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
-            let geometry = TextGeometry::new(text, wrap_width, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT);
+            let geometry = TextGeometry::new_with_measurer(
+                text,
+                wrap_width,
+                TEXT_FONT_SIZE,
+                TEXT_LINE_HEIGHT,
+                &mathcrab_app::system_fonts::SystemTextMeasurer,
+            );
             for (index, line) in geometry.lines.iter().enumerate() {
                 if line.start >= line.end {
                     continue;

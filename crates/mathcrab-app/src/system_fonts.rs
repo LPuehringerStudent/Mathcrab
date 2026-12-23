@@ -481,22 +481,77 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Rich text measurer for region bounds computed without a painter.
-///
-/// Runs that name a family use that font's real advance widths, so a wide
-/// font gets a tall enough box. Other runs keep the deterministic estimate.
+fn bundled_default_text_metrics() -> &'static FaceMetrics<'static> {
+    static METRICS: OnceLock<FaceMetrics<'static>> = OnceLock::new();
+    METRICS.get_or_init(|| {
+        FaceMetrics::parse(FONT_REGULAR_BYTES)
+            .expect("bundled Liberation Sans font parses")
+            .with_ascii_table()
+    })
+}
+
+/// Advance width of default worksheet text (`Liberation Sans` regular) using
+/// the same bundled face the canvas and PDF export load.
+pub fn measure_default_text_width(text: &str, font_size: f32) -> f32 {
+    if text.is_empty() || !font_size.is_finite() || font_size <= 0.0 {
+        return 0.0;
+    }
+    bundled_default_text_metrics().measure_width(text, font_size)
+}
+
+/// Real font-metric measurer for plain text region bounds and wrapping.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemTextMeasurer;
+
+impl crate::text_layout::TextMeasurer for SystemTextMeasurer {
+    fn measure_width(&self, text: &str, font_size: f32) -> f32 {
+        measure_default_text_width(text, font_size)
+    }
+}
+
+/// Rich text measurer for region bounds and canvas layout computed without a
+/// painter. Uses the resolved face's real advance widths for every run,
+/// including the default sans face, so bounds match the painted wrap.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CatalogTextMeasurer;
 
 impl RichTextMeasurer for CatalogTextMeasurer {
     fn measure_text(&self, text: &str, font: &RunFont<'_>) -> f32 {
-        if font.family.is_some() {
-            let resolved = system_fonts().resolve(font.family, font.bold, font.italic);
-            if let Some(metrics) = resolved.metrics() {
-                return metrics.measure_width(text, font.size_pt);
-            }
+        if text.is_empty() || !font.size_pt.is_finite() || font.size_pt <= 0.0 {
+            return 0.0;
         }
-        DeterministicRichTextMeasurer.measure_text(text, font)
+        if font.family.is_none() && !font.bold && !font.italic {
+            return measure_default_text_width(text, font.size_pt);
+        }
+        let resolved = system_fonts().resolve(font.family, font.bold, font.italic);
+        resolved.metrics().map_or_else(
+            || DeterministicRichTextMeasurer.measure_text(text, font),
+            |metrics| metrics.measure_width(text, font.size_pt),
+        )
+    }
+
+    fn measure_embedded_math(
+        &self,
+        statement: &mathcrab_core::Statement,
+        result_text: Option<&str>,
+        base_font_size: f32,
+    ) -> crate::rich_text_editor::EmbeddedMathMetrics {
+        let style = mathcrab_render::LayoutStyle::new(base_font_size);
+        let unit_pred = |name: &str| mathcrab_core::lookup_unit_info(name).is_some();
+        let layout = mathcrab_render::layout_statement_with_options(
+            statement,
+            &style,
+            &crate::export::MathFontShaper,
+            mathcrab_render::LayoutOptions::with_unit_predicate(&unit_pred),
+        );
+        let result = result_text.filter(|text| !text.is_empty()).map(|text| {
+            crate::formatting::embedded_result_layout(text, &style, &crate::export::MathFontShaper)
+        });
+        crate::rich_text_editor::EmbeddedMathMetrics::around(
+            &layout,
+            result.as_ref(),
+            base_font_size,
+        )
     }
 }
 

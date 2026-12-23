@@ -1264,29 +1264,25 @@ fn outcome_from_evaluation_with_format(
     }
 }
 
-fn text_region_width(
-    worksheet: &Worksheet,
-    region_id: u64,
-    region_page: usize,
-    pos: Position,
-) -> f32 {
+fn text_region_width(worksheet: &Worksheet, region_id: u64) -> f32 {
     if let Some(size) = worksheet.region_size(region_id) {
         let width = finite_positive(size.width);
         if width > 0.0 {
             return width;
         }
     }
-    let page_width = worksheet
-        .pages
-        .get(region_page)
-        .map_or(612.0, |page| finite_positive(page.width));
-    (page_width - finite_non_negative(pos.x) - 72.0).clamp(120.0, DEFAULT_TEXT_WIDTH)
+    DEFAULT_TEXT_WIDTH
 }
 
 fn wrapped_line_count(text: &str, width: f32, font_size: f32) -> usize {
-    crate::text_layout::wrap_text(text, finite_positive(width).max(1.0), font_size)
-        .len()
-        .max(1)
+    crate::text_layout::wrap_text_with_measurer(
+        text,
+        finite_positive(width).max(1.0),
+        font_size,
+        &crate::system_fonts::SystemTextMeasurer,
+    )
+    .len()
+    .max(1)
 }
 
 fn placeholder_math_layout() -> MathLayout {
@@ -1934,7 +1930,7 @@ fn build_region_display(
                 .unwrap_or(text)
                 .to_string();
             let editing = editor.is_some_and(|editor| editor.active_region() == Some(region.id));
-            let width = text_region_width(worksheet, region.id, page, region.pos);
+            let width = text_region_width(worksheet, region.id);
             let explicit = worksheet.region_size(region.id);
             let content_width = explicit.map_or(width, |size| {
                 let explicit_width = finite_positive(size.width);
@@ -1992,7 +1988,7 @@ fn build_region_display(
                 .unwrap_or(document)
                 .clone();
             let editing = editor.is_some_and(|editor| editor.active_region() == Some(region.id));
-            let width = text_region_width(worksheet, region.id, page, region.pos);
+            let width = text_region_width(worksheet, region.id);
             let explicit = worksheet.region_size(region.id);
             let content_width = explicit.map_or(width, |size| {
                 let explicit_width = finite_positive(size.width);
@@ -2810,6 +2806,121 @@ mod tests {
         ));
         let zero_sized = evaluate_worksheet(&ws)[0].bounds;
         assert_eq!(zero_sized, baseline);
+    }
+
+    #[test]
+    fn text_region_bounds_ignore_horizontal_position_when_moving() {
+        let text = "Dragging and arrow-moving a text region must keep the same \
+                    wrap width and height instead of reflowing on every horizontal step.";
+        for rich in [false, true] {
+            let mut ws = Worksheet::new("Stable wrap width");
+            ws.pages = vec![Page {
+                width: 612.0,
+                height: 792.0,
+            }];
+            let kind = if rich {
+                RegionKind::RichText(RichTextDocument::from_plain_text(text))
+            } else {
+                RegionKind::Text(text.to_string())
+            };
+            let id = ws.add(Position { x: 72.0, y: 72.0 }, kind);
+            let at_margin = evaluate_worksheet(&ws)[0].bounds;
+            assert!(
+                ws.set_region_position(id, Position { x: 300.0, y: 72.0 }),
+                "move {rich} region"
+            );
+            let mid_page = evaluate_worksheet(&ws)[0].bounds;
+            assert!(
+                ws.set_region_position(id, Position { x: 456.0, y: 72.0 }),
+                "move {rich} region right"
+            );
+            let at_right = evaluate_worksheet(&ws)[0].bounds;
+            assert_eq!(at_margin, mid_page, "rich={rich} mid-page move");
+            assert_eq!(at_margin, at_right, "rich={rich} right-page move");
+            assert!(
+                (at_margin.width - (DEFAULT_TEXT_WIDTH + 2.0 * REGION_PADDING)).abs() < 1e-4,
+                "rich={rich} default width stays stable: {:?}",
+                at_margin
+            );
+        }
+    }
+
+    #[test]
+    fn plain_text_bounds_use_real_default_font_metrics() {
+        let text = "W".repeat(200);
+        let base_lines =
+            crate::text_layout::wrap_text(&text, DEFAULT_TEXT_WIDTH, TEXT_FONT_SIZE).len();
+        let real_lines = crate::text_layout::wrap_text_with_measurer(
+            &text,
+            DEFAULT_TEXT_WIDTH,
+            TEXT_FONT_SIZE,
+            &crate::system_fonts::SystemTextMeasurer,
+        )
+        .len();
+        assert!(
+            real_lines > base_lines,
+            "wide glyphs need more real-font lines: {real_lines} vs {base_lines}"
+        );
+
+        let mut ws = Worksheet::new("Real plain metrics");
+        ws.pages = vec![Page {
+            width: 612.0,
+            height: 792.0,
+        }];
+        ws.add(Position { x: 72.0, y: 72.0 }, RegionKind::Text(text));
+        let bounds = evaluate_worksheet(&ws)[0].bounds;
+        let expected_height = real_lines as f32 * TEXT_LINE_HEIGHT + 2.0 * REGION_PADDING;
+        assert!(
+            (bounds.height - expected_height).abs() < 0.01,
+            "bounds height {} should cover {real_lines} real wrapped lines ({expected_height})",
+            bounds.height
+        );
+    }
+
+    #[test]
+    fn rich_text_bounds_use_real_default_font_metrics() {
+        let document = RichTextDocument::from_plain_text(&"W".repeat(200));
+        let options = crate::rich_text_editor::RichTextLayoutOptions {
+            skip_caret_stops: true,
+            ..Default::default()
+        };
+        let deterministic = crate::rich_text_editor::layout_rich_text(
+            &document,
+            DEFAULT_TEXT_WIDTH,
+            TEXT_FONT_SIZE,
+            &crate::rich_text_editor::DeterministicRichTextMeasurer,
+            &options,
+        )
+        .height;
+        let real = crate::rich_text_editor::layout_rich_text(
+            &document,
+            DEFAULT_TEXT_WIDTH,
+            TEXT_FONT_SIZE,
+            &crate::system_fonts::CatalogTextMeasurer,
+            &options,
+        )
+        .height;
+        assert!(
+            real > deterministic,
+            "real rich text metrics should be taller for wide glyphs: {real} vs {deterministic}"
+        );
+
+        let mut ws = Worksheet::new("Real rich metrics");
+        ws.pages = vec![Page {
+            width: 612.0,
+            height: 792.0,
+        }];
+        ws.add(
+            Position { x: 72.0, y: 72.0 },
+            RegionKind::RichText(document),
+        );
+        let bounds = evaluate_worksheet(&ws)[0].bounds;
+        let expected_height = real.max(TEXT_LINE_HEIGHT) + 2.0 * REGION_PADDING;
+        assert!(
+            (bounds.height - expected_height).abs() < 0.01,
+            "bounds height {} should cover real rich text height {real}",
+            bounds.height
+        );
     }
 
     #[test]

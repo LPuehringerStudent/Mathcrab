@@ -166,9 +166,8 @@ use crate::ribbon_model::{
 use crate::rich_text_editor::{
     ActiveEmbeddedMath, CurrentTextFormat, DEFAULT_RICH_TEXT_FONT_SIZE, EMBEDDED_MATH_PAD_X,
     EMBEDDED_MATH_PAD_Y, EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, HyperlinkDialog,
-    HyperlinkOperation, RichTextEditor, RichTextLayout, RichTextLayoutOptions, RichTextMeasurer,
-    RichTextPosition, RichTextSegmentKind, RunFont, TextFormatAction, layout_rich_text,
-    parse_html_color,
+    HyperlinkOperation, RichTextEditor, RichTextLayout, RichTextLayoutOptions, RichTextPosition,
+    RichTextSegmentKind, RunFont, TextFormatAction, layout_rich_text, parse_html_color,
 };
 use crate::session::{
     EditorSession, ParseState, linear_source_for_statement, materialize_worksheet_for_save,
@@ -247,17 +246,9 @@ impl TextShaper for EguiShaper<'_> {
 
 impl TextMeasurer for EguiShaper<'_> {
     fn measure_width(&self, text: &str, font_size: f32) -> f32 {
-        if text.is_empty() || !font_size.is_finite() || font_size <= 0.0 {
-            return 0.0;
-        }
-        let z = self.zoom.max(0.25);
-        let scaled = (font_size * z).max(1.0);
-        let job = LayoutJob::simple_singleline(
-            text.to_string(),
-            FontId::new(scaled, rich_text_font_family(None, false, false)),
-            Color32::WHITE,
-        );
-        (self.painter.layout_job(job).size().x / z).max(0.0)
+        // Use the bundled default face's advance widths so canvas wrapping,
+        // caret placement and headless region bounds share one metric source.
+        crate::system_fonts::measure_default_text_width(text, font_size)
     }
 }
 
@@ -838,53 +829,6 @@ struct LiveMath {
     layout: Option<(mathcrab_render::LayoutBox, Option<SlotMap>, bool)>,
 }
 
-/// Real font-metric measurer for rich text canvas layout.
-struct CanvasRichTextMeasurer<'a> {
-    painter: &'a egui::Painter,
-    zoom: f32,
-}
-
-impl CanvasRichTextMeasurer<'_> {
-    fn scaled(&self, font_size: f32) -> f32 {
-        (font_size * self.zoom.max(0.25)).max(1.0)
-    }
-}
-
-impl RichTextMeasurer for CanvasRichTextMeasurer<'_> {
-    fn measure_text(&self, text: &str, font: &RunFont<'_>) -> f32 {
-        if text.is_empty() || !font.size_pt.is_finite() || font.size_pt <= 0.0 {
-            return 0.0;
-        }
-        let z = self.zoom.max(0.25);
-        let font_id = FontId::new(
-            self.scaled(font.size_pt),
-            rich_text_font_family(font.family, font.bold, font.italic),
-        );
-        let mut format = TextFormat::simple(font_id, Color32::WHITE);
-        format.italics = false;
-        let mut job = LayoutJob::default();
-        job.wrap.max_width = f32::INFINITY;
-        job.append(text, 0.0, format);
-        (self.painter.layout_job(job).size().x / z).max(0.0)
-    }
-
-    fn measure_embedded_math(
-        &self,
-        statement: &Statement,
-        result_text: Option<&str>,
-        base_font_size: f32,
-    ) -> EmbeddedMathMetrics {
-        let shaper = EguiShaper::new(self.painter, self.zoom);
-        let style = LayoutStyle::new(base_font_size);
-        let layout =
-            layout_statement_with_options(statement, &style, &shaper, LayoutOptions::default());
-        let result = result_text
-            .filter(|text| !text.is_empty())
-            .map(|text| crate::formatting::embedded_result_layout(text, &style, &shaper));
-        EmbeddedMathMetrics::around(&layout, result.as_ref(), base_font_size)
-    }
-}
-
 fn color32_from_html(value: &str) -> Option<Color32> {
     parse_html_color(value).map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a))
 }
@@ -1006,12 +950,11 @@ fn layout_rich_region(
             },
         }
     });
-    let measurer = CanvasRichTextMeasurer { painter, zoom };
     layout_rich_text(
         document,
         wrap_width,
         TEXT_FONT_SIZE,
-        &measurer,
+        &crate::system_fonts::CatalogTextMeasurer,
         &RichTextLayoutOptions {
             embedded_results,
             active_embedded: active_metrics,
@@ -1932,7 +1875,7 @@ impl MathcrabApp {
         render
             .fields
             .iter()
-            .find(|field| field.id == picked && plot_ui::field_is_visible(field, selected))
+            .find(|field| field.id == picked && (plot_ui::field_is_visible(field) || selected))
             .map(|field| (region.id, field.id))
     }
 
@@ -5974,7 +5917,8 @@ impl MathcrabApp {
             .pages
             .get(page)
             .map_or(612.0, |p| p.width);
-        let content_width = (page_width - margins.left - margins.right).max(120.0);
+        let content_width =
+            (page_width - margins.left - margins.right - 2.0 * REGION_PADDING).max(120.0);
         let pos = mathcrab_document::Position { x: margins.left, y };
 
         self.finish_editing();
@@ -12188,7 +12132,6 @@ impl MathcrabApp {
                         &paint_shaper,
                         disabled,
                         region_hover,
-                        selected,
                     );
                     self.paint_find_highlights(
                         &region_painter,
@@ -12825,7 +12768,6 @@ impl MathcrabApp {
         shaper: &EguiShaper<'_>,
         disabled: bool,
         hover: Option<&PlotHover>,
-        selected: bool,
     ) {
         let zoom = self.model.view.zoom();
         match &region.kind {
@@ -13600,7 +13542,7 @@ impl MathcrabApp {
                         .filter(|edit| edit.region_id == region.id);
                     for field in &render.fields {
                         let is_active = active_edit.is_some_and(|edit| edit.field == field.id);
-                        if !plot_ui::field_is_visible(field, selected) && !is_active {
+                        if !plot_ui::field_is_visible(field) && !is_active {
                             continue;
                         }
                         let field_doc = DocRect::new(
@@ -13614,27 +13556,21 @@ impl MathcrabApp {
                         if !field_screen.intersects(painter.clip_rect()) {
                             continue;
                         }
-                        if is_active {
-                            painter.rect_filled(field_screen, 2.0, palette.accent_fill);
-                            painter.rect_stroke(
-                                field_screen,
-                                2.0,
-                                Stroke::new(1.5, palette.selection_border),
-                                StrokeKind::Inside,
-                            );
-                        } else if selected {
-                            painter.rect_filled(
-                                field_screen,
-                                2.0,
-                                palette.page.gamma_multiply(0.94),
-                            );
-                            painter.rect_stroke(
-                                field_screen,
-                                2.0,
-                                Stroke::new(1.0, palette.region_border),
-                                StrokeKind::Inside,
-                            );
-                        }
+                        // Fields sit on the light worksheet paper in every
+                        // selection state, so one paper-appropriate surface
+                        // stays readable in both dark and light UI themes.
+                        painter.rect_filled(field_screen, 2.0, palette.control_surface);
+                        let (border, border_width) = if is_active {
+                            (palette.selection_border, 1.5)
+                        } else {
+                            (palette.control_border, 1.0)
+                        };
+                        painter.rect_stroke(
+                            field_screen,
+                            2.0,
+                            Stroke::new(border_width, border),
+                            StrokeKind::Inside,
+                        );
                         let editing_this = if is_active { active_edit } else { None };
                         let raw_value =
                             editing_this.map_or(field.value.as_str(), |edit| edit.buffer.text());
@@ -13645,11 +13581,7 @@ impl MathcrabApp {
                             raw_value
                         };
                         let text_color = if is_placeholder {
-                            if is_active || selected {
-                                palette.ink.gamma_multiply(0.58)
-                            } else {
-                                palette.ink.gamma_multiply(0.48)
-                            }
+                            palette.ink.gamma_multiply(0.58)
                         } else {
                             palette.ink
                         };
@@ -16360,6 +16292,94 @@ mod tests {
             assert!(
                 contrast_ratio(palette.focus, palette.canvas_bg) >= 3.0,
                 "focus ring contrast"
+            );
+        }
+    }
+
+    #[test]
+    fn plot_field_surface_keeps_readable_ink_in_both_themes() {
+        for dark in [false, true] {
+            let palette = Palette::for_theme(dark);
+            assert!(
+                contrast_ratio(palette.ink, palette.control_surface) >= 7.0,
+                "plot field ink contrast in dark={dark}"
+            );
+            assert_ne!(
+                palette.control_surface, palette.accent_fill,
+                "plot fields must not use the dark-theme accent fill"
+            );
+        }
+    }
+
+    #[test]
+    fn text_block_outer_box_stays_inside_page_margins() {
+        use crate::page_setup::{PageOrientation, PageSetup, PageSize};
+
+        let setups = [
+            PageSetup::default(),
+            PageSetup {
+                size: PageSize::A4,
+                ..PageSetup::default()
+            },
+            PageSetup {
+                orientation: PageOrientation::Landscape,
+                ..PageSetup::default()
+            },
+            PageSetup {
+                size: PageSize::A4,
+                orientation: PageOrientation::Landscape,
+                ..PageSetup::default()
+            },
+            PageSetup {
+                margins: Margins {
+                    top: 54.0,
+                    right: 45.0,
+                    bottom: 63.0,
+                    left: 36.0,
+                },
+                ..PageSetup::default()
+            },
+        ];
+        for setup in setups {
+            let mut app = MathcrabApp::with_paths(StartupOptions::default(), None, None);
+            let setup = setup.sanitized();
+            app.update_page_setup(setup, true);
+            let id = app
+                .create_text_block_on_current_page()
+                .expect("text block created");
+            let page = app.document().worksheet.pages[0];
+            let margins = app.effective_margins();
+            let region = app.sheet().regions.iter().find(|r| r.id == id).unwrap();
+            let outer_right = region.pos.x + region.bounds.width;
+            let outer_bottom = region.pos.y + region.bounds.height;
+            assert!(
+                (region.pos.x - margins.left).abs() < 1e-3,
+                "text block starts at left margin: {region:?} vs {margins:?}"
+            );
+            assert!(
+                (outer_right - (page.width - margins.right)).abs() < 1e-3,
+                "text block right {} should meet right margin {} for {setup:?}",
+                outer_right,
+                page.width - margins.right
+            );
+            assert!(
+                outer_bottom <= page.height - margins.bottom + 1e-3,
+                "text block bottom {outer_bottom} fits page {setup:?}"
+            );
+            let size = app.document().worksheet.region_size(id).unwrap();
+            assert!(
+                (size.width - (page.width - margins.left - margins.right - 2.0 * REGION_PADDING))
+                    .abs()
+                    < 1e-3,
+                "explicit content width accounts for region padding"
+            );
+            assert!(
+                crate::export::export_worksheet_pdf(
+                    &app.document().worksheet,
+                    crate::export::PageSelection::AllPages,
+                )
+                .is_ok(),
+                "text block exports cleanly"
             );
         }
     }

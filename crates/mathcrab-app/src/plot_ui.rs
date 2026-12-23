@@ -415,7 +415,8 @@ fn y_limit_field_width(display: &str, content_width: f32) -> f32 {
 /// Left margin width reserved for non-empty custom Y/r limit expressions.
 ///
 /// Empty `min`/`tick`/`max` placeholders remain compact fields inside the chart
-/// and are only shown while the plot is selected, so they reserve no space.
+/// and stay hidden until actively edited, so they reserve no space and never
+/// cover the plot grid at rest or when merely selected.
 fn y_limit_reserve_width(region: &PlotRegion, content_width: f32) -> f32 {
     if !region.show_axis_expressions {
         return 0.0;
@@ -583,7 +584,7 @@ fn layout_plot_fields_for_area(
     // Non-empty custom min/tick/max expressions sit outside the chart border
     // in the reserved left band so they never overlap plotted curves. Empty
     // placeholders stay compact fields just inside the axis ends and are only
-    // visible while selected.
+    // visible while actively edited.
     let y_limit_left = y_limit_label_left(region);
     for (id, value, placeholder, y) in y_limit_specs {
         let has_value = !value.trim().is_empty();
@@ -927,10 +928,11 @@ pub fn pick_field(data: &PlotRenderData, point: Point) -> Option<PlotFieldId> {
         .map(|field| field.id)
 }
 
-/// Whether an inline field is drawn and interactive for the plot selection
-/// state. Empty axis-limit placeholders stay hidden until the plot is selected.
-pub fn field_is_visible(field: &PlotFieldBox, selected: bool) -> bool {
-    !field.id.is_limit() || selected || !field.value.trim().is_empty()
+/// Whether an inline field is drawn at rest or while the plot is selected.
+/// Empty axis-limit placeholders stay hidden until they are actively edited;
+/// hit-testing separately keeps them clickable while selected.
+pub fn field_is_visible(field: &PlotFieldBox) -> bool {
+    !field.id.is_limit() || !field.value.trim().is_empty()
 }
 
 /// Bind the worksheet's evaluated definitions in reading order, calling
@@ -1636,6 +1638,48 @@ mod tests {
             Some("deg")
         );
         assert_eq!(PlotRegion::polar().plot.x_axes[0].max, Some(360.0));
+    }
+
+    #[test]
+    fn empty_axis_limit_placeholders_stay_hidden_except_when_edited() {
+        let region = xy_region_with(&["sin(x)"]);
+        let data = expect_plot(evaluate_plot_region(&region, &env_with(&[]), 360.0, 260.0));
+        for id in [
+            PlotFieldId::XMin,
+            PlotFieldId::XTickStep,
+            PlotFieldId::XMax,
+            PlotFieldId::YMin,
+            PlotFieldId::YTickStep,
+            PlotFieldId::YMax,
+        ] {
+            let field = data
+                .fields
+                .iter()
+                .find(|field| field.id == id)
+                .unwrap_or_else(|| panic!("missing limit field {id:?}"));
+            assert!(
+                !field_is_visible(field),
+                "empty limit placeholder {id:?} must not paint over the plot"
+            );
+        }
+        for non_limit in [PlotFieldId::TraceY(0), PlotFieldId::XExpression] {
+            let field = data
+                .fields
+                .iter()
+                .find(|field| field.id == non_limit)
+                .unwrap_or_else(|| panic!("missing field {non_limit:?}"));
+            assert!(field_is_visible(field), "{non_limit:?} stays visible");
+        }
+
+        let mut valued = region;
+        valued.axis_expressions.x_max = Some("2*pi".into());
+        let data = expect_plot(evaluate_plot_region(&valued, &env_with(&[]), 360.0, 260.0));
+        let x_max = data
+            .fields
+            .iter()
+            .find(|field| field.id == PlotFieldId::XMax)
+            .unwrap();
+        assert!(field_is_visible(x_max), "filled limit value stays visible");
     }
 
     #[test]

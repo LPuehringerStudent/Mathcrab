@@ -1510,7 +1510,13 @@ fn draw_region(
         }
         RegionDisplayKind::Text { text, .. } => {
             let wrap_width = (finite_or_zero(region.bounds.width) - 2.0 * REGION_PADDING).max(1.0);
-            let geometry = TextGeometry::new(text, wrap_width, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT);
+            let geometry = TextGeometry::new_with_measurer(
+                text,
+                wrap_width,
+                TEXT_FONT_SIZE,
+                TEXT_LINE_HEIGHT,
+                &crate::system_fonts::SystemTextMeasurer,
+            );
             for (index, line) in geometry.lines.iter().enumerate() {
                 if line.start >= line.end || line.end > text.len() {
                     continue;
