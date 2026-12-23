@@ -593,6 +593,10 @@ pub struct RichTextLayoutOptions {
     pub embedded_results: BTreeMap<u64, String>,
     /// Active embedded math edit metrics when editing inline math in 2-D.
     pub active_embedded: Option<ActiveEmbeddedMath>,
+    /// Leave out the caret stops that only editing, hit testing and selection
+    /// need. Lines, positions and widths stay the same, but
+    /// [`RichTextSegment::x_at`] finds no position inside most text.
+    pub skip_caret_stops: bool,
 }
 
 /// A list marker placed before a paragraph's first visual line.
@@ -3466,38 +3470,33 @@ fn build_text_segment(
     chunk_end: usize,
     x: f32,
     base_font_size: f32,
+    caret_stops: bool,
 ) -> RawSegment {
     let chunk = &piece.text[chunk_start..chunk_end];
     let font = resolve_run_font(&piece.style, base_font_size);
     let width = measure_text_chunk(measurer, chunk, &piece.style, base_font_size);
     let mut boundaries = Vec::new();
-    let mut spaces_before = 0usize;
-    let mut flat_spaces = 0usize;
-    let graphemes = grapheme_boundaries(chunk);
-    for &boundary in &graphemes {
-        let prefix = &chunk[..boundary];
+    let mut spaces = 0usize;
+    let mut previous = 0usize;
+    for boundary in grapheme_boundaries(chunk) {
+        let cluster = &chunk[previous..boundary];
+        if !cluster.is_empty() && cluster.chars().all(char::is_whitespace) {
+            spaces += 1;
+        }
+        previous = boundary;
+        if !caret_stops {
+            continue;
+        }
         let rel_x = if boundary == 0 {
             0.0
         } else {
-            measure_text_chunk(measurer, prefix, &piece.style, base_font_size)
+            measure_text_chunk(measurer, &chunk[..boundary], &piece.style, base_font_size)
         };
         boundaries.push(RichTextBoundary {
             flat_offset: piece.flat_start + chunk_start + boundary,
             rel_x,
-            spaces_before,
+            spaces_before: spaces,
         });
-        if boundary < chunk.len() {
-            let next_boundary = graphemes
-                .iter()
-                .copied()
-                .find(|&candidate| candidate > boundary)
-                .unwrap_or(chunk.len());
-            let cluster = &chunk[boundary..next_boundary];
-            if cluster.chars().all(char::is_whitespace) {
-                spaces_before += 1;
-                flat_spaces += 1;
-            }
-        }
     }
     let original_size = piece
         .style
@@ -3526,7 +3525,39 @@ fn build_text_segment(
         descent,
         baseline_shift: shift,
         boundaries,
-        spaces_total: flat_spaces,
+        spaces_total: spaces,
+    }
+}
+
+/// End of the longest run of `graphemes` after `start` that surely fits into
+/// `limit`, found with few measurements.
+///
+/// Kerning and ligatures can make a longer text slightly narrower, so the run
+/// ends one em early and the caller measures the graphemes after it.
+fn surely_fitting_end(
+    measurer: &dyn RichTextMeasurer,
+    piece: &TextPiece,
+    graphemes: &[usize],
+    start: usize,
+    limit: f32,
+    base_font_size: f32,
+) -> usize {
+    let limit = limit - resolve_run_font(&piece.style, base_font_size).size_pt;
+    let fits = |end: usize| {
+        measure_text_chunk(
+            measurer,
+            &piece.text[start..end],
+            &piece.style,
+            base_font_size,
+        ) <= limit
+    };
+    if fits(piece.text.len()) {
+        return piece.text.len();
+    }
+    let ends = &graphemes[graphemes.partition_point(|&end| end <= start)..];
+    match ends.partition_point(|&end| fits(end)) {
+        0 => start,
+        count => ends[count - 1],
     }
 }
 
@@ -3554,6 +3585,9 @@ pub fn layout_rich_text(
     let mut number_counters: BTreeMap<u8, usize> = BTreeMap::new();
 
     for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
+        // Justification spreads words using the stops at their edges.
+        let caret_stops =
+            !options.skip_caret_stops || paragraph.style.alignment == TextAlignment::Justify;
         // Numbered/bullet marker.
         let marker_text = match paragraph.style.list_kind {
             ListKind::Bullet => {
@@ -3687,18 +3721,32 @@ pub fn layout_rich_text(
                     }
                     let mut chunk_start = 0usize;
                     let mut last_space_end: Option<usize> = None;
+                    let fitting_end = |start: usize, x: f32| {
+                        surely_fitting_end(
+                            measurer,
+                            text_piece,
+                            &graphemes,
+                            start,
+                            available - x,
+                            base_font_size,
+                        )
+                    };
+                    let mut fits_until = fitting_end(chunk_start, current_x);
                     for window in graphemes.windows(2) {
                         let g_start = window[0];
                         let g_end = window[1];
                         let grapheme = &text_piece.text[g_start..g_end];
-                        let candidate_width = measure_text_chunk(
-                            measurer,
-                            &text_piece.text[chunk_start..g_end],
-                            style,
-                            base_font_size,
-                        );
                         let has_content = current_has_content || g_start > chunk_start;
-                        if has_content && current_x + candidate_width > available {
+                        let overflows = || {
+                            let candidate_width = measure_text_chunk(
+                                measurer,
+                                &text_piece.text[chunk_start..g_end],
+                                style,
+                                base_font_size,
+                            );
+                            current_x + candidate_width > available
+                        };
+                        if g_end > fits_until && has_content && overflows() {
                             let break_at = last_space_end
                                 .take()
                                 .filter(|end| *end > chunk_start)
@@ -3711,6 +3759,7 @@ pub fn layout_rich_text(
                                     break_at,
                                     current_x,
                                     base_font_size,
+                                    caret_stops,
                                 );
                                 if !current_has_content {
                                     current.flat_start = segment.flat_start;
@@ -3734,6 +3783,7 @@ pub fn layout_rich_text(
                             );
                             chunk_start = break_at;
                             last_space_end = None;
+                            fits_until = fitting_end(chunk_start, current_x);
                         }
                         if grapheme.chars().all(char::is_whitespace) && g_end > chunk_start {
                             last_space_end = Some(g_end);
@@ -3747,6 +3797,7 @@ pub fn layout_rich_text(
                             text_piece.text.len(),
                             current_x,
                             base_font_size,
+                            caret_stops,
                         );
                         if !current_has_content {
                             current.flat_start = segment.flat_start;
@@ -4214,6 +4265,7 @@ static EMPTY_PARAGRAPH: Paragraph = Paragraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_fonts::CatalogTextMeasurer;
 
     fn parse(source: &str) -> Statement {
         mathcrab_parser::parse_statement(source).expect("valid source")
@@ -4756,6 +4808,72 @@ mod tests {
         assert!((rects[0].width - (end_x - start_x)).abs() < 1e-3);
     }
 
+    /// Wrap like [`layout_rich_text`], measuring after every character.
+    fn wrapped_by_character(text: &str, width: f32, font: &RunFont<'_>) -> Vec<String> {
+        let measurer = CatalogTextMeasurer;
+        let mut lines = Vec::new();
+        let mut start = 0;
+        let mut space_end = None;
+        for (index, ch) in text.char_indices() {
+            let end = index + ch.len_utf8();
+            if index > start && measurer.measure_text(&text[start..end], font) > width {
+                let split = space_end.take().filter(|end| *end > start).unwrap_or(index);
+                lines.push(text[start..split].to_string());
+                start = split;
+            }
+            if ch.is_whitespace() && end > start {
+                space_end = Some(end);
+            }
+        }
+        lines.push(text[start..].to_string());
+        lines
+    }
+
+    #[test]
+    fn wrapping_with_few_measurements_breaks_lines_at_the_same_places() {
+        let text = "Euler–Bernoulli beam  with uniform load w; \
+                    Donaudampfschifffahrtsgesellschaft carries ∑ wide MMMM and iiii text.";
+        let style = TextRunStyle {
+            font_family: Some("Liberation Serif".to_string()),
+            ..TextRunStyle::default()
+        };
+        let font = resolve_run_font(&style, 12.0);
+        let document = RichTextDocument {
+            paragraphs: vec![Paragraph {
+                inlines: vec![InlineNode::Run {
+                    text: text.to_string(),
+                    style: style.clone(),
+                }],
+                ..Paragraph::default()
+            }],
+        };
+        for width in (5..420).step_by(17) {
+            let width = width as f32;
+            let layouts = [false, true].map(|skip_caret_stops| {
+                let options = RichTextLayoutOptions {
+                    skip_caret_stops,
+                    ..RichTextLayoutOptions::default()
+                };
+                layout_rich_text(&document, width, 12.0, &CatalogTextMeasurer, &options)
+            });
+            let lines = layouts.each_ref().map(|layout| {
+                let texts = layout.lines.iter().map(|line| {
+                    let text: String = line
+                        .segments
+                        .iter()
+                        .flat_map(RichTextSegment::justified_chunks)
+                        .map(|(_, text)| text)
+                        .collect();
+                    (text, line.width, line.baseline)
+                });
+                texts.collect::<Vec<_>>()
+            });
+            assert_eq!(lines[0], lines[1]);
+            let wrapped: Vec<String> = lines[0].iter().map(|line| line.0.clone()).collect();
+            assert_eq!(wrapped, wrapped_by_character(text, width, &font), "{width}");
+        }
+    }
+
     #[test]
     fn layout_wraps_at_word_boundaries() {
         let document = RichTextDocument::new(vec![Paragraph::plain("alpha beta gamma")]);
@@ -4903,6 +5021,7 @@ mod tests {
                     baseline: 22.0,
                 },
             }),
+            ..RichTextLayoutOptions::default()
         };
         let layout = layout_rich_text(&document, 1000.0, 12.0, &MockMeasurer, &options);
         let segment = layout

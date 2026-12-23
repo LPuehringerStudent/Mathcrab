@@ -11,12 +11,12 @@
 //! layout, live upstream recalculation, trace splitting and hover math are
 //! fully unit-testable without a display.
 
-use mathcrab_core::{Environment, Number, Value, is_valid_identifier, lookup_unit_info};
+use mathcrab_core::{Environment, Number, Statement, Value, is_valid_identifier, lookup_unit_info};
 use mathcrab_document::{PlotRegion, RegionKind};
 use mathcrab_plot::{
     AxisOverrideExpressions, AxisScale, AxisSpec, Color, EvaluatedPlot, Plot, PlotDrawOp, PlotKind,
-    PlotLayoutOptions, PlotLimits, PlotScene, Rect as PlotRect, Stroke, TraceSpec,
-    evaluate_plot_with_env, layout_plot, resolve_axis_expressions,
+    PlotLayoutOptions, PlotLimits, PlotScene, Rect as PlotRect, Stroke, TraceCache, TraceSpec,
+    evaluate_plot_cached, evaluate_plot_with_env, layout_plot, resolve_axis_expressions,
 };
 
 use crate::render_bridge::{Point, Rect};
@@ -933,61 +933,41 @@ pub fn field_is_visible(field: &PlotFieldBox, selected: bool) -> bool {
     !field.id.is_limit() || selected || !field.value.trim().is_empty()
 }
 
-/// Build a lookup environment from the worksheet's evaluated definitions.
+/// Bind the worksheet's evaluated definitions in reading order, calling
+/// `at_plot` for every plot region with the scope it sees.
 ///
-/// Walking regions in reading order matches the worksheet evaluation scope:
-/// definitions and function definitions are reconstructed from the cached
-/// evaluation results (or live editor parse states) up to each plot region.
-/// This is used by [`crate::domain`] so plot trace expressions and axis-limit
-/// placeholders evaluate against the same upstream values as math regions.
-pub fn environment_for_region(
+/// Definitions come from the cached evaluation results, so plot expressions
+/// use the same upstream values as math regions. Returns the scope at the end
+/// of the worksheet.
+pub fn walk_plot_scopes(
     worksheet: &mathcrab_document::Worksheet,
-    region_id: u64,
-    evaluations: &std::collections::BTreeMap<u64, crate::recalc::RegionEvaluation>,
-    editor: Option<&crate::session::EditorSession>,
-) -> Environment {
-    environment_for_region_with_base(worksheet, region_id, evaluations, editor, None)
-}
-
-/// Build a lookup environment up to `region_id`, also evaluating interactive
-/// control bindings and worksheet-relative includes from `base_dir`.
-pub fn environment_for_region_with_base(
-    worksheet: &mathcrab_document::Worksheet,
-    region_id: u64,
     evaluations: &std::collections::BTreeMap<u64, crate::recalc::RegionEvaluation>,
     editor: Option<&crate::session::EditorSession>,
     base_dir: Option<&std::path::Path>,
+    mut at_plot: impl FnMut(u64, &PlotRegion, &Environment),
 ) -> Environment {
     let mut env = Environment::new();
     for region in worksheet.evaluation_order() {
         match &region.kind {
             RegionKind::Math(statement) => {
-                let effective = if let Some(editor) = editor {
-                    match editor.region_parse_state(region.id) {
-                        Some(crate::session::ParseState::Valid(parsed)) => Some(parsed.clone()),
-                        Some(crate::session::ParseState::Invalid(_)) => {
-                            editor.region_last_valid_statement(region.id).cloned()
-                        }
-                        Some(crate::session::ParseState::Empty) => None,
-                        None => Some(statement.clone()),
+                let effective = match editor.map(|editor| editor.region_parse_state(region.id)) {
+                    Some(Some(crate::session::ParseState::Valid(parsed))) => Some(parsed),
+                    Some(Some(crate::session::ParseState::Invalid(_))) => {
+                        editor.and_then(|editor| editor.region_last_valid_statement(region.id))
                     }
-                } else {
-                    Some(statement.clone())
+                    Some(Some(crate::session::ParseState::Empty)) => None,
+                    Some(None) | None => Some(statement),
                 };
-                if let Some(effective) = effective
+                if let Some(
+                    Statement::Define { name, .. }
+                    | Statement::GlobalDefine { name, .. }
+                    | Statement::DefineFunction { name, .. },
+                ) = effective
                     && let Some(Ok(value)) = evaluations
                         .get(&region.id)
                         .and_then(|eval| eval.result.as_ref())
                 {
-                    match &effective {
-                        mathcrab_core::Statement::Define { name, .. }
-                        | mathcrab_core::Statement::GlobalDefine { name, .. }
-                        | mathcrab_core::Statement::DefineFunction { name, .. } => {
-                            env.define(name.clone(), value.clone());
-                        }
-                        mathcrab_core::Statement::Evaluate(_)
-                        | mathcrab_core::Statement::SymbolicEval { .. } => {}
-                    }
+                    env.define(name.clone(), value.clone());
                 }
             }
             RegionKind::Control(control) => {
@@ -995,7 +975,7 @@ pub fn environment_for_region_with_base(
                     if let Some(Ok(value)) = evaluations
                         .get(&region.id)
                         .and_then(|eval| eval.result.as_ref())
-                        && let mathcrab_core::Statement::Define { name, .. } = &statement
+                        && let Statement::Define { name, .. } = &statement
                     {
                         env.define(name.clone(), value.clone());
                     } else {
@@ -1013,10 +993,8 @@ pub fn environment_for_region_with_base(
                     let _ = env.exec(&statement);
                 }
             }
+            RegionKind::Plot(plot) => at_plot(region.id, plot, &env),
             _ => {}
-        }
-        if region.id == region_id {
-            break;
         }
     }
     env
@@ -1195,6 +1173,17 @@ pub fn evaluate_plot_region(
     content_width: f32,
     content_height: f32,
 ) -> PlotRenderData {
+    evaluate_plot_region_cached(region, env, content_width, content_height, None)
+}
+
+/// [`evaluate_plot_region`] reusing the samples of unchanged traces.
+pub(crate) fn evaluate_plot_region_cached(
+    region: &PlotRegion,
+    env: &Environment,
+    content_width: f32,
+    content_height: f32,
+    traces: Option<&mut TraceCache>,
+) -> PlotRenderData {
     let width = finite_non_negative(content_width);
     let height = finite_non_negative(content_height);
     let scene_rect = plot_scene_rect_for_region(region, width, height);
@@ -1262,7 +1251,12 @@ pub fn evaluate_plot_region(
         axis_line_width: f64::from(PLOT_AXIS_LINE_WIDTH),
         bar_width_ratio: f64::from(PLOT_BAR_WIDTH_RATIO),
     };
-    let evaluated = match evaluate_plot_with_env(&eval_plot, env, &PlotLimits::default()) {
+    let limits = PlotLimits::default();
+    let evaluated = match traces {
+        Some(traces) => evaluate_plot_cached(&eval_plot, env, &limits, traces),
+        None => evaluate_plot_with_env(&eval_plot, env, &limits),
+    };
+    let evaluated = match evaluated {
         Ok(evaluated) => evaluated,
         Err(error) => {
             return plot_error_render(region, width, height, scene_rect, error.to_string());
@@ -2414,7 +2408,13 @@ mod tests {
 
         let evaluations =
             crate::recalc::full_recompute(&crate::domain::region_specs(&decoded, None));
-        let env = environment_for_region(&decoded, id, &evaluations, None);
+        let mut scope = None;
+        walk_plot_scopes(&decoded, &evaluations, None, None, |plot, _, env| {
+            if plot == id {
+                scope = Some(env.clone());
+            }
+        });
+        let env = scope.expect("plot is in the worksheet");
         let value = env
             .eval(&mathcrab_plot::parse_expression("a*3").unwrap())
             .unwrap();
