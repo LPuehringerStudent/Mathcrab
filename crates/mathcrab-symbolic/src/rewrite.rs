@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::assume::{AssumptionSet, Condition};
-use crate::canonical::normalize_budgeted_cancel;
+use crate::canonical::{normalize_budgeted_cancel, normalize_root};
 use crate::command::Simplification;
 use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
-use crate::expr::{BuiltinFunction, Constant, SymbolicExpr, SymbolicFunction};
+use crate::expr::{BuiltinFunction, Constant, SymbolicExpr, SymbolicFunction, validate_limits};
 use crate::poly::{Poly, RationalFunction};
 
 /// Result of one rule application.
@@ -197,8 +197,10 @@ fn rewrite_node(
         | SymbolicExpr::Constant(_) => return Ok(false),
     }
     if changed {
-        let rebuilt = std::mem::replace(expr, SymbolicExpr::Constant(Constant::Pi));
-        *expr = normalize_budgeted_cancel(rebuilt, state.budget, state.cancel)?;
+        normalize_root(expr, state.budget, state.cancel, depth)?;
+        if depth == 1 {
+            validate_limits(expr, state.budget)?;
+        }
         state.changed_in_pass = true;
     }
     for rule in rules {

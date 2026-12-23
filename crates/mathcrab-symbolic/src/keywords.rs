@@ -4,11 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::assume::{AssumptionSet, Condition};
-use crate::canonical::normalize_budgeted_cancel;
+use crate::canonical::{normalize_budgeted_cancel, normalize_root};
 use crate::command::{CombineKind, ExplicitResult, ExplicitStep, Simplification};
 use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::{ApproxF64, ExactRational};
-use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
+use crate::expr::{
+    BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction, validate_limits,
+};
 use crate::monomials::Packing;
 use crate::numeric::round_significant;
 use crate::poly::{
@@ -491,6 +493,59 @@ fn power_coefficient_map(
     Ok(result)
 }
 
+/// Coefficients of a sum of monomials by their power of `variable`, or `None`
+/// when a term is anything but a number times positive powers of symbols.
+fn group_monomials(
+    terms: &[SymbolicExpr],
+    variable: &Symbol,
+) -> Option<BTreeMap<u32, Vec<SymbolicExpr>>> {
+    fn split(
+        factor: &SymbolicExpr,
+        variable: &Symbol,
+        degree: &mut u32,
+        rest: &mut Vec<SymbolicExpr>,
+    ) -> Option<()> {
+        match factor {
+            SymbolicExpr::Symbol(symbol) if symbol == variable => {
+                *degree = degree.checked_add(1)?;
+            }
+            SymbolicExpr::Exact(_) | SymbolicExpr::Symbol(_) => rest.push(factor.clone()),
+            SymbolicExpr::Pow { base, exponent } => {
+                let (SymbolicExpr::Symbol(symbol), SymbolicExpr::Exact(power)) =
+                    (base.as_ref(), exponent.as_ref())
+                else {
+                    return None;
+                };
+                let power = u32::try_from(power.as_integer()?).ok().filter(|p| *p > 0)?;
+                if symbol == variable {
+                    *degree = degree.checked_add(power)?;
+                } else {
+                    rest.push(factor.clone());
+                }
+            }
+            SymbolicExpr::Mul(factors) => {
+                for factor in factors {
+                    split(factor, variable, degree, rest)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let mut groups: BTreeMap<u32, Vec<SymbolicExpr>> = BTreeMap::new();
+    for term in terms {
+        let (mut degree, mut rest) = (0, Vec::new());
+        split(term, variable, &mut degree, &mut rest)?;
+        let coefficient = match rest.len() {
+            0 => SymbolicExpr::Exact(ExactRational::one()),
+            1 => rest.swap_remove(0),
+            _ => SymbolicExpr::Mul(rest),
+        };
+        groups.entry(degree).or_default().push(coefficient);
+    }
+    Some(groups)
+}
+
 fn collect_map(
     expr: &SymbolicExpr,
     variable: &Symbol,
@@ -512,6 +567,20 @@ fn collect_map(
             SymbolicExpr::Exact(ExactRational::one()),
         )])),
         SymbolicExpr::Add(terms) => {
+            if let Some(groups) = group_monomials(terms, variable) {
+                let mut result = BTreeMap::new();
+                for (degree, mut terms) in groups {
+                    let coefficient = if terms.len() == 1 {
+                        terms.swap_remove(0)
+                    } else {
+                        normalize(SymbolicExpr::Add(terms), budget, cancel)?
+                    };
+                    if !coefficient.is_zero() {
+                        result.insert(degree, coefficient);
+                    }
+                }
+                return Ok(result);
+            }
             let mut accumulator = BTreeMap::new();
             for term in terms {
                 let map = collect_map(term, variable, budget, cancel, depth + 1)?;
@@ -650,30 +719,44 @@ pub(crate) fn coeffs_expression(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn substitute_expression(
-    expr: &SymbolicExpr,
+    mut expr: SymbolicExpr,
     replacements: &[(SymbolicExpr, SymbolicExpr)],
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    let mut current = normalize(expr.clone(), budget, cancel)?;
     for (lhs, rhs) in replacements {
         checkpoint(cancel)?;
         let target = normalize(lhs.clone(), budget, cancel)?;
         let replacement = normalize(rhs.clone(), budget, cancel)?;
-        let (replaced, _) = substitute_once(&current, &target, &replacement, budget, cancel, 1)?;
-        current = replaced;
+        substitute_all(&mut expr, &target, &replacement, budget, cancel)?;
     }
-    Ok(current)
+    Ok(expr)
 }
 
-fn substitute_once(
-    expr: &SymbolicExpr,
+/// Replace every occurrence of `target` in a canonical expression, keeping it
+/// canonical.
+fn substitute_all(
+    expr: &mut SymbolicExpr,
+    target: &SymbolicExpr,
+    replacement: &SymbolicExpr,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<(), SymbolicError> {
+    if substitute_node(expr, target, replacement, budget, cancel, 1)? {
+        validate_limits(expr, budget)?;
+    }
+    Ok(())
+}
+
+/// Substitute below `expr` and rebuild it when something changed.
+fn substitute_node(
+    expr: &mut SymbolicExpr,
     target: &SymbolicExpr,
     replacement: &SymbolicExpr,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
     depth: usize,
-) -> Result<(SymbolicExpr, bool), SymbolicError> {
+) -> Result<bool, SymbolicError> {
     if depth > budget.max_depth {
         return Err(SymbolicError::LimitExceeded {
             kind: LimitKind::Depth,
@@ -683,112 +766,32 @@ fn substitute_once(
     }
     checkpoint(cancel)?;
     if expr == target {
-        return Ok((replacement.clone(), true));
+        *expr = replacement.clone();
+        return Ok(true);
     }
+    let mut changed = false;
+    let mut visit = |child: &mut SymbolicExpr| -> Result<(), SymbolicError> {
+        changed |= substitute_node(child, target, replacement, budget, cancel, depth + 1)?;
+        Ok(())
+    };
     match expr {
-        SymbolicExpr::Add(children) => {
-            let mut changed = false;
-            let mut next = Vec::with_capacity(children.len());
-            for child in children {
-                let (value, child_changed) =
-                    substitute_once(child, target, replacement, budget, cancel, depth + 1)?;
-                changed |= child_changed;
-                next.push(value);
-            }
-            if changed {
-                Ok((normalize(SymbolicExpr::Add(next), budget, cancel)?, true))
-            } else {
-                Ok((expr.clone(), false))
-            }
-        }
-        SymbolicExpr::Mul(children) => {
-            let mut changed = false;
-            let mut next = Vec::with_capacity(children.len());
-            for child in children {
-                let (value, child_changed) =
-                    substitute_once(child, target, replacement, budget, cancel, depth + 1)?;
-                changed |= child_changed;
-                next.push(value);
-            }
-            if changed {
-                Ok((normalize(SymbolicExpr::Mul(next), budget, cancel)?, true))
-            } else {
-                Ok((expr.clone(), false))
-            }
-        }
+        SymbolicExpr::Add(children)
+        | SymbolicExpr::Mul(children)
+        | SymbolicExpr::Call { args: children, .. } => children.iter_mut().try_for_each(visit)?,
         SymbolicExpr::Pow { base, exponent } => {
-            let (new_base, base_changed) =
-                substitute_once(base, target, replacement, budget, cancel, depth + 1)?;
-            let (new_exponent, exponent_changed) =
-                substitute_once(exponent, target, replacement, budget, cancel, depth + 1)?;
-            if base_changed || exponent_changed {
-                Ok((
-                    normalize(
-                        SymbolicExpr::Pow {
-                            base: Box::new(new_base),
-                            exponent: Box::new(new_exponent),
-                        },
-                        budget,
-                        cancel,
-                    )?,
-                    true,
-                ))
-            } else {
-                Ok((expr.clone(), false))
-            }
+            visit(base)?;
+            visit(exponent)?;
         }
-        SymbolicExpr::Call { function, args } => {
-            let mut changed = false;
-            let mut next = Vec::with_capacity(args.len());
-            for arg in args {
-                let (value, arg_changed) =
-                    substitute_once(arg, target, replacement, budget, cancel, depth + 1)?;
-                changed |= arg_changed;
-                next.push(value);
-            }
-            if changed {
-                Ok((
-                    normalize(
-                        SymbolicExpr::Call {
-                            function: function.clone(),
-                            args: next,
-                        },
-                        budget,
-                        cancel,
-                    )?,
-                    true,
-                ))
-            } else {
-                Ok((expr.clone(), false))
-            }
-        }
-        SymbolicExpr::Quantity {
-            magnitude,
-            dimension,
-        } => {
-            let (new_magnitude, changed) =
-                substitute_once(magnitude, target, replacement, budget, cancel, depth + 1)?;
-            if changed {
-                Ok((
-                    normalize(
-                        SymbolicExpr::Quantity {
-                            magnitude: Box::new(new_magnitude),
-                            dimension: *dimension,
-                        },
-                        budget,
-                        cancel,
-                    )?,
-                    true,
-                ))
-            } else {
-                Ok((expr.clone(), false))
-            }
-        }
+        SymbolicExpr::Quantity { magnitude, .. } => visit(magnitude)?,
         SymbolicExpr::Exact(_)
         | SymbolicExpr::Approx(_)
         | SymbolicExpr::Symbol(_)
-        | SymbolicExpr::Constant(_) => Ok((expr.clone(), false)),
+        | SymbolicExpr::Constant(_) => {}
     }
+    if changed {
+        normalize_root(expr, budget, cancel, depth)?;
+    }
+    Ok(changed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1972,13 +1975,13 @@ fn convert_approx_leaves(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn explicit_expression(
-    expr: &SymbolicExpr,
+    expr: SymbolicExpr,
     variables: &[Symbol],
     definitions: &BTreeMap<Symbol, SymbolicExpr>,
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<ExplicitResult, SymbolicError> {
-    let original = normalize(expr.clone(), budget, cancel)?;
+    let original = expr;
     let seeds: BTreeSet<Symbol> = if variables.is_empty() {
         original.symbols()
     } else {
@@ -2072,8 +2075,7 @@ pub(crate) fn explicit_expression(
         }
         let replacement = definition.clone();
         let target = SymbolicExpr::Symbol(symbol.clone());
-        let (next, _) = substitute_once(&current, &target, &replacement, budget, cancel, 1)?;
-        current = next;
+        substitute_all(&mut current, &target, &replacement, budget, cancel)?;
         steps.push(ExplicitStep {
             symbol,
             definition: replacement,
