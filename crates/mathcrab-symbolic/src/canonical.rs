@@ -10,7 +10,7 @@ use crate::assume::AssumptionSet;
 use crate::error::{
     CancelFlag, DomainError, LimitKind, NoCancel, SymbolicBudget, SymbolicError, checkpoint,
 };
-use crate::exact::{ApproxF64, ExactRational};
+use crate::exact::{ApproxF64, ExactRational, check_rational_bits};
 use crate::expr::{
     BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction, validate_call,
     validate_limits,
@@ -87,21 +87,6 @@ impl Num {
     }
 }
 
-fn check_rational_bits(value: ExactRational, budget: &SymbolicBudget) -> Result<(), SymbolicError> {
-    let num_bits = value.numerator().bit_length();
-    let den_bits = value.denominator().bit_length();
-    let observed = num_bits.max(den_bits);
-    if observed > budget.max_integer_bits {
-        Err(SymbolicError::LimitExceeded {
-            kind: LimitKind::IntegerBits,
-            observed: u64::from(observed),
-            allowed: u64::from(budget.max_integer_bits),
-        })
-    } else {
-        Ok(())
-    }
-}
-
 /// Canonicalize an expression under the default budget.
 pub fn normalize(expr: &SymbolicExpr) -> Result<SymbolicExpr, SymbolicError> {
     normalize_with_budget(expr, &SymbolicBudget::default())
@@ -122,11 +107,21 @@ pub(crate) fn normalize_budgeted_cancel(
     budget: &SymbolicBudget,
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    validate_limits(&expr, budget)?;
-    if is_canonical(&expr, budget) {
+    // Recognised polynomials are small and shallow by construction.
+    if budget.max_nodes >= MAX_CANONICAL_NODES && is_canonical(&expr, budget) {
         checkpoint(cancel)?;
         return Ok(expr);
     }
+    validate_limits(&expr, budget)?;
+    normalize_validated(expr, budget, cancel)
+}
+
+/// Canonicalize an expression that is already known to be within the limits.
+fn normalize_validated(
+    expr: SymbolicExpr,
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<SymbolicExpr, SymbolicError> {
     let normalized = normalize_inner(expr, budget, cancel, 1)?;
     validate_limits(&normalized, budget)?;
     Ok(normalized)
@@ -142,12 +137,11 @@ pub fn normalize_with_context(
     cancel: &dyn CancelFlag,
 ) -> Result<SymbolicExpr, SymbolicError> {
     validate_limits(expr, budget)?;
-    let mapped = if units_in_symbolics {
-        inject_dimensions(expr, assumptions, budget, cancel, 1)?
-    } else {
-        expr.clone()
-    };
-    normalize_budgeted_cancel(mapped, budget, cancel)
+    if units_in_symbolics && assumptions.declares_dimensions() {
+        let mapped = inject_dimensions(expr, assumptions, budget, cancel, 1)?;
+        return normalize_budgeted_cancel(mapped, budget, cancel);
+    }
+    normalize_validated(expr.clone(), budget, cancel)
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +153,8 @@ pub fn normalize_with_context(
 const POLYNOMIAL_DEPTH: usize = 6;
 /// Longest monomial whose bases are compared pairwise.
 const MAX_MONOMIAL_FACTORS: usize = 8;
+/// More nodes than any expression accepted by [`is_canonical`] has.
+const MAX_CANONICAL_NODES: usize = 1 + MAX_INLINE_TERMS * (3 + 3 * MAX_MONOMIAL_FACTORS);
 /// Terms of a sum whose monomial fingerprints are kept on the stack.
 const MAX_INLINE_TERMS: usize = 64;
 
@@ -170,7 +166,7 @@ const MAX_INLINE_TERMS: usize = 64;
 /// traversal instead of a full rebuild. The check is conservative: `false`
 /// only means that the general path has to run.
 fn is_canonical(expr: &SymbolicExpr, budget: &SymbolicBudget) -> bool {
-    if budget.max_depth < POLYNOMIAL_DEPTH || budget.max_terms < MAX_MONOMIAL_FACTORS + 1 {
+    if budget.max_depth < POLYNOMIAL_DEPTH || budget.max_terms < MAX_INLINE_TERMS {
         return false;
     }
     match expr {
@@ -419,6 +415,9 @@ fn normalize_inner(
         });
     }
     checkpoint(cancel)?;
+    if depth + POLYNOMIAL_DEPTH <= budget.max_depth && is_canonical(&expr, budget) {
+        return Ok(expr);
+    }
     match expr {
         SymbolicExpr::Exact(value) => {
             check_rational_bits(value, budget)?;
