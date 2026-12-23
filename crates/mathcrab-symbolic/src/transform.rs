@@ -1379,6 +1379,12 @@ fn nested_fraction(
 ) -> Result<SymbolicExpr, SymbolicError> {
     // Build an unnormalized nested tree so exact rational arithmetic does not
     // collapse the continued fraction back to the original fraction.
+    let mut quotients = quotients;
+    // A final quotient of 1 belongs to the one before it: 292 + 1/1 = 293.
+    if let [.., previous, 1] = quotients.as_mut_slice() {
+        *previous += 1;
+        quotients.pop();
+    }
     let mut iterator = quotients.into_iter().rev();
     let Some(last) = iterator.next() else {
         return Ok(SymbolicExpr::Exact(ExactRational::zero()));

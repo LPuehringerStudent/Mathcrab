@@ -39,9 +39,8 @@ use mathcrab_document::{
 
 use args::{Command, ConvertFormat, ConvertTarget, OutputFormat, Subcommand, has_extension};
 use eval::{
-    EvalReport, LoadError, SourceKind, eval_statement_with_display, evaluate_text,
-    evaluate_worksheet, read_mcdx_worksheet_report, read_mcrab_worksheet, read_text_worksheet,
-    worksheet_io_policy,
+    EvalReport, LoadError, Session, SourceKind, evaluate_text, evaluate_worksheet,
+    read_mcdx_worksheet_report, read_mcrab_worksheet, read_text_worksheet, worksheet_io_policy,
 };
 use render::{
     render_check_json, render_check_load_error_json, render_check_summary_text,
@@ -137,14 +136,15 @@ fn run_command(command: Command) -> u8 {
 }
 
 /// Evaluate a line-based source exactly like the original CLI.
-fn run_legacy_text(src: &str, mut env: Environment) -> bool {
+fn run_legacy_text(src: &str, env: Environment) -> bool {
+    let mut session = Session::for_text(env, src);
     let mut ok = true;
     for (n, line) in src.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match eval_statement_with_display(&mut env, line) {
+        match session.eval_line(line) {
             Ok((v, display)) => println!(
                 "{line:<40} → {}",
                 display.unwrap_or_else(|| format_value(&v, &FormatOptions::default()))
