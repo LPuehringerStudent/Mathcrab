@@ -225,10 +225,12 @@ fn math_region_with_style(
             height: 28.0,
         },
         kind: RegionDisplayKind::Math {
+            look: mathcrab_app::math_look::MathLook::default(),
             source,
             layout: MathLayout {
                 head: None,
                 body: LayoutBox::Text(Text {
+                    label: None,
                     metrics: Metrics::new(Width(40.0), Height(14.0), Baseline(11.0)),
                     text: body_text.into(),
                     font_size: 12.0,
@@ -1106,7 +1108,7 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
             if let Some(outcome) = outcome
                 && !*result_embedded
             {
-                let lines = math_lines_for(layout, false, false, Some(outcome));
+                let lines = math_lines_for(layout, MATH_FONT_SIZE, false, false, Some(outcome));
                 let origin = lines.result_origin.expect("result origin");
                 let baseline = lines.result_baseline.expect("result baseline");
                 match outcome.placement() {

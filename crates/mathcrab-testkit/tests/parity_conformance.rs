@@ -231,6 +231,7 @@ fn child_region(worksheet: &mut Worksheet, pos: Position, kind: RegionKind) -> R
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
     }
 }
 

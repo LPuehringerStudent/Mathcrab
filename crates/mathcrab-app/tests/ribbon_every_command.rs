@@ -153,10 +153,7 @@ impl Fixture {
     /// The document and the expression being edited.
     fn content(&self) -> String {
         let state = self.harness.state();
-        let editor = state.struct_editor().map(|editor| {
-            let label = editor.label_for_path(&editor.cursor().selected_path());
-            (editor.stmt(), label)
-        });
+        let editor = state.struct_editor().map(|editor| editor.stmt());
         // Text being edited is only in the sheet on screen.
         let texts: Vec<_> = state
             .sheet()

@@ -20,6 +20,7 @@ use super::chrome::{
     sideways_wheel, tool_check, tool_menu, ui_font,
 };
 use super::header_footer_tab::{HeaderFooterAction, HeaderFooterView, header_footer_tab};
+use super::math_format::MathTarget;
 use super::menus::{
     ListEntry, NumberField, Tile, TileArt, TileSection, TileShape, list_menu, matrix_size_picker,
     menu_heading, picture_menu, tile_menu,
@@ -47,7 +48,8 @@ pub(super) struct RibbonView {
     pub(super) selected_show_border: bool,
     /// Collapsed and locked state of the selected area, if one is selected.
     pub(super) area: Option<(bool, bool)>,
-    pub(super) label: IdentifierLabel,
+    /// Label of the name at the cursor, `None` without one.
+    pub(super) label: Option<IdentifierLabel>,
     pub(super) unit_system: UnitSystemSetting,
     pub(super) format_region: bool,
     pub(super) format_override: bool,
@@ -65,6 +67,9 @@ pub(super) struct RibbonView {
     pub(super) text: Option<CurrentTextFormat>,
     /// What the Text tab changes.
     pub(super) text_target: TextTarget,
+    pub(super) math: Option<CurrentTextFormat>,
+    /// What the style tools of the Math tab change.
+    pub(super) math_target: MathTarget,
     pub(super) header_footer: Option<HeaderFooterView>,
 }
 
@@ -73,6 +78,7 @@ pub(super) struct RibbonView {
 pub(super) struct RibbonOutput {
     pub(super) actions: Vec<RibbonAction>,
     pub(super) text_actions: Vec<TextFormatAction>,
+    pub(super) math_formats: Vec<TextFormatAction>,
     pub(super) open_hyperlink: bool,
     pub(super) insert_inline_math: bool,
     pub(super) header_footer: Vec<HeaderFooterAction>,
@@ -598,14 +604,24 @@ fn math_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         tool_menu(ui, tool, "Attach a unit to a number", |ui| {
             units_menu(ui, out);
         });
-        let current = format!("Labels: {}", view.label.label());
+        let current = format!("Labels: {}", view.label.unwrap_or_default().label());
         let tool = Tool::new(Icon::Label, current).caption("Label").large();
         let hint = "Tell a unit, constant or function apart from a variable of the same name";
         tool_menu(ui, tool, hint, |ui| {
-            ui.set_min_width(200.0);
+            ui.set_min_width(250.0);
+            let title = match view.label {
+                Some(_) => "Label of this name",
+                None => "Put the cursor in a name first",
+            };
+            menu_heading(ui, title);
             for &label in IdentifierLabel::ALL {
-                let current = view.label == label;
-                out.choice(ui, current, label.label(), RibbonAction::SetLabel(label));
+                let row = MenuRow::choice(label.label(), view.label == Some(label))
+                    .example(label.example())
+                    .enabled(view.label.is_some());
+                if ui.add(row).clicked() {
+                    out.actions.push(RibbonAction::SetLabel(label));
+                    ui.close();
+                }
             }
         });
     });
@@ -619,7 +635,50 @@ fn math_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             symbolics_menu(ui, out);
         });
     });
+    math_style_group(ui, view, out);
 }
+
+/// Font, size and colors of math. The title says which math changes.
+fn math_style_group(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
+    let fmt = view.math.as_ref();
+    let title = match view.math_target {
+        MathTarget::Blocks(1) => "Style of this block".to_owned(),
+        MathTarget::Blocks(count) => format!("Style of {count} blocks"),
+        MathTarget::Worksheet => "Style of all math".to_owned(),
+        MathTarget::Nothing => "Math style".to_owned(),
+    };
+    // The shared text tools report what was clicked as text actions.
+    let text_actions = std::mem::take(&mut out.text_actions);
+    group(ui, &title, |ui| {
+        two_rows(ui, |ui, index| {
+            if index == 1 {
+                emphasis_tools(ui, fmt, out);
+                let tool = Tool::new(Icon::Clear, "Clear formatting")
+                    .caption("Reset")
+                    .enabled(fmt.is_some());
+                let hint = match view.math_target {
+                    MathTarget::Worksheet => "Back to the built-in look for all math",
+                    _ => "Look like the other math again",
+                };
+                out.text_tool(ui, tool, hint, TextFormatAction::ClearFormatting);
+                return;
+            }
+            ui.add_space(4.0);
+            ui.add_enabled_ui(fmt.is_some(), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                font_fields(ui, fmt, MATH_FONT_NAME, &mut |action| {
+                    out.text_actions.push(action);
+                });
+            });
+        });
+        text_color_menu(ui, fmt, TextColor::Math, out);
+        text_color_menu(ui, fmt, TextColor::MathHighlight, out);
+    });
+    out.math_formats = std::mem::replace(&mut out.text_actions, text_actions);
+}
+
+/// What the font list calls the built-in math font.
+const MATH_FONT_NAME: &str = "Math font";
 
 fn symbols_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
     let mut constants: Vec<_> = CONSTANTS_PALETTE
@@ -1420,7 +1479,9 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             ui.add_space(4.0);
             ui.add_enabled_ui(fmt.is_some(), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                font_fields(ui, fmt, &mut |action| out.text_actions.push(action));
+                font_fields(ui, fmt, DEFAULT_TEXT_FAMILY, &mut |action| {
+                    out.text_actions.push(action)
+                });
             });
         });
         text_color_menu(ui, fmt, TextColor::Letters, out);
@@ -1501,6 +1562,10 @@ pub(super) enum TextColor {
     Letters,
     Highlight,
     Background,
+    /// Letters, digits and signs of math.
+    Math,
+    /// Behind a math block.
+    MathHighlight,
 }
 
 /// Menu with the colors for the letters, for the marker behind them or for
@@ -1536,11 +1601,27 @@ pub(super) fn text_color_menu(
             TEXT_BACKGROUND_PALETTE,
             "No background",
         ),
+        TextColor::Math => (
+            Icon::TextColor,
+            "Math color",
+            "Color",
+            "Color of the math",
+            TEXT_COLOR_PALETTE,
+            "Automatic",
+        ),
+        TextColor::MathHighlight => (
+            Icon::TextBackground,
+            "Math background",
+            "Background",
+            "Color behind the math",
+            TEXT_BACKGROUND_PALETTE,
+            "No background",
+        ),
     };
     let current = fmt.and_then(|f| {
         let color = match part {
-            TextColor::Letters => &f.color,
-            TextColor::Highlight => &f.highlight,
+            TextColor::Letters | TextColor::Math => &f.color,
+            TextColor::Highlight | TextColor::MathHighlight => &f.highlight,
             TextColor::Background => &f.background,
         };
         color.as_deref()
@@ -1556,8 +1637,10 @@ pub(super) fn text_color_menu(
         let choice = color_swatch_picker(ui, name, palette, none, current, none, none);
         if let Some(choice) = choice {
             out.text_actions.push(match part {
-                TextColor::Letters => TextFormatAction::SetColor(choice),
-                TextColor::Highlight => TextFormatAction::SetHighlight(choice),
+                TextColor::Letters | TextColor::Math => TextFormatAction::SetColor(choice),
+                TextColor::Highlight | TextColor::MathHighlight => {
+                    TextFormatAction::SetHighlight(choice)
+                }
                 TextColor::Background => TextFormatAction::SetBackground(choice),
             });
             ui.close();
@@ -1611,29 +1694,9 @@ pub(super) fn character_tools(
     scripts: bool,
     out: &mut RibbonOutput,
 ) {
+    emphasis_tools(ui, fmt, out);
     let on = |test: fn(&CurrentTextFormat) -> bool| fmt.is_some_and(test);
     for (icon, name, hint, selected, action) in [
-        (
-            Icon::Bold,
-            "B",
-            "Bold",
-            on(|f| f.bold),
-            TextFormatAction::ToggleBold,
-        ),
-        (
-            Icon::Italic,
-            "I",
-            "Italic",
-            on(|f| f.italic),
-            TextFormatAction::ToggleItalic,
-        ),
-        (
-            Icon::Underline,
-            "U",
-            "Underline",
-            on(|f| f.underline),
-            TextFormatAction::ToggleUnderline,
-        ),
         (
             Icon::Strikethrough,
             "S",
@@ -1660,6 +1723,40 @@ pub(super) fn character_tools(
             .icon_only()
             .selected(selected)
             .enabled(fmt.is_some() && (scripts || !is_script(&action)));
+        out.text_tool(ui, tool, hint, action);
+    }
+}
+
+/// Bold, italic and underline.
+fn emphasis_tools(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut RibbonOutput) {
+    let on = |test: fn(&CurrentTextFormat) -> bool| fmt.is_some_and(test);
+    for (icon, name, hint, selected, action) in [
+        (
+            Icon::Bold,
+            "B",
+            "Bold",
+            on(|f| f.bold),
+            TextFormatAction::ToggleBold,
+        ),
+        (
+            Icon::Italic,
+            "I",
+            "Italic",
+            on(|f| f.italic),
+            TextFormatAction::ToggleItalic,
+        ),
+        (
+            Icon::Underline,
+            "U",
+            "Underline",
+            on(|f| f.underline),
+            TextFormatAction::ToggleUnderline,
+        ),
+    ] {
+        let tool = Tool::new(icon, name)
+            .icon_only()
+            .selected(selected)
+            .enabled(fmt.is_some());
         out.text_tool(ui, tool, hint, action);
     }
 }
@@ -1709,9 +1806,13 @@ pub(super) fn alignment_tools(
 }
 /// Searchable list of the fonts installed on this machine. Returns the family
 /// the user picked.
-fn font_family_picker(ui: &mut egui::Ui, current: Option<&str>) -> Option<String> {
+fn font_family_picker(
+    ui: &mut egui::Ui,
+    current: Option<&str>,
+    default_font: &str,
+) -> Option<String> {
     const LIST_HEIGHT: f32 = 320.0;
-    let current = current.unwrap_or(DEFAULT_TEXT_FAMILY);
+    let current = current.unwrap_or(default_font);
     let query_id = ui.scope_id().with("text_font_query");
     let mut picked = None;
     let combo = egui::ComboBox::from_id_salt("text_font_family")
@@ -1737,7 +1838,14 @@ fn font_family_picker(ui: &mut egui::Ui, current: Option<&str>) -> Option<String
             if just_opened {
                 search.request_focus();
             }
-            if !fonts.is_installed(current) {
+            if default_font == MATH_FONT_NAME
+                && ui
+                    .selectable_label(current == MATH_FONT_NAME, MATH_FONT_NAME)
+                    .clicked()
+            {
+                picked = Some(MATH_FONT_NAME.to_string());
+            }
+            if current != MATH_FONT_NAME && !fonts.is_installed(current) {
                 let shown = fonts.resolve(Some(current), false, false).family;
                 ui.weak(format!("{current} is not installed; shown in {shown}."));
             }
@@ -1791,10 +1899,13 @@ fn font_family_picker(ui: &mut egui::Ui, current: Option<&str>) -> Option<String
 pub(super) fn font_fields(
     ui: &mut egui::Ui,
     fmt: Option<&CurrentTextFormat>,
+    default_font: &str,
     apply: &mut dyn FnMut(TextFormatAction),
 ) {
-    if let Some(family) = font_family_picker(ui, fmt.and_then(|f| f.font_family.as_deref())) {
-        apply(TextFormatAction::SetFontFamily(Some(family)));
+    let family = fmt.and_then(|f| f.font_family.as_deref());
+    if let Some(family) = font_family_picker(ui, family, default_font) {
+        let family = Some(family).filter(|family| family != MATH_FONT_NAME);
+        apply(TextFormatAction::SetFontFamily(family));
     }
     let size = fmt
         .and_then(|f| f.font_size)

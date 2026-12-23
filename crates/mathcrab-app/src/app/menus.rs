@@ -653,6 +653,7 @@ fn paint_math_icon(ui: &Ui, tile: &MathTile, rect: Rect, mut palette: Palette) {
             override_color: None,
             is_unit: &|_| false,
             embedded_eval: None,
+            look: None,
         },
     );
 }

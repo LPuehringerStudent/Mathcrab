@@ -13,6 +13,7 @@ use mathcrab_plot::{Bindings, TraceCache};
 
 use crate::domain::{EvalOutcome, MathLayout, Size};
 use crate::formatting::FormattedMatrix;
+use crate::math_look::MathLook;
 use crate::plot_ui::{PlotRenderData, evaluate_plot_region_cached, plot_region_expressions};
 use crate::symbolic_bridge::{SymbolicSeeds, resolve_statement};
 
@@ -36,6 +37,7 @@ impl Clone for DisplayCache {
 /// Inputs of a math region's typesetting.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MathInputs {
+    pub(crate) look: MathLook,
     pub(crate) statement: Statement,
     pub(crate) source: Option<String>,
     pub(crate) symbolic_result: Option<String>,

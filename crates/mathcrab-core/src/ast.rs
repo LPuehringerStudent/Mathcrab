@@ -366,8 +366,10 @@ pub enum LogicalOp {
 ///
 /// Identifiers start with a letter, `_`, or `°` and continue with
 /// alphanumeric characters, `_`, `°`, or a prime mark (`'` or `′`), so `f'` and
-/// `y''` are names of their own.
+/// `y''` are names of their own. A name may end with a
+/// [label](crate::label::NameLabel).
 pub fn is_valid_identifier(name: &str) -> bool {
+    let name = crate::label::NameLabel::base(name);
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -384,6 +386,7 @@ pub fn is_valid_identifier(name: &str) -> bool {
 /// The parser rejects these at parse time; the evaluator also validates
 /// manually constructed AST nodes so malformed definitions never bind.
 pub fn is_reserved_name(name: &str) -> bool {
+    let name = crate::label::NameLabel::base(name);
     name.is_empty()
         || matches!(
             name,

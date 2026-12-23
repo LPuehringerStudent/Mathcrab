@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The Math tab sets the font, size, bold, italic, underline, color and
+  background of the selected math blocks, or of all math when none is selected.
+  A block keeps only what differs from the worksheet. Fractions, roots and
+  indices scale with the size, PDF matches the screen, and `.mcdx` import keeps
+  the formatting (#201).
+- A label on a name is part of the name. With `m := 5·kg`, an `m` labelled as a
+  unit is still the metre, and a constant `x` and a variable `x` can have
+  different values. Labels survive editing, saving, copying and reopening, and
+  `.mcdx` import keeps those that make a difference. The Label menu shows the
+  label of the name at the cursor (#201).
 - Text blocks can have a background color, on screen and in PDF, HTML and RTF
   exports. Text, math and links without a color of their own stay readable on
   dark backgrounds.

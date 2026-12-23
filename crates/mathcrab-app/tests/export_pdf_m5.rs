@@ -304,10 +304,12 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 height: 28.0,
             },
             kind: RegionDisplayKind::Math {
+                look: mathcrab_app::math_look::MathLook::default(),
                 source: "Bold".into(),
                 layout: MathLayout {
                     head: None,
                     body: LayoutBox::Text(Text {
+                        label: None,
                         metrics,
                         text: "Bold heading".into(),
                         font_size: 12.0,
@@ -339,10 +341,12 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 height: 28.0,
             },
             kind: RegionDisplayKind::Math {
+                look: mathcrab_app::math_look::MathLook::default(),
                 source: "x".into(),
                 layout: MathLayout {
                     head: Some("f := ".into()),
                     body: LayoutBox::Text(Text {
+                        label: None,
                         metrics,
                         text: "x".into(),
                         font_size: 12.0,

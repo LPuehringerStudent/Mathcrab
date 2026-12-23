@@ -30,6 +30,7 @@ use crate::calculus::{
     self, DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_SUM_PRODUCT_ITERATIONS, RealBound,
 };
 pub use crate::error::{EvalError, ValueError};
+use crate::label::{self, NameLabel, binds_labelled};
 use crate::linalg::{self, MAX_MATRIX_LEN, MatrixNorm};
 use crate::numeric::{
     Number, RoundMode, checked_atan2, checked_rem, checked_round, is_integer, polar_components,
@@ -325,6 +326,8 @@ pub struct Environment {
     max_program_steps: usize,
     rng_state: AtomicU64,
     io_policy: Option<IoPolicy>,
+    /// Some variable was defined with a label.
+    has_labels: bool,
 }
 
 impl Clone for Environment {
@@ -337,6 +340,7 @@ impl Clone for Environment {
             max_program_steps: self.max_program_steps,
             rng_state: AtomicU64::new(self.rng_state.load(Ordering::Relaxed)),
             io_policy: self.io_policy.clone(),
+            has_labels: self.has_labels,
         }
     }
 }
@@ -351,6 +355,7 @@ impl Default for Environment {
             max_program_steps: MAX_PROGRAM_STEPS,
             rng_state: AtomicU64::new(1),
             io_policy: None,
+            has_labels: false,
         }
     }
 }
@@ -499,32 +504,37 @@ impl Environment {
         match stmt {
             Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
                 let value = self.eval(expr)?;
-                if name == "ORIGIN" {
+                let setting = NameLabel::base(name);
+                if setting == "ORIGIN" {
                     let origin = origin_from_value(&value)?;
                     self.origin = origin;
-                } else if name == "TOL" {
+                } else if setting == "TOL" {
                     let tol = tol_from_value(&value)?;
                     self.tol = tol;
-                } else if name == "CTOL" {
+                } else if setting == "CTOL" {
                     let ctol = tol_from_value(&value)?;
                     self.ctol = ctol;
                 }
-                self.vars.insert(name.clone(), value.clone());
+                self.bind(name.clone(), value.clone());
                 Ok(value)
             }
             Statement::DefineFunction { name, params, body } => {
                 validate_function_signature(name, params)?;
-                let visible = self.vars.iter().filter(|(key, _)| *key != name);
+                let own = NameLabel::base(name);
+                let visible = self
+                    .vars
+                    .iter()
+                    .filter(|(key, _)| *key != name && *key != own);
                 let captured = visible.map(|(key, value)| (key.clone(), value.clone()));
                 let captured: HashMap<String, Value> = captured.collect();
                 let function = FunctionValue::new(
-                    Some(name.clone()),
+                    Some(own.to_string()),
                     params.clone(),
                     Arc::new(body.clone()),
                     Arc::new(captured),
                 );
                 let value = Value::Function(Arc::new(function));
-                self.vars.insert(name.clone(), value.clone());
+                self.bind(name.clone(), value.clone());
                 Ok(value)
             }
             // Symbolic evaluation is executed by callers with a symbolic engine
@@ -733,7 +743,16 @@ impl Environment {
             EvaluatedSequence::Values(values) => values,
             EvaluatedSequence::Sentinel(sentinel) => return Ok(*sentinel),
         };
-        if let Some(bound) = lookup_callable(name, ctx, &self.vars) {
+        let bound = self.callable(name, ctx);
+        let (name, lowered) = match NameLabel::of(name) {
+            None => (name, lowered),
+            Some(_) if bound.is_some() => (NameLabel::base(name), lowered),
+            Some(_) => {
+                let name = builtin_name(name)?;
+                (name, lowercase_name(name))
+            }
+        };
+        if let Some(bound) = bound {
             return match bound_callable(bound)? {
                 BoundCallable::Sentinel(sentinel) => Ok(*sentinel),
                 BoundCallable::Function(function) => {
@@ -827,20 +846,117 @@ impl Environment {
     /// Bind a value directly (used by hosts and worksheet adapters).
     pub fn define(&mut self, name: impl Into<String>, value: Value) {
         let name = name.into();
-        if name == "ORIGIN"
+        let setting = NameLabel::base(&name);
+        if setting == "ORIGIN"
             && let Ok(origin) = origin_from_value(&value)
         {
             self.origin = origin;
-        } else if name == "TOL"
+        } else if setting == "TOL"
             && let Ok(tol) = tol_from_value(&value)
         {
             self.tol = tol;
-        } else if name == "CTOL"
+        } else if setting == "CTOL"
             && let Ok(ctol) = tol_from_value(&value)
         {
             self.ctol = ctol;
         }
+        self.bind(name, value);
+    }
+
+    /// Store a definition so that names with and without a label find it.
+    ///
+    /// A name without a label means the latest definition, whatever its label.
+    /// Once a name has labelled definitions, those without a label are also
+    /// kept under the label they have by default.
+    fn bind(&mut self, name: String, value: Value) {
+        let (base, label) = NameLabel::split(&name);
+        if label.is_some() {
+            self.has_labels = true;
+            let base = base.to_string();
+            if !self.vars.has_label(&base)
+                && let Some(earlier) = self.vars.get(&base).cloned()
+            {
+                self.vars
+                    .insert(default_label(&earlier).apply(&base), earlier);
+            }
+            self.vars.insert(base, value.clone());
+        } else if self.has_labels && self.vars.has_label(base) {
+            self.vars
+                .insert(default_label(&value).apply(base), value.clone());
+        }
         self.vars.insert(name, value);
+    }
+
+    /// Definition without a label that a labelled name refers to, after no
+    /// definition with that label was found.
+    #[cold]
+    #[inline(never)]
+    fn lookup_unlabelled<'v>(
+        &'v self,
+        base: &str,
+        label: NameLabel,
+        ctx: &EvalContext<'v>,
+    ) -> Option<Binding<'v>> {
+        let (value, has_label) = match ctx.frame {
+            Some(frame) => {
+                let function = frame.function;
+                if function.name.as_deref() == Some(base) {
+                    let matches = label == NameLabel::Function;
+                    return matches.then_some(Binding::Function(function));
+                }
+                let mut labels = NameLabel::ALL.iter();
+                (
+                    function.captured.get(base)?,
+                    labels.any(|label| function.captured.contains_key(&label.apply(base))),
+                )
+            }
+            None => (self.vars.get(base)?, self.vars.has_label(base)),
+        };
+        let matches = match value {
+            Value::Function(_) => label.names_definition(),
+            _ => label == NameLabel::Variable,
+        };
+        (matches && !has_label).then_some(Binding::Value(value))
+    }
+
+    /// Value of a labelled name that has no definition of its own.
+    #[cold]
+    #[inline(never)]
+    fn lookup_labelled<'v>(
+        &'v self,
+        base: &str,
+        label: NameLabel,
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
+        match self.lookup_unlabelled(base, label, ctx) {
+            Some(Binding::Value(value)) => return Ok(Operand::borrowed(value)),
+            Some(Binding::Function(function)) => {
+                return Ok(Operand::Owned(Value::Function(Arc::clone(function))));
+            }
+            None => {}
+        }
+        match (label, base) {
+            (NameLabel::Variable | NameLabel::System, "ORIGIN") => {
+                Ok(Operand::Real(self.origin as f64))
+            }
+            (NameLabel::Variable | NameLabel::System, "TOL") => Ok(Operand::Real(self.tol)),
+            (NameLabel::Variable | NameLabel::System, "CTOL") => Ok(Operand::Real(self.ctol)),
+            (NameLabel::Function, _) => match self.prime_derivative(base, ctx) {
+                Some(derivative) => {
+                    derivative.map(|function| Operand::Owned(Value::Function(function)))
+                }
+                None => Err(ValueError::UndefinedVariable(base.to_string())),
+            },
+            _ => lookup_labelled_builtin(base, label).map(Operand::Owned),
+        }
+    }
+
+    /// Definition a called name refers to.
+    fn callable<'v>(&'v self, name: &str, ctx: &EvalContext<'v>) -> Option<Binding<'v>> {
+        lookup_callable(name, ctx, &self.vars).or_else(|| {
+            let (base, label) = NameLabel::split(name);
+            self.lookup_unlabelled(base, label?, ctx)
+        })
     }
 
     #[inline(never)]
@@ -856,6 +972,9 @@ impl Environment {
     ) -> Result<Operand<'v>, ValueError> {
         match self.lookup_variable(name, ctx) {
             Some(operand) => Ok(operand),
+            None if let (base, Some(label)) = NameLabel::split(name) => {
+                self.lookup_labelled(base, label, ctx)
+            }
             None => match self.prime_derivative(name, ctx) {
                 Some(derivative) => {
                     derivative.map(|function| Operand::Owned(Value::Function(function)))
@@ -1163,9 +1282,10 @@ impl Environment {
         args: &[Expr],
         ctx: &EvalContext<'v>,
     ) -> Result<Operand<'v>, ValueError> {
-        let Some(bound) = lookup_callable(name, ctx, &self.vars) else {
-            return self.eval_unbound_call(name, args, ctx);
+        let Some(bound) = self.callable(name, ctx) else {
+            return self.eval_unbound_call(builtin_name(name)?, args, ctx);
         };
+        let name = NameLabel::base(name);
         match self.prepare_bound_call(bound, args, ctx)? {
             PreparedBoundCall::Sentinel(sentinel) => Ok(Operand::Owned(*sentinel)),
             PreparedBoundCall::Function(function, values) => self
@@ -4287,14 +4407,37 @@ fn captured_value<'v>(captured: &'v HashMap<String, Value>, name: &str) -> Optio
     }
     captured
         .iter()
-        .find_map(|(key, value)| same_name(key, name).then_some(value))
+        .find_map(|(key, value)| same_text(key, name).then_some(value))
 }
 
 /// Identifier equality tuned for short names, which a byte loop settles
 /// faster than a library comparison call.
 #[inline]
-fn same_name(a: &str, b: &str) -> bool {
+fn same_text(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| x == y)
+}
+
+/// Whether a name used in an expression refers to the local name `binder`.
+#[inline]
+fn same_name(binder: &str, used: &str) -> bool {
+    same_text(binder, used)
+        || binder.len().abs_diff(used.len()) == label::MARK_LEN && binds_labelled(binder, used)
+}
+
+/// Label of a definition that was written without one.
+fn default_label(value: &Value) -> NameLabel {
+    match value {
+        Value::Function(_) => NameLabel::Function,
+        _ => NameLabel::Variable,
+    }
+}
+
+/// Name of the builtin function a called name without a definition refers to.
+fn builtin_name(name: &str) -> Result<&str, ValueError> {
+    match NameLabel::split(name) {
+        (base, None | Some(NameLabel::Function | NameLabel::Keyword)) => Ok(base),
+        (base, Some(_)) => Err(ValueError::UndefinedVariable(base.to_string())),
+    }
 }
 
 /// Lowercase spelling used for builtin dispatch.
@@ -4359,7 +4502,22 @@ fn integer_bound(value: &Value, label: &str) -> Result<i64, ValueError> {
     Ok(raw as i64)
 }
 
+/// Value of a unit or constant whose label says which of them it is.
+fn lookup_labelled_builtin(base: &str, label: NameLabel) -> Result<Value, ValueError> {
+    match label {
+        NameLabel::Constant => lookup_constant_or_unit(base),
+        NameLabel::Unit => match lookup_unit(base) {
+            Some(value) => value,
+            None => Err(ValueError::UndefinedVariable(base.to_string())),
+        },
+        _ => Err(ValueError::UndefinedVariable(base.to_string())),
+    }
+}
+
 fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
+    if let (base, Some(label)) = NameLabel::split(name) {
+        return lookup_labelled_builtin(base, label);
+    }
     match name {
         "pi" | "π" => return Number::real(PI).map(Value::Number),
         "e" => return Number::real(E).map(Value::Number),
@@ -4373,23 +4531,25 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
         "ℂ" => return Ok(Value::String("the complex numbers".into())),
         _ => {}
     }
-    if let Some((scale, dim)) = lookup_unit_scale(name) {
-        if scale.is_affine() {
-            return Err(ValueError::InvalidArgument(
-                "affine unit requires a temperature value".into(),
-            ));
-        }
-        let factor = scale.scale_factor();
-        if dim.is_dimensionless() {
-            return Number::real(factor).map(Value::Number);
-        }
-        return Ok(Value::linear_quantity(
-            Number::real(factor)?,
-            dim,
-            Some(name.to_string()),
-        ));
+    lookup_unit(name).unwrap_or_else(|| Err(ValueError::UndefinedVariable(name.to_string())))
+}
+
+/// Value of a unit symbol, or `None` when there is no such unit.
+fn lookup_unit(name: &str) -> Option<Result<Value, ValueError>> {
+    let (scale, dim) = lookup_unit_scale(name)?;
+    if scale.is_affine() {
+        return Some(Err(ValueError::InvalidArgument(
+            "affine unit requires a temperature value".into(),
+        )));
     }
-    Err(ValueError::UndefinedVariable(name.to_string()))
+    let factor = Number::real(scale.scale_factor());
+    Some(factor.map(|factor| {
+        if dim.is_dimensionless() {
+            Value::Number(factor)
+        } else {
+            Value::linear_quantity(factor, dim, Some(name.to_string()))
+        }
+    }))
 }
 
 fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {

@@ -666,7 +666,15 @@ fn domain_page_layouts_math_lines_and_region_geometry_boundaries() {
     assert_eq!(stacked[2].height, 0.0);
 
     // Zero baseline falls back to MATH_FONT_SIZE * 0.8 and extends total_height for descenders.
-    let zero_base = math_line_layout(20.0, 4.0, 0.0, false, false, Some(ResultPlacement::Inline));
+    let zero_base = math_line_layout(
+        20.0,
+        4.0,
+        0.0,
+        MATH_FONT_SIZE,
+        false,
+        false,
+        Some(ResultPlacement::Inline),
+    );
     let expected_baseline = MATH_FONT_SIZE * 0.8;
     assert_eq!(zero_base.result_baseline, Some(expected_baseline));
     assert_eq!(
@@ -686,6 +694,7 @@ fn domain_page_layouts_math_lines_and_region_geometry_boundaries() {
         f32::NAN,
         f32::NEG_INFINITY,
         f32::INFINITY,
+        MATH_FONT_SIZE,
         true,
         true,
         Some(ResultPlacement::Below),

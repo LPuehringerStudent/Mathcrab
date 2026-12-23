@@ -520,6 +520,7 @@ impl MathcrabApp {
                         override_color: None,
                         is_unit: &|name| is_unit_symbol_in_scope(name, &names),
                         embedded_eval: None,
+                        look: None,
                     },
                 );
             } else {

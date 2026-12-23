@@ -35,7 +35,7 @@ use eframe::egui::{
     self, Color32, FontId, Pos2, Stroke, StrokeKind, Vec2,
     text::{LayoutJob, TextFormat},
 };
-use mathcrab_core::{Expr, FormatOptions, Statement, Value, is_valid_identifier};
+use mathcrab_core::{Expr, FormatOptions, NameLabel, Statement, Value, is_valid_identifier};
 use mathcrab_document::{
     ComplexDisplay, ControlKind, ControlRegion, GridSize, HeaderFooterContent, ImageContent,
     InlineNode, ListKind, NamedTextStyle, NumberStyle, PageViewMode, PlotRegion, Radix, RegionKind,
@@ -67,9 +67,9 @@ use crate::document_regions::{
     self, AREA_HEADER_HEIGHT_PT, DocumentRegionDisplay, DocumentRegionKind,
 };
 use crate::domain::{
-    Document, EvalOutcome, MATH_FONT_SIZE, REGION_PADDING, RESULT_GAP, RegionDisplay,
-    RegionDisplayKind, ResultPlacement, SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT,
-    display_result_layout, load_document, math_lines_for, symbolic_chain_layout,
+    Document, EvalOutcome, REGION_PADDING, RESULT_GAP_EM, RegionDisplay, RegionDisplayKind,
+    ResultPlacement, SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, display_result_layout,
+    load_document, math_lines_for, symbolic_chain_layout,
 };
 use crate::editor::Template;
 use crate::error_tracing::{ErrorNavigation, ErrorTrace};
@@ -90,6 +90,7 @@ use crate::functions_browser::{self, FunctionBrowser};
 use crate::header_footer_editor::HeaderFooterEditor;
 use crate::icons::Icon;
 use crate::layout_map::MathGeometry;
+use crate::math_look::MathLook;
 use crate::page_grid::PageGrid;
 use crate::page_presentation::{self, HeaderFooterBand};
 use crate::page_setup::{Margins, PageSetup};
@@ -150,6 +151,7 @@ mod header_footer;
 mod header_footer_images;
 mod header_footer_tab;
 mod keyword_list;
+mod math_format;
 mod menus;
 mod page_setup_dialog;
 mod plot_fields;
@@ -1189,7 +1191,6 @@ pub struct MathcrabApp {
     plot_active_trace: usize,
     plot_crosshair: bool,
     plot_hover: Option<(u64, PlotHover)>,
-    active_label: IdentifierLabel,
     functions_browser: FunctionBrowser,
     /// Focus the function search field on the next frame (`F2`).
     functions_browser_focus_pending: bool,
@@ -1342,7 +1343,6 @@ impl MathcrabApp {
             plot_active_trace: 0,
             plot_crosshair: true,
             plot_hover: None,
-            active_label: IdentifierLabel::Auto,
             functions_browser: FunctionBrowser::new(),
             functions_browser_focus_pending: false,
             control_edit_before: None,
@@ -3123,7 +3123,14 @@ impl MathcrabApp {
                 break;
             }
         }
+        // Labels are settled before anyone asks what an unlabelled name is.
         defined
+            .into_iter()
+            .map(|name| match NameLabel::split(&name) {
+                (base, Some(_)) => base.to_string(),
+                _ => name,
+            })
+            .collect()
     }
 
     fn rebuild_sheet(&mut self, evaluate: bool) {
@@ -3200,11 +3207,17 @@ impl MathcrabApp {
                 outcome,
                 parse_error,
                 editing,
+                look,
                 ..
             } => {
-                let style = LayoutStyle::new(MATH_FONT_SIZE);
-                let lines =
-                    math_lines_for(layout, *editing, parse_error.is_some(), outcome.as_ref());
+                let style = look.layout_style();
+                let lines = math_lines_for(
+                    layout,
+                    style.font_size,
+                    *editing,
+                    parse_error.is_some(),
+                    outcome.as_ref(),
+                );
                 let parsed_valid = parse_error.is_none() && !source.trim().is_empty();
                 let layout_geometry =
                     parsed_valid.then(|| MathGeometry::from_math_layout(source, layout, &style));
@@ -6688,6 +6701,7 @@ impl MathcrabApp {
             }
         });
         let text_target = self.text_target();
+        let math_target = self.math_target();
         RibbonView {
             tab: self.ribbon_tab(),
             editing: self.editor.is_editing(),
@@ -6699,7 +6713,10 @@ impl MathcrabApp {
                 .and_then(|id| document_regions::find_region(worksheet, id))
                 .is_some_and(|region| region.show_border),
             area,
-            label: self.active_label,
+            label: self
+                .struct_editor
+                .as_ref()
+                .and_then(|(_, editor)| editor.token_label()),
             unit_system: UnitSystemSetting::from_worksheet(worksheet),
             format_region: format_target.is_some(),
             format_override,
@@ -6716,6 +6733,8 @@ impl MathcrabApp {
             functions_open: self.functions_browser.is_open(),
             text: self.text_format(text_target),
             text_target,
+            math: self.math_format(math_target),
+            math_target,
             header_footer: self.header_footer_view(),
         }
     }
@@ -6914,6 +6933,9 @@ impl MathcrabApp {
         }
         for action in ribbon_output.text_actions {
             self.apply_text_format_action(action);
+        }
+        for action in ribbon_output.math_formats {
+            self.apply_math_format_action(&action);
         }
         if ribbon_output.open_hyperlink {
             self.open_hyperlink_dialog();
@@ -7324,7 +7346,6 @@ impl MathcrabApp {
                 }
             }
             RibbonAction::SetLabel(label) => {
-                self.active_label = label;
                 if self.ensure_math_editing() {
                     self.apply_math_action(MathEditAction::SetLabel(label));
                 }
@@ -7718,7 +7739,11 @@ impl MathcrabApp {
             if (page || plain_text)
                 && let Some(Run::Format(action)) = shortcuts::find(Scope::Text, press)
             {
-                self.apply_text_format_action(action.clone());
+                if self.text_target() == text_format::TextTarget::Nothing {
+                    self.apply_math_format_action(action);
+                } else {
+                    self.apply_text_format_action(action.clone());
+                }
             }
         }
     }
@@ -9101,10 +9126,15 @@ impl MathcrabApp {
                         .collect()
                 }
                 (
-                    RegionDisplayKind::Math { source, layout, .. },
+                    RegionDisplayKind::Math {
+                        source,
+                        layout,
+                        look,
+                        ..
+                    },
                     MatchLocation::Math { start, end, .. },
                 ) => {
-                    let style = LayoutStyle::new(MATH_FONT_SIZE);
+                    let style = look.layout_style();
                     let geometry = MathGeometry::from_math_layout(source, layout, &style);
                     geometry.selection_rects(&(start..end))
                 }
@@ -10880,7 +10910,9 @@ impl MathcrabApp {
         shaper: &EguiShaper<'_>,
         defined_names: &HashSet<String>,
     ) -> Option<(mathcrab_render::LayoutBox, Option<SlotMap>, bool)> {
-        let style = LayoutStyle::new(MATH_FONT_SIZE);
+        let look = region.math_look();
+        let style = look.layout_style();
+        let shaper = &look.shaper(shaper);
         if let Some((active_id, se)) = &self.struct_editor
             && *active_id == region.id
             && self.editor.active_region() == Some(region.id)
@@ -11173,6 +11205,9 @@ impl MathcrabApp {
         live: &LiveMath,
         shaper: &EguiShaper<'_>,
     ) -> DocRect {
+        let look = region.math_look();
+        let font_size = look.font_size();
+        let shaper = &look.shaper(shaper);
         let page_origin = self.sheet.page_origin(region.page);
         let RegionDisplayKind::Math {
             outcome,
@@ -11187,27 +11222,28 @@ impl MathcrabApp {
             return self.sheet.region_rect(region);
         };
         let mut content_w = layout_box.width().0.max(0.0);
-        let mut content_h = layout_box.height().0.max(MATH_FONT_SIZE);
-        let baseline = layout_box.baseline().0.max(MATH_FONT_SIZE * 0.8);
+        let mut content_h = layout_box.height().0.max(font_size);
+        let baseline = layout_box.baseline().0.max(font_size * 0.8);
         if let Some(outcome) = outcome
             && outcome.placement() == ResultPlacement::Inline
         {
             if !*eval_embedded && !*result_embedded {
                 if let Some(grid) = result_matrix {
-                    let grid_style = LayoutStyle::new(MATH_FONT_SIZE);
+                    let grid_style = look.layout_style();
                     let grid_layout = grid.to_layout(&grid_style, shaper);
                     let combined = layout_equals_result(grid_layout, &grid_style, shaper);
-                    content_w =
-                        content_w.max(layout_box.width().0 + RESULT_GAP + combined.width().0);
-                    content_h =
-                        content_h.max(combined.height().0.max(baseline + MATH_FONT_SIZE * 0.25));
+                    content_w = content_w
+                        .max(layout_box.width().0 + font_size * RESULT_GAP_EM + combined.width().0);
+                    content_h = content_h.max(combined.height().0.max(baseline + font_size * 0.25));
                 } else {
                     let result_text = self.inline_result_text(region.id, outcome);
-                    let result_w = shaper.measure_width(&result_text, MATH_FONT_SIZE);
-                    content_w = content_w.max(layout_box.width().0 + RESULT_GAP + result_w);
+                    let result_w =
+                        crate::system_fonts::measure_default_text_width(&result_text, font_size);
+                    content_w =
+                        content_w.max(layout_box.width().0 + font_size * RESULT_GAP_EM + result_w);
                 }
             }
-            content_h = content_h.max(baseline + MATH_FONT_SIZE * 0.25);
+            content_h = content_h.max(baseline + font_size * 0.25);
         }
         let explicit = self.document.worksheet.region_size(region.id);
         let explicit_w = explicit.map_or(0.0, |s| s.width.max(0.0));
@@ -11244,6 +11280,7 @@ impl MathcrabApp {
                 editing,
                 result_matrix,
                 result_embedded,
+                look,
                 ..
             } => {
                 let page_origin = self.sheet.page_origin(region.page);
@@ -11251,7 +11288,33 @@ impl MathcrabApp {
                     x: page_origin.x + region.pos.x + REGION_PADDING,
                     y: page_origin.y + region.pos.y + REGION_PADDING,
                 };
-                let style = LayoutStyle::new(MATH_FONT_SIZE);
+                let style = look.layout_style();
+                let font_size = look.font_size();
+                let text_shaper = shaper;
+                let shaper = &look.shaper(shaper);
+                let mut palette = palette;
+                let block = live_math.map_or_else(
+                    || self.sheet.region_rect(region),
+                    |live| self.live_math_doc_rect(region, live, text_shaper),
+                );
+                if let Some(fill) = look.highlight().and_then(color32_from_html)
+                    && fill.a() > 0
+                {
+                    let screen = doc_rect_to_screen(&self.model.view, block, canvas_min);
+                    painter.rect_filled(screen, 0.0, fill);
+                    let ink = ink_on_color(look.highlight(), palette.ink);
+                    // Units and constants keep their colors where they are readable.
+                    if ink != Color32::BLACK {
+                        palette.unit_ink = ink;
+                        palette.constant_ink = ink;
+                    }
+                    palette.ink = ink;
+                }
+                let ink = look.color().and_then(color32_from_html);
+                if let Some(line) = look.underline(block) {
+                    let screen = doc_rect_to_screen(&self.model.view, line, canvas_min);
+                    painter.rect_filled(screen, 0.0, ink.unwrap_or(palette.ink));
+                }
                 let active_struct = self
                     .struct_editor
                     .as_ref()
@@ -11286,7 +11349,7 @@ impl MathcrabApp {
                         } else if !suppress_parse_error && parse_error.is_some() {
                             Some(palette.stale_ink)
                         } else {
-                            None
+                            ink
                         };
                         paint_draw_ops(
                             painter,
@@ -11298,11 +11361,12 @@ impl MathcrabApp {
                                 override_color,
                                 is_unit: &unit_pred,
                                 embedded_eval: None,
+                                look: Some(look),
                             },
                         );
                         (
                             layout_box.width().0.max(0.0),
-                            layout_box.baseline().0.max(MATH_FONT_SIZE * 0.8),
+                            layout_box.baseline().0.max(font_size * 0.8),
                             slot_map.as_ref(),
                             *eval_embedded,
                         )
@@ -11313,7 +11377,7 @@ impl MathcrabApp {
                         } else if parse_error.is_some() {
                             Some(palette.stale_ink)
                         } else {
-                            None
+                            ink
                         };
                         paint_draw_ops(
                             painter,
@@ -11325,11 +11389,12 @@ impl MathcrabApp {
                                 override_color,
                                 is_unit: &unit_pred,
                                 embedded_eval: None,
+                                look: Some(look),
                             },
                         );
                         (
                             layout.content_width(&style),
-                            layout.baseline().max(MATH_FONT_SIZE * 0.8),
+                            layout.baseline().max(font_size * 0.8),
                             None,
                             false,
                         )
@@ -11379,7 +11444,7 @@ impl MathcrabApp {
 
                     let preedit = self.editor.ime_preedit();
                     if !preedit.is_empty() {
-                        let preedit_size = (MATH_FONT_SIZE * zoom).max(1.0);
+                        let preedit_size = (font_size * zoom).max(1.0);
                         painter.text(
                             caret_top,
                             egui::Align2::LEFT_TOP,
@@ -11387,7 +11452,7 @@ impl MathcrabApp {
                             FontId::proportional(preedit_size),
                             palette.result,
                         );
-                        let preedit_w = shaper.measure_width(preedit, MATH_FONT_SIZE) * zoom;
+                        let preedit_w = text_shaper.measure_width(preedit, font_size) * zoom;
                         let underline_y = caret_top.y + preedit_size * 1.15;
                         painter.line_segment(
                             [
@@ -11414,7 +11479,7 @@ impl MathcrabApp {
                             {
                                 let combined = layout_equals_result(result_layout, &style, shaper);
                                 let origin = Point {
-                                    x: content_origin.x + expr_width + RESULT_GAP,
+                                    x: content_origin.x + expr_width + font_size * RESULT_GAP_EM,
                                     y: content_origin.y + expr_baseline - combined.baseline().0,
                                 };
                                 let ops = layout_to_draw_ops(&combined, origin);
@@ -11428,10 +11493,11 @@ impl MathcrabApp {
                                         override_color: if disabled {
                                             Some(palette.disabled_ink)
                                         } else {
-                                            None
+                                            ink
                                         },
                                         is_unit: &unit_pred,
                                         embedded_eval: None,
+                                        look: Some(look),
                                     },
                                 );
                             }
@@ -11764,6 +11830,7 @@ impl MathcrabApp {
                                             embedded_eval: eval_text
                                                 .as_deref()
                                                 .map(|text| (text, result_color)),
+                                            look: None,
                                         },
                                     );
                                     if let Some(caret) =
@@ -11814,6 +11881,7 @@ impl MathcrabApp {
                                             override_color: None,
                                             is_unit: &unit_pred,
                                             embedded_eval: None,
+                                            look: None,
                                         },
                                     );
                                     if let Some(result) = result_text {
@@ -11846,6 +11914,7 @@ impl MathcrabApp {
                                                 override_color: result_color,
                                                 is_unit: &unit_pred,
                                                 embedded_eval: None,
+                                                look: None,
                                             },
                                         );
                                     }
@@ -13503,6 +13572,8 @@ struct Palette {
     grid_major: Color32,
     /// Upright Mathcad blue for physical units (`TextRole::Unit`).
     unit_ink: Color32,
+    /// Built-in constants such as `π`.
+    constant_ink: Color32,
     /// Crisp brand-orange border for an actively edited math region.
     active_math_border: Color32,
     /// Soft brand-orange fill for structural selection (`Space` expansion).
@@ -13582,6 +13653,7 @@ impl Palette {
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 30),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 58),
                 unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
+                constant_ink: Color32::from_rgb(0x55, 0x6b, 0x2f),
                 active_math_border: Color32::from_rgb(217, 86, 15),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 56),
                 placeholder_border: Color32::from_rgb(217, 86, 15),
@@ -13645,6 +13717,7 @@ impl Palette {
                 grid_minor: Color32::from_rgba_unmultiplied(120, 105, 90, 26),
                 grid_major: Color32::from_rgba_unmultiplied(120, 105, 90, 50),
                 unit_ink: Color32::from_rgb(0x00, 0x00, 0x8b),
+                constant_ink: Color32::from_rgb(0x55, 0x6b, 0x2f),
                 active_math_border: Color32::from_rgb(217, 86, 15),
                 struct_selection_fill: Color32::from_rgba_unmultiplied(242, 107, 29, 56),
                 placeholder_border: Color32::from_rgb(217, 86, 15),
@@ -14173,6 +14246,8 @@ struct DrawOpPaintStyle<'a> {
     override_color: Option<Color32>,
     is_unit: &'a dyn Fn(&str) -> bool,
     embedded_eval: Option<(&'a str, Color32)>,
+    /// Font and emphasis of the block the math belongs to.
+    look: Option<&'a MathLook>,
 }
 
 fn paint_draw_ops(
@@ -14187,6 +14262,7 @@ fn paint_draw_ops(
         override_color,
         is_unit,
         mut embedded_eval,
+        look,
     } = style;
     let zoom = view.zoom();
     let stroke_ink = override_color.unwrap_or(palette.ink);
@@ -14200,6 +14276,7 @@ fn paint_draw_ops(
                 font_size,
                 italic,
                 bold,
+                label,
                 muted,
                 rotation_deg,
                 ..
@@ -14256,14 +14333,39 @@ fn paint_draw_ops(
                     embedded_eval.take().map_or(palette.result, |(_, c)| c)
                 } else if let Some(color) = override_color {
                     color
+                } else if *label == Some(NameLabel::Constant) {
+                    palette.constant_ink
                 } else if role == TextRole::Unit || bold_italic_unit {
                     palette.unit_ink
                 } else if matches!(text.as_str(), "π" | "∞" | "τ") {
-                    Color32::from_rgb(0x55, 0x6b, 0x2f)
+                    palette.constant_ink
                 } else {
                     palette.ink
                 };
-                let font = FontId::new(size, math_font_family(*bold, *italic));
+                let own = TextStyle {
+                    italic: *italic,
+                    bold: *bold,
+                };
+                let style = look.map_or(own, |look| look.text_style(own));
+                if let Some(family) = look.and_then(|look| look.run_family(text, style))
+                    && rotation_deg.abs() <= 1.0e-6
+                {
+                    let color = if *muted {
+                        run_color.gamma_multiply(0.6)
+                    } else {
+                        run_color
+                    };
+                    let font = RunFont {
+                        family: Some(family),
+                        size_pt: *font_size,
+                        bold: style.bold,
+                        italic: style.italic,
+                    };
+                    let origin = Pos2::new(screen_origin.x, baseline_y);
+                    paint_rich_text(painter, origin, text, size, &font, color);
+                    continue;
+                }
+                let font = FontId::new(size, math_font_family(style.bold, style.italic));
                 let mut format = TextFormat::simple(font, run_color);
                 format.italics = false;
                 let mut job = LayoutJob::default();
@@ -14709,7 +14811,7 @@ mod tests {
 
         let layout_box = layout_statement_with_options(
             &statement,
-            &LayoutStyle::new(MATH_FONT_SIZE),
+            &MathLook::default().layout_style(),
             &mathcrab_render::DeterministicShaper::default(),
             LayoutOptions::default(),
         );

@@ -84,6 +84,7 @@ fn text_region(id: u64, y: f32, text: &str) -> Region {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
     }
 }
 
@@ -97,6 +98,7 @@ fn math_region(id: u64, y: f32, statement: Statement) -> Region {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
     }
 }
 

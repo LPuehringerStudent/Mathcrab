@@ -16,7 +16,8 @@
 //!   `pages`, `regions`, `settings`, optional `header_footer`, and optional
 //!   `metadata` (omitted when empty). Region fields: `id`, `page`, `position`,
 //!   optional `size`, optional per-region flags/formatting (`disable_calc`,
-//!   `show_border`, `optimize`, `display_unit`, `result_format`; each omitted
+//!   `show_border`, `optimize`, `display_unit`, `result_format`,
+//!   `math_format`; each omitted
 //!   when at its default/absent), `kind`, then the kind payload (`statement`
 //!   for math, `text` for plain text, `rich_text` for styled rich text
 //!   (`{"background":...?,"paragraphs":[...]}` with paragraph styles, runs, hyperlinks, and
@@ -32,7 +33,8 @@
 //!   [`crate::ResultFormat`], and [`crate::PagePresentation`]; they are
 //!   omitted when equal to their defaults so existing v0 files keep
 //!   byte-identical canonical output, and so is `text_defaults`
-//!   ([`crate::TextDefaults`], with `style` and `background`). When present, missing subfields default
+//!   ([`crate::TextDefaults`], with `style` and `background`) and
+//!   `math_format` ([`crate::MathFormat`]). When present, missing subfields default
 //!   to those same values.
 //! - `header_footer` is omitted when equal to [`crate::HeaderFooterSet`]'s
 //!   default; when present it stores the four item collections, pagination
@@ -145,6 +147,7 @@ use mathcrab_plot::{
 };
 use serde_json::{Number, Value};
 
+use crate::MathFormat;
 use crate::json_value::{self, JsonObject, JsonValue};
 use crate::richtext::{
     InlineNode, ListKind, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE_PT, MAX_HYPERLINK_URL_BYTES,
@@ -1677,6 +1680,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         page_presentation,
         page_margins,
         text_defaults,
+        math_format,
     } = parse_worksheet_settings(require_field(object, "settings", &JsonPath::DOCUMENT)?)?;
     let header_footer = match object.get("header_footer") {
         Some(value) => parse_header_footer(value)?,
@@ -1730,6 +1734,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         page_presentation,
         page_margins,
         text_defaults,
+        math_format,
         metadata,
         region_sizes,
         region_pages,
@@ -1838,6 +1843,7 @@ struct WorksheetSettings {
     page_presentation: PagePresentation,
     page_margins: Option<PageMargins>,
     text_defaults: TextDefaults,
+    math_format: MathFormat,
 }
 
 fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, McrabError> {
@@ -1853,6 +1859,7 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
             "page_presentation",
             "page_margins",
             "text_defaults",
+            "math_format",
         ],
         &JsonPath::Root("settings"),
     )?;
@@ -1897,6 +1904,7 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
         Some(value) => parse_text_defaults(value, &JsonPath::Root("settings.text_defaults"))?,
         None => TextDefaults::default(),
     };
+    let math_format = optional_math_format(object, &JsonPath::Root("settings"))?;
     Ok(WorksheetSettings {
         settings: Settings {
             unit_system,
@@ -1908,6 +1916,42 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
         page_presentation,
         page_margins,
         text_defaults,
+        math_format,
+    })
+}
+
+/// Read the `math_format` of a worksheet or region, if there is one.
+fn optional_math_format(
+    object: &JsonObject,
+    path: &JsonPath<'_>,
+) -> Result<MathFormat, McrabError> {
+    let Some(value) = object.get("math_format") else {
+        return Ok(MathFormat::default());
+    };
+    let path = &child_path(path, "math_format");
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "font_family",
+            "font_size",
+            "bold",
+            "italic",
+            "underline",
+            "color",
+            "highlight",
+        ],
+        path,
+    )?;
+    let (font_family, font_size) = parse_font(object, path)?;
+    Ok(MathFormat {
+        font_family,
+        font_size,
+        bold: optional_bool(object, "bold", path)?,
+        italic: optional_bool(object, "italic", path)?,
+        underline: optional_bool(object, "underline", path)?,
+        color: optional_hex_color(object, "color", path)?,
+        highlight: optional_hex_color(object, "highlight", path)?,
     })
 }
 
@@ -2822,6 +2866,7 @@ fn check_region_fields(
         "optimize",
         "display_unit",
         "result_format",
+        "math_format",
     ];
     const COMMON_NESTED: &[&str] = &[
         "id",
@@ -2832,6 +2877,7 @@ fn check_region_fields(
         "optimize",
         "display_unit",
         "result_format",
+        "math_format",
     ];
     let common = if nested { COMMON_NESTED } else { COMMON_TOP };
     let unknown = object
@@ -2972,6 +3018,7 @@ fn parse_region_body(
         )?),
         None => None,
     };
+    let math_format = optional_math_format(object, path)?;
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
@@ -3285,6 +3332,7 @@ fn parse_region_body(
         optimize,
         display_unit,
         result_format,
+        math_format,
     })
 }
 
@@ -5006,26 +5054,11 @@ fn parse_text_run(value: &JsonValue, path: &JsonPath<'_>) -> Result<TextRun, Mcr
     Ok(TextRun { text, style })
 }
 
-fn parse_text_run_style(
-    value: &JsonValue,
+/// Read the optional `font_family` and `font_size` fields.
+fn parse_font(
+    object: &JsonObject,
     path: &JsonPath<'_>,
-) -> Result<TextRunStyle, McrabError> {
-    let object = expect_object(value, path)?;
-    check_unknown_fields(
-        object,
-        &[
-            "font_family",
-            "font_size",
-            "bold",
-            "italic",
-            "underline",
-            "strikethrough",
-            "script",
-            "color",
-            "highlight",
-        ],
-        path,
-    )?;
+) -> Result<(Option<String>, Option<f32>), McrabError> {
     let font_family = match object.get("font_family") {
         None => None,
         Some(JsonValue::String(family)) => {
@@ -5052,6 +5085,30 @@ fn parse_text_run_style(
             )?)
         }
     };
+    Ok((font_family, font_size))
+}
+
+fn parse_text_run_style(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<TextRunStyle, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "font_family",
+            "font_size",
+            "bold",
+            "italic",
+            "underline",
+            "strikethrough",
+            "script",
+            "color",
+            "highlight",
+        ],
+        path,
+    )?;
+    let (font_family, font_size) = parse_font(object, path)?;
     let bold = optional_bool(object, "bold", path)?.unwrap_or(false);
     let italic = optional_bool(object, "italic", path)?.unwrap_or(false);
     let underline = optional_bool(object, "underline", path)?.unwrap_or(false);
@@ -6743,6 +6800,7 @@ impl CanonicalWriter {
                 &JsonPath::Root("settings.text_defaults"),
             )?;
         }
+        self.write_math_format(&worksheet.math_format, 2, &JsonPath::Root("settings"))?;
         self.out.push('\n');
         self.push_indent(1);
         self.out.push('}');
@@ -6767,6 +6825,64 @@ impl CanonicalWriter {
             self.write_metadata_value(&metadata, 1, 2, &JsonPath::Root("metadata"))?;
         }
         self.out.push_str("\n}");
+        Ok(())
+    }
+
+    /// Add a `math_format` field to the object at `path` unless it is empty.
+    fn write_math_format(
+        &mut self,
+        format: &MathFormat,
+        indent: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        if format.is_default() {
+            return Ok(());
+        }
+        let path = &child_path(path, "math_format");
+        let field_indent = indent + 1;
+        self.out.push_str(",\n");
+        self.push_indent(indent);
+        self.out.push_str("\"math_format\": {\n");
+        let mut first = true;
+        if let Some(family) = &format.font_family {
+            let path = child_path(path, "font_family");
+            validate_font_family(family, &path)?;
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"font_family\": ");
+            self.push_json_string(family, &path)?;
+        }
+        if let Some(size) = format.font_size {
+            let path = child_path(path, "font_size");
+            validate_positive_f32(size, &path, Some(MAX_FONT_SIZE_PT))?;
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"font_size\": ");
+            self.push_f32(size, &path)?;
+        }
+        for (key, value) in [
+            ("bold", format.bold),
+            ("italic", format.italic),
+            ("underline", format.underline),
+        ] {
+            if let Some(value) = value {
+                self.separate_field(&mut first, field_indent);
+                self.push_json_string(key, path)?;
+                self.out.push_str(": ");
+                self.push_bool(value);
+            }
+        }
+        for (key, value) in [("color", &format.color), ("highlight", &format.highlight)] {
+            if let Some(color) = value {
+                let path = child_path(path, key);
+                validate_hex_color(color, &path)?;
+                self.separate_field(&mut first, field_indent);
+                self.push_json_string(key, &path)?;
+                self.out.push_str(": ");
+                self.push_json_string(color, &path)?;
+            }
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
         Ok(())
     }
 
@@ -7169,6 +7285,7 @@ impl CanonicalWriter {
                 &child_path(path, "result_format"),
             )?;
         }
+        self.write_math_format(&region.math_format, field_indent, path)?;
         self.out.push_str(",\n");
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": ");
@@ -11478,6 +11595,7 @@ mod tests {
                 optimize: false,
                 display_unit: None,
                 result_format: None,
+                math_format: MathFormat::default(),
             });
         }
         let error = to_mcrab_string(&worksheet).unwrap_err();

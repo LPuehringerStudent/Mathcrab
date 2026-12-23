@@ -66,7 +66,7 @@
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek};
@@ -74,8 +74,8 @@ use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, NumericEval, PRIME_OPERATOR, ProgramStep,
-    Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info,
+    IterationBounds, LimitDirection, LogicalOp, NameLabel, NumericEval, PRIME_OPERATOR,
+    ProgramStep, Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info,
 };
 use mathcrab_plot::{
     AxisScale, AxisSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
@@ -85,6 +85,7 @@ use mathcrab_plot::{
 use roxmltree::{Document, Node};
 use zip::ZipArchive;
 
+use crate::MathFormat;
 use crate::richtext::{
     InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, MAX_RICH_TEXT_INLINES_PER_PARAGRAPH,
     MAX_RICH_TEXT_PARAGRAPHS, NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument,
@@ -357,6 +358,7 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
     let mut archive = ZipArchive::new(reader).map_err(McdxError::Zip)?;
     let part_name = find_worksheet_part(&archive)?;
     let xml = read_worksheet_xml(&mut archive, &part_name)?;
+    let xml = mark_labels(xml)?;
     let mut parts = McdxParts::new(&mut archive)?;
     let document = Document::parse(&xml).map_err(McdxError::Xml)?;
     let root = document.root_element();
@@ -394,6 +396,104 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
         worksheet,
         warnings,
     })
+}
+
+/// Write the labels that matter into the names of a worksheet part.
+///
+/// Prime tells names apart by their label, and stores one with every name. The
+/// names where that makes a difference get a [`NameLabel`]: units and constants
+/// spelled like something else in the worksheet, and everything defined as
+/// neither variable nor function. Labels Prime worked out itself
+/// (`label-is-contextual`) follow from the worksheet again.
+fn mark_labels(xml: String) -> Result<String, McdxError> {
+    let document = Document::parse(&xml).map_err(McdxError::Xml)?;
+    let mut names = Vec::new();
+    // Names used as a variable or function, and those defined as something else.
+    let mut ordinary = HashSet::new();
+    let mut special = HashSet::new();
+    for node in document.descendants() {
+        if !node.is_element() || local_name(node) != "id" {
+            continue;
+        }
+        let Some(text) = node.first_child().filter(Node::is_text) else {
+            continue;
+        };
+        let name = text.text().unwrap_or_default().trim();
+        if name.is_empty() {
+            continue;
+        }
+        let label = explicit_label(node);
+        if label.is_none_or(NameLabel::names_definition) {
+            ordinary.insert(name);
+        } else if is_definition_target(node) {
+            special.insert(name);
+        }
+        if let Some(label) = label {
+            names.push((name, label, text.range()));
+        }
+    }
+    let mut marks = Vec::new();
+    for (name, label, range) in names {
+        let matters = if label.names_definition() {
+            special.contains(name)
+        } else {
+            special.contains(name)
+                || ordinary.contains(name) && matches!(label, NameLabel::Unit | NameLabel::Constant)
+        };
+        if matters && mathcrab_core::is_valid_identifier(name) {
+            // In front of white space around the name, if there is any.
+            let end = range.start + xml[range.clone()].trim_end().len();
+            marks.push((end, label.mark()));
+        }
+    }
+    drop(document);
+    if marks.is_empty() {
+        return Ok(xml);
+    }
+    let mut marked = String::with_capacity(xml.len() + marks.len() * 3);
+    let mut copied = 0;
+    for (end, mark) in marks {
+        marked.push_str(&xml[copied..end]);
+        marked.push(mark);
+        copied = end;
+    }
+    marked.push_str(&xml[copied..]);
+    Ok(marked)
+}
+
+/// Label stored with a name, unless Prime found it from the context.
+fn explicit_label(node: Node<'_, '_>) -> Option<NameLabel> {
+    if attr_local(node, "label-is-contextual") == Some("true") {
+        return None;
+    }
+    let label = attr_local(node, "labels").or_else(|| attr_local(node, "label"))?;
+    // Several labels mean that any of them will do.
+    Some(match label.trim().to_ascii_uppercase().as_str() {
+        "VARIABLE" => NameLabel::Variable,
+        "UNIT" => NameLabel::Unit,
+        "CONSTANT" => NameLabel::Constant,
+        "FUNCTION" => NameLabel::Function,
+        "SYSTEM" => NameLabel::System,
+        _ => return None,
+    })
+}
+
+/// Whether a name is what a definition defines.
+fn is_definition_target(id: Node<'_, '_>) -> bool {
+    let is_first = |node: Node<'_, '_>| {
+        node.prev_siblings()
+            .skip(1)
+            .all(|sibling| !sibling.is_element())
+    };
+    let mut node = id;
+    while let Some(parent) = node.parent().filter(|_| is_first(node)) {
+        match local_name(parent) {
+            "define" | "globalDefine" => return true,
+            "function" | "apply" => node = parent,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Upper bound on pages created while splitting continuous coordinates.
@@ -1929,11 +2029,13 @@ struct MathRegionMeta {
     optimize: bool,
     disable_calc: Option<bool>,
     result_format: Option<ResultFormatOverride>,
+    math_format: MathFormat,
 }
 
 fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), McdxError> {
     let mut expression_node = None;
     let mut result_format = None;
+    let mut math_format = MathFormat::default();
     for child in node.children() {
         if !child.is_element() {
             continue;
@@ -1942,7 +2044,7 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
             "resultFormat" => {
                 result_format = Some(parse_result_format_override_node(child));
             }
-            "formattingOverride" => {}
+            "formattingOverride" => math_format = parse_math_format(child),
             name => {
                 if expression_node.replace(child).is_some() {
                     return Err(McdxError::Invalid(format!(
@@ -1968,6 +2070,7 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
         optimize: parse_bool_attr(node, "optimize").unwrap_or(false),
         disable_calc: parse_bool_attr(node, "disable-calc"),
         result_format,
+        math_format,
     };
     Ok((statement, meta))
 }
@@ -4344,6 +4447,55 @@ fn import_calculation_settings<R: Read + Seek>(
 /// Name of the style Prime keeps the look of new text blocks in.
 const CONTENT_TEXT_STYLE: &str = "areaLayoutStyle";
 
+/// Math font Prime ships and uses unless another one is chosen.
+const PRIME_MATH_FAMILY: &str = "Mathcad UniMath Prime";
+
+/// Family name without the path Prime puts before the fonts it ships.
+fn font_family_name(raw: &str) -> Option<String> {
+    let family = raw.rsplit('#').next().unwrap_or(raw).trim();
+    (!family.is_empty()
+        && !family.eq_ignore_ascii_case("inherit")
+        && family.len() <= MAX_FONT_FAMILY_BYTES_CAP
+        && !family.chars().any(char::is_control))
+    .then(|| family.to_string())
+}
+
+fn font_size_in_points(raw: &str) -> Option<f32> {
+    let size = raw.trim().parse::<f32>().ok()?;
+    (size.is_finite() && size > 0.0 && size <= MAX_FONT_SIZE_PT).then_some(size)
+}
+
+/// Prime stores its automatic color as opaque black.
+fn chosen_ink(raw: &str) -> Option<String> {
+    normalize_color(raw)
+        .filter(|color| !matches!(color.to_ascii_lowercase().as_str(), "#ff000000" | "#000000"))
+}
+
+/// Read the attributes of a `formatting` or `formattingOverride` element.
+fn parse_math_format(node: Node<'_, '_>) -> MathFormat {
+    MathFormat {
+        font_family: attr_local(node, "FontFamily").and_then(font_family_name),
+        font_size: attr_local(node, "FontSize").and_then(font_size_in_points),
+        bold: parse_bool_attr(node, "Bold"),
+        italic: parse_bool_attr(node, "Italic"),
+        underline: parse_bool_attr(node, "Underline"),
+        color: attr_local(node, "ForegroundColor").and_then(normalize_color),
+        highlight: attr_local(node, "BackgroundColor").and_then(normalize_color),
+    }
+}
+
+/// The worksheet's format without what Prime writes for its own defaults.
+fn worksheet_math_format(mut format: MathFormat) -> MathFormat {
+    format.font_family = format
+        .font_family
+        .filter(|family| family != PRIME_MATH_FAMILY);
+    for flag in [&mut format.bold, &mut format.italic, &mut format.underline] {
+        *flag = flag.filter(|on| *on);
+    }
+    format.color = format.color.as_deref().and_then(chosen_ink);
+    format
+}
+
 /// Read the look of new text blocks from its `textStyle` element, whose font
 /// size is in points.
 fn parse_text_defaults(node: Node<'_, '_>) -> TextDefaults {
@@ -4354,28 +4506,15 @@ fn parse_text_defaults(node: Node<'_, '_>) -> TextDefaults {
         node.descendants()
             .any(|part| parse_bool_attr(part, name) == Some(true))
     };
-    // Prime stores its automatic text color as opaque black.
-    let color = attr_local(node, "foreground")
-        .and_then(normalize_color)
-        .filter(|color| !matches!(color.to_ascii_lowercase().as_str(), "#ff000000" | "#000000"));
-    let font_family = attr_local(node, "font-family")
-        .map(|raw| raw.rsplit('#').next().unwrap_or(raw).trim())
-        .filter(|family| {
-            !family.is_empty()
-                && !family.eq_ignore_ascii_case("inherit")
-                && family.len() <= MAX_FONT_FAMILY_BYTES_CAP
-                && !family.chars().any(char::is_control)
-        })
-        .map(str::to_string);
+    let color = attr_local(node, "foreground").and_then(chosen_ink);
+    let font_family = attr_local(node, "font-family").and_then(font_family_name);
     let weight = attr_local(node, "font-weight")
         .unwrap_or_default()
         .to_ascii_lowercase();
     TextDefaults {
         style: TextRunStyle {
             font_family,
-            font_size: attr_local(node, "font-size")
-                .and_then(|raw| raw.trim().parse::<f32>().ok())
-                .filter(|size| size.is_finite() && *size > 0.0 && *size <= MAX_FONT_SIZE_PT),
+            font_size: attr_local(node, "font-size").and_then(font_size_in_points),
             bold: ["bold", "heavy", "black"]
                 .iter()
                 .any(|name| weight.contains(name)),
@@ -4533,6 +4672,12 @@ fn import_presentation_settings<R: Read + Seek>(
                 }
             }
             "mathRendering" => {
+                if let Some(formatting) = child
+                    .children()
+                    .find(|grandchild| local_name(*grandchild) == "formatting")
+                {
+                    worksheet.math_format = worksheet_math_format(parse_math_format(formatting));
+                }
                 if let Some(results) = child
                     .children()
                     .filter(Node::is_element)
@@ -5222,6 +5367,7 @@ struct RegionFlags {
     show_border: bool,
     optimize: bool,
     result_format: Option<ResultFormatOverride>,
+    math_format: MathFormat,
 }
 
 struct ParsedRegion {
@@ -5295,6 +5441,7 @@ fn build_parsed_region(
         optimize: flags.optimize,
         display_unit: None,
         result_format: flags.result_format.clone(),
+        math_format: flags.math_format.clone(),
     };
     Ok(ParsedRegion { region, size })
 }
@@ -5354,6 +5501,7 @@ fn base_region_flags(region: Node<'_, '_>) -> RegionFlags {
         show_border: parse_bool_attr(region, "show-border").unwrap_or(false),
         optimize: false,
         result_format: None,
+        math_format: MathFormat::default(),
     }
 }
 
@@ -5448,6 +5596,7 @@ fn handle_region_math(
             let mut flags = base_region_flags(region);
             flags.optimize = meta.optimize;
             flags.result_format = meta.result_format;
+            flags.math_format = meta.math_format;
             if let Some(disable) = meta.disable_calc {
                 flags.disable_calc = disable;
             }

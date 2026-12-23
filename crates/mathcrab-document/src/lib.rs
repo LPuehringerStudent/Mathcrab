@@ -13,6 +13,7 @@ use mathcrab_plot::{AxisSpec, AxisStyle, Plot, PlotKind};
 
 pub mod export;
 mod json_value;
+mod math_format;
 pub mod mcdx;
 pub mod mcrab;
 pub mod richtext;
@@ -23,6 +24,7 @@ pub use export::{
     ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,
     worksheet_to_rtf_with_context,
 };
+pub use math_format::MathFormat;
 pub use mcdx::{
     ImportReport, McdxError, McdxWarning, McdxWarningKind, import_mcdx_bytes, import_mcdx_path,
     read_mcdx_bytes, read_mcdx_bytes_with_report, read_mcdx_path, read_mcdx_path_with_report,
@@ -1314,6 +1316,9 @@ pub struct Region {
     pub display_unit: Option<String>,
     /// Optional per-region result-format override.
     pub result_format: Option<ResultFormatOverride>,
+    /// Formatting of this region's math where it differs from
+    /// [`Worksheet::math_format`].
+    pub math_format: MathFormat,
 }
 
 /// One math-bearing item in worksheet reading or evaluation order.
@@ -1496,6 +1501,8 @@ pub struct Worksheet {
     pub page_margins: Option<PageMargins>,
     /// Look of new text blocks; omitted from canonical output when default.
     pub text_defaults: TextDefaults,
+    /// Look of all math; omitted from canonical output when default.
+    pub math_format: MathFormat,
     /// Free-form provenance/annotation map; omitted from canonical output when empty.
     pub metadata: Metadata,
     pub(crate) region_sizes: BTreeMap<u64, Size>,
@@ -1516,6 +1523,7 @@ impl Default for Worksheet {
             page_presentation: PagePresentation::default(),
             page_margins: None,
             text_defaults: TextDefaults::default(),
+            math_format: MathFormat::default(),
             metadata: Metadata::new(),
             region_sizes: BTreeMap::new(),
             region_pages: BTreeMap::new(),
@@ -1536,6 +1544,7 @@ impl PartialEq for Worksheet {
             && self.page_presentation == other.page_presentation
             && self.page_margins == other.page_margins
             && self.text_defaults == other.text_defaults
+            && self.math_format == other.math_format
             && self.metadata == other.metadata
             && self.region_sizes == other.region_sizes
             && self.region_pages == other.region_pages
@@ -1573,6 +1582,7 @@ impl Worksheet {
             optimize: false,
             display_unit: None,
             result_format: None,
+            math_format: MathFormat::default(),
         });
         id
     }
@@ -1700,6 +1710,7 @@ impl Worksheet {
             optimize: source.optimize,
             display_unit: source.display_unit,
             result_format: source.result_format,
+            math_format: source.math_format,
         });
         if let Some(size) = size {
             self.region_sizes.insert(new_id, size);
@@ -2094,6 +2105,7 @@ mod tests {
                 optimize: false,
                 display_unit: None,
                 result_format: None,
+                math_format: MathFormat::default(),
             })
         );
         assert_eq!(ws.remove_region(first), None);

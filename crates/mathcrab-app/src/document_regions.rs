@@ -1323,6 +1323,7 @@ pub fn append_area_child(
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
     };
     area.children.push(child);
     recompute_area_height(area);
@@ -1669,6 +1670,7 @@ pub fn append_solve_block_child(
             optimize: false,
             display_unit: None,
             result_format: None,
+            math_format: mathcrab_document::MathFormat::default(),
         },
     });
     Some(child_id)

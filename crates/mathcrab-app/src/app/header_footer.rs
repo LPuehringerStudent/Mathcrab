@@ -2660,6 +2660,7 @@ impl BandTextPainter<'_> {
                             override_color: color,
                             is_unit: &is_unit,
                             embedded_eval: None,
+                            look: None,
                         },
                     );
                     if let Some((edit, slots)) = &slots

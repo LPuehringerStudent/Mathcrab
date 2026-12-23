@@ -615,6 +615,12 @@ impl<'a> MenuRow<'a> {
         self
     }
 
+    /// Show an example of the choice at the end of the row.
+    pub(super) fn example(mut self, example: &'a str) -> Self {
+        self.shortcut = example;
+        self
+    }
+
     /// Dim the row and ignore clicks unless `enabled`.
     pub(super) fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;

@@ -18,8 +18,8 @@ use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranchKind, Environment, Expr, FormatOptions, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, Number, NumericEval, ProgramStep, Statement,
-    SymbolicKeyword, Value, format_value, format_value_in_unit, is_valid_identifier,
+    IterationBounds, LimitDirection, LogicalOp, NameLabel, Number, NumericEval, ProgramStep,
+    Statement, SymbolicKeyword, Value, format_value, format_value_in_unit, is_valid_identifier,
 };
 use mathcrab_plot::{
     AxisOverrideExpressions, Color as PlotColor, PlotDrawOp, PlotLayoutOptions, PlotLimits,
@@ -1896,6 +1896,13 @@ fn plot_color_hex(color: PlotColor) -> String {
 // ---------------------------------------------------------------------------
 
 fn escape_xml(text: &str) -> Cow<'_, str> {
+    match NameLabel::strip_all(text) {
+        Cow::Borrowed(text) => escape_markup(text),
+        Cow::Owned(text) => Cow::Owned(escape_markup(&text).into_owned()),
+    }
+}
+
+fn escape_markup(text: &str) -> Cow<'_, str> {
     let is_special = |byte: u8| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\'');
     if !text.bytes().any(is_special) {
         return Cow::Borrowed(text);
@@ -2496,7 +2503,7 @@ fn rtf_color_index(value: Option<&str>, colors: &[(u8, u8, u8)]) -> usize {
 
 fn rtf_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    for ch in NameLabel::strip_all(text).chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '{' => out.push_str("\\{"),

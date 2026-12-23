@@ -14,8 +14,8 @@
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, NumericEval, PRIME_OPERATOR, ProgramStep,
-    Statement, SymbolicKeyword, SymbolicSpec, is_reserved_name, is_valid_identifier,
+    IterationBounds, LimitDirection, LogicalOp, NameLabel, NumericEval, PRIME_OPERATOR,
+    ProgramStep, Statement, SymbolicKeyword, SymbolicSpec, is_reserved_name, is_valid_identifier,
 };
 use mathcrab_render::{
     Accent, AccentKind, Baseline, BigOperatorBox, DerivativeBox, Height, IntegralBox, LayoutBox,
@@ -731,7 +731,8 @@ impl MathEditNode {
     /// Character count of editable text for leaf nodes, or `0` otherwise.
     pub fn leaf_char_len(&self) -> usize {
         match self {
-            Self::Token(s) | Self::StringLit(s) => s.chars().count(),
+            Self::Token(s) => name_len(s),
+            Self::StringLit(s) => s.chars().count(),
             _ => 0,
         }
     }
@@ -1477,6 +1478,23 @@ fn lhs_to_statement(lhs: &MathEditNode, rhs_expr: Expr, global: bool) -> Option<
             })
         }
         _ => None,
+    }
+}
+
+/// Caret positions behind the first character of a token. A label at its end
+/// is invisible, so the caret never goes behind it.
+fn name_len(token: &str) -> usize {
+    NameLabel::base(token).chars().count()
+}
+
+/// Style a token is drawn in while the caret is in it.
+fn token_style(token: &str) -> TextStyle {
+    match NameLabel::of(token) {
+        Some(label) => TextStyle::for_label(label, true),
+        None if is_valid_identifier(token.trim()) && !is_reserved_name(token.trim()) => {
+            TextStyle::ITALIC
+        }
+        None => TextStyle::NORMAL,
     }
 }
 
@@ -3251,7 +3269,6 @@ fn rect_distance_sq(rect: Rect, p: Point) -> f32 {
 struct EditorSnapshot {
     stmt: MathEditStmt,
     cursor: EditCursor,
-    labels: Vec<(NodePath, IdentifierLabel)>,
     raw_source: bool,
 }
 
@@ -3260,7 +3277,6 @@ struct EditorSnapshot {
 pub struct StructEditor {
     stmt: MathEditStmt,
     cursor: EditCursor,
-    labels: Vec<(NodePath, IdentifierLabel)>,
     undo_stack: Vec<EditorSnapshot>,
     redo_stack: Vec<EditorSnapshot>,
     max_history: usize,
@@ -3324,7 +3340,6 @@ impl StructEditor {
         Self {
             stmt: MathEditStmt::Bare(MathEditNode::Placeholder),
             cursor: EditCursor::new(NodePath::single(PathStep::StmtBare), 0),
-            labels: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             max_history: DEFAULT_MAX_HISTORY,
@@ -3395,7 +3410,6 @@ impl StructEditor {
         let mut editor = Self {
             stmt: edit_stmt,
             cursor: EditCursor::new(NodePath::single(PathStep::StmtBare), 0),
-            labels: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             max_history: DEFAULT_MAX_HISTORY,
@@ -3475,6 +3489,8 @@ impl StructEditor {
         if src.trim().is_empty() {
             return editor;
         }
+        // Labels belong to names, and there are none until the source parses.
+        let src = &*NameLabel::strip_all(src);
         editor.stmt = MathEditStmt::Bare(MathEditNode::Token(src.to_string()));
         editor.cursor = EditCursor::new(NodePath::single(PathStep::StmtBare), src.chars().count());
         editor.raw_source = true;
@@ -3549,29 +3565,39 @@ impl StructEditor {
     /// token ([`IdentifierLabel::Auto`] removes the override).
     pub fn set_token_label(&mut self, label: IdentifierLabel) -> MathEditOutcome {
         let path = self.cursor.selected_path();
-        let is_token = matches!(self.node_at(&path), Some(MathEditNode::Token(_)));
-        if !is_token {
+        if let Some(MathEditNode::Call { name, .. }) = self.node_at(&path) {
+            let labelled = label.on(name);
+            if labelled == *name {
+                return MathEditOutcome::NoOp;
+            }
+            self.push_undo();
+            if let Some(MathEditNode::Call { name, .. }) = self.node_at_mut(&path) {
+                *name = labelled;
+            }
+            return MathEditOutcome::Changed;
+        }
+        let Some(name) = self.node_at(&path).and_then(token_identifier) else {
+            return MathEditOutcome::NoOp;
+        };
+        let labelled = label.on(&name);
+        if labelled == name {
             return MathEditOutcome::NoOp;
         }
         self.push_undo();
-        self.labels.retain(|(existing, _)| existing != &path);
-        if label.is_explicit() {
-            self.labels.push((path, label));
+        if let Some(MathEditNode::Token(text)) = self.node_at_mut(&path) {
+            *text = labelled;
         }
         MathEditOutcome::Changed
     }
 
-    /// Look up an explicit label override for `path`.
-    pub fn label_for_path(&self, path: &NodePath) -> Option<IdentifierLabel> {
-        self.labels
-            .iter()
-            .find(|(existing, _)| existing == path)
-            .map(|(_, label)| *label)
-    }
-
-    /// Clear all explicit identifier label overrides.
-    pub fn clear_labels(&mut self) {
-        self.labels.clear();
+    /// Label of the name at the cursor; `None` when there is no name.
+    pub fn token_label(&self) -> Option<IdentifierLabel> {
+        let node = self.node_at(&self.cursor.selected_path())?;
+        let name = match node {
+            MathEditNode::Call { name, .. } => name.clone(),
+            other => token_identifier(other)?,
+        };
+        Some(NameLabel::of(&name).into())
     }
 
     /// Lay out hidden parts of a symbolic result too, so they can be edited.
@@ -3823,7 +3849,6 @@ impl StructEditor {
             eval_layout,
             eval_text,
             is_unit,
-            &self.labels,
         );
         let mut entries = Vec::new();
         collect_slots(Point { x: 0.0, y: 0.0 }, &annotated, &mut entries);
@@ -3867,12 +3892,9 @@ impl StructEditor {
                     // The opening quote is drawn in front of the text.
                     prefix.insert(0, '"');
                 }
-                let is_ident = matches!(node, MathEditNode::Token(_))
-                    && is_valid_identifier(s.trim())
-                    && !is_reserved_name(s.trim());
-                let text_style = TextStyle {
-                    italic: is_ident,
-                    bold: false,
+                let text_style = match node {
+                    MathEditNode::Token(_) => token_style(s),
+                    _ => TextStyle::NORMAL,
                 };
                 shaper.measure(&prefix, entry.font_size, text_style).width.0
             }
@@ -3935,14 +3957,17 @@ impl StructEditor {
             MathEditNode::Token(s) | MathEditNode::StringLit(s) => {
                 let leaf_entry = slot_map.entry_for(&target_path).unwrap_or(entry);
                 let rel_x = (point.x - leaf_entry.rect.x).max(0.0);
-                let is_ident = matches!(node, MathEditNode::Token(_))
-                    && is_valid_identifier(s.trim())
-                    && !is_reserved_name(s.trim());
-                let text_style = TextStyle {
-                    italic: is_ident,
-                    bold: false,
+                let text_style = match node {
+                    MathEditNode::Token(_) => token_style(s),
+                    _ => TextStyle::NORMAL,
                 };
-                nearest_caret_offset(s, rel_x, leaf_entry.font_size, text_style, shaper)
+                nearest_caret_offset(
+                    NameLabel::base(s),
+                    rel_x,
+                    leaf_entry.font_size,
+                    text_style,
+                    shaper,
+                )
             }
             _ => 0,
         };
@@ -4020,7 +4045,6 @@ impl StructEditor {
         }
         self.stmt = rebuilt.stmt;
         self.cursor = rebuilt.cursor;
-        self.labels.clear();
         self.raw_source = false;
     }
 
@@ -4234,7 +4258,6 @@ impl StructEditor {
         self.undo_stack.push(EditorSnapshot {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
-            labels: self.labels.clone(),
             raw_source: self.raw_source,
         });
         if self.undo_stack.len() > self.max_history {
@@ -4248,7 +4271,6 @@ impl StructEditor {
         let before = EditorSnapshot {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
-            labels: self.labels.clone(),
             raw_source: self.raw_source,
         };
         let history = std::mem::take(&mut self.undo_stack);
@@ -4271,12 +4293,10 @@ impl StructEditor {
         self.redo_stack.push(EditorSnapshot {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
-            labels: self.labels.clone(),
             raw_source: self.raw_source,
         });
         self.stmt = prev.stmt;
         self.cursor = prev.cursor;
-        self.labels = prev.labels;
         self.raw_source = prev.raw_source;
         MathEditOutcome::Changed
     }
@@ -4288,12 +4308,10 @@ impl StructEditor {
         self.undo_stack.push(EditorSnapshot {
             stmt: self.stmt.clone(),
             cursor: self.cursor.clone(),
-            labels: self.labels.clone(),
             raw_source: self.raw_source,
         });
         self.stmt = next.stmt;
         self.cursor = next.cursor;
-        self.labels = next.labels;
         self.raw_source = next.raw_source;
         MathEditOutcome::Changed
     }
@@ -4994,6 +5012,7 @@ impl StructEditor {
         if text.trim().is_empty() {
             return MathEditOutcome::NoOp;
         }
+        let (text, label) = NameLabel::split(&text);
         let chars: Vec<char> = text.chars().collect();
         let caret = if self.cursor.path == path {
             self.cursor.caret.min(chars.len())
@@ -5002,7 +5021,7 @@ impl StructEditor {
         };
         let underscore = chars.iter().position(|ch| *ch == '_');
         self.push_undo();
-        let new_text: String;
+        let mut new_text: String;
         let new_caret: usize;
         if let Some(index) = underscore
             && caret > index
@@ -5018,6 +5037,7 @@ impl StructEditor {
             new_caret = insert_at + 1;
             new_text = next.into_iter().collect();
         }
+        new_text.extend(label.map(NameLabel::mark));
         if let Some(MathEditNode::Token(slot)) = self.node_at_mut(&path) {
             *slot = new_text;
         }
@@ -5233,18 +5253,11 @@ impl StructEditor {
                 let rhs = rhs.clone();
                 self.push_undo();
                 self.stmt = MathEditStmt::GlobalDefine { lhs, rhs };
-                for path in self
-                    .labels
-                    .iter_mut()
-                    .map(|(path, _)| path)
-                    .chain([&mut self.cursor.path])
-                {
-                    if let Some(first) = path.0.first_mut() {
-                        match first {
-                            PathStep::StmtDefineLhs => *first = PathStep::StmtGlobalLhs,
-                            PathStep::StmtDefineRhs => *first = PathStep::StmtGlobalRhs,
-                            _ => {}
-                        }
+                if let Some(first) = self.cursor.path.0.first_mut() {
+                    match first {
+                        PathStep::StmtDefineLhs => *first = PathStep::StmtGlobalLhs,
+                        PathStep::StmtDefineRhs => *first = PathStep::StmtGlobalRhs,
+                        _ => {}
                     }
                 }
                 MathEditOutcome::Changed
@@ -5430,11 +5443,10 @@ impl StructEditor {
         let mut caret = None;
         match self.node_at_mut(&path) {
             Some(MathEditNode::Token(name)) => {
-                name.truncate(name.trim_end().len());
-                name.push(PRIME_OPERATOR);
-                caret = Some(name.chars().count());
+                *name = primed(name.trim_end());
+                caret = Some(name_len(name));
             }
-            Some(MathEditNode::Call { name, .. }) => name.push(PRIME_OPERATOR),
+            Some(MathEditNode::Call { name, .. }) => *name = primed(name),
             _ => {}
         }
         if let Some(caret) = caret {
@@ -6508,12 +6520,8 @@ impl StructEditor {
         let MathEditStmt::Bare(MathEditNode::Token(name)) = &self.stmt else {
             return None;
         };
-        let labeled = self
-            .labels
-            .iter()
-            .any(|(_, label)| *label != IdentifierLabel::Auto);
         (!self.raw_source
-            && !labeled
+            && NameLabel::of(name).is_none()
             && !self.cursor.has_selection()
             && !self.cursor.after_structure
             && self.cursor.caret == name.chars().count()
@@ -6567,7 +6575,9 @@ impl StructEditor {
         let text = match self.node_at(&path) {
             Some(_) if selected => String::new(),
             Some(MathEditNode::Placeholder) => String::new(),
-            Some(MathEditNode::Token(name)) if is_valid_identifier(name) => name.clone(),
+            Some(MathEditNode::Token(name)) if is_valid_identifier(name) => {
+                NameLabel::base(name).to_string()
+            }
             _ => return MathEditOutcome::NoOp,
         };
         let closes = !text.is_empty() && caret == text.chars().count();
@@ -6598,6 +6608,8 @@ impl StructEditor {
         let MathEditNode::Token(text) = slot else {
             return None;
         };
+        // Neither part is the name the label was given to.
+        let text = NameLabel::base(text);
         let (at, _) = text.char_indices().nth(caret)?;
         let right = MathEditNode::Token(text[at..].trim_start().to_string());
         let left = text[..at].trim_end();
@@ -6841,7 +6853,7 @@ impl StructEditor {
             && let Some(MathEditNode::Token(name)) = self.node_at(&self.cursor.path)
         {
             let trimmed = name.trim();
-            if self.cursor.caret == name.chars().count()
+            if self.cursor.caret == name_len(name)
                 && is_valid_identifier(trimmed)
                 && !is_reserved_name(trimmed)
             {
@@ -7379,7 +7391,7 @@ impl StructEditor {
             }
             Some(MathEditNode::Token(text)) => {
                 // A second `.` turns the preceding decimal point into `..`.
-                let chars: Vec<char> = text.chars().collect();
+                let chars: Vec<char> = NameLabel::base(text).chars().collect();
                 // `3m` is `3 · m`; only `e` may still continue the number.
                 if caret == chars.len()
                     && ch.is_alphabetic()
@@ -7442,7 +7454,6 @@ impl StructEditor {
         self.push_undo();
         self.stmt = other.stmt;
         self.cursor = other.cursor;
-        self.labels = other.labels;
         self.raw_source = other.raw_source;
         self.space_selected_number = false;
     }
@@ -7673,7 +7684,7 @@ impl StructEditor {
         let caret = self.cursor.caret;
         match self.node_at(&path) {
             Some(MathEditNode::Token(s)) if caret > 0 => {
-                let will_empty = s.chars().count() == 1;
+                let will_empty = name_len(s) == 1;
                 self.push_undo();
                 if will_empty {
                     if let Some(slot) = self.node_at_mut(&path) {
@@ -7976,7 +7987,7 @@ impl StructEditor {
     fn delete_forward_leaf(&mut self, target: NodePath) -> MathEditOutcome {
         let (is_text, will_empty) = match self.node_at(&target) {
             Some(MathEditNode::Token(s)) | Some(MathEditNode::StringLit(s)) => {
-                (!s.is_empty(), s.chars().count() == 1)
+                (!s.is_empty(), name_len(s) == 1)
             }
             _ => return MathEditOutcome::NoOp,
         };
@@ -8015,8 +8026,8 @@ impl StructEditor {
         let path = self.cursor.path.clone();
         let caret = self.cursor.caret;
         match self.node_at(&path) {
-            Some(MathEditNode::Token(s)) if caret < s.chars().count() => {
-                let will_empty = s.chars().count() == 1;
+            Some(MathEditNode::Token(s)) if caret < name_len(s) => {
+                let will_empty = name_len(s) == 1;
                 self.push_undo();
                 if will_empty {
                     if let Some(slot) = self.node_at_mut(&path) {
@@ -8753,7 +8764,9 @@ fn join_atoms(left: &MathEditNode, right: &MathEditNode) -> Option<Survivor> {
             Some((unary, full, at))
         }
         (MathEditNode::Token(first), MathEditNode::Token(second)) => {
-            let joined = format!("{first}{second}");
+            let (first, label) = NameLabel::split(first);
+            let mut joined = format!("{first}{}", NameLabel::base(second));
+            joined.extend(label.or(NameLabel::of(second)).map(NameLabel::mark));
             parse_token_to_expr(&joined)?;
             Some((
                 MathEditNode::Token(joined),
@@ -8811,6 +8824,15 @@ fn is_numeric_literal(text: &str) -> bool {
 
 fn has_exponent(number: &str) -> bool {
     number.contains(['e', 'E'])
+}
+
+/// `name` with one more prime, in front of its label.
+fn primed(name: &str) -> String {
+    let (base, label) = NameLabel::split(name);
+    let mut primed = base.to_string();
+    primed.push(PRIME_OPERATOR);
+    primed.extend(label.map(NameLabel::mark));
+    primed
 }
 
 fn insert_char_at(s: &mut String, char_idx: usize, ch: char) {
@@ -9506,7 +9528,6 @@ struct LayoutCtx<'a> {
     style: &'a LayoutStyle,
     shaper: &'a dyn TextShaper,
     is_unit: Option<&'a dyn Fn(&str) -> bool>,
-    labels: &'a [(NodePath, IdentifierLabel)],
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -9515,15 +9536,7 @@ impl<'a> LayoutCtx<'a> {
             style,
             shaper: self.shaper,
             is_unit: self.is_unit,
-            labels: self.labels,
         }
-    }
-
-    fn label_for(&self, path: &NodePath) -> Option<IdentifierLabel> {
-        self.labels
-            .iter()
-            .find(|(existing, _)| existing == path)
-            .map(|(_, label)| *label)
     }
 }
 
@@ -9558,7 +9571,11 @@ fn make_text_annotated(
     path: Option<NodePath>,
     is_leaf: bool,
 ) -> AnnotatedBox {
-    let text = text.into();
+    let mut text = text.into();
+    let (visible, label) = NameLabel::split(&text);
+    if label.is_some() {
+        text.truncate(visible.len());
+    }
     let font_size = if font_size.is_finite() {
         font_size.max(0.0)
     } else {
@@ -9568,6 +9585,7 @@ fn make_text_annotated(
     let metrics = normalize_metrics(raw);
     AnnotatedBox {
         layout: LayoutBox::Text(Text {
+            label,
             metrics,
             text: text.into(),
             font_size,
@@ -9683,6 +9701,7 @@ fn make_delimiter_annotated(
     };
     AnnotatedBox {
         layout: LayoutBox::Text(Text {
+            label: None,
             metrics: normalize_metrics(Metrics::new(
                 Width(non_neg(raw.width.0)),
                 Height(final_height),
@@ -10431,13 +10450,11 @@ fn layout_stmt(
     eval_layout: Option<&LayoutBox>,
     eval_text: Option<&str>,
     is_unit: Option<&dyn Fn(&str) -> bool>,
-    labels: &[(NodePath, IdentifierLabel)],
 ) -> AnnotatedBox {
     let ctx = LayoutCtx {
         style,
         shaper,
         is_unit,
-        labels,
     };
     match stmt {
         MathEditStmt::Bare(node) => layout_node(node, &NodePath::single(PathStep::StmtBare), &ctx),
@@ -10575,7 +10592,6 @@ fn push_numeric_tail(
                 style: ctx.style,
                 shaper: ctx.shaper,
                 is_unit: Some(&is_unit),
-                labels: ctx.labels,
             },
         ));
     }
@@ -10639,6 +10655,21 @@ fn layout_identifier_text(
     }
 }
 
+/// Let the painter color the parts of a name by its label.
+fn set_label(node: &mut AnnotatedBox, label: NameLabel) {
+    fn mark(layout: &mut LayoutBox, label: NameLabel) {
+        match layout {
+            LayoutBox::Text(text) => text.label = Some(label),
+            LayoutBox::Subscript(sub) => {
+                mark(&mut sub.base, label);
+                mark(&mut sub.script, label);
+            }
+            _ => {}
+        }
+    }
+    mark(&mut node.layout, label);
+}
+
 fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> AnnotatedBox {
     let style = ctx.style;
     let shaper = ctx.shaper;
@@ -10661,11 +10692,20 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
         }
         MathEditNode::Token(text) => {
             let trimmed = text.trim();
+            if let (name, Some(label)) = NameLabel::split(trimmed) {
+                let mut drawn = layout_identifier_text(
+                    name,
+                    TextStyle::for_label(label, true),
+                    Some(path.clone()),
+                    ctx,
+                );
+                set_label(&mut drawn, label);
+                return drawn;
+            }
             let is_unit_token = ctx.is_unit.is_some_and(|pred| pred(trimmed));
             let is_ident =
                 is_valid_identifier(trimmed) && !is_reserved_name(trimmed) && !is_unit_token;
-            let explicit = ctx.label_for(path);
-            let ts = resolved_label_style(text, is_ident, is_unit_token, explicit);
+            let ts = resolved_label_style(text, is_ident, is_unit_token);
             if is_ident {
                 layout_identifier_text(text, ts, Some(path.clone()), ctx)
             } else {
@@ -10889,7 +10929,12 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
         }
         MathEditNode::Call { name, args } => {
             // Built-ins are upright, user functions italic like variables.
-            let name_box = if mathcrab_render::is_builtin_function(name) {
+            let name_box = if let (base, Some(label)) = NameLabel::split(name) {
+                let style = TextStyle::for_label(label, true);
+                let mut drawn = layout_identifier_text(base, style, None, ctx);
+                set_label(&mut drawn, label);
+                drawn
+            } else if mathcrab_render::is_builtin_function(name) {
                 make_text_annotated(
                     name.clone(),
                     style.font_size,
@@ -13123,6 +13168,65 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_label_stays_with_its_name_while_editing() {
+        let label = |editor: &StructEditor| editor.token_label().expect("a name");
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "m");
+        ed.apply(MathEditAction::SetLabel(IdentifierLabel::Unit));
+        assert_eq!(label(&ed), IdentifierLabel::Unit);
+        assert_eq!(ed.cursor().caret, 1);
+
+        // Typing goes on in front of the invisible label.
+        type_chars(&mut ed, "2");
+        assert_eq!(ed.to_canonical_source(), NameLabel::Unit.apply("m2"));
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.to_canonical_source(), NameLabel::Unit.apply("m"));
+        ed.apply(MathEditAction::Delete);
+        assert_eq!(ed.to_canonical_source(), NameLabel::Unit.apply("m"));
+
+        // Operators after the name leave the label on the name alone.
+        type_chars(&mut ed, "*m");
+        assert_eq!(label(&ed), IdentifierLabel::Auto);
+        let source = format!("{} * m", NameLabel::Unit.apply("m"));
+        assert_eq!(ed.to_canonical_source(), source);
+        let reopened = StructEditor::from_source(&source).expect("parses");
+        assert_eq!(reopened.stmt(), ed.stmt());
+
+        ed.apply(MathEditAction::SetLabel(IdentifierLabel::Variable));
+        assert_eq!(label(&ed), IdentifierLabel::Variable);
+        ed.apply(MathEditAction::Undo);
+        assert_eq!(label(&ed), IdentifierLabel::Auto);
+
+        // An emptied name takes its label with it.
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "m");
+        ed.apply(MathEditAction::SetLabel(IdentifierLabel::Unit));
+        ed.apply(MathEditAction::Backspace);
+        type_chars(&mut ed, "k");
+        assert_eq!(ed.to_canonical_source(), "k");
+    }
+
+    #[test]
+    fn a_label_is_drawn_as_style_only() {
+        let source = format!("{} + 1", NameLabel::Constant.apply("k_max"));
+        let editor = StructEditor::from_source(&source).expect("parses");
+        let (layout, _) = sample_layout(&editor);
+        let ops = crate::render_bridge::layout_to_draw_ops(&layout, Point { x: 0.0, y: 0.0 });
+        let runs: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::render_bridge::DrawOp::TextRun { text, label, .. } => {
+                    Some((text.as_str(), *label))
+                }
+                _ => None,
+            })
+            .collect();
+        let constant = Some(NameLabel::Constant);
+        assert_eq!(runs[..2], [("k", constant), ("max", constant)]);
+        assert!(runs[2..].iter().all(|(_, label)| label.is_none()));
     }
 
     #[test]

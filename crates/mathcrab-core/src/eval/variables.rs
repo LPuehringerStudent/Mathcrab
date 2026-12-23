@@ -1,5 +1,6 @@
 //! Worksheet variables by name.
 
+use crate::label::NameLabel;
 use crate::value::Value;
 
 /// Map from names to values, tuned for the short names of worksheets.
@@ -133,6 +134,12 @@ impl Variables {
     #[inline]
     pub(super) fn contains(&self, name: &str) -> bool {
         self.index_of(name).is_some()
+    }
+
+    /// Whether any definition of `base` carries a label.
+    pub(super) fn has_label(&self, base: &str) -> bool {
+        let mut labels = NameLabel::ALL.iter();
+        labels.any(|label| self.contains(&label.apply(base)))
     }
 
     pub(super) fn insert(&mut self, name: String, value: Value) {
