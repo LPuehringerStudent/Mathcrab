@@ -94,6 +94,7 @@ fn fixture() -> EngineFixture {
         RegionKind::Control(ControlRegion {
             variable: "gain".into(),
             label: "Gain".into(),
+            hide_name: false,
             kind: ControlKind::Slider {
                 min: 1.0,
                 max: 10.0,

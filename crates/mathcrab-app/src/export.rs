@@ -39,7 +39,7 @@ use krilla::color::rgb;
 use krilla::embed::{AssociationKind, EmbeddedFile, MimeType};
 use krilla::error::KrillaError;
 use krilla::geom::Transform as PdfTransform;
-use krilla::geom::{PathBuilder, Point as PdfPoint, Rect as PdfRect};
+use krilla::geom::{Path as PdfPath, PathBuilder, Point as PdfPoint, Rect as PdfRect};
 use krilla::image::Image as PdfImage;
 use krilla::metadata::{DateTime, Metadata};
 use krilla::num::NormalizedF32;
@@ -47,7 +47,7 @@ use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use mathcrab_core::NameLabel;
-use mathcrab_document::{HeaderFooterSet, Page, Worksheet};
+use mathcrab_document::{ControlRegion, HeaderFooterSet, Page, Worksheet};
 use mathcrab_plot::{
     Color as PlotColor, LineStyle as PlotLineStyle, PlotDrawOp, SymbolKind as PlotSymbolKind,
     TextAnchor as PlotTextAnchor, measure_text as measure_plot_text,
@@ -56,6 +56,9 @@ use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextShaper, TextStyle, Width,
     layout_statement_with_options,
 };
+
+use crate::control_layout::{CONTROL_TEXT_SIZE, ControlInk, ControlShape, FIELD_PAD};
+use crate::domain::Size as DisplaySize;
 
 pub use mathcrab_document::export::{
     ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,
@@ -2365,30 +2368,186 @@ fn draw_document_region(
             )?;
         }
         DocumentRegionKind::Control { control, error } => {
-            fill_rect_with(surface, Rect::new(x, y, width, height), 250);
-            stroke_rect_with(surface, Rect::new(x, y, width, height), 0.5);
-            let text = match error {
-                Some(error) => format!("{}: {error}", control.label),
-                None => format!(
-                    "{} ({}): {}",
-                    control.label,
-                    control.variable,
-                    control.value_readout()
-                ),
-            };
+            draw_control(
+                surface,
+                fonts,
+                budget,
+                control,
+                region.bounds,
+                Point { x, y },
+            )?;
+            if let Some(error) = error {
+                let baseline = y + height + 7.0;
+                draw_text_line(surface, fonts, budget, x + 4.0, baseline, error, 7.0, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Draw an input control as it looks on the worksheet. A missing name leaves
+/// no trace on paper.
+fn draw_control(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    budget: &mut ExportBudget,
+    control: &ControlRegion,
+    size: DisplaySize,
+    origin: Point,
+) -> Result<(), ExportError> {
+    let layout = crate::control_layout::layout_control(control, Some(size));
+    let at = |point: Point| Point {
+        x: origin.x + point.x,
+        y: origin.y + point.y,
+    };
+    let named = !control.variable.is_empty();
+    for math in layout.name.iter().filter(|_| named).chain(&layout.unit) {
+        for op in layout_to_draw_ops(&math.layout, at(math.origin)) {
+            draw_draw_op(surface, fonts, &op, budget)?;
+        }
+    }
+    for part in &layout.parts {
+        for shape in part.shapes() {
+            budget.record_op()?;
+            draw_control_shape(surface, &shape, origin);
+        }
+        if let Some((text, rect)) = part.text() {
+            let left = at(Point {
+                x: rect.x + FIELD_PAD,
+                y: rect.y + rect.height / 2.0 + CONTROL_TEXT_SIZE * 0.35,
+            });
+            let room = rect.width - 2.0 * FIELD_PAD;
+            let text = fit_text(text, CONTROL_TEXT_SIZE, room);
             draw_text_line(
                 surface,
                 fonts,
                 budget,
-                x + 4.0,
-                y + (height * 0.5 + 3.0).min(height - 2.0),
+                left.x,
+                left.y,
                 &text,
-                8.5,
+                CONTROL_TEXT_SIZE,
                 false,
             )?;
         }
     }
+    for text in &layout.texts {
+        let left = at(Point {
+            x: text.rect.x,
+            y: text.rect.y + text.rect.height / 2.0 + text.size * 0.35,
+        });
+        let spec = TextRunSpec {
+            x: left.x,
+            baseline: left.y,
+            text: &text.text,
+            font_size: text.size,
+            italic: false,
+            bold: false,
+            muted: text.muted,
+            rotation_deg: 0.0,
+            math: false,
+            color: None,
+        };
+        draw_text_run(surface, fonts, spec, budget)?;
+    }
     Ok(())
+}
+
+/// `text`, shortened with an ellipsis until it is at most `room` wide.
+fn fit_text(text: &str, size: f32, room: f32) -> String {
+    let width = |text: &str| crate::system_fonts::measure_default_text_width(text, size);
+    if width(text) <= room {
+        return text.to_string();
+    }
+    let mut shorter = text.to_string();
+    while shorter.pop().is_some() && width(&shorter) + width("…") > room {}
+    shorter + "…"
+}
+
+fn draw_control_shape(surface: &mut Surface<'_>, shape: &ControlShape, origin: Point) {
+    let color = |ink: ControlInk| match ink {
+        ControlInk::Paper => rgb::Color::new(255, 255, 255),
+        ControlInk::Border => rgb::Color::new(120, 124, 132),
+        ControlInk::Track => rgb::Color::new(214, 214, 214),
+        ControlInk::Accent => rgb::Color::new(217, 86, 15),
+    };
+    let line = |ink: ControlInk, width: f32| Stroke {
+        paint: color(ink).into(),
+        ..black_stroke(width)
+    };
+    let fill = |ink: ControlInk| Fill {
+        paint: color(ink).into(),
+        ..black_fill()
+    };
+    match shape {
+        ControlShape::Line { points, width, ink } => {
+            let points: Vec<Point> = (points.iter())
+                .map(|point| Point {
+                    x: origin.x + point.x,
+                    y: origin.y + point.y,
+                })
+                .collect();
+            draw_colored_polyline(surface, &points, false, *width, color(*ink));
+        }
+        ControlShape::Box {
+            rect,
+            radius,
+            fill: inside,
+            line: outline,
+        } => {
+            let rect = Rect::new(
+                origin.x + rect.x,
+                origin.y + rect.y,
+                rect.width,
+                rect.height,
+            );
+            if let Some(path) = rounded_rect(rect, *radius) {
+                surface.set_fill(Some(fill(*inside)));
+                surface.set_stroke(outline.map(|ink| line(ink, 0.8)));
+                surface.draw_path(&path);
+            }
+        }
+        ControlShape::Circle {
+            center,
+            radius,
+            fill: inside,
+            line: outline,
+        } => {
+            let rect = Rect::new(
+                origin.x + center.x - radius,
+                origin.y + center.y - radius,
+                2.0 * radius,
+                2.0 * radius,
+            );
+            if let Some(path) = rounded_rect(rect, *radius) {
+                surface.set_fill(Some(fill(*inside)));
+                surface.set_stroke(outline.map(|(ink, width)| line(ink, width)));
+                surface.draw_path(&path);
+            }
+        }
+    }
+}
+
+/// Outline of `rect` with corners of `radius`; a circle when it is half the
+/// side of a square.
+fn rounded_rect(rect: Rect, radius: f32) -> Option<PdfPath> {
+    // How far the control points of a quarter circle are from its corner.
+    const CORNER: f32 = 1.0 - 0.552_285;
+    let r = radius.min(rect.width / 2.0).min(rect.height / 2.0).max(0.0);
+    let c = r * CORNER;
+    let (left, top) = (rect.x, rect.y);
+    let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
+    let mut path = PathBuilder::new();
+    path.move_to(left + r, top);
+    path.line_to(right - r, top);
+    path.cubic_to(right - c, top, right, top + c, right, top + r);
+    path.line_to(right, bottom - r);
+    path.cubic_to(right, bottom - c, right - c, bottom, right - r, bottom);
+    path.line_to(left + r, bottom);
+    path.cubic_to(left + c, bottom, left, bottom - c, left, bottom - r);
+    path.line_to(left, top + r);
+    path.cubic_to(left, top + c, left + c, top, left + r, top);
+    path.close();
+    path.finish()
 }
 
 fn format_table_number(value: f64) -> String {

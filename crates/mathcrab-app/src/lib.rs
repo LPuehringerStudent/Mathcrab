@@ -22,6 +22,8 @@ pub mod app;
 pub mod branding;
 pub mod calculation;
 pub mod context_menu;
+pub mod control_layout;
+pub mod control_settings;
 pub mod controls;
 pub mod dependency;
 pub mod display_cache;

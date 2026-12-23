@@ -37,10 +37,9 @@ use eframe::egui::{
 };
 use mathcrab_core::{Expr, FormatOptions, NameLabel, Statement, Value, is_valid_identifier};
 use mathcrab_document::{
-    ComplexDisplay, ControlKind, ControlRegion, GridSize, HeaderFooterContent, ImageContent,
-    InlineNode, ListKind, NamedTextStyle, NumberStyle, PageViewMode, PlotRegion, Radix, RegionKind,
-    ResultFormat, RichTextDocument, Size as DocSize, SliderOrientation, TableData, TextAlignment,
-    TextRunStyle, TextScript,
+    ComplexDisplay, GridSize, HeaderFooterContent, ImageContent, InlineNode, ListKind,
+    NamedTextStyle, NumberStyle, PageViewMode, PlotRegion, Radix, RegionKind, ResultFormat,
+    RichTextDocument, Size as DocSize, TableData, TextAlignment, TextRunStyle, TextScript,
 };
 use mathcrab_plot::{
     AxisScale, AxisStyle, Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
@@ -54,6 +53,7 @@ use mathcrab_render::{
 
 use crate::branding::{self, APP_ICON_PNG};
 use crate::calculation::{UnitSystemSetting, clamp_tolerance_ui};
+use crate::control_settings::DraftField;
 use crate::controls::{self, DataImportKind};
 use crate::document_history::{
     DocumentHistory, DocumentSnapshot, HistoryEntry, StructuralTransaction,
@@ -145,6 +145,7 @@ use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 mod canvas;
 mod chrome;
 mod context_menu;
+mod control_block;
 mod dialogs;
 mod functions_panel;
 mod header_footer;
@@ -163,6 +164,7 @@ mod text_format;
 
 use canvas::{CrosshairStep, RegionChromePaint, RegionDrag, paint_region_chrome};
 use chrome::{DocumentTab, MenuRow, TabStripAction, Tool};
+use control_block::{ControlOutput, ControlPanel, ControlPlace, show_control};
 use ribbon::{RibbonOutput, RibbonView};
 use shortcuts::{Press, Run, Scope};
 
@@ -1195,6 +1197,8 @@ pub struct MathcrabApp {
     /// Focus the function search field on the next frame (`F2`).
     functions_browser_focus_pending: bool,
     control_edit_before: Option<(u64, DocumentSnapshot)>,
+    /// Open settings of an input control.
+    control_panel: Option<ControlPanel>,
     /// Canvas text events deferred until after same-frame pointer handling.
     pending_canvas_text: String,
     /// Last pointer position over a worksheet page (page, page-local point).
@@ -1208,28 +1212,6 @@ pub struct MathcrabApp {
     region_clipboard: Vec<ClippedRegion>,
     /// Plain-text summary placed on the system clipboard with copied regions.
     region_clipboard_summary: String,
-}
-
-/// Pending interactive input-control edit collected while rendering widgets.
-#[derive(Debug, Clone, PartialEq)]
-enum ControlChange {
-    Slider(u64, f64),
-    CheckBox(u64, bool),
-    ComboBox(u64, usize),
-    TextBox(u64, String),
-    RadioButton(u64, usize),
-}
-
-impl ControlChange {
-    fn region_id(&self) -> u64 {
-        match self {
-            Self::Slider(id, _)
-            | Self::CheckBox(id, _)
-            | Self::ComboBox(id, _)
-            | Self::TextBox(id, _)
-            | Self::RadioButton(id, _) => *id,
-        }
-    }
 }
 
 impl MathcrabApp {
@@ -1346,6 +1328,7 @@ impl MathcrabApp {
             functions_browser: FunctionBrowser::new(),
             functions_browser_focus_pending: false,
             control_edit_before: None,
+            control_panel: None,
             pending_canvas_text: String::new(),
             last_pointer_doc_point: None,
             surrender_region_focus: None,
@@ -1425,7 +1408,7 @@ impl MathcrabApp {
         if self.workspace.is_empty() {
             return;
         }
-        self.commit_control_undo();
+        self.finish_control_edits();
         let state = self.current_tab_state();
         self.workspace.replace_active(state);
     }
@@ -1465,6 +1448,7 @@ impl MathcrabApp {
         self.status_error = None;
         self.status_notice = None;
         self.control_edit_before = None;
+        self.control_panel = None;
     }
 
     /// Number of open document tabs.
@@ -2260,6 +2244,7 @@ impl MathcrabApp {
         self.last_sheet_revision = self.editor.revision();
         self.last_sheet_active = None;
         self.control_edit_before = None;
+        self.control_panel = None;
         self.pending_canvas_text.clear();
         self.last_pointer_doc_point = None;
         self.surrender_region_focus = None;
@@ -4321,137 +4306,6 @@ impl MathcrabApp {
         (page, self.snap_to_grid(page, position))
     }
 
-    /// Insert an interactive input control bound to a fresh worksheet variable.
-    pub fn insert_input_control(&mut self, tool: InputControlTool) -> Option<u64> {
-        self.finish_editing();
-        self.flush_editor_journal();
-        let control = match tool {
-            InputControlTool::Slider => {
-                let variable = controls::unique_control_variable(&self.document.worksheet, "load");
-                controls::slider_control(variable, "Load", 0.0, 100.0, 5.0, 25.0, Some("kN"))
-            }
-            InputControlTool::CheckBox => {
-                let variable =
-                    controls::unique_control_variable(&self.document.worksheet, "enabled");
-                controls::checkbox_control(variable, "Enabled", true, false)
-            }
-            InputControlTool::ComboBox => {
-                let variable =
-                    controls::unique_control_variable(&self.document.worksheet, "profile");
-                controls::combobox_control(
-                    variable,
-                    "Beam profile",
-                    controls::default_beam_profile_rows(),
-                    2,
-                )
-            }
-            InputControlTool::TextBox => {
-                let variable =
-                    controls::unique_control_variable(&self.document.worksheet, "factor");
-                controls::textbox_control(variable, "Factor", "2", None)
-            }
-            InputControlTool::RadioButton => {
-                let variable =
-                    controls::unique_control_variable(&self.document.worksheet, "material");
-                controls::radiobutton_control(
-                    variable,
-                    "Material",
-                    controls::default_material_options(),
-                    0,
-                )
-            }
-        };
-        let (page, pos) = self.next_free_insert_position();
-        let before = self.capture_snapshot();
-        let id = self
-            .document
-            .worksheet
-            .add(pos, RegionKind::Control(control));
-        if page > 0 {
-            self.document.worksheet.set_region_page(id, page);
-        }
-        self.model.set_selection(Some(id));
-        self.current_page = page;
-        self.insertion = None;
-        self.settle_new_block(id);
-        self.finish_structural("insert input control", before);
-        self.status_error = None;
-        Some(id)
-    }
-
-    /// Apply interactive control widget changes and trigger incremental
-    /// recalculation of downstream regions.
-    ///
-    /// Changes on one control are grouped into a single structural undo
-    /// transaction: a continuous slider drag commits when the pointer is
-    /// released, while click/programmatic edits commit immediately.
-    fn apply_control_changes(&mut self, changes: Vec<ControlChange>, pointer_down: bool) {
-        if changes.is_empty() {
-            if !pointer_down {
-                self.commit_control_undo();
-            }
-            return;
-        }
-        self.flush_editor_journal();
-        let mut changed = false;
-        for change in changes {
-            let id = change.region_id();
-            if self
-                .control_edit_before
-                .as_ref()
-                .is_some_and(|(pending_id, _)| *pending_id != id)
-            {
-                self.commit_control_undo();
-            }
-            if self.control_edit_before.is_none() {
-                self.control_edit_before = Some((id, self.capture_snapshot()));
-            }
-            changed |= match change {
-                ControlChange::Slider(id, value) => {
-                    controls::set_slider_value(&mut self.document.worksheet, id, value)
-                }
-                ControlChange::CheckBox(id, checked) => {
-                    controls::set_checkbox_checked(&mut self.document.worksheet, id, checked)
-                }
-                ControlChange::ComboBox(id, selected) => {
-                    controls::set_combobox_selected(&mut self.document.worksheet, id, selected)
-                }
-                ControlChange::TextBox(id, text) => {
-                    controls::set_textbox_text(&mut self.document.worksheet, id, text)
-                }
-                ControlChange::RadioButton(id, selected) => {
-                    controls::set_radiobutton_selected(&mut self.document.worksheet, id, selected)
-                }
-            };
-        }
-        if changed {
-            self.document.mark_dirty();
-            self.structure_revision = self.structure_revision.wrapping_add(1);
-            self.sync_sheet_if_needed();
-        }
-        if !pointer_down {
-            self.commit_control_undo();
-        }
-    }
-
-    /// Finish the pending interactive-control edit as one structural undo
-    /// transaction when the worksheet actually changed.
-    fn commit_control_undo(&mut self) {
-        let Some((_, before)) = self.control_edit_before.take() else {
-            return;
-        };
-        let after = self.capture_snapshot();
-        if before.worksheet == after.worksheet && before.editor == after.editor {
-            return;
-        }
-        self.history.record_structural(StructuralTransaction {
-            label: "adjust input control".to_string(),
-            before,
-            after,
-        });
-        self.history.break_coalescing();
-    }
-
     /// Insert a Type-2 Data Import definition region (`READCSV` or `READEXCEL`)
     /// referencing a file inside the worksheet folder.
     pub fn insert_data_import_from_path(
@@ -5008,6 +4862,7 @@ impl MathcrabApp {
                 false
             }
             RegionKind::Table(_) => self.open_table_editor(region_id),
+            RegionKind::Control(_) => self.open_control_settings(region_id, DraftField::Name),
             _ => false,
         }
     }
@@ -5532,7 +5387,7 @@ impl MathcrabApp {
                 }
             }
         }
-        self.commit_control_undo();
+        self.finish_control_edits();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
         }
@@ -5554,7 +5409,7 @@ impl MathcrabApp {
 
     fn perform_undo(&mut self) -> bool {
         self.header_footer_gesture = None;
-        self.commit_control_undo();
+        self.finish_control_edits();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
         }
@@ -5591,7 +5446,7 @@ impl MathcrabApp {
 
     fn perform_redo(&mut self) -> bool {
         self.header_footer_gesture = None;
-        self.commit_control_undo();
+        self.finish_control_edits();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
         }
@@ -7229,6 +7084,14 @@ impl MathcrabApp {
             }
             RibbonAction::ToggleDisableRegion => {
                 self.toggle_disable_selected_region();
+            }
+            RibbonAction::EditControl => {
+                if let Some(id) = self.model.selected_region {
+                    self.open_control_settings(id, DraftField::Name);
+                }
+            }
+            RibbonAction::ToggleControlName => {
+                self.toggle_selected_control_name();
             }
             RibbonAction::ToggleHideSymbolicLhs => {
                 self.toggle_symbolic_part_selected(MathEditAction::ToggleHideSymbolicLhs);
@@ -10321,7 +10184,7 @@ impl MathcrabApp {
         // Document regions (areas, images, input tables, solve blocks, page
         // breaks, include worksheets and interactive input controls) painted
         // behind math/text content.
-        let mut control_changes: Vec<ControlChange> = Vec::new();
+        let mut control_output = ControlOutput::default();
         for region in &self.sheet.document_regions {
             let doc_rect = self.sheet.document_region_rect(region);
             let screen = doc_rect_to_screen(&self.model.view, doc_rect, canvas_min);
@@ -10407,21 +10270,29 @@ impl MathcrabApp {
             {
                 let clip = screen.intersect(canvas_rect);
                 if clip.is_positive() {
-                    render_control_region(
-                        ui,
-                        region.id,
-                        control,
-                        error.as_deref(),
-                        screen,
+                    let place = ControlPlace {
+                        id: region.id,
+                        block: doc_rect,
+                        view: &self.model.view,
+                        canvas_min,
                         clip,
-                        disabled || in_header_footer,
-                        &mut control_changes,
-                    );
+                        enabled: !disabled && !in_header_footer,
+                    };
+                    let error = error.as_deref();
+                    show_control(ui, control, error, &place, palette, &mut control_output);
                 }
             }
         }
         let pointer_down = ui.input(|input| input.pointer.primary_down());
-        self.apply_control_changes(control_changes, pointer_down);
+        let control_menu = control_output.menu.take();
+        self.apply_control_output(control_output, pointer_down);
+        if let Some(position) = control_menu {
+            let doc_point = self.model.view.screen_to_doc(Point {
+                x: position.x - canvas_min.x,
+                y: position.y - canvas_min.y,
+            });
+            self.open_context_menu_at(position, doc_point, &shaper);
+        }
         if let Some(marquee) = &self.marquee {
             let rect = marquee.rect();
             let screen = doc_rect_to_screen(&self.model.view, rect, canvas_min);
@@ -10806,6 +10677,9 @@ impl MathcrabApp {
             }
         }
         self.show_keyword_list(ui, canvas_rect);
+        if !in_header_footer {
+            self.show_control_settings(ui, canvas_rect);
+        }
         if pending_focus_id.is_some() {
             self.pending_region_focus = None;
         }
@@ -12770,256 +12644,8 @@ fn paint_document_region(
                 },
             );
         }
-        DocumentRegionKind::Control { error, .. } => {
-            let border = if error.is_some() {
-                palette.error
-            } else if disabled {
-                palette.disabled_ink
-            } else {
-                palette.control_border
-            };
-            // Controls live on the white worksheet page and keep a clean
-            // paper-appropriate card in both light and dark UI themes, like
-            // Mathcad Prime 12's worksheet input controls.
-            painter.rect_filled(screen, 4.0, palette.control_surface);
-            painter.rect_stroke(screen, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
-        }
-    }
-}
-
-/// Render an interactive input control as native egui widgets inside its
-/// document region rectangle, collecting value changes for incremental
-/// recalculation once the paint pass releases the immutable sheet borrow.
-#[allow(clippy::too_many_arguments)]
-fn render_control_region(
-    ui: &mut egui::Ui,
-    id: u64,
-    control: &ControlRegion,
-    error: Option<&str>,
-    screen: egui::Rect,
-    clip: egui::Rect,
-    disabled: bool,
-    changes: &mut Vec<ControlChange>,
-) {
-    let inner = screen.shrink2(Vec2::new(7.0, 4.0));
-    let builder = egui::UiBuilder::new()
-        .id_salt(("mathcrab-control", id))
-        .max_rect(inner)
-        .layout(egui::Layout::top_down(egui::Align::Min));
-    // Worksheet controls are rendered on the always-light paper surface, so
-    // scope a light widget style even when the application chrome is dark.
-    let mut control_style = (**ui.style()).clone();
-    control_style.visuals = egui::Visuals::light();
-    control_style.visuals.panel_fill = Color32::from_rgb(250, 249, 246);
-    control_style.visuals.window_fill = Color32::from_rgb(250, 249, 246);
-    control_style.visuals.extreme_bg_color = Color32::from_rgb(255, 255, 255);
-    control_style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(238, 230, 220);
-    control_style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(245, 240, 233);
-    control_style.visuals.widgets.inactive.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgb(186, 176, 164));
-    control_style.visuals.widgets.hovered.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgb(217, 86, 15));
-    control_style.visuals.selection.bg_fill = Color32::from_rgb(252, 214, 186);
-    control_style.visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(176, 68, 8));
-    let popup_style = control_style.clone();
-    ui.scope_builder(builder, |ui| {
-        ui.set_style(control_style);
-        ui.set_clip_rect(clip);
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
-        ui.add_enabled_ui(!disabled, |ui| {
-            let label_row = |ui: &mut egui::Ui, readout: Option<String>| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(egui::RichText::new(&control.label).strong().size(11.0));
-                    if let Some(readout) = readout {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(readout)
-                                    .size(10.0)
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        });
-                    }
-                });
-            };
-            let unit_suffix = |unit: &Option<String>| {
-                unit.as_deref()
-                    .map(str::trim)
-                    .filter(|unit| !unit.is_empty())
-                    .map(str::to_string)
-            };
-            match &control.kind {
-                ControlKind::Slider {
-                    min,
-                    max,
-                    step,
-                    orientation,
-                    value,
-                    unit,
-                } => {
-                    let mut next = *value;
-                    let readout = format_control_number(next, unit.as_deref());
-                    label_row(ui, Some(readout));
-                    let slider = egui::Slider::new(&mut next, *min..=*max)
-                        .step_by(if *step > 0.0 { *step } else { 1.0 })
-                        .show_value(true)
-                        .fixed_decimals(slider_decimals(*step));
-                    let response = match orientation {
-                        SliderOrientation::Horizontal => {
-                            ui.spacing_mut().slider_width = ui.available_width().max(40.0);
-                            ui.add(slider)
-                        }
-                        SliderOrientation::Vertical => {
-                            ui.spacing_mut().slider_width =
-                                (ui.available_height() - 2.0).clamp(36.0, 160.0);
-                            ui.vertical_centered(|ui| ui.add(slider.vertical())).inner
-                        }
-                    };
-                    response.widget_info(|| {
-                        egui::WidgetInfo::slider(
-                            ui.is_enabled(),
-                            next,
-                            format!("{} ({})", control.label, control.variable),
-                        )
-                    });
-                    if response.changed() {
-                        changes.push(ControlChange::Slider(id, next));
-                    }
-                }
-                ControlKind::CheckBox { checked, as_number } => {
-                    let mut next = *checked;
-                    let readout = if *as_number {
-                        if next { "1" } else { "0" }
-                    } else if next {
-                        "true"
-                    } else {
-                        "false"
-                    };
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let response = ui.checkbox(
-                            &mut next,
-                            egui::RichText::new(&control.label).strong().size(11.0),
-                        );
-                        if response.changed() {
-                            changes.push(ControlChange::CheckBox(id, next));
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("→ {} = {}", control.variable, readout))
-                                .size(10.0)
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                }
-                ControlKind::ComboBox { rows, selected } => {
-                    let mut next = *selected;
-                    let selected_label = rows.get(next).map_or("(none)".to_string(), |row| {
-                        format!(
-                            "{}  ·  {}",
-                            row.label,
-                            format_control_number(row.value, row.unit.as_deref())
-                        )
-                    });
-                    label_row(ui, Some(format!("→ {}", control.variable)));
-                    let combo = egui::ComboBox::from_id_salt(("mathcrab-control-combo", id))
-                        .selected_text(selected_label.clone())
-                        .width(ui.available_width().max(60.0))
-                        .popup_style(popup_style.into())
-                        .show_ui(ui, |ui| {
-                            for (index, row) in rows.iter().enumerate() {
-                                let text = format!(
-                                    "{}  —  {}",
-                                    row.label,
-                                    format_control_number(row.value, row.unit.as_deref())
-                                );
-                                if ui.selectable_value(&mut next, index, text).changed() {
-                                    changes.push(ControlChange::ComboBox(id, index));
-                                }
-                            }
-                        });
-                    combo.response.widget_info(|| {
-                        let mut info = egui::WidgetInfo::new(egui::accesskit::Role::ComboBox);
-                        info.enabled = ui.is_enabled();
-                        info.label = Some(format!("{} ({})", control.label, control.variable));
-                        info.current_text_value = Some(selected_label.clone());
-                        info
-                    });
-                }
-                ControlKind::TextBox { text, unit } => {
-                    let mut next = text.clone();
-                    let readout = unit_suffix(unit)
-                        .map(|unit| format!("→ {} [{unit}]", control.variable))
-                        .unwrap_or_else(|| format!("→ {}", control.variable));
-                    label_row(ui, Some(readout));
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut next)
-                            .desired_width(ui.available_width().max(60.0))
-                            .hint_text("Enter a number"),
-                    );
-                    response.widget_info(|| {
-                        let mut info = egui::WidgetInfo::text_edit(
-                            ui.is_enabled(),
-                            next.as_str(),
-                            next.as_str(),
-                            "Enter a number",
-                        );
-                        info.label = Some(format!("{} ({})", control.label, control.variable));
-                        info
-                    });
-                    if response.changed() {
-                        changes.push(ControlChange::TextBox(id, next));
-                    }
-                }
-                ControlKind::RadioButton { options, selected } => {
-                    let mut next = *selected;
-                    label_row(ui, Some(format!("→ {}", control.variable)));
-                    for (index, option) in options.iter().enumerate() {
-                        let text = format!(
-                            "{}  —  {}",
-                            option.label,
-                            format_control_number(option.value, option.unit.as_deref())
-                        );
-                        let response = ui.radio_value(&mut next, index, text);
-                        if response.changed() {
-                            changes.push(ControlChange::RadioButton(id, index));
-                        }
-                    }
-                }
-            }
-            if let Some(error) = error {
-                ui.label(
-                    egui::RichText::new(format!("⚠ {error}"))
-                        .size(9.5)
-                        .color(ui.visuals().error_fg_color),
-                );
-            }
-        });
-    });
-}
-
-fn slider_decimals(step: f64) -> usize {
-    if !step.is_finite() || step <= 0.0 {
-        return 2;
-    }
-    if step >= 1.0 {
-        0
-    } else {
-        let decimals = (-step.log10()).ceil().max(0.0) as usize;
-        decimals.min(6)
-    }
-}
-
-fn format_control_number(value: f64, unit: Option<&str>) -> String {
-    let normalized = if value == 0.0 { 0.0 } else { value };
-    let number = if (normalized - normalized.round()).abs() < 1e-12 {
-        format!("{}", normalized.round() as i64)
-    } else {
-        let text = format!("{normalized:.6}");
-        text.trim_end_matches('0').trim_end_matches('.').to_string()
-    };
-    match unit.map(str::trim).filter(|unit| !unit.is_empty()) {
-        Some(symbol) => format!("{number} {symbol}"),
-        None => number,
+        // Drawn with its interactive parts.
+        DocumentRegionKind::Control { .. } => {}
     }
 }
 

@@ -668,6 +668,10 @@ pub enum RibbonAction {
     ToggleDisableRegion,
     /// Hide or show the expression left of the arrow of a symbolic result.
     ToggleHideSymbolicLhs,
+    /// Open the settings of the selected input control.
+    EditControl,
+    /// Show or hide `name :=` of the selected input control.
+    ToggleControlName,
     /// Hide or show the keywords of a symbolic result.
     ToggleHideSymbolicKeywords,
     /// Stop/cancel all pending calculations.

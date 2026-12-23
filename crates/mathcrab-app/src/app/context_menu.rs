@@ -161,6 +161,10 @@ impl MathcrabApp {
             show_border: region.is_some_and(|region| region.show_border),
             area,
             symbolic,
+            control: match region.map(|region| &region.kind) {
+                Some(RegionKind::Control(control)) => Some(control.hide_name),
+                _ => None,
+            },
             in_matrix: self.cursor_in_matrix(),
             grid: self.preferences.show_grid,
         };

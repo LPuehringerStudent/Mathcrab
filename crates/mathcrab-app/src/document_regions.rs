@@ -665,14 +665,7 @@ pub fn compute_layout(
                     let _ = include;
                 }
                 RegionKind::Control(control) => {
-                    let (width, height) = control_size(control);
-                    let bounds = worksheet
-                        .region_size(region.id)
-                        .map(|size| DisplaySize {
-                            width: size.width.max(40.0),
-                            height: size.height.max(20.0),
-                        })
-                        .unwrap_or(DisplaySize { width, height });
+                    let bounds = control_bounds(worksheet, region.id, control);
                     layout.placements.insert(
                         region.id,
                         RegionPlacement {
@@ -930,6 +923,16 @@ fn layout_area_children(
             }
         }
     }
+}
+
+/// Size of a control's block: as dragged by its corner, but never so small
+/// that something is cut off.
+pub fn control_bounds(worksheet: &Worksheet, id: u64, control: &ControlRegion) -> DisplaySize {
+    let dragged = worksheet.region_size(id).map(|size| DisplaySize {
+        width: size.width,
+        height: size.height,
+    });
+    crate::control_layout::layout_control(control, dragged).size
 }
 
 fn collect_disabled(regions: &[Region], parent_disabled: bool, out: &mut BTreeSet<u64>) {
@@ -1206,7 +1209,9 @@ pub fn build_document_region_displays_with_statuses(
                 },
                 RegionKind::Control(control) => DocumentRegionKind::Control {
                     control: control.clone(),
-                    error: control_definition(control).err(),
+                    error: control_definition(control)
+                        .err()
+                        .filter(|_| !control.variable.is_empty()),
                 },
                 RegionKind::Math(_)
                 | RegionKind::Text(_)

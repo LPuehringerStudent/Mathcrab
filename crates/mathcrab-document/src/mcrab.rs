@@ -1254,6 +1254,7 @@ fn parse_control_region(
     let variable = require_string(object, "variable", path)?.to_string();
     let label = require_string(object, "label", path)?.to_string();
     let kind = require_string(object, "kind", path)?;
+    let hide_name = optional_bool(object, "hide_name", path)?.unwrap_or(false);
     match kind {
         "slider" => {
             check_unknown_fields(
@@ -1261,6 +1262,7 @@ fn parse_control_region(
                 &[
                     "variable",
                     "label",
+                    "hide_name",
                     "kind",
                     "min",
                     "max",
@@ -1286,6 +1288,7 @@ fn parse_control_region(
             Ok(ControlRegion {
                 variable,
                 label,
+                hide_name,
                 kind: ControlKind::Slider {
                     min,
                     max,
@@ -1299,21 +1302,41 @@ fn parse_control_region(
         "checkbox" => {
             check_unknown_fields(
                 object,
-                &["variable", "label", "kind", "checked", "as_number"],
+                &[
+                    "variable",
+                    "label",
+                    "hide_name",
+                    "kind",
+                    "checked",
+                    "as_number",
+                    "on",
+                    "off",
+                    "unit",
+                ],
                 path,
             )?;
             let checked = require_bool(object, "checked", path)?;
             let as_number = optional_bool(object, "as_number", path)?.unwrap_or(false);
+            let on = optional_f64(object, "on", path)?.unwrap_or(1.0);
+            let off = optional_f64(object, "off", path)?.unwrap_or(0.0);
+            let unit = parse_control_optional_unit(object, path)?;
             Ok(ControlRegion {
                 variable,
                 label,
-                kind: ControlKind::CheckBox { checked, as_number },
+                hide_name,
+                kind: ControlKind::CheckBox {
+                    checked,
+                    as_number,
+                    on,
+                    off,
+                    unit,
+                },
             })
         }
         "combobox" => {
             check_unknown_fields(
                 object,
-                &["variable", "label", "kind", "selected", "rows"],
+                &["variable", "label", "hide_name", "kind", "selected", "rows"],
                 path,
             )?;
             let selected = parse_control_index(object, "selected", path)?;
@@ -1324,23 +1347,49 @@ fn parse_control_region(
             Ok(ControlRegion {
                 variable,
                 label,
+                hide_name,
                 kind: ControlKind::ComboBox { rows, selected },
             })
         }
         "textbox" => {
-            check_unknown_fields(object, &["variable", "label", "kind", "text", "unit"], path)?;
+            check_unknown_fields(
+                object,
+                &[
+                    "variable",
+                    "label",
+                    "hide_name",
+                    "kind",
+                    "text",
+                    "as_text",
+                    "unit",
+                ],
+                path,
+            )?;
             let text = require_string(object, "text", path)?.to_string();
+            let as_text = optional_bool(object, "as_text", path)?.unwrap_or(false);
             let unit = parse_control_optional_unit(object, path)?;
             Ok(ControlRegion {
                 variable,
                 label,
-                kind: ControlKind::TextBox { text, unit },
+                hide_name,
+                kind: ControlKind::TextBox {
+                    text,
+                    as_text,
+                    unit,
+                },
             })
         }
         "radiobutton" => {
             check_unknown_fields(
                 object,
-                &["variable", "label", "kind", "selected", "options"],
+                &[
+                    "variable",
+                    "label",
+                    "hide_name",
+                    "kind",
+                    "selected",
+                    "options",
+                ],
                 path,
             )?;
             let selected = parse_control_index(object, "selected", path)?;
@@ -1351,6 +1400,7 @@ fn parse_control_region(
             Ok(ControlRegion {
                 variable,
                 label,
+                hide_name,
                 kind: ControlKind::RadioButton { options, selected },
             })
         }
@@ -1395,8 +1445,13 @@ fn validate_control_unit(unit: &Option<String>, path: &JsonPath<'_>) -> Result<(
 }
 
 fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Result<(), McrabError> {
-    validate_identifier(&control.variable, &child_path(path, "variable"))?;
-    validate_control_label(&control.label, &child_path(path, "label"))?;
+    // A control without a name defines nothing, and the label is optional.
+    if !control.variable.is_empty() {
+        validate_identifier(&control.variable, &child_path(path, "variable"))?;
+    }
+    if !control.label.is_empty() {
+        validate_control_label(&control.label, &child_path(path, "label"))?;
+    }
     match &control.kind {
         ControlKind::Slider {
             min,
@@ -1420,7 +1475,17 @@ fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Resu
             }
             validate_control_unit(unit, &child_path(path, "unit"))?;
         }
-        ControlKind::CheckBox { .. } => {}
+        ControlKind::CheckBox { on, off, unit, .. } => {
+            for (key, value) in [("on", on), ("off", off)] {
+                if !value.is_finite() {
+                    return Err(validation(
+                        child_path(path, key),
+                        "expected a finite number",
+                    ));
+                }
+            }
+            validate_control_unit(unit, &child_path(path, "unit"))?;
+        }
         ControlKind::ComboBox { rows, selected } => {
             if rows.is_empty() || rows.len() > MAX_CONTROL_ROWS {
                 return Err(validation(
@@ -1447,18 +1512,19 @@ fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Resu
                 validate_control_unit(&row.unit, &child_path(&row_path, "unit"))?;
             }
         }
-        ControlKind::TextBox { text, unit } => {
+        ControlKind::TextBox {
+            text,
+            as_text,
+            unit,
+        } => {
             if text.len() > MAX_CONTROL_TEXT_LEN {
                 return Err(validation(
                     child_path(path, "text"),
                     format!("text exceeds maximum {MAX_CONTROL_TEXT_LEN} bytes"),
                 ));
             }
-            let trimmed = text.trim();
-            let value: f64 = trimmed.parse().map_err(|_| {
-                validation(child_path(path, "text"), "expected a finite numeric value")
-            })?;
-            if !value.is_finite() {
+            let number = text.trim().parse::<f64>().ok();
+            if !as_text && !number.is_some_and(f64::is_finite) {
                 return Err(validation(
                     child_path(path, "text"),
                     "expected a finite numeric value",
@@ -7943,6 +8009,10 @@ impl CanonicalWriter {
         self.separate_field(&mut first, field_indent);
         self.out.push_str("\"label\": ");
         self.push_json_string(&control.label, &child_path(path, "label"))?;
+        if control.hide_name {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"hide_name\": true");
+        }
         self.separate_field(&mut first, field_indent);
         self.out.push_str("\"kind\": ");
         self.push_json_string(control.control_kind_name(), &child_path(path, "kind"))?;
@@ -7973,13 +8043,32 @@ impl CanonicalWriter {
                     self.push_json_string(unit, &child_path(path, "unit"))?;
                 }
             }
-            ControlKind::CheckBox { checked, as_number } => {
+            ControlKind::CheckBox {
+                checked,
+                as_number,
+                on,
+                off,
+                unit,
+            } => {
                 self.separate_field(&mut first, field_indent);
                 self.out.push_str("\"checked\": ");
                 self.push_bool(*checked);
                 self.separate_field(&mut first, field_indent);
                 self.out.push_str("\"as_number\": ");
                 self.push_bool(*as_number);
+                for (key, number, usual) in [("on", *on, 1.0), ("off", *off, 0.0)] {
+                    if number != usual {
+                        self.separate_field(&mut first, field_indent);
+                        self.push_json_string(key, &child_path(path, key))?;
+                        self.out.push_str(": ");
+                        self.push_f64(number, &child_path(path, key))?;
+                    }
+                }
+                if let Some(unit) = unit {
+                    self.separate_field(&mut first, field_indent);
+                    self.out.push_str("\"unit\": ");
+                    self.push_json_string(unit, &child_path(path, "unit"))?;
+                }
             }
             ControlKind::ComboBox { rows, selected } => {
                 self.separate_field(&mut first, field_indent);
@@ -8011,10 +8100,18 @@ impl CanonicalWriter {
                     self.out.push(']');
                 }
             }
-            ControlKind::TextBox { text, unit } => {
+            ControlKind::TextBox {
+                text,
+                as_text,
+                unit,
+            } => {
                 self.separate_field(&mut first, field_indent);
                 self.out.push_str("\"text\": ");
                 self.push_json_string(text, &child_path(path, "text"))?;
+                if *as_text {
+                    self.separate_field(&mut first, field_indent);
+                    self.out.push_str("\"as_text\": true");
+                }
                 if let Some(unit) = unit {
                     self.separate_field(&mut first, field_indent);
                     self.out.push_str("\"unit\": ");
@@ -11389,6 +11486,7 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "load".into(),
                 label: "Load".into(),
+                hide_name: false,
                 kind: ControlKind::Slider {
                     min: 0.0,
                     max: 100.0,
@@ -11404,9 +11502,13 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "enabled".into(),
                 label: "Enabled".into(),
+                hide_name: false,
                 kind: ControlKind::CheckBox {
                     checked: true,
                     as_number: false,
+                    on: 1.0,
+                    off: 0.0,
+                    unit: None,
                 },
             }),
         );
@@ -11415,6 +11517,7 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "profile".into(),
                 label: "Beam profile".into(),
+                hide_name: false,
                 kind: ControlKind::ComboBox {
                     rows: vec![
                         ComboRow::new("IPE 100", 10.3, Some("cm^2")),
@@ -11429,8 +11532,10 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "factor".into(),
                 label: "Factor".into(),
+                hide_name: false,
                 kind: ControlKind::TextBox {
                     text: "2.5".into(),
+                    as_text: false,
                     unit: None,
                 },
             }),
@@ -11440,6 +11545,7 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "material".into(),
                 label: "Material".into(),
+                hide_name: false,
                 kind: ControlKind::RadioButton {
                     options: vec![
                         RadioOption::new("Steel", 235.0, Some("MPa")),
@@ -11466,6 +11572,7 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "bad".into(),
                 label: "Bad".into(),
+                hide_name: false,
                 kind: ControlKind::Slider {
                     min: 0.0,
                     max: 1.0,
@@ -11483,6 +11590,55 @@ mod tests {
     }
 
     #[test]
+    fn control_settings_survive_saving_and_plain_ones_stay_out_of_the_file() {
+        use crate::{ControlKind, ControlRegion};
+        let control = |variable: &str, hide_name, kind| {
+            RegionKind::Control(ControlRegion {
+                variable: variable.into(),
+                label: String::new(),
+                hide_name,
+                kind,
+            })
+        };
+        let check = |on, off, unit: Option<&str>| ControlKind::CheckBox {
+            checked: true,
+            as_number: true,
+            on,
+            off,
+            unit: unit.map(str::to_string),
+        };
+        let field = |text: &str, as_text| ControlKind::TextBox {
+            text: text.into(),
+            as_text,
+            unit: None,
+        };
+        let mut plain = Worksheet::new("Plain");
+        plain.add(
+            Position::default(),
+            control("", false, check(1.0, 0.0, None)),
+        );
+        plain.add(Position::default(), control("n", false, field("2", false)));
+        let text = to_mcrab_string(&plain).unwrap();
+        for key in ["hide_name", "\"on\"", "\"off\"", "as_text"] {
+            assert!(!text.contains(key), "{key} in {text}");
+        }
+        assert_eq!(from_mcrab_str(&text).unwrap(), plain);
+
+        let mut worksheet = Worksheet::new("Settings");
+        worksheet.add(
+            Position::default(),
+            control("w", true, check(1.5, 0.5, Some("kN"))),
+        );
+        worksheet.add(
+            Position::default(),
+            control("t", false, field("any \"text\"", true)),
+        );
+        let text = to_mcrab_string(&worksheet).unwrap();
+        assert_eq!(from_mcrab_str(&text).unwrap(), worksheet);
+        assert!(from_mcrab_str(&text.replace("\"as_text\": true", "\"as_text\": false")).is_err());
+    }
+
+    #[test]
     fn control_schema_rejects_invalid_payloads_strictly() {
         use crate::{ComboRow, ControlKind, ControlRegion, SliderOrientation};
 
@@ -11492,6 +11648,7 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "load".into(),
                 label: "Load".into(),
+                hide_name: false,
                 kind: ControlKind::Slider {
                     min: 0.0,
                     max: 100.0,
@@ -11507,6 +11664,7 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "profile".into(),
                 label: "Profile".into(),
+                hide_name: false,
                 kind: ControlKind::ComboBox {
                     rows: vec![
                         ComboRow::new("IPE 100", 10.3, Some("cm^2")),
@@ -11567,8 +11725,10 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "factor".into(),
                 label: "Factor".into(),
+                hide_name: false,
                 kind: ControlKind::TextBox {
                     text: "2.5".into(),
+                    as_text: false,
                     unit: None,
                 },
             }),

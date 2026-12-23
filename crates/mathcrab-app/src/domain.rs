@@ -1671,6 +1671,8 @@ pub fn region_specs_with_base(
                     table.clone(),
                 ));
             }
+            // Without a name there is nothing to define.
+            RegionKind::Control(control) if control.variable.is_empty() => {}
             RegionKind::Control(control) => {
                 used_ids.insert(region.id);
                 match control_definition(control) {

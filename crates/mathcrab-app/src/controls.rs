@@ -16,32 +16,7 @@ use mathcrab_document::{
 };
 use mathcrab_io::IoPolicy;
 
-/// Default horizontal slider width in points.
-pub const SLIDER_WIDTH_PT: f32 = 300.0;
-/// Default horizontal slider height in points.
-pub const SLIDER_HEIGHT_PT: f32 = 56.0;
-/// Default vertical slider width in points.
-pub const VERTICAL_SLIDER_WIDTH_PT: f32 = 96.0;
-/// Default vertical slider height in points.
-pub const VERTICAL_SLIDER_HEIGHT_PT: f32 = 200.0;
-/// Default checkbox width in points.
-pub const CHECKBOX_WIDTH_PT: f32 = 300.0;
-/// Default checkbox height in points.
-pub const CHECKBOX_HEIGHT_PT: f32 = 34.0;
-/// Default combo-box width in points.
-pub const COMBOBOX_WIDTH_PT: f32 = 300.0;
-/// Default combo-box height in points.
-pub const COMBOBOX_HEIGHT_PT: f32 = 62.0;
-/// Default text-box width in points.
-pub const TEXTBOX_WIDTH_PT: f32 = 300.0;
-/// Default text-box height in points.
-pub const TEXTBOX_HEIGHT_PT: f32 = 62.0;
-/// Default radio-group width in points.
-pub const RADIO_WIDTH_PT: f32 = 320.0;
-/// Height of one radio option row in points.
-pub const RADIO_ROW_HEIGHT_PT: f32 = 24.0;
-/// Base height of a radio-group label row in points.
-pub const RADIO_HEADER_HEIGHT_PT: f32 = 26.0;
+use crate::ribbon_model::InputControlTool;
 
 /// Data-import helper variant offered by the Input/Output Ribbon tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +91,7 @@ pub fn slider_control(
     ControlRegion {
         variable: variable.into(),
         label: label.into(),
+        hide_name: false,
         kind: ControlKind::Slider {
             min,
             max,
@@ -154,7 +130,14 @@ pub fn checkbox_control(
     ControlRegion {
         variable: variable.into(),
         label: label.into(),
-        kind: ControlKind::CheckBox { checked, as_number },
+        hide_name: false,
+        kind: ControlKind::CheckBox {
+            checked,
+            as_number,
+            on: 1.0,
+            off: 0.0,
+            unit: None,
+        },
     }
 }
 
@@ -169,6 +152,7 @@ pub fn combobox_control(
     ControlRegion {
         variable: variable.into(),
         label: label.into(),
+        hide_name: false,
         kind: ControlKind::ComboBox { rows, selected },
     }
 }
@@ -183,8 +167,10 @@ pub fn textbox_control(
     ControlRegion {
         variable: variable.into(),
         label: label.into(),
+        hide_name: false,
         kind: ControlKind::TextBox {
             text: text.into(),
+            as_text: false,
             unit: unit.map(str::to_string),
         },
     }
@@ -201,48 +187,48 @@ pub fn radiobutton_control(
     ControlRegion {
         variable: variable.into(),
         label: label.into(),
+        hide_name: false,
         kind: ControlKind::RadioButton { options, selected },
     }
 }
 
-/// Default steel-profile ComboBox rows (`value` is cross-sectional area).
-pub fn default_beam_profile_rows() -> Vec<ComboRow> {
-    vec![
-        ComboRow::new("IPE 100", 10.3, Some("cm^2")),
-        ComboRow::new("IPE 160", 20.1, Some("cm^2")),
-        ComboRow::new("IPE 200", 28.5, Some("cm^2")),
-        ComboRow::new("IPE 300", 53.8, Some("cm^2")),
-    ]
+/// Choices of a new drop-down or radio group, numbered from 1.
+pub fn default_choices<T>(new: impl Fn(String, f64, Option<&str>) -> T) -> Vec<T> {
+    (1..=3)
+        .map(|number| new(format!("Option {number}"), f64::from(number), None))
+        .collect()
 }
 
-/// Default material yield-strength RadioButton options.
-pub fn default_material_options() -> Vec<RadioOption> {
-    vec![
-        RadioOption::new("Steel S235", 235.0, Some("MPa")),
-        RadioOption::new("Aluminium 6061", 276.0, Some("MPa")),
-        RadioOption::new("Titanium Ti-6Al-4V", 880.0, Some("MPa")),
-    ]
-}
-
-/// Width and height in points for a control region's default layout.
-pub fn control_size(control: &ControlRegion) -> (f32, f32) {
-    match &control.kind {
-        ControlKind::Slider { orientation, .. } => match orientation {
-            SliderOrientation::Horizontal => (SLIDER_WIDTH_PT, SLIDER_HEIGHT_PT),
-            SliderOrientation::Vertical => (VERTICAL_SLIDER_WIDTH_PT, VERTICAL_SLIDER_HEIGHT_PT),
-        },
-        ControlKind::CheckBox { .. } => (CHECKBOX_WIDTH_PT, CHECKBOX_HEIGHT_PT),
-        ControlKind::ComboBox { .. } => (COMBOBOX_WIDTH_PT, COMBOBOX_HEIGHT_PT),
-        ControlKind::TextBox { .. } => (TEXTBOX_WIDTH_PT, TEXTBOX_HEIGHT_PT),
-        ControlKind::RadioButton { options, .. } => (
-            RADIO_WIDTH_PT,
-            RADIO_HEADER_HEIGHT_PT + RADIO_ROW_HEIGHT_PT * options.len() as f32,
-        ),
+/// A control as it is inserted: without a name, a label or a unit.
+pub fn new_control(tool: InputControlTool) -> ControlRegion {
+    match tool {
+        InputControlTool::Slider => slider_control("", "", 0.0, 100.0, 1.0, 0.0, None),
+        InputControlTool::CheckBox => checkbox_control("", "", false, true),
+        InputControlTool::ComboBox => combobox_control("", "", default_choices(ComboRow::new), 0),
+        InputControlTool::TextBox => textbox_control("", "", "0", None),
+        InputControlTool::RadioButton => {
+            radiobutton_control("", "", default_choices(RadioOption::new), 0)
+        }
     }
 }
 
-/// Accessible description of a control region including its bound variable and
-/// current readout.
+/// Width and height in points of a control that was not resized.
+pub fn control_size(control: &ControlRegion) -> (f32, f32) {
+    let size = crate::control_layout::layout_control(control, None).size;
+    (size.width, size.height)
+}
+
+/// Label and name of a control, for screen readers.
+pub fn control_title(control: &ControlRegion) -> String {
+    match (control.label.as_str(), control.variable.as_str()) {
+        ("", "") => "Control without a name".to_string(),
+        ("", name) => name.to_string(),
+        (label, "") => label.to_string(),
+        (label, name) => format!("{label} ({name})"),
+    }
+}
+
+/// Accessible description of a control region with its name and value.
 pub fn control_accessible_label(control: &ControlRegion) -> String {
     let kind = match &control.kind {
         ControlKind::Slider { .. } => "slider",
@@ -252,16 +238,14 @@ pub fn control_accessible_label(control: &ControlRegion) -> String {
         ControlKind::RadioButton { .. } => "radio group",
     };
     format!(
-        "{} {} bound to {}: {}",
-        control.label,
-        kind,
-        control.variable,
+        "{} {kind}: {}",
+        control_title(control),
         control.value_readout()
     )
 }
 
 /// Definition source and AST for a control region, with a readable error for
-/// invalid TextBox content or unknown units.
+/// a missing name, invalid text or unknown units.
 pub fn control_definition(control: &ControlRegion) -> Result<(String, Statement), String> {
     control.definition_statement()
 }
@@ -282,7 +266,9 @@ pub fn worksheet_defined_names(worksheet: &Worksheet) -> BTreeSet<String> {
                 }
             }
             RegionKind::Control(control) => {
-                names.insert(control.variable.clone());
+                if !control.variable.is_empty() {
+                    names.insert(control.variable.clone());
+                }
             }
             RegionKind::RichText(document) => {
                 for embedded in document.embedded_math() {
@@ -344,7 +330,9 @@ pub fn snap_slider_value(min: f64, max: f64, step: f64, value: f64) -> f64 {
     }
     let clamped = value.clamp(min, max);
     let steps = ((clamped - min) / step).round();
+    // Without the noise of binary fractions: 0.3, not 0.30000000000000004.
     let snapped = min + steps * step;
+    let snapped = format!("{snapped:.12e}").parse().unwrap_or(snapped);
     if snapped < min {
         min
     } else if snapped > max {
@@ -382,32 +370,6 @@ pub fn set_slider_value(worksheet: &mut Worksheet, id: u64, value: f64) -> bool 
         return false;
     }
     *current = next;
-    true
-}
-
-/// Update a slider control's orientation.
-pub fn set_slider_orientation(
-    worksheet: &mut Worksheet,
-    id: u64,
-    orientation: SliderOrientation,
-) -> bool {
-    let Some(region) = worksheet.region_mut(id) else {
-        return false;
-    };
-    let RegionKind::Control(control) = &mut region.kind else {
-        return false;
-    };
-    let ControlKind::Slider {
-        orientation: current,
-        ..
-    } = &mut control.kind
-    else {
-        return false;
-    };
-    if *current == orientation {
-        return false;
-    }
-    *current = orientation;
     true
 }
 
@@ -454,45 +416,27 @@ pub fn set_combobox_selected(worksheet: &mut Worksheet, id: u64, selected: usize
     true
 }
 
-/// Update a text-box control's text value.
-pub fn set_textbox_text(worksheet: &mut Worksheet, id: u64, text: impl Into<String>) -> bool {
-    let text = text.into();
-    let Some(region) = worksheet.region_mut(id) else {
-        return false;
-    };
-    let RegionKind::Control(control) = &mut region.kind else {
-        return false;
-    };
-    let ControlKind::TextBox { text: current, .. } = &mut control.kind else {
-        return false;
-    };
-    if *current == text {
-        return false;
+/// Replace all settings of a control.
+pub fn set_control(worksheet: &mut Worksheet, id: u64, next: ControlRegion) -> bool {
+    match crate::document_regions::find_region_mut(worksheet, id).map(|region| &mut region.kind) {
+        Some(RegionKind::Control(control)) if *control != next => {
+            *control = next;
+            true
+        }
+        _ => false,
     }
-    *current = text;
-    true
 }
 
-/// Update a radio-button group's selected option.
-pub fn set_radiobutton_selected(worksheet: &mut Worksheet, id: u64, selected: usize) -> bool {
-    let Some(region) = worksheet.region_mut(id) else {
-        return false;
-    };
-    let RegionKind::Control(control) = &mut region.kind else {
-        return false;
-    };
-    let ControlKind::RadioButton {
-        options,
-        selected: current,
-    } = &mut control.kind
-    else {
-        return false;
-    };
-    if selected >= options.len() || *current == selected {
-        return false;
+/// Show or hide the `name :=` in front of a control. Returns whether it is
+/// hidden now.
+pub fn toggle_control_name(worksheet: &mut Worksheet, id: u64) -> Option<bool> {
+    match &mut crate::document_regions::find_region_mut(worksheet, id)?.kind {
+        RegionKind::Control(control) => {
+            control.hide_name = !control.hide_name;
+            Some(control.hide_name)
+        }
+        _ => None,
     }
-    *current = selected;
-    true
 }
 
 /// Find the base directory used for worksheet-relative file paths.
@@ -624,7 +568,12 @@ mod tests {
         env.exec(&stmt).unwrap();
         assert_eq!(env.get("factor"), Some(&Value::Number(Number::Real(3.5))));
 
-        let radio = radiobutton_control("fy", "Material", default_material_options(), 0);
+        let radio = radiobutton_control(
+            "fy",
+            "Material",
+            vec![RadioOption::new("S235", 235.0, Some("MPa"))],
+            0,
+        );
         let (source, stmt) = control_definition(&radio).unwrap();
         assert_eq!(source, "fy := 235 MPa");
         let mut env = mathcrab_core::Environment::new();
@@ -692,21 +641,11 @@ mod tests {
         assert!(!set_checkbox_checked(&mut ws, id, true));
         assert!(set_checkbox_checked(&mut ws, id, false));
 
-        let combo = combobox_control("profile", "Profile", default_beam_profile_rows(), 0);
+        let combo = combobox_control("profile", "Profile", default_choices(ComboRow::new), 0);
         let id = ws.add(Position::default(), RegionKind::Control(combo));
         assert!(set_combobox_selected(&mut ws, id, 2));
         assert!(!set_combobox_selected(&mut ws, id, 99));
         assert!(set_combobox_selected(&mut ws, id, 1));
-
-        let text = textbox_control("factor", "Factor", "1", None);
-        let id = ws.add(Position::default(), RegionKind::Control(text));
-        assert!(set_textbox_text(&mut ws, id, "2.5"));
-        assert!(!set_textbox_text(&mut ws, id, "2.5"));
-
-        let radio = radiobutton_control("fy", "Material", default_material_options(), 0);
-        let id = ws.add(Position::default(), RegionKind::Control(radio));
-        assert!(set_radiobutton_selected(&mut ws, id, 1));
-        assert!(!set_radiobutton_selected(&mut ws, id, 5));
     }
 
     #[test]
