@@ -21,10 +21,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Symbolic `expand`, `factor`, `parfrac`, `simplify`, `collect` and
   `substitute` use packed monomials, 64-bit exact arithmetic and canonical-form
   detection.
+- Program loops, sums and integrands run on a register machine that takes simple
+  `for` loops and sums 64 iterations at a time (about 10x faster), and scalar and
+  unit arithmetic evaluates about 1.8x faster. A recursive function of real
+  numbers without side effects remembers the values it has already returned, so
+  a definition like `fib(n - 1) + fib(n - 2)` no longer takes exponential time.
+- `svd` is about 4x faster, `inv`, `lu`, `cholesky`, `cfft` and `Radau` about 2x,
+  and `det`, `qr` and `eigenvals` about 1.5x on 60x60 matrices.
+- Symbolic `simplify`, `expand`, `factor`, `parfrac`, `collect` and `substitute`
+  are another 2x to 3.7x faster. Polynomials are sorted term lists, products
+  expand in 64-bit packed form, and rewriting touches only changed terms.
+- `mathcrab-bench --filter` accepts alternatives, as in `"parser|symbolic"`.
 
 ### Changed
-- Exact `simplify` now returns a result for some inputs that used to fail with
-  "overflow in rational multiplication".
+- Exact symbolic commands now return a result for some inputs that used to fail
+  with an overflow or a size-limit error.
+- Eigenvectors and singular vectors of matrices larger than 16x16 may have the
+  opposite sign, and dense linear algebra and FFT results may differ in the last
+  digits.
 - Redesigned the top chrome in Mathcrab's own style: a tab strip with folder
   tabs and an amber unsaved-changes dot, a command bar with a coral underline on
   the active Ribbon tab and a primary Calculate button, and a Ribbon with flat

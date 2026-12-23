@@ -1,15 +1,16 @@
 //! Fourier transforms, window functions, convolution, and spectral analysis.
 
-use std::cell::RefCell;
 use std::f64::consts::PI;
 
 use crate::error::ValueError;
-use crate::numeric::Number;
+use crate::numeric::{Complex, Number};
 use crate::value::{Value, ValueKind};
 
 use super::fitting::least_squares;
 use super::util::{real_integer, wrong_arity};
 use super::{complex_scalar, real_scalar, roll_index};
+
+mod fft;
 
 type ArrayShape = Option<(usize, usize)>;
 type ComplexArray = (ArrayShape, Vec<C64>);
@@ -94,85 +95,16 @@ pub(crate) fn dispatch(
 }
 
 // ---------------------------------------------------------------------------
-// Complex FFT core (radix-2 and Bluestein)
+// Complex FFT core (powers of two and Bluestein)
 // ---------------------------------------------------------------------------
 
-/// Longest transform whose twiddle factors are kept for the next call.
-const MAX_CACHED_TWIDDLES: usize = 1 << 16;
-
-thread_local! {
-    /// Factors of the most recent transform length on this thread.
-    static TWIDDLES: RefCell<Vec<C64>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Forward twiddle factors `exp(-2πi j / len)` for `j < len / 2`, stage by
-/// stage for `len = 2, 4, …, n`, `n - 1` in total.
-fn twiddle_factors(n: usize) -> Vec<C64> {
-    let half = n / 2;
-    let last: Vec<C64> = (0..half)
-        .map(|j| C64::from_polar(1.0, -2.0 * PI * j as f64 / n as f64))
-        .collect();
-    let mut factors = Vec::with_capacity(n - 1);
-    let mut stride = half;
-    while stride > 0 {
-        factors.extend(last.iter().step_by(stride));
-        stride /= 2;
-    }
-    factors
-}
-
-fn fft_radix2(input: &[C64], sign: f64) -> Vec<C64> {
-    let n = input.len();
-    if n <= 1 {
-        return input.to_vec();
-    }
-    let shift = usize::BITS - n.trailing_zeros();
-    let mut out: Vec<C64> = (0..n)
-        .map(|index| input[index.reverse_bits() >> shift])
-        .collect();
-    TWIDDLES.with_borrow_mut(|cache| {
-        if cache.len() + 1 != n {
-            *cache = twiddle_factors(n);
-        }
-        if sign < 0.0 {
-            butterflies(&mut out, cache, |w| w);
-        } else {
-            butterflies(&mut out, cache, C64::conj);
-        }
-        if n > MAX_CACHED_TWIDDLES {
-            *cache = Vec::new();
-        }
-    });
-    out
-}
-
-/// Combine bit-reversed data stage by stage, applying `direction` to every
-/// forward twiddle factor.
-#[inline]
-fn butterflies(data: &mut [C64], factors: &[C64], direction: impl Fn(C64) -> C64) {
-    let mut half = 1;
-    let mut rest = factors;
-    while 2 * half <= data.len() {
-        let (stage, later) = rest.split_at(half);
-        rest = later;
-        for block in data.chunks_exact_mut(2 * half) {
-            let (low, high) = block.split_at_mut(half);
-            for ((a, b), &w) in low.iter_mut().zip(high).zip(stage) {
-                let u = *a;
-                let v = b.mul(direction(w));
-                *a = u.add(v);
-                *b = u.sub(v);
-            }
-        }
-        half *= 2;
-    }
-}
-
-fn bluestein_chirp(k: usize, n: usize, sign: f64) -> C64 {
-    let modulus = 2u128 * n as u128;
-    let kk = (k as u128 * k as u128) % modulus;
-    let angle = sign * PI * kk as f64 / n as f64;
-    C64::from_polar(1.0, angle)
+/// `exp(sign πi k² / n)` for `k < n`.
+fn bluestein_chirp(n: usize, sign: f64) -> Vec<C64> {
+    let modulus = 2 * n as u64;
+    let angle = |k: u64| sign * PI * (k * k % modulus) as f64 / n as f64;
+    (0..n as u64)
+        .map(|k| C64::from_polar(1.0, angle(k)))
+        .collect()
 }
 
 fn dft_1d(input: &[C64], sign: f64) -> Result<Vec<C64>, ValueError> {
@@ -189,32 +121,31 @@ fn dft_1d(input: &[C64], sign: f64) -> Result<Vec<C64>, ValueError> {
         ));
     }
     if n.is_power_of_two() {
-        return Ok(fft_radix2(input, sign));
+        return Ok(fft::transform(input, sign));
     }
-    // Bluestein's algorithm reduces the general-length DFT to a radix-2
+    // Bluestein's algorithm reduces the general-length DFT to a power-of-two
     // convolution of length M >= 2N - 1.
     let m = (2 * n - 1).next_power_of_two();
+    let chirp = bluestein_chirp(n, sign);
     let mut a = vec![C64::zero(); m];
-    for k in 0..n {
-        let chirp = bluestein_chirp(k, n, sign);
-        a[k] = input[k].mul(chirp);
+    for ((slot, x), &w) in a.iter_mut().zip(input).zip(&chirp) {
+        *slot = x.mul(w);
     }
     let mut b = vec![C64::zero(); m];
-    for k in 0..n {
-        let chirp = bluestein_chirp(k, n, sign).conj();
-        b[k] = chirp;
-        if k > 0 {
-            b[m - k] = chirp;
-        }
+    b[0] = chirp[0].conj();
+    for (k, w) in chirp.iter().enumerate().skip(1) {
+        b[k] = w.conj();
+        b[m - k] = w.conj();
     }
-    let fa = fft_radix2(&a, -1.0);
-    let fb = fft_radix2(&b, -1.0);
-    let fc: Vec<C64> = fa.iter().zip(fb.iter()).map(|(x, y)| x.mul(*y)).collect();
-    let c = fft_radix2(&fc, 1.0);
+    let mut spectrum = fft::transform(&a, -1.0);
+    for (x, y) in spectrum.iter_mut().zip(fft::transform(&b, -1.0)) {
+        *x = x.mul(y);
+    }
+    let convolution = fft::transform(&spectrum, 1.0);
     let inv_m = 1.0 / m as f64;
     let mut out = Vec::with_capacity(n);
-    for (k, value) in c.iter().enumerate().take(n) {
-        let value = value.scale(inv_m).mul(bluestein_chirp(k, n, sign));
+    for (value, &w) in convolution.iter().zip(&chirp) {
+        let value = value.scale(inv_m).mul(w);
         if !value.re.is_finite() || !value.im.is_finite() {
             return Err(ValueError::NonFiniteResult);
         }
@@ -243,36 +174,31 @@ fn dft_2d(data: &mut [C64], rows: usize, cols: usize, sign: f64) -> Result<(), V
     Ok(())
 }
 
+fn complex_element(value: &Value) -> Result<C64, ValueError> {
+    complex_scalar(value).map(|(re, im)| C64::new(re, im))
+}
+
 fn parse_complex_array(value: &Value, allow_scalar: bool) -> Result<ComplexArray, ValueError> {
+    let collect = |items: &[Value]| -> Result<Vec<C64>, ValueError> {
+        let mut out = vec![C64::zero(); items.len()];
+        for (slot, item) in out.iter_mut().zip(items) {
+            *slot = match item {
+                Value::Number(Number::Real(re)) => C64::new(*re, 0.0),
+                item => complex_element(item)?,
+            };
+        }
+        Ok(out)
+    };
     match value {
-        Value::Number(_) if allow_scalar => {
-            let (re, im) = complex_scalar(value)?;
-            Ok((None, vec![C64::new(re, im)]))
-        }
-        Value::Vector(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let (re, im) = complex_scalar(item)?;
-                out.push(C64::new(re, im));
-            }
-            Ok((None, out))
-        }
+        Value::Number(_) if allow_scalar => Ok((None, vec![complex_element(value)?])),
+        Value::Vector(items) => Ok((None, collect(items)?)),
         Value::Matrix(matrix) => {
-            let mut out = Vec::with_capacity(matrix.data.len());
-            for item in &matrix.data {
-                let (re, im) = complex_scalar(item)?;
-                out.push(C64::new(re, im));
-            }
-            Ok((Some((matrix.rows, matrix.cols)), out))
+            let shape = Some((matrix.rows, matrix.cols));
+            Ok((shape, collect(&matrix.data)?))
         }
         Value::Range(range) => {
-            let mut out = Vec::with_capacity(range.len());
-            for i in 0..range.len() {
-                let item = range.element(i)?;
-                let (re, im) = complex_scalar(&item)?;
-                out.push(C64::new(re, im));
-            }
-            Ok((None, out))
+            let items = (0..range.len()).map(|i| complex_element(&range.element(i)?));
+            Ok((None, items.collect::<Result<_, _>>()?))
         }
         other => Err(ValueError::TypeMismatch {
             expected: "a vector or matrix",
@@ -281,32 +207,42 @@ fn parse_complex_array(value: &Value, allow_scalar: bool) -> Result<ComplexArray
     }
 }
 
-fn build_complex_array(shape: Option<(usize, usize)>, values: &[C64]) -> Result<Value, ValueError> {
-    let mut data = Vec::with_capacity(values.len());
-    for value in values {
-        if !value.re.is_finite() || !value.im.is_finite() {
-            return Err(ValueError::NonFiniteResult);
-        }
-        data.push(Value::Number(Number::complex(value.re, value.im)?));
+/// Arrange scalars, all of them finite, as a vector or matrix.
+fn build_array(
+    shape: ArrayShape,
+    finite: bool,
+    scalars: impl Iterator<Item = Number>,
+) -> Result<Value, ValueError> {
+    if !finite {
+        return Err(ValueError::NonFiniteResult);
     }
+    let data = scalars.map(Value::Number).collect();
     match shape {
         Some((rows, cols)) => Value::matrix(rows, cols, data),
-        None => Value::vector(data),
+        None => Ok(Value::Vector(data)),
     }
 }
 
-fn build_real_array(shape: Option<(usize, usize)>, values: &[f64]) -> Result<Value, ValueError> {
-    let mut data = Vec::with_capacity(values.len());
-    for &value in values {
-        if !value.is_finite() {
-            return Err(ValueError::NonFiniteResult);
+fn build_complex_array(shape: ArrayShape, values: &[C64]) -> Result<Value, ValueError> {
+    let finite = values.iter().fold(true, |finite, value| {
+        finite & value.re.is_finite() & value.im.is_finite()
+    });
+    let scalar = |value: &C64| {
+        // Adding zero turns -0.0 into +0.0.
+        let (re, im) = (value.re + 0.0, value.im + 0.0);
+        if im == 0.0 {
+            Number::Real(re)
+        } else {
+            Number::Complex(Complex { re, im })
         }
-        data.push(Value::Number(Number::real(value)?));
-    }
-    match shape {
-        Some((rows, cols)) => Value::matrix(rows, cols, data),
-        None => Value::vector(data),
-    }
+    };
+    build_array(shape, finite, values.iter().map(scalar))
+}
+
+fn build_real_array(shape: ArrayShape, values: &[f64]) -> Result<Value, ValueError> {
+    let finite = values.iter().all(|value| value.is_finite());
+    let scalar = |value: &f64| Number::Real(value + 0.0);
+    build_array(shape, finite, values.iter().map(scalar))
 }
 
 fn real_input_vector(value: &Value, label: &'static str) -> Result<Vec<f64>, ValueError> {

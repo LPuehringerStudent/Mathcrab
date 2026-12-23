@@ -100,11 +100,6 @@ pub(crate) struct ScalarMeta {
 }
 
 impl ScalarMeta {
-    /// Whether values are plain numbers without a unit.
-    pub(crate) fn is_plain(&self) -> bool {
-        self.dim.is_dimensionless() && self.display.is_none()
-    }
-
     pub(crate) fn from_value(
         value: &Value,
         expected: &'static str,
