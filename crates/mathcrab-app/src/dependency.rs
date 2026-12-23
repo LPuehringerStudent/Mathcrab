@@ -7,6 +7,7 @@
 //! implicit self-binding for bounded recursion). Forward references and
 //! unknown names stay unresolved and are reported when the region evaluates.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mathcrab_core::{Expr, Statement, function_doc, lookup_unit_info};
@@ -72,6 +73,9 @@ pub struct StatementSymbols {
     /// True when expression traversal hit [`MAX_EXPR_NODES`].
     pub truncated: bool,
 }
+
+/// One region of a graph: its statements and plot expressions.
+pub(crate) type RegionInput<'a> = (RegionId, Cow<'a, [Statement]>, &'a [String]);
 
 /// Static dependency graph over worksheet regions in reading order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -475,15 +479,9 @@ impl DependencyIndex {
     /// empty math regions; those still appear in [`Self::order`] so callers
     /// can keep deterministic plans and reading-order positions.
     pub fn build(regions: &[(RegionId, Option<Statement>)]) -> Self {
-        let inputs: Vec<(RegionId, Vec<Statement>, Vec<String>)> = regions
+        let inputs: Vec<RegionInput<'_>> = regions
             .iter()
-            .map(|(id, statement)| {
-                (
-                    *id,
-                    statement.iter().cloned().collect::<Vec<Statement>>(),
-                    Vec::new(),
-                )
-            })
+            .map(|(id, statement)| (*id, Cow::Borrowed(statement.as_slice()), &[][..]))
             .collect();
         Self::build_combined(&inputs)
     }
@@ -491,9 +489,9 @@ impl DependencyIndex {
     /// Build the dependency index when one region (such as an input table)
     /// contributes multiple synthetic definition statements.
     pub fn build_multi(regions: &[(RegionId, Vec<Statement>)]) -> Self {
-        let inputs: Vec<(RegionId, Vec<Statement>, Vec<String>)> = regions
+        let inputs: Vec<RegionInput<'_>> = regions
             .iter()
-            .map(|(id, statements)| (*id, statements.clone(), Vec::new()))
+            .map(|(id, statements)| (*id, Cow::Borrowed(&statements[..]), &[][..]))
             .collect();
         Self::build_combined(&inputs)
     }
@@ -505,13 +503,13 @@ impl DependencyIndex {
     /// used only for dependency edges, so editing an upstream definition marks
     /// dependent plots dirty alongside math regions.
     pub fn build_with_plots(regions: &[(RegionId, Option<Statement>, Vec<String>)]) -> Self {
-        let inputs: Vec<(RegionId, Vec<Statement>, Vec<String>)> = regions
+        let inputs: Vec<RegionInput<'_>> = regions
             .iter()
             .map(|(id, statement, plot_expressions)| {
                 (
                     *id,
-                    statement.iter().cloned().collect::<Vec<Statement>>(),
-                    plot_expressions.clone(),
+                    Cow::Borrowed(statement.as_slice()),
+                    &plot_expressions[..],
                 )
             })
             .collect();
@@ -520,12 +518,12 @@ impl DependencyIndex {
 
     /// Build the dependency index from zero or more synthetic statements per
     /// region plus optional plot trace/axis expressions.
-    pub(crate) fn build_combined(regions: &[(RegionId, Vec<Statement>, Vec<String>)]) -> Self {
+    pub(crate) fn build_combined(regions: &[RegionInput<'_>]) -> Self {
         let mut index = Self::default();
         let mut current: BTreeMap<String, RegionId> = BTreeMap::new();
 
         for (region_id, statements, plot_expressions) in regions {
-            if index.order.contains(region_id) {
+            if index.dependencies.contains_key(region_id) {
                 continue;
             }
             index.order.push(*region_id);
@@ -694,8 +692,9 @@ impl DependencyIndex {
     ) -> BTreeSet<RegionId> {
         let mut visited = BTreeSet::new();
         let mut queue = VecDeque::new();
+        let known: BTreeSet<RegionId> = self.order.iter().copied().collect();
         for root in roots {
-            if include_roots && self.order.contains(&root) {
+            if include_roots && known.contains(&root) {
                 visited.insert(root);
             }
             queue.push_back(root);

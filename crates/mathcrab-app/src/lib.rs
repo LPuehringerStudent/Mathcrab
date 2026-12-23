@@ -41,6 +41,7 @@ pub mod include_sheets;
 pub mod layout_map;
 pub mod page_presentation;
 pub mod page_setup;
+mod pdf_fonts;
 pub mod platform;
 pub mod plot_ui;
 pub mod prefs;

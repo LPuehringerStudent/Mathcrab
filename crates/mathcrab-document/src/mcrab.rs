@@ -137,9 +137,9 @@ use mathcrab_plot::{
     MarkerOrientation, MarkerSpec, Plot, Plot3DSpec, PlotKind, Projection, SymbolKind, TraceDomain,
     TraceSpec, TraceStyle,
 };
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::{Number, Value};
 
+use crate::json_value::{self, JsonObject, JsonValue};
 use crate::richtext::{
     InlineNode, ListKind, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE_PT, MAX_HYPERLINK_URL_BYTES,
     MAX_INDENT_LEVEL, MAX_RICH_TEXT_EMBEDDED_MATH, MAX_RICH_TEXT_HYPERLINK_RUNS,
@@ -768,114 +768,8 @@ fn validate_relative_path(
 // Strict JSON parsing
 // ---------------------------------------------------------------------------
 
-struct StrictValueSeed {
-    depth: usize,
-}
-
-impl<'de> DeserializeSeed<'de> for StrictValueSeed {
-    type Value = Value;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(StrictValueVisitor { depth: self.depth })
-    }
-}
-
-struct StrictValueVisitor {
-    depth: usize,
-}
-
-impl<'de> Visitor<'de> for StrictValueVisitor {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON value")
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(Value::Bool(value))
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(Value::Number(Number::from(value)))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(Value::Number(Number::from(value)))
-    }
-
-    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Number::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom("non-finite JSON number"))
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(Value::String(value.to_string()))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-        Ok(Value::String(value))
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(de::Error::custom(format!(
-                "JSON nesting exceeds maximum depth {MAX_JSON_DEPTH}"
-            )));
-        }
-        let mut values = Vec::new();
-        while let Some(value) = seq.next_element_seed(StrictValueSeed {
-            depth: self.depth + 1,
-        })? {
-            values.push(value);
-        }
-        Ok(Value::Array(values))
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(de::Error::custom(format!(
-                "JSON nesting exceeds maximum depth {MAX_JSON_DEPTH}"
-            )));
-        }
-        let mut values = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if values.contains_key(&key) {
-                return Err(de::Error::custom(format!("duplicate object key {key:?}")));
-            }
-            let value = map.next_value_seed(StrictValueSeed {
-                depth: self.depth + 1,
-            })?;
-            values.insert(key, value);
-        }
-        Ok(Value::Object(values))
-    }
-}
-
-fn parse_strict_json(text: &str) -> Result<Value, McrabError> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    deserializer.disable_recursion_limit();
-    let value = StrictValueSeed { depth: 1 }
-        .deserialize(&mut deserializer)
-        .map_err(map_json_error)?;
-    deserializer.end().map_err(map_json_error)?;
-    Ok(value)
+fn parse_strict_json(text: &str) -> Result<JsonValue<'_>, McrabError> {
+    json_value::parse_strict(text, MAX_JSON_DEPTH).map_err(map_json_error)
 }
 
 fn map_json_error(error: serde_json::Error) -> McrabError {
@@ -892,21 +786,21 @@ fn map_json_error(error: serde_json::Error) -> McrabError {
 // ---------------------------------------------------------------------------
 
 fn expect_object<'a>(
-    value: &'a Value,
+    value: &'a JsonValue<'a>,
     path: &JsonPath<'_>,
-) -> Result<&'a Map<String, Value>, McrabError> {
+) -> Result<&'a JsonObject<'a>, McrabError> {
     value
         .as_object()
         .ok_or_else(|| validation(path, "expected a JSON object"))
 }
 
 fn check_unknown_fields(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     allowed: &[&str],
     path: &JsonPath<'_>,
 ) -> Result<(), McrabError> {
     for key in object.keys() {
-        if !allowed.contains(&key.as_str()) {
+        if !allowed.contains(&key) {
             return Err(validation(
                 child_path(path, key),
                 format!("unknown field {key:?}"),
@@ -917,17 +811,17 @@ fn check_unknown_fields(
 }
 
 fn require_field<'a>(
-    object: &'a Map<String, Value>,
+    object: &'a JsonObject<'a>,
     key: &str,
     path: &JsonPath<'_>,
-) -> Result<&'a Value, McrabError> {
+) -> Result<&'a JsonValue<'a>, McrabError> {
     object
         .get(key)
         .ok_or_else(|| validation(child_path(path, key), "missing required field"))
 }
 
 fn require_string<'a>(
-    object: &'a Map<String, Value>,
+    object: &'a JsonObject<'a>,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<&'a str, McrabError> {
@@ -938,11 +832,7 @@ fn require_string<'a>(
         .ok_or_else(|| validation(field_path, "expected a string"))
 }
 
-fn require_bool(
-    object: &Map<String, Value>,
-    key: &str,
-    path: &JsonPath<'_>,
-) -> Result<bool, McrabError> {
+fn require_bool(object: &JsonObject, key: &str, path: &JsonPath<'_>) -> Result<bool, McrabError> {
     let field_path = child_path(path, key);
     let value = require_field(object, key, path)?;
     value
@@ -950,11 +840,7 @@ fn require_bool(
         .ok_or_else(|| validation(field_path, "expected a boolean"))
 }
 
-fn require_u64(
-    object: &Map<String, Value>,
-    key: &str,
-    path: &JsonPath<'_>,
-) -> Result<u64, McrabError> {
+fn require_u64(object: &JsonObject, key: &str, path: &JsonPath<'_>) -> Result<u64, McrabError> {
     let field_path = child_path(path, key);
     let value = require_field(object, key, path)?;
     value.as_u64().ok_or_else(|| {
@@ -965,11 +851,7 @@ fn require_u64(
     })
 }
 
-fn require_f64(
-    object: &Map<String, Value>,
-    key: &str,
-    path: &JsonPath<'_>,
-) -> Result<f64, McrabError> {
+fn require_f64(object: &JsonObject, key: &str, path: &JsonPath<'_>) -> Result<f64, McrabError> {
     let field_path = child_path(path, key);
     let value = require_field(object, key, path)?;
     let number = value
@@ -1287,26 +1169,26 @@ fn validate_include_data(path_value: &str, path: &JsonPath<'_>) -> Result<(), Mc
 }
 
 fn parse_control_optional_unit(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
 ) -> Result<Option<String>, McrabError> {
     match object.get("unit") {
         None => Ok(None),
-        Some(Value::String(unit)) => {
+        Some(JsonValue::String(unit)) => {
             if unit.trim().is_empty() {
                 return Err(validation(
                     child_path(path, "unit"),
                     "expected a non-empty unit symbol",
                 ));
             }
-            Ok(Some(unit.clone()))
+            Ok(Some(unit.to_string()))
         }
         Some(_) => Err(validation(child_path(path, "unit"), "expected a string")),
     }
 }
 
 fn parse_control_index(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<usize, McrabError> {
@@ -1319,7 +1201,7 @@ fn parse_control_index(
 }
 
 fn parse_control_named_rows(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Vec<(String, f64, Option<String>)>, McrabError> {
@@ -1353,7 +1235,10 @@ fn parse_control_named_rows(
     Ok(rows)
 }
 
-fn parse_control_region(value: &Value, path: &JsonPath<'_>) -> Result<ControlRegion, McrabError> {
+fn parse_control_region(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<ControlRegion, McrabError> {
     let object = expect_object(value, path)?;
     let variable = require_string(object, "variable", path)?.to_string();
     let label = require_string(object, "label", path)?.to_string();
@@ -1671,24 +1556,24 @@ fn validate_header_footer(set: &HeaderFooterSet) -> Result<(), McrabError> {
     Ok(())
 }
 
-fn parse_worksheet(object: &Map<String, Value>) -> Result<Worksheet, McrabError> {
+fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
     let found_format = match object.get("format") {
         None => "missing".to_string(),
-        Some(Value::String(value)) => format!("{value:?}"),
+        Some(JsonValue::String(value)) => format!("{value:?}"),
         Some(_) => "<non-string>".to_string(),
     };
-    if object.get("format").and_then(Value::as_str) != Some(FORMAT_NAME) {
+    if object.get("format").and_then(JsonValue::as_str) != Some(FORMAT_NAME) {
         return Err(McrabError::UnsupportedFormat(found_format));
     }
 
     let found_version = match object.get("version") {
         None => "missing".to_string(),
-        Some(Value::Number(number)) => number.to_string(),
-        Some(Value::String(value)) => format!("{value:?}"),
-        Some(other) => other.to_string(),
+        Some(JsonValue::Number(number)) => number.to_string(),
+        Some(JsonValue::String(value)) => format!("{value:?}"),
+        Some(other) => other.to_serde().to_string(),
     };
     match object.get("version") {
-        Some(Value::Number(number)) => match number.as_u64() {
+        Some(JsonValue::Number(number)) => match number.as_u64() {
             Some(version) if version <= u64::from(MAX_SUPPORTED_VERSION) => {}
             _ => {
                 return Err(McrabError::UnsupportedVersion {
@@ -1850,7 +1735,7 @@ struct ParsedRegion {
     region: Region,
 }
 
-fn parse_pages(value: &Value) -> Result<Vec<Page>, McrabError> {
+fn parse_pages(value: &JsonValue) -> Result<Vec<Page>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation("pages", "expected an array of pages"))?;
@@ -1880,7 +1765,7 @@ fn parse_pages(value: &Value) -> Result<Vec<Page>, McrabError> {
 }
 
 fn parse_worksheet_settings(
-    value: &Value,
+    value: &JsonValue,
 ) -> Result<
     (
         Settings,
@@ -1955,7 +1840,7 @@ fn parse_worksheet_settings(
     ))
 }
 
-fn parse_page_margins(value: &Value, path: &JsonPath<'_>) -> Result<PageMargins, McrabError> {
+fn parse_page_margins(value: &JsonValue, path: &JsonPath<'_>) -> Result<PageMargins, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["left", "top", "right", "bottom"], path)?;
     let margins = PageMargins {
@@ -1989,7 +1874,7 @@ fn validate_page_margins(margins: &PageMargins, path: &JsonPath<'_>) -> Result<(
 }
 
 fn parse_page_presentation(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
 ) -> Result<PagePresentation, McrabError> {
     let object = expect_object(value, path)?;
@@ -2001,7 +1886,7 @@ fn parse_page_presentation(
     let defaults = PagePresentation::default();
     let view_mode = match object.get("view_mode") {
         None => defaults.view_mode,
-        Some(Value::String(token)) => PageViewMode::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => PageViewMode::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "view_mode"),
                 format!("unknown page view mode {token:?}"),
@@ -2016,7 +1901,7 @@ fn parse_page_presentation(
     };
     let grid_size = match object.get("grid_size") {
         None => defaults.grid_size,
-        Some(Value::String(token)) => GridSize::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => GridSize::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "grid_size"),
                 format!("unknown grid size {token:?}"),
@@ -2038,7 +1923,7 @@ fn parse_page_presentation(
     })
 }
 
-fn parse_header_footer(value: &Value) -> Result<HeaderFooterSet, McrabError> {
+fn parse_header_footer(value: &JsonValue) -> Result<HeaderFooterSet, McrabError> {
     let path = &JsonPath::Root("header_footer");
     let object = expect_object(value, path)?;
     check_unknown_fields(
@@ -2126,7 +2011,7 @@ fn parse_header_footer(value: &Value) -> Result<HeaderFooterSet, McrabError> {
 }
 
 fn parse_header_footer_item(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
 ) -> Result<HeaderFooterItem, McrabError> {
     let object = expect_object(value, path)?;
@@ -2188,7 +2073,7 @@ fn parse_header_footer_item(
     }
 }
 
-fn parse_image_source(value: &Value, path: &JsonPath<'_>) -> Result<ImageSource, McrabError> {
+fn parse_image_source(value: &JsonValue, path: &JsonPath<'_>) -> Result<ImageSource, McrabError> {
     let object = expect_object(value, path)?;
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
@@ -2228,7 +2113,7 @@ fn parse_image_source(value: &Value, path: &JsonPath<'_>) -> Result<ImageSource,
 }
 
 fn parse_image_content_fields(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
 ) -> Result<ImageContent, McrabError> {
     let source = parse_image_source(
@@ -2256,19 +2141,19 @@ fn parse_image_content_fields(
 }
 
 fn optional_bool(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<bool>, McrabError> {
     match object.get(key) {
         None => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(JsonValue::Bool(value)) => Ok(Some(*value)),
         Some(_) => Err(validation(child_path(path, key), "expected a boolean")),
     }
 }
 
 fn optional_u64(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<u64>, McrabError> {
@@ -2284,7 +2169,7 @@ fn optional_u64(
 }
 
 fn optional_i32(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<i32>, McrabError> {
@@ -2308,7 +2193,7 @@ fn optional_i32(
 }
 
 fn optional_u8(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<u8>, McrabError> {
@@ -2324,7 +2209,7 @@ fn optional_u8(
 }
 
 fn optional_u16(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<u16>, McrabError> {
@@ -2340,7 +2225,7 @@ fn optional_u16(
 }
 
 fn optional_f64(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<f64>, McrabError> {
@@ -2362,7 +2247,7 @@ fn optional_f64(
 }
 
 fn optional_token<T>(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<T>, McrabError>
@@ -2371,7 +2256,7 @@ where
 {
     match object.get(key) {
         None => Ok(None),
-        Some(Value::String(token)) => token
+        Some(JsonValue::String(token)) => token
             .parse::<T>()
             .map(Some)
             .map_err(|error| validation(child_path(path, key), error.message)),
@@ -2388,7 +2273,7 @@ fn validate_parsed_settings<T>(
 }
 
 fn parse_calculation_settings(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
 ) -> Result<CalculationSettings, McrabError> {
     let object = expect_object(value, path)?;
@@ -2431,22 +2316,19 @@ fn parse_calculation_settings(
     Ok(result)
 }
 
-fn parse_number_style(
-    object: &Map<String, Value>,
-    path: &JsonPath<'_>,
-) -> Result<NumberStyle, McrabError> {
+fn parse_number_style(object: &JsonObject, path: &JsonPath<'_>) -> Result<NumberStyle, McrabError> {
     Ok(
         optional_token::<NumberStyle>(object, "number_style", path)?
             .unwrap_or(NumberStyle::General),
     )
 }
 
-fn parse_radix(object: &Map<String, Value>, path: &JsonPath<'_>) -> Result<Radix, McrabError> {
+fn parse_radix(object: &JsonObject, path: &JsonPath<'_>) -> Result<Radix, McrabError> {
     Ok(optional_token::<Radix>(object, "radix", path)?.unwrap_or(Radix::Decimal))
 }
 
 fn parse_complex_display(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
 ) -> Result<ComplexDisplay, McrabError> {
     Ok(
@@ -2455,7 +2337,7 @@ fn parse_complex_display(
     )
 }
 
-fn parse_result_format(value: &Value, path: &JsonPath<'_>) -> Result<ResultFormat, McrabError> {
+fn parse_result_format(value: &JsonValue, path: &JsonPath<'_>) -> Result<ResultFormat, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -2508,7 +2390,7 @@ fn parse_result_format(value: &Value, path: &JsonPath<'_>) -> Result<ResultForma
     Ok(result)
 }
 
-fn parse_matrix_format(value: &Value, path: &JsonPath<'_>) -> Result<MatrixFormat, McrabError> {
+fn parse_matrix_format(value: &JsonValue, path: &JsonPath<'_>) -> Result<MatrixFormat, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -2535,7 +2417,7 @@ fn parse_matrix_format(value: &Value, path: &JsonPath<'_>) -> Result<MatrixForma
     Ok(result)
 }
 
-fn parse_unit_format(value: &Value, path: &JsonPath<'_>) -> Result<UnitFormat, McrabError> {
+fn parse_unit_format(value: &JsonValue, path: &JsonPath<'_>) -> Result<UnitFormat, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -2553,7 +2435,7 @@ fn parse_unit_format(value: &Value, path: &JsonPath<'_>) -> Result<UnitFormat, M
 }
 
 fn parse_table_coordinate(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
 ) -> Result<TableCoordinate, McrabError> {
     let object = expect_object(value, path)?;
@@ -2569,7 +2451,7 @@ fn parse_table_coordinate(
     Ok(TableCoordinate { row, column })
 }
 
-fn parse_table_size(value: &Value, path: &JsonPath<'_>) -> Result<TableSize, McrabError> {
+fn parse_table_size(value: &JsonValue, path: &JsonPath<'_>) -> Result<TableSize, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["rows", "columns"], path)?;
     let rows = usize::try_from(require_u64(object, "rows", path)?)
@@ -2584,7 +2466,7 @@ fn parse_table_size(value: &Value, path: &JsonPath<'_>) -> Result<TableSize, Mcr
 }
 
 fn parse_result_format_override(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
 ) -> Result<ResultFormatOverride, McrabError> {
     let object = expect_object(value, path)?;
@@ -2639,7 +2521,7 @@ fn parse_result_format_override(
 }
 
 fn parse_matrix_format_override(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
 ) -> Result<MatrixFormatOverride, McrabError> {
     let object = expect_object(value, path)?;
@@ -2667,7 +2549,7 @@ fn parse_matrix_format_override(
 }
 
 fn parse_unit_format_override(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
 ) -> Result<UnitFormatOverride, McrabError> {
     let object = expect_object(value, path)?;
@@ -2684,19 +2566,19 @@ fn parse_unit_format_override(
 }
 
 fn parse_optional_display_unit(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
 ) -> Result<Option<String>, McrabError> {
     match object.get("display_unit") {
         None => Ok(None),
-        Some(Value::String(unit)) => {
+        Some(JsonValue::String(unit)) => {
             if unit.trim().is_empty() {
                 return Err(validation(
                     child_path(path, "display_unit"),
                     "expected a non-empty unit symbol",
                 ));
             }
-            Ok(Some(unit.clone()))
+            Ok(Some(unit.to_string()))
         }
         Some(_) => Err(validation(
             child_path(path, "display_unit"),
@@ -2705,9 +2587,10 @@ fn parse_optional_display_unit(
     }
 }
 
-fn parse_metadata(value: &Value) -> Result<Metadata, McrabError> {
+fn parse_metadata(value: &JsonValue) -> Result<Metadata, McrabError> {
     let object = expect_object(value, &JsonPath::Root("metadata"))?;
-    let len = serde_json::to_vec(object)
+    let metadata = object.to_serde();
+    let len = serde_json::to_vec(&metadata)
         .map_err(|error| validation("metadata", format!("cannot encode metadata: {error}")))?
         .len();
     if len > MAX_METADATA_BYTES {
@@ -2716,11 +2599,11 @@ fn parse_metadata(value: &Value) -> Result<Metadata, McrabError> {
             format!("metadata is {len} bytes, exceeding maximum {MAX_METADATA_BYTES} bytes"),
         ));
     }
-    Ok(object.clone())
+    Ok(metadata)
 }
 
 fn check_region_fields(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     nested: bool,
     extra: &[&str],
     path: &JsonPath<'_>,
@@ -2749,7 +2632,7 @@ fn check_region_fields(
     ];
     let common = if nested { COMMON_NESTED } else { COMMON_TOP };
     for key in object.keys() {
-        if !common.contains(&key.as_str()) && !extra.contains(&key.as_str()) {
+        if !common.contains(&key) && !extra.contains(&key) {
             return Err(validation(
                 child_path(path, key),
                 format!("unknown field {key:?}"),
@@ -2759,7 +2642,7 @@ fn check_region_fields(
     Ok(())
 }
 
-fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, McrabError> {
+fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegion>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation("regions", "expected an array of regions"))?;
@@ -2787,7 +2670,7 @@ fn parse_regions(value: &Value, page_count: usize) -> Result<Vec<ParsedRegion>, 
 }
 
 fn parse_region_object(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
     page_count: Option<usize>,
     seen_ids: &mut HashSet<u64>,
@@ -2851,7 +2734,7 @@ fn parse_region_object(
 }
 
 fn parse_region_body(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     id: u64,
     nested: bool,
@@ -2918,7 +2801,7 @@ fn parse_region_body(
             let locked = optional_bool(object, "locked", path)?.unwrap_or(false);
             let protection_hash = match object.get("protection_hash") {
                 None => None,
-                Some(Value::String(value)) => Some(value.clone()),
+                Some(JsonValue::String(value)) => Some(value.to_string()),
                 Some(_) => {
                     return Err(validation(
                         child_path(path, "protection_hash"),
@@ -3020,7 +2903,7 @@ fn parse_region_body(
                 validate_identifier(name, &child_path(&column_path, "name"))?;
                 let unit = match column_object.get("unit") {
                     None => None,
-                    Some(Value::String(unit)) => Some(unit.clone()),
+                    Some(JsonValue::String(unit)) => Some(unit.to_string()),
                     Some(_) => {
                         return Err(validation(
                             child_path(&column_path, "unit"),
@@ -3188,10 +3071,7 @@ fn parse_region_body(
     })
 }
 
-fn parse_plot_region(
-    object: &Map<String, Value>,
-    path: &JsonPath<'_>,
-) -> Result<PlotRegion, McrabError> {
+fn parse_plot_region(object: &JsonObject, path: &JsonPath<'_>) -> Result<PlotRegion, McrabError> {
     let plot_kind = match require_string(object, "plot_kind", path)? {
         "xy" => PlotKind::Xy,
         "polar" => PlotKind::Polar,
@@ -3273,34 +3153,34 @@ fn parse_plot_region(
 }
 
 fn parse_plot_bool_field(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
     default: bool,
 ) -> Result<bool, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Bool(flag)) => Ok(*flag),
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::Bool(flag)) => Ok(*flag),
         Some(_) => Err(validation(child_path(path, key), "expected a boolean")),
     }
 }
 
 fn parse_colormap_field(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
     default: ColorMap,
 ) -> Result<ColorMap, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::String(token)) => ColorMap::from_key(token).ok_or_else(|| {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::String(token)) => ColorMap::from_key(token).ok_or_else(|| {
             validation(child_path(path, key), format!("unknown colormap {token:?}"))
         }),
         Some(_) => Err(validation(child_path(path, key), "expected a string")),
     }
 }
 
-fn parse_contour_spec(value: &Value, path: &JsonPath<'_>) -> Result<ContourSpec, McrabError> {
+fn parse_contour_spec(value: &JsonValue, path: &JsonPath<'_>) -> Result<ContourSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3319,9 +3199,9 @@ fn parse_contour_spec(value: &Value, path: &JsonPath<'_>) -> Result<ContourSpec,
     )?;
     let default = ContourSpec::default();
     let levels = match object.get("levels") {
-        None | Some(Value::Null) => ContourLevels::default(),
-        Some(Value::String(token)) if token == "auto" => ContourLevels::default(),
-        Some(Value::Object(levels)) => {
+        None | Some(JsonValue::Null) => ContourLevels::default(),
+        Some(JsonValue::String(token)) if token == "auto" => ContourLevels::default(),
+        Some(JsonValue::Object(levels)) => {
             let levels_path = child_path(path, "levels");
             let mode = require_string(levels, "mode", &levels_path)?;
             match mode {
@@ -3372,7 +3252,7 @@ fn parse_contour_spec(value: &Value, path: &JsonPath<'_>) -> Result<ContourSpec,
         }
     };
     let line_color = match object.get("line_color") {
-        None | Some(Value::Null) => default.line_color,
+        None | Some(JsonValue::Null) => default.line_color,
         Some(value) => parse_plot_color(value, &child_path(path, "line_color"))?,
     };
     Ok(ContourSpec {
@@ -3390,7 +3270,7 @@ fn parse_contour_spec(value: &Value, path: &JsonPath<'_>) -> Result<ContourSpec,
     })
 }
 
-fn parse_plot3d_spec(value: &Value, path: &JsonPath<'_>) -> Result<Plot3DSpec, McrabError> {
+fn parse_plot3d_spec(value: &JsonValue, path: &JsonPath<'_>) -> Result<Plot3DSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3412,8 +3292,8 @@ fn parse_plot3d_spec(value: &Value, path: &JsonPath<'_>) -> Result<Plot3DSpec, M
     )?;
     let default = Plot3DSpec::default();
     let projection = match object.get("projection") {
-        None | Some(Value::Null) => default.projection,
-        Some(Value::String(token)) => Projection::from_key(token).ok_or_else(|| {
+        None | Some(JsonValue::Null) => default.projection,
+        Some(JsonValue::String(token)) => Projection::from_key(token).ok_or_else(|| {
             validation(
                 child_path(path, "projection"),
                 format!("unknown 3D projection {token:?}"),
@@ -3448,13 +3328,13 @@ fn parse_plot3d_spec(value: &Value, path: &JsonPath<'_>) -> Result<Plot3DSpec, M
 }
 
 fn parse_plot_optional_string(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<String>, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.clone())),
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(value)) => Ok(Some(value.to_string())),
         Some(_) => Err(validation(
             child_path(path, key),
             "expected a string or null",
@@ -3463,12 +3343,12 @@ fn parse_plot_optional_string(
 }
 
 fn parse_plot_optional_f64(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<f64>, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None | Some(JsonValue::Null) => Ok(None),
         Some(value) => {
             let field_path = child_path(path, key);
             let number = value
@@ -3483,7 +3363,7 @@ fn parse_plot_optional_f64(
 }
 
 fn parse_plot_axis_expressions(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
 ) -> Result<PlotAxisExpressions, McrabError> {
     let object = expect_object(value, path)?;
@@ -3509,7 +3389,7 @@ fn parse_plot_axis_expressions(
     })
 }
 
-fn parse_plot_axes(value: &Value, path: &JsonPath<'_>) -> Result<Vec<AxisSpec>, McrabError> {
+fn parse_plot_axes(value: &JsonValue, path: &JsonPath<'_>) -> Result<Vec<AxisSpec>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation(path, "expected an array of axes"))?;
@@ -3526,7 +3406,7 @@ fn parse_plot_axes(value: &Value, path: &JsonPath<'_>) -> Result<Vec<AxisSpec>, 
     Ok(axes)
 }
 
-fn parse_plot_axis(value: &Value, path: &JsonPath<'_>) -> Result<AxisSpec, McrabError> {
+fn parse_plot_axis(value: &JsonValue, path: &JsonPath<'_>) -> Result<AxisSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3542,8 +3422,8 @@ fn parse_plot_axis(value: &Value, path: &JsonPath<'_>) -> Result<AxisSpec, Mcrab
         path,
     )?;
     let scale = match object.get("scale") {
-        None | Some(Value::Null) => AxisScale::Linear,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => AxisScale::Linear,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "linear" => AxisScale::Linear,
             "log10" => AxisScale::Log10,
             other => {
@@ -3558,8 +3438,8 @@ fn parse_plot_axis(value: &Value, path: &JsonPath<'_>) -> Result<AxisSpec, Mcrab
         }
     };
     let axis_style = match object.get("axis_style") {
-        None | Some(Value::Null) => AxisStyle::Boxed,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => AxisStyle::Boxed,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "boxed" => AxisStyle::Boxed,
             "crossed" => AxisStyle::Crossed,
             "zero_axes" => AxisStyle::ZeroAxes,
@@ -3588,7 +3468,7 @@ fn parse_plot_axis(value: &Value, path: &JsonPath<'_>) -> Result<AxisSpec, Mcrab
     })
 }
 
-fn parse_plot_color(value: &Value, path: &JsonPath<'_>) -> Result<Color, McrabError> {
+fn parse_plot_color(value: &JsonValue, path: &JsonPath<'_>) -> Result<Color, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation(path, "expected an RGBA array of four integers"))?;
@@ -3620,14 +3500,14 @@ fn parse_plot_color(value: &Value, path: &JsonPath<'_>) -> Result<Color, McrabEr
 }
 
 fn parse_plot_line_style(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
     default: LineStyle,
 ) -> Result<LineStyle, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "solid" => Ok(LineStyle::Solid),
             "dashed" => Ok(LineStyle::Dashed),
             "dotted" => Ok(LineStyle::Dotted),
@@ -3641,7 +3521,7 @@ fn parse_plot_line_style(
     }
 }
 
-fn parse_plot_traces(value: &Value, path: &JsonPath<'_>) -> Result<Vec<TraceSpec>, McrabError> {
+fn parse_plot_traces(value: &JsonValue, path: &JsonPath<'_>) -> Result<Vec<TraceSpec>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation(path, "expected an array of traces"))?;
@@ -3661,7 +3541,7 @@ fn parse_plot_traces(value: &Value, path: &JsonPath<'_>) -> Result<Vec<TraceSpec
     Ok(traces)
 }
 
-fn parse_plot_trace(value: &Value, path: &JsonPath<'_>) -> Result<TraceSpec, McrabError> {
+fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3686,8 +3566,8 @@ fn parse_plot_trace(value: &Value, path: &JsonPath<'_>) -> Result<TraceSpec, Mcr
         path,
     )?;
     let style = match object.get("style") {
-        None | Some(Value::Null) => TraceStyle::Lines,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => TraceStyle::Lines,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "lines" => TraceStyle::Lines,
             "points" => TraceStyle::Points,
             "lines_and_points" => TraceStyle::LinesAndPoints,
@@ -3706,8 +3586,8 @@ fn parse_plot_trace(value: &Value, path: &JsonPath<'_>) -> Result<TraceSpec, Mcr
         }
     };
     let symbol = match object.get("symbol") {
-        None | Some(Value::Null) => SymbolKind::Circle,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => SymbolKind::Circle,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "circle" => SymbolKind::Circle,
             "square" => SymbolKind::Square,
             "diamond" => SymbolKind::Diamond,
@@ -3726,13 +3606,13 @@ fn parse_plot_trace(value: &Value, path: &JsonPath<'_>) -> Result<TraceSpec, Mcr
         }
     };
     let color = match object.get("color") {
-        None | Some(Value::Null) => Color::BLUE,
+        None | Some(JsonValue::Null) => Color::BLUE,
         Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
     };
     let x_axis = parse_plot_optional_usize(object, "x_axis", path)?.unwrap_or(0);
     let y_axis = parse_plot_optional_usize(object, "y_axis", path)?.unwrap_or(0);
     let domain = match object.get("domain") {
-        None | Some(Value::Null) => TraceDomain::Auto,
+        None | Some(JsonValue::Null) => TraceDomain::Auto,
         Some(value) => parse_plot_domain(value, &child_path(path, "domain"))?,
     };
     Ok(TraceSpec {
@@ -3756,12 +3636,12 @@ fn parse_plot_trace(value: &Value, path: &JsonPath<'_>) -> Result<TraceSpec, Mcr
 }
 
 fn parse_plot_optional_usize(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
 ) -> Result<Option<usize>, McrabError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None | Some(JsonValue::Null) => Ok(None),
         Some(value) => {
             let field_path = child_path(path, key);
             let number = value
@@ -3774,11 +3654,11 @@ fn parse_plot_optional_usize(
     }
 }
 
-fn parse_plot_domain(value: &Value, path: &JsonPath<'_>) -> Result<TraceDomain, McrabError> {
+fn parse_plot_domain(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceDomain, McrabError> {
     match value {
-        Value::Null => Ok(TraceDomain::Auto),
-        Value::String(token) if token == "auto" => Ok(TraceDomain::Auto),
-        Value::Object(object) => {
+        JsonValue::Null => Ok(TraceDomain::Auto),
+        JsonValue::String(token) if token == "auto" => Ok(TraceDomain::Auto),
+        JsonValue::Object(object) => {
             let kind = require_string(object, "kind", path)?;
             match kind {
                 "range" => {
@@ -3809,7 +3689,10 @@ fn parse_plot_domain(value: &Value, path: &JsonPath<'_>) -> Result<TraceDomain, 
     }
 }
 
-fn parse_plot_markers(value: &Value, path: &JsonPath<'_>) -> Result<Vec<MarkerSpec>, McrabError> {
+fn parse_plot_markers(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<Vec<MarkerSpec>, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation(path, "expected an array of markers"))?;
@@ -3829,7 +3712,7 @@ fn parse_plot_markers(value: &Value, path: &JsonPath<'_>) -> Result<Vec<MarkerSp
     Ok(markers)
 }
 
-fn parse_plot_marker(value: &Value, path: &JsonPath<'_>) -> Result<MarkerSpec, McrabError> {
+fn parse_plot_marker(value: &JsonValue, path: &JsonPath<'_>) -> Result<MarkerSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3856,7 +3739,7 @@ fn parse_plot_marker(value: &Value, path: &JsonPath<'_>) -> Result<MarkerSpec, M
         }
     };
     let color = match object.get("color") {
-        None | Some(Value::Null) => Color::DARK_GRAY,
+        None | Some(JsonValue::Null) => Color::DARK_GRAY,
         Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
     };
     Ok(MarkerSpec {
@@ -3871,7 +3754,7 @@ fn parse_plot_marker(value: &Value, path: &JsonPath<'_>) -> Result<MarkerSpec, M
     })
 }
 
-fn parse_plot_gridlines(value: &Value, path: &JsonPath<'_>) -> Result<GridSpec, McrabError> {
+fn parse_plot_gridlines(value: &JsonValue, path: &JsonPath<'_>) -> Result<GridSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3883,7 +3766,7 @@ fn parse_plot_gridlines(value: &Value, path: &JsonPath<'_>) -> Result<GridSpec, 
         x: optional_bool(object, "x", path)?.unwrap_or(defaults.x),
         y: optional_bool(object, "y", path)?.unwrap_or(defaults.y),
         color: match object.get("color") {
-            None | Some(Value::Null) => defaults.color,
+            None | Some(JsonValue::Null) => defaults.color,
             Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
         },
         thickness: parse_plot_optional_f64(object, "thickness", path)?
@@ -3892,18 +3775,21 @@ fn parse_plot_gridlines(value: &Value, path: &JsonPath<'_>) -> Result<GridSpec, 
     })
 }
 
-fn parse_plot_background(value: &Value, path: &JsonPath<'_>) -> Result<BackgroundSpec, McrabError> {
+fn parse_plot_background(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<BackgroundSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["color"], path)?;
     let defaults = BackgroundSpec::default();
     let color = match object.get("color") {
-        None | Some(Value::Null) => defaults.color,
+        None | Some(JsonValue::Null) => defaults.color,
         Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
     };
     Ok(BackgroundSpec { color })
 }
 
-fn parse_plot_legend(value: &Value, path: &JsonPath<'_>) -> Result<LegendSpec, McrabError> {
+fn parse_plot_legend(value: &JsonValue, path: &JsonPath<'_>) -> Result<LegendSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -3919,8 +3805,8 @@ fn parse_plot_legend(value: &Value, path: &JsonPath<'_>) -> Result<LegendSpec, M
     )?;
     let defaults = LegendSpec::default();
     let position = match object.get("position") {
-        None | Some(Value::Null) => defaults.position,
-        Some(Value::String(token)) => match token.as_str() {
+        None | Some(JsonValue::Null) => defaults.position,
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "top_right" => LegendPosition::TopRight,
             "top_left" => LegendPosition::TopLeft,
             "bottom_right" => LegendPosition::BottomRight,
@@ -3940,16 +3826,16 @@ fn parse_plot_legend(value: &Value, path: &JsonPath<'_>) -> Result<LegendSpec, M
         }
     };
     let text_color = match object.get("text_color") {
-        None | Some(Value::Null) => defaults.text_color,
+        None | Some(JsonValue::Null) => defaults.text_color,
         Some(value) => parse_plot_color(value, &child_path(path, "text_color"))?,
     };
     let background = match object.get("background") {
         None => defaults.background,
-        Some(Value::Null) => None,
+        Some(JsonValue::Null) => None,
         Some(value) => Some(parse_plot_color(value, &child_path(path, "background"))?),
     };
     let border_color = match object.get("border_color") {
-        None | Some(Value::Null) => defaults.border_color,
+        None | Some(JsonValue::Null) => defaults.border_color,
         Some(value) => parse_plot_color(value, &child_path(path, "border_color"))?,
     };
     Ok(LegendSpec {
@@ -4314,7 +4200,7 @@ fn validate_plot_axis(axis: &AxisSpec, path: &JsonPath<'_>) -> Result<(), McrabE
     Ok(())
 }
 
-fn parse_position(value: &Value, path: &JsonPath<'_>) -> Result<Position, McrabError> {
+fn parse_position(value: &JsonValue, path: &JsonPath<'_>) -> Result<Position, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["x", "y"], path)?;
     let x_path = child_path(path, "x");
@@ -4324,7 +4210,7 @@ fn parse_position(value: &Value, path: &JsonPath<'_>) -> Result<Position, McrabE
     Ok(Position { x, y })
 }
 
-fn parse_size(value: &Value, path: &JsonPath<'_>) -> Result<Size, McrabError> {
+fn parse_size(value: &JsonValue, path: &JsonPath<'_>) -> Result<Size, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["width", "height"], path)?;
     let width = parse_positive_f32(
@@ -4630,7 +4516,7 @@ struct RichTextParseState {
 }
 
 fn parse_rich_text_document(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
 ) -> Result<RichTextDocument, McrabError> {
     let object = expect_object(value, path)?;
@@ -4664,7 +4550,7 @@ fn parse_rich_text_document(
 }
 
 fn parse_paragraph(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
     state: &mut RichTextParseState,
 ) -> Result<Paragraph, McrabError> {
@@ -4698,7 +4584,10 @@ fn parse_paragraph(
     Ok(Paragraph { style, inlines })
 }
 
-fn parse_paragraph_style(value: &Value, path: &JsonPath<'_>) -> Result<ParagraphStyle, McrabError> {
+fn parse_paragraph_style(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<ParagraphStyle, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -4707,7 +4596,7 @@ fn parse_paragraph_style(value: &Value, path: &JsonPath<'_>) -> Result<Paragraph
     )?;
     let alignment = match object.get("alignment") {
         None => TextAlignment::Left,
-        Some(Value::String(token)) => TextAlignment::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => TextAlignment::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "alignment"),
                 format!("unknown paragraph alignment {token:?}"),
@@ -4722,7 +4611,7 @@ fn parse_paragraph_style(value: &Value, path: &JsonPath<'_>) -> Result<Paragraph
     };
     let list_kind = match object.get("list_kind") {
         None => ListKind::None,
-        Some(Value::String(token)) => ListKind::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => ListKind::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "list_kind"),
                 format!("unknown list kind {token:?}"),
@@ -4754,7 +4643,7 @@ fn parse_paragraph_style(value: &Value, path: &JsonPath<'_>) -> Result<Paragraph
     };
     let style_name = match object.get("style_name") {
         None => NamedTextStyle::Normal,
-        Some(Value::String(token)) => NamedTextStyle::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => NamedTextStyle::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "style_name"),
                 format!("unknown named text style {token:?}"),
@@ -4776,7 +4665,7 @@ fn parse_paragraph_style(value: &Value, path: &JsonPath<'_>) -> Result<Paragraph
 }
 
 fn parse_inline(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
     state: &mut RichTextParseState,
 ) -> Result<InlineNode, McrabError> {
@@ -4864,7 +4753,7 @@ fn parse_inline(
     }
 }
 
-fn parse_text_run(value: &Value, path: &JsonPath<'_>) -> Result<TextRun, McrabError> {
+fn parse_text_run(value: &JsonValue, path: &JsonPath<'_>) -> Result<TextRun, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["text", "style"], path)?;
     let text = require_string(object, "text", path)?.to_string();
@@ -4876,7 +4765,10 @@ fn parse_text_run(value: &Value, path: &JsonPath<'_>) -> Result<TextRun, McrabEr
     Ok(TextRun { text, style })
 }
 
-fn parse_text_run_style(value: &Value, path: &JsonPath<'_>) -> Result<TextRunStyle, McrabError> {
+fn parse_text_run_style(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<TextRunStyle, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
@@ -4895,9 +4787,9 @@ fn parse_text_run_style(value: &Value, path: &JsonPath<'_>) -> Result<TextRunSty
     )?;
     let font_family = match object.get("font_family") {
         None => None,
-        Some(Value::String(family)) => {
+        Some(JsonValue::String(family)) => {
             validate_font_family(family, &child_path(path, "font_family"))?;
-            Some(family.clone())
+            Some(family.to_string())
         }
         Some(_) => {
             return Err(validation(
@@ -4925,7 +4817,7 @@ fn parse_text_run_style(value: &Value, path: &JsonPath<'_>) -> Result<TextRunSty
     let strikethrough = optional_bool(object, "strikethrough", path)?.unwrap_or(false);
     let script = match object.get("script") {
         None => TextScript::Normal,
-        Some(Value::String(token)) => TextScript::parse(token).ok_or_else(|| {
+        Some(JsonValue::String(token)) => TextScript::parse(token).ok_or_else(|| {
             validation(
                 child_path(path, "script"),
                 format!("unknown text script {token:?}"),
@@ -4935,17 +4827,17 @@ fn parse_text_run_style(value: &Value, path: &JsonPath<'_>) -> Result<TextRunSty
     };
     let color = match object.get("color") {
         None => None,
-        Some(Value::String(value)) => {
+        Some(JsonValue::String(value)) => {
             validate_hex_color(value, &child_path(path, "color"))?;
-            Some(value.clone())
+            Some(value.to_string())
         }
         Some(_) => return Err(validation(child_path(path, "color"), "expected a string")),
     };
     let highlight = match object.get("highlight") {
         None => None,
-        Some(Value::String(value)) => {
+        Some(JsonValue::String(value)) => {
             validate_hex_color(value, &child_path(path, "highlight"))?;
-            Some(value.clone())
+            Some(value.to_string())
         }
         Some(_) => {
             return Err(validation(
@@ -4967,7 +4859,7 @@ fn parse_text_run_style(value: &Value, path: &JsonPath<'_>) -> Result<TextRunSty
     })
 }
 
-fn parse_statement(value: &Value, path: &JsonPath<'_>) -> Result<Statement, McrabError> {
+fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, McrabError> {
     let object = expect_object(value, path)?;
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
@@ -5093,7 +4985,7 @@ fn parse_statement(value: &Value, path: &JsonPath<'_>) -> Result<Statement, Mcra
 }
 
 fn parse_symbolic_keyword(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<SymbolicKeyword, McrabError> {
@@ -5126,7 +5018,7 @@ fn validate_assignment_target(target: &Expr, path: &JsonPath<'_>) -> Result<(), 
 
 #[inline(never)]
 fn parse_program_steps_field(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     required: bool,
     path: &JsonPath<'_>,
@@ -5157,7 +5049,7 @@ fn parse_program_steps_field(
 
 #[inline(never)]
 fn parse_conditional_branch_kind(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
 ) -> Result<ConditionalBranchKind, McrabError> {
     let kind_path = child_path(path, "kind");
@@ -5173,7 +5065,7 @@ fn parse_conditional_branch_kind(
 
 #[inline(never)]
 fn parse_conditional_branch(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ConditionalBranch, McrabError> {
@@ -5201,7 +5093,7 @@ fn parse_conditional_branch(
 
 #[inline(never)]
 fn parse_local_assign_step(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
@@ -5223,7 +5115,7 @@ fn parse_local_assign_step(
 
 #[inline(never)]
 fn parse_if_step(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
@@ -5271,7 +5163,7 @@ fn parse_if_step(
 
 #[inline(never)]
 fn parse_for_step(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
@@ -5293,7 +5185,7 @@ fn parse_for_step(
 
 #[inline(never)]
 fn parse_while_step(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
@@ -5309,7 +5201,7 @@ fn parse_while_step(
 
 #[inline(never)]
 fn parse_try_step(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
@@ -5321,7 +5213,7 @@ fn parse_try_step(
 
 #[inline(never)]
 fn parse_return_step(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
@@ -5336,7 +5228,7 @@ fn parse_return_step(
 
 #[inline(never)]
 fn parse_expr_step(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
@@ -5351,7 +5243,7 @@ fn parse_expr_step(
 
 #[inline(never)]
 fn parse_program_step(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<ProgramStep, McrabError> {
@@ -5391,7 +5283,7 @@ fn parse_program_step(
 
 #[inline(never)]
 fn parse_iteration_bounds_bounds(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<IterationBounds, McrabError> {
@@ -5414,7 +5306,7 @@ fn parse_iteration_bounds_bounds(
 
 #[inline(never)]
 fn parse_iteration_bounds_range(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<IterationBounds, McrabError> {
@@ -5429,7 +5321,7 @@ fn parse_iteration_bounds_range(
 
 #[inline(never)]
 fn parse_iteration_bounds(
-    value: &Value,
+    value: &JsonValue,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<IterationBounds, McrabError> {
@@ -5456,7 +5348,7 @@ fn parse_iteration_bounds(
 
 #[inline(never)]
 fn parse_expr_list(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     key: &str,
     path: &JsonPath<'_>,
     depth: usize,
@@ -5474,7 +5366,7 @@ fn parse_expr_list(
 }
 
 #[inline(never)]
-fn parse_number_expr(object: &Map<String, Value>, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
+fn parse_number_expr(object: &JsonObject, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value"], path)?;
     let number_path = child_path(path, "value");
     let value = require_field(object, "value", path)?;
@@ -5488,7 +5380,7 @@ fn parse_number_expr(object: &Map<String, Value>, path: &JsonPath<'_>) -> Result
 }
 
 #[inline(never)]
-fn parse_ident_expr(object: &Map<String, Value>, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
+fn parse_ident_expr(object: &JsonObject, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "name"], path)?;
     let name = require_string(object, "name", path)?;
     validate_identifier(name, &child_path(path, "name"))?;
@@ -5497,7 +5389,7 @@ fn parse_ident_expr(object: &Map<String, Value>, path: &JsonPath<'_>) -> Result<
 
 #[inline(never)]
 fn parse_neg_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5512,7 +5404,7 @@ fn parse_neg_expr(
 
 #[inline(never)]
 fn parse_binary_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5549,7 +5441,7 @@ fn parse_binary_expr(
 }
 
 #[inline(never)]
-fn parse_bool_expr(object: &Map<String, Value>, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
+fn parse_bool_expr(object: &JsonObject, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value"], path)?;
     let value_path = child_path(path, "value");
     let value = require_field(object, "value", path)?
@@ -5559,7 +5451,7 @@ fn parse_bool_expr(object: &Map<String, Value>, path: &JsonPath<'_>) -> Result<E
 }
 
 #[inline(never)]
-fn parse_string_expr(object: &Map<String, Value>, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
+fn parse_string_expr(object: &JsonObject, path: &JsonPath<'_>) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value"], path)?;
     let value = require_string(object, "value", path)?;
     Ok(Expr::String(value.to_string()))
@@ -5567,7 +5459,7 @@ fn parse_string_expr(object: &Map<String, Value>, path: &JsonPath<'_>) -> Result
 
 #[inline(never)]
 fn parse_affine_quantity_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
 ) -> Result<Expr, McrabError> {
     check_unknown_fields(object, &["kind", "value", "unit"], path)?;
@@ -5593,7 +5485,7 @@ fn parse_affine_quantity_expr(
 
 #[inline(never)]
 fn parse_not_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5608,7 +5500,7 @@ fn parse_not_expr(
 
 #[inline(never)]
 fn parse_compare_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5647,7 +5539,7 @@ fn parse_compare_expr(
 
 #[inline(never)]
 fn parse_logical_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5682,7 +5574,7 @@ fn parse_logical_expr(
 
 #[inline(never)]
 fn parse_vector_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5693,7 +5585,7 @@ fn parse_vector_expr(
 
 #[inline(never)]
 fn parse_matrix_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5730,7 +5622,7 @@ fn parse_matrix_expr(
 
 #[inline(never)]
 fn parse_range_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5762,7 +5654,7 @@ fn parse_range_expr(
 
 #[inline(never)]
 fn parse_index_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5787,7 +5679,7 @@ fn parse_index_expr(
 
 #[inline(never)]
 fn parse_call_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5810,7 +5702,7 @@ fn parse_call_expr(
 }
 
 #[inline(never)]
-fn parse_expr(value: &Value, path: &JsonPath<'_>, depth: usize) -> Result<Expr, McrabError> {
+fn parse_expr(value: &JsonValue, path: &JsonPath<'_>, depth: usize) -> Result<Expr, McrabError> {
     if depth > MAX_AST_DEPTH {
         return Err(validation(
             path,
@@ -5850,7 +5742,7 @@ fn parse_expr(value: &Value, path: &JsonPath<'_>, depth: usize) -> Result<Expr, 
 #[inline(never)]
 fn parse_derivative_expr(
     is_partial: bool,
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5887,7 +5779,7 @@ fn parse_derivative_expr(
 
 #[inline(never)]
 fn parse_integral_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5915,7 +5807,7 @@ fn parse_integral_expr(
     )?);
     let algorithm = match object.get("algorithm") {
         None => IntegralAlgorithm::Auto,
-        Some(Value::String(token)) => match token.as_str() {
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "auto" => IntegralAlgorithm::Auto,
             "adaptive" => IntegralAlgorithm::Adaptive,
             "romberg" => IntegralAlgorithm::Romberg,
@@ -5946,7 +5838,7 @@ fn parse_integral_expr(
 #[inline(never)]
 fn parse_summation_expr(
     is_product: bool,
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -5980,7 +5872,7 @@ fn parse_summation_expr(
 
 #[inline(never)]
 fn parse_gradient_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -6015,7 +5907,7 @@ fn parse_gradient_expr(
 
 #[inline(never)]
 fn parse_limit_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -6033,7 +5925,7 @@ fn parse_limit_expr(
     )?);
     let direction = match object.get("direction") {
         None => LimitDirection::TwoSided,
-        Some(Value::String(token)) => match token.as_str() {
+        Some(JsonValue::String(token)) => match token.as_ref() {
             "two_sided" => LimitDirection::TwoSided,
             "left" => LimitDirection::Left,
             "right" => LimitDirection::Right,
@@ -6066,7 +5958,7 @@ fn parse_limit_expr(
 
 #[inline(never)]
 fn parse_program_expr(
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {
@@ -6078,7 +5970,7 @@ fn parse_program_expr(
 #[inline(never)]
 fn parse_extended_expr(
     kind: &str,
-    object: &Map<String, Value>,
+    object: &JsonObject,
     path: &JsonPath<'_>,
     depth: usize,
 ) -> Result<Expr, McrabError> {

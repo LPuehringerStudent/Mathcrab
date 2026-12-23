@@ -131,8 +131,9 @@ pub fn worksheet_to_html(worksheet: &Worksheet) -> String {
 /// Render a worksheet as HTML using an explicit header/footer context.
 pub fn worksheet_to_html_with_context(worksheet: &Worksheet, context: &ExportContext) -> String {
     let options = export_format_options(worksheet);
-    let evaluation = evaluate_worksheet(worksheet);
-    let mut out = String::new();
+    let evaluation = evaluate_worksheet(worksheet, true);
+    let plot_bytes: usize = evaluation.plots.values().map(String::len).sum();
+    let mut out = String::with_capacity(HTML_CSS.len() + plot_bytes + 16 * 1024);
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     let title = if worksheet.title.trim().is_empty() {
         "Mathcrab Worksheet"
@@ -208,7 +209,7 @@ pub fn worksheet_to_rtf(worksheet: &Worksheet) -> String {
 /// Render a worksheet as RTF 1 using an explicit header/footer context.
 pub fn worksheet_to_rtf_with_context(worksheet: &Worksheet, context: &ExportContext) -> String {
     let options = export_format_options(worksheet);
-    let evaluation = evaluate_worksheet(worksheet);
+    let evaluation = evaluate_worksheet(worksheet, false);
     let colors = collect_rtf_colors(worksheet);
     let mut out = String::new();
     out.push_str("{\\rtf1\\ansi\\ansicpg1252\\deff0\n");
@@ -344,7 +345,8 @@ fn finite_positive(value: f32, fallback: f32) -> f32 {
 
 struct Evaluation {
     results: HashMap<u64, Result<Value, String>>,
-    plot_environments: HashMap<u64, Environment>,
+    /// Rendered SVG of each plot region, empty unless plots were requested.
+    plots: HashMap<u64, String>,
 }
 
 fn export_environment(worksheet: &Worksheet) -> Environment {
@@ -370,10 +372,12 @@ fn export_environment(worksheet: &Worksheet) -> Environment {
     env
 }
 
-fn evaluate_worksheet(worksheet: &Worksheet) -> Evaluation {
+/// Evaluate the worksheet in reading order. Plots see the definitions above
+/// them, so they are rendered on the way instead of keeping a copy of the scope.
+fn evaluate_worksheet(worksheet: &Worksheet, render_plots: bool) -> Evaluation {
     let mut env = export_environment(worksheet);
     let mut results = HashMap::new();
-    let mut plot_environments = HashMap::new();
+    let mut plots = HashMap::new();
     for region in worksheet.evaluation_order() {
         match &region.kind {
             RegionKind::Math(statement) => {
@@ -392,16 +396,15 @@ fn evaluate_worksheet(worksheet: &Worksheet) -> Evaluation {
                     }
                 }
             }
-            RegionKind::Plot(_) => {
-                plot_environments.insert(region.id, env.clone());
+            RegionKind::Plot(plot) if render_plots => {
+                let mut svg = String::new();
+                render_plot_svg(worksheet, region.id, plot, &env, &mut svg);
+                plots.insert(region.id, svg);
             }
             _ => {}
         }
     }
-    Evaluation {
-        results,
-        plot_environments,
-    }
+    Evaluation { results, plots }
 }
 
 fn page_header_footer(
@@ -682,12 +685,10 @@ fn render_region_html_at(
                 class("plot-region"),
                 style_attr
             );
-            let env = evaluation
-                .plot_environments
-                .get(&region.id)
-                .cloned()
-                .unwrap_or_default();
-            render_plot_svg(worksheet, region.id, plot, &env, out);
+            match evaluation.plots.get(&region.id) {
+                Some(svg) => out.push_str(svg),
+                None => render_plot_svg(worksheet, region.id, plot, &Environment::default(), out),
+            }
             out.push_str("</div>\n");
         }
         RegionKind::Area(area) => {
@@ -1126,9 +1127,7 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                     continue;
                 }
                 out.push_str("<polyline fill=\"none\" points=\"");
-                for point in points {
-                    let _ = write!(out, "{:.2},{:.2} ", point.x, point.y);
-                }
+                push_points(points, out);
                 out.push('"');
                 out.push_str(&svg_stroke_attrs(*stroke));
                 out.push_str("/>\n");
@@ -1153,9 +1152,7 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                     continue;
                 }
                 out.push_str("<polygon points=\"");
-                for point in points {
-                    let _ = write!(out, "{:.2},{:.2} ", point.x, point.y);
-                }
+                push_points(points, out);
                 out.push('"');
                 let _ = write!(
                     out,
@@ -1295,6 +1292,45 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
         }
     }
     out.push_str("</svg>\n");
+}
+
+fn push_points(points: &[mathcrab_plot::Point], out: &mut String) {
+    out.reserve(points.len() * 14);
+    for point in points {
+        push_fixed2(point.x, out);
+        out.push(',');
+        push_fixed2(point.y, out);
+        out.push(' ');
+    }
+}
+
+/// Append `value` exactly as `{:.2}` formats it.
+fn push_fixed2(value: f64, out: &mut String) {
+    let scaled = value.abs() * 100.0;
+    let hundredths = scaled.round();
+    // Close to a tie only the exact decimal expansion rounds correctly.
+    let is_tie = ((scaled - hundredths).abs() - 0.5).abs() < 1e-6;
+    let is_small = scaled < 1e9;
+    if is_tie || !is_small {
+        let _ = write!(out, "{value:.2}");
+        return;
+    }
+    if value.is_sign_negative() {
+        out.push('-');
+    }
+    let hundredths = hundredths as u32;
+    let mut digits = [b'0'; 10];
+    let mut start = digits.len();
+    let mut rest = hundredths;
+    while rest > 0 || start > digits.len() - 3 {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    let split = digits.len() - 2;
+    out.extend(digits[start..split].iter().copied().map(char::from));
+    out.push('.');
+    out.extend(digits[split..].iter().copied().map(char::from));
 }
 
 fn append_svg_fill(fill: Option<PlotColor>, out: &mut String) {
@@ -2659,3 +2695,41 @@ a { color: #1a5fb4; }
   .page-break { display: none; }
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_point_output_matches_the_standard_formatter() {
+        let mut values = vec![
+            0.0,
+            -0.0,
+            0.005,
+            0.015,
+            1.005,
+            2.675,
+            0.125,
+            0.375,
+            -0.001,
+            -0.004_999,
+            9.995,
+            99.999,
+            9_999_999.994,
+            1e7,
+            1e300,
+            -123_456.785,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        // Eighths and thousandths cover exact and near ties.
+        values.extend((-4000..4000).map(|step| f64::from(step) / 8.0));
+        values.extend((-20_000..20_000).map(|step| f64::from(step) / 1000.0));
+        values.extend((1..20_000).map(|step| (f64::from(step) * 0.7).sin() * 612.0));
+        for value in values {
+            let mut out = String::new();
+            push_fixed2(value, &mut out);
+            assert_eq!(out, format!("{value:.2}"));
+        }
+    }
+}

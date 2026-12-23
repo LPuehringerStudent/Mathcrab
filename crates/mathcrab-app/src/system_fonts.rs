@@ -153,6 +153,7 @@ pub struct ResolvedFont {
     pub synthetic_italic: bool,
     /// Identifies the file, face and weight, for renderer caches.
     pub key: String,
+    bundled: Option<&'static [u8]>,
     location: Location,
 }
 
@@ -168,6 +169,11 @@ impl std::fmt::Debug for ResolvedFont {
 }
 
 impl ResolvedFont {
+    /// The font file if it is one of the bundled ones.
+    pub(crate) fn bundled_bytes(&self) -> Option<&'static [u8]> {
+        self.bundled
+    }
+
     /// Glyph coverage and advance widths of this face.
     pub fn metrics(&self) -> Option<FaceMetrics<'_>> {
         let font = FontRef::from_index((*self.data).as_ref(), self.index).ok()?;
@@ -181,6 +187,8 @@ pub struct FaceMetrics<'a> {
     charmap: Charmap<'a>,
     glyphs: GlyphMetrics<'a>,
     units_per_em: f32,
+    /// Advance widths in font units of the ASCII characters the face covers.
+    ascii: Option<Arc<[Option<f32>; 128]>>,
 }
 
 impl<'a> FaceMetrics<'a> {
@@ -200,11 +208,46 @@ impl<'a> FaceMetrics<'a> {
             } else {
                 1000.0
             },
+            ascii: None,
         }
+    }
+
+    /// Look the ASCII characters up once, for a face that measures many runs.
+    pub fn with_ascii_table(mut self) -> Self {
+        let table = std::array::from_fn(|code| {
+            let ch = char::from(code as u8);
+            self.has_glyph(ch).then(|| self.advance(ch))
+        });
+        self.ascii = Some(Arc::new(table));
+        self
+    }
+
+    fn ascii_advance(&self, ch: char) -> Option<Option<f32>> {
+        self.ascii.as_ref()?.get(ch as usize).copied()
+    }
+
+    /// Advance width of `ch` in font units.
+    fn advance(&self, ch: char) -> f32 {
+        if let Some(Some(advance)) = self.ascii_advance(ch) {
+            return advance;
+        }
+        let glyph = self.charmap.map(ch).unwrap_or_default();
+        self.glyphs.advance_width(glyph).unwrap_or(0.0)
+    }
+
+    /// Advance width of `ch` in points at `font_size`.
+    pub fn char_width(&self, ch: char, font_size: f32) -> f32 {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return 0.0;
+        }
+        self.advance(ch) * font_size / self.units_per_em
     }
 
     /// Whether the face has a glyph for `ch`.
     pub fn has_glyph(&self, ch: char) -> bool {
+        if let Some(advance) = self.ascii_advance(ch) {
+            return advance.is_some();
+        }
         self.charmap
             .map(ch)
             .is_some_and(|glyph| glyph.to_u32() != 0)
@@ -215,13 +258,7 @@ impl<'a> FaceMetrics<'a> {
         if !font_size.is_finite() || font_size <= 0.0 {
             return 0.0;
         }
-        let units: f32 = text
-            .chars()
-            .map(|ch| {
-                let glyph = self.charmap.map(ch).unwrap_or_default();
-                self.glyphs.advance_width(glyph).unwrap_or(0.0)
-            })
-            .sum();
+        let units: f32 = text.chars().map(|ch| self.advance(ch)).sum();
         units * font_size / self.units_per_em
     }
 }
@@ -368,6 +405,10 @@ impl FontCatalog {
                 synthetic_bold: bold && weight < MIN_BOLD_WEIGHT,
                 synthetic_italic: italic && !face.italic,
                 key: format!("{file}#{index}@{}", weight_axis.unwrap_or(0.0)),
+                bundled: match face.source {
+                    FaceSource::Bundled(bytes) => Some(bytes),
+                    FaceSource::File { .. } => None,
+                },
                 location,
             })
         })
