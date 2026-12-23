@@ -1268,7 +1268,7 @@ pub(crate) fn sample_grid<T: Send>(
         let affordable = max.saturating_sub(*used) >= columns * (rows - row);
         if row == 1
             && affordable
-            && parallel::is_worthwhile(clock.elapsed(), row, rows - row)
+            && parallel::is_worthwhile(parallel::GRID_WORK, clock.elapsed(), row, rows - row)
             && !draws_random(&[expr], env)
         {
             let rest = parallel::map(rows - row, env, |local, offset| {

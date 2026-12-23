@@ -980,6 +980,7 @@ fn layout_rich_region(
     painter: &egui::Painter,
     zoom: f32,
     active_embedded: Option<(u64, &StructEditor)>,
+    caret_stops: bool,
 ) -> RichTextLayout {
     let mut embedded_results = std::collections::BTreeMap::new();
     for (id, outcome) in outcomes {
@@ -1014,6 +1015,7 @@ fn layout_rich_region(
         &RichTextLayoutOptions {
             embedded_results,
             active_embedded: active_metrics,
+            skip_caret_stops: !caret_stops,
         },
     )
 }
@@ -10158,6 +10160,7 @@ impl MathcrabApp {
             painter,
             self.model.view.zoom(),
             active_embedded,
+            true,
         );
         let local = Point {
             x: doc_point.x - content_origin.x,
@@ -10208,6 +10211,7 @@ impl MathcrabApp {
                 painter,
                 self.model.view.zoom(),
                 active_embedded,
+                false,
             )
         };
         let mut math_origin = None;
@@ -10420,6 +10424,7 @@ impl MathcrabApp {
                         painter,
                         zoom,
                         active_embedded,
+                        true,
                     );
                     layout.selection_rects(
                         document,
@@ -10441,6 +10446,7 @@ impl MathcrabApp {
                         painter,
                         zoom,
                         active_embedded,
+                        false,
                     );
                     layout
                         .lines
@@ -10694,6 +10700,7 @@ impl MathcrabApp {
                 &shaper_painter,
                 self.model.view.zoom(),
                 active_embedded,
+                true,
             );
             self.active_rich_geometry = Some(ActiveRichGeometry {
                 region_id,
@@ -13045,6 +13052,7 @@ impl MathcrabApp {
                         painter,
                         zoom,
                         active_embedded,
+                        active_editing,
                     )
                 };
                 let selection = active_editing

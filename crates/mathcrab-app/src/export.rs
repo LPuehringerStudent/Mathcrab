@@ -785,6 +785,7 @@ fn draw_rich_text_region(
         &RichTextLayoutOptions {
             embedded_results,
             active_embedded: None,
+            skip_caret_stops: true,
         },
     );
     let link_color = rgb::Color::new(0x05, 0x63, 0xC1);
