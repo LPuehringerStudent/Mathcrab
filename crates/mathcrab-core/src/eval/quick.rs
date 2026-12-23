@@ -190,7 +190,13 @@ impl Environment {
     pub(super) fn quick_value(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Option<Value> {
         match expr {
             Expr::Binary { .. } | Expr::Index { .. } | Expr::Neg(_) | Expr::Call { .. } => {
-                self.quick_quantity(expr, ctx)
+                // Worksheet formulas read nothing but global variables, so
+                // they skip the search through local scopes at every name.
+                if ctx.program.is_some() || ctx.local.is_some() || ctx.frame.is_some() {
+                    self.quick_quantity::<true>(expr, ctx)
+                } else {
+                    self.quick_quantity::<false>(expr, ctx)
+                }
             }
             Expr::Compare { .. } | Expr::Logical { .. } | Expr::Not(_) => {
                 self.quick_bool(expr, ctx).map(Value::Bool)
@@ -200,9 +206,13 @@ impl Environment {
     }
 
     #[inline(never)]
-    fn quick_quantity(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Option<Value> {
+    fn quick_quantity<const SCOPED: bool>(
+        &self,
+        expr: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Option<Value> {
         let mut displays = Displays::new();
-        let (x, tag) = self.quick_scalar(expr, ctx, &mut displays);
+        let (x, tag) = self.quick_scalar::<SCOPED>(expr, ctx, &mut displays);
         let value = Number::Real(finite(x)?);
         if tag.is_plain() {
             return Some(Value::Number(value));
@@ -219,19 +229,16 @@ impl Environment {
     /// Resolve a name to a bound value, leaving worksheet settings, constants
     /// and units to the full evaluator.
     #[inline(always)]
-    fn quick_lookup<'v>(&'v self, name: &str, ctx: &EvalContext<'v>) -> Option<&'v Value> {
-        if ctx.program.is_some() || ctx.local.is_some() || ctx.frame.is_some() {
-            return self.quick_scoped_lookup(name, ctx);
+    fn quick_lookup<'v, const SCOPED: bool>(
+        &'v self,
+        name: &str,
+        ctx: &EvalContext<'v>,
+    ) -> Option<&'v Value> {
+        if SCOPED {
+            self.quick_scoped_lookup(name, ctx)
+        } else {
+            self.vars.get_plain(name)
         }
-        self.quick_global(name)
-    }
-
-    #[inline(always)]
-    fn quick_global(&self, name: &str) -> Option<&Value> {
-        if matches!(name, "ORIGIN" | "TOL" | "CTOL") {
-            return None;
-        }
-        self.vars.get(name)
     }
 
     #[inline(never)]
@@ -240,13 +247,13 @@ impl Environment {
             Some(Binding::Value(value)) => Some(value),
             Some(Binding::Function(_)) => None,
             None if ctx.frame.is_some() => None,
-            None => self.quick_global(name),
+            None => self.vars.get_plain(name),
         }
     }
 
     /// Element `target[index]` of a bound vector or `target[row, col]` of a
     /// bound matrix.
-    fn quick_element<'v>(
+    fn quick_element<'v, const SCOPED: bool>(
         &'v self,
         target: &Expr,
         indices: &[Expr],
@@ -255,11 +262,13 @@ impl Environment {
         let Expr::Ident(name) = target else {
             return None;
         };
-        match (self.quick_lookup(name, ctx)?, indices) {
-            (Value::Vector(items), [index]) => items.get(self.quick_position(index, ctx)?),
+        match (self.quick_lookup::<SCOPED>(name, ctx)?, indices) {
+            (Value::Vector(items), [index]) => {
+                items.get(self.quick_position::<SCOPED>(index, ctx)?)
+            }
             (Value::Matrix(matrix), [row, col]) => {
-                let row = self.quick_position(row, ctx)?;
-                let col = self.quick_position(col, ctx)?;
+                let row = self.quick_position::<SCOPED>(row, ctx)?;
+                let col = self.quick_position::<SCOPED>(col, ctx)?;
                 let consistent = matrix.data.len() == matrix.rows.saturating_mul(matrix.cols);
                 if !consistent || row >= matrix.rows || col >= matrix.cols {
                     return None;
@@ -271,21 +280,35 @@ impl Environment {
     }
 
     /// Zero-based position of an exact integer index.
-    fn quick_position(&self, index: &Expr, ctx: &EvalContext<'_>) -> Option<usize> {
-        array_position(self.quick_real(index, ctx)?, self.origin)
+    fn quick_position<const SCOPED: bool>(
+        &self,
+        index: &Expr,
+        ctx: &EvalContext<'_>,
+    ) -> Option<usize> {
+        array_position(self.quick_plain::<SCOPED>(index, ctx)?, self.origin)
     }
 
     /// Evaluate an expression whose value is a finite plain number.
     #[inline]
     pub(super) fn quick_real(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Option<f64> {
-        let (x, tag) = self.quick_scalar(expr, ctx, &mut Displays::new());
+        self.quick_plain::<true>(expr, ctx)
+    }
+
+    #[inline]
+    fn quick_plain<const SCOPED: bool>(&self, expr: &Expr, ctx: &EvalContext<'_>) -> Option<f64> {
+        let (x, tag) = self.quick_scalar::<SCOPED>(expr, ctx, &mut Displays::new());
         finite(x).filter(|_| tag.is_plain())
     }
 
     /// Real kernels of common builtins that no binding shadows.
     #[inline(never)]
-    fn quick_call(&self, name: &str, args: &[Expr], ctx: &EvalContext<'_>) -> Option<f64> {
-        let shadowed = lookup_binding(name, ctx).is_some()
+    fn quick_call<const SCOPED: bool>(
+        &self,
+        name: &str,
+        args: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Option<f64> {
+        let shadowed = (SCOPED && lookup_binding(name, ctx).is_some())
             || (ctx.frame.is_none() && self.vars.contains(name));
         if shadowed {
             return None;
@@ -293,11 +316,11 @@ impl Environment {
         match args {
             [arg] => {
                 let kernel = Kernel::named(name)?;
-                Some(kernel.apply(self.quick_real(arg, ctx)?))
+                Some(kernel.apply(self.quick_plain::<SCOPED>(arg, ctx)?))
             }
             [a, b] if name == "mod" => {
-                let a = self.quick_real(a, ctx)?;
-                let b = self.quick_real(b, ctx)?;
+                let a = self.quick_plain::<SCOPED>(a, ctx)?;
+                let b = self.quick_plain::<SCOPED>(b, ctx)?;
                 checked_rem(a, b).ok()
             }
             _ => None,
@@ -326,7 +349,7 @@ impl Environment {
     /// Evaluate an expression over real numbers and linear real quantities,
     /// reading leaves in place of a call.
     #[inline(always)]
-    fn quick_scalar<'v>(
+    fn quick_scalar<'v, const SCOPED: bool>(
         &'v self,
         expr: &Expr,
         ctx: &EvalContext<'v>,
@@ -334,12 +357,12 @@ impl Environment {
     ) -> Scalar {
         match expr {
             Expr::Number(x) => (*x, Tag::PLAIN),
-            Expr::Ident(name) => scalar_of(self.quick_lookup(name, ctx), displays),
-            _ => self.quick_node(expr, ctx, displays),
+            Expr::Ident(name) => scalar_of(self.quick_lookup::<SCOPED>(name, ctx), displays),
+            _ => self.quick_node::<SCOPED>(expr, ctx, displays),
         }
     }
 
-    fn quick_node<'v>(
+    fn quick_node<'v, const SCOPED: bool>(
         &'v self,
         expr: &Expr,
         ctx: &EvalContext<'v>,
@@ -347,11 +370,11 @@ impl Environment {
     ) -> Scalar {
         match expr {
             Expr::Binary { op, lhs, rhs } => {
-                let (a, left) = self.quick_scalar(lhs, ctx, displays);
+                let (a, left) = self.quick_scalar::<SCOPED>(lhs, ctx, displays);
                 if a.is_nan() {
                     return NOT_COVERED;
                 }
-                let (b, right) = self.quick_scalar(rhs, ctx, displays);
+                let (b, right) = self.quick_scalar::<SCOPED>(rhs, ctx, displays);
                 let x = raw_binary(*op, a, b);
                 if left.0 | right.0 == 0 {
                     return (x, Tag::PLAIN);
@@ -362,14 +385,14 @@ impl Environment {
                 }
             }
             Expr::Index { target, indices } => {
-                scalar_of(self.quick_element(target, indices, ctx), displays)
+                scalar_of(self.quick_element::<SCOPED>(target, indices, ctx), displays)
             }
             Expr::Neg(inner) => {
-                let (x, tag) = self.quick_scalar(inner, ctx, displays);
+                let (x, tag) = self.quick_scalar::<SCOPED>(inner, ctx, displays);
                 (0.0 - x, tag)
             }
             Expr::Call { name, args } => {
-                let result = self.quick_call(name, args, ctx);
+                let result = self.quick_call::<SCOPED>(name, args, ctx);
                 (result.unwrap_or(f64::NAN), Tag::PLAIN)
             }
             _ => NOT_COVERED,

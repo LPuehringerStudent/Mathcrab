@@ -19,8 +19,13 @@ pub(super) struct Variables {
 #[derive(Debug, Clone, Copy, Default)]
 struct Slot {
     key: u64,
+    /// Position in `entries`, with [`SETTING`] added for worksheet settings.
     index: usize,
 }
+
+/// Marks the slots of names that also control the worksheet, out of the range
+/// of every position.
+const SETTING: usize = 1 << (usize::BITS - 1);
 
 /// Marks keys that are hashes of names too long to store.
 const HASHED: u64 = 1 << 63;
@@ -68,7 +73,8 @@ impl Variables {
         let mut position = (key.wrapping_mul(SPREAD) >> 32) as usize & mask;
         loop {
             let slot = *self.slots.get(position)?;
-            if slot.key == key && (key & HASHED == 0 || self.entries[slot.index].0 == name)
+            if slot.key == key
+                && (key & HASHED == 0 || self.entries[slot.index & !SETTING].0 == name)
                 || slot.key == 0
             {
                 return Some((position, slot));
@@ -80,7 +86,18 @@ impl Variables {
     #[inline]
     fn index_of(&self, name: &str) -> Option<usize> {
         let (_, slot) = self.find(key_of(name), name)?;
-        (slot.key != 0).then_some(slot.index)
+        (slot.key != 0).then_some(slot.index & !SETTING)
+    }
+
+    /// Value of a name that is neither a worksheet setting nor unbound.
+    #[inline(always)]
+    pub(super) fn get_plain(&self, name: &str) -> Option<&Value> {
+        let (_, slot) = self.find(key_of(name), name)?;
+        if slot.key == 0 {
+            return None;
+        }
+        // Settings are out of bounds.
+        self.entries.get(slot.index).map(|(_, value)| value)
     }
 
     #[inline]
@@ -122,6 +139,8 @@ impl Variables {
         let name = self.entries[index].0.as_str();
         let key = key_of(name);
         if let Some((position, _)) = self.find(key, name) {
+            let setting = matches!(name, "ORIGIN" | "TOL" | "CTOL");
+            let index = if setting { index | SETTING } else { index };
             self.slots[position] = Slot { key, index };
         }
     }
@@ -162,6 +181,20 @@ mod tests {
         assert!(variables.get("missing").is_none());
         assert!(variables.get("a_name_that_is_missing").is_none());
         assert!(variables.iter().map(|(name, _)| name).eq(&names));
+    }
+
+    #[test]
+    fn settings_are_not_plain_variables() {
+        let mut variables = Variables::default();
+        for (index, name) in ["ORIGIN", "x", "TOL", "CTOL"].into_iter().enumerate() {
+            variables.insert(name.into(), number(index));
+            variables.insert(name.into(), number(index + 10));
+            assert_eq!(variables.get(name), Some(&number(index + 10)));
+        }
+        assert_eq!(variables.get_plain("x"), Some(&number(11)));
+        for name in ["ORIGIN", "TOL", "CTOL", "y"] {
+            assert_eq!(variables.get_plain(name), None, "{name}");
+        }
     }
 
     #[test]
