@@ -1453,6 +1453,26 @@ fn pdf_xref_trailer_and_page_tree_are_consistent_for_mixed_page_sizes() {
 }
 
 #[test]
+fn pdf_leaves_out_the_hidden_parts_of_a_symbolic_result() {
+    let text = |source: &str| {
+        let mut worksheet = Worksheet::new("Hidden parts");
+        let statement = mathcrab_parser::parse_statement(source).unwrap();
+        let pos = Position { x: 90.0, y: 90.0 };
+        worksheet.add(pos, RegionKind::Math(statement));
+        let pdf = export_worksheet_pdf(&worksheet, PageSelection::AllPages).unwrap();
+        parse_pdf(pdf).pages()[0].content.joined_text()
+    };
+    let shown = text("width + 1 -> expand");
+    assert!(
+        shown.contains("expand") && shown.contains("width"),
+        "{shown}"
+    );
+    let hidden = text("width + 1 -> expand hide_lhs hide_keywords");
+    assert!(!hidden.contains("expand"), "{hidden}");
+    assert!(hidden.matches("width").count() < shown.matches("width").count());
+}
+
+#[test]
 fn single_page_selection_exports_only_that_pages_content_and_size() {
     let ws = paged_worksheet(
         &["alpha", "beta", "gamma"],

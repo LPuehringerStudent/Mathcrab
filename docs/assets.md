@@ -38,7 +38,8 @@ Related: [RFC 0003](rfcs/0003-gui-toolkit.md) (toolkit, fonts, theming requireme
   Plot, Matrix and Area while one is being edited. Each command is in one place.
   The rules for buttons, fields and menus are at the top of `src/app/ribbon.rs`
   and `src/app/menus.rs`. Screenshots: [light](images/ribbon-light.png),
-  [dark](images/ribbon-dark.png), [Matrices menu](images/ribbon-matrices-menu.png).
+  [dark](images/ribbon-dark.png), [Matrices menu](images/ribbon-matrices-menu.png),
+  [right-click menus](images/context-menus.png).
 - Window icon and Wayland/X11 app id are set in `main.rs`; Linux `.desktop` + MIME
   files live in `packaging/linux/` (see `packaging/README.md`).
 - There is no splash screen: the worksheet is interactive from the first frame.

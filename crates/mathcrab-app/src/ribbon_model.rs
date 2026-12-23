@@ -601,6 +601,10 @@ pub enum RibbonAction {
     ToggleAutoCalculation,
     /// Toggle calculation disablement for the selected region.
     ToggleDisableRegion,
+    /// Hide or show the expression left of the arrow of a symbolic result.
+    ToggleHideSymbolicLhs,
+    /// Hide or show the keywords of a symbolic result.
+    ToggleHideSymbolicKeywords,
     /// Stop/cancel all pending calculations.
     StopAllCalculations,
     /// Set the index of the first array element (`ORIGIN`).

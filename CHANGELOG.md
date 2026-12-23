@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Right-click menus for blocks, areas, the content being edited and the empty
+  page, also opened with the Menu key or Shift+F10. The page menu inserts at the
+  spot that was clicked. Symbolic results can hide their left side or their
+  keywords there; both are shown again while editing (#188).
 - An Edit menu beside File: cut, copy, paste, select all, duplicate, delete,
   find and replace, each with its shortcut (#186).
 - Tabs that only appear when they apply: Plot while a plot is selected, Matrix
