@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Curve fitting with confidence limits: `LeastSquaresFit`, `confidence`,
+  `rationalfit` and `rationalfitnp`, and splines that find their own knots:
+  `Spline2`, `Binterp` and `DWS` (#216).
 - Data analysis functions: outliers (`Grubbs`, `GrubbsClassic`, `ThreeSigma`,
   `trim`), missing values (`markNaN`, `matchNaN`, `filterNaN`), `order`, `Rank`,
   local extrema (`localmax`, `localmin`), principal components (`Nipals`,

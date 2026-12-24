@@ -20,6 +20,7 @@ mod format;
 pub(crate) mod hypergeometric;
 pub(crate) mod integral_functions;
 pub(crate) mod interpolation;
+pub(crate) mod least_squares;
 mod mixed_units;
 mod piecewise;
 pub(crate) mod points;
@@ -27,6 +28,7 @@ mod prob;
 mod registry;
 mod signal;
 pub(crate) mod special;
+mod spline_fit;
 mod stats;
 mod strings;
 mod table;
@@ -99,7 +101,10 @@ pub(crate) fn dispatch(
     if let Some(result) = stats::dispatch(original, name, args) {
         return Some(result);
     }
-    if let Some(result) = association::dispatch(name, args) {
+    if let Some(result) = association::dispatch(name, args)
+        .or_else(|| least_squares::dispatch(name, args))
+        .or_else(|| spline_fit::dispatch(name, args))
+    {
         return Some(result);
     }
     if let Some(result) = prob::dispatch(name, args, rng) {

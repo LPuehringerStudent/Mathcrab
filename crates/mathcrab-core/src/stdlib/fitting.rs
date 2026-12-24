@@ -8,7 +8,7 @@ use super::util::{real_integer, wrong_arity};
 use super::{collect_complex_elements, collect_real_elements, real_scalar, real_vector_value};
 
 /// Callback used by `genfit`/`linfit` to invoke a user function value.
-type FunctionCall<'a> = &'a dyn Fn(&Value, Vec<Value>) -> Result<Value, ValueError>;
+pub(crate) type FunctionCall<'a> = &'a dyn Fn(&Value, Vec<Value>) -> Result<Value, ValueError>;
 
 #[inline(never)]
 pub(crate) fn dispatch(
@@ -753,7 +753,7 @@ fn builtin_medfit(args: &[Value]) -> Result<Value, ValueError> {
 // Dense linear algebra helpers
 // ---------------------------------------------------------------------------
 
-fn solve_dense(matrix: &[Vec<f64>], rhs: &[f64]) -> Result<Vec<f64>, ValueError> {
+pub(crate) fn solve_dense(matrix: &[Vec<f64>], rhs: &[f64]) -> Result<Vec<f64>, ValueError> {
     let n = rhs.len();
     if matrix.len() != n || matrix.iter().any(|row| row.len() != n) {
         return Err(ValueError::InvalidArgument(

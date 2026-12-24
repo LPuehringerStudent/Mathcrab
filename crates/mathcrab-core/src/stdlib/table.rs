@@ -27,6 +27,36 @@ pub(crate) struct Unit {
 }
 
 impl Unit {
+    /// No unit.
+    pub(crate) fn plain() -> Self {
+        Self {
+            dim: Dimension::DIMENSIONLESS,
+            display: None,
+        }
+    }
+
+    pub(crate) fn is_plain(&self) -> bool {
+        self.dim.is_dimensionless()
+    }
+
+    pub(crate) fn same_kind(&self, other: &Self) -> bool {
+        self.dim == other.dim
+    }
+
+    /// This unit divided `power` times by another one.
+    pub(crate) fn over_power(&self, other: &Self, power: i32) -> Result<Self, ValueError> {
+        if power == 0 || other.is_plain() {
+            return Ok(self.clone());
+        }
+        let mut dim = self.dim;
+        for _ in 0..power {
+            dim = dim
+                .checked_div(other.dim)
+                .ok_or(ValueError::DimensionOverflow)?;
+        }
+        Ok(Self { dim, display: None })
+    }
+
     /// `value`, given in SI units, with this unit.
     pub(crate) fn of(&self, value: f64) -> Result<Value, ValueError> {
         let number = Number::real(value)?;
@@ -151,6 +181,10 @@ impl Table {
                 .map(|&value| self.value(value))
                 .collect::<Result<_, _>>()?,
         )
+    }
+
+    pub(crate) fn unit(&self) -> &Unit {
+        &self.unit
     }
 
     pub(crate) fn at(&self, row: usize, col: usize) -> f64 {
