@@ -14,6 +14,7 @@ use crate::util;
 mod algebraic;
 mod definite;
 mod patterns;
+mod special;
 
 pub(crate) use patterns::sign_hint;
 
@@ -236,6 +237,32 @@ impl<'a> DiffCtx<'a> {
         }
     }
 
+    /// Chain rule over every argument of a special function.
+    fn diff_named_call(
+        &mut self,
+        name: &str,
+        args: &[SymbolicExpr],
+        variable: &Symbol,
+        depth: usize,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let mut terms = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let inner = self.diff(arg, variable, depth + 1)?;
+            if inner.is_zero() {
+                continue;
+            }
+            let limits = (self.budget, self.cancel);
+            let Some(outer) = crate::special::partial_derivative(name, args, index, limits)? else {
+                return Err(SymbolicError::Unsupported {
+                    operation: "diff",
+                    reason: format!("the derivative of {name} is not known"),
+                });
+            };
+            terms.push(util::mul(vec![outer, inner], self.budget, self.cancel)?);
+        }
+        util::add(terms, self.budget, self.cancel)
+    }
+
     fn diff_call(
         &mut self,
         function: &SymbolicFunction,
@@ -243,11 +270,11 @@ impl<'a> DiffCtx<'a> {
         variable: &Symbol,
         depth: usize,
     ) -> Result<SymbolicExpr, SymbolicError> {
-        let SymbolicFunction::Builtin(builtin) = function else {
-            return Err(SymbolicError::Unsupported {
-                operation: "diff",
-                reason: "named functions cannot be differentiated symbolically".into(),
-            });
+        let builtin = match function {
+            SymbolicFunction::Builtin(builtin) => builtin,
+            SymbolicFunction::Named(name) => {
+                return self.diff_named_call(name.as_str(), args, variable, depth);
+            }
         };
         let argument = args
             .first()
@@ -626,6 +653,9 @@ impl<'a> IntCtx<'a> {
             return util::mul(vec![coefficient, integrated], self.budget, self.cancel);
         }
         if let Some(result) = self.try_step_or_delta(&expr, variable, depth)? {
+            return self.norm(&result);
+        }
+        if let Some(result) = self.try_special_functions(&expr, variable, depth)? {
             return self.norm(&result);
         }
         match self.try_rational(&expr, variable) {

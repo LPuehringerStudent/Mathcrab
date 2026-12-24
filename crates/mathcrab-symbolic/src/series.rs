@@ -706,11 +706,11 @@ impl<'a> SeriesCtx<'a> {
                 product.exp(self.budget, self.cancel)
             }
             SymbolicExpr::Call { function, args } => {
-                let SymbolicFunction::Builtin(builtin) = function else {
-                    return Err(SymbolicError::Unsupported {
-                        operation: "series",
-                        reason: "series of a named function is not supported".into(),
-                    });
+                let builtin = match function {
+                    SymbolicFunction::Builtin(builtin) => builtin,
+                    SymbolicFunction::Named(name) => {
+                        return self.named_series(name.as_str(), args, depth);
+                    }
                 };
                 if *builtin == BuiltinFunction::Atan2 {
                     return Err(SymbolicError::Unsupported {
@@ -727,6 +727,115 @@ impl<'a> SeriesCtx<'a> {
                 self.call_series(*builtin, arg_series)
             }
         }
+    }
+
+    /// Taylor expansion of a special function in its last argument.
+    fn named_series(
+        &mut self,
+        name: &str,
+        args: &[SymbolicExpr],
+        depth: usize,
+    ) -> Result<LaurentSeries, SymbolicError> {
+        let unsupported = |reason: &str| SymbolicError::Unsupported {
+            operation: "series",
+            reason: format!("{name} {reason}"),
+        };
+        let (budget, cancel) = (self.budget, self.cancel);
+        let Some((last, fixed)) = args.split_last() else {
+            return Err(unsupported("has no argument"));
+        };
+        if fixed.iter().any(|arg| arg.contains_symbol(&self.temp)) {
+            return Err(unsupported("can only be expanded in its last argument"));
+        }
+        let arg = self.node(last, depth + 1)?;
+        if arg.leading().is_some_and(|(exponent, _)| exponent < 0) {
+            return Err(unsupported("has no expansion at infinity here"));
+        }
+        let center = arg.coeffs.get(&0).cloned().unwrap_or_else(util::zero);
+        let center = util::tidy(&center, budget, cancel)?;
+        let rest = arg.sub(&self.constant(center.clone()), budget, cancel)?;
+        let call = |arg: SymbolicExpr| {
+            let args = fixed.iter().cloned().chain([arg]).collect();
+            util::normalize(&SymbolicExpr::named_call(name, args)?, budget, cancel)
+        };
+        let value = call(center.clone())?;
+        if rest.is_zero() {
+            return Ok(self.constant(value));
+        }
+        let singular = || unsupported("is singular at the expansion point");
+        let degree = self.max_degree.max(0);
+        let limits = (budget, cancel);
+        let mut coefficients = Vec::new();
+        let explicit =
+            center.is_zero() && crate::special::maclaurin(name, fixed, 0, limits)?.is_some();
+        if explicit {
+            for power in 0..=degree {
+                let term = crate::special::maclaurin(name, fixed, power.into(), limits)?;
+                coefficients.push(term.ok_or_else(singular)?);
+            }
+        } else {
+            if util::infinity_symbol(&value).is_some()
+                || value.symbols().is_empty() && crate::sampling::constant_value(&value).is_none()
+            {
+                return Err(singular());
+            }
+            let slot = Symbol::new(format!("{}u", self.temp));
+            let slot_expr = SymbolicExpr::Symbol(slot.clone());
+            let whole = call(slot_expr.clone())?;
+            let mut derivative =
+                crate::calculus::differentiate_expression(&whole, &slot, 1, budget, cancel)?.expr;
+            coefficients.push(value);
+            if crate::special::mentions_named_call(&derivative) {
+                let mut factorial = util::one();
+                for power in 1..=degree {
+                    self.step()?;
+                    let at = util::substitute_var(&derivative, &slot, &center, budget, cancel);
+                    let at = at.map_err(|_| singular())?;
+                    if at.symbols().is_empty() && crate::sampling::constant_value(&at).is_none() {
+                        return Err(singular());
+                    }
+                    let index = util::integer(power.into(), budget)?;
+                    factorial = util::mul(vec![factorial, index], budget, cancel)?;
+                    coefficients.push(util::div(at, factorial.clone(), budget, cancel)?);
+                    if power < degree {
+                        derivative = crate::calculus::differentiate_expression(
+                            &derivative,
+                            &slot,
+                            1,
+                            budget,
+                            cancel,
+                        )?
+                        .expr;
+                    }
+                }
+            } else {
+                // Integrate the elementary expansion of the derivative.
+                let mode = Expansion::TwoSided;
+                let slope =
+                    laurent_around(&derivative, &slot, &center, degree, &mode, budget, cancel)?;
+                if slope.leading().is_some_and(|(exponent, _)| exponent < 0)
+                    || slope.max_degree < degree - 1
+                {
+                    return Err(singular());
+                }
+                for power in 1..=degree {
+                    let term = slope.coeffs.get(&(power - 1));
+                    let term = term.cloned().unwrap_or_else(util::zero);
+                    let index = util::integer(power.into(), budget)?;
+                    coefficients.push(util::div(term, index, budget, cancel)?);
+                }
+            }
+        }
+        // Horner's scheme in the varying part of the argument.
+        let mut result = self.zero();
+        for coefficient in coefficients.into_iter().rev() {
+            result = result.mul(&rest, budget, cancel)?.add(
+                &self.constant(coefficient),
+                budget,
+                cancel,
+            )?;
+        }
+        Ok(result)
     }
 
     fn call_series(

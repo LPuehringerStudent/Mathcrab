@@ -4,13 +4,14 @@ use crate::error::ValueError;
 use crate::numeric::Number;
 use crate::value::{Value, ValueKind};
 
-use super::util::{one_arg, real_f64, two_args};
+use super::util::{dimensionless_number, one_arg, real_f64, real_integer, two_args, wrong_arity};
 
 #[inline(never)]
 pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Result<Value, ValueError>> {
     Some(match name {
         "Φ" | "phi" | "heaviside" => builtin_heaviside(args),
         "δ" | "delta" => builtin_kronecker_delta(args),
+        "Δ" => builtin_dirac(args),
         "isnan" => builtin_is_type(args, "IsNaN", |v| match v {
             Value::Number(n) => n.re().is_nan() || n.im().is_nan(),
             _ => false,
@@ -86,6 +87,30 @@ fn require_kronecker_integer(x: f64) -> Result<(), ValueError> {
         return Err(ValueError::InvalidArgument("must be integer".into()));
     }
     Ok(())
+}
+
+/// The impulse is zero everywhere except at zero, where it has no value.
+fn builtin_dirac(args: &[Value]) -> Result<Value, ValueError> {
+    let x = match args {
+        [x] => x,
+        [order, x] => {
+            if real_integer(order)? < 0 {
+                return Err(ValueError::InvalidArgument(
+                    "the order of Δ must not be negative".into(),
+                ));
+            }
+            x
+        }
+        _ => return Err(wrong_arity("Δ", "1 or 2", args.len())),
+    };
+    let x = match x {
+        Value::Quantity(quantity) => quantity.value,
+        other => dimensionless_number(other)?,
+    };
+    if x.is_zero() {
+        return Err(ValueError::NonFiniteResult);
+    }
+    real_f64(0.0)
 }
 
 fn builtin_kronecker_delta(args: &[Value]) -> Result<Value, ValueError> {

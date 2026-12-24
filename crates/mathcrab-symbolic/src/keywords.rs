@@ -1807,6 +1807,16 @@ fn float_convert(
                 budget,
                 cancel,
             )?;
+            if crate::special::named_call(&rebuilt).is_some()
+                && let Some(value) = crate::sampling::constant_value(&rebuilt)
+            {
+                let part = |value| ApproxF64::new(value).map(SymbolicExpr::Approx);
+                if value.im == 0.0 {
+                    return part(value.re);
+                }
+                let (re, im) = (part(value.re)?, part(value.im)?);
+                return util::formula("$r + i*$s", &[("r", &re), ("s", &im)], budget, cancel);
+            }
             maybe_evaluate(rebuilt, budget, cancel, depth)
         }
         SymbolicExpr::Quantity {

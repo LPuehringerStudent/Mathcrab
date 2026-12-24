@@ -149,7 +149,7 @@ impl Complex {
 const ONE: Complex = Complex::real(1.0);
 
 /// Evaluate `expr` with `variable` bound to a sample. `None` when a node has
-/// no finite value, or mentions another symbol, a unit or a named function.
+/// no finite value, or mentions another symbol, a unit or an unknown function.
 pub(crate) fn sample(expr: &SymbolicExpr, variable: &Symbol, value: Complex) -> Option<Complex> {
     let result = match expr {
         SymbolicExpr::Exact(exact) => Complex::real(exact.to_f64().ok()?),
@@ -177,8 +177,13 @@ pub(crate) fn sample(expr: &SymbolicExpr, variable: &Symbol, value: Complex) -> 
             sample(base, variable, value)?.pow(sample(exponent, variable, value)?)?
         }
         SymbolicExpr::Call { function, args } => {
-            let SymbolicFunction::Builtin(builtin) = function else {
-                return None;
+            let builtin = match function {
+                SymbolicFunction::Builtin(builtin) => builtin,
+                SymbolicFunction::Named(name) => {
+                    let args = args.iter().map(|arg| sample(arg, variable, value));
+                    let args = args.collect::<Option<Vec<_>>>()?;
+                    return crate::special::value(name.as_str(), &args);
+                }
             };
             let first = sample(args.first()?, variable, value)?;
             let second = match args.get(1) {

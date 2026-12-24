@@ -197,6 +197,8 @@ fn skip_name(src: &str, mut end: usize) -> usize {
         }
         match char_at(src, end) {
             Some(next) if is_ident_continue(next) => end += next.len_utf8(),
+            // `J0.sc` is one name, `a..b` a range.
+            Some('.') if char_at(src, end + 1).is_some_and(char::is_alphabetic) => end += 1,
             // A label ends the name it belongs to.
             Some(next) if NameLabel::from_mark(next).is_some() => return end + next.len_utf8(),
             _ => return end,

@@ -235,7 +235,7 @@ fn rewrite_node(
     Ok(changed)
 }
 
-const fn rules(max: &'static (RadicalRule, ExpLogRule)) -> [&'static dyn RewriteRule; 10] {
+const fn rules(max: &'static (RadicalRule, ExpLogRule)) -> [&'static dyn RewriteRule; 11] {
     [
         &RationalCancelRule,
         &ZeroPowerRule,
@@ -247,15 +247,43 @@ const fn rules(max: &'static (RadicalRule, ExpLogRule)) -> [&'static dyn Rewrite
         &TrigSpecialRule,
         &TrigParityRule,
         &PythagoreanRule,
+        &FractionPartRule,
     ]
 }
 
 fn builtin_rules(max_mode: bool) -> &'static [&'static dyn RewriteRule] {
-    static STANDARD: [&dyn RewriteRule; 10] =
+    static STANDARD: [&dyn RewriteRule; 11] =
         rules(&(RadicalRule { max: false }, ExpLogRule { max: false }));
-    static MAX: [&dyn RewriteRule; 10] =
+    static MAX: [&dyn RewriteRule; 11] =
         rules(&(RadicalRule { max: true }, ExpLogRule { max: true }));
     if max_mode { &MAX } else { &STANDARD }
+}
+
+/// `numer(x)` and `denom(x)`.
+#[derive(Debug)]
+struct FractionPartRule;
+
+impl RewriteRule for FractionPartRule {
+    fn id(&self) -> &'static str {
+        "fraction-part"
+    }
+
+    fn apply(
+        &self,
+        expr: &SymbolicExpr,
+        context: &mut RuleContext<'_>,
+    ) -> Result<Option<RewriteResult>, SymbolicError> {
+        let Some((name @ ("numer" | "denom"), [argument])) = crate::special::named_call(expr)
+        else {
+            return Ok(None);
+        };
+        let limits = (context.budget, context.cancel);
+        let part = crate::special::fraction_part(name, argument, limits)?;
+        Ok(part.map(|expr| RewriteResult {
+            expr,
+            conditions: Vec::new(),
+        }))
+    }
 }
 
 fn negate_raw(expr: SymbolicExpr, budget: &SymbolicBudget) -> Result<SymbolicExpr, SymbolicError> {

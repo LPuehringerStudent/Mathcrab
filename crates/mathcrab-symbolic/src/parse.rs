@@ -115,7 +115,9 @@ fn lex(
             let mut text = String::new();
             while pos < bytes.len() {
                 let current = input[pos..].chars().next().unwrap_or('\0');
-                if current.is_alphanumeric() || matches!(current, '_' | '\'' | '′') {
+                let dotted = current == '.'
+                    && (input[pos + 1..].chars().next()).is_some_and(char::is_alphabetic);
+                if dotted || current.is_alphanumeric() || matches!(current, '_' | '\'' | '′') {
                     text.push(current);
                     pos += current.len_utf8();
                 } else if current == UNIT_MARK {

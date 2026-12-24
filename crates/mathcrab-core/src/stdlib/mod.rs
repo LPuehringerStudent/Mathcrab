@@ -9,10 +9,14 @@ use std::borrow::Cow;
 use std::sync::atomic::AtomicU64;
 
 pub(crate) mod bessel;
+pub(crate) mod bessel_complex;
+pub(crate) mod complex;
 mod dd;
 mod finance;
 pub(crate) mod fitting;
 mod format;
+pub(crate) mod hypergeometric;
+pub(crate) mod integral_functions;
 mod mixed_units;
 mod piecewise;
 pub(crate) mod points;
@@ -26,11 +30,26 @@ mod trig;
 pub(crate) mod util;
 
 pub use mixed_units::split_mixed_unit;
-pub use registry::{FunctionCategory, FunctionDoc, all_function_docs, function_doc};
+pub use registry::{FunctionCategory, FunctionDoc, all_function_docs, function_doc, scaled_name};
 
 use crate::error::ValueError;
 use crate::numeric::Number;
 use crate::value::{Value, ValueKind};
+
+/// Value of a special function, such as `Si` or `Jn`, for plain numbers.
+///
+/// `None` when there is no such function, or it has no finite value there.
+pub fn special_function_value(name: &str, args: &[Number]) -> Option<Number> {
+    let args: Vec<_> = args.iter().copied().map(Value::Number).collect();
+    let key = scaled_name(name).to_ascii_lowercase();
+    let result = special::dispatch(name, &key, &args).or_else(|| bessel::dispatch(&key, &args))?;
+    match result {
+        Ok(Value::Number(value)) => {
+            (value.re().is_finite() && value.im().is_finite()).then_some(value)
+        }
+        _ => None,
+    }
+}
 
 /// Dispatch one built-in call into the standard library families.
 ///
@@ -53,7 +72,7 @@ pub(crate) fn dispatch(
     if let Some(result) = piecewise::dispatch(name, args) {
         return Some(result);
     }
-    if let Some(result) = special::dispatch(name, args) {
+    if let Some(result) = special::dispatch(original, name, args) {
         return Some(result);
     }
     if let Some(result) = bessel::dispatch(name, args) {
@@ -163,6 +182,7 @@ pub(crate) fn maps_over_vectors(name: &str, args: &[Value]) -> bool {
             | "phi"
             | "heaviside"
             | "δ"
+            | "Δ"
             | "delta"
             | "Γ"
             | "gamma"
@@ -196,6 +216,49 @@ pub(crate) fn maps_over_vectors(name: &str, args: &[Value]) -> bool {
             | "bi"
             | "dai"
             | "dbi"
+            | "ai.sc"
+            | "bi.sc"
+            | "dai.sc"
+            | "dbi.sc"
+            | "j0.sc"
+            | "j1.sc"
+            | "jn.sc"
+            | "y0.sc"
+            | "y1.sc"
+            | "yn.sc"
+            | "i0.sc"
+            | "i1.sc"
+            | "in.sc"
+            | "k0.sc"
+            | "k1.sc"
+            | "kn.sc"
+            | "h1"
+            | "h1.sc"
+            | "h2"
+            | "h2.sc"
+            | "ber"
+            | "bei"
+            | "beta"
+            | "chi"
+            | "ci"
+            | "dilog"
+            | "ei"
+            | "elliptice"
+            | "ellipticf"
+            | "elliptick"
+            | "ellipticpi"
+            | "fact2"
+            | "fresnelc"
+            | "fresnels"
+            | "isprime"
+            | "lambertw"
+            | "li"
+            | "numer"
+            | "denom"
+            | "polylog"
+            | "shi"
+            | "si"
+            | "zeta"
     ) || (prob::is_distribution(name) && parameters_are_lists())
 }
 

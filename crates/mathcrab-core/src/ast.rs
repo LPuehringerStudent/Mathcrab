@@ -367,7 +367,8 @@ pub enum LogicalOp {
 ///
 /// Identifiers start with a letter, `_`, or `°` and continue with
 /// alphanumeric characters, `_`, `°`, or a prime mark (`'` or `′`), so `f'` and
-/// `y''` are names of their own. A name may end with a
+/// `y''` are names of their own. Only built-in functions such as `J0.sc` have a
+/// dot in their name; see [`literal_subscript`]. A name may end with a
 /// [label](crate::label::NameLabel).
 pub fn is_valid_identifier(name: &str) -> bool {
     let name = crate::label::NameLabel::base(name);
@@ -379,6 +380,14 @@ pub fn is_valid_identifier(name: &str) -> bool {
         return false;
     }
     chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉' | '\'' | '′'))
+        || name.contains('.') && crate::stdlib::function_doc(name).is_some()
+}
+
+/// The two parts of a name that is drawn with a literal subscript: `F_max` and
+/// `J0.sc` have the subscripts `max` and `sc`.
+pub fn literal_subscript(name: &str) -> Option<(&str, &str)> {
+    let (base, subscript) = name.split_once(['_', '.'])?;
+    (!base.is_empty() && !subscript.is_empty()).then_some((base, subscript))
 }
 
 /// True for language keywords and operator spellings that cannot be used as
@@ -707,10 +716,20 @@ impl Statement {
 
     /// Names that `clear(x, y)` takes the definitions from.
     pub fn cleared_names(&self) -> Vec<&str> {
+        self.names_given_to(&["clear"])
+    }
+
+    /// Names that `clear.sym(x, y)` makes unknown to symbolic evaluation only.
+    pub fn symbolically_cleared_names(&self) -> Vec<&str> {
+        self.names_given_to(&["clear.sym", "clear_sym"])
+    }
+
+    /// Arguments of a call that stands alone, if all of them are names.
+    fn names_given_to(&self, functions: &[&str]) -> Vec<&str> {
         let Statement::Evaluate(Expr::Call { name, args }) = self else {
             return Vec::new();
         };
-        if NameLabel::base(name) != "clear" {
+        if !functions.contains(&NameLabel::base(name)) {
             return Vec::new();
         }
         let names = args.iter().map(|arg| match arg {
@@ -765,7 +784,9 @@ impl Statement {
 
     /// Whether the statement displays a numeric value (`expr =`).
     pub fn shows_value(&self) -> bool {
-        (matches!(self, Statement::Evaluate(_)) && self.cleared_names().is_empty())
+        (matches!(self, Statement::Evaluate(_))
+            && self.cleared_names().is_empty()
+            && self.symbolically_cleared_names().is_empty())
             || self.chained_numeric().is_some()
     }
 }

@@ -10979,10 +10979,7 @@ fn layout_identifier_text(
     let style = ctx.style;
     let shaper = ctx.shaper;
     let is_leaf = path.is_some();
-    if let Some((base, suffix)) = text.trim().split_once('_')
-        && !base.is_empty()
-        && !suffix.is_empty()
-    {
+    if let Some((base, suffix)) = mathcrab_core::literal_subscript(text.trim()) {
         let script = script_style(style);
         let base_box =
             make_text_annotated(base.to_string(), style.font_size, ts, shaper, None, false);
@@ -11305,6 +11302,8 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
                 let mut drawn = layout_identifier_text(base, style, None, ctx);
                 set_label(&mut drawn, label);
                 drawn
+            } else if mathcrab_render::is_builtin_function(name) && name.contains(['.', '_']) {
+                layout_identifier_text(name, TextStyle::NORMAL, None, ctx)
             } else if mathcrab_render::is_builtin_function(name) {
                 make_text_annotated(
                     name.clone(),

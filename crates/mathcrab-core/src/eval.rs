@@ -600,6 +600,9 @@ impl Environment {
                 self.exec(base)
             }
             Statement::Evaluate(expr) => {
+                if !stmt.symbolically_cleared_names().is_empty() {
+                    return Ok(Value::Undefined);
+                }
                 let cleared = stmt.cleared_names();
                 if cleared.is_empty() || self.vars.get("clear").is_some() {
                     return self.eval(expr);
@@ -4392,6 +4395,9 @@ fn builtin_name(name: &str) -> Result<&str, ValueError> {
 
 /// Lowercase spelling used for builtin dispatch.
 fn lowercase_name(name: &str) -> Cow<'_, str> {
+    if name.ends_with("_sc") {
+        return Cow::Owned(crate::stdlib::scaled_name(name).to_ascii_lowercase());
+    }
     if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
         Cow::Owned(name.to_ascii_lowercase())
     } else {

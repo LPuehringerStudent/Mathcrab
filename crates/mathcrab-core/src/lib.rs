@@ -18,7 +18,7 @@ pub mod value;
 pub use ast::{
     BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
     NumericEval, PRIME_OPERATOR, Statement, SymbolicKeyword, SymbolicParts, SymbolicSpec,
-    is_reserved_name, is_valid_identifier, prime_derivative_bases, unit_text,
+    is_reserved_name, is_valid_identifier, literal_subscript, prime_derivative_bases, unit_text,
 };
 pub use calculus::{
     DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_DERIVATIVE_ORDER, MAX_INTEGRAL_SUBDIVISIONS,
@@ -38,7 +38,8 @@ pub use solvers::{
     SolveGuess, SolveResult,
 };
 pub use stdlib::{
-    FunctionCategory, FunctionDoc, all_function_docs, function_doc, split_mixed_unit,
+    FunctionCategory, FunctionDoc, all_function_docs, function_doc, scaled_name,
+    special_function_value, split_mixed_unit,
 };
 pub use value::{
     Complex, ComplexForm, FormatOptions, FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix,

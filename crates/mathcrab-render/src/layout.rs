@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IterationBounds,
     LimitDirection, LogicalOp, NameLabel, NumericEval, ProgramStep, Statement, SymbolicKeyword,
+    literal_subscript,
 };
 
 use crate::geometry::{Baseline, Height, Metrics, Width};
@@ -625,10 +626,7 @@ fn layout_identifier(
         run.label = label;
         LayoutBox::Text(run)
     };
-    if let Some((base, suffix)) = name.split_once('_')
-        && !base.is_empty()
-        && !suffix.is_empty()
-    {
+    if let Some((base, suffix)) = literal_subscript(name) {
         return subscript_box(
             std::boxed::Box::new(part(base, style.font_size)),
             std::boxed::Box::new(part(suffix, style.font_size * style.script_scale)),
@@ -643,13 +641,16 @@ fn layout_identifier(
 #[inline(never)]
 fn layout_function_name(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
     if NameLabel::of(name).is_none() && is_builtin_function(name) {
-        return text_box(
-            name,
-            style.font_size,
-            TextStyle::for_role(TextRole::Function, style.italic_identifiers),
-            shaper,
-            None,
-        );
+        let text_style = TextStyle::for_role(TextRole::Function, style.italic_identifiers);
+        let part = |text: &str, font_size: f32| text_box(text, font_size, text_style, shaper, None);
+        return match name.split_once('.') {
+            Some((base, suffix)) => subscript_box(
+                std::boxed::Box::new(part(base, style.font_size)),
+                std::boxed::Box::new(part(suffix, style.font_size * style.script_scale)),
+                style,
+            ),
+            None => part(name, style.font_size),
+        };
     }
     layout_identifier(name, style, shaper, &LayoutOptions::default())
 }
@@ -657,16 +658,15 @@ fn layout_function_name(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper
 /// True when `name` is spelled exactly like a function of the built-in library.
 pub fn is_builtin_function(name: &str) -> bool {
     static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let scaled = mathcrab_core::scaled_name(name);
     NAMES
         .get_or_init(|| {
             mathcrab_core::all_function_docs()
                 .iter()
                 .map(|doc| doc.name)
-                // The Dirac impulse only exists in symbolic evaluation.
-                .chain(["Δ"])
                 .collect()
         })
-        .contains(name)
+        .contains(scaled.as_ref())
 }
 
 #[inline(never)]
