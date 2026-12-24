@@ -70,7 +70,8 @@ fn prime12_defaults_are_exact() {
     assert_eq!(calculation.random_seed, 1);
     assert!(calculation.auto_recalculate);
     assert!(!calculation.strict_singularity_check);
-    assert!(!calculation.exact_boolean);
+    assert!(calculation.exact_boolean);
+    assert!(!calculation.strings_use_origin);
     assert!(!calculation.units_in_symbolics);
     assert!(!calculation.constants_in_symbolics);
     assert_eq!(calculation.zero_over_zero, ZeroOverZeroPolicy::Error);
@@ -375,6 +376,7 @@ fn all_settings_and_overrides_round_trip_canonically() {
         auto_recalculate: false,
         strict_singularity_check: true,
         exact_boolean: true,
+        strings_use_origin: true,
         units_in_symbolics: true,
         constants_in_symbolics: true,
         zero_over_zero: ZeroOverZeroPolicy::Zero,

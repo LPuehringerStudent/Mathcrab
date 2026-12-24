@@ -598,6 +598,12 @@ impl IncrementalEngine {
             return false;
         }
         self.io_policy = policy;
+        self.mark_all_pending();
+        true
+    }
+
+    /// Have every region calculated again by the next pass.
+    pub fn mark_all_pending(&mut self) {
         let ids: Vec<RegionId> = self.order.clone();
         for id in ids {
             let has_content = self
@@ -622,7 +628,6 @@ impl IncrementalEngine {
             self.generation = 1;
         }
         self.refresh_stale_states();
-        true
     }
 
     /// Configure `ORIGIN`, `TOL`, `CTOL`, and related calculation settings.
@@ -640,30 +645,7 @@ impl IncrementalEngine {
         if !evaluation_changed {
             return true;
         }
-        let ids: Vec<RegionId> = self.order.clone();
-        for id in ids {
-            let has_content = self
-                .entries
-                .get(&id)
-                .is_some_and(|entry| entry.spec.has_content());
-            if !has_content {
-                continue;
-            }
-            if let Some(entry) = self.entry_mut(&id) {
-                entry.state = if entry.result.is_some() {
-                    RegionState::Stale
-                } else {
-                    RegionState::Pending
-                };
-            }
-            self.pending_dirty.insert(id);
-        }
-        self.work_revision = self.work_revision.wrapping_add(1);
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.generation = 1;
-        }
-        self.refresh_stale_states();
+        self.mark_all_pending();
         true
     }
 

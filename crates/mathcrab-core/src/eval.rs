@@ -35,8 +35,8 @@ pub use crate::error::{EvalError, ValueError};
 use crate::label::{self, NameLabel, binds_labelled};
 use crate::linalg::{self, MAX_MATRIX_LEN, MatrixNorm};
 use crate::numeric::{
-    Number, RoundMode, checked_atan2, checked_rem, checked_round, is_integer, polar_components,
-    real_sign,
+    Number, RoundMode, checked_atan2, checked_rem, checked_round, is_integer, nearly_round,
+    polar_components, real_sign,
 };
 use crate::ops::{
     compare_reals, compare_values, logical_not, matrix_transpose, sentinel_single, validate_matrix,
@@ -121,8 +121,9 @@ fn combine_operands<'v>(
     op: BinOp,
     left: Operand<'v>,
     right: Operand<'v>,
+    rules: CalculationRules,
 ) -> Result<Operand<'v>, ValueError> {
-    apply_binary_op(op, &left.into_cow(), &right.into_cow()).map(Operand::Owned)
+    apply_binary_op(op, &left.into_cow(), &right.into_cow(), rules).map(Operand::Owned)
 }
 
 /// A name resolved to something other than a constant or unit.
@@ -331,6 +332,7 @@ pub struct Environment {
     origin: i64,
     tol: f64,
     ctol: f64,
+    rules: CalculationRules,
     max_program_steps: usize,
     rng_state: AtomicU64,
     io_policy: Option<IoPolicy>,
@@ -340,6 +342,33 @@ pub struct Environment {
     stop: Option<Arc<AtomicBool>>,
 }
 
+/// Choices that change results, with Mathcad's defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalculationRules {
+    /// Comparisons, `floor`, `ceil` and `trunc` take numbers as they are,
+    /// default `true`. Otherwise `0.1 + 0.2` equals `0.3`.
+    pub exact_comparisons: bool,
+    /// The first character of a text is at `ORIGIN` instead of `0`, default
+    /// `false`.
+    pub strings_from_origin: bool,
+    /// Refuse to invert a matrix when rounding would spoil the result,
+    /// default `false`.
+    pub strict_singularity: bool,
+    /// `0/0` is `0` instead of an error, default `false`.
+    pub zero_over_zero_is_zero: bool,
+}
+
+impl Default for CalculationRules {
+    fn default() -> Self {
+        Self {
+            exact_comparisons: true,
+            strings_from_origin: false,
+            strict_singularity: false,
+            zero_over_zero_is_zero: false,
+        }
+    }
+}
+
 impl Clone for Environment {
     fn clone(&self) -> Self {
         Self {
@@ -347,6 +376,7 @@ impl Clone for Environment {
             origin: self.origin,
             tol: self.tol,
             ctol: self.ctol,
+            rules: self.rules,
             max_program_steps: self.max_program_steps,
             rng_state: AtomicU64::new(self.rng_state.load(Ordering::Relaxed)),
             io_policy: self.io_policy.clone(),
@@ -363,6 +393,7 @@ impl Default for Environment {
             origin: 0,
             tol: DEFAULT_TOL,
             ctol: solvers::DEFAULT_CTOL,
+            rules: CalculationRules::default(),
             max_program_steps: MAX_PROGRAM_STEPS,
             rng_state: AtomicU64::new(1),
             io_policy: None,
@@ -447,6 +478,16 @@ impl Environment {
     pub fn with_ctol(mut self, ctol: f64) -> Result<Self, ValueError> {
         self.set_ctol(ctol)?;
         Ok(self)
+    }
+
+    /// How comparisons, text positions and matrices are treated.
+    pub fn rules(&self) -> CalculationRules {
+        self.rules
+    }
+
+    /// Change how comparisons, text positions and matrices are treated.
+    pub fn set_rules(&mut self, rules: CalculationRules) {
+        self.rules = rules;
     }
 
     /// Evaluate a solve block specification with the environment's current
@@ -715,12 +756,14 @@ impl Environment {
             Expr::Binary { op, lhs, rhs } => {
                 let left = self.eval_in(lhs, ctx)?;
                 let right = self.eval_in(rhs, ctx)?;
-                vectorized_binary(*op, &left, &right)
+                vectorized_binary(*op, &left, &right, self.rules)
             }
             Expr::Compare { op, lhs, rhs } => {
                 let left = self.eval_in(lhs, ctx)?;
                 let right = self.eval_in(rhs, ctx)?;
-                vectorized_binary_values(&left, &right, |a, b| compare_values(*op, a, b))
+                vectorized_binary_values(&left, &right, |a, b| {
+                    compare_values(*op, a, b, self.rules.exact_comparisons)
+                })
             }
             Expr::Logical { op, lhs, rhs } => {
                 let left = self.eval_in(lhs, ctx)?;
@@ -838,9 +881,12 @@ impl Environment {
         let left = self.eval_operand(lhs, ctx)?;
         let right = self.eval_operand(rhs, ctx)?;
         if let (Operand::Real(a), Operand::Real(b)) = (&left, &right) {
+            if op == BinOp::Div && *a == 0.0 && *b == 0.0 && self.rules.zero_over_zero_is_zero {
+                return Ok(Operand::Real(0.0));
+            }
             return real_binary_op(op, *a, *b).map(Operand::number);
         }
-        combine_operands(op, left, right)
+        combine_operands(op, left, right, self.rules)
     }
 
     #[inline(never)]
@@ -853,10 +899,11 @@ impl Environment {
     ) -> Result<Value, ValueError> {
         let left = self.eval_operand(lhs, ctx)?;
         let right = self.eval_operand(rhs, ctx)?;
+        let exact = self.rules.exact_comparisons;
         if let (Operand::Real(a), Operand::Real(b)) = (&left, &right) {
-            return Ok(Value::Bool(compare_reals(op, *a, *b)));
+            return Ok(Value::Bool(compare_reals(op, *a, *b, exact)));
         }
-        compare_values(op, &left.into_cow(), &right.into_cow())
+        compare_values(op, &left.into_cow(), &right.into_cow(), exact)
     }
 
     /// Compatibility adapter: execute a statement and convert to a legacy
@@ -1635,9 +1682,12 @@ impl Environment {
                     (Some(Operand::Real(a)), Operand::Real(b)) => {
                         real_binary_op(op, a, b).map(Operand::number)?
                     }
-                    (Some(prev), term) => {
-                        Operand::Owned(apply_binary_op(op, &prev.into_cow(), &term.into_cow())?)
-                    }
+                    (Some(prev), term) => Operand::Owned(apply_binary_op(
+                        op,
+                        &prev.into_cow(),
+                        &term.into_cow(),
+                        self.rules,
+                    )?),
                 });
                 Ok(None)
             };
@@ -1834,13 +1884,19 @@ impl Environment {
         args: &[Value],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
+        let exact = self.rules.exact_comparisons;
+        let first_character = if self.rules.strings_from_origin {
+            self.origin
+        } else {
+            0
+        };
         // Mathcad's uppercase truncation functions take a second argument with
         // units (`Floor(z, y) = y * floor(z / y)`), distinct from lowercase.
         match original {
-            "Floor" => return builtin_multiple_round("Floor", args, RoundMode::Floor),
-            "Ceil" => return builtin_multiple_round("Ceil", args, RoundMode::Ceil),
-            "Round" => return builtin_multiple_round("Round", args, RoundMode::Round),
-            "Trunc" => return builtin_multiple_round("Trunc", args, RoundMode::Trunc),
+            "Floor" => return builtin_multiple_round("Floor", args, RoundMode::Floor, exact),
+            "Ceil" => return builtin_multiple_round("Ceil", args, RoundMode::Ceil, exact),
+            "Round" => return builtin_multiple_round("Round", args, RoundMode::Round, exact),
+            "Trunc" => return builtin_multiple_round("Trunc", args, RoundMode::Trunc, exact),
             _ => {}
         }
         match name {
@@ -1873,10 +1929,10 @@ impl Environment {
             "arg" => builtin_arg(args),
             "polar" | "∠" | "op_polar" => builtin_polar(args),
             "to_unit" => builtin_to_unit(args),
-            "ceil" => builtin_round(name, args, RoundMode::Ceil),
-            "floor" => builtin_round(name, args, RoundMode::Floor),
+            "ceil" => builtin_round(name, args, RoundMode::Ceil, exact),
+            "floor" => builtin_round(name, args, RoundMode::Floor, exact),
             "round" => builtin_round_places(args),
-            "trunc" => builtin_round(name, args, RoundMode::Trunc),
+            "trunc" => builtin_round(name, args, RoundMode::Trunc, exact),
             "sign" => builtin_sign(name, args),
             "signum" => builtin_signum(args),
             "csgn" => builtin_csgn(args),
@@ -1903,7 +1959,9 @@ impl Environment {
                 builtin_transpose(args)
             }
             "det" | "determinant" | "op_det" => builtin_determinant(args),
-            "inverse" | "inv" | "matrix_inverse" | "op_inverse" | "m_inv" => builtin_inverse(args),
+            "inverse" | "inv" | "matrix_inverse" | "op_inverse" | "m_inv" => {
+                invert(one_arg("inverse", args)?, self.rules)
+            }
             "matrow" | "matrixrow" | "matrix_row" | "row_selector" | "row" | "op_matrow" => {
                 builtin_matrow(args, self.origin)
             }
@@ -1972,8 +2030,13 @@ impl Environment {
                 self.eval_create_space_builtin(args, ctx)
             }
             _ if is_equation_builtin(name) => self.eval_equation_builtin(name, args, ctx),
-            _ => match crate::stdlib::dispatch(original, name, args, self.origin, self.rng_state())
-            {
+            _ => match crate::stdlib::dispatch(
+                original,
+                name,
+                args,
+                first_character,
+                self.rng_state(),
+            ) {
                 Some(result) => result,
                 None => {
                     if let Some(kind) = constant_or_unit_kind(original) {
@@ -3397,16 +3460,19 @@ fn real_binary_op(op: BinOp, a: f64, b: f64) -> Result<Number, ValueError> {
 }
 
 #[inline(never)]
-fn apply_binary_op(op: BinOp, left: &Value, right: &Value) -> Result<Value, ValueError> {
+fn apply_binary_op(
+    op: BinOp,
+    left: &Value,
+    right: &Value,
+    rules: CalculationRules,
+) -> Result<Value, ValueError> {
     match op {
         BinOp::Add => left.checked_add(right),
         BinOp::Sub => left.checked_sub(right),
         BinOp::Mul => left.checked_mul(right),
-        BinOp::Div => left.checked_div(right),
+        BinOp::Div => divide(left, right, rules),
         BinOp::Pow => match (left, right) {
-            (Value::Matrix(_), Value::Number(Number::Real(x))) if *x == -1.0 => {
-                left.checked_inverse()
-            }
+            (Value::Matrix(_), Value::Number(Number::Real(x))) if *x == -1.0 => invert(left, rules),
             _ => left.checked_pow(right),
         },
     }
@@ -3494,12 +3560,45 @@ fn vectorized_binary_values(
     build_array(shape, data)
 }
 
-fn vectorized_binary(op: BinOp, lhs: &Value, rhs: &Value) -> Result<Value, ValueError> {
+/// Quotient of two values, where `0/0` may count as `0`.
+fn divide(left: &Value, right: &Value, rules: CalculationRules) -> Result<Value, ValueError> {
+    let is_zero = |value: &Value| match value {
+        Value::Number(number) => number.is_zero(),
+        Value::Quantity(quantity) => quantity.value.is_zero(),
+        _ => false,
+    };
+    if rules.zero_over_zero_is_zero && is_zero(left) && is_zero(right) {
+        // Dividing by one of the same unit gives the zero its unit.
+        let one = match right {
+            Value::Quantity(quantity) => {
+                Value::quantity(Number::Real(1.0), quantity.dim, quantity.display.clone())?
+            }
+            _ => Value::Number(Number::Real(1.0)),
+        };
+        return left.checked_div(&one);
+    }
+    left.checked_div(right)
+}
+
+fn invert(matrix: &Value, rules: CalculationRules) -> Result<Value, ValueError> {
+    if rules.strict_singularity {
+        matrix.checked_strict_inverse()
+    } else {
+        matrix.checked_inverse()
+    }
+}
+
+fn vectorized_binary(
+    op: BinOp,
+    lhs: &Value,
+    rhs: &Value,
+    rules: CalculationRules,
+) -> Result<Value, ValueError> {
     vectorized_binary_values(lhs, rhs, |a, b| match op {
         BinOp::Add => a.checked_add(b),
         BinOp::Sub => a.checked_sub(b),
         BinOp::Mul => a.checked_mul(b),
-        BinOp::Div => a.checked_div(b),
+        BinOp::Div => divide(a, b, rules),
         BinOp::Pow => a.checked_pow(b),
     })
 }
@@ -3768,11 +3867,6 @@ fn builtin_reverse(args: &[Value]) -> Result<Value, ValueError> {
 fn builtin_determinant(args: &[Value]) -> Result<Value, ValueError> {
     let value = one_arg("det", args)?;
     linalg::determinant(value)
-}
-
-fn builtin_inverse(args: &[Value]) -> Result<Value, ValueError> {
-    let value = one_arg("inverse", args)?;
-    linalg::inverse(value)
 }
 
 fn row_col_selector(args: &[Value], origin: i64, row: bool) -> Result<Value, ValueError> {
@@ -4840,7 +4934,14 @@ fn builtin_to_unit(args: &[Value]) -> Result<Value, ValueError> {
     }
 }
 
-fn apply_round_mode(number: Number, mode: RoundMode) -> Result<Number, ValueError> {
+fn apply_round_mode(number: Number, mode: RoundMode, exact: bool) -> Result<Number, ValueError> {
+    let checked_round = |x, mode| {
+        if exact {
+            checked_round(x, mode)
+        } else {
+            nearly_round(x, mode)
+        }
+    };
     match number {
         Number::Real(x) => Number::real(checked_round(x, mode)?),
         Number::Complex(c) => {
@@ -4851,10 +4952,15 @@ fn apply_round_mode(number: Number, mode: RoundMode) -> Result<Number, ValueErro
     }
 }
 
-fn builtin_round(name: &str, args: &[Value], mode: RoundMode) -> Result<Value, ValueError> {
+fn builtin_round(
+    name: &str,
+    args: &[Value],
+    mode: RoundMode,
+    exact: bool,
+) -> Result<Value, ValueError> {
     let value = one_arg(name, args)?;
     let number = require_dimensionless_number(value)?;
-    apply_round_mode(number, mode).map(Value::Number)
+    apply_round_mode(number, mode, exact).map(Value::Number)
 }
 
 fn round_places_component(x: f64, places: i32) -> Result<f64, ValueError> {
@@ -4962,6 +5068,7 @@ fn builtin_multiple_round(
     name: &str,
     args: &[Value],
     mode: RoundMode,
+    exact: bool,
 ) -> Result<Value, ValueError> {
     if args.len() != 2 {
         return Err(wrong_arity(name, "2", args.len()));
@@ -4971,9 +5078,9 @@ fn builtin_multiple_round(
     let multiple = round_multiple_magnitude(&args[1])?;
     let quotient = args[0].checked_div(&multiple)?;
     let rounded = match quotient {
-        Value::Number(number) => Value::Number(apply_round_mode(number, mode)?),
+        Value::Number(number) => Value::Number(apply_round_mode(number, mode, exact)?),
         Value::Quantity(q) => {
-            let rounded = apply_round_mode(q.value, mode)?;
+            let rounded = apply_round_mode(q.value, mode, exact)?;
             Value::quantity(rounded, q.dim, q.display)?
         }
         other => {

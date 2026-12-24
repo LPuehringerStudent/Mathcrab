@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use mathcrab_core::{Expr, Statement, SymbolicKeyword};
+use mathcrab_document::CalculationSettings;
 use mathcrab_document::symbolic::{ResolvedStatement, evaluate_symbolic};
 use mathcrab_symbolic::CombineKind;
 
@@ -279,11 +280,16 @@ pub struct SymbolicPass {
 impl SymbolicPass {
     /// Start a pass. An inactive one leaves every statement as it is, which
     /// spares worksheets without symbolic evaluations the bookkeeping.
-    pub fn new(active: bool) -> Self {
+    pub fn new(active: bool, settings: &CalculationSettings) -> Self {
         Self {
-            seeds: SymbolicSeeds::default(),
+            seeds: SymbolicSeeds::for_settings(settings),
             active,
         }
+    }
+
+    /// Record a name that the worksheet defines without an equation.
+    pub fn hide(&mut self, name: &str) {
+        self.seeds.hide(name);
     }
 
     /// The numeric statement to execute for `statement`, which is recorded for

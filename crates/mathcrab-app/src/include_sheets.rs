@@ -339,7 +339,7 @@ fn collect_worksheet_definitions(
     files: &mut usize,
     warnings: &mut Vec<String>,
 ) -> Result<(), IncludeFailure> {
-    let mut symbolic = SymbolicPass::new(true);
+    let mut symbolic = SymbolicPass::new(true, &worksheet.calculation);
     for region in worksheet.evaluation_order() {
         if region.disable_calc {
             continue;

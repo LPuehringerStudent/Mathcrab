@@ -84,7 +84,7 @@ fn shortcuts_window_searches_names_and_keys() {
     let mut harness = harness();
     press(&mut harness, Key::F1);
     assert!(shows(&harness, "Save: Ctrl+S"));
-    assert!(shows(&harness, "Calculate: F5 or F9 or Ctrl+F5"));
+    assert!(shows(&harness, "Calculate: F5 or F9"));
     type_text(&mut harness, "new page");
     assert!(shows(&harness, "New page: Ctrl+Enter"));
     assert!(!shows(&harness, "Save: Ctrl+S"));

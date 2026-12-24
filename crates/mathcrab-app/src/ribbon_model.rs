@@ -14,10 +14,11 @@ use mathcrab_plot::{
     TraceStyle as PlotTraceStyle,
 };
 
-use crate::calculation::UnitSystemSetting;
+use crate::calculation::{CalculationOption, UnitSystemSetting};
 use crate::controls::DataImportKind;
 use crate::error_tracing::ErrorNavigation;
 use crate::formatting::{IdentifierLabel, ResultFormatEdit};
+use crate::redefinition::RedefinitionWarnings;
 use crate::region_arrange::{AlignmentEdge, SeparationAxis};
 use crate::struct_editor::{MathEditAction, ProgramStatementKind};
 
@@ -781,6 +782,8 @@ pub enum RibbonAction {
     CycleTheme,
     /// Trigger an immediate full worksheet recalculation.
     RecalculateNow,
+    /// Calculate every block again, also those that are up to date.
+    RecalculateAll,
     /// Open the Find & Replace panel focused on the Find field (Ctrl/Cmd+F).
     OpenFind,
     /// Open the Find & Replace panel focused on the Replace field (Ctrl/Cmd+H).
@@ -837,10 +840,10 @@ pub enum RibbonAction {
     SetCtol(f64),
     /// Set deterministic random seed.
     SetRandomSeed(u64),
-    /// Toggle strict singularity checking.
-    ToggleStrictSingularity,
-    /// Toggle units and constants in symbolic evaluation.
-    ToggleSymbolicUnitsConstants,
+    /// Switch a calculation option of the worksheet on or off.
+    ToggleCalculationOption(CalculationOption),
+    /// Choose which definitions of already used names are marked.
+    SetRedefinitionWarnings(RedefinitionWarnings),
     /// Select the worksheet unit system.
     SetUnitSystem(UnitSystemSetting),
     /// Navigate failing regions (First/Previous/Next/Last Error).

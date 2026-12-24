@@ -390,11 +390,11 @@ fn evaluate_worksheet(worksheet: &Worksheet, render_plots: bool) -> Evaluation {
         .evaluation_order_math()
         .iter()
         .any(|item| item.statement().symbolic().is_some())
-        .then(SymbolicSeeds::default);
+        .then(|| SymbolicSeeds::for_settings(&worksheet.calculation));
     let mut run = |env: &mut Environment, id: u64, statement: &Statement| {
         let resolved = match &seeds {
             Some(seeds) => seeds.resolve(statement),
-            None => SymbolicSeeds::default().resolve(statement),
+            None => SymbolicSeeds::for_settings(&worksheet.calculation).resolve(statement),
         };
         let symbolic_ok = match resolved.symbolic_text() {
             Some(text) => {

@@ -24,7 +24,7 @@ pub use calculus::{
     MAX_LIMIT_STEPS, MAX_ROMBERG_DEPTH, MAX_SUM_PRODUCT_ITERATIONS, RealBound,
 };
 pub use error::{EvalError, ValueError};
-pub use eval::{Environment, Equation, is_differential_block_call};
+pub use eval::{CalculationRules, Environment, Equation, is_differential_block_call};
 pub use label::NameLabel;
 pub use linalg::MAX_MATRIX_LEN;
 pub use mathcrab_units::{
@@ -39,7 +39,8 @@ pub use solvers::{
 pub use stdlib::{FunctionCategory, FunctionDoc, all_function_docs, function_doc};
 pub use value::{
     Complex, ComplexForm, FormatOptions, FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix,
-    Number, QuantityValue, RangeValue, Value, ValueKind, format_value, format_value_in_unit,
+    Number, QuantityValue, RangeValue, Value, ValueKind, format_unicode_exponents, format_value,
+    format_value_in_unit,
 };
 
 /// True when `symbol` is an affine temperature unit symbol.

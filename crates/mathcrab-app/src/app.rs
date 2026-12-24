@@ -52,7 +52,7 @@ use mathcrab_render::{
 };
 
 use crate::branding::{self, APP_ICON_PNG};
-use crate::calculation::{UnitSystemSetting, clamp_tolerance_ui};
+use crate::calculation::{CalculationOption, UnitSystemSetting, clamp_tolerance_ui};
 use crate::control_settings::DraftField;
 use crate::controls::{self, DataImportKind};
 use crate::document_history::{
@@ -159,6 +159,7 @@ mod menus;
 mod page_setup_dialog;
 mod plot_fields;
 mod plot_titles;
+mod redefinition_marks;
 mod ribbon;
 mod shortcuts;
 mod small_dialogs;
@@ -3780,7 +3781,15 @@ impl MathcrabApp {
         self.finish_structural("convert math to text", before)
     }
 
-    /// Force a full worksheet recalculation (`F5` / `Ctrl+F5` / Calculate Now).
+    /// Calculate everything again, also what is up to date (`Ctrl+F5`).
+    pub fn recalculate_all(&mut self) {
+        self.evaluator.mark_all_pending();
+        self.force_recalculate();
+        // Mostly the results stay the same, so say that something was done.
+        self.status_notice = Some("Every block was calculated again".to_owned());
+    }
+
+    /// Calculate everything that is out of date (`F5`).
     pub fn force_recalculate(&mut self) {
         self.finish_editing();
         self.flush_editor_journal();
@@ -4769,28 +4778,13 @@ impl MathcrabApp {
         })
     }
 
-    /// Toggle strict singularity checking.
-    pub fn set_strict_singularity(&mut self, strict: bool) -> bool {
-        if self.document.worksheet.calculation.strict_singularity_check == strict {
+    /// Change one of the calculation options that are on or off.
+    pub fn set_calculation_option(&mut self, option: CalculationOption, on: bool) -> bool {
+        if option.get(&self.document.worksheet.calculation) == on {
             return false;
         }
-        self.mutate_document("strict singularity", |worksheet| {
-            worksheet.calculation.strict_singularity_check = strict;
-            true
-        })
-    }
-
-    /// Toggle units/constants in symbolic evaluation (both persisted fields).
-    pub fn set_units_constants_in_symbolics(&mut self, enabled: bool) -> bool {
-        let calculation = &self.document.worksheet.calculation;
-        if calculation.units_in_symbolics == enabled
-            && calculation.constants_in_symbolics == enabled
-        {
-            return false;
-        }
-        self.mutate_document("symbolic units/constants", |worksheet| {
-            worksheet.calculation.units_in_symbolics = enabled;
-            worksheet.calculation.constants_in_symbolics = enabled;
+        self.mutate_document(option.label(), |worksheet| {
+            option.set(&mut worksheet.calculation, on);
             true
         })
     }
@@ -6681,6 +6675,7 @@ impl MathcrabApp {
             page_setup_summary: self.preferences.page_setup.summary(),
             theme_label: format!("Theme: {}", self.preferences.theme),
             show_grid: self.preferences.show_grid,
+            redefinition_warnings: self.preferences.redefinition_warnings,
             calculation: worksheet.calculation,
             error_count,
             functions_open: self.functions_browser.is_open(),
@@ -7121,6 +7116,9 @@ impl MathcrabApp {
             RibbonAction::RecalculateNow => {
                 self.force_recalculate();
             }
+            RibbonAction::RecalculateAll => {
+                self.recalculate_all();
+            }
             RibbonAction::OpenFind => {
                 self.open_find_panel(false);
             }
@@ -7213,14 +7211,13 @@ impl MathcrabApp {
             RibbonAction::SetRandomSeed(seed) => {
                 self.set_random_seed(seed);
             }
-            RibbonAction::ToggleStrictSingularity => {
-                let next = !self.document.worksheet.calculation.strict_singularity_check;
-                self.set_strict_singularity(next);
+            RibbonAction::ToggleCalculationOption(option) => {
+                let on = option.get(&self.document.worksheet.calculation);
+                self.set_calculation_option(option, !on);
             }
-            RibbonAction::ToggleSymbolicUnitsConstants => {
-                let current = self.document.worksheet.calculation.units_in_symbolics
-                    || self.document.worksheet.calculation.constants_in_symbolics;
-                self.set_units_constants_in_symbolics(!current);
+            RibbonAction::SetRedefinitionWarnings(warnings) => {
+                self.preferences.redefinition_warnings = warnings;
+                self.persist_preferences();
             }
             RibbonAction::SetUnitSystem(setting) => {
                 self.set_unit_system(setting);
@@ -10487,6 +10484,12 @@ impl MathcrabApp {
             let editing_region = self.editor.active_region() == Some(region.id);
             let is_math = matches!(region.kind, RegionDisplayKind::Math { .. });
             let error_message = region_error_message(region);
+            let redefinition = self.redefinition_message(region).filter(|_| !disabled);
+            if let Some(message) = &redefinition
+                && hovered_region == Some(region.id)
+            {
+                redefinition_marks::show_redefinition_hint(ui, screen, region.id, message);
+            }
             let accessibility_id = ui.make_persistent_id(("mathcrab-region", region.id));
             let region_has_focus = focused_at_start == Some(accessibility_id);
             if region_has_focus {
@@ -10621,6 +10624,9 @@ impl MathcrabApp {
                     }
                     if let Some(outcome) = outcome {
                         value.push_str(&format!("\n{}", outcome.display_text()));
+                    }
+                    if let Some(message) = &redefinition {
+                        value.push_str(&format!("\n{message}"));
                     }
                     let role = if *editing {
                         egui::accesskit::Role::MultilineTextInput
@@ -11326,6 +11332,7 @@ impl MathcrabApp {
                     return;
                 };
                 let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &live.defined_names);
+                let redefines = self.marked_redefinition(region).is_some();
                 let (expr_width, expr_baseline, slot_map, eval_embedded) =
                     if let Some((layout_box, slot_map, eval_embedded)) = &live.layout {
                         // Paint structural selection highlight behind the selected sub-expression.
@@ -11363,6 +11370,11 @@ impl MathcrabApp {
                                 look: Some(look),
                             },
                         );
+                        if redefines && !disabled {
+                            self.paint_redefinition_mark(
+                                painter, canvas_min, &ops, shaper, palette,
+                            );
+                        }
                         (
                             layout_box.width().0.max(0.0),
                             layout_box.baseline().0.max(font_size * 0.8),
@@ -11391,6 +11403,11 @@ impl MathcrabApp {
                                 look: Some(look),
                             },
                         );
+                        if redefines && !disabled {
+                            self.paint_redefinition_mark(
+                                painter, canvas_min, &ops, shaper, palette,
+                            );
+                        }
                         (
                             layout.content_width(&style),
                             layout.baseline().max(font_size * 0.8),
@@ -12907,7 +12924,7 @@ fn show_command_bar(
     if ui
         .add(calculate)
         .on_hover_text(shortcuts::with_keys(
-            "Recalculate the entire worksheet now",
+            "Bring all results up to date",
             shortcuts::keys_for(&RibbonAction::RecalculateNow),
         ))
         .clicked()

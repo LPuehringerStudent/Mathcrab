@@ -18,6 +18,7 @@ use crate::domain::{
 };
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use crate::recalc::{IncrementalEngine, RegionState};
+use crate::redefinition::Redefinition;
 use crate::render_bridge::{Point, Rect};
 use crate::session::EditorSession;
 
@@ -47,6 +48,8 @@ pub struct WorksheetView {
     pub disabled: BTreeSet<u64>,
     /// Pure document layout placements and area metadata.
     pub layout: DocumentLayout,
+    /// Definitions of names that already had a meaning, by region.
+    pub redefinitions: BTreeMap<u64, Redefinition>,
 }
 
 /// Counts of math-region evaluation states for status bars and tests.
@@ -72,6 +75,7 @@ impl WorksheetView {
             document_regions: displays.document_regions,
             disabled: displays.disabled,
             layout: displays.layout,
+            redefinitions: displays.redefinitions,
         }
     }
 

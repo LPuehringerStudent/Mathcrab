@@ -55,6 +55,7 @@ pub mod plot_fields;
 pub mod plot_ui;
 pub mod prefs;
 pub mod recalc;
+pub mod redefinition;
 pub mod region_arrange;
 pub mod render_bridge;
 pub mod ribbon_model;

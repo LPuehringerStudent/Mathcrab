@@ -191,6 +191,8 @@ pub(super) enum Op {
     /// Jump when the comparison yields `expect`.
     Branch {
         op: CompareOp,
+        /// Without tolerance.
+        exact: bool,
         expect: bool,
         a: Reg,
         b: Reg,
@@ -621,6 +623,7 @@ impl<'k> Machine<'k> {
                 Op::Jump(target) => pc = usize::from(target),
                 Op::Branch {
                     op,
+                    exact,
                     expect,
                     a,
                     b,
@@ -630,7 +633,7 @@ impl<'k> Machine<'k> {
                     if !a.is_finite() || !b.is_finite() {
                         return None;
                     }
-                    if compare_reals(op, a, b) == expect {
+                    if compare_reals(op, a, b, exact) == expect {
                         pc = usize::from(target);
                     }
                 }
