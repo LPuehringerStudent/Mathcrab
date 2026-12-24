@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 
 use mathcrab_core::{Environment, Statement, Value, ValueError, format_value};
 use mathcrab_document::{
-    Area, CalculationSettings, ComboRow, ControlKind, ControlRegion, GridSize, HeaderFooterField,
-    HeaderFooterItem, HeaderFooterSet, InlineNode, ListKind, NamedTextStyle, Page, PageMargins,
-    PagePresentation, PageViewMode, Paragraph, ParagraphStyle, PlotRegion, Position, RadioOption,
-    Region, RegionKind, RichTextDocument, Settings, Size, SliderOrientation, SolveBlock,
+    Area, CalculationSettings, ChoiceStyle, ControlKind, ControlRegion, GridSize,
+    HeaderFooterField, HeaderFooterItem, HeaderFooterSet, InlineNode, ListKind, NamedTextStyle,
+    Page, PageMargins, PagePresentation, PageViewMode, Paragraph, ParagraphStyle, PlotRegion,
+    Position, Region, RegionKind, RichTextDocument, Settings, Size, SliderOrientation, SolveBlock,
     SolveBlockChild, SolveBlockRole, TableColumn, TableData, TextAlignment, TextRun, TextRunStyle,
     TextScript, UnitSystem, Worksheet, ZeroOverZeroPolicy, from_mcrab_str, to_mcrab_bytes,
     to_mcrab_string,
@@ -231,6 +231,8 @@ fn child_region(worksheet: &mut Worksheet, pos: Position, kind: RegionKind) -> R
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     }
 }
 
@@ -259,6 +261,7 @@ fn conformance_worksheet() -> Worksheet {
         auto_recalculate: false,
         strict_singularity_check: true,
         exact_boolean: true,
+        strings_use_origin: true,
         units_in_symbolics: true,
         constants_in_symbolics: true,
         zero_over_zero: ZeroOverZeroPolicy::Zero,
@@ -268,6 +271,8 @@ fn conformance_worksheet() -> Worksheet {
         grid_size: GridSize::Fine,
         show_page_frame: true,
         show_hf_grid: true,
+        show_major_grid: false,
+        background: Some([0xec; 3]),
     };
     ws.page_margins = Some(PageMargins::uniform(42.0));
     ws.header_footer = HeaderFooterSet {
@@ -381,6 +386,7 @@ fn conformance_worksheet() -> Worksheet {
         ControlRegion {
             variable: "load".into(),
             label: "Load".into(),
+            hide_name: false,
             kind: ControlKind::Slider {
                 min: 0.0,
                 max: 10.0,
@@ -393,40 +399,46 @@ fn conformance_worksheet() -> Worksheet {
         ControlRegion {
             variable: "enabled".into(),
             label: "Enabled".into(),
+            hide_name: false,
             kind: ControlKind::CheckBox {
                 checked: true,
                 as_number: true,
+                on: 1.0,
+                off: 0.0,
+                unit: None,
             },
         },
         ControlRegion {
             variable: "profile".into(),
             label: "Profile".into(),
-            kind: ControlKind::ComboBox {
-                rows: vec![
-                    ComboRow::new("Light", 1.0, Some("kg")),
-                    ComboRow::new("Heavy", 3.5, Some("kg")),
-                ],
-                selected: 1,
-            },
+            hide_name: false,
+            kind: ControlKind::choice(
+                ChoiceStyle::DropDown,
+                Some("kg"),
+                &[("Light", 1.0), ("Heavy", 3.5)],
+                1,
+            ),
         },
         ControlRegion {
             variable: "diameter".into(),
             label: "Diameter".into(),
+            hide_name: false,
             kind: ControlKind::TextBox {
                 text: "3.5".into(),
+                as_text: false,
                 unit: Some("mm".into()),
             },
         },
         ControlRegion {
             variable: "grade".into(),
             label: "Grade".into(),
-            kind: ControlKind::RadioButton {
-                options: vec![
-                    RadioOption::new("S235", 235.0, Some("MPa")),
-                    RadioOption::new("S355", 355.0, Some("MPa")),
-                ],
-                selected: 0,
-            },
+            hide_name: false,
+            kind: ControlKind::choice(
+                ChoiceStyle::Radio,
+                Some("MPa"),
+                &[("S235", 235.0), ("S355", 355.0)],
+                0,
+            ),
         },
     ];
     for (index, control) in controls.into_iter().enumerate() {
@@ -587,7 +599,7 @@ fn conformance_worksheet() -> Worksheet {
         region.display_unit = Some("mm".to_string());
     }
 
-    // Page 2 regions: polar plot, page break and rich text.
+    // Page 2 regions: polar plot and rich text.
     let polar_id = ws.add(
         Position { x: 40.0, y: 60.0 },
         RegionKind::Plot({
@@ -604,12 +616,11 @@ fn conformance_worksheet() -> Worksheet {
             height: 200.0,
         }),
     );
-    let break_id = ws.add(Position { x: 40.0, y: 290.0 }, RegionKind::PageBreak);
     let page2_text = ws.add(
         Position { x: 40.0, y: 330.0 },
         RegionKind::Text("page two text".to_string()),
     );
-    for id in [polar_id, break_id, page2_text, solve_id] {
+    for id in [polar_id, page2_text, solve_id] {
         ws.set_region_page(id, 1);
     }
 

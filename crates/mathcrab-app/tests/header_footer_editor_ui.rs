@@ -200,7 +200,7 @@ fn double_clicking_a_margin_edits_it_in_place_and_the_body_leaves() {
     assert_eq!(editor.page, 0);
     // The band stays on the page: a tab names it and the toolbar is docked.
     assert!(paints(&harness, "Header"));
-    let toolbar = harness.get_by_label("Close (Esc)").rect();
+    let toolbar = harness.get_by_label("Close header and footer").rect();
     let canvas = harness.get_by_label("Worksheet canvas").rect();
     assert!(toolbar.bottom() <= canvas.top() + 1.0, "{toolbar} {canvas}");
 
@@ -280,9 +280,9 @@ fn fields_go_inline_at_the_caret_and_show_live_values_on_every_page() {
     let mut harness = build_harness(app_with_pages(3));
     begin(&mut harness, HeaderFooterBand::Header);
     type_text(&mut harness, "Page ");
-    press(&mut harness, "Page #");
+    press(&mut harness, "Page number");
     type_text(&mut harness, " of ");
-    press(&mut harness, "Total Pages");
+    press(&mut harness, "Page count");
     let [item] = header(&harness) else {
         panic!("fields stay inside the text");
     };
@@ -300,13 +300,15 @@ fn fields_go_inline_at_the_caret_and_show_live_values_on_every_page() {
         ]
     );
     // While typing, the page being edited shows the values too.
-    assert!(paints(&harness, "Page 1 of 3"));
+    // The status bar shows the same words.
+    let shown = |harness: &Ui| painted_text(harness, "Page 1 of 3").len();
+    assert_eq!(shown(&harness), 2);
     // Backspace removes a field as one character.
     harness.key_press(egui::Key::Backspace);
     harness.run();
-    assert!(!paints(&harness, "Page 1 of 3"));
-    press(&mut harness, "Total Pages");
-    press(&mut harness, "Close (Esc)");
+    assert_eq!(shown(&harness), 1);
+    press(&mut harness, "Page count");
+    press(&mut harness, "Close header and footer");
     harness.state_mut().go_to_page(1);
     harness.run();
     assert!(
@@ -320,7 +322,7 @@ fn standalone_fields_are_placed_side_by_side_at_the_crosshair() {
     let mut harness = build_harness(app_with_pages(3));
     begin(&mut harness, HeaderFooterBand::Footer);
     press(&mut harness, "Page X of Y");
-    press(&mut harness, "Saved Date");
+    press(&mut harness, "Date saved");
     let footer = &set(&harness).footer;
     assert_eq!(footer.len(), 2);
     assert_eq!(
@@ -335,7 +337,7 @@ fn standalone_fields_are_placed_side_by_side_at_the_crosshair() {
 fn math_is_typeset_in_the_band_and_incomplete_math_is_never_dropped_silently() {
     let mut harness = build_harness(blank_app());
     begin(&mut harness, HeaderFooterBand::Header);
-    press(&mut harness, "+ Math");
+    press(&mut harness, "Insert math");
     type_text(&mut harness, "a/b");
     assert!(matches!(
         header(&harness)[0].content,
@@ -361,7 +363,7 @@ fn math_is_typeset_in_the_band_and_incomplete_math_is_never_dropped_silently() {
             .is_some_and(|text| text.contains("not complete"))
     );
     assert!(paints(&harness, "not complete"));
-    press(&mut harness, "Close (Esc)");
+    press(&mut harness, "Close header and footer");
     assert!(harness.state().header_footer_editor_open());
     type_text(&mut harness, "1");
     assert!(
@@ -584,7 +586,7 @@ fn formatting_applies_to_the_selected_item_and_alignment_follows_the_margins() {
     click(&mut harness, at, 1);
     press(&mut harness, "B");
     press(&mut harness, "U");
-    press(&mut harness, "Align right");
+    press(&mut harness, "Right");
     let item = &header(&harness)[0];
     let HeaderFooterContent::RichText(rich) = &item.content else {
         panic!("formatted text expected");
@@ -592,25 +594,27 @@ fn formatting_applies_to_the_selected_item_and_alignment_follows_the_margins() {
     assert_eq!(rich.alignment, TextAlignment::Right);
     assert!(rich.runs[0].style.bold && rich.runs[0].style.underline);
     let (_, rect) = harness.state().header_footer_item_rects()[0];
-    assert!((rect.right() - 540.0).abs() < 0.5, "{rect:?}");
+    assert!((rect.right() - (612.0 - 75.6)).abs() < 0.5, "{rect:?}");
 }
 
 #[test]
 fn first_page_slots_change_the_option_only_when_content_is_added() {
     let mut harness = build_harness(app_with_pages(2));
-    press(&mut harness, "Document");
-    press(&mut harness, "First Page Header");
+    harness
+        .state_mut()
+        .begin_header_footer_edit_for_slot(HeaderFooterBand::Header, true);
+    harness.run();
     let editor = harness.state().header_footer_editor().unwrap();
-    assert!(editor.first_page && editor.label() == "First Page Header");
+    assert!(editor.first_page && editor.label() == "First page header");
     assert!(!set(&harness).different_first_page);
-    press(&mut harness, "1st Footer");
+    press(&mut harness, "Footer");
     assert!(!set(&harness).different_first_page);
     type_text(&mut harness, "Cover");
     assert!(set(&harness).different_first_page);
     assert_eq!(set(&harness).first_page_footer.len(), 1);
 
     // The other pages keep their own header, reached by double-clicking there.
-    press(&mut harness, "Close (Esc)");
+    press(&mut harness, "Close header and footer");
     harness.state_mut().go_to_page(1);
     harness.run();
     double_click_page(&mut harness, 1, 200.0, 30.0);
@@ -622,7 +626,7 @@ fn first_page_slots_change_the_option_only_when_content_is_added() {
 fn page_numbering_settings_are_one_undo_step_each() {
     let mut harness = build_harness(blank_app());
     begin(&mut harness, HeaderFooterBand::Header);
-    press(&mut harness, "Different First Page");
+    press(&mut harness, "Different first page");
     assert!(set(&harness).different_first_page);
     assert!(harness.state().header_footer_editor().unwrap().first_page);
     assert!(harness.state_mut().undo());
@@ -630,10 +634,10 @@ fn page_numbering_settings_are_one_undo_step_each() {
     assert!(!set(&harness).different_first_page);
 
     // Numbers typed into the toolbar do not end up in the band.
-    press(&mut harness, "Close (Esc)");
+    press(&mut harness, "Close header and footer");
     begin(&mut harness, HeaderFooterBand::Header);
-    for (name, digits) in [("Start Page #", "15"), ("Total Pages Offset", "3")] {
-        let field = harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, name);
+    for (name, digits) in [("Start at", "15"), ("Add to count", "3")] {
+        let field = harness.get_by_role_and_label(egui::accesskit::Role::TextInput, name);
         let center = field.rect().center();
         for _ in 0..40 {
             harness.step();
@@ -750,4 +754,105 @@ fn entering_populated_band_from_ribbon_places_crosshair_clear_of_existing_conten
         rects[0].1.right() <= rects[1].1.x,
         "new text should not overlap existing item at default crosshair: {rects:?}"
     );
+}
+
+fn corner(harness: &Ui, item: usize) -> egui::Pos2 {
+    let (_, rect) = item_rect(harness, item);
+    page_point(harness, 0, rect.right(), rect.bottom()) + egui::vec2(3.0, 3.0)
+}
+
+fn item_rect(harness: &Ui, item: usize) -> (usize, mathcrab_app::render_bridge::Rect) {
+    let rects = harness.state().header_footer_item_rects();
+    let found = rects.into_iter().find(|(index, _)| *index == item);
+    found.expect("item is drawn")
+}
+
+#[test]
+fn a_text_box_is_as_wide_as_it_was_dragged() {
+    let mut app = blank_app();
+    let text = "A longer title that takes two lines";
+    let items = vec![HeaderFooterItem::text(text).at(90.0, 9.0)];
+    assert!(app.set_header_footer_items(HeaderFooterBand::Header, items));
+    let mut harness = build_harness(app);
+    begin(&mut harness, HeaderFooterBand::Header);
+    let zoom = harness.state().view_model().view.zoom();
+    let (_, natural) = item_rect(&harness, 0);
+    // The corner of a selected item resizes it.
+    let at = grip(&harness, 0);
+    click(&mut harness, at, 1);
+    let from = corner(&harness, 0);
+
+    // Wider than the text: the box stays where the pointer left it.
+    drag(&mut harness, from, egui::vec2(100.0, 0.0) * zoom);
+    let (_, wide) = item_rect(&harness, 0);
+    assert!((wide.width - natural.width - 100.0).abs() < 4.0, "{wide:?}");
+    assert_eq!(wide.height, natural.height);
+    let grid = (wide.right() - 18.0) / 7.2;
+    assert!((grid - grid.round()).abs() < 0.01, "on the grid: {wide:?}");
+
+    // Moving keeps the width.
+    let start = grip(&harness, 0);
+    drag(&mut harness, start, egui::vec2(36.0, 0.0) * zoom);
+    let (_, moved) = item_rect(&harness, 0);
+    assert_eq!(moved.width, wide.width);
+    assert!((moved.x - wide.x - 36.0).abs() < 0.1);
+
+    // Narrower: the text wraps and the box grows down.
+    let from = corner(&harness, 0);
+    let less = egui::vec2(60.0 - moved.width * 0.5 - 100.0, 0.0);
+    drag(&mut harness, from, less * zoom);
+    let (_, narrow) = item_rect(&harness, 0);
+    assert!(narrow.width < natural.width);
+    assert!(narrow.height > natural.height * 1.5, "{narrow:?}");
+
+    // However far it is dragged, everything stays inside the band.
+    let from = corner(&harness, 0);
+    drag(&mut harness, from, egui::vec2(-400.0, 0.0) * zoom);
+    let (_, least) = item_rect(&harness, 0);
+    let band = harness.state().header_footer_band_rect().unwrap();
+    assert!(least.bottom() <= band.bottom() + 0.1, "{least:?}");
+
+    // Saved and exported with the same box.
+    let worksheet = &harness.state().document().worksheet;
+    let saved = from_mcrab_str(&to_mcrab_string(worksheet).unwrap()).unwrap();
+    assert_eq!(saved.header_footer, worksheet.header_footer);
+    let width = header(&harness)[0].size.unwrap().width;
+    let html = worksheet_to_html(worksheet);
+    assert!(html.contains(&format!("width:{width:.2}pt")), "{html}");
+}
+
+#[test]
+fn shift_and_arrows_change_the_width_of_an_item() {
+    let mut app = blank_app();
+    let items = vec![HeaderFooterItem::text("Title").at(90.0, 9.0)];
+    assert!(app.set_header_footer_items(HeaderFooterBand::Header, items));
+    let mut harness = build_harness(app);
+    begin(&mut harness, HeaderFooterBand::Header);
+    let at = grip(&harness, 0);
+    click(&mut harness, at, 1);
+    let width = |harness: &Ui| item_rect(harness, 0).1.width;
+    let natural = width(&harness);
+    for _ in 0..3 {
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+        harness.run();
+    }
+    let wide = width(&harness);
+    assert!((wide - natural - 21.6).abs() < 4.0, "{natural} {wide}");
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+    harness.run();
+    assert!((wide - width(&harness) - 7.2).abs() < 0.1);
+}
+
+#[test]
+fn the_band_grid_is_half_a_square_of_the_page() {
+    let mut worksheet = mathcrab_document::Worksheet::new("Metric");
+    worksheet.pages[0] = mathcrab_document::Page {
+        width: 595.28,
+        height: 841.89,
+    };
+    use mathcrab_app::header_footer_editor::BandGrid;
+    let metric = BandGrid::new(worksheet.pages[0]);
+    assert!((metric.step - 2.5 * 72.0 / 25.4).abs() < 0.001);
+    let us = BandGrid::new(mathcrab_document::Page::default());
+    assert!((us.step - 7.2).abs() < 0.001);
 }

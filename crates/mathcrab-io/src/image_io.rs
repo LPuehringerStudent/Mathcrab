@@ -1,9 +1,13 @@
-//! Image matrix I/O (`READ_IMAGE`, `READRGB`, `WRITERGB`) with bounded decoding.
+//! Image files (`READ_IMAGE`, `READRGB`, `WRITEBMP`, `WRITERGB`) with bounded
+//! decoding.
 
 use std::io::Cursor;
 use std::path::Path;
 
-use image::{GrayImage as DecodedGray, ImageFormat, ImageReader, Limits, RgbImage as DecodedRgb};
+use image::{
+    DynamicImage, GrayImage as DecodedGray, ImageFormat, ImageReader, Limits,
+    RgbImage as DecodedRgb,
+};
 
 use crate::error::IoError;
 use crate::matrix::{CellValue, Matrix};
@@ -105,186 +109,169 @@ impl GrayImage {
     }
 }
 
-/// RGB image represented as three stacked `rows x cols` numeric matrices.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RgbMatrices {
-    /// Red channel matrix (`0..=255` numbers).
-    pub red: Matrix,
-    /// Green channel matrix (`0..=255` numbers).
-    pub green: Matrix,
-    /// Blue channel matrix (`0..=255` numbers).
-    pub blue: Matrix,
+/// Colour image with 8-bit red, green and blue samples for each pixel in turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbImage {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Row-major samples, `3 * width * height` entries.
+    pub pixels: Vec<u8>,
 }
 
-impl RgbMatrices {
-    /// Validate that all three channels are numeric matrices of identical shape.
+impl RgbImage {
+    /// Construct and validate a colour image.
     ///
     /// # Errors
     ///
-    /// Returns [`IoError::InvalidData`] for mismatched dimensions or invalid
-    /// pixel values, and [`IoError::InvalidRange`] for oversized dimensions.
-    pub fn new(red: Matrix, green: Matrix, blue: Matrix) -> Result<Self, IoError> {
-        if red.rows() != green.rows()
-            || red.cols() != green.cols()
-            || red.rows() != blue.rows()
-            || red.cols() != blue.cols()
-        {
-            return Err(IoError::invalid(format!(
-                "RGB channel dimensions differ: red {}x{}, green {}x{}, blue {}x{}",
-                red.rows(),
-                red.cols(),
-                green.rows(),
-                green.cols(),
-                blue.rows(),
-                blue.cols()
-            )));
-        }
-        let width =
-            u32::try_from(red.cols()).map_err(|_| IoError::invalid("image width exceeds u32"))?;
-        let height =
-            u32::try_from(red.rows()).map_err(|_| IoError::invalid("image height exceeds u32"))?;
+    /// Returns [`IoError::InvalidData`] for zero dimensions or a pixel buffer
+    /// of the wrong length, and [`IoError::InvalidRange`] for oversized ones.
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, IoError> {
         validate_dimensions(width, height)?;
-        for row in 0..red.rows() {
-            for col in 0..red.cols() {
-                for channel in [&red, &green, &blue] {
-                    let _ = pixel_value(channel, row, col)?;
-                }
-            }
+        if pixels.len() as u64 != 3 * u64::from(width) * u64::from(height) {
+            return Err(IoError::invalid(
+                "RGB pixel buffer does not match dimensions",
+            ));
         }
-        Ok(Self { red, green, blue })
-    }
-
-    /// Image width in pixels (columns).
-    #[must_use]
-    pub fn width(&self) -> usize {
-        self.red.cols()
-    }
-
-    /// Image height in pixels (rows).
-    #[must_use]
-    pub fn height(&self) -> usize {
-        self.red.rows()
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
     }
 }
 
-/// Read an image and decode it to 8-bit grayscale (`READ_IMAGE`).
+/// Read an image and decode it to 8-bit grayscale (`READ_IMAGE`, `READBMP`).
 ///
-/// Supported formats are PNG and BMP (the codecs enabled for this crate).
-/// Dimensions and allocation are bounded by [`MAX_IMAGE_DIMENSION`] and
-/// [`MAX_IMAGE_PIXELS`] both before and after decoding.
+/// Reads PNG, BMP, JPEG, GIF, TIFF, TGA, PBM, PGM and PPM files; the first
+/// picture counts if there are several. Dimensions and allocation are bounded
+/// by [`MAX_IMAGE_DIMENSION`] and [`MAX_IMAGE_PIXELS`] both before and after
+/// decoding.
 ///
 /// # Errors
 ///
 /// Returns [`IoError`] for policy violations, unsupported formats, malformed
 /// images, or dimensions exceeding limits.
 pub fn read_image(policy: &IoPolicy, path: impl AsRef<Path>) -> Result<GrayImage, IoError> {
-    let bytes = policy.read_bytes(path)?;
-    let format = detect_format(&bytes)?;
-    let limits = decode_limits();
-    let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
-    reader.limits(limits);
-    let decoded = reader
-        .decode()
-        .map_err(|error| IoError::invalid(format!("failed to decode image: {error}")))?;
-    validate_dimensions(decoded.width(), decoded.height())?;
-    let gray: DecodedGray = decoded.to_luma8();
+    let gray: DecodedGray = decode(policy, path.as_ref())?.to_luma8();
     GrayImage::new(gray.width(), gray.height(), gray.into_raw())
 }
 
-/// Read a colour image into three stacked R/G/B numeric matrices (`READRGB`).
+/// Read a colour image (`READRGB`) from the same formats as [`read_image`].
 ///
 /// # Errors
 ///
 /// Returns [`IoError`] for policy violations, unsupported formats, malformed
 /// images, or dimensions exceeding limits.
-pub fn read_rgb(policy: &IoPolicy, path: impl AsRef<Path>) -> Result<RgbMatrices, IoError> {
+pub fn read_rgb(policy: &IoPolicy, path: impl AsRef<Path>) -> Result<RgbImage, IoError> {
+    let rgb: DecodedRgb = decode(policy, path.as_ref())?.to_rgb8();
+    RgbImage::new(rgb.width(), rgb.height(), rgb.into_raw())
+}
+
+fn decode(policy: &IoPolicy, path: &Path) -> Result<DynamicImage, IoError> {
     let bytes = policy.read_bytes(path)?;
-    let format = detect_format(&bytes)?;
-    let limits = decode_limits();
+    let format = detect_format(path, &bytes)?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
-    reader.limits(limits);
+    reader.limits(decode_limits());
     let decoded = reader
         .decode()
         .map_err(|error| IoError::invalid(format!("failed to decode image: {error}")))?;
     validate_dimensions(decoded.width(), decoded.height())?;
-    let rgb: DecodedRgb = decoded.to_rgb8();
-    rgb_to_matrices(&rgb)
+    Ok(decoded)
 }
 
-/// Write stacked R/G/B matrices as a colour image (`WRITERGB`).
-///
-/// The output format is chosen from the destination extension: `.png` or
-/// `.bmp`. Other extensions are rejected with [`IoError::UnsupportedFormat`].
+/// Write a colour image (`WRITERGB`). The extension of the file chooses the
+/// format: `.bmp`, `.png`, `.ppm` or `.tif`.
 ///
 /// # Errors
 ///
-/// Returns [`IoError`] for policy violations, invalid channel dimensions or
-/// pixel values, unsupported extensions, or encoder failures.
+/// Returns [`IoError`] for policy violations, invalid dimensions, unsupported
+/// extensions, or encoder failures.
 pub fn write_rgb(
     policy: &IoPolicy,
     path: impl AsRef<Path>,
-    matrices: &RgbMatrices,
+    image: &RgbImage,
 ) -> Result<(), IoError> {
-    let input = path.as_ref();
-    let resolved = policy.resolve_write(input)?;
-    let format = match resolved
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => ImageFormat::Png,
-        Some("bmp") => ImageFormat::Bmp,
-        Some(other) => {
-            return Err(IoError::UnsupportedFormat(format!(
-                "image extension '.{other}' is not supported (use .png or .bmp)"
-            )));
-        }
-        None => {
-            return Err(IoError::UnsupportedFormat(
-                "image path has no extension (use .png or .bmp)".to_string(),
-            ));
-        }
-    };
-    let image = matrices_to_rgb(matrices)?;
-    let mut bytes = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut bytes), format)
-        .map_err(|error| IoError::invalid(format!("failed to encode image: {error}")))?;
-    policy.write_bytes(input, &bytes)
+    validate_dimensions(image.width, image.height)?;
+    let pixels = DecodedRgb::from_raw(image.width, image.height, image.pixels.clone())
+        .ok_or_else(|| IoError::invalid("RGB pixel buffer does not match dimensions"))?;
+    encode(policy, path.as_ref(), &pixels.into())
 }
 
-/// Write a grayscale [`GrayImage`] as a BMP file (`WRITE_BMP` companion to
-/// `READ_IMAGE`).
+/// Write a grayscale image (`WRITEBMP`) in the formats of [`write_rgb`] or
+/// `.pgm`.
 ///
 /// # Errors
 ///
-/// Returns [`IoError`] for policy violations, invalid dimensions, or encoder
-/// failures.
-pub fn write_bmp(
+/// Returns [`IoError`] for policy violations, invalid dimensions, unsupported
+/// extensions, or encoder failures.
+pub fn write_gray(
     policy: &IoPolicy,
     path: impl AsRef<Path>,
     image: &GrayImage,
 ) -> Result<(), IoError> {
     validate_dimensions(image.width, image.height)?;
-    let decoded = DecodedGray::from_raw(image.width, image.height, image.pixels.clone())
+    let pixels = DecodedGray::from_raw(image.width, image.height, image.pixels.clone())
         .ok_or_else(|| IoError::invalid("grayscale pixel buffer does not match dimensions"))?;
+    let extension = extension(path.as_ref());
+    let image = DynamicImage::from(pixels);
+    match extension.as_deref() {
+        // A `.ppm` file always has colours.
+        Some("ppm") => encode(policy, path.as_ref(), &image.to_rgb8().into()),
+        _ => encode(policy, path.as_ref(), &image),
+    }
+}
+
+fn extension(path: &Path) -> Option<String> {
+    let extension = path.extension()?.to_str()?;
+    Some(extension.to_ascii_lowercase())
+}
+
+fn encode(policy: &IoPolicy, path: &Path, image: &DynamicImage) -> Result<(), IoError> {
+    let is_gray = image.as_luma8().is_some();
+    let format = match extension(path).as_deref() {
+        Some("png") => ImageFormat::Png,
+        Some("bmp") => ImageFormat::Bmp,
+        Some("tif" | "tiff") => ImageFormat::Tiff,
+        Some("ppm") => ImageFormat::Pnm,
+        Some("pgm") if is_gray => ImageFormat::Pnm,
+        Some(other) => {
+            return Err(IoError::UnsupportedFormat(format!(
+                "image extension '.{other}' is not supported (use .bmp, .png, .ppm or .tif)"
+            )));
+        }
+        None => {
+            return Err(IoError::UnsupportedFormat(
+                "image path has no extension (use .bmp, .png, .ppm or .tif)".to_string(),
+            ));
+        }
+    };
     let mut bytes = Vec::new();
-    decoded
-        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Bmp)
-        .map_err(|error| IoError::invalid(format!("failed to encode BMP: {error}")))?;
+    image
+        .write_to(&mut Cursor::new(&mut bytes), format)
+        .map_err(|error| IoError::invalid(format!("failed to encode image: {error}")))?;
     policy.write_bytes(path, &bytes)
 }
 
-fn detect_format(bytes: &[u8]) -> Result<ImageFormat, IoError> {
+fn detect_format(path: &Path, bytes: &[u8]) -> Result<ImageFormat, IoError> {
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| IoError::invalid(format!("cannot detect image format: {error}")))?;
     match reader.format() {
-        Some(format @ (ImageFormat::Png | ImageFormat::Bmp)) => Ok(format),
+        Some(
+            format @ (ImageFormat::Png
+            | ImageFormat::Bmp
+            | ImageFormat::Jpeg
+            | ImageFormat::Gif
+            | ImageFormat::Tiff
+            | ImageFormat::Pnm),
+        ) => Ok(format),
         Some(other) => Err(IoError::UnsupportedFormat(format!(
-            "image format {other:?} is not supported (use PNG or BMP)"
+            "image format {other:?} is not supported (use PNG, BMP, JPEG, GIF, TIFF, TGA or PPM)"
         ))),
+        // These files do not say what they are.
+        None if extension(path).as_deref() == Some("tga") => Ok(ImageFormat::Tga),
         None => Err(IoError::invalid(
             "cannot detect image format from file contents",
         )),
@@ -330,45 +317,4 @@ fn pixel_value(matrix: &Matrix, row: usize, col: usize) -> Result<u8, IoError> {
             "image pixel ({row}, {col}) is out of bounds"
         ))),
     }
-}
-
-fn rgb_to_matrices(rgb: &DecodedRgb) -> Result<RgbMatrices, IoError> {
-    let width = rgb.width() as usize;
-    let height = rgb.height() as usize;
-    let mut red = Matrix::new(height, width)?;
-    let mut green = Matrix::new(height, width)?;
-    let mut blue = Matrix::new(height, width)?;
-    for (index, pixel) in rgb.pixels().enumerate() {
-        let row = index / width;
-        let col = index % width;
-        red.set(row, col, CellValue::Number(f64::from(pixel[0])))?;
-        green.set(row, col, CellValue::Number(f64::from(pixel[1])))?;
-        blue.set(row, col, CellValue::Number(f64::from(pixel[2])))?;
-    }
-    Ok(RgbMatrices { red, green, blue })
-}
-
-fn matrices_to_rgb(matrices: &RgbMatrices) -> Result<DecodedRgb, IoError> {
-    let width =
-        u32::try_from(matrices.width()).map_err(|_| IoError::invalid("image width exceeds u32"))?;
-    let height = u32::try_from(matrices.height())
-        .map_err(|_| IoError::invalid("image height exceeds u32"))?;
-    validate_dimensions(width, height)?;
-    if matrices.red.rows() != matrices.green.rows()
-        || matrices.red.cols() != matrices.green.cols()
-        || matrices.red.rows() != matrices.blue.rows()
-        || matrices.red.cols() != matrices.blue.cols()
-    {
-        return Err(IoError::invalid("RGB channel dimensions differ"));
-    }
-    let mut pixels = Vec::with_capacity(matrices.width() * matrices.height() * 3);
-    for row in 0..matrices.height() {
-        for col in 0..matrices.width() {
-            pixels.push(pixel_value(&matrices.red, row, col)?);
-            pixels.push(pixel_value(&matrices.green, row, col)?);
-            pixels.push(pixel_value(&matrices.blue, row, col)?);
-        }
-    }
-    DecodedRgb::from_raw(width, height, pixels)
-        .ok_or_else(|| IoError::invalid("RGB pixel buffer does not match dimensions"))
 }

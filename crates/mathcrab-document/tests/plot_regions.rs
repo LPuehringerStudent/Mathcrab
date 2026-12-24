@@ -4,6 +4,8 @@ use mathcrab_document::{
     MAX_PLOT_MARKERS, MAX_PLOT_STRING_BYTES, MAX_PLOT_TRACES, McrabError, from_mcrab_str,
     to_mcrab_string,
 };
+use mathcrab_document::{PlotRegion, Position, RegionKind, Worksheet};
+use mathcrab_plot::{AxisSpec, LineStyle, SymbolKind, TickFormat, TraceSpec, TraceStyle};
 use serde_json::{Value, json};
 
 fn minimal_plot_doc() -> Value {
@@ -114,7 +116,7 @@ fn rejects_invalid_enums_types_colors_and_ranges() {
     expect_path(&doc, "regions[0].traces[0].line_style");
 
     let mut doc = minimal_plot_doc();
-    doc["regions"][0]["traces"][0]["symbol"] = json!("star");
+    doc["regions"][0]["traces"][0]["symbol"] = json!("heart");
     expect_path(&doc, "regions[0].traces[0].symbol");
 
     let mut doc = minimal_plot_doc();
@@ -233,4 +235,82 @@ fn rejects_invalid_trace_domains_and_oversized_axis_expressions() {
     let mut doc = minimal_plot_doc();
     doc["regions"][0]["axis_expressions"] = json!({"x_max": "x".repeat(MAX_PLOT_STRING_BYTES + 1)});
     expect_path(&doc, "regions[0].axis_expressions.x_max");
+}
+
+fn only_plot(worksheet: &Worksheet) -> &PlotRegion {
+    match &worksheet.regions()[0].kind {
+        RegionKind::Plot(plot) => plot,
+        other => panic!("expected a plot, got {other:?}"),
+    }
+}
+
+#[test]
+fn every_type_line_and_symbol_survives_saving() {
+    let styles = [
+        TraceStyle::Lines,
+        TraceStyle::Step,
+        TraceStyle::Stem,
+        TraceStyle::Column,
+        TraceStyle::Bar,
+        TraceStyle::Waterfall,
+        TraceStyle::Error,
+        TraceStyle::Box,
+        TraceStyle::Effects,
+    ];
+    let mut plot = PlotRegion::xy();
+    plot.plot.traces.clear();
+    let mut add = |trace: TraceSpec| plot.plot.traces.push(trace);
+    for style in styles {
+        add(TraceSpec::xy("a", "b").with_style(style));
+    }
+    for symbol in SymbolKind::ALL {
+        add(TraceSpec::xy("a", "b").with_symbol(symbol));
+        add(TraceSpec::xy("a", "b").scatter(symbol));
+        add(TraceSpec::xy("a", "b")
+            .with_symbol(symbol)
+            .with_style(TraceStyle::Step));
+    }
+    for line_style in LineStyle::ALL {
+        add(TraceSpec::function("x")
+            .with_line_style(line_style)
+            .with_points(12));
+    }
+    plot.plot.x_axes[0] = AxisSpec {
+        show_ticks: false,
+        show_tick_values: false,
+        tick_format: TickFormat::Engineering,
+        tick_decimals: Some(3),
+        ..AxisSpec::new()
+    };
+    let mut worksheet = Worksheet::new("Types");
+    worksheet.add(Position { x: 0.0, y: 0.0 }, RegionKind::Plot(plot));
+    let text = to_mcrab_string(&worksheet).unwrap();
+    let decoded = from_mcrab_str(&text).unwrap();
+    assert_eq!(only_plot(&decoded), only_plot(&worksheet));
+}
+
+#[test]
+fn older_files_look_as_before() {
+    let open = |style: &str| {
+        let mut doc = minimal_plot_doc();
+        doc["regions"][0]["traces"][0]["style"] = json!(style);
+        doc["regions"][0]["traces"][0]["symbol"] = json!("diamond");
+        doc["regions"][0]["traces"][0]["line_style"] = json!("solid");
+        let trace = only_plot(&parse_doc(&doc).unwrap()).plot.traces[0].clone();
+        (trace.style, trace.symbol, trace.line_style)
+    };
+    let (solid, none) = (LineStyle::Solid, LineStyle::None);
+    // The symbol was written for every trace, but not every trace showed it.
+    assert_eq!(open("lines"), (TraceStyle::Lines, SymbolKind::None, solid));
+    assert_eq!(open("step"), (TraceStyle::Step, SymbolKind::None, solid));
+    assert_eq!(open("bar"), (TraceStyle::Column, SymbolKind::None, solid));
+    assert_eq!(open("stem"), (TraceStyle::Stem, SymbolKind::Diamond, solid));
+    assert_eq!(
+        open("points"),
+        (TraceStyle::Lines, SymbolKind::Diamond, none)
+    );
+    assert_eq!(
+        open("lines_and_points"),
+        (TraceStyle::Lines, SymbolKind::Diamond, solid)
+    );
 }

@@ -22,7 +22,7 @@ use crate::parse::{parse_command_with_budget, parse_symbolic_with_budget};
 use crate::rewrite::simplify_expression;
 use crate::series;
 use crate::solve::{self, SolveModifier, SolveSystemResult};
-use crate::transform::{self, RewriteTarget, TransformKind};
+use crate::transform::{self, FourierFactors, RewriteTarget, TransformKind};
 
 /// Symbolic evaluation context: assumptions, limits and definitions, with no
 /// global mutable state.
@@ -468,6 +468,56 @@ impl SymbolicContext {
         solve::solve_equation(equation, variable, modifier, &self.limits, cancel)
     }
 
+    /// Drop the solutions of `unknown` that break an assumption about it.
+    ///
+    /// A periodic family between two assumed bounds is replaced by its members
+    /// there. A solution with other parameters stays unless no value of them
+    /// makes it fit.
+    pub fn admissible_solutions(
+        &self,
+        unknown: &Symbol,
+        values: Vec<SymbolicExpr>,
+        cancel: &dyn CancelFlag,
+    ) -> Result<Vec<SymbolicExpr>, SymbolicError> {
+        if self.assumptions.is_empty() {
+            return Ok(values);
+        }
+        let family = solve::family_parameter();
+        let mut kept: Vec<SymbolicExpr> = Vec::new();
+        for value in values {
+            let found = if value.contains_symbol(&family)
+                && let Some(members) =
+                    self.assumptions
+                        .members(unknown, &value, &family, &self.limits, cancel)?
+            {
+                members
+            } else if self.admits(&[(unknown.clone(), value.clone())], cancel)? {
+                vec![value]
+            } else {
+                Vec::new()
+            };
+            for value in found {
+                if !kept.contains(&value) {
+                    kept.push(value);
+                }
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Whether every symbol can have the value given for it at the same time,
+    /// under the assumptions on the symbols and on the parameters of the
+    /// values. Only a certain contradiction counts.
+    pub fn admits(
+        &self,
+        values: &[(Symbol, SymbolicExpr)],
+        cancel: &dyn CancelFlag,
+    ) -> Result<bool, SymbolicError> {
+        let family = solve::family_parameter();
+        self.assumptions
+            .admits(values, &family, &self.limits, cancel)
+    }
+
     /// Solve a small linear or triangular polynomial system.
     pub fn solve_system(
         &self,
@@ -539,6 +589,27 @@ impl SymbolicContext {
             variable,
             lower.as_ref(),
             upper.as_ref(),
+            (&self.assumptions, &self.limits),
+            cancel,
+        )
+    }
+
+    /// Cauchy principal value of a definite integral: the poles of the
+    /// integrand are left out symmetrically.
+    pub fn principal_value(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        (lower, upper): (&SymbolicExpr, &SymbolicExpr),
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        calculus::principal_value(
+            &self.canonicalize(expr, cancel)?,
+            variable,
+            (
+                &self.canonicalize(lower, cancel)?,
+                &self.canonicalize(upper, cancel)?,
+            ),
             (&self.assumptions, &self.limits),
             cancel,
         )
@@ -630,6 +701,45 @@ impl SymbolicContext {
             (&self.assumptions, &self.limits),
             cancel,
         )
+    }
+
+    /// Fourier transform, or its inverse, as `a*∫ f(t)*exp(i*b*w*t) dt` with
+    /// the given factors `a` and `b`.
+    pub fn fourier(
+        &self,
+        expr: &SymbolicExpr,
+        inverse: bool,
+        (source, target): (&Symbol, &Symbol),
+        factors: &FourierFactors,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let kind = if inverse {
+            TransformKind::InverseFourier
+        } else {
+            TransformKind::Fourier
+        };
+        let limits = (&self.assumptions, &self.limits);
+        let direct = || {
+            let table = self.transform(expr, kind, source, target, cancel)?;
+            transform::with_factors(&table, inverse, target, factors, limits, cancel)
+        };
+        // The tables are written for the other sign in the exponent. Mirroring
+        // the input or the result comes to the same, but only one of them may
+        // be in the table, and the first choice has the simpler form.
+        let mirrored = || {
+            let mirrored = transform::mirrored(expr, inverse, source, factors, limits, cancel)?;
+            let Some((expr, factors)) = mirrored else {
+                return direct();
+            };
+            let table = self.transform(&expr, kind, source, target, cancel)?;
+            transform::with_factors(&table, inverse, target, &factors, limits, cancel)
+        };
+        let first = if inverse { mirrored() } else { direct() };
+        match first {
+            Err(SymbolicError::Unsupported { .. }) if inverse => direct(),
+            Err(error @ SymbolicError::Unsupported { .. }) => mirrored().map_err(|_| error),
+            result => result,
+        }
     }
 
     /// Execute a parsed symbolic command.

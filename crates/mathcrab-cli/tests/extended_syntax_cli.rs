@@ -209,7 +209,7 @@ fn symbolic_calculus_uses_earlier_definitions() {
         assert!(shown.contains(&line), "{shown}");
     }
 
-    let out = mathcrab(&["-e", "exp(x) + x -> solve, x"]);
+    let out = mathcrab(&["-e", "sin(x) - x -> solve, x"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("unsupported"), "{}", stderr(&out));
 }

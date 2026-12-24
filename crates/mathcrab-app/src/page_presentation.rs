@@ -20,7 +20,7 @@ use std::path::Path;
 
 use mathcrab_core::Statement;
 use mathcrab_document::{
-    GridSize, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent,
+    HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent,
     HeaderFooterSet, ImageContent, InlineNode, Page, PageViewMode, Paragraph, ParagraphStyle,
     Position, RichTextDocument, Size, TextAlignment, TextRunStyle,
 };
@@ -35,18 +35,6 @@ use crate::rich_text_editor::{
 
 /// Draft-mode non-printable scratch gutter width in points (19.2 dips).
 pub const DRAFT_GUTTER_WIDTH_PT: f32 = 14.4;
-
-/// US Standard grid spacing in points (0.2 in).
-pub const STANDARD_GRID_SPACING_PT: f32 = 14.4;
-
-/// Fine grid spacing in points (half the standard cell).
-pub const FINE_GRID_SPACING_PT: f32 = 7.2;
-
-/// Standard grid cells per major grid line (1 in).
-pub const STANDARD_MAJOR_GRID_STEP: i32 = 5;
-
-/// Fine grid cells per major grid line (1 in).
-pub const FINE_MAJOR_GRID_STEP: i32 = 10;
 
 /// Font size used for resolved header/footer text in points.
 pub const HEADER_FOOTER_FONT_SIZE_PT: f32 = 9.0;
@@ -520,14 +508,25 @@ pub struct PlacedHeaderFooterParagraph {
     pub wrap_width: f32,
     /// Paragraph height in points.
     pub height: f32,
+    /// Whether the text has a box of its own, which is as wide as
+    /// `wrap_width` even where the text is shorter.
+    pub boxed: bool,
     /// Laid-out content.
     pub content: HeaderFooterCellContent,
 }
 
 impl PlacedHeaderFooterParagraph {
-    /// Rectangle the drawn content occupies.
+    /// Rectangle the drawn content or its box occupies.
     pub fn rect(&self) -> Rect {
         match &self.content {
+            HeaderFooterCellContent::Text(layout) if self.boxed => boxed_text_rect(
+                layout,
+                Point {
+                    x: self.x,
+                    y: self.y,
+                },
+                self.wrap_width,
+            ),
             HeaderFooterCellContent::Text(layout) => text_cell_rect(
                 layout,
                 Point {
@@ -557,6 +556,15 @@ pub fn text_cell_rect(layout: &RichTextLayout, origin: Point) -> Rect {
         (right - left).max(1.0),
         layout.height.max(HEADER_FOOTER_FONT_SIZE_PT),
     )
+}
+
+/// Rectangle of a text box that is `width` wide. It grows where a word is
+/// wider, so the content never sticks out.
+pub fn boxed_text_rect(layout: &RichTextLayout, origin: Point, width: f32) -> Rect {
+    let text = text_cell_rect(layout, origin);
+    let left = text.x.min(origin.x);
+    let right = text.right().max(origin.x + width);
+    Rect::new(left, text.y, right - left, text.height)
 }
 
 /// Lay out the text of an item placed at `position` in a band.
@@ -638,6 +646,7 @@ fn layout_placed_paragraph(
             x: origin.x,
             y: origin.y,
             wrap_width: width,
+            boxed: false,
             height,
             content: HeaderFooterCellContent::Inline(vec![Rect::new(
                 origin.x, origin.y, width, height,
@@ -665,6 +674,7 @@ fn layout_placed_paragraph(
         x: origin.x,
         y: origin.y,
         wrap_width,
+        boxed: item.size.is_some(),
         height: layout.height.max(HEADER_FOOTER_FONT_SIZE_PT),
         content: HeaderFooterCellContent::Text(layout),
     }
@@ -697,6 +707,8 @@ pub struct HeaderFooterEntry {
     pub origin: Point,
     /// Width text wraps in.
     pub wrap_width: f32,
+    /// Whether the text has a box of its own.
+    pub boxed: bool,
     /// Whether the item flows instead of having a position.
     pub flowing: bool,
     /// Whether the entry shares its paragraph with an image.
@@ -731,6 +743,7 @@ pub fn header_footer_entries(
                     y: cell.y,
                 },
                 wrap_width: cell.wrap_width,
+                boxed: cell.boxed,
                 flowing,
                 in_image_row: false,
                 lines: layout.lines.len(),
@@ -746,6 +759,7 @@ pub fn header_footer_entries(
                             y: rect.y,
                         },
                         wrap_width: rect.width,
+                        boxed: false,
                         flowing,
                         in_image_row: flowing,
                         lines: 1,
@@ -892,6 +906,7 @@ pub fn layout_header_footer_band(
             x: content_left,
             y: 0.0,
             wrap_width,
+            boxed: false,
             height,
             content,
         });
@@ -1040,39 +1055,6 @@ pub fn file_path_display(path: Option<&Path>) -> String {
     }
 }
 
-/// Grid spacing in points for a worksheet grid size.
-pub const fn grid_spacing_pt(size: GridSize) -> f32 {
-    match size {
-        GridSize::Standard => STANDARD_GRID_SPACING_PT,
-        GridSize::Fine => FINE_GRID_SPACING_PT,
-    }
-}
-
-/// Number of grid cells between major grid lines for a grid size.
-pub const fn major_grid_step(size: GridSize) -> i32 {
-    match size {
-        GridSize::Standard => STANDARD_MAJOR_GRID_STEP,
-        GridSize::Fine => FINE_MAJOR_GRID_STEP,
-    }
-}
-
-/// Which grid lines to draw at `zoom` for `size` given a minimum screen spacing.
-///
-/// Returns `Some(1)` for every grid line, `Some(major)` for only the major
-/// one-inch lines, or `None` when even major lines would be too dense.
-pub fn grid_line_step(zoom: f32, size: GridSize, min_screen_spacing_px: f32) -> Option<i32> {
-    let spacing = grid_spacing_pt(size);
-    let major = major_grid_step(size);
-    let spacing_px = spacing * zoom;
-    if spacing_px >= min_screen_spacing_px {
-        Some(1)
-    } else if spacing_px * major as f32 >= min_screen_spacing_px {
-        Some(major)
-    } else {
-        None
-    }
-}
-
 /// Visual geometry for one page in either Page View or Draft View.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageVisualGeometry {
@@ -1206,19 +1188,6 @@ mod tests {
         assert_eq!(format_unix_date_ymd(86_400), "1970-01-02");
         // 2026-12-21T00:00:00Z = 1797811200
         assert_eq!(format_unix_date_ymd(1_797_811_200), "2026-12-21");
-    }
-
-    #[test]
-    fn grid_spacing_matches_mathcad_standard_and_fine() {
-        assert_eq!(grid_spacing_pt(GridSize::Standard), 14.4);
-        assert_eq!(grid_spacing_pt(GridSize::Fine), 7.2);
-        assert_eq!(major_grid_step(GridSize::Standard), 5);
-        assert_eq!(major_grid_step(GridSize::Fine), 10);
-        assert_eq!(grid_line_step(1.0, GridSize::Standard, 5.0), Some(1));
-        assert_eq!(grid_line_step(0.25, GridSize::Standard, 5.0), Some(5));
-        assert_eq!(grid_line_step(0.75, GridSize::Fine, 5.0), Some(1));
-        assert_eq!(grid_line_step(0.25, GridSize::Fine, 5.0), Some(10));
-        assert_eq!(grid_line_step(0.05, GridSize::Standard, 5.0), None);
     }
 
     #[test]

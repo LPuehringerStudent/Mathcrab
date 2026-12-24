@@ -253,6 +253,8 @@ fn unfinished_math_is_not_an_empty_block() {
 fn deleting_in_a_ribbon_field_keeps_the_empty_block() {
     let mut ui = open();
     let id = create(&mut ui, RegionTool::Math);
+    ui.get_by_label("Math").click();
+    ui.run();
     ui.get_by_label("Operators").click();
     ui.run();
     type_text(&mut ui, "a");
@@ -419,7 +421,7 @@ fn header_math_is_removed_by_the_key_or_by_leaving_it_empty() {
     for leave in [Key::Backspace, Key::Delete, Key::Escape, Key::Enter] {
         let mut ui = open();
         begin_header(&mut ui);
-        ui.get_by_label("+ Math").click();
+        ui.get_by_label("Insert math").click();
         ui.run();
         type_text(&mut ui, "a");
         let math = header(&ui).to_vec();

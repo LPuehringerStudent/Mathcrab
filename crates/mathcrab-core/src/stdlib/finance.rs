@@ -6,7 +6,7 @@ use crate::error::ValueError;
 use crate::numeric::Number;
 use crate::value::{Value, ValueKind};
 
-use super::util::{two_args, wrong_arity};
+use super::util::{three_args, two_args, wrong_arity};
 
 #[derive(Debug, Clone)]
 struct Amount {
@@ -32,6 +32,10 @@ pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Result<Value, Value
         "nom" => builtin_nom(args),
         "cumint" => builtin_cumint(args),
         "cumprn" => builtin_cumprn(args),
+        "fvc" => builtin_fvc(args),
+        "fvadj" => builtin_fvadj(args),
+        "cnper" => builtin_cnper(args),
+        "crate" => builtin_crate(args),
         _ => return None,
     })
 }
@@ -332,6 +336,65 @@ fn extract_cashflows(value: &Value) -> Result<(Vec<f64>, Amount), ValueError> {
         display: None,
     });
     Ok((amounts, reference))
+}
+
+/// Future value of a series of cash flows, one at the end of each period.
+fn builtin_fvc(args: &[Value]) -> Result<Value, ValueError> {
+    let (rate, flows) = two_args("fvc", args)?;
+    let rate = require_rate_gt_minus_one(rate)?;
+    let (flows, reference) = extract_cashflows(flows)?;
+    let value = flows
+        .iter()
+        .fold(0.0, |sum, flow| sum * (1.0 + rate) + flow);
+    result_amount(&reference, value)
+}
+
+/// Future value of a principal at a rate that changes from period to period.
+fn builtin_fvadj(args: &[Value]) -> Result<Value, ValueError> {
+    let (principal, rates) = two_args("fvadj", args)?;
+    let principal = require_amount(principal)?;
+    let (rates, reference) = extract_cashflows(rates)?;
+    if !reference.dim.is_dimensionless() {
+        return Err(ValueError::DimensionMismatch);
+    }
+    if rates.iter().any(|rate| *rate <= -1.0) {
+        return Err(ValueError::InvalidArgument(
+            "interest rate must be greater than -1".into(),
+        ));
+    }
+    let growth: f64 = rates.iter().map(|rate| 1.0 + rate).product();
+    result_amount(&principal, principal.value * growth)
+}
+
+/// `fv / pv` for two positive amounts of the same unit.
+fn growth(pv: &Value, fv: &Value) -> Result<f64, ValueError> {
+    let (pv, fv) = (require_amount(pv)?, require_amount(fv)?);
+    if pv.dim != fv.dim {
+        return Err(ValueError::DimensionMismatch);
+    }
+    if pv.value <= 0.0 || fv.value <= 0.0 {
+        return Err(ValueError::InvalidArgument(
+            "present and future value must be positive".into(),
+        ));
+    }
+    Ok(fv.value / pv.value)
+}
+
+/// Compounding periods an investment needs to grow from one value to another.
+fn builtin_cnper(args: &[Value]) -> Result<Value, ValueError> {
+    let (rate, pv, fv) = three_args("cnper", args)?;
+    let rate = require_rate_gt_minus_one(rate)?;
+    if rate == 0.0 {
+        return Err(ValueError::DivisionByZero);
+    }
+    result_number(growth(pv, fv)?.ln() / rate.ln_1p())
+}
+
+/// Rate at which an investment grows from one value to another.
+fn builtin_crate(args: &[Value]) -> Result<Value, ValueError> {
+    let (periods, pv, fv) = three_args("crate", args)?;
+    let periods = require_positive_int(periods)?;
+    result_number(growth(pv, fv)?.powf(1.0 / periods as f64) - 1.0)
 }
 
 fn builtin_fv(args: &[Value]) -> Result<Value, ValueError> {

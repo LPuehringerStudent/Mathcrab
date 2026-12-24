@@ -104,7 +104,7 @@ fn solve_accepts_equations_systems_and_modifiers() {
         ("x^2 == -1 -> solve, x, real", "no solution"),
         ("x == x -> solve, x", "every value"),
         ("x^2 + x -> solve, y", "does not contain y"),
-        ("exp(x) + x -> solve, x", "unsupported"),
+        ("sin(x) - x -> solve, x", "unsupported"),
     ] {
         let error = try_worksheet(&[source]).unwrap_err();
         assert!(error.contains(reason), "{source}: {error}");
@@ -138,7 +138,7 @@ fn transforms_and_their_inverses() {
     check(&[
         ("exp(-a*t)*sin(w*t) -> laplace, t, s", "w/((s + a)^2 + w^2)"),
         ("1/(s^2+4) -> invlaplace", "sin(2*t)/2"),
-        ("exp(-t^2) -> fourier", "sqrt(π)*exp(-w^2/4)"),
+        ("exp(-t^2) -> fourier", "sqrt(π)*exp(-ω^2/4)"),
         ("exp(-w^2/4) -> invfourier", "exp(-t^2)/sqrt(π)"),
         ("2^n -> ztrans", "z/(z - 2)"),
         ("z/(z-2) -> invztrans", "2^n"),

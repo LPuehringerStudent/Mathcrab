@@ -633,9 +633,9 @@ fn full_fixture() -> Vec<u8> {
   <calculationBehavior automatic-recalculation="false" strings-use-origin="true" matrix-strict-singularity-check="true" exact-boolean="true" units-in-symbolics="true" constants-in-symbolics="true" symbolic-engine="axiom" bin-oct-hex-mode="true" zero-over-zero="0"/>
   <units><customUnitSystem base-unit-system="us"><baseUnits><unit unit-name="foot" quantity-name="length"/></baseUnits><derivedUnits><unit unit-name="psi" quantity-name="pressure"/></derivedUnits></customUnitSystem><currentUnitSystem name="us"/></units>
 </calculation>"#;
-    let presentation = r#"<?xml version="1.0" encoding="utf-8"?>
+    let presentation = r##"<?xml version="1.0" encoding="utf-8"?>
 <presentation xmlns:ws="http://schemas.mathsoft.com/worksheet50" xmlns="http://schemas.ptc.com/mathcad/settings/presentation10">
-  <pageModel paper-code="A4" grid-size="Fine" orientation="Landscape" margin-type="Custom" page-margin="18,18,18,18" show-page-frame="true" show-hf-grid="true" starting-page-number="5" total-pages-offset="2" is-first-page-header-footer-different="true"/>
+  <pageModel paper-code="A4" grid-size="Fine" orientation="Landscape" margin-type="Custom" page-margin="18,18,18,18" show-page-frame="true" show-hf-grid="true" useMajorGridLines="true" page-background-color="#FFECECEC" starting-page-number="5" total-pages-offset="2" is-first-page-header-footer-different="true"/>
   <mathRendering>
     <ws:results>
       <general precision="6" show-trailing-zeros="true" radix="dec" imaginary-value="j" exponential-threshold="4" zero-threshold="20" complex-threshold="12"/>
@@ -643,7 +643,7 @@ fn full_fixture() -> Vec<u8> {
       <ws:unit format-units="false" simplify-units="false" fractional-unit-exponent="true"/>
     </ws:results>
   </mathRendering>
-</presentation>"#;
+</presentation>"##;
     let worksheet_rels = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <Relationships xmlns="{RELS_NS}">
@@ -735,7 +735,7 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
 
     let ws = &report.worksheet;
     // 50 top-level regions minus 4 skipped controls.
-    assert_eq!(ws.regions().len(), 46, "regions: {:?}", ws.regions().len());
+    assert_eq!(ws.regions().len(), 45, "regions: {:?}", ws.regions().len());
 
     // Settings from calculation.xml.
     assert_eq!(ws.calculation.origin, 1);
@@ -745,6 +745,7 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert!(!ws.calculation.auto_recalculate);
     assert!(ws.calculation.strict_singularity_check);
     assert!(ws.calculation.exact_boolean);
+    assert!(ws.calculation.strings_use_origin);
     assert!(ws.calculation.units_in_symbolics);
     assert!(ws.calculation.constants_in_symbolics);
     assert_eq!(
@@ -755,7 +756,6 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert_eq!(ws.metadata["source_mcdx"]["cache_worksheet"], true);
     assert_eq!(ws.metadata["source_mcdx"]["prn_precision"], 6);
     assert_eq!(ws.metadata["source_mcdx"]["prn_col_width"], 12);
-    assert_eq!(ws.metadata["source_mcdx"]["strings_use_origin"], true);
     assert_eq!(ws.metadata["source_mcdx"]["bin_oct_hex_mode"], true);
     assert_eq!(ws.metadata["source_mcdx"]["symbolic_engine"], "axiom");
     assert_eq!(ws.metadata["source_mcdx"]["custom_unit_base_system"], "us");
@@ -767,6 +767,8 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert_eq!(ws.page_presentation.grid_size, GridSize::Fine);
     assert!(ws.page_presentation.show_page_frame);
     assert!(ws.page_presentation.show_hf_grid);
+    assert!(ws.page_presentation.show_major_grid);
+    assert_eq!(ws.page_presentation.background, Some([0xec; 3]));
     assert_eq!(ws.header_footer.starting_page_number, 5);
     assert_eq!(ws.header_footer.total_pages_offset, 2);
     assert!(ws.header_footer.different_first_page);
@@ -1188,16 +1190,14 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
         }))
     );
 
-    // Page break (page 3 of the A4 landscape body, shifted by the 13.5 pt
-    // custom margins).
-    assert_eq!(regions[40].kind, RegionKind::PageBreak);
+    // The page break itself is dropped; what follows is still on page 3 of the
+    // A4 landscape body, shifted by the 13.5 pt custom margins.
     assert_eq!(ws.region_page(regions[40].id), Some(2));
-    assert!((regions[40].pos.x - 13.5).abs() < 0.01);
-    assert!((regions[40].pos.y - 46.948).abs() < 0.01);
+    assert!((regions[40].pos.y - 76.948).abs() < 0.01);
 
     // Picture with embedded PNG, converted display dimensions.
-    let RegionKind::Image(image) = &regions[41].kind else {
-        panic!("expected image, got {:?}", regions[41].kind);
+    let RegionKind::Image(image) = &regions[40].kind else {
+        panic!("expected image, got {:?}", regions[40].kind);
     };
     assert_eq!(
         image.source,
@@ -1211,8 +1211,8 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert!(image.preserve_aspect_ratio);
 
     // Spec table.
-    let RegionKind::Table(table) = &regions[42].kind else {
-        panic!("expected table, got {:?}", regions[42].kind);
+    let RegionKind::Table(table) = &regions[41].kind else {
+        panic!("expected table, got {:?}", regions[41].kind);
     };
     assert_eq!(table.columns[0].name, "v");
     assert_eq!(table.columns[1].name, "w");
@@ -1222,8 +1222,8 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     );
 
     // Solve block roles.
-    let RegionKind::SolveBlock(block) = &regions[43].kind else {
-        panic!("expected solve block, got {:?}", regions[43].kind);
+    let RegionKind::SolveBlock(block) = &regions[42].kind else {
+        panic!("expected solve block, got {:?}", regions[42].kind);
     };
     assert_eq!(block.children.len(), 3);
     assert_eq!(block.children[0].role, SolveBlockRole::Guess);
@@ -2028,4 +2028,89 @@ fn prime_marks_in_names_import_evaluate_and_round_trip() {
             assert_eq!(value, Value::Number(Number::Real(expected)), "{source}");
         }
     }
+}
+
+#[test]
+fn plot_types_symbols_lines_and_axis_numbers_import() {
+    use mathcrab_plot::{LineStyle, SymbolKind, TickFormat, TraceStyle};
+    let expected = [
+        ("lines", TraceStyle::Lines),
+        ("columns", TraceStyle::Column),
+        ("bars", TraceStyle::Bar),
+        ("stems", TraceStyle::Stem),
+        ("waterfall", TraceStyle::Waterfall),
+        ("errors", TraceStyle::Error),
+        ("boxes", TraceStyle::Box),
+        ("effects", TraceStyle::Effects),
+    ];
+    let symbols = [
+        ("none", SymbolKind::None),
+        ("x", SymbolKind::Cross),
+        ("plus", SymbolKind::Plus),
+        ("point", SymbolKind::Circle),
+        ("circle", SymbolKind::HollowCircle),
+        ("star", SymbolKind::HollowStar),
+        ("filledStar", SymbolKind::Star),
+        ("filledRhombus", SymbolKind::Diamond),
+    ];
+    let lines = [
+        ("None", LineStyle::None),
+        ("Solid", LineStyle::Solid),
+        ("Dash", LineStyle::Dashed),
+        ("Dot", LineStyle::Dotted),
+        ("DashDot", LineStyle::DashDot),
+        ("DashDotDot", LineStyle::DashDotDot),
+        ("Solid", LineStyle::Solid),
+        ("Solid", LineStyle::Solid),
+    ];
+    let equations = "<plotEquation><math><ml:id>a</ml:id></math></plotEquation>".repeat(8);
+    let traces: String = expected
+        .iter()
+        .zip(&symbols)
+        .zip(&lines)
+        .enumerate()
+        .map(|(index, (((style, _), (symbol, _)), (line, _)))| {
+            let points = if index == 0 { 40 } else { 500 };
+            format!(
+                r#"<trace num-of-points="{points}"><traceStyle symbol="{symbol}" line-style="{line}">{style}</traceStyle></trace>"#
+            )
+        })
+        .collect();
+    let xml = worksheet_xml(&format!(
+        r#"<region region-id="0" top="0" left="0" width="300" height="200"><plot><xyPlot><axes>
+        <xAxis rank="1"><axisGrid><gridLabels/><gridLines/><tickMarks/></axisGrid>
+          <plotEquations>{equations}</plotEquations></xAxis>
+        <yAxis rank="1"><axisGrid><gridLabels display="true"/><gridLines display="true"/><tickMarks display="true"/></axisGrid>
+          <numberFormat><engineering precision="2" show-trailing-zeros="true"/></numberFormat>
+          <plotEquations>{equations}</plotEquations></yAxis>
+        </axes><traces>{traces}</traces></xyPlot></plot></region>"#
+    ));
+    let archive = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        ("mathcad/worksheet.xml", xml.into_bytes()),
+    ]);
+    let worksheet = read_mcdx_bytes(&archive).unwrap();
+    let RegionKind::Plot(region) = &worksheet.regions()[0].kind else {
+        panic!("expected a plot");
+    };
+    let plot = &region.plot;
+    assert_eq!(plot.traces.len(), 8);
+    for (index, trace) in plot.traces.iter().enumerate() {
+        assert_eq!(trace.style, expected[index].1);
+        assert_eq!(trace.symbol, symbols[index].1);
+        assert_eq!(trace.line_style, lines[index].1);
+        // 500 is what Mathcad saves when nobody chose a number.
+        assert_eq!(trace.points, (index == 0).then_some(40));
+    }
+    // Mathcad leaves out what is hidden.
+    let (x, y) = (&plot.x_axes[0], &plot.y_axes[0]);
+    assert!(!plot.gridlines.x && plot.gridlines.y);
+    assert!(!x.show_ticks && !x.show_tick_values);
+    assert!(y.show_ticks && y.show_tick_values);
+    assert_eq!(x.tick_format, TickFormat::Automatic);
+    assert_eq!(
+        (y.tick_format, y.tick_decimals),
+        (TickFormat::Engineering, Some(2))
+    );
+    round_trip(&worksheet);
 }

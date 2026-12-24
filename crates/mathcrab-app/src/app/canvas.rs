@@ -2,6 +2,7 @@
 //! crosshair and pointer placement of the math caret.
 
 use super::*;
+use crate::render_bridge::Rect;
 use crate::struct_editor::{EditCursor, NodePath};
 use crate::view_model::{
     REGION_OUTLINE_OFFSET_PX, RESIZE_HANDLE_PX, RegionChromeCandidate, RegionChromeHit,
@@ -46,6 +47,9 @@ pub(super) struct RegionDrag {
     /// Empty region that goes back to editing after the move.
     resume_edit: Option<u64>,
 }
+
+/// A block and its place on the page.
+type PlacedBlock = (u64, Rect);
 
 /// Direction of a crosshair step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +108,192 @@ pub(super) fn paint_region_chrome(
 }
 
 impl MathcrabApp {
+    /// Select every block the rubber band touches right now, so that it shows
+    /// what letting go would select.
+    pub(super) fn select_in_marquee(&mut self) {
+        let Some(marquee) = &self.marquee else {
+            return;
+        };
+        let Some(page) = page_at_doc_point(&self.document.worksheet, marquee.start_doc) else {
+            return;
+        };
+        let origin = self.sheet.page_origin(page);
+        let band = marquee.rect();
+        let local = DocRect::new(
+            band.x - origin.x,
+            band.y - origin.y,
+            band.width,
+            band.height,
+        );
+        let blocks = (self.sheet.regions.iter())
+            .map(|region| (region.id, region.page, region.pos, region.bounds));
+        let others = (self.sheet.document_regions.iter())
+            .filter(|region| !matches!(region.kind, DocumentRegionKind::Area { .. }))
+            .map(|region| (region.id, region.page, region.pos, region.bounds));
+        let candidates = blocks.chain(others).map(|(id, page, pos, bounds)| {
+            let rect = DocRect::new(pos.x, pos.y, bounds.width, bounds.height);
+            (id, page, rect)
+        });
+        let touched = document_regions::regions_in_marquee(candidates, page, local);
+        let kept = marquee.kept.iter().copied();
+        let selection: Vec<u64> = kept.chain(touched).collect();
+        self.model.set_selection_many(selection);
+    }
+
+    /// Give up a running rubber-band selection. Returns whether there was one.
+    pub(super) fn cancel_marquee(&mut self) -> bool {
+        let Some(marquee) = self.marquee.take() else {
+            return false;
+        };
+        self.model.set_selection_many(marquee.before);
+        true
+    }
+
+    /// Move a block that was just added below everything it covers, onto the
+    /// next page if there is no room left. Call it before the undo step is
+    /// recorded, so that both are one step.
+    pub(super) fn settle_new_block(&mut self, id: u64) {
+        self.settle_block(id, true);
+    }
+
+    /// Send blocks to the next page that have grown over the bottom margin and
+    /// would cover the block above them if they were only moved up. Returns
+    /// whether there were any.
+    pub(super) fn move_overflow_to_next_page(&mut self) -> bool {
+        let layout = &self.sheet.layout;
+        let covers = |a: DocRect, b: DocRect| {
+            a.x + 1.0 < b.right()
+                && b.x + 1.0 < a.right()
+                && a.y + 1.0 < b.bottom()
+                && b.y + 1.0 < a.bottom()
+        };
+        let rect = |id: u64| {
+            let at = layout.placement(id)?;
+            Some((
+                at.page,
+                DocRect::new(at.pos.x, at.pos.y, at.bounds.width, at.bounds.height),
+            ))
+        };
+        let overflowing: Vec<u64> = (layout.moved_inside.iter())
+            .filter(|(_, shift)| shift.y < -1.0)
+            .map(|(&id, _)| id)
+            .filter(|&id| {
+                let Some((page, own)) = rect(id) else {
+                    return false;
+                };
+                own.height <= self.page_grid(page).rect().height
+                    && (self.document.worksheet.regions().iter())
+                        .filter(|other| other.id != id && other.pos.y < own.bottom())
+                        .filter_map(|other| rect(other.id))
+                        .any(|(other_page, other)| other_page == page && covers(own, other))
+            })
+            .collect();
+        for &id in &overflowing {
+            self.settle_block(id, false);
+        }
+        !overflowing.is_empty()
+    }
+
+    /// See [`Self::settle_new_block`]. With `up`, a block that is too close to
+    /// the end of the page may also move up into free space.
+    fn settle_block(&mut self, id: u64, up: bool) {
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+        self.sync_sheet_if_needed();
+        let boxes = |page: usize| -> Vec<(u64, DocRect)> {
+            let blocks = (self.sheet.regions.iter())
+                .map(|region| (region.id, region.page, region.pos, region.bounds));
+            let others = (self.sheet.document_regions.iter())
+                .map(|region| (region.id, region.page, region.pos, region.bounds));
+            blocks
+                .chain(others)
+                .filter(|&(_, on, ..)| on == page)
+                .map(|(id, _, pos, size)| (id, DocRect::new(pos.x, pos.y, size.width, size.height)))
+                .collect()
+        };
+        let Some(start) = self.document.worksheet.region_page(id) else {
+            return;
+        };
+        let Some(own) =
+            (boxes(start).into_iter()).find_map(|(other, rect)| (other == id).then_some(rect))
+        else {
+            return;
+        };
+        // Inside an area or a solve block a block belongs to the content.
+        let is_inside = |outer: DocRect, inner: DocRect| {
+            inner.x > outer.x
+                && inner.y > outer.y
+                && inner.x < outer.x + outer.width
+                && inner.y < outer.y + outer.height
+                && (self.sheet.document_regions.iter()).any(|region| {
+                    region.pos.x == outer.x
+                        && region.pos.y == outer.y
+                        && matches!(
+                            region.kind,
+                            DocumentRegionKind::Area { .. } | DocumentRegionKind::SolveBlock { .. }
+                        )
+                })
+        };
+        let is_area = (self.document.worksheet.region(id))
+            .is_some_and(|region| matches!(region.kind, RegionKind::Area(_)));
+        let area = (!is_area)
+            .then(|| {
+                let at = mathcrab_document::Position { x: own.x, y: own.y };
+                let area = self.sheet.layout.area_body_at(start, at)?;
+                Some(self.sheet.layout.area(area)?.clone())
+            })
+            .flatten()
+            .filter(|area| !area.locked);
+        let pages = self.document.worksheet.pages.len();
+        let margins = self.effective_margins();
+        let mut place = None;
+        for page in start..pages {
+            let taken = boxes(page);
+            let taken: Vec<DocRect> = (taken.into_iter())
+                .filter(|&(other, rect)| other != id && !is_inside(rect, own))
+                .map(|(_, rect)| rect)
+                .collect();
+            let grid = self.page_grid(page);
+            let bottom = self.document.worksheet.pages[page].height - margins.bottom;
+            let top = if page == start { own.y } else { grid.origin.y };
+            let free = grid.free_row(top, bottom, own, &taken).or_else(|| {
+                // Too close to the end of the page: move up as far as needed.
+                (up && page == start && area.is_none())
+                    .then(|| grid.free_row_above(top, bottom, own, &taken))
+                    .flatten()
+            });
+            if let Some(y) = free {
+                place = Some((page, y));
+                break;
+            }
+        }
+        let (page, y) = place.unwrap_or_else(|| {
+            let geometry = self.document.worksheet.pages[pages - 1];
+            self.document.worksheet.insert_page(pages, geometry);
+            (pages, self.page_grid(pages).origin.y)
+        });
+        if page != start {
+            self.document.worksheet.set_region_page(id, page);
+        }
+        if page != start || y != own.y {
+            let position = mathcrab_document::Position { x: own.x, y };
+            self.document.worksheet.set_region_position(id, position);
+        }
+        self.current_page = page;
+        if let Some(area) = area.filter(|_| page == start) {
+            let local = mathcrab_document::Position {
+                x: (own.x - area.pos.x).max(document_regions::AREA_CHILD_INDENT_PT),
+                y: (y - area.pos.y).max(AREA_HEADER_HEIGHT_PT + 2.0),
+            };
+            document_regions::adopt_region_into_area(
+                &mut self.document.worksheet,
+                area.id,
+                id,
+                local,
+            );
+            self.structure_revision = self.structure_revision.wrapping_add(1);
+        }
+    }
+
     /// Painted box of a region in stacked worksheet points.
     fn region_painted_rect(&self, id: u64, shaper: &EguiShaper<'_>) -> Option<DocRect> {
         if let Some(region) = self.sheet.regions.iter().find(|region| region.id == id) {
@@ -115,20 +305,38 @@ impl MathcrabApp {
 
     /// Whether the pointer can drag a region.
     pub(super) fn region_is_movable(&self, id: u64) -> bool {
-        self.document.worksheet.region(id).is_some_and(|region| {
-            !matches!(
-                region.kind,
-                RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::PageBreak
-            )
-        }) || document_regions::parent_area_of(&self.document.worksheet, id).is_some()
+        let worksheet = &self.document.worksheet;
+        match document_regions::parent_area_of(worksheet, id) {
+            // The content of a locked area stays as it is.
+            Some(area) => !document_regions::find_region(worksheet, area).is_some_and(
+                |region| matches!(&region.kind, RegionKind::Area(area) if area.locked),
+            ),
+            // Equations are stacked by their solve block.
+            None => worksheet.region(id).is_some(),
+        }
+    }
+
+    /// Whether a region has a size of its own instead of one that follows from
+    /// its content.
+    pub(super) fn region_is_resizable(&self, id: u64) -> bool {
+        self.region_is_movable(id)
+            && document_regions::find_region(&self.document.worksheet, id).is_some_and(|region| {
+                !matches!(
+                    region.kind,
+                    RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::Include(_)
+                )
+            })
+    }
+
+    /// Whether a worksheet point lies on the free space of an open area.
+    pub(super) fn is_area_body(&self, id: u64, point: Point) -> bool {
+        self.area_body_under_doc_point(point)
+            .is_some_and(|(_, area, ..)| area == id)
     }
 
     fn region_is_container(&self, id: u64) -> bool {
         self.document.worksheet.region(id).is_some_and(|region| {
-            matches!(
-                region.kind,
-                RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::PageBreak
-            )
+            matches!(region.kind, RegionKind::Area(_) | RegionKind::SolveBlock(_))
         })
     }
 
@@ -177,6 +385,7 @@ impl MathcrabApp {
                     rect: self.math_region_live_doc_rect(region, shaper),
                     state: state(region.id),
                     movable: self.region_is_movable(region.id),
+                    resizable: self.region_is_resizable(region.id),
                     container: false,
                 });
             }
@@ -187,6 +396,7 @@ impl MathcrabApp {
                 rect: self.sheet.document_region_rect(region),
                 state: state(region.id),
                 movable: self.region_is_movable(region.id),
+                resizable: self.region_is_resizable(region.id),
                 container: self.region_is_container(region.id),
             });
         }
@@ -270,6 +480,18 @@ impl MathcrabApp {
         (was_editing, resume_edit): (bool, Option<u64>),
         shaper: &EguiShaper<'_>,
     ) -> bool {
+        // An equation of a solve block takes the whole block along.
+        let id = match self
+            .sheet
+            .layout
+            .placement(id)
+            .and_then(|child| child.parent)
+        {
+            Some(block) if document_regions::is_solve_block_child(&self.document.worksheet, id) => {
+                block
+            }
+            _ => id,
+        };
         self.select_for_drag(id);
         if !self.region_is_movable(id) {
             return false;
@@ -282,6 +504,7 @@ impl MathcrabApp {
         if !moved.iter().any(|region| region.id == id) {
             moved = moved_regions(worksheet, &[id], bounds);
         }
+        self.start_where_drawn(&mut moved);
         let regions: Vec<DraggedRegion> = moved
             .into_iter()
             .filter_map(|moved| {
@@ -319,6 +542,29 @@ impl MathcrabApp {
         true
     }
 
+    /// Let blocks that are kept out of a margin start from where they are drawn
+    /// instead of where they are stored.
+    fn start_where_drawn(&self, regions: &mut [MovedRegion]) {
+        for region in regions {
+            if let Some(shift) = self.sheet.layout.moved_inside.get(&region.id) {
+                region.start.x += shift.x;
+                region.start.y += shift.y;
+            }
+        }
+    }
+
+    /// Largest size a block can get without reaching into a margin.
+    pub(super) fn room_to_resize(&self, id: u64) -> crate::domain::Size {
+        let Some(placement) = self.sheet.layout.placement(id) else {
+            return crate::writing_area::Room::UNLIMITED.size;
+        };
+        let area = crate::writing_area::writing_area(&self.document.worksheet, placement.page);
+        crate::domain::Size {
+            width: area.right() - placement.pos.x,
+            height: area.bottom() - placement.pos.y,
+        }
+    }
+
     /// Let the dragged regions follow the pointer.
     pub(super) fn update_region_drag(&mut self, pointer: Pos2, doc_point: Point) {
         let Some(drag) = self.region_drag.as_mut() else {
@@ -350,8 +596,6 @@ impl MathcrabApp {
 
     /// Correction that puts a dragged region on the worksheet grid.
     fn grid_snap_correction(&self, region: &DraggedRegion, delta: Point) -> Point {
-        let spacing =
-            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
         let target = if region.moved.parent_area.is_some() {
             Point {
                 x: region.start_rect.x + delta.x,
@@ -370,10 +614,15 @@ impl MathcrabApp {
             nearest_page_for_doc_y(&self.document.worksheet, target.y)
         };
         let origin = self.sheet.page_origin(page);
-        let correction = |value: f32| (value / spacing).round() * spacing - value;
+        let correction = self
+            .page_grid(page)
+            .correction(mathcrab_document::Position {
+                x: target.x - origin.x,
+                y: target.y - origin.y,
+            });
         Point {
-            x: correction(target.x - origin.x),
-            y: correction(target.y - origin.y),
+            x: correction.x,
+            y: correction.y,
         }
     }
 
@@ -468,9 +717,9 @@ impl MathcrabApp {
             x: (corner.x - origin.x).max(0.0),
             y: (corner.y - origin.y).max(0.0),
         };
-        let pos = clamp_moved_position(&self.document.worksheet, page, raw, region.moved.bounds);
+        let pos = clamp_position_to_page(&self.document.worksheet, page, raw, region.moved.bounds);
         let new_id =
-            document_regions::detach_area_child(&mut self.document.worksheet, id, page, pos, None)?;
+            document_regions::detach_area_child(&mut self.document.worksheet, id, page, pos)?;
         if !self.editor.duplicate_region_source(id, new_id) {
             self.editor
                 .ensure_region_from_worksheet(&self.document.worksheet, new_id);
@@ -489,7 +738,9 @@ impl MathcrabApp {
         rect: DocRect,
         pointer: Option<Point>,
     ) {
-        if !self.region_is_movable(id) {
+        let is_area =
+            |region: &mathcrab_document::Region| matches!(region.kind, RegionKind::Area(_));
+        if self.document.worksheet.region(id).is_none_or(is_area) {
             return;
         }
         let center = Point {
@@ -551,9 +802,10 @@ impl MathcrabApp {
         self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        let regions = moved_regions(&self.document.worksheet, ids, |id| {
+        let mut regions = moved_regions(&self.document.worksheet, ids, |id| {
             self.selected_region_bounds(id)
         });
+        self.start_where_drawn(&mut regions);
         if !nudge_regions(&mut self.document.worksheet, &regions, dx, dy) {
             return false;
         }
@@ -562,6 +814,9 @@ impl MathcrabApp {
 
     /// Place the caret of the edited math region at a worksheet point.
     pub(super) fn place_math_cursor(&mut self, point: Point, shaper: &EguiShaper<'_>) -> bool {
+        if self.plot_field_edit.is_some() {
+            return self.place_plot_field_cursor(point);
+        }
         let Some(region_id) = self.editor.active_region() else {
             return false;
         };
@@ -579,13 +834,15 @@ impl MathcrabApp {
             }
             _ => None,
         };
+        let look = region.math_look();
+        let shaper = &look.shaper(shaper);
         let defined_names = self.defined_names_up_to(region_id);
         let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
         let Some((_, se)) = &mut self.struct_editor else {
             return false;
         };
         let (_, slot_map) = se.to_layout_box_with_eval_and_units(
-            &LayoutStyle::new(MATH_FONT_SIZE),
+            &look.layout_style(),
             shaper,
             eval_text.as_deref(),
             Some(&unit_pred),
@@ -608,8 +865,7 @@ impl MathcrabApp {
         let Some((region_id, anchor)) = self.math_drag_anchor.clone() else {
             return;
         };
-        if self.editor.active_region() != Some(region_id) || !self.place_math_cursor(point, shaper)
-        {
+        if self.math_region() != Some(region_id) || !self.place_math_cursor(point, shaper) {
             return;
         }
         if let Some((_, se)) = &mut self.struct_editor {
@@ -623,21 +879,46 @@ impl MathcrabApp {
         let Some(point) = self.insertion_point() else {
             return false;
         };
-        let spacing =
-            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
+        let grid = self.page_grid(point.page);
         let (dx, dy) = match step {
             CrosshairStep::Left => (-1.0, 0.0),
             CrosshairStep::Right => (1.0, 0.0),
             CrosshairStep::Up => (0.0, -1.0),
             CrosshairStep::Down => (0.0, 1.0),
         };
+        let snapped = grid.correction(point.pos);
         let target = mathcrab_document::Position {
-            x: ((point.pos.x / spacing).round() + dx) * spacing,
-            y: ((point.pos.y / spacing).round() + dy) * spacing,
+            x: point.pos.x + snapped.x + dx * grid.cell,
+            y: point.pos.y + snapped.y + dy * grid.cell,
         };
-        let Some((page, pos)) = self.crosshair_on_page(point.page, target) else {
-            return false;
+        let (page, target) = match step {
+            CrosshairStep::Down if self.leaves_page_below(point) => {
+                // Holding the key does not pile up empty pages.
+                let last = point.page + 1 == self.document.worksheet.pages.len();
+                let mut placements = self.sheet.layout.placements.values();
+                if last && point.page > 0 && placements.all(|at| at.page != point.page) {
+                    return false;
+                }
+                if last {
+                    return self.continue_on_next_page(point);
+                }
+                let y = self.page_grid(point.page + 1).origin.y;
+                (
+                    point.page + 1,
+                    mathcrab_document::Position { x: target.x, y },
+                )
+            }
+            CrosshairStep::Up if target.y < grid.origin.y - 0.5 => {
+                let Some(above) = point.page.checked_sub(1) else {
+                    return false;
+                };
+                let grid = self.page_grid(above);
+                let y = grid.rect().bottom() - grid.cell;
+                (above, mathcrab_document::Position { x: target.x, y })
+            }
+            _ => (point.page, target),
         };
+        let pos = self.snap_to_grid(page, target);
         let origin = self.sheet.page_origin(page);
         let doc = Point {
             x: origin.x + pos.x,
@@ -645,8 +926,6 @@ impl MathcrabApp {
         };
         let mut parent_area = None;
         if let Some(id) = self.sheet.hit_test(doc) {
-            let kind = document_regions::find_region(&self.document.worksheet, id)
-                .map(|region| &region.kind);
             let area_body = self
                 .sheet
                 .layout
@@ -654,7 +933,7 @@ impl MathcrabApp {
                 .filter(|area| *area == id);
             if area_body.is_some() {
                 parent_area = area_body;
-            } else if !matches!(kind, Some(RegionKind::PageBreak)) {
+            } else {
                 self.enter_region_from_crosshair(id, step);
                 self.current_page = page;
                 return true;
@@ -669,28 +948,21 @@ impl MathcrabApp {
         true
     }
 
-    /// Keep a crosshair position on the page stack: stepping over the top or
-    /// bottom edge continues on the neighboring page.
-    fn crosshair_on_page(
-        &self,
-        page: usize,
-        target: mathcrab_document::Position,
-    ) -> Option<(usize, mathcrab_document::Position)> {
-        let worksheet = &self.document.worksheet;
-        let height = worksheet.pages.get(page)?.height;
-        let (page, y) = if target.y < 0.0 {
-            (page.checked_sub(1)?, f32::MAX)
-        } else if target.y + INSERTION_BOX.height > height && page + 1 < worksheet.pages.len() {
-            (page + 1, 0.0)
-        } else {
-            (page, target.y)
-        };
-        let pos = snap_to_grid(
-            worksheet,
-            page,
-            mathcrab_document::Position { x: target.x, y },
-        );
-        Some((page, pos))
+    /// Whether a step down from `point` leaves the last row of its page.
+    fn leaves_page_below(&self, point: InsertionPoint) -> bool {
+        let grid = self.page_grid(point.page);
+        point.pos.y + grid.cell > grid.rect().bottom() - 0.5
+    }
+
+    /// Take the crosshair to the first row of the next page, in the same
+    /// column. After the last page, a page is added.
+    fn continue_on_next_page(&mut self, point: InsertionPoint) -> bool {
+        let next = point.page + 1;
+        if next == self.document.worksheet.pages.len() && !self.insert_page_after(point.page) {
+            return false;
+        }
+        self.start_page(next, Some(point.pos.x));
+        true
     }
 
     fn set_crosshair(&mut self, point: InsertionPoint) {
@@ -777,35 +1049,17 @@ impl MathcrabApp {
         let Some(point) = self.insertion_point() else {
             return false;
         };
-        let spacing =
-            page_presentation::grid_spacing_pt(self.document.worksheet.page_presentation.grid_size);
-        let below: Vec<u64> = self
-            .sheet
-            .layout
-            .placements
-            .values()
-            .filter(|placement| {
-                placement.page == point.page
-                    && placement.parent == point.parent_area
-                    && placement.pos.y > point.pos.y + 0.5
-            })
-            .map(|placement| placement.id)
-            .collect();
-        self.flush_editor_journal();
-        let before = self.capture_snapshot();
-        let bounds = self.sheet.bounds_map();
-        if insert_vertical_space(&mut self.document.worksheet, &below, spacing, |id| {
-            bounds.get(&id).copied().unwrap_or_default()
-        }) {
-            self.finish_structural("insert space", before);
+        if point.parent_area.is_none() && self.leaves_page_below(point) {
+            return self.continue_on_next_page(point);
         }
+        let spacing = self.page_grid(point.page).cell;
+        self.shift_blocks_below(point, spacing, "insert space");
         let target = mathcrab_document::Position {
             x: point.pos.x,
             y: point.pos.y + spacing,
         };
-        let Some((page, pos)) = self.crosshair_on_page(point.page, target) else {
-            return false;
-        };
+        let page = point.page;
+        let pos = self.snap_to_grid(page, target);
         // The crosshair stays inside the area it is in.
         if point.parent_area.is_some()
             && self.sheet.layout.area_body_at(page, pos) != point.parent_area
@@ -813,6 +1067,149 @@ impl MathcrabApp {
             return true;
         }
         self.set_crosshair(InsertionPoint { page, pos, ..point });
+        true
+    }
+
+    /// Blocks on the page or in the area of the crosshair, split into the ones
+    /// that start above or beside it and the ones that start below it.
+    fn blocks_around(&self, point: InsertionPoint) -> (Vec<PlacedBlock>, Vec<PlacedBlock>) {
+        let bounds = self.sheet.bounds_map();
+        self.sheet
+            .layout
+            .placements
+            .values()
+            .filter(|at| at.page == point.page && at.parent == point.parent_area)
+            .map(|at| {
+                let size = bounds.get(&at.id).copied().unwrap_or_default();
+                (
+                    at.id,
+                    Rect::new(at.pos.x, at.pos.y, size.width, size.height),
+                )
+            })
+            .partition(|(_, block)| block.y <= point.pos.y + 0.5)
+    }
+
+    /// Move the blocks below the crosshair down, or up when `amount` is
+    /// negative.
+    fn shift_blocks_below(&mut self, point: InsertionPoint, amount: f32, label: &str) -> bool {
+        self.flush_editor_journal();
+        let (_, below) = self.blocks_around(point);
+        let below: Vec<u64> = below.into_iter().map(|(id, _)| id).collect();
+        let before = self.capture_snapshot();
+        let bounds = self.sheet.bounds_map();
+        let moved = insert_vertical_space(&mut self.document.worksheet, &below, amount, |id| {
+            bounds.get(&id).copied().unwrap_or_default()
+        });
+        if moved {
+            self.finish_structural(label, before);
+        }
+        moved
+    }
+
+    /// Whole empty rows between `point` and the blocks below it, which can be
+    /// removed without a block running into another one. `None` when there is
+    /// nothing below.
+    fn empty_rows_below(&self, point: InsertionPoint) -> Option<f32> {
+        let (above, below) = self.blocks_around(point);
+        let cell = self.page_grid(point.page).cell;
+        // Next to a block on the row of the crosshair nothing moves up, so
+        // blocks keep their order.
+        let row_taken = (above.iter()).any(|(_, block)| block.y > point.pos.y - 0.5);
+        let start = point.pos.y + if row_taken { cell } else { 0.0 };
+        let room = below
+            .iter()
+            .map(|(_, block)| {
+                let limit = above
+                    .iter()
+                    .filter(|(_, other)| {
+                        other.x < block.x + block.width && block.x < other.x + other.width
+                    })
+                    .map(|(_, other)| other.y + other.height)
+                    .fold(start, f32::max);
+                block.y - limit
+            })
+            .min_by(f32::total_cmp)?;
+        // Rounding must not hide a row that was just added.
+        Some(((room + 0.05) / cell).floor().max(0.0))
+    }
+
+    /// Whether there is an empty row below the crosshair to remove.
+    pub(super) fn has_empty_line_below(&self) -> bool {
+        self.insertion_point()
+            .and_then(|point| self.empty_rows_below(point))
+            .is_some_and(|rows| rows >= 1.0)
+    }
+
+    /// Add an empty row at the crosshair, which stays where it is.
+    pub(super) fn add_line_at_crosshair(&mut self) -> bool {
+        let Some(point) = self.insertion_point() else {
+            return false;
+        };
+        let cell = self.page_grid(point.page).cell;
+        let added = self.shift_blocks_below(point, cell, "add line");
+        if !added {
+            self.status_notice = Some(
+                if self.blocks_around(point).1.is_empty() {
+                    "There is nothing below the cursor to move"
+                } else {
+                    "There is no room left on this page"
+                }
+                .to_owned(),
+            );
+        }
+        added
+    }
+
+    /// Pull the blocks below the crosshair up by one empty row, or by all empty
+    /// rows with `all`.
+    pub(super) fn remove_space_at_crosshair(&mut self, all: bool) -> bool {
+        let Some(point) = self.insertion_point() else {
+            return false;
+        };
+        let rows = self.empty_rows_below(point).unwrap_or(0.0);
+        if rows < 1.0 {
+            self.status_notice = Some("There is no empty line to remove below the cursor".into());
+            return false;
+        }
+        let cell = self.page_grid(point.page).cell;
+        let rows = if all { rows } else { 1.0 };
+        self.shift_blocks_below(point, -rows * cell, "remove space")
+    }
+
+    /// `Backspace` on the blank canvas takes back what `Enter` did: the empty
+    /// row above the crosshair goes and the crosshair moves up.
+    pub(super) fn remove_line_above_crosshair(&mut self) -> bool {
+        let Some(point) = self.insertion_point() else {
+            return false;
+        };
+        let grid = self.page_grid(point.page);
+        let row_above = InsertionPoint {
+            pos: mathcrab_document::Position {
+                x: point.pos.x,
+                y: point.pos.y - grid.cell,
+            },
+            ..point
+        };
+        let outside = match point.parent_area {
+            Some(area) => self.sheet.layout.area_body_at(point.page, row_above.pos) != Some(area),
+            None => row_above.pos.y < grid.origin.y - 0.5,
+        };
+        let covered = self.blocks_around(row_above).0.iter().any(|(_, block)| {
+            block.y + block.height > row_above.pos.y + 0.5
+                && block.x <= point.pos.x
+                && point.pos.x < block.x + block.width
+        });
+        if outside || covered {
+            return false;
+        }
+        match self.empty_rows_below(row_above) {
+            Some(rows) if rows < 1.0 => return false,
+            Some(_) => {
+                self.shift_blocks_below(row_above, -grid.cell, "remove space");
+            }
+            None => {}
+        }
+        self.set_crosshair(row_above);
         true
     }
 

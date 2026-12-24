@@ -2,6 +2,9 @@
 
 mod compiled;
 mod derivative;
+mod differential_block;
+mod elements;
+mod equations;
 mod lanes;
 mod quick;
 mod variables;
@@ -12,7 +15,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{E, PI};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mathcrab_io::{
     CellValue as IoCellValue, CsvReadOptions, CsvWriteOptions, ExcelSheet, IoPolicy,
@@ -30,10 +33,11 @@ use crate::calculus::{
     self, DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_SUM_PRODUCT_ITERATIONS, RealBound,
 };
 pub use crate::error::{EvalError, ValueError};
+use crate::label::{self, NameLabel, binds_labelled};
 use crate::linalg::{self, MAX_MATRIX_LEN, MatrixNorm};
 use crate::numeric::{
-    Number, RoundMode, checked_atan2, checked_rem, checked_round, is_integer, polar_components,
-    real_sign,
+    Number, RoundMode, checked_atan2, checked_rem, checked_round, is_integer, nearly_round,
+    polar_components, real_sign,
 };
 use crate::ops::{
     compare_reals, compare_values, logical_not, matrix_transpose, sentinel_single, validate_matrix,
@@ -44,10 +48,11 @@ use crate::solvers::{self, SolveBlockSpec, SolveResult};
 use crate::stdlib::function_doc;
 use crate::value::{
     FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix, QuantityValue, RangeValue, RealWalk,
-    Value, ValueKind, is_scalar_element,
+    Value, ValueKind, is_array_element, is_scalar_element,
 };
 use compiled::{CompiledLoop, LoopEnd, Sampler};
-use derivative::UserDerivative;
+pub use differential_block::{Equation, is_differential_block_call};
+use equations::is_equation_builtin;
 use variables::Variables;
 
 enum EvaluatedSequence {
@@ -117,8 +122,9 @@ fn combine_operands<'v>(
     op: BinOp,
     left: Operand<'v>,
     right: Operand<'v>,
+    rules: CalculationRules,
 ) -> Result<Operand<'v>, ValueError> {
-    apply_binary_op(op, &left.into_cow(), &right.into_cow()).map(Operand::Owned)
+    apply_binary_op(op, &left.into_cow(), &right.into_cow(), rules).map(Operand::Owned)
 }
 
 /// A name resolved to something other than a constant or unit.
@@ -210,14 +216,13 @@ impl<'a> ProgramScope<'a> {
 struct ProgramBudget {
     remaining: Cell<usize>,
     limit: usize,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl ProgramBudget {
-    fn new(limit: usize) -> Self {
-        Self {
-            remaining: Cell::new(limit),
-            limit,
-        }
+    /// Set when the calculation is to end early.
+    fn stop_flag(&self) -> Option<&AtomicBool> {
+        self.stop.as_deref()
     }
 
     fn consume(&self) -> Result<(), ValueError> {
@@ -226,6 +231,12 @@ impl ProgramBudget {
             return Err(ValueError::ProgramStepLimitExceeded { limit: self.limit });
         }
         self.remaining.set(remaining - 1);
+        if remaining.is_multiple_of(1024)
+            && let Some(flag) = &self.stop
+            && flag.load(Ordering::Relaxed)
+        {
+            return Err(ValueError::Stopped);
+        }
         Ok(())
     }
 }
@@ -322,9 +333,41 @@ pub struct Environment {
     origin: i64,
     tol: f64,
     ctol: f64,
+    rules: CalculationRules,
     max_program_steps: usize,
     rng_state: AtomicU64,
     io_policy: Option<IoPolicy>,
+    /// Some variable was defined with a label.
+    has_labels: bool,
+    /// Set from another thread to stop what is being evaluated.
+    stop: Option<Arc<AtomicBool>>,
+}
+
+/// Choices that change results, with Mathcad's defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalculationRules {
+    /// Comparisons, `floor`, `ceil` and `trunc` take numbers as they are,
+    /// default `true`. Otherwise `0.1 + 0.2` equals `0.3`.
+    pub exact_comparisons: bool,
+    /// The first character of a text is at `ORIGIN` instead of `0`, default
+    /// `false`.
+    pub strings_from_origin: bool,
+    /// Refuse to invert a matrix when rounding would spoil the result,
+    /// default `false`.
+    pub strict_singularity: bool,
+    /// `0/0` is `0` instead of an error, default `false`.
+    pub zero_over_zero_is_zero: bool,
+}
+
+impl Default for CalculationRules {
+    fn default() -> Self {
+        Self {
+            exact_comparisons: true,
+            strings_from_origin: false,
+            strict_singularity: false,
+            zero_over_zero_is_zero: false,
+        }
+    }
 }
 
 impl Clone for Environment {
@@ -334,9 +377,12 @@ impl Clone for Environment {
             origin: self.origin,
             tol: self.tol,
             ctol: self.ctol,
+            rules: self.rules,
             max_program_steps: self.max_program_steps,
             rng_state: AtomicU64::new(self.rng_state.load(Ordering::Relaxed)),
             io_policy: self.io_policy.clone(),
+            has_labels: self.has_labels,
+            stop: self.stop.clone(),
         }
     }
 }
@@ -348,9 +394,12 @@ impl Default for Environment {
             origin: 0,
             tol: DEFAULT_TOL,
             ctol: solvers::DEFAULT_CTOL,
+            rules: CalculationRules::default(),
             max_program_steps: MAX_PROGRAM_STEPS,
             rng_state: AtomicU64::new(1),
             io_policy: None,
+            has_labels: false,
+            stop: None,
         }
     }
 }
@@ -432,6 +481,16 @@ impl Environment {
         Ok(self)
     }
 
+    /// How comparisons, text positions and matrices are treated.
+    pub fn rules(&self) -> CalculationRules {
+        self.rules
+    }
+
+    /// Change how comparisons, text positions and matrices are treated.
+    pub fn set_rules(&mut self, rules: CalculationRules) {
+        self.rules = rules;
+    }
+
     /// Evaluate a solve block specification with the environment's current
     /// `TOL` and `CTOL` settings and return the scalar/vector solution value.
     pub fn solve_block(&self, spec: &SolveBlockSpec) -> Result<Value, ValueError> {
@@ -499,32 +558,38 @@ impl Environment {
         match stmt {
             Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
                 let value = self.eval(expr)?;
-                if name == "ORIGIN" {
+                let setting = NameLabel::base(name);
+                if setting == "ORIGIN" {
                     let origin = origin_from_value(&value)?;
                     self.origin = origin;
-                } else if name == "TOL" {
+                } else if setting == "TOL" {
                     let tol = tol_from_value(&value)?;
                     self.tol = tol;
-                } else if name == "CTOL" {
+                } else if setting == "CTOL" {
                     let ctol = tol_from_value(&value)?;
                     self.ctol = ctol;
                 }
-                self.vars.insert(name.clone(), value.clone());
+                self.bind(name.clone(), value.clone());
                 Ok(value)
             }
+            Statement::DefineElements { target, expr } => self.define_elements(target, expr),
             Statement::DefineFunction { name, params, body } => {
                 validate_function_signature(name, params)?;
-                let visible = self.vars.iter().filter(|(key, _)| *key != name);
+                let own = NameLabel::base(name);
+                let visible = self
+                    .vars
+                    .iter()
+                    .filter(|(key, _)| *key != name && *key != own);
                 let captured = visible.map(|(key, value)| (key.clone(), value.clone()));
                 let captured: HashMap<String, Value> = captured.collect();
                 let function = FunctionValue::new(
-                    Some(name.clone()),
+                    Some(own.to_string()),
                     params.clone(),
                     Arc::new(body.clone()),
                     Arc::new(captured),
                 );
                 let value = Value::Function(Arc::new(function));
-                self.vars.insert(name.clone(), value.clone());
+                self.bind(name.clone(), value.clone());
                 Ok(value)
             }
             // Symbolic evaluation is executed by callers with a symbolic engine
@@ -533,14 +598,57 @@ impl Environment {
             Statement::SymbolicEval { .. } => Ok(Value::Bool(true)),
             // Those callers execute the result; without them the expression
             // left of the arrow stands for it.
-            Statement::SymbolicChain { base, .. } => self.exec(base),
-            Statement::Evaluate(expr) => self.eval(expr),
+            Statement::SymbolicChain { base, .. } | Statement::ShownDefinition { base, .. } => {
+                self.exec(base)
+            }
+            Statement::Evaluate(expr) => {
+                if !stmt.symbolically_cleared_names().is_empty() {
+                    return Ok(Value::Undefined);
+                }
+                let cleared = stmt.cleared_names();
+                if cleared.is_empty() || self.vars.get("clear").is_some() {
+                    return self.eval_over_ranges(expr);
+                }
+                for name in cleared {
+                    let name = NameLabel::base(name);
+                    if matches!(name, "ORIGIN" | "TOL" | "CTOL") {
+                        return Err(ValueError::InvalidArgument(format!(
+                            "{name} is a setting and can't be cleared"
+                        )));
+                    }
+                    self.vars.remove(name);
+                }
+                Ok(Value::Undefined)
+            }
+        }
+    }
+
+    /// Use `flag` to stop evaluations from another thread: once it is set,
+    /// they end soon with [`ValueError::Stopped`].
+    pub fn set_stop_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.stop = flag;
+    }
+
+    /// An error once the evaluation has been stopped.
+    #[inline]
+    fn check_stopped(&self) -> Result<(), ValueError> {
+        match &self.stop {
+            Some(flag) if flag.load(Ordering::Relaxed) => Err(ValueError::Stopped),
+            _ => Ok(()),
+        }
+    }
+
+    fn budget(&self) -> ProgramBudget {
+        ProgramBudget {
+            remaining: Cell::new(self.max_program_steps),
+            limit: self.max_program_steps,
+            stop: self.stop.clone(),
         }
     }
 
     /// Evaluate an expression without mutating the environment.
     pub fn eval(&self, expr: &Expr) -> Result<Value, ValueError> {
-        let budget = ProgramBudget::new(self.max_program_steps);
+        let budget = self.budget();
         self.eval_in(expr, &EvalContext::top_level(&budget))
     }
 
@@ -670,12 +778,14 @@ impl Environment {
             Expr::Binary { op, lhs, rhs } => {
                 let left = self.eval_in(lhs, ctx)?;
                 let right = self.eval_in(rhs, ctx)?;
-                vectorized_binary(*op, &left, &right)
+                vectorized_binary(*op, &left, &right, self.rules)
             }
             Expr::Compare { op, lhs, rhs } => {
                 let left = self.eval_in(lhs, ctx)?;
                 let right = self.eval_in(rhs, ctx)?;
-                vectorized_binary_values(&left, &right, |a, b| compare_values(*op, a, b))
+                vectorized_binary_values(&left, &right, |a, b| {
+                    compare_values(*op, a, b, self.rules.exact_comparisons)
+                })
             }
             Expr::Logical { op, lhs, rhs } => {
                 let left = self.eval_in(lhs, ctx)?;
@@ -695,11 +805,11 @@ impl Environment {
                     }),
                 })
             }
-            Expr::Vector(elements) => match self.eval_sequence(elements, ctx)? {
+            Expr::Vector(elements) => match self.eval_elements(elements, ctx)? {
                 EvaluatedSequence::Values(values) => Value::vector(values),
                 EvaluatedSequence::Sentinel(sentinel) => Ok(*sentinel),
             },
-            Expr::Matrix { rows, cols, data } => match self.eval_sequence(data, ctx)? {
+            Expr::Matrix { rows, cols, data } => match self.eval_elements(data, ctx)? {
                 EvaluatedSequence::Values(values) => Value::matrix(*rows, *cols, values),
                 EvaluatedSequence::Sentinel(sentinel) => Ok(*sentinel),
             },
@@ -733,7 +843,16 @@ impl Environment {
             EvaluatedSequence::Values(values) => values,
             EvaluatedSequence::Sentinel(sentinel) => return Ok(*sentinel),
         };
-        if let Some(bound) = lookup_callable(name, ctx, &self.vars) {
+        let bound = self.callable(name, ctx);
+        let (name, lowered) = match NameLabel::of(name) {
+            None => (name, lowered),
+            Some(_) if bound.is_some() => (NameLabel::base(name), lowered),
+            Some(_) => {
+                let name = builtin_name(name)?;
+                (name, lowercase_name(name))
+            }
+        };
+        if let Some(bound) = bound {
             return match bound_callable(bound)? {
                 BoundCallable::Sentinel(sentinel) => Ok(*sentinel),
                 BoundCallable::Function(function) => {
@@ -784,9 +903,12 @@ impl Environment {
         let left = self.eval_operand(lhs, ctx)?;
         let right = self.eval_operand(rhs, ctx)?;
         if let (Operand::Real(a), Operand::Real(b)) = (&left, &right) {
+            if op == BinOp::Div && *a == 0.0 && *b == 0.0 && self.rules.zero_over_zero_is_zero {
+                return Ok(Operand::Real(0.0));
+            }
             return real_binary_op(op, *a, *b).map(Operand::number);
         }
-        combine_operands(op, left, right)
+        combine_operands(op, left, right, self.rules)
     }
 
     #[inline(never)]
@@ -799,10 +921,11 @@ impl Environment {
     ) -> Result<Value, ValueError> {
         let left = self.eval_operand(lhs, ctx)?;
         let right = self.eval_operand(rhs, ctx)?;
+        let exact = self.rules.exact_comparisons;
         if let (Operand::Real(a), Operand::Real(b)) = (&left, &right) {
-            return Ok(Value::Bool(compare_reals(op, *a, *b)));
+            return Ok(Value::Bool(compare_reals(op, *a, *b, exact)));
         }
-        compare_values(op, &left.into_cow(), &right.into_cow())
+        compare_values(op, &left.into_cow(), &right.into_cow(), exact)
     }
 
     /// Compatibility adapter: execute a statement and convert to a legacy
@@ -827,20 +950,117 @@ impl Environment {
     /// Bind a value directly (used by hosts and worksheet adapters).
     pub fn define(&mut self, name: impl Into<String>, value: Value) {
         let name = name.into();
-        if name == "ORIGIN"
+        let setting = NameLabel::base(&name);
+        if setting == "ORIGIN"
             && let Ok(origin) = origin_from_value(&value)
         {
             self.origin = origin;
-        } else if name == "TOL"
+        } else if setting == "TOL"
             && let Ok(tol) = tol_from_value(&value)
         {
             self.tol = tol;
-        } else if name == "CTOL"
+        } else if setting == "CTOL"
             && let Ok(ctol) = tol_from_value(&value)
         {
             self.ctol = ctol;
         }
+        self.bind(name, value);
+    }
+
+    /// Store a definition so that names with and without a label find it.
+    ///
+    /// A name without a label means the latest definition, whatever its label.
+    /// Once a name has labelled definitions, those without a label are also
+    /// kept under the label they have by default.
+    fn bind(&mut self, name: String, value: Value) {
+        let (base, label) = NameLabel::split(&name);
+        if label.is_some() {
+            self.has_labels = true;
+            let base = base.to_string();
+            if !self.vars.has_label(&base)
+                && let Some(earlier) = self.vars.get(&base).cloned()
+            {
+                self.vars
+                    .insert(default_label(&earlier).apply(&base), earlier);
+            }
+            self.vars.insert(base, value.clone());
+        } else if self.has_labels && self.vars.has_label(base) {
+            self.vars
+                .insert(default_label(&value).apply(base), value.clone());
+        }
         self.vars.insert(name, value);
+    }
+
+    /// Definition without a label that a labelled name refers to, after no
+    /// definition with that label was found.
+    #[cold]
+    #[inline(never)]
+    fn lookup_unlabelled<'v>(
+        &'v self,
+        base: &str,
+        label: NameLabel,
+        ctx: &EvalContext<'v>,
+    ) -> Option<Binding<'v>> {
+        let (value, has_label) = match ctx.frame {
+            Some(frame) => {
+                let function = frame.function;
+                if function.name.as_deref() == Some(base) {
+                    let matches = label == NameLabel::Function;
+                    return matches.then_some(Binding::Function(function));
+                }
+                let mut labels = NameLabel::ALL.iter();
+                (
+                    function.captured.get(base)?,
+                    labels.any(|label| function.captured.contains_key(&label.apply(base))),
+                )
+            }
+            None => (self.vars.get(base)?, self.vars.has_label(base)),
+        };
+        let matches = match value {
+            Value::Function(_) => label.names_definition(),
+            _ => label == NameLabel::Variable,
+        };
+        (matches && !has_label).then_some(Binding::Value(value))
+    }
+
+    /// Value of a labelled name that has no definition of its own.
+    #[cold]
+    #[inline(never)]
+    fn lookup_labelled<'v>(
+        &'v self,
+        base: &str,
+        label: NameLabel,
+        ctx: &EvalContext<'v>,
+    ) -> Result<Operand<'v>, ValueError> {
+        match self.lookup_unlabelled(base, label, ctx) {
+            Some(Binding::Value(value)) => return Ok(Operand::borrowed(value)),
+            Some(Binding::Function(function)) => {
+                return Ok(Operand::Owned(Value::Function(Arc::clone(function))));
+            }
+            None => {}
+        }
+        match (label, base) {
+            (NameLabel::Variable | NameLabel::System, "ORIGIN") => {
+                Ok(Operand::Real(self.origin as f64))
+            }
+            (NameLabel::Variable | NameLabel::System, "TOL") => Ok(Operand::Real(self.tol)),
+            (NameLabel::Variable | NameLabel::System, "CTOL") => Ok(Operand::Real(self.ctol)),
+            (NameLabel::Function, _) => match self.prime_derivative(base, ctx) {
+                Some(derivative) => {
+                    derivative.map(|function| Operand::Owned(Value::Function(function)))
+                }
+                None => Err(ValueError::UndefinedVariable(base.to_string())),
+            },
+            _ => lookup_labelled_builtin(base, label).map(Operand::Owned),
+        }
+    }
+
+    /// Definition a called name refers to.
+    fn callable<'v>(&'v self, name: &str, ctx: &EvalContext<'v>) -> Option<Binding<'v>> {
+        lookup_callable(name, ctx, &self.vars).or_else(|| {
+            let (base, label) = NameLabel::split(name);
+            self.lookup_unlabelled(base, label?, ctx)
+        })
     }
 
     #[inline(never)]
@@ -856,11 +1076,19 @@ impl Environment {
     ) -> Result<Operand<'v>, ValueError> {
         match self.lookup_variable(name, ctx) {
             Some(operand) => Ok(operand),
+            None if let (base, Some(label)) = NameLabel::split(name) => {
+                self.lookup_labelled(base, label, ctx)
+            }
             None => match self.prime_derivative(name, ctx) {
                 Some(derivative) => {
                     derivative.map(|function| Operand::Owned(Value::Function(function)))
                 }
-                None => lookup_constant_or_unit(name).map(Operand::Owned),
+                None => match lookup_constant_or_unit(name) {
+                    Err(ValueError::UndefinedVariable(_)) if function_doc(name).is_some() => {
+                        Ok(Operand::Owned(builtin_as_value(name)))
+                    }
+                    found => found.map(Operand::Owned),
+                },
             },
         }
     }
@@ -889,7 +1117,7 @@ impl Environment {
     }
 
     fn eval_vector(&self, elements: &[Expr], ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
-        match self.eval_sequence(elements, ctx)? {
+        match self.eval_elements(elements, ctx)? {
             EvaluatedSequence::Values(values) => Value::vector(values),
             EvaluatedSequence::Sentinel(sentinel) => Ok(*sentinel),
         }
@@ -902,20 +1130,36 @@ impl Environment {
         data: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
-        match self.eval_sequence(data, ctx)? {
+        match self.eval_elements(data, ctx)? {
             EvaluatedSequence::Values(values) => Value::matrix(rows, cols, values),
             EvaluatedSequence::Sentinel(sentinel) => Ok(*sentinel),
         }
     }
 
+    /// Values of arguments that have to be there: a missing one makes the
+    /// whole result missing.
     fn eval_sequence(
+        &self,
+        exprs: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<EvaluatedSequence, ValueError> {
+        let sequence = self.eval_elements(exprs, ctx)?;
+        if let EvaluatedSequence::Values(values) = &sequence
+            && values.iter().any(|value| matches!(value, Value::Undefined))
+        {
+            return Ok(EvaluatedSequence::Sentinel(Box::new(Value::Undefined)));
+        }
+        Ok(sequence)
+    }
+
+    /// Values of array elements or arguments, which may be missing.
+    fn eval_elements(
         &self,
         exprs: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<EvaluatedSequence, ValueError> {
         let mut values = Vec::with_capacity(exprs.len());
         let mut first_error: Option<Box<Value>> = None;
-        let mut has_undefined = false;
         for expr in exprs {
             match self.eval_in(expr, ctx)? {
                 value @ Value::Error(_) => {
@@ -923,15 +1167,11 @@ impl Environment {
                         first_error = Some(Box::new(value));
                     }
                 }
-                Value::Undefined => has_undefined = true,
                 value => values.push(value),
             }
         }
         if let Some(error) = first_error {
             return Ok(EvaluatedSequence::Sentinel(error));
-        }
-        if has_undefined {
-            return Ok(EvaluatedSequence::Sentinel(Box::new(Value::Undefined)));
         }
         Ok(EvaluatedSequence::Values(values))
     }
@@ -1016,6 +1256,15 @@ impl Environment {
         for index in indices {
             index_values.push(self.eval_in(index, ctx)?);
         }
+        // A matrix of one column or row is a vector as well.
+        if let ([index @ Value::Number(_)], Operand::Ref(Value::Matrix(matrix))) =
+            (&index_values[..], &target)
+            && (matrix.cols == 1 || matrix.rows == 1)
+        {
+            validate_matrix(matrix)?;
+            let index = checked_index(index, "index", matrix.data.len(), self.origin)?;
+            return Ok(Operand::borrowed(&matrix.data[index]));
+        }
         if let ([row, col], Operand::Ref(Value::Matrix(matrix))) = (&index_values[..], &target)
             && matches!((row, col), (Value::Number(_), Value::Number(_)))
         {
@@ -1055,6 +1304,12 @@ impl Environment {
             }
             Value::Matrix(matrix) => {
                 validate_matrix(&matrix)?;
+                if let [index] = index_values
+                    && (matrix.cols == 1 || matrix.rows == 1)
+                {
+                    let index = checked_index(index, "index", matrix.data.len(), self.origin)?;
+                    return Ok(matrix.data[index].clone());
+                }
                 if index_values.len() != 2 {
                     return Err(ValueError::InvalidArgument(format!(
                         "matrix indexing expects 2 indices, got {}",
@@ -1163,9 +1418,15 @@ impl Environment {
         args: &[Expr],
         ctx: &EvalContext<'v>,
     ) -> Result<Operand<'v>, ValueError> {
-        let Some(bound) = lookup_callable(name, ctx, &self.vars) else {
-            return self.eval_unbound_call(name, args, ctx);
+        let Some(bound) = self.callable(name, ctx) else {
+            if is_symbolic_only(NameLabel::base(name)) {
+                return Err(ValueError::InvalidArgument(format!(
+                    "{name} works with → instead of ="
+                )));
+            }
+            return self.eval_unbound_call(builtin_name(name)?, args, ctx);
         };
+        let name = NameLabel::base(name);
         match self.prepare_bound_call(bound, args, ctx)? {
             PreparedBoundCall::Sentinel(sentinel) => Ok(Operand::Owned(*sentinel)),
             PreparedBoundCall::Function(function, values) => self
@@ -1184,6 +1445,12 @@ impl Environment {
     ) -> Result<Operand<'v>, ValueError> {
         if name.eq_ignore_ascii_case("root") {
             return self.eval_root_call(args, ctx).map(Operand::Owned);
+        }
+        if name.eq_ignore_ascii_case("Jacob") {
+            return self.eval_jacobian(args, ctx).map(Operand::Owned);
+        }
+        if name == solvers::SOLUTION_LOOKUP {
+            return self.eval_solution(name, args, ctx).map(Operand::Owned);
         }
         if let [arg] = args
             && let Some(function) = fast_unary_builtin(name)
@@ -1312,14 +1579,19 @@ impl Environment {
             // passed without copying it.
             let value = self.eval_operand(arg, ctx)?.into_cow();
             return match sentinel_single(&value) {
-                Some(sentinel) => Ok(sentinel),
-                None => self.dispatch_builtin(name, &lowered, std::slice::from_ref(&*value), ctx),
+                Some(sentinel) if !accepts_missing_values(&lowered) => Ok(sentinel),
+                _ => self.dispatch_builtin(name, &lowered, std::slice::from_ref(&*value), ctx),
             };
         }
         let values = match self.eval_call_args(args, ctx)? {
             EvaluatedSequence::Values(values) => values,
             EvaluatedSequence::Sentinel(sentinel) => return Ok(*sentinel),
         };
+        if !accepts_missing_values(&lowered)
+            && let Some(sentinel) = sentinel_many(&values)
+        {
+            return Ok(sentinel);
+        }
         self.dispatch_builtin(name, &lowered, &values, ctx)
     }
 
@@ -1330,8 +1602,8 @@ impl Environment {
         ctx: &EvalContext<'_>,
     ) -> Result<EvaluatedSequence, ValueError> {
         // Builtin and user calls both evaluate arguments eagerly left-to-right
-        // and propagate worksheet sentinels Error-before-Undefined.
-        self.eval_sequence(args, ctx)
+        // and propagate errors.
+        self.eval_elements(args, ctx)
     }
 
     #[inline(never)]
@@ -1342,6 +1614,7 @@ impl Environment {
         args: Vec<Value>,
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
+        self.check_stopped()?;
         check_call(function, call_name, args.len(), ctx.depth)?;
         let recursive = ctx
             .frame
@@ -1473,9 +1746,12 @@ impl Environment {
                     (Some(Operand::Real(a)), Operand::Real(b)) => {
                         real_binary_op(op, a, b).map(Operand::number)?
                     }
-                    (Some(prev), term) => {
-                        Operand::Owned(apply_binary_op(op, &prev.into_cow(), &term.into_cow())?)
-                    }
+                    (Some(prev), term) => Operand::Owned(apply_binary_op(
+                        op,
+                        &prev.into_cow(),
+                        &term.into_cow(),
+                        self.rules,
+                    )?),
                 });
                 Ok(None)
             };
@@ -1665,6 +1941,8 @@ impl Environment {
         vectorized_select(shape, condition, &then_value, &else_value)
     }
 
+    /// Calls a built-in function. A matrix of one column is a vector, and
+    /// functions of numbers work on every element of vectors.
     fn dispatch_builtin(
         &self,
         original: &str,
@@ -1672,19 +1950,62 @@ impl Environment {
         args: &[Value],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
+        let is_column = |value: &Value| matches!(value, Value::Matrix(matrix) if matrix.cols == 1);
+        let is_list = |value: &Value| matches!(value, Value::Vector(_)) || is_column(value);
+        let is_matrix = |value: &Value| matches!(value, Value::Matrix(matrix) if matrix.cols != 1);
+        if args.iter().any(is_list)
+            && !args.iter().any(is_matrix)
+            && crate::stdlib::maps_over_vectors(name, args)
+        {
+            return map_over_value_args(args, |items| {
+                self.dispatch_array_builtin(original, name, &items, ctx)
+            });
+        }
+        match self.dispatch_array_builtin(original, name, args, ctx) {
+            Err(mismatch @ ValueError::TypeMismatch { .. }) if args.iter().any(is_column) => {
+                let columns = crate::stdlib::columns_as_vectors(args);
+                match self.dispatch_array_builtin(original, name, &columns, ctx) {
+                    // It wants a matrix after all.
+                    Err(ValueError::TypeMismatch {
+                        found: ValueKind::Vector,
+                        ..
+                    }) => Err(mismatch),
+                    result => result,
+                }
+            }
+            result => result,
+        }
+    }
+
+    fn dispatch_array_builtin(
+        &self,
+        original: &str,
+        name: &str,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let exact = self.rules.exact_comparisons;
+        let first_character = if self.rules.strings_from_origin {
+            self.origin
+        } else {
+            0
+        };
         // Mathcad's uppercase truncation functions take a second argument with
         // units (`Floor(z, y) = y * floor(z / y)`), distinct from lowercase.
         match original {
-            "Floor" => return builtin_multiple_round("Floor", args, RoundMode::Floor),
-            "Ceil" => return builtin_multiple_round("Ceil", args, RoundMode::Ceil),
-            "Round" => return builtin_multiple_round("Round", args, RoundMode::Round),
-            "Trunc" => return builtin_multiple_round("Trunc", args, RoundMode::Trunc),
+            "Floor" => return builtin_multiple_round("Floor", args, RoundMode::Floor, exact),
+            "Ceil" => return builtin_multiple_round("Ceil", args, RoundMode::Ceil, exact),
+            "Round" => return builtin_multiple_round("Round", args, RoundMode::Round, exact),
+            "Rank" => {
+                return crate::stdlib::data_analysis::dispatch(original, name, args, self.origin)
+                    .unwrap_or_else(|| Err(ValueError::UnknownFunction(original.into())));
+            }
+            "Trunc" => return builtin_multiple_round("Trunc", args, RoundMode::Trunc, exact),
             _ => {}
         }
         match name {
-            "polyroots" | "polyroots_0" | "polyroots_1" | "polyroots_2" | "rkfixed" | "rkadapt"
-            | "adams" | "radau" | "stiffb" | "sbval" | "odesolve" | "__odesolve_interp" => {
-                self.eval_solver_builtin(name, args, ctx)
+            "polyroots" | "polyroots_0" | "polyroots_1" | "polyroots_2" => {
+                self.eval_polyroots_builtin(args)
             }
             "sin" => unary_number(name, args, Number::sin),
             "cos" => unary_number(name, args, Number::cos),
@@ -1700,6 +2021,7 @@ impl Environment {
             "atanh" => unary_number(name, args, Number::atanh),
             "exp" => unary_number(name, args, Number::exp),
             "ln" => unary_number(name, args, Number::ln),
+            "ln0" => unary_number(name, args, Number::ln_or_floor),
             "log" => builtin_log(args),
             "log10" => unary_number(name, args, Number::log10),
             "log2" => unary_number(name, args, Number::log2),
@@ -1712,10 +2034,10 @@ impl Environment {
             "arg" => builtin_arg(args),
             "polar" | "∠" | "op_polar" => builtin_polar(args),
             "to_unit" => builtin_to_unit(args),
-            "ceil" => builtin_round(name, args, RoundMode::Ceil),
-            "floor" => builtin_round(name, args, RoundMode::Floor),
+            "ceil" => builtin_round(name, args, RoundMode::Ceil, exact),
+            "floor" => builtin_round(name, args, RoundMode::Floor, exact),
             "round" => builtin_round_places(args),
-            "trunc" => builtin_round(name, args, RoundMode::Trunc),
+            "trunc" => builtin_round(name, args, RoundMode::Trunc, exact),
             "sign" => builtin_sign(name, args),
             "signum" => builtin_signum(args),
             "csgn" => builtin_csgn(args),
@@ -1742,7 +2064,9 @@ impl Environment {
                 builtin_transpose(args)
             }
             "det" | "determinant" | "op_det" => builtin_determinant(args),
-            "inverse" | "inv" | "matrix_inverse" | "op_inverse" | "m_inv" => builtin_inverse(args),
+            "inverse" | "inv" | "matrix_inverse" | "op_inverse" | "m_inv" => {
+                invert(one_arg("inverse", args)?, self.rules)
+            }
             "matrow" | "matrixrow" | "matrix_row" | "row_selector" | "row" | "op_matrow" => {
                 builtin_matrow(args, self.origin)
             }
@@ -1769,6 +2093,18 @@ impl Environment {
             "eigenvals" => builtin_eigenvals(args),
             "eigenvecs" => builtin_eigenvecs(args),
             "eigenvec" => builtin_eigenvec(args),
+            "genvals" => {
+                let (a, b) = crate::stdlib::util::two_args("genvals", args)?;
+                linalg::genvals(a, b)
+            }
+            "genvecs" if (2..=3).contains(&args.len()) => linalg::genvecs(args),
+            "genvecs" => Err(wrong_arity("genvecs", "2 or 3", args.len())),
+            "kronecker" => {
+                let (a, b) = crate::stdlib::util::two_args("kronecker", args)?;
+                linalg::kronecker(a, b)
+            }
+            "norm" => linalg::vector_norm(one_arg("norm", args)?),
+            "ε" => crate::stdlib::points::permutation_sign(args, self.origin),
             "sort" => builtin_sort(args),
             "csort" => builtin_csort(args, self.origin),
             "rsort" => builtin_rsort(args, self.origin),
@@ -1790,7 +2126,9 @@ impl Environment {
             "vector_product" | "vectorproduct" | "sigmaproduct" | "∏" | "op_sigmaproduct" => {
                 builtin_sigma_sum_product(name, args, true)
             }
-            "genfit" | "genfit2" | "linfit" => self.eval_callable_builtin(name, args, ctx),
+            "genfit" | "genfit2" | "linfit" | "leastsquaresfit" | "confidence" => {
+                self.eval_callable_builtin(name, args, ctx)
+            }
             "deriv" | "pderiv" | "derivative" => self.eval_deriv_builtin(name, args, ctx),
             "integral" | "integrate" => {
                 self.eval_integral_builtin(name, args, IntegralAlgorithm::Auto, ctx)
@@ -1801,7 +2139,11 @@ impl Environment {
             "limitright" => self.eval_limit_builtin(name, args, LimitDirection::Right, ctx),
             "gradient" | "grad" => self.eval_gradient_builtin(name, args, ctx),
             "readcsv" | "writecsv" | "readprn" | "writeprn" | "appendprn" | "readtext"
-            | "writetext" | "readexcel" | "writeexcel" | "read_image" | "readimage" => {
+            | "writetext" | "readexcel" | "writeexcel" | "read_image" | "readimage"
+            | "readfile" | "writefile" | "readbin" | "writebin" | "getwavinfo" | "readwav"
+            | "writewav" | "readbmp" | "writebmp" | "readrgb" | "writergb" | "read_red"
+            | "read_green" | "read_blue" | "read_hls" | "write_hls" | "read_hsv" | "write_hsv"
+            | "read_hls_sat" | "read_hsv_sat" | "read_hue" | "read_light" | "read_value" => {
                 self.eval_io_builtin(original, name, args)
             }
             "createmesh" | "create_mesh" | "createmesh3" | "mc_createmesh" => {
@@ -1810,8 +2152,16 @@ impl Environment {
             "createspace" | "create_space" | "createspace3" | "mc_createspace" => {
                 self.eval_create_space_builtin(args, ctx)
             }
-            _ => match crate::stdlib::dispatch(original, name, args, self.origin, self.rng_state())
-            {
+            _ if is_equation_builtin(name) => self.eval_equation_builtin(name, args, ctx),
+            _ => match self
+                .eval_experiment_builtin(original, name, args, ctx)
+                .or_else(|| {
+                    crate::stdlib::data_analysis::dispatch(original, name, args, self.origin)
+                })
+                .or_else(|| crate::stdlib::interpolation::dispatch(name, args, self.tol))
+                .or_else(|| {
+                    crate::stdlib::dispatch(original, name, args, first_character, self.rng_state())
+                }) {
                 Some(result) => result,
                 None => {
                     if let Some(kind) = constant_or_unit_kind(original) {
@@ -1827,6 +2177,42 @@ impl Environment {
         }
     }
 
+    /// Call a function that is the argument of another one.
+    fn call_argument(
+        &self,
+        function: &Value,
+        params: Vec<Value>,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        match function {
+            Value::Function(function) => {
+                self.call_function("function argument", function, params, ctx)
+            }
+            other => Err(ValueError::TypeMismatch {
+                expected: "a function",
+                found: other.kind(),
+            }),
+        }
+    }
+
+    /// Design of experiments and image processing. Some of their functions call
+    /// one of the worksheet.
+    #[inline(never)]
+    fn eval_experiment_builtin(
+        &self,
+        original: &str,
+        name: &str,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Option<Result<Value, ValueError>> {
+        let ctx = ctx.scalar();
+        let call = |function: &Value, params| self.call_argument(function, params, &ctx);
+        crate::stdlib::doe::dispatch(original, name, args, self.rng_state(), &call).or_else(|| {
+            let rng = self.rng_state();
+            crate::stdlib::image::dispatch(name, args, self.origin, rng, &call)
+        })
+    }
+
     #[inline(never)]
     fn eval_callable_builtin(
         &self,
@@ -1835,21 +2221,11 @@ impl Environment {
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
         let scalar_ctx = ctx.scalar();
-        let call = |function: &Value, params: Vec<Value>| -> Result<Value, ValueError> {
-            match function {
-                Value::Function(function) => {
-                    self.call_function("function argument", function, params, &scalar_ctx)
-                }
-                other => Err(ValueError::TypeMismatch {
-                    expected: "a function",
-                    found: other.kind(),
-                }),
-            }
-        };
+        let call = |function: &Value, params| self.call_argument(function, params, &scalar_ctx);
         match name {
             "genfit" | "genfit2" => crate::stdlib::fitting::genfit_builtin(args, &call),
             "linfit" => crate::stdlib::fitting::linfit_builtin(args, &call),
-            _ => Err(ValueError::UnknownFunction(name.to_string())),
+            _ => crate::stdlib::least_squares::dispatch_callable(name, args, &call),
         }
     }
 
@@ -1975,24 +2351,30 @@ impl Environment {
                 Ok(args[1].clone())
             }
             "readexcel" => {
-                if args.is_empty() || args.len() > 2 {
-                    return Err(wrong_arity(original, "1 or 2", args.len()));
+                if args.is_empty() || args.len() > 4 {
+                    return Err(wrong_arity(original, "1 to 4", args.len()));
                 }
                 let path = io_string_arg(original, &args[0])?;
                 let selection = match args.get(1) {
                     Some(value) => io_string_arg(original, value)?.to_string(),
-                    None => {
-                        let sheets =
-                            mathcrab_io::list_excel_sheets(policy, path).map_err(io_error)?;
-                        sheets.into_iter().next().ok_or_else(|| {
-                            ValueError::InvalidArgument(format!(
-                                "{original}: workbook contains no worksheets"
-                            ))
-                        })?
-                    }
+                    None => "[1]".to_string(),
                 };
-                let matrix = mathcrab_io::read_excel(policy, path, &selection).map_err(io_error)?;
-                io_matrix_to_value(&matrix)
+                let mut matrix =
+                    mathcrab_io::read_excel(policy, path, &selection).map_err(io_error)?;
+                match args.get(3).map(|rows| io_string_arg(original, rows)) {
+                    None => {}
+                    Some(rows) => match rows?.to_ascii_lowercase().as_str() {
+                        "read" => {}
+                        "skip" => matrix = without_blank_rows(&matrix, false).map_err(io_error)?,
+                        "stop" => matrix = without_blank_rows(&matrix, true).map_err(io_error)?,
+                        _ => {
+                            return Err(ValueError::InvalidArgument(format!(
+                                "{original}: blank rows must be \"skip\", \"read\" or \"stop\""
+                            )));
+                        }
+                    },
+                }
+                io_matrix_filled(&matrix, args.get(2).unwrap_or(&Value::Undefined))
             }
             "writeexcel" => {
                 if args.len() < 2 || args.len() > 3 {
@@ -2008,16 +2390,8 @@ impl Environment {
                 mathcrab_io::write_excel(policy, path, &sheets).map_err(io_error)?;
                 Ok(args[1].clone())
             }
-            "read_image" | "readimage" => {
-                if args.len() != 1 {
-                    return Err(wrong_arity(original, "1", args.len()));
-                }
-                let path = io_string_arg(original, &args[0])?;
-                let image = mathcrab_io::read_image(policy, path).map_err(io_error)?;
-                let matrix = image.to_matrix().map_err(io_error)?;
-                io_matrix_to_value(&matrix)
-            }
-            _ => Err(ValueError::UnknownFunction(original.to_string())),
+            _ => crate::files::dispatch(policy, name, &crate::stdlib::columns_as_vectors(args))
+                .unwrap_or_else(|| Err(ValueError::UnknownFunction(original.to_string()))),
         }
     }
 
@@ -2622,23 +2996,6 @@ impl Environment {
     }
 
     #[inline(never)]
-    fn eval_solver_builtin(
-        &self,
-        name: &str,
-        args: &[Value],
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
-        match name {
-            "polyroots" | "polyroots_0" | "polyroots_1" | "polyroots_2" => {
-                self.eval_polyroots_builtin(args)
-            }
-            "rkfixed" | "rkadapt" | "adams" | "radau" | "stiffb" | "sbval" | "odesolve"
-            | "__odesolve_interp" => self.eval_ode_builtin(name, args, ctx),
-            _ => unreachable!("eval_solver_builtin called for non-solver builtin"),
-        }
-    }
-
-    #[inline(never)]
     fn eval_polyroots_builtin(&self, args: &[Value]) -> Result<Value, ValueError> {
         if args.len() != 1 {
             return Err(wrong_arity("polyroots", "1", args.len()));
@@ -2780,166 +3137,6 @@ impl Environment {
             return Ok(sentinel);
         }
         solvers::root_unbracketed(&guess, evaluate, self.tol)
-    }
-
-    #[inline(never)]
-    fn eval_ode_builtin(
-        &self,
-        name: &str,
-        args: &[Value],
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
-        if name == "__odesolve_interp" {
-            if args.len() != 2 {
-                return Err(wrong_arity(name, "2", args.len()));
-            }
-            if let Some(sentinel) = sentinel_many(args.iter()) {
-                return Ok(sentinel);
-            }
-            return solvers::interpolate_solution(&args[0], &args[1]);
-        }
-        if let Some(sentinel) = sentinel_many(args.iter()) {
-            return Ok(sentinel);
-        }
-        let scalar_ctx = ctx.scalar();
-        match name {
-            "rkfixed" => {
-                if args.len() != 5 {
-                    return Err(wrong_arity("rkfixed", "5", args.len()));
-                }
-                let n = parse_positive_count(&args[3], "rkfixed")?;
-                let function = require_function_arg(&args[4], "rkfixed")?;
-                solvers::rkfixed_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "rkfixed", &function),
-                )
-            }
-            "rkadapt" => {
-                let (n, function, tol) = parse_ode_5_or_6_args("rkadapt", args, self.tol, 3)?;
-                solvers::rkadapt_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "rkadapt", &function),
-                    tol,
-                )
-            }
-            "adams" => {
-                let (n, function, _tol) = parse_ode_5_or_6_args("adams", args, self.tol, 3)?;
-                solvers::adams_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "adams", &function),
-                )
-            }
-            "radau" => {
-                let (n, function, tol) = parse_ode_5_or_6_args("radau", args, self.tol, 3)?;
-                solvers::radau_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "radau", &function),
-                    tol,
-                )
-            }
-            "stiffb" => {
-                let (n, function, jacobian, tol) = if args.len() == 5 {
-                    let n = parse_positive_count(&args[3], "stiffb")?;
-                    let function = require_function_arg(&args[4], "stiffb")?;
-                    (n, function, None, self.tol)
-                } else if args.len() == 6 {
-                    let n = parse_positive_count(&args[3], "stiffb")?;
-                    let function = require_function_arg(&args[4], "stiffb")?;
-                    let jacobian = require_function_arg(&args[5], "stiffb")?;
-                    (n, function, Some(jacobian), self.tol)
-                } else {
-                    return Err(wrong_arity("stiffb", "5 or 6", args.len()));
-                };
-                if let Some(jacobian) = jacobian {
-                    solvers::stiffb_value(
-                        &args[0],
-                        &args[1],
-                        &args[2],
-                        n,
-                        |x, y| self.call_ode_function("stiffb", &function, x, y, &scalar_ctx),
-                        |x, y| self.call_ode_function("stiffb", &jacobian, x, y, &scalar_ctx),
-                        tol,
-                    )
-                } else {
-                    solvers::radau_with(
-                        &args[0],
-                        &args[1],
-                        &args[2],
-                        n,
-                        UserDerivative::new(self, &scalar_ctx, "stiffb", &function),
-                        tol,
-                    )
-                }
-            }
-            "sbval" => {
-                if args.len() != 6 {
-                    return Err(wrong_arity("sbval", "6", args.len()));
-                }
-                let derivative = require_function_arg(&args[3], "sbval")?;
-                let load = require_function_arg(&args[4], "sbval")?;
-                let score = require_function_arg(&args[5], "sbval")?;
-                solvers::sbval_value(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    |x, y| self.call_ode_function("sbval", &derivative, x, y, &scalar_ctx),
-                    |x, values| self.call_ode_function("sbval", &load, x, values, &scalar_ctx),
-                    |x, y| self.call_ode_function("sbval", &score, x, y, &scalar_ctx),
-                    self.tol,
-                )
-            }
-            "odesolve" => {
-                let (n, function, method) = match args.len() {
-                    4 => (
-                        100usize,
-                        require_function_arg(&args[3], "odesolve")?,
-                        solvers::OdeMethod::Radau,
-                    ),
-                    5 => (
-                        parse_positive_count(&args[3], "odesolve")?,
-                        require_function_arg(&args[4], "odesolve")?,
-                        solvers::OdeMethod::Radau,
-                    ),
-                    6 => {
-                        let n = parse_positive_count(&args[3], "odesolve")?;
-                        let function = require_function_arg(&args[4], "odesolve")?;
-                        let method_name = match &args[5] {
-                            Value::String(text) => text.as_str(),
-                            other => {
-                                return Err(ValueError::TypeMismatch {
-                                    expected: "a method name string",
-                                    found: other.kind(),
-                                });
-                            }
-                        };
-                        (n, function, parse_ode_method(method_name)?)
-                    }
-                    _ => return Err(wrong_arity("odesolve", "4, 5 or 6", args.len())),
-                };
-                solvers::odesolve_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "odesolve", &function),
-                    method,
-                    self.tol,
-                )
-            }
-            _ => Err(ValueError::UnknownFunction(name.to_string())),
-        }
     }
 
     #[inline(never)]
@@ -3203,80 +3400,6 @@ impl Environment {
             Value::Vector(zs),
         ]))
     }
-
-    #[inline(never)]
-    fn call_ode_function(
-        &self,
-        name: &str,
-        function: &Arc<FunctionValue>,
-        x: Value,
-        ys: &[Value],
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
-        let y_value = if ys.len() == 1 {
-            ys[0].clone()
-        } else {
-            Value::vector(ys.to_vec())?
-        };
-        self.call_function(name, function, vec![x, y_value], ctx)
-    }
-}
-
-fn parse_positive_count(value: &Value, name: &str) -> Result<usize, ValueError> {
-    let raw = integer_bound(value, "number of steps")?;
-    if raw <= 0 {
-        return Err(ValueError::InvalidArgument(format!(
-            "{name} expects a positive integer number of steps"
-        )));
-    }
-    usize::try_from(raw)
-        .map_err(|_| ValueError::InvalidArgument(format!("{name} step count is too large")))
-}
-
-fn parse_optional_tolerance(value: &Value) -> Result<f64, ValueError> {
-    tol_from_value(value)
-}
-
-fn parse_ode_method(name: &str) -> Result<solvers::OdeMethod, ValueError> {
-    match name.to_ascii_lowercase().as_str() {
-        "fixed" | "rkfixed" | "rk4" => Ok(solvers::OdeMethod::RkFixed),
-        "adaptive" | "rkadapt" | "dormand-prince" => Ok(solvers::OdeMethod::RkAdapt),
-        "adams" | "adams-bashforth-moulton" => Ok(solvers::OdeMethod::Adams),
-        "radau" | "radau5" | "stiff" | "bdf" => Ok(solvers::OdeMethod::Radau),
-        "stiffb" => Ok(solvers::OdeMethod::Stiffb),
-        "auto" | "adams/bdf (auto)" => Ok(solvers::OdeMethod::Radau),
-        other => Err(ValueError::InvalidArgument(format!(
-            "unknown ODE method: {other}"
-        ))),
-    }
-}
-
-fn parse_ode_5_or_6_args(
-    name: &str,
-    args: &[Value],
-    default_tol: f64,
-    n_index: usize,
-) -> Result<(usize, Arc<FunctionValue>, f64), ValueError> {
-    match args.len() {
-        5 => {
-            let n = parse_positive_count(&args[n_index], name)?;
-            let function = require_function_arg(&args[n_index + 1], name)?;
-            Ok((n, function, default_tol))
-        }
-        6 => {
-            let n = parse_positive_count(&args[n_index], name)?;
-            if matches!(args[n_index + 1], Value::Function(_)) {
-                let function = require_function_arg(&args[n_index + 1], name)?;
-                let tol = parse_optional_tolerance(&args[n_index + 2])?;
-                Ok((n, function, tol))
-            } else {
-                let tol = parse_optional_tolerance(&args[n_index + 1])?;
-                let function = require_function_arg(&args[n_index + 2], name)?;
-                Ok((n, function, tol))
-            }
-        }
-        _ => Err(wrong_arity(name, "5 or 6", args.len())),
-    }
 }
 
 fn require_function_arg(value: &Value, _name: &str) -> Result<Arc<FunctionValue>, ValueError> {
@@ -3459,7 +3582,26 @@ fn consume_program_budget(ctx: &EvalContext<'_>) -> ProgramResult<()> {
 fn is_fatal_program_error(error: &ValueError) -> bool {
     matches!(
         error,
-        ValueError::ProgramStepLimitExceeded { .. } | ValueError::RecursionLimitExceeded { .. }
+        ValueError::ProgramStepLimitExceeded { .. }
+            | ValueError::RecursionLimitExceeded { .. }
+            | ValueError::Stopped
+    )
+}
+
+/// Functions that need an expression with an unknown variable.
+fn is_symbolic_only(name: &str) -> bool {
+    matches!(
+        name,
+        "discontPoints"
+            | "getVariables"
+            | "globalExtrema"
+            | "globalMaxima"
+            | "globalMinima"
+            | "hasVariables"
+            | "isContinuous"
+            | "localExtrema"
+            | "localMaxima"
+            | "localMinima"
     )
 }
 
@@ -3484,16 +3626,19 @@ fn real_binary_op(op: BinOp, a: f64, b: f64) -> Result<Number, ValueError> {
 }
 
 #[inline(never)]
-fn apply_binary_op(op: BinOp, left: &Value, right: &Value) -> Result<Value, ValueError> {
+fn apply_binary_op(
+    op: BinOp,
+    left: &Value,
+    right: &Value,
+    rules: CalculationRules,
+) -> Result<Value, ValueError> {
     match op {
         BinOp::Add => left.checked_add(right),
         BinOp::Sub => left.checked_sub(right),
         BinOp::Mul => left.checked_mul(right),
-        BinOp::Div => left.checked_div(right),
+        BinOp::Div => divide(left, right, rules),
         BinOp::Pow => match (left, right) {
-            (Value::Matrix(_), Value::Number(Number::Real(x))) if *x == -1.0 => {
-                left.checked_inverse()
-            }
+            (Value::Matrix(_), Value::Number(Number::Real(x))) if *x == -1.0 => invert(left, rules),
             _ => left.checked_pow(right),
         },
     }
@@ -3552,6 +3697,13 @@ fn broadcast_value_shape(lhs: &Value, rhs: &Value) -> Result<Option<ValueArraySh
         (None, None) => Ok(None),
         (Some(shape), None) | (None, Some(shape)) => Ok(Some(shape)),
         (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        // A matrix of one column is a vector as well.
+        (Some(column @ ValueArrayShape::Vector(a)), Some(ValueArrayShape::Matrix(b, 1)))
+        | (Some(ValueArrayShape::Matrix(b, 1)), Some(column @ ValueArrayShape::Vector(a)))
+            if a == b =>
+        {
+            Ok(Some(column))
+        }
         (Some(_), Some(_)) => Err(ValueError::InvalidArgument(
             "vectorized arguments must have conforming shapes".into(),
         )),
@@ -3581,12 +3733,45 @@ fn vectorized_binary_values(
     build_array(shape, data)
 }
 
-fn vectorized_binary(op: BinOp, lhs: &Value, rhs: &Value) -> Result<Value, ValueError> {
+/// Quotient of two values, where `0/0` may count as `0`.
+fn divide(left: &Value, right: &Value, rules: CalculationRules) -> Result<Value, ValueError> {
+    let is_zero = |value: &Value| match value {
+        Value::Number(number) => number.is_zero(),
+        Value::Quantity(quantity) => quantity.value.is_zero(),
+        _ => false,
+    };
+    if rules.zero_over_zero_is_zero && is_zero(left) && is_zero(right) {
+        // Dividing by one of the same unit gives the zero its unit.
+        let one = match right {
+            Value::Quantity(quantity) => {
+                Value::quantity(Number::Real(1.0), quantity.dim, quantity.display.clone())?
+            }
+            _ => Value::Number(Number::Real(1.0)),
+        };
+        return left.checked_div(&one);
+    }
+    left.checked_div(right)
+}
+
+fn invert(matrix: &Value, rules: CalculationRules) -> Result<Value, ValueError> {
+    if rules.strict_singularity {
+        matrix.checked_strict_inverse()
+    } else {
+        matrix.checked_inverse()
+    }
+}
+
+fn vectorized_binary(
+    op: BinOp,
+    lhs: &Value,
+    rhs: &Value,
+    rules: CalculationRules,
+) -> Result<Value, ValueError> {
     vectorized_binary_values(lhs, rhs, |a, b| match op {
         BinOp::Add => a.checked_add(b),
         BinOp::Sub => a.checked_sub(b),
         BinOp::Mul => a.checked_mul(b),
-        BinOp::Div => a.checked_div(b),
+        BinOp::Div => divide(a, b, rules),
         BinOp::Pow => a.checked_pow(b),
     })
 }
@@ -3857,11 +4042,6 @@ fn builtin_determinant(args: &[Value]) -> Result<Value, ValueError> {
     linalg::determinant(value)
 }
 
-fn builtin_inverse(args: &[Value]) -> Result<Value, ValueError> {
-    let value = one_arg("inverse", args)?;
-    linalg::inverse(value)
-}
-
 fn row_col_selector(args: &[Value], origin: i64, row: bool) -> Result<Value, ValueError> {
     let name = if row { "matrow" } else { "matcol" };
     if args.len() != 2 {
@@ -4114,7 +4294,10 @@ fn builtin_sigma_sum_product(
     match value {
         Value::Vector(items) => {
             for item in items {
-                if !matches!(item, Value::Number(_) | Value::Quantity(_)) {
+                if !matches!(
+                    item,
+                    Value::Number(_) | Value::Quantity(_) | Value::Undefined
+                ) {
                     return Err(ValueError::TypeMismatch {
                         expected: "a number or quantity",
                         found: item.kind(),
@@ -4127,7 +4310,10 @@ fn builtin_sigma_sum_product(
         Value::Matrix(matrix) => {
             validate_matrix(matrix)?;
             for item in &matrix.data {
-                if !matches!(item, Value::Number(_) | Value::Quantity(_)) {
+                if !matches!(
+                    item,
+                    Value::Number(_) | Value::Quantity(_) | Value::Undefined
+                ) {
                     return Err(ValueError::TypeMismatch {
                         expected: "a number or quantity",
                         found: item.kind(),
@@ -4287,18 +4473,73 @@ fn captured_value<'v>(captured: &'v HashMap<String, Value>, name: &str) -> Optio
     }
     captured
         .iter()
-        .find_map(|(key, value)| same_name(key, name).then_some(value))
+        .find_map(|(key, value)| same_text(key, name).then_some(value))
 }
 
 /// Identifier equality tuned for short names, which a byte loop settles
 /// faster than a library comparison call.
 #[inline]
-fn same_name(a: &str, b: &str) -> bool {
+fn same_text(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| x == y)
+}
+
+/// Whether a name used in an expression refers to the local name `binder`.
+#[inline]
+fn same_name(binder: &str, used: &str) -> bool {
+    same_text(binder, used)
+        || binder.len().abs_diff(used.len()) == label::MARK_LEN && binds_labelled(binder, used)
+}
+
+/// Label of a definition that was written without one.
+fn default_label(value: &Value) -> NameLabel {
+    match value {
+        Value::Function(_) => NameLabel::Function,
+        _ => NameLabel::Variable,
+    }
+}
+
+/// Name of the builtin function a called name without a definition refers to.
+fn builtin_name(name: &str) -> Result<&str, ValueError> {
+    match NameLabel::split(name) {
+        (base, None | Some(NameLabel::Function | NameLabel::Keyword)) => Ok(base),
+        (base, Some(_)) => Err(ValueError::UndefinedVariable(base.to_string())),
+    }
+}
+
+/// Whether a builtin, given by its lowercase name, works with a missing value
+/// (`NaN`) as an argument. All others then have a missing result.
+pub(crate) fn accepts_missing_values(name: &str) -> bool {
+    matches!(
+        name,
+        "isnan"
+            | "isscalar"
+            | "isarray"
+            | "isstring"
+            | "isrange"
+            | "isfunction"
+            | "augment"
+            | "stack"
+            | "quickscreen"
+            | "effects"
+            | "anova"
+            | "polyfit"
+            | "polyfitc"
+            | "polyfitstat"
+            | "multidfit"
+            | "montecarlo"
+            | "boxplot"
+            | "boxplotgraph"
+            | "doelabel"
+            | "readfile"
+            | "readexcel"
+    )
 }
 
 /// Lowercase spelling used for builtin dispatch.
 fn lowercase_name(name: &str) -> Cow<'_, str> {
+    if name.ends_with("_sc") {
+        return Cow::Owned(crate::stdlib::scaled_name(name).to_ascii_lowercase());
+    }
     if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
         Cow::Owned(name.to_ascii_lowercase())
     } else {
@@ -4359,13 +4600,48 @@ fn integer_bound(value: &Value, label: &str) -> Result<i64, ValueError> {
     Ok(raw as i64)
 }
 
+/// Value of a unit or constant whose label says which of them it is.
+fn lookup_labelled_builtin(base: &str, label: NameLabel) -> Result<Value, ValueError> {
+    match label {
+        NameLabel::Constant => lookup_constant_or_unit(base),
+        NameLabel::Unit => match lookup_unit(base) {
+            Some(value) => value,
+            None => Err(ValueError::UndefinedVariable(base.to_string())),
+        },
+        _ => Err(ValueError::UndefinedVariable(base.to_string())),
+    }
+}
+
+/// A built-in function to be the argument of another one or an element of an
+/// array. It takes the arguments that can't be left out.
+#[inline(never)]
+fn builtin_as_value(name: &str) -> Value {
+    let count = function_doc(name).map_or(1, |doc| doc.required_arguments().max(1));
+    let params: Vec<String> = (1..=count).map(|place| format!("x{place}")).collect();
+    let body = Expr::Call {
+        name: name.to_owned(),
+        args: params.iter().cloned().map(Expr::Ident).collect(),
+    };
+    // A name would make the call in the body one of this function itself.
+    Value::Function(Arc::new(FunctionValue::new(
+        None,
+        params,
+        Arc::new(body),
+        Arc::default(),
+    )))
+}
+
 fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
+    if let (base, Some(label)) = NameLabel::split(name) {
+        return lookup_labelled_builtin(base, label);
+    }
     match name {
         "pi" | "π" => return Number::real(PI).map(Value::Number),
         "e" => return Number::real(E).map(Value::Number),
         "γ" => return Number::real(std::f64::consts::EULER_GAMMA).map(Value::Number),
         "Catalan" => return Number::real(0.915_965_594_177_219).map(Value::Number),
         "∞" | "infinity" => return Number::real(INFINITE_BOUND_THRESHOLD).map(Value::Number),
+        "NaN" | "undefined" => return Ok(Value::Undefined),
         "i" | "j" => return Number::complex(0.0, 1.0).map(Value::Number),
         "ℤ" => return Ok(Value::String("the integers".into())),
         "ℝ" => return Ok(Value::String("the real numbers".into())),
@@ -4373,23 +4649,25 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
         "ℂ" => return Ok(Value::String("the complex numbers".into())),
         _ => {}
     }
-    if let Some((scale, dim)) = lookup_unit_scale(name) {
-        if scale.is_affine() {
-            return Err(ValueError::InvalidArgument(
-                "affine unit requires a temperature value".into(),
-            ));
-        }
-        let factor = scale.scale_factor();
-        if dim.is_dimensionless() {
-            return Number::real(factor).map(Value::Number);
-        }
-        return Ok(Value::linear_quantity(
-            Number::real(factor)?,
-            dim,
-            Some(name.to_string()),
-        ));
+    lookup_unit(name).unwrap_or_else(|| Err(ValueError::UndefinedVariable(name.to_string())))
+}
+
+/// Value of a unit symbol, or `None` when there is no such unit.
+fn lookup_unit(name: &str) -> Option<Result<Value, ValueError>> {
+    let (scale, dim) = lookup_unit_scale(name)?;
+    if scale.is_affine() {
+        return Some(Err(ValueError::InvalidArgument(
+            "affine unit requires a temperature value".into(),
+        )));
     }
-    Err(ValueError::UndefinedVariable(name.to_string()))
+    let factor = Number::real(scale.scale_factor());
+    Some(factor.map(|factor| {
+        if dim.is_dimensionless() {
+            Value::Number(factor)
+        } else {
+            Value::linear_quantity(factor, dim, Some(name.to_string()))
+        }
+    }))
 }
 
 fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {
@@ -4397,6 +4675,7 @@ fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {
         "pi" | "π" | "e" | "γ" | "Catalan" | "∞" | "infinity" | "i" | "j" => {
             Some(ValueKind::Number)
         }
+        "NaN" | "undefined" => Some(ValueKind::Undefined),
         "ℤ" | "ℝ" | "ℚ" | "ℂ" => Some(ValueKind::String),
         _ => lookup_unit_scale(name).map(|(_, dim)| {
             if dim.is_dimensionless() {
@@ -4887,7 +5166,14 @@ fn builtin_to_unit(args: &[Value]) -> Result<Value, ValueError> {
     }
 }
 
-fn apply_round_mode(number: Number, mode: RoundMode) -> Result<Number, ValueError> {
+fn apply_round_mode(number: Number, mode: RoundMode, exact: bool) -> Result<Number, ValueError> {
+    let checked_round = |x, mode| {
+        if exact {
+            checked_round(x, mode)
+        } else {
+            nearly_round(x, mode)
+        }
+    };
     match number {
         Number::Real(x) => Number::real(checked_round(x, mode)?),
         Number::Complex(c) => {
@@ -4898,10 +5184,15 @@ fn apply_round_mode(number: Number, mode: RoundMode) -> Result<Number, ValueErro
     }
 }
 
-fn builtin_round(name: &str, args: &[Value], mode: RoundMode) -> Result<Value, ValueError> {
+fn builtin_round(
+    name: &str,
+    args: &[Value],
+    mode: RoundMode,
+    exact: bool,
+) -> Result<Value, ValueError> {
     let value = one_arg(name, args)?;
     let number = require_dimensionless_number(value)?;
-    apply_round_mode(number, mode).map(Value::Number)
+    apply_round_mode(number, mode, exact).map(Value::Number)
 }
 
 fn round_places_component(x: f64, places: i32) -> Result<f64, ValueError> {
@@ -5009,6 +5300,7 @@ fn builtin_multiple_round(
     name: &str,
     args: &[Value],
     mode: RoundMode,
+    exact: bool,
 ) -> Result<Value, ValueError> {
     if args.len() != 2 {
         return Err(wrong_arity(name, "2", args.len()));
@@ -5018,9 +5310,9 @@ fn builtin_multiple_round(
     let multiple = round_multiple_magnitude(&args[1])?;
     let quotient = args[0].checked_div(&multiple)?;
     let rounded = match quotient {
-        Value::Number(number) => Value::Number(apply_round_mode(number, mode)?),
+        Value::Number(number) => Value::Number(apply_round_mode(number, mode, exact)?),
         Value::Quantity(q) => {
-            let rounded = apply_round_mode(q.value, mode)?;
+            let rounded = apply_round_mode(q.value, mode, exact)?;
             Value::quantity(rounded, q.dim, q.display)?
         }
         other => {
@@ -5507,7 +5799,7 @@ fn assignment_offset(
 /// Assign one element of an existing array, growing it with zeros on demand.
 ///
 /// `scalar_elements` states that every current element is a valid scalar and is
-/// set once that has been established. Nothing is modified on error.
+/// updated for the new element. Nothing is modified on error.
 fn assign_indexed_value(
     target: &mut Value,
     scalar_elements: &mut bool,
@@ -5529,8 +5821,7 @@ fn assign_indexed_value(
             if items.len().max(required) > MAX_MATRIX_LEN {
                 return Err(array_limit_error());
             }
-            check_scalar_elements(items, offset, &value, *scalar_elements, "vector")?;
-            *scalar_elements = true;
+            *scalar_elements = check_elements(items, offset, &value, *scalar_elements, "vector")?;
             if required > items.len() {
                 let fill = zero_fill_for(items.first(), &value);
                 items.resize(required, fill);
@@ -5539,15 +5830,22 @@ fn assign_indexed_value(
             Ok(())
         }
         Value::Matrix(matrix) => {
-            if indices.len() != 2 {
-                return Err(ValueError::InvalidArgument(format!(
-                    "matrix indexing expects 2 indices, got {}",
-                    indices.len()
-                )));
-            }
+            let (raw_row, raw_col) = match indices {
+                [row, col] => (
+                    assignment_index(row, "row")?,
+                    assignment_index(col, "column")?,
+                ),
+                // A matrix of one column or row is a vector as well.
+                [index] if matrix.cols == 1 => (assignment_index(index, "index")?, origin),
+                [index] if matrix.rows == 1 => (origin, assignment_index(index, "index")?),
+                _ => {
+                    return Err(ValueError::InvalidArgument(format!(
+                        "matrix indexing expects 2 indices, got {}",
+                        indices.len()
+                    )));
+                }
+            };
             validate_matrix(matrix)?;
-            let raw_row = assignment_index(&indices[0], "row")?;
-            let raw_col = assignment_index(&indices[1], "column")?;
             let row = assignment_offset(raw_row, origin, "row", matrix.rows)?;
             let col = assignment_offset(raw_col, origin, "column", matrix.cols)?;
             let required_rows = row.checked_add(1).ok_or_else(array_limit_error)?;
@@ -5563,8 +5861,8 @@ fn assign_indexed_value(
             } else {
                 usize::MAX
             };
-            check_scalar_elements(&matrix.data, replaced, &value, *scalar_elements, "matrix")?;
-            *scalar_elements = true;
+            *scalar_elements =
+                check_elements(&matrix.data, replaced, &value, *scalar_elements, "matrix")?;
             if total != matrix.data.len() {
                 let fill = zero_fill_for(matrix.data.first(), &value);
                 let mut data = Vec::with_capacity(total);
@@ -5586,26 +5884,30 @@ fn assign_indexed_value(
     }
 }
 
-/// Arrays hold scalars only: check the assigned element and, unless already
-/// known, every element that is not being replaced.
-fn check_scalar_elements(
+/// Check the assigned element and, unless all are known to be scalars, every
+/// element that is not being replaced. Returns whether all are scalars.
+fn check_elements(
     items: &[Value],
     replaced: usize,
     value: &Value,
-    known: bool,
+    scalars: bool,
     kind: &str,
-) -> Result<(), ValueError> {
-    let valid = is_scalar_element(value)
-        && (known
+) -> Result<bool, ValueError> {
+    let others_are = |is_valid: fn(&Value) -> bool| {
+        scalars
             || items
                 .iter()
                 .enumerate()
-                .all(|(index, item)| index == replaced || is_scalar_element(item)));
-    if valid {
-        return Ok(());
+                .all(|(index, item)| index == replaced || is_valid(item))
+    };
+    if is_scalar_element(value) && others_are(is_scalar_element) {
+        return Ok(true);
+    }
+    if is_array_element(value) && others_are(is_array_element) {
+        return Ok(false);
     }
     Err(ValueError::InvalidArgument(format!(
-        "{kind} elements must be numbers, quantities, booleans or strings"
+        "{kind} elements must be numbers, quantities, booleans, strings or arrays"
     )))
 }
 
@@ -5826,7 +6128,10 @@ fn builtin_sum_product(name: &str, args: &[Value], product: bool) -> Result<Valu
     match value {
         Value::Vector(items) => {
             for item in items {
-                if !matches!(item, Value::Number(_) | Value::Quantity(_)) {
+                if !matches!(
+                    item,
+                    Value::Number(_) | Value::Quantity(_) | Value::Undefined
+                ) {
                     return Err(ValueError::TypeMismatch {
                         expected: "a number or quantity",
                         found: item.kind(),
@@ -5948,7 +6253,7 @@ fn value_to_io_cell(value: &Value, name: &str) -> Result<IoCellValue, ValueError
     }
 }
 
-fn value_to_io_matrix(value: &Value, name: &str) -> Result<IoMatrix, ValueError> {
+pub(crate) fn value_to_io_matrix(value: &Value, name: &str) -> Result<IoMatrix, ValueError> {
     let rows: Vec<Vec<IoCellValue>> = match value {
         Value::Matrix(matrix) => {
             if matrix.rows == 0 || matrix.cols == 0 {
@@ -5982,7 +6287,34 @@ fn value_to_io_matrix(value: &Value, name: &str) -> Result<IoMatrix, ValueError>
         .map_err(|error| ValueError::InvalidArgument(format!("{name} failed: {error}")))
 }
 
-fn io_matrix_to_value(matrix: &IoMatrix) -> Result<Value, ValueError> {
+pub(crate) fn io_matrix_to_value(matrix: &IoMatrix) -> Result<Value, ValueError> {
+    io_matrix_filled(matrix, &Value::Number(Number::Real(0.0)))
+}
+
+/// The rows with something in them: all, or only those before the first blank
+/// one.
+fn without_blank_rows(matrix: &IoMatrix, stop: bool) -> Result<IoMatrix, mathcrab_io::IoError> {
+    let blank = |row: &usize| {
+        (0..matrix.cols()).all(|col| matrix.get(*row, col).is_none_or(IoCellValue::is_empty))
+    };
+    let rows: Vec<usize> = if stop {
+        (0..matrix.rows()).take_while(|row| !blank(row)).collect()
+    } else {
+        (0..matrix.rows()).filter(|row| !blank(row)).collect()
+    };
+    let mut kept = IoMatrix::new(rows.len(), matrix.cols())?;
+    for (to, from) in rows.into_iter().enumerate() {
+        for col in 0..matrix.cols() {
+            if let Some(cell) = matrix.get(from, col) {
+                kept.set(to, col, cell.clone())?;
+            }
+        }
+    }
+    Ok(kept)
+}
+
+/// The cells as a value, with `empty` in place of empty ones.
+fn io_matrix_filled(matrix: &IoMatrix, empty: &Value) -> Result<Value, ValueError> {
     if matrix.rows() == 0 || matrix.cols() == 0 {
         return Value::vector(Vec::new());
     }
@@ -5990,7 +6322,7 @@ fn io_matrix_to_value(matrix: &IoMatrix) -> Result<Value, ValueError> {
     for row in 0..matrix.rows() {
         for col in 0..matrix.cols() {
             let cell = match matrix.get(row, col) {
-                Some(IoCellValue::Empty) | None => Value::Number(Number::Real(0.0)),
+                Some(IoCellValue::Empty) | None => empty.clone(),
                 Some(IoCellValue::Number(x)) => Number::real(*x).map(Value::Number)?,
                 Some(IoCellValue::Text(text)) => Value::String(text.clone()),
                 Some(IoCellValue::Bool(flag)) => Value::Bool(*flag),
@@ -6231,7 +6563,7 @@ mod tests {
         // Small grayscale BMP reads as a 0..=255 matrix via READ_IMAGE.
         let image_policy = IoPolicy::new(&dir);
         let gray = mathcrab_io::GrayImage::new(2, 2, vec![10, 20, 30, 40]).unwrap();
-        mathcrab_io::write_bmp(&image_policy, "dot.bmp", &gray).unwrap();
+        mathcrab_io::write_gray(&image_policy, "dot.bmp", &gray).unwrap();
         let read_image = Expr::Call {
             name: "READ_IMAGE".into(),
             args: vec![Expr::String("dot.bmp".into())],

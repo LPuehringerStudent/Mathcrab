@@ -17,7 +17,8 @@ use std::collections::BTreeMap;
 use mathcrab_core::Statement;
 use mathcrab_document::{
     InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, NamedTextStyle, Paragraph,
-    ParagraphStyle, RichTextDocument, TextAlignment, TextRun, TextRunStyle, TextScript,
+    ParagraphStyle, RichTextDocument, TextAlignment, TextDefaults, TextRun, TextRunStyle,
+    TextScript, TextStyle, TextStyles,
 };
 use mathcrab_render::{LayoutBox, LayoutStyle, layout_statement};
 
@@ -82,48 +83,6 @@ const SUPPORTED_HYPERLINK_SCHEMES: &[&str] = &[
     "tel", "telnet", "tftp", "urn",
 ];
 
-/// Named style character preset (font size and bold weight).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NamedStylePreset {
-    /// Base font size in points.
-    pub font_size: f32,
-    /// Bold weight toggle.
-    pub bold: bool,
-    /// Paragraph alignment associated with the preset.
-    pub alignment: TextAlignment,
-}
-
-/// Resolve the default character/paragraph preset for a Mathcad named style.
-pub fn named_style_preset(style: NamedTextStyle) -> NamedStylePreset {
-    match style {
-        NamedTextStyle::Normal => NamedStylePreset {
-            font_size: DEFAULT_RICH_TEXT_FONT_SIZE,
-            bold: false,
-            alignment: TextAlignment::Left,
-        },
-        NamedTextStyle::Title => NamedStylePreset {
-            font_size: 26.0,
-            bold: true,
-            alignment: TextAlignment::Center,
-        },
-        NamedTextStyle::Heading1 => NamedStylePreset {
-            font_size: 20.0,
-            bold: true,
-            alignment: TextAlignment::Left,
-        },
-        NamedTextStyle::Heading2 => NamedStylePreset {
-            font_size: 16.0,
-            bold: true,
-            alignment: TextAlignment::Left,
-        },
-        NamedTextStyle::Heading3 => NamedStylePreset {
-            font_size: 14.0,
-            bold: true,
-            alignment: TextAlignment::Left,
-        },
-    }
-}
-
 /// Character formatting command grouped for toolbar/ribbon dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextFormatAction {
@@ -147,6 +106,8 @@ pub enum TextFormatAction {
     SetColor(Option<String>),
     /// Set the highlight color (`None` clears the highlight).
     SetHighlight(Option<String>),
+    /// Set the color behind the whole text block (`None` is transparent).
+    SetBackground(Option<String>),
     /// Set paragraph alignment.
     SetAlignment(TextAlignment),
     /// Toggle a bullet or numbered list on selected paragraphs.
@@ -155,8 +116,9 @@ pub enum TextFormatAction {
     IncreaseIndent,
     /// Decrease paragraph indentation.
     DecreaseIndent,
-    /// Apply a named paragraph style preset.
-    SetNamedStyle(NamedTextStyle),
+    /// Give paragraphs a named style, which the styles of the worksheet
+    /// describe.
+    SetNamedStyle(NamedTextStyle, TextStyles),
     /// Clear character and paragraph formatting.
     ClearFormatting,
 }
@@ -175,11 +137,12 @@ impl TextFormatAction {
             Self::SetFontSize(_) => "set font size",
             Self::SetColor(_) => "set font color",
             Self::SetHighlight(_) => "set highlight color",
+            Self::SetBackground(_) => "set background color",
             Self::SetAlignment(_) => "set alignment",
             Self::ToggleList(_) => "toggle list",
             Self::IncreaseIndent => "increase indent",
             Self::DecreaseIndent => "decrease indent",
-            Self::SetNamedStyle(_) => "apply text style",
+            Self::SetNamedStyle(..) => "apply text style",
             Self::ClearFormatting => "clear formatting",
         }
     }
@@ -206,6 +169,8 @@ pub struct CurrentTextFormat {
     pub color: Option<String>,
     /// Highlight color.
     pub highlight: Option<String>,
+    /// Color behind the whole text block.
+    pub background: Option<String>,
     /// Paragraph alignment at the caret/selection start.
     pub alignment: TextAlignment,
     /// List kind at the caret/selection start.
@@ -216,6 +181,23 @@ pub struct CurrentTextFormat {
     pub style_name: NamedTextStyle,
     /// Hyperlink URL containing the caret, if any.
     pub hyperlink: Option<String>,
+}
+
+impl CurrentTextFormat {
+    /// The character formatting without anything about the paragraph.
+    pub fn run_style(&self) -> TextRunStyle {
+        TextRunStyle {
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
+            script: self.script,
+            color: self.color.clone(),
+            highlight: self.highlight.clone(),
+        }
+    }
 }
 
 /// A caret/selection position in a rich text document.
@@ -235,6 +217,15 @@ impl RichTextPosition {
     /// Construct a document position.
     pub const fn new(paragraph: usize, offset: usize) -> Self {
         Self { paragraph, offset }
+    }
+
+    /// Position of the byte `offset` of `text` once its lines are paragraphs.
+    pub fn at_plain_offset(text: &str, offset: usize) -> Self {
+        let before = text.get(..offset).unwrap_or(text);
+        Self {
+            paragraph: before.matches('\n').count(),
+            offset: before.len() - before.rfind('\n').map_or(0, |line_end| line_end + 1),
+        }
     }
 }
 
@@ -445,6 +436,17 @@ fn validate_percent_escapes(url: &str) -> Result<(), String> {
         index += 1;
     }
     Ok(())
+}
+
+/// Black or white, whichever is easier to read on top of `background`.
+/// `None` for a transparent or invalid color.
+pub fn readable_ink(background: &str) -> Option<[u8; 3]> {
+    let [r, g, b, a] = parse_html_color(background)?;
+    if a == 0 {
+        return None;
+    }
+    let brightness = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+    Some(if brightness > 128.0 { [0; 3] } else { [255; 3] })
 }
 
 /// Parse an HTML color (`#rgb`, `#rrggbb`, `#aarrggbb`) into `(r, g, b, a)`.
@@ -815,6 +817,22 @@ pub struct RichTextLine {
     pub marker: Option<ListMarker>,
     /// Positioned content segments in visual order.
     pub segments: Vec<RichTextSegment>,
+}
+
+impl RichTextLine {
+    /// Left and right end of the part of a paragraph range that is on this
+    /// line, `None` without one. The layout needs caret stops.
+    pub fn span(&self, range: &std::ops::Range<usize>) -> Option<(f32, f32)> {
+        let on_line = |segment: &&RichTextSegment| {
+            segment.flat_start < range.end && range.start < segment.flat_end
+        };
+        let mut segments = self.segments.iter().filter(on_line);
+        let first = segments.next()?;
+        let last = segments.next_back().unwrap_or(first);
+        let left = first.x_at(range.start.max(first.flat_start))?;
+        let right = last.x_at(range.end.min(last.flat_end))?;
+        (left < right).then_some((left, right))
+    }
 }
 
 /// Caret geometry in content-local points.
@@ -1365,6 +1383,46 @@ impl RichTextEditor {
         editor
     }
 
+    /// Editor of an empty text block with the look of new ones.
+    pub fn for_new_block(defaults: &TextDefaults) -> Self {
+        let mut editor = Self::new(defaults.empty_document());
+        editor.start_empty_with(&defaults.style);
+        editor
+    }
+
+    /// Type with `style` if there is no content yet that sets another one.
+    pub fn start_empty_with(&mut self, style: &TextRunStyle) {
+        let paragraphs = &self.document.paragraphs;
+        if self.typing_style.is_default()
+            && paragraphs.len() <= 1
+            && paragraphs.iter().all(|p| p.inlines.is_empty())
+        {
+            self.typing_style.clone_from(style);
+        }
+    }
+
+    /// Whether all marked text already has what the toggle `action` adds.
+    /// `false` for actions that are not toggles.
+    pub fn is_on(&self, action: &TextFormatAction) -> bool {
+        match action {
+            TextFormatAction::ToggleBold => self.selection_styles_all(|s| s.bold),
+            TextFormatAction::ToggleItalic => self.selection_styles_all(|s| s.italic),
+            TextFormatAction::ToggleUnderline => self.selection_styles_all(|s| s.underline),
+            TextFormatAction::ToggleStrikethrough => self.selection_styles_all(|s| s.strikethrough),
+            TextFormatAction::ToggleSubscript => {
+                self.selection_styles_all(|s| s.script == TextScript::Subscript)
+            }
+            TextFormatAction::ToggleSuperscript => {
+                self.selection_styles_all(|s| s.script == TextScript::Superscript)
+            }
+            TextFormatAction::ToggleList(kind) => {
+                let paragraphs = &self.document.paragraphs;
+                paragraphs.iter().all(|p| p.style.list_kind == *kind)
+            }
+            _ => false,
+        }
+    }
+
     /// Borrow the underlying document.
     pub fn document(&self) -> &RichTextDocument {
         &self.document
@@ -1477,6 +1535,11 @@ impl RichTextEditor {
             typing_style: self.typing_style.clone(),
         };
         self.commit(snapshot, typing)
+    }
+
+    /// Whether the last change was typing.
+    pub fn is_typing(&self) -> bool {
+        self.coalesce_typing
     }
 
     /// Prevent the next typing edit from coalescing with the previous one.
@@ -2176,6 +2239,7 @@ impl RichTextEditor {
             script: style.script,
             color: style.color,
             highlight: style.highlight,
+            background: self.document.background.clone(),
             alignment: paragraph_style.alignment,
             list_kind: paragraph_style.list_kind,
             indent_level: paragraph_style.indent_level,
@@ -2476,41 +2540,37 @@ impl RichTextEditor {
         self.update_paragraphs(|style| style.indent_level = style.indent_level.saturating_sub(1))
     }
 
-    /// Apply a Mathcad named paragraph style preset.
-    pub fn set_named_style(&mut self, named: NamedTextStyle) -> bool {
+    /// Give the marked paragraphs, or the one with the caret, the style
+    /// `named` of `styles`.
+    pub fn set_named_style(&mut self, named: NamedTextStyle, styles: &TextStyles) -> bool {
         let before = self.document.clone();
         let (start, end) = self.selection_paragraph_range();
-        let preset = named_style_preset(named);
-        for paragraph_index in start..=end {
-            let Some(paragraph) = self.document.paragraphs.get_mut(paragraph_index) else {
-                continue;
-            };
-            paragraph.style.style_name = named;
-            paragraph.style.alignment = preset.alignment;
-            for inline in &mut paragraph.inlines {
-                match inline {
-                    InlineNode::Run { style, .. } => {
-                        style.font_size = Some(preset.font_size);
-                        style.bold = preset.bold;
-                    }
-                    InlineNode::Hyperlink { runs, .. } => {
-                        for run in runs {
-                            run.style.font_size = Some(preset.font_size);
-                            run.style.bold = preset.bold;
-                        }
-                    }
-                    InlineNode::EmbeddedMath { .. } => {}
-                }
-            }
+        let new = styles.get(named);
+        for paragraph in (self.document.paragraphs.iter_mut())
+            .take(end + 1)
+            .skip(start)
+        {
+            let old = styles.get(paragraph.style.style_name);
+            new.apply(paragraph, &old);
+            merge_adjacent_runs(paragraph);
         }
-        self.typing_style.font_size = Some(preset.font_size);
-        self.typing_style.bold = preset.bold;
-        let changed = self.commit_document(before, false);
-        let _ = changed;
-        changed
+        let script = self.typing_style.script;
+        self.typing_style = TextRunStyle {
+            script,
+            ..new.format
+        };
+        self.commit_document(before, false)
     }
 
-    /// Clear character and paragraph formatting across the selection.
+    /// Set the color behind the whole text block.
+    pub fn set_background(&mut self, color: Option<String>) -> bool {
+        let before = self.document.clone();
+        self.document.background = color;
+        self.commit_document(before, false)
+    }
+
+    /// Clear character and paragraph formatting across the selection, and the
+    /// background once no other paragraph keeps its formatting.
     pub fn clear_formatting(&mut self) -> bool {
         let before = self.document.clone();
         let (start, end) = self.selection_paragraph_range();
@@ -2532,6 +2592,9 @@ impl RichTextEditor {
             }
             merge_adjacent_runs(paragraph);
         }
+        if start == 0 && end + 1 >= self.document.paragraphs.len() {
+            self.document.background = None;
+        }
         self.typing_style = TextRunStyle::default();
         self.selection = self.clamp_selection(self.selection);
         self.commit_document(before, false)
@@ -2550,11 +2613,12 @@ impl RichTextEditor {
             TextFormatAction::SetFontSize(size) => self.set_font_size(*size),
             TextFormatAction::SetColor(color) => self.set_color(color.clone()),
             TextFormatAction::SetHighlight(highlight) => self.set_highlight(highlight.clone()),
+            TextFormatAction::SetBackground(color) => self.set_background(color.clone()),
             TextFormatAction::SetAlignment(alignment) => self.set_alignment(*alignment),
             TextFormatAction::ToggleList(kind) => self.toggle_list(*kind),
             TextFormatAction::IncreaseIndent => self.increase_indent(),
             TextFormatAction::DecreaseIndent => self.decrease_indent(),
-            TextFormatAction::SetNamedStyle(style) => self.set_named_style(*style),
+            TextFormatAction::SetNamedStyle(style, styles) => self.set_named_style(*style, styles),
             TextFormatAction::ClearFormatting => self.clear_formatting(),
         }
     }
@@ -2879,7 +2943,10 @@ impl RichTextEditor {
                         MathEditStmt::Bare(MathEditNode::Placeholder)
                     )
             });
-            if can_replace && let Ok(parsed) = StructEditor::from_source(text) {
+            if can_replace
+                && let Ok(parsed) =
+                    StructEditor::from_source(&crate::struct_editor::raised_digits_as_powers(text))
+            {
                 let (id, new_statement) = {
                     let Some(edit) = self.embedded_edit.as_mut() else {
                         return false;
@@ -3660,18 +3727,11 @@ pub fn layout_rich_text(
 
         // Runs without their own size inherit the paragraph's named style, as
         // the HTML and RTF exports do.
-        let named = paragraph.style.style_name;
-        let preset = named_style_preset(named);
-        let base_font_size = if named == NamedTextStyle::Normal {
-            base_font_size
-        } else {
-            preset.font_size
-        };
+        let look = TextStyle::built_in(paragraph.style.style_name);
+        let base_font_size = look.format.font_size.unwrap_or(base_font_size);
         let resolve = |style: &TextRunStyle| {
             let mut style = style.clone();
-            if style.font_size.is_none() {
-                style.bold |= preset.bold;
-            }
+            look.complete(&mut style);
             style
         };
 
@@ -3715,6 +3775,7 @@ pub fn layout_rich_text(
                         Statement::SymbolicChain { base, symbolic, .. } => {
                             base.as_ref().clone().with_symbolic(symbolic.clone(), None)
                         }
+                        Statement::ShownDefinition { base, .. } => base.as_ref().clone(),
                         other => other.clone(),
                     };
                     let mut metrics = measurer.measure_embedded_math(
@@ -4276,6 +4337,18 @@ impl RichTextLayout {
         RichTextPosition::new(paragraph_index, snap(last.flat_end))
     }
 
+    /// Address of the link at a content-local point.
+    pub fn link_at(&self, point: Point) -> Option<&str> {
+        let line = self
+            .lines
+            .iter()
+            .find(|line| (line.top..=line.top + line.height).contains(&point.y))?;
+        line.segments
+            .iter()
+            .find(|segment| (segment.x..=segment.x + segment.visual_width()).contains(&point.x))?
+            .url()
+    }
+
     /// Content rectangle of a segment's line for hit-testing embedded boxes.
     pub fn embedded_math_rect_at(&self, point: Point) -> Option<(u64, Rect)> {
         for line in &self.lines {
@@ -4475,7 +4548,7 @@ mod tests {
         editor.toggle_list(ListKind::Bullet);
         editor.increase_indent();
         editor.set_alignment(TextAlignment::Center);
-        editor.set_named_style(NamedTextStyle::Heading1);
+        editor.set_named_style(NamedTextStyle::Heading1, &TextStyles::default());
         let style = editor.document().paragraphs[0].style;
         assert_eq!(style.list_kind, ListKind::Bullet);
         assert_eq!(style.indent_level, 1);
@@ -4716,7 +4789,7 @@ mod tests {
     #[test]
     fn named_style_updates_empty_paragraph_typing_style() {
         let mut editor = RichTextEditor::default();
-        assert!(editor.set_named_style(NamedTextStyle::Title));
+        assert!(editor.set_named_style(NamedTextStyle::Title, &TextStyles::default()));
         let current = editor.current_format();
         assert_eq!(current.style_name, NamedTextStyle::Title);
         assert_eq!(current.font_size, Some(26.0));
@@ -4897,6 +4970,7 @@ mod tests {
                 }],
                 ..Paragraph::default()
             }],
+            background: None,
         };
         for width in (5..420).step_by(17) {
             let width = width as f32;

@@ -19,6 +19,7 @@ use mathcrab_plot::{
     evaluate_plot_cached, evaluate_plot_with_env, layout_plot, resolve_axis_expressions,
 };
 
+use crate::plot_fields::{FieldDraft, PlotFieldBox, PlotFields};
 use crate::render_bridge::{Point, Rect};
 
 /// Default XY plot content width in points (excluding region padding).
@@ -43,32 +44,17 @@ pub const MIN_PLOT_WIDTH_PT: f32 = 180.0;
 /// Minimum plot content height accepted for interactive resizing.
 pub const MIN_PLOT_HEIGHT_PT: f32 = 140.0;
 
-/// Inline placeholder height in document points.
-const FIELD_HEIGHT: f32 = 13.0;
-/// Minimum inline placeholder height used when many traces are packed in.
-const MIN_FIELD_HEIGHT: f32 = 2.0;
-/// Vertical gap between stacked inline placeholders.
-const FIELD_GAP: f32 = 2.0;
-/// Extra horizontal breathing room inside a field around its text.
-const FIELD_TEXT_PAD: f32 = 12.0;
-/// Width of the trace color swatch painted before a trace expression.
-const TRACE_SWATCH_WIDTH: f32 = 8.0;
-/// Padding above and below the trace expression strip.
-const TRACE_STRIP_PAD: f32 = 2.0;
-/// Distance below the X-axis tick labels reserved for the X limit row.
-const X_LIMIT_OFFSET: f32 = 17.0;
-/// Nominal font size used to estimate field text widths.
-const FIELD_ESTIMATE_FONT_SIZE: f32 = 8.5;
 /// Plot layout geometry shared with the deterministic plot engine.
-const PLOT_OUTER_MARGIN: f32 = 6.0;
+pub(crate) const PLOT_OUTER_MARGIN: f32 = 6.0;
 const PLOT_FONT_SIZE: f32 = 9.0;
 const PLOT_TITLE_FONT_SIZE: f32 = 11.0;
 const PLOT_TICK_LENGTH: f32 = 3.0;
 const PLOT_LABEL_GAP: f32 = 3.0;
 const PLOT_AXIS_LINE_WIDTH: f32 = 0.8;
 const PLOT_BAR_WIDTH_RATIO: f32 = 0.8;
-/// Gap reserved between external Y-limit labels and the chart's tick labels.
-const Y_LIMIT_RESERVE_GAP: f32 = 5.0;
+/// Right edge of the rotated Y axis label.
+pub(crate) const Y_LABEL_RIGHT: f32 =
+    PLOT_OUTER_MARGIN + PLOT_FONT_SIZE * 0.8 + PLOT_FONT_SIZE * 1.05 * 0.5 + 2.5;
 
 /// Identifies one editable inline placeholder on a plot region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -191,25 +177,6 @@ impl PlotFieldId {
     }
 }
 
-/// One laid-out inline placeholder box in plot content-local points.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlotFieldBox {
-    /// Stable field identifier for editing and hit-testing.
-    pub id: PlotFieldId,
-    /// Accessible label (for example `"Y expression"`).
-    pub label: String,
-    /// Static prefix painted before the value (for example `"y = "`).
-    pub prefix: String,
-    /// Current persisted expression text, or empty when unset.
-    pub value: String,
-    /// Placeholder text painted when the field is empty.
-    pub placeholder: String,
-    /// Content-local bounding rectangle in document points.
-    pub rect: Rect,
-    /// Optional trace color swatch for trace-expression fields.
-    pub swatch: Option<Color>,
-}
-
 /// Hover coordinate readout in axis units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlotHover {
@@ -292,73 +259,12 @@ pub fn default_plot_size(kind: PlotKind) -> (f32, f32) {
     }
 }
 
-/// Content-local geometry occupied by the rendered plot scene.
-///
-/// The plot scene itself spans the full content width (so the chart canvas
-/// uses ~85-90% of the region width). When axis expressions are visible, a
-/// compact strip above the scene holds the trace expressions and a small strip
-/// below holds the X/θ expression. Returns a rectangle with the same origin
-/// as the content when the plot is too small to reserve strips.
-pub fn plot_scene_inner_rect(content_width: f32, content_height: f32) -> Rect {
-    let width = finite_non_negative(content_width);
-    let height = finite_non_negative(content_height);
-    Rect::new(0.0, 0.0, width, height)
-}
-
 fn finite_non_negative(value: f32) -> f32 {
     if value.is_finite() {
         value.max(0.0)
     } else {
         0.0
     }
-}
-
-fn field_row_height(height: f32) -> f32 {
-    (height * 0.065).clamp(7.0, FIELD_HEIGHT)
-}
-
-fn field_gap(height: f32) -> f32 {
-    (height * 0.008).clamp(1.0, FIELD_GAP)
-}
-
-fn trace_slot_count(region: &PlotRegion) -> usize {
-    region.plot.traces.len().max(1)
-}
-
-fn trace_strip_height(region: &PlotRegion, height: f32) -> f32 {
-    if !region.show_axis_expressions {
-        return 0.0;
-    }
-    let rows = trace_slot_count(region);
-    let row_h = field_row_height(height);
-    let gap = field_gap(height);
-    let ideal = 2.0 * TRACE_STRIP_PAD + rows as f32 * row_h + rows.saturating_sub(1) as f32 * gap;
-    let cap = (height * 0.38)
-        .max(row_h + 2.0 * TRACE_STRIP_PAD)
-        .min(height * 0.6);
-    ideal.min(cap)
-}
-
-fn bottom_strip_height(region: &PlotRegion, height: f32) -> f32 {
-    if !region.show_axis_expressions {
-        return 0.0;
-    }
-    let row_h = field_row_height(height);
-    (2.0 * row_h - 4.4 + 1.0)
-        .max(10.0)
-        .min((height * 0.25).max(4.0))
-}
-
-fn plot_scene_rect_for_region(region: &PlotRegion, width: f32, height: f32) -> Rect {
-    let width = finite_non_negative(width);
-    let height = finite_non_negative(height);
-    if !region.show_axis_expressions {
-        return Rect::new(0.0, 0.0, width, height);
-    }
-    let top = trace_strip_height(region, height);
-    let bottom = bottom_strip_height(region, height);
-    let scene_height = (height - top - bottom).max(0.0);
-    Rect::new(0.0, top, width, scene_height)
 }
 
 /// Approximate plot area used for standalone field layout and error states.
@@ -378,68 +284,7 @@ fn estimated_plot_area(region: &PlotRegion, scene: Rect) -> PlotRect {
     )
 }
 
-fn fit_rows(available: f32, count: usize, ideal_height: f32, ideal_gap: f32) -> (f32, f32) {
-    if count == 0 {
-        return (ideal_height, ideal_gap);
-    }
-    let n = count as f32;
-    if ideal_height * n + ideal_gap * (n - 1.0) <= available {
-        return (ideal_height, ideal_gap);
-    }
-    let mut gap = ideal_gap;
-    let mut height = (available - gap * (n - 1.0)) / n;
-    if height < 3.0 {
-        gap = 0.0;
-        height = available / n;
-    }
-    (height.max(0.1), gap.max(0.0))
-}
-
-fn clamp_field_rect(rect: Rect, width: f32, height: f32) -> Rect {
-    let x = rect.x.clamp(0.0, width.max(0.0));
-    let y = rect.y.clamp(0.0, height.max(0.0));
-    let w = rect.width.min((width - x).max(0.0)).max(0.1);
-    let h = rect.height.min((height - y).max(0.0)).max(0.1);
-    Rect::new(x, y, w, h)
-}
-
-fn estimated_text_width(text: &str) -> f32 {
-    mathcrab_plot::measure_text(text, f64::from(FIELD_ESTIMATE_FONT_SIZE)).width as f32
-}
-
-fn y_limit_field_width(display: &str, content_width: f32) -> f32 {
-    let max_width = (finite_non_negative(content_width) * 0.35).max(22.0);
-    (estimated_text_width(display) + FIELD_TEXT_PAD).clamp(22.0, max_width)
-}
-
-/// Left margin width reserved for non-empty custom Y/r limit expressions.
-///
-/// Empty `min`/`tick`/`max` placeholders remain compact fields inside the chart
-/// and are only outlined on hover until edited, so they reserve no space and never
-/// cover the plot grid at rest or when merely selected.
-fn y_limit_reserve_width(region: &PlotRegion, content_width: f32) -> f32 {
-    if !region.show_axis_expressions {
-        return 0.0;
-    }
-    let mut widest = 0.0_f32;
-    for value in [
-        region.axis_expressions.y_min.as_deref(),
-        region.axis_expressions.y_tick_step.as_deref(),
-        region.axis_expressions.y_max.as_deref(),
-    ] {
-        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
-            continue;
-        };
-        widest = widest.max(y_limit_field_width(value, content_width));
-    }
-    if widest > 0.0 {
-        widest + Y_LIMIT_RESERVE_GAP
-    } else {
-        0.0
-    }
-}
-
-fn y_axis_has_visible_label(region: &PlotRegion) -> bool {
+pub(crate) fn y_axis_has_visible_label(region: &PlotRegion) -> bool {
     let Some(mut axis) = region.plot.y_axes.first().cloned() else {
         return false;
     };
@@ -453,256 +298,26 @@ fn y_axis_has_visible_label(region: &PlotRegion) -> bool {
         .is_some_and(|label| !label.trim().is_empty())
 }
 
-/// Left edge of the external Y/r limit label band, placed just outside the
-/// rotated axis label (when present) and to the left of the tick labels.
-fn y_limit_label_left(region: &PlotRegion) -> f32 {
-    if y_axis_has_visible_label(region) {
-        PLOT_OUTER_MARGIN + PLOT_FONT_SIZE * 0.8 + PLOT_FONT_SIZE * 1.05 * 0.5 + 2.5
-    } else {
-        PLOT_OUTER_MARGIN + 2.5
-    }
-}
-
 /// Compute editable inline placeholder boxes for `region` and content size.
 pub fn layout_plot_fields(
     region: &PlotRegion,
     content_width: f32,
     content_height: f32,
 ) -> Vec<PlotFieldBox> {
-    let width = finite_non_negative(content_width);
-    let height = finite_non_negative(content_height);
-    let scene = plot_scene_rect_for_region(region, width, height);
-    let area = estimated_plot_area(region, scene);
-    layout_plot_fields_for_area(region, width, height, area)
+    let size = (
+        finite_non_negative(content_width),
+        finite_non_negative(content_height),
+    );
+    let fields = PlotFields::new(region, size, None, &is_unit_name);
+    fields.place(estimated_plot_area(region, fields.scene_rect()))
 }
 
-fn layout_plot_fields_for_area(
-    region: &PlotRegion,
-    width: f32,
-    height: f32,
-    area: PlotRect,
-) -> Vec<PlotFieldBox> {
-    if !region.show_axis_expressions {
-        return Vec::new();
-    }
-    let kind = region.plot.kind;
-    let x_label = match kind {
-        PlotKind::Xy | PlotKind::Contour | PlotKind::Plot3D => "x",
-        PlotKind::Polar => "θ",
-    };
-    let row_h = field_row_height(height);
-    let gap = field_gap(height);
-    let strip_h = trace_strip_height(region, height);
-    let mut fields = Vec::new();
+fn is_unit_name(name: &str) -> bool {
+    lookup_unit_info(name).is_some()
+}
 
-    // Compact trace expression strip above the chart canvas.
-    let trace_count = trace_slot_count(region);
-    let available_strip = (strip_h - 2.0 * TRACE_STRIP_PAD).max(1.0);
-    let (trace_row_h, trace_gap) = fit_rows(available_strip, trace_count, row_h, gap);
-    for index in 0..trace_count {
-        let color = region
-            .plot
-            .traces
-            .get(index)
-            .map_or_else(|| Color::palette(index), |trace| trace.color);
-        let value = region
-            .plot
-            .traces
-            .get(index)
-            .map(|trace| trace_value_text(kind, trace))
-            .unwrap_or_default();
-        let placeholder = match kind {
-            PlotKind::Polar => "r(θ)".to_string(),
-            PlotKind::Contour => "f(x,y) or M".to_string(),
-            PlotKind::Plot3D => "f(x,y) or CreateMesh(...)".to_string(),
-            PlotKind::Xy => "y(x)".to_string(),
-        };
-        let display = if value.trim().is_empty() {
-            placeholder.as_str()
-        } else {
-            value.as_str()
-        };
-        let field_width = (estimated_text_width(display) + TRACE_SWATCH_WIDTH + FIELD_TEXT_PAD)
-            .clamp(28.0, (width - 8.0).max(20.0));
-        let y = TRACE_STRIP_PAD + trace_row_h * index as f32 + trace_gap * index as f32;
-        let rect = clamp_field_rect(Rect::new(4.0, y, field_width, trace_row_h), width, height);
-        fields.push(PlotFieldBox {
-            id: PlotFieldId::TraceY(index),
-            label: format!(
-                "{} (trace {})",
-                PlotFieldId::TraceY(index).category(kind),
-                index + 1
-            ),
-            prefix: String::new(),
-            value,
-            placeholder,
-            rect,
-            swatch: Some(color),
-        });
-    }
-
-    let plot_left = area.x as f32;
-    let plot_top = area.y as f32;
-    let plot_right = area.right() as f32;
-    let plot_bottom = area.bottom() as f32;
-    let plot_width = (plot_right - plot_left).max(1.0);
-    let plot_height = (plot_bottom - plot_top).max(1.0);
-
-    // Inline axis-limit edit fields sit just inside the axis ends.
-    let limit_height = row_h
-        .min(((plot_height - 6.0) / 3.0).max(MIN_FIELD_HEIGHT))
-        .max(MIN_FIELD_HEIGHT);
-    let limit_width = |display: &str| -> f32 {
-        (estimated_text_width(display) + FIELD_TEXT_PAD)
-            .clamp(22.0, (plot_width * 0.35).max(18.0))
-            .min((width - plot_left - 4.0).max(18.0))
-    };
-    let y_limit_specs = [
-        (
-            PlotFieldId::YMax,
-            region.axis_expressions.y_max.clone().unwrap_or_default(),
-            "max",
-            plot_top + 2.0,
-        ),
-        (
-            PlotFieldId::YTickStep,
-            region
-                .axis_expressions
-                .y_tick_step
-                .clone()
-                .unwrap_or_default(),
-            "tick",
-            plot_top + (plot_height - limit_height) * 0.5,
-        ),
-        (
-            PlotFieldId::YMin,
-            region.axis_expressions.y_min.clone().unwrap_or_default(),
-            "min",
-            plot_bottom - limit_height - 2.0,
-        ),
-    ];
-    // Non-empty custom min/tick/max expressions sit outside the chart border
-    // in the reserved left band so they never overlap plotted curves. Empty
-    // placeholders stay compact fields just inside the axis ends and are only
-    // drawn as boxes while actively edited.
-    let y_limit_left = y_limit_label_left(region);
-    for (id, value, placeholder, y) in y_limit_specs {
-        let has_value = !value.trim().is_empty();
-        let display = if has_value {
-            value.as_str()
-        } else {
-            placeholder
-        };
-        let (x, field_width) = if has_value {
-            (y_limit_left, y_limit_field_width(display, width))
-        } else {
-            (plot_left + 3.0, limit_width(display))
-        };
-        let rect = clamp_field_rect(Rect::new(x, y, field_width, limit_height), width, height);
-        fields.push(PlotFieldBox {
-            id,
-            label: id.category(kind).to_string(),
-            prefix: String::new(),
-            value,
-            placeholder: placeholder.to_string(),
-            rect,
-            swatch: None,
-        });
-    }
-
-    // X/θ limits sit right below the tick labels; the X/θ expression is
-    // centered on the next row under the X-axis.
-    let x_limits_y = (plot_bottom + X_LIMIT_OFFSET)
-        .min((height - 4.0).max(0.0))
-        .max(0.0);
-    let available_bottom = (height - x_limits_y).max(2.0);
-    let x_row_h = ((available_bottom - 2.0) / 2.0)
-        .clamp(MIN_FIELD_HEIGHT, row_h)
-        .min(row_h);
-    let x_limit_specs = [
-        (
-            PlotFieldId::XMin,
-            region.axis_expressions.x_min.clone().unwrap_or_default(),
-            "min",
-            0.0_f32, // left aligned
-        ),
-        (
-            PlotFieldId::XTickStep,
-            region
-                .axis_expressions
-                .x_tick_step
-                .clone()
-                .unwrap_or_default(),
-            "tick",
-            0.5_f32, // centered
-        ),
-        (
-            PlotFieldId::XMax,
-            region.axis_expressions.x_max.clone().unwrap_or_default(),
-            "max",
-            1.0_f32, // right aligned
-        ),
-    ];
-    let x_limit_width = |display: &str| -> f32 {
-        (estimated_text_width(display) + FIELD_TEXT_PAD)
-            .clamp(22.0, (plot_width / 3.0 - 2.0).max(12.0))
-    };
-    for (id, value, placeholder, alignment) in x_limit_specs {
-        let display = if value.trim().is_empty() {
-            placeholder
-        } else {
-            value.as_str()
-        };
-        let field_width = x_limit_width(display);
-        let x = if alignment <= 0.0 {
-            plot_left
-        } else if alignment >= 1.0 {
-            plot_right - field_width
-        } else {
-            plot_left + (plot_width - field_width) * 0.5
-        };
-        let rect = clamp_field_rect(
-            Rect::new(x, x_limits_y, field_width, x_row_h),
-            width,
-            height,
-        );
-        fields.push(PlotFieldBox {
-            id,
-            label: id.category(kind).to_string(),
-            prefix: String::new(),
-            value,
-            placeholder: placeholder.to_string(),
-            rect,
-            swatch: None,
-        });
-    }
-
-    let x_expr_value = region.x_expression.clone().unwrap_or_default();
-    let x_expr_display = if x_expr_value.trim().is_empty() {
-        x_label
-    } else {
-        x_expr_value.as_str()
-    };
-    let x_expr_width = (estimated_text_width(x_expr_display) + FIELD_TEXT_PAD)
-        .clamp(28.0, (plot_width * 0.5).max(24.0));
-    let x_expr_y = x_limits_y + x_row_h + 2.0;
-    let x_expr_x = plot_left + (plot_width - x_expr_width) * 0.5;
-    let rect = clamp_field_rect(
-        Rect::new(x_expr_x, x_expr_y, x_expr_width, x_row_h),
-        width,
-        height,
-    );
-    fields.push(PlotFieldBox {
-        id: PlotFieldId::XExpression,
-        label: PlotFieldId::XExpression.category(kind).to_string(),
-        prefix: String::new(),
-        value: x_expr_value,
-        placeholder: x_label.to_string(),
-        rect,
-        swatch: None,
-    });
-
-    fields
+fn trace_slot_count(region: &PlotRegion) -> usize {
+    region.plot.traces.len().max(1)
 }
 
 /// Ordered inline fields for Tab / Shift+Tab traversal inside a plot.
@@ -819,28 +434,15 @@ pub fn split_plot_expressions(input: &str) -> Vec<String> {
 /// stores the trimmed expression or clears it when empty.
 pub fn set_field_value(region: &mut PlotRegion, id: PlotFieldId, value: &str) {
     match id {
-        PlotFieldId::XExpression => region.x_expression = clean_expression(value),
-        PlotFieldId::XMin => region.axis_expressions.x_min = clean_expression(value),
-        PlotFieldId::XTickStep => region.axis_expressions.x_tick_step = clean_expression(value),
-        PlotFieldId::XMax => region.axis_expressions.x_max = clean_expression(value),
-        PlotFieldId::YMin => region.axis_expressions.y_min = clean_expression(value),
-        PlotFieldId::YTickStep => region.axis_expressions.y_tick_step = clean_expression(value),
-        PlotFieldId::YMax => region.axis_expressions.y_max = clean_expression(value),
         PlotFieldId::TraceY(index) => {
             let kind = region.plot.kind;
-            while region.plot.traces.len() <= index {
-                region.plot.traces.push(TraceSpec {
-                    color: Color::palette(region.plot.traces.len()),
-                    ..TraceSpec::default()
-                });
-            }
             if kind == PlotKind::Contour {
-                set_trace_expression(&mut region.plot.traces[index], kind, value);
+                set_field_expression(region, id, value);
                 return;
             }
-            let template = region.plot.traces[index].clone();
             let expressions = split_plot_expressions(value);
-            set_trace_expression(&mut region.plot.traces[index], kind, &expressions[0]);
+            set_field_expression(region, id, &expressions[0]);
+            let template = region.plot.traces[index].clone();
             // A single expression edits only its own trace (never deletes other
             // traces). Top-level comma-separated expressions fill subsequent
             // trace slots or append new ones using the palette colors.
@@ -861,7 +463,43 @@ pub fn set_field_value(region: &mut PlotRegion, id: PlotFieldId, value: &str) {
                 }
             }
         }
+        _ => set_field_expression(region, id, value),
     }
+}
+
+/// Store one expression as it is.
+pub(crate) fn set_field_expression(region: &mut PlotRegion, id: PlotFieldId, value: &str) {
+    let expressions = &mut region.axis_expressions;
+    match id {
+        PlotFieldId::XExpression => region.x_expression = clean_expression(value),
+        PlotFieldId::XMin => expressions.x_min = clean_expression(value),
+        PlotFieldId::XTickStep => expressions.x_tick_step = clean_expression(value),
+        PlotFieldId::XMax => expressions.x_max = clean_expression(value),
+        PlotFieldId::YMin => expressions.y_min = clean_expression(value),
+        PlotFieldId::YTickStep => expressions.y_tick_step = clean_expression(value),
+        PlotFieldId::YMax => expressions.y_max = clean_expression(value),
+        PlotFieldId::TraceY(index) => {
+            while region.plot.traces.len() <= index {
+                insert_trace(region, region.plot.traces.len());
+            }
+            set_trace_expression(&mut region.plot.traces[index], region.plot.kind, value);
+        }
+    }
+}
+
+/// Insert an empty trace in the first palette color no other trace has.
+pub(crate) fn insert_trace(region: &mut PlotRegion, index: usize) {
+    let traces = &mut region.plot.traces;
+    let count = traces.len();
+    let unused = (0..=count).find(|&color| {
+        let color = Color::palette(color);
+        traces.iter().all(|trace| trace.color != color)
+    });
+    let trace = TraceSpec {
+        color: Color::palette(unused.unwrap_or(count)),
+        ..TraceSpec::default()
+    };
+    traces.insert(index.min(count), trace);
 }
 
 fn set_trace_expression(trace: &mut TraceSpec, kind: PlotKind, expression: &str) {
@@ -1008,13 +646,18 @@ pub fn walk_plot_scopes(
                 }
             }
             RegionKind::Include(include) => {
-                let resolution = crate::include_sheets::resolve_include(
-                    base_dir,
-                    &include.path,
-                    region.disable_calc,
-                );
+                let resolution =
+                    crate::include_sheets::resolve_include(base_dir, include, region.disable_calc);
                 for (_, statement) in resolution.definitions {
                     let _ = env.exec(&statement);
+                }
+            }
+            RegionKind::SolveBlock(_) => {
+                if let Some(solution) = evaluations
+                    .get(&region.id)
+                    .and_then(|evaluation| evaluation.solution.as_ref())
+                {
+                    crate::solve_block_ui::bind_solution(&mut env, solution);
                 }
             }
             RegionKind::Plot(plot) => at_plot(region.id, plot, &env),
@@ -1208,10 +851,6 @@ pub(crate) fn evaluate_plot_region_cached(
     content_height: f32,
     traces: Option<&mut TraceCache>,
 ) -> PlotRenderData {
-    let width = finite_non_negative(content_width);
-    let height = finite_non_negative(content_height);
-    let scene_rect = plot_scene_rect_for_region(region, width, height);
-
     let mut eval_plot = region.plot.clone();
     let (x_base, y_base) = match eval_plot.kind {
         PlotKind::Xy | PlotKind::Contour | PlotKind::Plot3D => ("x", "y"),
@@ -1249,25 +888,54 @@ pub(crate) fn evaluate_plot_region_cached(
 
     region.bind_defined_abscissa(env, &mut eval_plot);
 
-    if let Err(error) = resolve_axis_overrides(env, region, &mut eval_plot) {
-        return plot_error_render(region, width, height, scene_rect, error);
-    }
+    let limits = PlotLimits::default();
+    let evaluated = resolve_axis_overrides(env, region, &mut eval_plot).and_then(|()| {
+        match traces {
+            Some(traces) => evaluate_plot_cached(&eval_plot, env, &limits, traces),
+            None => evaluate_plot_with_env(&eval_plot, env, &limits),
+        }
+        .map_err(|error| error.to_string())
+    });
+    let is_unit = |name: &str| is_unit_name(name) && env.get(name).is_none();
+    let size = (
+        finite_non_negative(content_width),
+        finite_non_negative(content_height),
+    );
+    arrange_plot(region, evaluated, size, None, &is_unit)
+}
 
-    if scene_rect.width < 20.0 || scene_rect.height < 20.0 {
-        return plot_error_render(
-            region,
-            width,
-            height,
-            scene_rect,
-            "plot region is too small for axes and labels".to_string(),
-        );
-    }
-    let y_limit_reserve = y_limit_reserve_width(region, width);
+/// Draw `render` again with the expression being edited in place of the stored
+/// one. While that expression cannot be plotted the plot keeps `last_good`.
+pub(crate) fn rearrange_plot(
+    region: &PlotRegion,
+    render: &PlotRenderData,
+    last_good: Option<&EvaluatedPlot>,
+    draft: FieldDraft<'_>,
+    is_unit: &dyn Fn(&str) -> bool,
+) -> PlotRenderData {
+    let evaluated = match render.evaluated.as_ref().or(last_good) {
+        Some(evaluated) => Ok(evaluated.clone()),
+        None => Err(render.error.clone().unwrap_or_default()),
+    };
+    let size = (render.scene.width as f32, render.scene.height as f32);
+    arrange_plot(region, evaluated, size, Some(draft), is_unit)
+}
+
+/// Lay out an evaluated plot and the fields around it.
+fn arrange_plot(
+    region: &PlotRegion,
+    evaluated: Result<EvaluatedPlot, String>,
+    (width, height): (f32, f32),
+    draft: Option<FieldDraft<'_>>,
+    is_unit: &dyn Fn(&str) -> bool,
+) -> PlotRenderData {
+    let fields = PlotFields::new(region, (width, height), draft, is_unit);
+    let scene_rect = fields.scene_rect();
     let options = PlotLayoutOptions {
         width: f64::from(scene_rect.width),
         height: f64::from(scene_rect.height),
         outer_margin: f64::from(PLOT_OUTER_MARGIN),
-        extra_left_margin: f64::from(y_limit_reserve),
+        extra_left_margin: f64::from(fields.left_reserve()),
         font_size: f64::from(PLOT_FONT_SIZE),
         title_font_size: f64::from(PLOT_TITLE_FONT_SIZE),
         tick_length: f64::from(PLOT_TICK_LENGTH),
@@ -1275,55 +943,35 @@ pub(crate) fn evaluate_plot_region_cached(
         axis_line_width: f64::from(PLOT_AXIS_LINE_WIDTH),
         bar_width_ratio: f64::from(PLOT_BAR_WIDTH_RATIO),
     };
-    let limits = PlotLimits::default();
-    let evaluated = match traces {
-        Some(traces) => evaluate_plot_cached(&eval_plot, env, &limits, traces),
-        None => evaluate_plot_with_env(&eval_plot, env, &limits),
-    };
-    let evaluated = match evaluated {
-        Ok(evaluated) => evaluated,
+    let laid_out = evaluated.and_then(|evaluated| {
+        if scene_rect.width < 20.0 || scene_rect.height < 20.0 {
+            return Err("plot region is too small for axes and labels".to_string());
+        }
+        let scene = layout_plot(&evaluated, &options).map_err(|error| error.to_string())?;
+        Ok((evaluated, scene))
+    });
+    let (evaluated, mut scene, error) = match laid_out {
+        Ok((evaluated, mut scene)) => {
+            scene.shift(f64::from(scene_rect.x), f64::from(scene_rect.y));
+            (Some(evaluated), scene, None)
+        }
         Err(error) => {
-            return plot_error_render(region, width, height, scene_rect, error.to_string());
+            let scene = PlotScene {
+                width: 0.0,
+                height: 0.0,
+                plot_area: estimated_plot_area(region, scene_rect),
+                ops: Vec::new(),
+            };
+            (None, scene, Some(error))
         }
     };
-    let mut scene = match layout_plot(&evaluated, &options) {
-        Ok(scene) => scene,
-        Err(error) => {
-            return plot_error_render(region, width, height, scene_rect, error.to_string());
-        }
-    };
-    scene.shift(f64::from(scene_rect.x), f64::from(scene_rect.y));
     scene.width = f64::from(width);
     scene.height = f64::from(height);
-    let fields = layout_plot_fields_for_area(region, width, height, scene.plot_area);
     PlotRenderData {
+        fields: fields.place(scene.plot_area),
         scene,
-        evaluated: Some(evaluated),
-        fields,
-        error: None,
-    }
-}
-
-fn plot_error_render(
-    region: &PlotRegion,
-    width: f32,
-    height: f32,
-    scene_rect: Rect,
-    error: String,
-) -> PlotRenderData {
-    let area = estimated_plot_area(region, scene_rect);
-    let fields = layout_plot_fields_for_area(region, width, height, area);
-    let scene = PlotScene {
-        width: f64::from(width),
-        height: f64::from(height),
-        plot_area: area,
-        ops: Vec::new(),
-    };
-    PlotRenderData {
-        scene,
-        evaluated: None,
-        fields,
-        error: Some(error),
+        evaluated,
+        error,
     }
 }
 
@@ -1423,6 +1071,17 @@ fn axis_value_to_position(
     Some(start + (end - start) * t)
 }
 
+/// The name at `value` on an axis with names, or else the number.
+fn axis_text(axis: &mathcrab_plot::ResolvedAxis, value: f64) -> String {
+    let nearest = value.round();
+    if nearest >= 0.0
+        && let Some(name) = axis.categories.get(nearest as usize)
+    {
+        return name.clone();
+    }
+    with_unit(value, axis.unit.as_deref())
+}
+
 /// Convert a content-local pointer point to a live axis-unit coordinate readout.
 ///
 /// When the evaluated plot contains trace samples, the readout and marker snap
@@ -1494,11 +1153,7 @@ pub fn hover_plot(data: &PlotRenderData, content_point: Point) -> Option<PlotHov
                     axis_value_at(y_axis, ty)?,
                 )
             };
-            let readout = format!(
-                "x = {}, y = {}",
-                with_unit(x, x_unit.as_deref()),
-                with_unit(y, y_unit.as_deref())
-            );
+            let readout = format!("x = {}, y = {}", axis_text(x_axis, x), axis_text(y_axis, y));
             Some(PlotHover {
                 content_point: snapped_point,
                 readout,
@@ -1833,7 +1488,7 @@ mod tests {
         region.plot.traces[0].line_style = mathcrab_plot::LineStyle::Dashed;
         region.plot.traces[1].y_expr = Some("cos(x)".into());
         region.plot.traces[1].color = Color::GREEN;
-        region.plot.traces[1].style = TraceStyle::Points;
+        region.plot.traces[1].style = TraceStyle::Column;
         assert!(remove_trace(&mut region, 1));
         assert_eq!(region.plot.traces.len(), 1);
         assert_eq!(region.plot.traces[0].y_expr.as_deref(), Some("sin(x)"));
@@ -1843,6 +1498,40 @@ mod tests {
             region.plot.traces[0].line_style,
             mathcrab_plot::LineStyle::Dashed
         );
+    }
+
+    #[test]
+    fn tall_expressions_get_room_before_they_get_smaller() {
+        let normal = |region: &PlotRegion| {
+            let fields = layout_plot_fields(region, 300.0, 230.0);
+            let traces = fields.into_iter().filter(|field| field.id.is_trace());
+            traces.collect::<Vec<_>>()
+        };
+        let one_line = normal(&xy_region_with(&["sin(x)"]));
+        let fractions = ["x/2", "x/3", "x/4", "x/5", "x/6", "x/7", "x/8"];
+
+        // Below each other while they fit.
+        let few = normal(&xy_region_with(&fractions[..3]));
+        assert!(few.windows(2).all(|pair| {
+            pair[0].rect.x == pair[1].rect.x && pair[1].rect.y >= pair[0].rect.bottom()
+        }));
+        assert!(few[0].rect.height > one_line[0].rect.height);
+
+        // Side by side when there are more, still at the normal size.
+        let many = normal(&xy_region_with(&fractions));
+        assert_eq!(many[0].rect.y, many[1].rect.y);
+        assert!(many[1].rect.x >= many[0].rect.right());
+        for field in few.iter().chain(&many) {
+            assert_eq!(field.font_size, one_line[0].font_size, "{}", field.value);
+        }
+
+        // One that is wider than the plot is drawn smaller, never cut off.
+        let wide = ["sin(x)"; 20].join(" + ");
+        let wide = &normal(&xy_region_with(&[&wide]))[0];
+        assert!(wide.font_size < one_line[0].font_size);
+        let math = wide.math.as_ref().unwrap();
+        let right = wide.math_origin().x + math.layout.width().0;
+        assert!(right <= wide.rect.right() && wide.rect.right() <= 300.0);
     }
 
     #[test]
@@ -1980,7 +1669,6 @@ mod tests {
             .with_label("y");
         region.plot.traces[0].x_expr = Some("[1, 10, 100]".into());
         region.plot.traces[0].y_expr = Some("[0.01 m, 0.1 m, 1 m]".into());
-        region.plot.traces[0].style = TraceStyle::LinesAndPoints;
         region.plot.traces[0].line_style = mathcrab_plot::LineStyle::Dashed;
         region.plot.traces[0].thickness = 2.0;
         region.plot.traces[0].symbol = mathcrab_plot::SymbolKind::Diamond;

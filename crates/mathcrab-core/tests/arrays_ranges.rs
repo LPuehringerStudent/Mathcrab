@@ -42,8 +42,8 @@ fn fmt(value: &Value) -> String {
 #[test]
 fn vector_and_matrix_constructors_validate_shapes_and_elements() {
     assert!(Value::vector(vec![real(1.0), Value::Bool(true)]).is_ok());
-    assert!(Value::vector(vec![Value::Vector(vec![real(1.0)])]).is_err());
-    assert!(Value::vector(vec![Value::Undefined]).is_err());
+    assert!(Value::vector(vec![Value::Vector(vec![real(1.0)])]).is_ok());
+    assert!(Value::vector(vec![Value::Undefined]).is_ok());
     assert!(Value::vector(vec![Value::Number(Number::Real(f64::NAN))]).is_err());
 
     let matrix = Value::matrix(2, 2, vec![real(1.0), real(2.0), real(3.0), real(4.0)]).unwrap();
@@ -51,7 +51,7 @@ fn vector_and_matrix_constructors_validate_shapes_and_elements() {
     assert!(Matrix::new(2, 2, vec![real(1.0), real(2.0), real(3.0)]).is_err());
     assert!(Matrix::new(0, 2, vec![]).is_err());
     assert!(Matrix::new(2, 0, vec![]).is_err());
-    assert!(Matrix::new(1, 2, vec![real(1.0), Value::Vector(vec![real(2.0)])]).is_err());
+    assert!(Matrix::new(1, 2, vec![real(1.0), Value::Vector(vec![real(2.0)])]).is_ok());
     assert_eq!(
         Value::Range(RangeValue::new(0.0, 1.0, 2.0, Dimension::DIMENSIONLESS, None).unwrap())
             .kind(),
@@ -456,7 +456,7 @@ fn unary_negation_and_sentinel_propagation_on_arrays() {
     );
     assert_eq!(err, Ok(Value::Error(Box::new(ValueError::DivisionByZero))));
     let undef = eval(&env, Expr::Vector(vec![Expr::Ident("missing".into())]));
-    assert_eq!(undef, Ok(Value::Undefined));
+    assert_eq!(undef, Value::vector(vec![Value::Undefined]));
     let index_err = eval(
         &env,
         Expr::Index {
@@ -1027,7 +1027,7 @@ fn sum_and_product_cover_vectors_and_errors() {
 }
 
 #[test]
-fn array_constructors_evaluate_affine_elements_and_reject_nesting() {
+fn array_constructors_evaluate_affine_elements_and_nesting() {
     let env = Environment::new();
     let points = eval(
         &env,
@@ -1067,7 +1067,7 @@ fn array_constructors_evaluate_affine_elements_and_reject_nesting() {
         &env,
         Expr::Vector(vec![Expr::Vector(vec![Expr::Number(1.0)])]),
     );
-    assert!(matches!(nested, Err(ValueError::InvalidArgument(_))));
+    assert_eq!(fmt(&nested.unwrap()), "[[1]]");
     let range_in_vector = eval(
         &env,
         Expr::Vector(vec![Expr::Range {

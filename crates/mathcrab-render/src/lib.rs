@@ -47,7 +47,7 @@ pub use tree::{
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranchKind, Expr, IterationBounds, LimitDirection, LogicalOp,
-    ProgramStep, Statement, SymbolicKeyword,
+    NumericEval, ProgramStep, Statement, SymbolicKeyword,
 };
 
 /// Linear text representation for AST nodes rendered by [`to_text`].
@@ -77,6 +77,9 @@ impl RenderText for Statement {
         match self {
             Statement::Define { name, expr } => format!("{name} := {}", render_expr(expr)),
             Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", render_expr(expr)),
+            Statement::DefineElements { target, expr } => {
+                format!("{} := {}", render_expr(target), render_expr(expr))
+            }
             Statement::DefineFunction { name, params, body } => {
                 format!("{name}({}) := {}", params.join(", "), render_expr(body))
             }
@@ -103,16 +106,26 @@ impl RenderText for Statement {
                     symbolic.hide_keywords,
                 );
                 if let Some(numeric) = numeric {
-                    out.push_str(" =");
-                    if let Some(unit) = &numeric.unit {
-                        out.push(' ');
-                        out.push_str(&render_expr(unit));
-                    }
+                    push_numeric_tail(&mut out, numeric);
                 }
+                out
+            }
+            Statement::ShownDefinition { base, numeric } => {
+                let mut out = base.render_text();
+                push_numeric_tail(&mut out, numeric);
                 out
             }
             Statement::Evaluate(expr) => render_expr(expr),
         }
+    }
+}
+
+/// Append ` = unit` in linear syntax.
+fn push_numeric_tail(out: &mut String, numeric: &NumericEval) {
+    out.push_str(" =");
+    if let Some(unit) = &numeric.unit {
+        out.push(' ');
+        out.push_str(&render_expr(unit));
     }
 }
 

@@ -469,6 +469,13 @@ impl Value {
             }
             (Value::Vector(a), Value::Vector(b)) => add_sub_vectors(a, b, false),
             (Value::Matrix(a), Value::Matrix(b)) => add_sub_matrices(a, b, false),
+            // A matrix of one column is a vector as well.
+            (Value::Vector(a), Value::Matrix(b)) if b.cols == 1 => {
+                add_sub_vectors(a, &b.data, false)
+            }
+            (Value::Matrix(a), Value::Vector(b)) if a.cols == 1 => {
+                add_sub_vectors(&a.data, b, false)
+            }
             (Value::Vector(items), scalar) if is_numeric(scalar) => {
                 vector_scalar_add_sub(items, scalar, false, false)
             }
@@ -500,6 +507,13 @@ impl Value {
             (Value::Quantity(a), Value::Quantity(b)) => add_sub_quantities(a, b, true),
             (Value::Vector(a), Value::Vector(b)) => add_sub_vectors(a, b, true),
             (Value::Matrix(a), Value::Matrix(b)) => add_sub_matrices(a, b, true),
+            // A matrix of one column is a vector as well.
+            (Value::Vector(a), Value::Matrix(b)) if b.cols == 1 => {
+                add_sub_vectors(a, &b.data, true)
+            }
+            (Value::Matrix(a), Value::Vector(b)) if a.cols == 1 => {
+                add_sub_vectors(&a.data, b, true)
+            }
             (Value::Vector(items), scalar) if is_numeric(scalar) => {
                 vector_scalar_add_sub(items, scalar, true, false)
             }
@@ -551,6 +565,18 @@ impl Value {
             (scalar, Value::Vector(items)) if is_numeric(scalar) => scale_vector(items, scalar),
             (Value::Matrix(matrix), scalar) if is_numeric(scalar) => scale_matrix(matrix, scalar),
             (scalar, Value::Matrix(matrix)) if is_numeric(scalar) => scale_matrix(matrix, scalar),
+            // Two columns of the same length can only mean the dot product.
+            (Value::Matrix(a), Value::Matrix(b))
+                if a.rows > 1 && is_column(a, b.rows) && b.cols == 1 =>
+            {
+                vector_dot(&a.data, &b.data)
+            }
+            (Value::Matrix(a), Value::Vector(b)) if b.len() > 1 && is_column(a, b.len()) => {
+                vector_dot(&a.data, b)
+            }
+            (Value::Vector(a), Value::Matrix(b)) if a.len() > 1 && is_column(b, a.len()) => {
+                vector_dot(a, &b.data)
+            }
             (Value::Matrix(a), Value::Matrix(b)) => matrix_product(a, b).map(Value::Matrix),
             (Value::Matrix(a), Value::Vector(b)) => matrix_vector_product(a, b),
             (Value::Vector(a), Value::Matrix(b)) => vector_matrix_product(a, b),
@@ -602,6 +628,8 @@ impl Value {
                 divide_scalar_matrix(scalar, matrix)
             }
             (Value::Vector(a), Value::Vector(b)) => divide_vectors(a, b),
+            (Value::Vector(a), Value::Matrix(b)) if b.cols == 1 => divide_vectors(a, &b.data),
+            (Value::Matrix(a), Value::Vector(b)) if a.cols == 1 => divide_vectors(&a.data, b),
             (Value::Matrix(_), Value::Matrix(_)) => {
                 Err(type_mismatch("a scalar divisor", ValueKind::Matrix))
             }
@@ -742,6 +770,15 @@ impl Value {
             return Ok(sentinel);
         }
         crate::linalg::inverse(self)
+    }
+
+    /// Matrix inverse that refuses a matrix whose inverse rounding would
+    /// spoil.
+    pub fn checked_strict_inverse(&self) -> Result<Value, ValueError> {
+        if let Some(sentinel) = sentinel_single(self) {
+            return Ok(sentinel);
+        }
+        crate::linalg::strict_inverse(self)
     }
 
     /// Percent operator `x%` = `x / 100`.
@@ -898,7 +935,7 @@ fn fuzzy_ge(n1: f64, n2: f64) -> bool {
     n1 >= n2 || (n2 - n1 < COMPARISON_FUZZ * (n1 + n2).abs())
 }
 
-fn compare_numbers(op: CompareOp, a: Number, b: Number) -> Result<bool, ValueError> {
+fn compare_numbers(op: CompareOp, a: Number, b: Number, exact: bool) -> Result<bool, ValueError> {
     let (n1, n2) = if a.im() == 0.0 && b.im() == 0.0 {
         (a.re(), b.re())
     } else if a.re() == 0.0 && b.re() == 0.0 {
@@ -906,17 +943,21 @@ fn compare_numbers(op: CompareOp, a: Number, b: Number) -> Result<bool, ValueErr
     } else {
         return Err(type_mismatch("a real number", ValueKind::Number));
     };
-    Ok(match op {
-        CompareOp::Lt => fuzzy_lt(n1, n2),
-        CompareOp::Le => fuzzy_le(n1, n2),
-        CompareOp::Gt => fuzzy_gt(n1, n2),
-        CompareOp::Ge => fuzzy_ge(n1, n2),
-        CompareOp::Eq | CompareOp::Ne => false,
-    })
+    Ok(compare_reals(op, n1, n2, exact))
 }
 
 /// Evaluate a comparison operator on two real numbers.
-pub(crate) fn compare_reals(op: CompareOp, a: f64, b: f64) -> bool {
+pub(crate) fn compare_reals(op: CompareOp, a: f64, b: f64, exact: bool) -> bool {
+    if exact {
+        return match op {
+            CompareOp::Eq => a == b,
+            CompareOp::Ne => a != b,
+            CompareOp::Lt => a < b,
+            CompareOp::Le => a <= b,
+            CompareOp::Gt => a > b,
+            CompareOp::Ge => a >= b,
+        };
+    }
     match op {
         CompareOp::Eq => fuzzy_equal_real(a, b),
         CompareOp::Ne => !fuzzy_equal_real(a, b),
@@ -927,20 +968,37 @@ pub(crate) fn compare_reals(op: CompareOp, a: f64, b: f64) -> bool {
     }
 }
 
+/// Whether `matrix` is a single column of `rows` elements.
+fn is_column(matrix: &Matrix, rows: usize) -> bool {
+    matrix.cols == 1 && matrix.rows == rows
+}
+
 /// Evaluate a comparison operator on two values.
-pub(crate) fn compare_values(op: CompareOp, lhs: &Value, rhs: &Value) -> Result<Value, ValueError> {
+pub(crate) fn compare_values(
+    op: CompareOp,
+    lhs: &Value,
+    rhs: &Value,
+    exact: bool,
+) -> Result<Value, ValueError> {
+    let equal_numbers = |a: Number, b: Number| {
+        if exact {
+            a.re() == b.re() && a.im() == b.im()
+        } else {
+            fuzzy_equal_number(a, b)
+        }
+    };
     if let Some(sentinel) = sentinel_pair(lhs, rhs) {
         return Ok(sentinel);
     }
     match op {
         CompareOp::Eq | CompareOp::Ne => {
             let equal = match (lhs, rhs) {
-                (Value::Number(a), Value::Number(b)) => fuzzy_equal_number(*a, *b),
+                (Value::Number(a), Value::Number(b)) => equal_numbers(*a, *b),
                 (Value::Quantity(a), Value::Quantity(b)) => {
                     if a.dim != b.dim {
                         return Err(ValueError::DimensionMismatch);
                     }
-                    fuzzy_equal_number(a.value, b.value)
+                    equal_numbers(a.value, b.value)
                 }
                 (Value::Bool(a), Value::Bool(b)) => a == b,
                 (Value::String(a), Value::String(b)) => a == b,
@@ -960,7 +1018,7 @@ pub(crate) fn compare_values(op: CompareOp, lhs: &Value, rhs: &Value) -> Result<
         }
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
             let result = match (lhs, rhs) {
-                (Value::Number(a), Value::Number(b)) => compare_numbers(op, *a, *b)?,
+                (Value::Number(a), Value::Number(b)) => compare_numbers(op, *a, *b, exact)?,
                 (Value::Quantity(a), Value::Quantity(b)) => {
                     if a.dim != b.dim {
                         return Err(ValueError::DimensionMismatch);
@@ -968,7 +1026,7 @@ pub(crate) fn compare_values(op: CompareOp, lhs: &Value, rhs: &Value) -> Result<
                     if a.value.im() == 0.0 && b.value.im() == 0.0
                         || a.value.re() == 0.0 && b.value.re() == 0.0
                     {
-                        compare_numbers(op, a.value, b.value)?
+                        compare_numbers(op, a.value, b.value, exact)?
                     } else {
                         return Err(type_mismatch("a real quantity", ValueKind::Quantity));
                     }

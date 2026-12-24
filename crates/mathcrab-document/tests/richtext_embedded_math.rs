@@ -1152,6 +1152,8 @@ fn evaluation_order_math_includes_rich_text_inside_containers() {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     };
     let area = mathcrab_document::Area {
         collapsed: false,
@@ -1201,6 +1203,8 @@ fn evaluation_order_math_includes_embedded_math_in_collapsed_areas() {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     };
     let area = Area {
         collapsed: true,
@@ -1251,6 +1255,8 @@ fn evaluation_order_math_includes_embedded_math_in_collapsed_areas() {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     };
     defined_area.add(
         Position { x: 0.0, y: 0.0 },

@@ -8,15 +8,30 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use mathcrab_app::app::{GRID_PT, MathcrabApp};
+use mathcrab_app::page_setup::{PageOrientation, PageSetup, PageSize};
 use mathcrab_app::startup::StartupOptions;
-use mathcrab_document::{Position, RegionKind, Worksheet, to_mcrab_string};
+use mathcrab_document::{PageMargins, Position, RegionKind, Worksheet, to_mcrab_string};
 use mathcrab_parser::parse_statement;
 
 type Ui = Harness<'static, MathcrabApp>;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
+/// Open a worksheet whose margins are settled, so that nothing is adjusted.
+/// Its grid lines are at multiples of a square.
 fn open(ws: &Worksheet) -> (Ui, PathBuf) {
+    let mut ws = ws.clone();
+    if !ws.regions().is_empty() {
+        ws.margins_fitted = true;
+        ws.page_margins = Some(PageMargins {
+            right: 79.2,
+            ..PageMargins::uniform(72.0)
+        });
+    }
+    open_file(&ws)
+}
+
+fn open_file(ws: &Worksheet) -> (Ui, PathBuf) {
     let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("mathcrab-canvas-{}-{id}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -477,5 +492,77 @@ fn pointer_shape_tells_what_a_press_would_do() {
     assert_eq!(cursor(&harness), egui::CursorIcon::ResizeNwSe);
     begin_drag(&mut harness, band, egui::vec2(40.0, 0.0));
     assert_eq!(cursor(&harness), egui::CursorIcon::Grabbing);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Whether a position is a corner of the squares drawn on its page.
+fn on_drawn_grid(harness: &Ui, at: Position) -> bool {
+    let grid = harness.state().page_grid(0);
+    let whole = |cells: f32| (cells - cells.round()).abs() < 2e-3;
+    whole((at.x - grid.origin.x) / grid.cell) && whole((at.y - grid.origin.y) / grid.cell)
+}
+
+#[test]
+fn clicks_steps_and_drags_share_the_squares_of_every_paper() {
+    for size in [PageSize::Letter, PageSize::A4] {
+        for orientation in [PageOrientation::Portrait, PageOrientation::Landscape] {
+            let (mut harness, dir) = open(&Worksheet::new("Paper"));
+            harness.state_mut().update_page_setup(
+                PageSetup {
+                    size,
+                    orientation,
+                    ..PageSetup::default()
+                },
+                true,
+            );
+            harness.run();
+            let grid = harness.state().page_grid(0);
+            let page = harness.state().document().worksheet.pages[0];
+            let margins = harness.state().document().worksheet.page_margins.unwrap();
+            let area = grid.rect();
+            assert!((area.right() + margins.right - page.width).abs() < 0.01);
+            assert!((area.bottom() + margins.bottom - page.height).abs() < 0.01);
+
+            click(&mut harness, egui::pos2(500.0, 500.0));
+            let first = harness.state().insertion_point().unwrap().pos;
+            assert!(on_drawn_grid(&harness, first), "{size:?} {first:?}");
+            press(&mut harness, egui::Key::ArrowRight);
+            press(&mut harness, egui::Key::ArrowDown);
+            let next = harness.state().insertion_point().unwrap().pos;
+            assert!((next.x - first.x - grid.cell).abs() < 0.01, "{size:?}");
+            assert!((next.y - first.y - grid.cell).abs() < 0.01, "{size:?}");
+
+            harness.event(egui::Event::Text("x".into()));
+            harness.run();
+            press(&mut harness, egui::Key::Escape);
+            let id = harness.state().document().worksheet.regions()[0].id;
+            let start = rect(&harness, id).left_center() - egui::vec2(6.0, 0.0);
+            drag(&mut harness, start, egui::vec2(-83.0, -47.0));
+            let moved = pos(&harness, id);
+            assert_ne!(moved, next);
+            assert!(on_drawn_grid(&harness, moved), "{size:?} {moved:?}");
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[test]
+fn opening_a_file_gives_equal_side_margins_and_keeps_blocks_on_the_lines() {
+    let mut ws = Worksheet::new("Old file");
+    let id = math(&mut ws, 100.8, 86.4, "x");
+    let beside = math(&mut ws, 217.0, 86.4, "y");
+    let (harness, dir) = open_file(&ws);
+    // One-inch margins hold 32.5 squares. The half one is split between both
+    // sides, and all blocks move along, so they still sit on the lines.
+    let margins = harness.state().document().worksheet.page_margins.unwrap();
+    assert_eq!(margins.left, margins.right);
+    assert!((margins.left - 68.4).abs() < 0.01, "{margins:?}");
+    assert_eq!((margins.top, margins.bottom), (72.0, 72.0));
+    assert!(near(pos(&harness, id), Position { x: 97.2, y: 86.4 }));
+    assert!(near(pos(&harness, beside), Position { x: 213.4, y: 86.4 }));
+    assert!(!harness.state().document().dirty);
+    let grid = harness.state().page_grid(0);
+    assert_eq!((grid.columns, grid.rows), (33, 45));
+    assert!(on_drawn_grid(&harness, pos(&harness, id)));
     let _ = fs::remove_dir_all(dir);
 }

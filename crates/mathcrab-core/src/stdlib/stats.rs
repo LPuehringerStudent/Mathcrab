@@ -589,6 +589,17 @@ fn builtin_stderr(args: &[Value]) -> Result<Value, ValueError> {
     }
 }
 
+/// Percentile of ascending values, of which there is at least one.
+///
+/// Mathcad uses Weibull plotting positions: `(n + 1) * p - 1`, counted from 0.
+pub(super) fn percentile_of_sorted(sorted: &[f64], p: f64) -> f64 {
+    let last = (sorted.len() - 1) as f64;
+    let rank = ((last + 2.0) * p - 1.0).clamp(0.0, last);
+    let (lower, upper) = (rank.floor(), rank.ceil());
+    let (low, high) = (sorted[lower as usize], sorted[upper as usize]);
+    low + (rank - lower) * (high - low)
+}
+
 fn builtin_percentile(args: &[Value]) -> Result<Value, ValueError> {
     let (value_arg, p_arg) = match args {
         [v, p] => (v, p),
@@ -608,22 +619,7 @@ fn builtin_percentile(args: &[Value]) -> Result<Value, ValueError> {
     }
     let mut sorted = values;
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len();
-    let value = if n == 1 {
-        sorted[0]
-    } else {
-        // Mathcad percentile uses Weibull plotting positions:
-        // r = (n + 1) * p - 1 in zero-based sorted index space.
-        let rank = ((n as f64 + 1.0) * p - 1.0).clamp(0.0, (n - 1) as f64);
-        let lower = rank.floor() as usize;
-        let upper = rank.ceil() as usize;
-        let frac = rank - lower as f64;
-        if lower == upper {
-            sorted[lower]
-        } else {
-            sorted[lower] + frac * (sorted[upper] - sorted[lower])
-        }
-    };
+    let value = percentile_of_sorted(&sorted, p);
     if !value.is_finite() {
         return Err(ValueError::NonFiniteResult);
     }

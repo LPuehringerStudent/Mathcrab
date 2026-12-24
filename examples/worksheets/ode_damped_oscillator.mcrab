@@ -1606,7 +1606,7 @@
           "r_expr": null,
           "theta_expr": null,
           "style": "points",
-          "line_style": "solid",
+          "line_style": "none",
           "thickness": 1.0,
           "symbol": "circle",
           "symbol_size": 3.0,
@@ -1625,7 +1625,7 @@
           "style": "lines",
           "line_style": "solid",
           "thickness": 1.5,
-          "symbol": "circle",
+          "symbol": "none",
           "symbol_size": 3.0,
           "color": [214, 39, 40, 255],
           "x_axis": 0,
@@ -1642,7 +1642,7 @@
           "style": "lines",
           "line_style": "dashed",
           "thickness": 1.0,
-          "symbol": "circle",
+          "symbol": "none",
           "symbol_size": 3.0,
           "color": [128, 128, 128, 255],
           "x_axis": 0,
@@ -1659,7 +1659,7 @@
           "style": "lines",
           "line_style": "dashed",
           "thickness": 1.0,
-          "symbol": "circle",
+          "symbol": "none",
           "symbol_size": 3.0,
           "color": [128, 128, 128, 255],
           "x_axis": 0,
@@ -1677,7 +1677,7 @@
         "line_style": "solid"
       },
       "background": {
-        "color": [255, 255, 255, 255]
+        "color": null
       },
       "legend": {
         "visible": false,
@@ -1763,7 +1763,7 @@
         "line_style": "solid"
       },
       "background": {
-        "color": [255, 255, 255, 255]
+        "color": null
       },
       "legend": {
         "visible": false,

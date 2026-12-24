@@ -15,7 +15,7 @@ const RNG_MODULUS: u64 = 2_147_483_647;
 const RNG_MULTIPLIER: u64 = 48_271;
 
 /// Advance the Park-Miller state shared through [`crate::Environment`].
-fn uniform(rng: &AtomicU64) -> f64 {
+pub(super) fn uniform(rng: &AtomicU64) -> f64 {
     let mut state = rng.load(Ordering::Relaxed);
     if state == 0 || state >= RNG_MODULUS {
         state = 1;
@@ -25,10 +25,68 @@ fn uniform(rng: &AtomicU64) -> f64 {
     next as f64 / RNG_MODULUS as f64
 }
 
-fn standard_normal(rng: &AtomicU64) -> f64 {
+pub(super) fn standard_normal(rng: &AtomicU64) -> f64 {
     let u1 = uniform(rng).max(1e-300);
     let u2 = uniform(rng);
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+}
+
+/// Whether `name` is a density, probability or quantile function.
+pub(crate) fn is_distribution(name: &str) -> bool {
+    matches!(
+        name,
+        "dnorm"
+            | "pnorm"
+            | "qnorm"
+            | "dunif"
+            | "punif"
+            | "qunif"
+            | "dexp"
+            | "pexp"
+            | "qexp"
+            | "dgamma"
+            | "pgamma"
+            | "qgamma"
+            | "dbeta"
+            | "pbeta"
+            | "qbeta"
+            | "dchisq"
+            | "pchisq"
+            | "qchisq"
+            | "dt"
+            | "pt"
+            | "qt"
+            | "df"
+            | "pf"
+            | "qf"
+            | "dweibull"
+            | "pweibull"
+            | "qweibull"
+            | "dlnorm"
+            | "plnorm"
+            | "qlnorm"
+            | "dcauchy"
+            | "pcauchy"
+            | "qcauchy"
+            | "dlogis"
+            | "plogis"
+            | "qlogis"
+            | "dbinom"
+            | "pbinom"
+            | "qbinom"
+            | "dpois"
+            | "ppois"
+            | "qpois"
+            | "dgeom"
+            | "pgeom"
+            | "qgeom"
+            | "dhypergeom"
+            | "phypergeom"
+            | "qhypergeom"
+            | "dnbinom"
+            | "pnbinom"
+            | "qnbinom"
+    )
 }
 
 #[inline(never)]
@@ -69,6 +127,7 @@ pub(crate) fn dispatch(
             uniform_quantile(real_scalar(x, "a probability")?, a, b)
         }),
         "runif" => builtin_runif(args, rng),
+        "gaussn" | "onefn" | "whiten" => builtin_noise(name, args, rng),
         // Exponential
         "dexp" => map_first("dexp", args, 2, |x, p| {
             let r = positive_param(p, 0, "rate")?;
@@ -499,7 +558,7 @@ fn normal_cdf(x: f64, mu: f64, sigma: f64) -> Result<f64, ValueError> {
     require_finite(value)
 }
 
-fn inverse_normal_cdf(p: f64) -> Result<f64, ValueError> {
+pub(crate) fn inverse_normal_cdf(p: f64) -> Result<f64, ValueError> {
     if !(p > 0.0 && p < 1.0) {
         return Err(ValueError::NonFiniteResult);
     }
@@ -852,7 +911,13 @@ fn student_t_cdf(x: f64, df: f64) -> Result<f64, ValueError> {
     require_finite(value)
 }
 
-fn student_t_quantile(p: f64, df: f64) -> Result<f64, ValueError> {
+/// Probability of more than `x`, which keeps its digits when it is tiny.
+pub(super) fn student_t_upper_tail(x: f64, df: f64) -> Result<f64, ValueError> {
+    let tail = 0.5 * regularized_beta(0.5 * df, 0.5, df / (df + x * x))?;
+    require_finite(if x >= 0.0 { tail } else { 1.0 - tail })
+}
+
+pub(crate) fn student_t_quantile(p: f64, df: f64) -> Result<f64, ValueError> {
     if !(0.0..=1.0).contains(&p) {
         return Err(ValueError::InvalidArgument(
             "probability must be between 0 and 1".into(),
@@ -921,6 +986,14 @@ fn f_cdf(x: f64, d1: f64, d2: f64) -> Result<f64, ValueError> {
     let b = 0.5 * d2;
     let y = d1 * x / (d1 * x + d2);
     regularized_beta(a, b, y).and_then(require_finite)
+}
+
+/// Probability of more than `x`, which keeps its digits when it is tiny.
+pub(super) fn f_upper_tail(x: f64, d1: f64, d2: f64) -> Result<f64, ValueError> {
+    if x <= 0.0 {
+        return Ok(1.0);
+    }
+    regularized_beta(0.5 * d2, 0.5 * d1, d2 / (d2 + d1 * x)).and_then(require_finite)
 }
 
 fn f_quantile(p: f64, d1: f64, d2: f64) -> Result<f64, ValueError> {
@@ -1519,6 +1592,24 @@ fn builtin_rnorm(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
         out.push(mu + sigma * standard_normal(rng));
     }
     super::real_vector_value(out)
+}
+
+/// `n` samples of Gaussian, 1/f or uniform white noise around zero.
+fn builtin_noise(name: &str, args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
+    let (count, _) = sample_count(args, name, 1)?;
+    if count < 2 {
+        return Err(ValueError::InvalidArgument("must be >= 2".into()));
+    }
+    let samples = (0..count).map(|_| match name {
+        "whiten" => uniform(rng) - 0.5,
+        _ => standard_normal(rng),
+    });
+    let samples: Vec<f64> = samples.collect();
+    super::real_vector_value(if name == "onefn" {
+        super::signal::pink_noise(&samples)?
+    } else {
+        samples
+    })
 }
 
 fn builtin_runif(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {

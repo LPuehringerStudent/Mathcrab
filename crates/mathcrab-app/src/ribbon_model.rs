@@ -5,17 +5,20 @@
 //! ribbon state transitions, formatting option mappings, and catalog integrity
 //! invariants can be tested headlessly.
 
+use crate::icons::Icon;
 use mathcrab_core::FormatOptions;
 use mathcrab_document::{GridSize, PageViewMode};
 use mathcrab_plot::{
-    Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
-    SymbolKind as PlotSymbolKind, TraceStyle as PlotTraceStyle,
+    Color as PlotColor, ColorMap as PlotColorMap, LegendPosition as PlotLegendPosition,
+    LineStyle as PlotLineStyle, SymbolKind as PlotSymbolKind, TickFormat as PlotTickFormat,
+    TraceStyle as PlotTraceStyle,
 };
 
-use crate::calculation::UnitSystemSetting;
+use crate::calculation::{CalculationOption, UnitSystemSetting};
 use crate::controls::DataImportKind;
 use crate::error_tracing::ErrorNavigation;
 use crate::formatting::{IdentifierLabel, ResultFormatEdit};
+use crate::redefinition::RedefinitionWarnings;
 use crate::region_arrange::{AlignmentEdge, SeparationAxis};
 use crate::struct_editor::{MathEditAction, ProgramStatementKind};
 
@@ -28,81 +31,73 @@ pub const MAX_PRECISION: usize = 15;
 /// Default display precision, matching the worksheet document default.
 pub const DEFAULT_PRECISION: usize = 4;
 
-/// Top-level tabs displayed in the worksheet Ribbon.
+/// Tabs of the Ribbon, named after what the user wants to do.
+///
+/// Six tabs are always there. The [contextual](Self::CONTEXTUAL) ones only
+/// appear while the user works on the kind of object they are named after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RibbonTab {
-    /// Math authoring: regions, operators, calculus, programming, symbolic
-    /// keywords, constants, labels, and units.
+    /// Everything that is placed on the page: math, text, plots, tables,
+    /// solve blocks, areas, images, input controls and data files.
     #[default]
+    Insert,
+    /// Everything that goes into an expression: operators, calculus,
+    /// matrices, functions, symbols, units, programs and symbolic keywords.
     Math,
-    /// Matrices/Tables: visual `M × N` insert grid, row/column editing, and
-    /// matrix/vector operators.
-    MatricesTables,
-    /// Math Formatting: per-region result formatting, matrix display options,
-    /// and identifier label styling.
-    Formatting,
-    /// Rich text formatting: font, paragraph, lists, styles and links.
-    TextFormatting,
-    /// Document and page layout: pages, page setup, view modes, headers and
-    /// footers, collapsible areas, images, tables, solve blocks and
-    /// align/separate arrangement.
-    Document,
-    /// Calculation: Calculate Now, Auto Calculation, Disable Region, Stop All,
-    /// worksheet settings (ORIGIN/TOL/CTOL/seed/unit system) and error tracing.
-    Calculation,
-    /// Plot authoring: insert plots, traces, styles, axes, markers and
-    /// crosshair controls.
-    Plots,
-    /// Functions: searchable All Functions panel and categorized function
-    /// dropdowns backed by the core function metadata registry.
-    Functions,
-    /// Input/Output: file access, Dataset Import helpers, Include Worksheet,
-    /// and interactive input controls.
-    InputOutput,
+    /// Look of text: styles, font, paragraph and links.
+    Text,
+    /// Look of results: number format, decimals, thresholds and matrices.
+    Results,
+    /// Calculation: automatic calculation, worksheet variables, unit system
+    /// and errors.
+    Calculate,
+    /// Paper and view: page setup, headers and footers, pages, grid, theme
+    /// and arrangement.
+    Page,
+    /// Traces and axes of the selected plot.
+    Plot,
+    /// Rows and columns of the matrix being edited.
+    Matrix,
+    /// Collapsing, locking and border of the selected area.
+    Area,
+    /// Content and page numbers of the header or footer being edited.
+    HeaderFooter,
 }
 
 impl RibbonTab {
-    /// All ribbon tabs in display order, matching Mathcad Prime 12's Ribbon.
+    /// The tabs that are always shown, in display order.
     pub const ALL: &'static [Self] = &[
+        Self::Insert,
         Self::Math,
-        Self::InputOutput,
-        Self::Functions,
-        Self::MatricesTables,
-        Self::Plots,
-        Self::Formatting,
-        Self::TextFormatting,
-        Self::Calculation,
-        Self::Document,
+        Self::Text,
+        Self::Results,
+        Self::Calculate,
+        Self::Page,
     ];
+
+    /// The tabs that appear with a selection, after [`Self::ALL`].
+    pub const CONTEXTUAL: &'static [Self] =
+        &[Self::Plot, Self::Matrix, Self::Area, Self::HeaderFooter];
 
     /// Human-readable tab title.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Insert => "Insert",
             Self::Math => "Math",
-            Self::MatricesTables => "Matrices/Tables",
-            Self::Formatting => "Math Formatting",
-            Self::TextFormatting => "Text Formatting",
-            Self::Document => "Document",
-            Self::Calculation => "Calculation",
-            Self::Plots => "Plots",
-            Self::Functions => "Functions",
-            Self::InputOutput => "Input/Output",
+            Self::Text => "Text",
+            Self::Results => "Results",
+            Self::Calculate => "Calculate",
+            Self::Page => "Page",
+            Self::Plot => "Plot",
+            Self::Matrix => "Matrix",
+            Self::Area => "Area",
+            Self::HeaderFooter => "Header and footer",
         }
     }
 
-    /// Zero-based position of this tab in [`Self::ALL`].
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Math => 0,
-            Self::InputOutput => 1,
-            Self::Functions => 2,
-            Self::MatricesTables => 3,
-            Self::Plots => 4,
-            Self::Formatting => 5,
-            Self::TextFormatting => 6,
-            Self::Calculation => 7,
-            Self::Document => 8,
-        }
+    /// Whether the tab only appears with a matching selection.
+    pub fn is_contextual(self) -> bool {
+        Self::CONTEXTUAL.contains(&self)
     }
 }
 
@@ -111,34 +106,42 @@ impl RibbonTab {
 pub enum InputControlTool {
     /// Numeric slider control.
     Slider,
+    /// Field to type a value into.
+    TextBox,
     /// Boolean/numeric checkbox control.
     CheckBox,
-    /// Named-rows dropdown control.
+    /// Drop-down list.
     ComboBox,
-    /// Numeric text-box control.
-    TextBox,
+    /// List with several visible rows.
+    ListBox,
     /// Mutually exclusive radio-button group.
     RadioButton,
+    /// Push button.
+    Button,
 }
 
 impl InputControlTool {
     /// All input-control tools in Ribbon display order.
     pub const ALL: &'static [Self] = &[
         Self::Slider,
+        Self::TextBox,
         Self::CheckBox,
         Self::ComboBox,
-        Self::TextBox,
+        Self::ListBox,
         Self::RadioButton,
+        Self::Button,
     ];
 
     /// Ribbon button label.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Slider => "Slider",
-            Self::CheckBox => "CheckBox",
-            Self::ComboBox => "ComboBox",
-            Self::TextBox => "TextBox",
-            Self::RadioButton => "RadioButton",
+            Self::TextBox => "Input field",
+            Self::CheckBox => "Check box",
+            Self::ComboBox => "Drop-down",
+            Self::ListBox => "List box",
+            Self::RadioButton => "Radio buttons",
+            Self::Button => "Button",
         }
     }
 }
@@ -152,7 +155,7 @@ pub struct ColorSwatch {
     pub hex: &'static str,
 }
 
-/// Font sizes in points offered by the Text Formatting Ribbon tab.
+/// Font sizes in points offered by the Text Ribbon tab.
 pub const TEXT_FONT_SIZES: &[f32] = &[
     8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0, 32.0, 36.0, 48.0, 72.0,
 ];
@@ -217,10 +220,10 @@ pub const TEXT_COLOR_PALETTE: &[ColorSwatch] = &[
     },
 ];
 
-/// Highlight color palette for the Text Formatting Ribbon tab.
+/// Highlight color palette for the Text Ribbon tab.
 pub const TEXT_HIGHLIGHT_PALETTE: &[ColorSwatch] = &[
     ColorSwatch {
-        name: "No Highlight",
+        name: "No highlight",
         hex: "#00000000",
     },
     ColorSwatch {
@@ -253,93 +256,116 @@ pub const TEXT_HIGHLIGHT_PALETTE: &[ColorSwatch] = &[
     },
 ];
 
-/// Matrix/vector operator shortcuts offered by the Matrices/Tables tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MatrixOperatorKind {
-    /// Matrix transpose `Mᵀ`.
-    Transpose,
-    /// Matrix determinant `|M|`.
-    Determinant,
-    /// Matrix inverse `M⁻¹`.
-    Inverse,
-    /// Vector cross product `u × v`.
-    Cross,
-    /// Element-wise vectorization `→v`.
-    Vectorize,
-    /// Matrix row selector `M^<r>`.
-    MatrixRow,
-    /// Matrix column selector `M^<c>`.
-    MatrixColumn,
-    /// Vector sum `∑v`.
-    VectorSum,
-}
-
-/// Metadata for a matrix/vector operator button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MatrixOperatorItem {
-    /// Operator variant.
-    pub kind: MatrixOperatorKind,
-    /// Button glyph.
-    pub glyph: &'static str,
-    /// Human-readable label.
-    pub label: &'static str,
-    /// Mathcad shortcut hint.
-    pub shortcut: &'static str,
-}
-
-/// Matrix/vector operator gallery shown in the Matrices/Tables tab.
-pub const MATRIX_OPERATORS: &[MatrixOperatorItem] = &[
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Transpose,
-        glyph: "Mᵀ",
-        label: "Transpose",
-        shortcut: "Ctrl+Shift+T",
+/// Colors for the background of text blocks: light ones that keep text easy to
+/// read, then strong ones for banners.
+pub const TEXT_BACKGROUND_PALETTE: &[ColorSwatch] = &[
+    ColorSwatch {
+        name: "Light Yellow",
+        hex: "#fff4cc",
     },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Determinant,
-        glyph: "|M|",
-        label: "Determinant",
-        shortcut: "|M|",
+    ColorSwatch {
+        name: "Light Orange",
+        hex: "#fde3cf",
     },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Inverse,
-        glyph: "M⁻¹",
-        label: "Inverse",
-        shortcut: "M⁻¹",
+    ColorSwatch {
+        name: "Light Red",
+        hex: "#fadcdc",
     },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Cross,
-        glyph: "u × v",
-        label: "Cross Product",
-        shortcut: "Ctrl+8",
+    ColorSwatch {
+        name: "Light Purple",
+        hex: "#e8def3",
     },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::Vectorize,
-        glyph: "→v",
-        label: "Vectorize",
-        shortcut: "Ctrl+Shift+6",
+    ColorSwatch {
+        name: "Light Blue",
+        hex: "#d9e8f6",
     },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::MatrixRow,
-        glyph: "M⟨r⟩",
-        label: "Row",
-        shortcut: "M^<r>",
+    ColorSwatch {
+        name: "Light Teal",
+        hex: "#d5eeec",
     },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::MatrixColumn,
-        glyph: "M⟨c⟩",
-        label: "Column",
-        shortcut: "M^<c>",
+    ColorSwatch {
+        name: "Light Green",
+        hex: "#deefd6",
     },
-    MatrixOperatorItem {
-        kind: MatrixOperatorKind::VectorSum,
-        glyph: "∑v",
-        label: "Vector Sum",
-        shortcut: "∑v",
+    ColorSwatch {
+        name: "Light Gray",
+        hex: "#ececec",
+    },
+    ColorSwatch {
+        name: "Gray",
+        hex: "#bfbfbf",
+    },
+    ColorSwatch {
+        name: "Dark Gray",
+        hex: "#404040",
+    },
+    ColorSwatch {
+        name: "Gold",
+        hex: "#ffc000",
+    },
+    ColorSwatch {
+        name: "Orange",
+        hex: "#c55a11",
+    },
+    ColorSwatch {
+        name: "Dark Red",
+        hex: "#a02020",
+    },
+    ColorSwatch {
+        name: "Dark Blue",
+        hex: "#1f4e79",
+    },
+    ColorSwatch {
+        name: "Dark Green",
+        hex: "#2e6b34",
     },
 ];
 
-/// Built-in math constant offered in the Constants ▾ menu.
+/// Colors of the paper. All of them are light enough for black print.
+pub const PAGE_BACKGROUND_PALETTE: &[ColorSwatch] = &[
+    ColorSwatch {
+        name: "White",
+        hex: "#ffffff",
+    },
+    ColorSwatch {
+        name: "Paper",
+        hex: "#f6faf6",
+    },
+    ColorSwatch {
+        name: "Gray",
+        hex: "#ececec",
+    },
+    ColorSwatch {
+        name: "Cream",
+        hex: "#fdf8ec",
+    },
+    ColorSwatch {
+        name: "Light Blue",
+        hex: "#eef4fb",
+    },
+    ColorSwatch {
+        name: "Light Yellow",
+        hex: "#fffbe0",
+    },
+    ColorSwatch {
+        name: "Light Orange",
+        hex: "#fef1e4",
+    },
+    ColorSwatch {
+        name: "Light Red",
+        hex: "#fdeeee",
+    },
+    ColorSwatch {
+        name: "Light Purple",
+        hex: "#f4effa",
+    },
+    ColorSwatch {
+        name: "Light Green",
+        hex: "#ecf6e8",
+    },
+];
+
+/// Built-in math constant offered in the Symbols menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConstantPaletteItem {
     /// Symbol inserted at the caret.
@@ -348,7 +374,7 @@ pub struct ConstantPaletteItem {
     pub label: &'static str,
 }
 
-/// Mathcad constants catalog shown in the Math tab.
+/// Mathcad constants shown in the Symbols menu.
 pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
     ConstantPaletteItem {
         symbol: "π",
@@ -360,7 +386,7 @@ pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
     },
     ConstantPaletteItem {
         symbol: "g",
-        label: "Gravitational acceleration",
+        label: "Gravity",
     },
     ConstantPaletteItem {
         symbol: "c",
@@ -400,25 +426,114 @@ pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
 /// Prime's `PlotLineTicknessType` menu (`0.5`, `1`, `2`, `4`, `6`).
 pub const PLOT_THICKNESSES: &[f32] = &[0.5, 1.0, 2.0, 4.0, 6.0];
 
-/// Named trace colors matching Mathcad Prime's default plot color table.
+/// Named colors for traces and grid lines. The first ones are given to new
+/// traces in this order; the others are the colors of Mathcad's plots.
 pub const PLOT_COLORS: &[(&str, PlotColor)] = &[
-    ("Dark Blue", PlotColor::rgb(0, 0, 139)),
-    ("Black", PlotColor::rgb(0, 0, 0)),
-    ("Red", PlotColor::rgb(255, 0, 0)),
+    ("Blue", PlotColor::BLUE),
+    ("Orange", PlotColor::ORANGE),
+    ("Green", PlotColor::GREEN),
+    ("Red", PlotColor::RED),
+    ("Purple", PlotColor::PURPLE),
+    ("Teal", PlotColor::TEAL),
+    ("Black", PlotColor::BLACK),
+    ("Gray", PlotColor::GRAY),
+    ("Dark blue", PlotColor::rgb(0, 0, 139)),
+    ("Bright blue", PlotColor::rgb(0, 0, 255)),
+    ("Bright red", PlotColor::rgb(255, 0, 0)),
+    ("Bright orange", PlotColor::rgb(255, 165, 0)),
+    ("Dark green", PlotColor::rgb(0, 128, 0)),
     ("Yellow", PlotColor::rgb(255, 255, 0)),
-    ("Orange", PlotColor::rgb(255, 165, 0)),
-    ("Green", PlotColor::rgb(0, 128, 0)),
-    ("Blue", PlotColor::rgb(0, 0, 255)),
 ];
 
-/// Trace rendering styles offered by the Plots Ribbon tab.
-pub const PLOT_TRACE_STYLES: &[(PlotTraceStyle, &str)] = &[
-    (PlotTraceStyle::Lines, "Line"),
-    (PlotTraceStyle::Bar, "Bar"),
-    (PlotTraceStyle::Points, "Scatter"),
-    (PlotTraceStyle::LinesAndPoints, "Line + Symbol"),
-    (PlotTraceStyle::Stem, "Stem"),
-    (PlotTraceStyle::Step, "Step"),
+/// Colors of grid lines.
+pub const PLOT_GRID_COLORS: &[(&str, PlotColor)] = &[
+    ("Light gray", PlotColor::LIGHT_GRAY),
+    ("Gray", PlotColor::rgb(161, 163, 166)),
+    ("Dark gray", PlotColor::DARK_GRAY),
+    ("Blue", PlotColor::rgb(160, 196, 228)),
+    ("Green", PlotColor::rgb(163, 209, 163)),
+    ("Red", PlotColor::rgb(238, 170, 170)),
+];
+
+/// Backgrounds of plots; `None` shows the page.
+pub const PLOT_BACKGROUNDS: &[(&str, Option<PlotColor>)] = &[
+    ("None", None),
+    ("White", Some(PlotColor::WHITE)),
+    ("Gray", Some(PlotColor::rgb(240, 240, 240))),
+    ("Blue", Some(PlotColor::rgb(234, 243, 251))),
+    ("Green", Some(PlotColor::rgb(236, 246, 236))),
+    ("Yellow", Some(PlotColor::rgb(255, 250, 226))),
+];
+
+/// Type of a trace with its name, icon, and what it needs or shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceTypeChoice {
+    /// The type.
+    pub style: PlotTraceStyle,
+    /// Name in the menu.
+    pub label: &'static str,
+    /// Picture of the type.
+    pub icon: Icon,
+    /// What the values have to be, where that is not obvious.
+    pub needs: &'static str,
+}
+
+/// Every trace type, the common ones first.
+pub const PLOT_TRACE_TYPES: &[TraceTypeChoice] = &[
+    TraceTypeChoice {
+        style: PlotTraceStyle::Lines,
+        label: "Line",
+        icon: Icon::PlotXy,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Column,
+        label: "Column",
+        icon: Icon::TraceType,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Bar,
+        label: "Bar",
+        icon: Icon::TraceBar,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Stem,
+        label: "Stem",
+        icon: Icon::TraceStem,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Step,
+        label: "Step",
+        icon: Icon::TraceStep,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Waterfall,
+        label: "Waterfall",
+        icon: Icon::TraceWaterfall,
+        needs: "a curve per column",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Error,
+        label: "Error",
+        icon: Icon::TraceError,
+        needs: "2 columns: low, high",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Box,
+        label: "Box",
+        icon: Icon::TraceBox,
+        needs: "a box per row",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Effects,
+        label: "Effects",
+        icon: Icon::TraceEffects,
+        needs: "2 columns: low, high",
+    },
 ];
 
 /// Line dash styles offered by the Plots Ribbon tab.
@@ -426,18 +541,72 @@ pub const PLOT_LINE_STYLES: &[(PlotLineStyle, &str)] = &[
     (PlotLineStyle::Solid, "Solid"),
     (PlotLineStyle::Dashed, "Dashed"),
     (PlotLineStyle::Dotted, "Dotted"),
-    (PlotLineStyle::DashDot, "Dash Dot"),
+    (PlotLineStyle::DashDot, "Dash dot"),
+    (PlotLineStyle::DashDotDot, "Dash dot dot"),
+    (PlotLineStyle::None, "None"),
 ];
 
 /// Point symbol shapes offered by the Plots Ribbon tab.
 pub const PLOT_SYMBOLS: &[(PlotSymbolKind, &str)] = &[
+    (PlotSymbolKind::None, "None"),
     (PlotSymbolKind::Circle, "Circle"),
     (PlotSymbolKind::Square, "Square"),
     (PlotSymbolKind::Diamond, "Diamond"),
+    (PlotSymbolKind::Triangle, "Triangle"),
+    (PlotSymbolKind::Star, "Star"),
+    (PlotSymbolKind::HollowCircle, "Open circle"),
+    (PlotSymbolKind::HollowSquare, "Open square"),
+    (PlotSymbolKind::HollowDiamond, "Open diamond"),
+    (PlotSymbolKind::HollowTriangle, "Open triangle"),
+    (PlotSymbolKind::HollowStar, "Open star"),
     (PlotSymbolKind::Cross, "Cross"),
     (PlotSymbolKind::Plus, "Plus"),
-    (PlotSymbolKind::Triangle, "Triangle"),
 ];
+
+/// Notations of the values on an axis.
+pub const PLOT_TICK_FORMATS: &[(PlotTickFormat, &str)] = &[
+    (PlotTickFormat::Automatic, "Automatic"),
+    (PlotTickFormat::Decimal, "Decimal"),
+    (PlotTickFormat::Scientific, "Scientific"),
+    (PlotTickFormat::Engineering, "Engineering"),
+];
+
+/// Places of the legend; `None` hides it.
+pub const PLOT_LEGENDS: &[(Option<PlotLegendPosition>, &str)] = &[
+    (None, "No legend"),
+    (Some(PlotLegendPosition::TopLeft), "Top left"),
+    (Some(PlotLegendPosition::TopRight), "Top right"),
+    (Some(PlotLegendPosition::BottomLeft), "Bottom left"),
+    (Some(PlotLegendPosition::BottomRight), "Bottom right"),
+];
+
+/// Axis of a plot. In polar plots `X` is the angle and `Y` the radius.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlotAxis {
+    /// Horizontal axis.
+    X,
+    /// Vertical axis.
+    Y,
+    /// Height of a 3D plot.
+    Z,
+}
+
+/// One change to an axis of a plot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlotAxisEdit {
+    /// Switch between a linear and a logarithmic scale.
+    ToggleLogScale,
+    /// Show or hide the grid lines at the ticks.
+    ToggleGridlines,
+    /// Show or hide the tick marks.
+    ToggleTicks,
+    /// Show or hide the values at the ticks.
+    ToggleTickValues,
+    /// Write the values in this notation.
+    SetFormat(PlotTickFormat),
+    /// Write this many decimal places, or as many as needed.
+    SetDecimals(Option<u8>),
+}
 
 /// Surface and contour colormap palettes offered by the Plots Ribbon tab.
 pub const PLOT_COLORMAPS: &[(PlotColorMap, &str)] = &[
@@ -574,10 +743,14 @@ pub enum RibbonAction {
     New,
     /// Open an existing worksheet from disk.
     Open,
+    /// Choose the template of a new worksheet.
+    NewFromTemplate,
     /// Save the active worksheet.
     Save,
     /// Save the active worksheet to a new path.
     SaveAs,
+    /// Save the active worksheet as a template.
+    SaveAsTemplate,
     /// Export all pages of the worksheet to PDF.
     ExportPdfAll,
     /// Export only the current page to PDF.
@@ -598,6 +771,14 @@ pub enum RibbonAction {
     InsertTextBox,
     /// Insert a new full-width text block region.
     InsertTextBlock,
+    /// Cut the selection to the clipboard.
+    Cut,
+    /// Copy the selection to the clipboard.
+    Copy,
+    /// Paste from the clipboard.
+    Paste,
+    /// Select everything in what is being edited, or all regions.
+    SelectAll,
     /// Duplicate the currently selected region.
     DuplicateRegion,
     /// Delete the currently selected region.
@@ -627,6 +808,8 @@ pub enum RibbonAction {
     PrevPage,
     /// Navigate to the next worksheet page.
     NextPage,
+    /// Show the page with this index.
+    GoToPage(usize),
     /// Open the Page Setup modal dialog.
     OpenPageSetup,
     /// Open the Display Settings modal dialog.
@@ -647,6 +830,8 @@ pub enum RibbonAction {
     CycleTheme,
     /// Trigger an immediate full worksheet recalculation.
     RecalculateNow,
+    /// Calculate every block again, also those that are up to date.
+    RecalculateAll,
     /// Open the Find & Replace panel focused on the Find field (Ctrl/Cmd+F).
     OpenFind,
     /// Open the Find & Replace panel focused on the Replace field (Ctrl/Cmd+H).
@@ -657,14 +842,20 @@ pub enum RibbonAction {
     SetGridSize(GridSize),
     /// Toggle the printable page frame overlay.
     TogglePageFrame,
+    /// Show or hide the darker lines of the grid.
+    ToggleMajorGrid,
+    /// Set the color of the paper, or go back to the plain page.
+    SetPageBackground(Option<[u8; 3]>),
+    /// Add an empty line at the insertion mark.
+    AddLine,
+    /// Remove one empty line below the insertion mark.
+    RemoveLine,
+    /// Remove all empty lines between the insertion mark and the next block.
+    CloseGap,
     /// Enter Header/Footer editing for the page header band.
     EditHeader,
     /// Enter Header/Footer editing for the page footer band.
     EditFooter,
-    /// Enter Header/Footer editing for the first-page header slot.
-    EditFirstPageHeader,
-    /// Enter Header/Footer editing for the first-page footer slot.
-    EditFirstPageFooter,
     /// Insert a full-width collapsible area.
     InsertCollapsibleArea,
     /// Toggle collapse/expand of the selected collapsible area.
@@ -673,8 +864,6 @@ pub enum RibbonAction {
     ToggleAreaBorder,
     /// Toggle lock state of the selected collapsible area.
     ToggleAreaLock,
-    /// Insert a forced page break.
-    InsertPageBreak,
     /// Insert an image region from a PNG/JPEG file.
     InsertImage,
     /// Insert an input table defining column vectors.
@@ -687,12 +876,40 @@ pub enum RibbonAction {
     AlignSelection(AlignmentEdge),
     /// Separate overlapping selected regions along an axis.
     SeparateSelection(SeparationAxis),
-    /// Calculate pending/stale regions now (F5).
-    CalculateNow,
     /// Toggle automatic worksheet recalculation.
     ToggleAutoCalculation,
     /// Toggle calculation disablement for the selected region.
     ToggleDisableRegion,
+    /// Hide or show the expression left of the arrow of a symbolic result.
+    ToggleHideSymbolicLhs,
+    /// Open the settings of the selected input control.
+    EditControl,
+    /// Open the dialog for the tag of the selected block.
+    EditTag,
+    /// Switch the spell check of the worksheet on or off.
+    ToggleSpellCheck,
+    /// Check the text in a language.
+    SetProofingLanguage(crate::spelling::Language),
+    /// Select the next unknown word in the text.
+    NextMisspelling,
+    /// Open the window with the user's own words.
+    OpenDictionary,
+    /// Count the right-clicked word as right in this worksheet.
+    IgnoreMisspelling,
+    /// Add the right-clicked word to the user's dictionary.
+    AddToDictionary,
+    /// Follow the link that was right-clicked.
+    OpenLink,
+    /// Copy the address of the link that was right-clicked.
+    CopyLink,
+    /// Open the dialog for the link at the cursor, or for a new one.
+    EditLink,
+    /// Turn the link at the cursor into plain text.
+    RemoveLink,
+    /// Show or hide `name :=` of the selected input control.
+    ToggleControlName,
+    /// Hide or show the keywords of a symbolic result.
+    ToggleHideSymbolicKeywords,
     /// Stop/cancel all pending calculations.
     StopAllCalculations,
     /// Set the index of the first array element (`ORIGIN`).
@@ -703,10 +920,10 @@ pub enum RibbonAction {
     SetCtol(f64),
     /// Set deterministic random seed.
     SetRandomSeed(u64),
-    /// Toggle strict singularity checking.
-    ToggleStrictSingularity,
-    /// Toggle units and constants in symbolic evaluation.
-    ToggleSymbolicUnitsConstants,
+    /// Switch a calculation option of the worksheet on or off.
+    ToggleCalculationOption(CalculationOption),
+    /// Choose which definitions of already used names are marked.
+    SetRedefinitionWarnings(RedefinitionWarnings),
     /// Select the worksheet unit system.
     SetUnitSystem(UnitSystemSetting),
     /// Navigate failing regions (First/Previous/Next/Last Error).
@@ -733,14 +950,20 @@ pub enum RibbonAction {
     PlotSetSymbol(PlotSymbolKind),
     /// Change the active trace color.
     PlotSetColor(PlotColor),
-    /// Toggle base-10 logarithmic scaling on the primary X (or θ) axis.
-    PlotToggleLogX,
-    /// Toggle base-10 logarithmic scaling on the primary Y (or radial) axis.
-    PlotToggleLogY,
+    /// Number of points at which functions are calculated, or automatic.
+    PlotSetPoints(Option<usize>),
+    /// Change one axis of the active plot.
+    PlotEditAxis(PlotAxis, PlotAxisEdit),
+    /// Change the color of the grid lines.
+    PlotSetGridColor(PlotColor),
+    /// Change what is behind the traces; `None` shows the page.
+    PlotSetBackground(Option<PlotColor>),
+    /// Show the legend at a corner, or hide it.
+    PlotSetLegend(Option<PlotLegendPosition>),
+    /// Edit the titles of the plot and its axes, and the names of the traces.
+    PlotOpenTitles,
     /// Toggle crossed-at-origin versus boxed axes.
     PlotToggleBoxedCrossed,
-    /// Toggle plot gridlines.
-    PlotToggleGridlines,
     /// Add a vertical marker line at the plot midpoint or hovered X value.
     PlotAddVerticalMarker,
     /// Add a horizontal marker line at the plot midpoint or hovered Y value.
@@ -749,8 +972,6 @@ pub enum RibbonAction {
     PlotClearMarkers,
     /// Toggle the hover crosshair coordinate readout.
     PlotToggleCrosshair,
-    /// Toggle the plot legend.
-    PlotToggleLegend,
     /// Toggle inline axis-expression placeholders.
     PlotToggleAxisExpressions,
     /// Toggle the searchable All Functions side panel.
@@ -764,6 +985,12 @@ pub enum RibbonAction {
     InsertIncludeWorksheet,
     /// Reload included worksheet definitions and recalculate now.
     ReloadIncludes,
+    /// Open the selected included worksheet.
+    OpenInclude,
+    /// Read the selected included worksheet again.
+    RefreshInclude,
+    /// Keep a copy of the selected included worksheet, or stop using it.
+    ToggleIncludeCopy,
     /// Insert an interactive input control bound to a worksheet variable.
     InsertInputControl(InputControlTool),
     /// Insert a symbolic evaluation arrow (`→`).
@@ -774,12 +1001,6 @@ pub enum RibbonAction {
     InsertProgramStatement(ProgramStatementKind),
     /// Add a keyword or modifier to the symbolic evaluation stack.
     AddSymbolicKeyword(&'static str),
-    /// Remove the active keyword from the symbolic evaluation stack.
-    RemoveSymbolicKeyword,
-    /// Toggle `Hide LHS` on the symbolic evaluation.
-    ToggleHideSymbolicLhs,
-    /// Toggle `Hide Keywords` on the symbolic evaluation.
-    ToggleHideSymbolicKeywords,
     /// Apply an identifier label style to the active token.
     SetLabel(IdentifierLabel),
     /// Apply a per-region (or worksheet default) result-format edit.
@@ -796,15 +1017,6 @@ pub enum RibbonAction {
     MatrixDeleteRow,
     /// Delete the active matrix column.
     MatrixDeleteCol,
-    /// Insert a matrix of the selected visual-picker dimensions.
-    MatrixSetSize {
-        /// Row count.
-        rows: usize,
-        /// Column count.
-        cols: usize,
-    },
-    /// Insert a matrix/vector operator shortcut.
-    InsertMatrixOperator(MatrixOperatorKind),
     /// Insert a built-in math constant symbol.
     InsertConstant(&'static str),
     /// Toggle filled color bands on the active contour plot.
@@ -830,8 +1042,10 @@ pub enum RibbonAction {
 /// Pure UI state owned by the Ribbon controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RibbonState {
-    /// Currently selected Ribbon tab.
+    /// Tab the user chose last. Use [`Self::visible_tab`] for the one to show.
     pub active_tab: RibbonTab,
+    /// The always-present tab to fall back to when a contextual one disappears.
+    pub base_tab: RibbonTab,
     /// Selected numeric display style.
     pub number_format: NumberFormatStyle,
     /// Display precision clamped to [`MIN_PRECISION`]..=[`MAX_PRECISION`].
@@ -845,7 +1059,8 @@ pub struct RibbonState {
 impl Default for RibbonState {
     fn default() -> Self {
         Self {
-            active_tab: RibbonTab::Math,
+            active_tab: RibbonTab::default(),
+            base_tab: RibbonTab::default(),
             number_format: NumberFormatStyle::General,
             precision: DEFAULT_PRECISION,
             simplify_units: true,
@@ -858,6 +1073,21 @@ impl RibbonState {
     /// Switch the active Ribbon tab.
     pub fn select_tab(&mut self, tab: RibbonTab) {
         self.active_tab = tab;
+        if !tab.is_contextual() {
+            self.base_tab = tab;
+        }
+    }
+
+    /// The tab to show while the contextual tabs in `context` are available.
+    ///
+    /// A contextual tab stays chosen while it is hidden, so selecting another
+    /// plot brings the Plot tab back.
+    pub fn visible_tab(&self, context: &[RibbonTab]) -> RibbonTab {
+        if self.active_tab.is_contextual() && !context.contains(&self.active_tab) {
+            self.base_tab
+        } else {
+            self.active_tab
+        }
     }
 
     /// Update display precision, clamping to `1..=15`.
@@ -1364,35 +1594,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ribbon_tabs_all_and_indices_are_consistent() {
-        assert_eq!(RibbonTab::ALL.len(), 9);
+    fn ribbon_tabs_are_named_and_split_into_fixed_and_contextual() {
+        let labels: Vec<_> = RibbonTab::ALL.iter().map(|tab| tab.label()).collect();
         assert_eq!(
-            RibbonTab::ALL,
-            &[
-                RibbonTab::Math,
-                RibbonTab::InputOutput,
-                RibbonTab::Functions,
-                RibbonTab::MatricesTables,
-                RibbonTab::Plots,
-                RibbonTab::Formatting,
-                RibbonTab::TextFormatting,
-                RibbonTab::Calculation,
-                RibbonTab::Document
-            ]
+            labels,
+            ["Insert", "Math", "Text", "Results", "Calculate", "Page"]
         );
-        assert_eq!(RibbonTab::Formatting.label(), "Math Formatting");
-        assert_eq!(RibbonTab::Calculation.label(), "Calculation");
-        assert_eq!(RibbonTab::Plots.label(), "Plots");
-        assert_eq!(RibbonTab::Functions.label(), "Functions");
-        assert_eq!(RibbonTab::InputOutput.label(), "Input/Output");
-        for (expected_idx, &tab) in RibbonTab::ALL.iter().enumerate() {
-            assert_eq!(tab.index(), expected_idx);
-            assert!(!tab.label().is_empty());
-        }
-        assert_eq!(RibbonTab::TextFormatting.label(), "Text Formatting");
-        assert_eq!(RibbonTab::Plots.label(), "Plots");
-        assert_eq!(RibbonTab::default(), RibbonTab::Math);
-        assert_eq!(InputControlTool::ALL.len(), 5);
+        assert!(RibbonTab::ALL.iter().all(|tab| !tab.is_contextual()));
+        assert!(RibbonTab::CONTEXTUAL.iter().all(|tab| tab.is_contextual()));
+        assert_eq!(RibbonTab::default(), RibbonTab::Insert);
+        assert_eq!(InputControlTool::ALL.len(), 7);
         for &tool in InputControlTool::ALL {
             assert!(!tool.label().is_empty());
         }
@@ -1485,13 +1696,18 @@ mod tests {
     #[test]
     fn ribbon_state_tab_switching_and_precision_clamping() {
         let mut state = RibbonState::default();
-        assert_eq!(state.active_tab, RibbonTab::Math);
+        assert_eq!(state.active_tab, RibbonTab::Insert);
         assert_eq!(state.precision, DEFAULT_PRECISION);
 
-        state.select_tab(RibbonTab::Formatting);
-        assert_eq!(state.active_tab, RibbonTab::Formatting);
-        state.select_tab(RibbonTab::Document);
-        assert_eq!(state.active_tab, RibbonTab::Document);
+        // A contextual tab hides with its selection and comes back with it.
+        state.select_tab(RibbonTab::Page);
+        state.select_tab(RibbonTab::Plot);
+        assert_eq!(state.visible_tab(&[RibbonTab::Plot]), RibbonTab::Plot);
+        assert_eq!(state.visible_tab(&[]), RibbonTab::Page);
+        assert_eq!(state.visible_tab(&[RibbonTab::Area]), RibbonTab::Page);
+        assert_eq!(state.visible_tab(&[RibbonTab::Plot]), RibbonTab::Plot);
+        state.select_tab(RibbonTab::Math);
+        assert_eq!(state.visible_tab(&[RibbonTab::Plot]), RibbonTab::Math);
 
         state.set_precision(0);
         assert_eq!(state.precision, MIN_PRECISION);
@@ -1508,7 +1724,8 @@ mod tests {
     #[test]
     fn ribbon_state_to_format_options_maps_all_styles_and_toggles() {
         let mut state = RibbonState {
-            active_tab: RibbonTab::Formatting,
+            active_tab: RibbonTab::Results,
+            base_tab: RibbonTab::Results,
             number_format: NumberFormatStyle::General,
             precision: 6,
             simplify_units: true,

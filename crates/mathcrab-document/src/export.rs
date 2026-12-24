@@ -6,7 +6,7 @@
 //! - [`worksheet_to_html`] emits a complete HTML document with an embedded
 //!   stylesheet, typeset MathML for math regions and embedded math, styled rich
 //!   text runs, inline SVG plots, images, input tables, collapsible areas,
-//!   solve blocks, page breaks, and header/footer dynamic fields.
+//!   solve blocks, and header/footer dynamic fields.
 //! - [`worksheet_to_rtf`] emits a complete RTF 1 document with styled rich
 //!   text, linear math notation with evaluated results, plot equation
 //!   summaries, tables, and header/footer fields.
@@ -18,12 +18,12 @@ use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranchKind, Environment, Expr, FormatOptions, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, Number, NumericEval, ProgramStep, Statement,
-    SymbolicKeyword, Value, format_value, format_value_in_unit, is_valid_identifier,
+    IterationBounds, LimitDirection, LogicalOp, NameLabel, Number, NumericEval, ProgramStep,
+    Statement, SymbolicKeyword, Value, format_value, format_value_in_unit, is_valid_identifier,
 };
 use mathcrab_plot::{
     AxisOverrideExpressions, Color as PlotColor, PlotDrawOp, PlotLayoutOptions, PlotLimits,
-    PlotScene, Stroke as PlotStroke, SymbolKind as PlotSymbolKind, TextAnchor,
+    PlotScene, Stroke as PlotStroke, SymbolKind as PlotSymbolKind, SymbolShape, TextAnchor,
     evaluate_plot_with_env, layout_plot, resolve_axis_expressions,
 };
 
@@ -33,8 +33,8 @@ use crate::richtext::{
 use crate::symbolic::{SymbolicSeeds, symbolic_result_expr};
 use crate::{
     Area, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent,
-    ImageContent, ImageFormat, ImageSource, PlotRegion, Position, Region, RegionKind, Size,
-    SolveBlock, SolveBlockRole, TableData, Worksheet,
+    ImageContent, ImageFormat, ImageSource, LinkTarget, PlotRegion, Position, Region, RegionKind,
+    Size, SolveBlock, SolveBlockRole, TableData, Worksheet,
 };
 
 /// Header/footer field context for HTML and RTF export.
@@ -151,9 +151,14 @@ pub fn worksheet_to_html_with_context(worksheet: &Worksheet, context: &ExportCon
     for (page_index, page) in worksheet.pages.iter().enumerate() {
         let width = finite_positive(page.width, 612.0);
         let height = finite_positive(page.height, 792.0);
+        let paper = worksheet
+            .page_presentation
+            .background_html()
+            .map(|color| format!(";background:{color}"))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "<section class=\"page\" data-page=\"{}\" style=\"width:{:.2}pt;height:{:.2}pt\">",
+            "<section class=\"page\" data-page=\"{}\" style=\"width:{:.2}pt;height:{:.2}pt{paper}\">",
             page_index + 1,
             width,
             height
@@ -390,11 +395,11 @@ fn evaluate_worksheet(worksheet: &Worksheet, render_plots: bool) -> Evaluation {
         .evaluation_order_math()
         .iter()
         .any(|item| item.statement().symbolic().is_some())
-        .then(SymbolicSeeds::default);
+        .then(|| SymbolicSeeds::for_settings(&worksheet.calculation));
     let mut run = |env: &mut Environment, id: u64, statement: &Statement| {
         let resolved = match &seeds {
             Some(seeds) => seeds.resolve(statement),
-            None => SymbolicSeeds::default().resolve(statement),
+            None => SymbolicSeeds::for_settings(&worksheet.calculation).resolve(statement),
         };
         let symbolic_ok = match resolved.symbolic_text() {
             Some(text) => {
@@ -1040,6 +1045,9 @@ fn render_region_html_at(
     }
     let explicit = worksheet.region_size(region.id);
     let mut style_attr = String::new();
+    if let Some(tag) = link_target_tag(worksheet, region) {
+        let _ = write!(style_attr, " id=\"{}\"", escape_attr(tag));
+    }
     if !contained {
         style_attr.push_str(" style=\"");
         let mut property = |name: &str, value: f32| {
@@ -1071,13 +1079,20 @@ fn render_region_html_at(
                 style_attr
             );
             out.push_str(&mathml_statement(statement));
-            append_html_statement_results(statement, region.id, evaluation, options, out);
+            append_html_statement_results(
+                statement,
+                region.display_unit.as_deref(),
+                region.id,
+                evaluation,
+                options,
+                out,
+            );
             out.push_str("</div>\n");
         }
         RegionKind::Text(text) => {
             let _ = writeln!(
                 out,
-                "<div class=\"{}\">{}<pre class=\"plain-text\">{}</pre></div>",
+                "<div class=\"{}\"{}><pre class=\"plain-text\">{}</pre></div>",
                 class("text-region"),
                 style_attr,
                 escape_html(text)
@@ -1085,7 +1100,17 @@ fn render_region_html_at(
         }
         RegionKind::RichText(document) => {
             let _ = write!(out, "<div class=\"{}\"{}>", class("rich-text"), style_attr);
+            if let Some(background) = &document.background {
+                let _ = write!(
+                    out,
+                    "<div style=\"background-color:{}\">",
+                    escape_attr(&css_color(background))
+                );
+            }
             render_rich_text_html(document, evaluation, options, out);
+            if document.background.is_some() {
+                out.push_str("</div>");
+            }
             out.push_str("</div>\n");
         }
         RegionKind::Plot(plot) => {
@@ -1125,13 +1150,6 @@ fn render_region_html_at(
             render_solve_block_html(worksheet, block, evaluation, options, out, depth + 1);
             out.push_str("</div>\n");
         }
-        RegionKind::PageBreak => {
-            if contained {
-                out.push_str("<div class=\"page-break contained\"></div>\n");
-            } else {
-                out.push_str("<div class=\"page-break\"></div>\n");
-            }
-        }
         RegionKind::Image(image) => {
             let _ = writeln!(
                 out,
@@ -1154,7 +1172,7 @@ fn render_region_html_at(
         RegionKind::Include(include) => {
             let _ = writeln!(
                 out,
-                "<div class=\"{}\">{}Included worksheet: <code>{}</code></div>",
+                "<div class=\"{}\"{}>Included worksheet: <code>{}</code></div>",
                 class("include-region"),
                 style_attr,
                 escape_html(&include.path)
@@ -1224,6 +1242,7 @@ fn needs_result_arrow(statement: &Statement) -> bool {
 /// Append the symbolic and then the numeric result of a statement.
 fn append_html_statement_results(
     statement: &Statement,
+    unit: Option<&str>,
     id: u64,
     evaluation: &Evaluation,
     options: &FormatOptions,
@@ -1238,16 +1257,22 @@ fn append_html_statement_results(
         && !matches!(symbolic, Some(Err(_)))
         && let Some(result) = evaluation.results.get(&id)
     {
-        append_html_result(statement, result, options, out);
+        append_html_result(statement, unit, result, options, out);
     }
 }
 
-/// Value text in the unit chained behind a symbolic evaluation, if any.
-fn result_text(statement: &Statement, value: &Value, options: &FormatOptions) -> String {
+/// Value text in `unit`, or in the one chained behind a symbolic evaluation.
+fn result_text(
+    statement: &Statement,
+    unit: Option<&str>,
+    value: &Value,
+    options: &FormatOptions,
+) -> String {
     statement
         .chained_numeric()
-        .and_then(NumericEval::unit_symbol)
-        .and_then(|unit| format_value_in_unit(value, unit, options).ok())
+        .and_then(NumericEval::unit_text)
+        .or_else(|| unit.map(str::to_string))
+        .and_then(|unit| format_value_in_unit(value, &unit, options).ok())
         .unwrap_or_else(|| format_value(value, options))
 }
 
@@ -1285,6 +1310,7 @@ fn append_html_symbolic_result(
 
 fn append_html_result(
     statement: &Statement,
+    unit: Option<&str>,
     result: &Result<Value, String>,
     options: &FormatOptions,
     out: &mut String,
@@ -1294,7 +1320,7 @@ fn append_html_result(
             let _ = write!(
                 out,
                 "<span class=\"result\"> = {}</span>",
-                escape_html(&result_text(statement, value, options))
+                escape_html(&result_text(statement, unit, value, options))
             );
         }
         Err(error) => {
@@ -1315,9 +1341,11 @@ fn render_rich_text_html(
 ) {
     let mut numbered_counter = 0usize;
     for paragraph in &document.paragraphs {
+        let look = crate::TextStyle::built_in(paragraph.style.style_name);
         let class = match paragraph.style.style_name {
-            crate::NamedTextStyle::Normal => "rt-paragraph",
+            crate::NamedTextStyle::Normal | crate::NamedTextStyle::Custom(_) => "rt-paragraph",
             crate::NamedTextStyle::Title => "rt-paragraph rt-title",
+            crate::NamedTextStyle::Subtitle => "rt-paragraph rt-subtitle",
             crate::NamedTextStyle::Heading1 => "rt-paragraph rt-heading1",
             crate::NamedTextStyle::Heading2 => "rt-paragraph rt-heading2",
             crate::NamedTextStyle::Heading3 => "rt-paragraph rt-heading3",
@@ -1349,25 +1377,32 @@ fn render_rich_text_html(
         for inline in &paragraph.inlines {
             match inline {
                 InlineNode::Run { text, style } => {
-                    out.push_str(&html_run(text, style));
+                    out.push_str(&html_run(text, &completed(style, &look)));
                 }
                 InlineNode::Hyperlink { url, runs } => {
                     let _ = write!(out, "<a href=\"{}\">", escape_attr(url));
                     for run in runs {
-                        out.push_str(&html_run(&run.text, &run.style));
+                        out.push_str(&html_run(&run.text, &completed(&run.style, &look)));
                     }
                     out.push_str("</a>");
                 }
                 InlineNode::EmbeddedMath { id, statement } => {
                     out.push_str("<span class=\"inline-math\">");
                     out.push_str(&mathml_statement(statement));
-                    append_html_statement_results(statement, *id, evaluation, options, out);
+                    append_html_statement_results(statement, None, *id, evaluation, options, out);
                     out.push_str("</span>");
                 }
             }
         }
         out.push_str("</p>\n");
     }
+}
+
+/// `style` with what it leaves to the style of its paragraph.
+fn completed(style: &TextRunStyle, look: &crate::TextStyle) -> TextRunStyle {
+    let mut style = style.clone();
+    look.complete(&mut style);
+    style
 }
 
 fn html_run(text: &str, style: &TextRunStyle) -> String {
@@ -1673,76 +1708,7 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                 size,
                 color,
             } => {
-                let r = size.max(0.5);
-                let color_hex = plot_color_hex(*color);
-                match symbol {
-                    PlotSymbolKind::Circle => {
-                        out.push_str("<circle");
-                        push_lengths([("cx", center.x), ("cy", center.y), ("r", r)], out);
-                        push_svg_fill(*color, out);
-                        out.push_str("/>\n");
-                    }
-                    PlotSymbolKind::Square => {
-                        let _ = writeln!(
-                            out,
-                            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{color_hex}\"{}/>",
-                            center.x - r,
-                            center.y - r,
-                            r * 2.0,
-                            r * 2.0,
-                            svg_opacity_attr(*color)
-                        );
-                    }
-                    PlotSymbolKind::Diamond => {
-                        let _ = writeln!(
-                            out,
-                            "<polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{color_hex}\"{}/>",
-                            center.x,
-                            center.y - r,
-                            center.x + r,
-                            center.y,
-                            center.x,
-                            center.y + r,
-                            center.x - r,
-                            center.y,
-                            svg_opacity_attr(*color)
-                        );
-                    }
-                    PlotSymbolKind::Triangle => {
-                        let _ = writeln!(
-                            out,
-                            "<polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{color_hex}\"{}/>",
-                            center.x,
-                            center.y - r,
-                            center.x + r,
-                            center.y + r,
-                            center.x - r,
-                            center.y + r,
-                            svg_opacity_attr(*color)
-                        );
-                    }
-                    PlotSymbolKind::Cross | PlotSymbolKind::Plus => {
-                        let lines = if *symbol == PlotSymbolKind::Cross {
-                            [
-                                (center.x - r, center.y - r, center.x + r, center.y + r),
-                                (center.x - r, center.y + r, center.x + r, center.y - r),
-                            ]
-                        } else {
-                            [
-                                (center.x - r, center.y, center.x + r, center.y),
-                                (center.x, center.y - r, center.x, center.y + r),
-                            ]
-                        };
-                        for (x1, y1, x2, y2) in lines {
-                            let _ = writeln!(
-                                out,
-                                "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{color_hex}\" stroke-width=\"{:.2}\"{}/>",
-                                (r * 0.35).max(0.5),
-                                svg_opacity_attr(*color)
-                            );
-                        }
-                    }
-                }
+                push_svg_symbol(*symbol, *center, size.max(0.5), *color, out);
             }
             PlotDrawOp::Text {
                 position,
@@ -1778,6 +1744,57 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
         }
     }
     out.push_str("</svg>\n");
+}
+
+fn push_svg_symbol(
+    symbol: PlotSymbolKind,
+    center: mathcrab_plot::Point,
+    size: f64,
+    color: PlotColor,
+    out: &mut String,
+) {
+    let outline = PlotStroke::new(
+        color,
+        mathcrab_plot::symbol_line_width(size),
+        mathcrab_plot::LineStyle::Solid,
+    );
+    let paint = |filled: bool, out: &mut String| {
+        if filled {
+            push_svg_fill(color, out);
+        } else {
+            out.push_str(" fill=\"none\"");
+            push_svg_stroke(outline, out);
+        }
+        out.push_str("/>\n");
+    };
+    match mathcrab_plot::symbol_shape(symbol, center, size) {
+        None => {}
+        Some(SymbolShape::Circle {
+            center,
+            radius,
+            filled,
+        }) => {
+            out.push_str("<circle");
+            push_lengths([("cx", center.x), ("cy", center.y), ("r", radius)], out);
+            paint(filled, out);
+        }
+        Some(SymbolShape::Polygon { points, filled }) => {
+            out.push_str("<polygon points=\"");
+            push_points(&points, out);
+            out.push('"');
+            paint(filled, out);
+        }
+        Some(SymbolShape::Strokes(strokes)) => {
+            for [from, to] in strokes {
+                out.push_str("<line");
+                push_lengths(
+                    [("x1", from.x), ("y1", from.y), ("x2", to.x), ("y2", to.y)],
+                    out,
+                );
+                paint(false, out);
+            }
+        }
+    }
 }
 
 fn push_points(points: &[mathcrab_plot::Point], out: &mut String) {
@@ -1893,6 +1910,13 @@ fn plot_color_hex(color: PlotColor) -> String {
 // ---------------------------------------------------------------------------
 
 fn escape_xml(text: &str) -> Cow<'_, str> {
+    match NameLabel::strip_all(text) {
+        Cow::Borrowed(text) => escape_markup(text),
+        Cow::Owned(text) => Cow::Owned(escape_markup(&text).into_owned()),
+    }
+}
+
+fn escape_markup(text: &str) -> Cow<'_, str> {
     let is_special = |byte: u8| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\'');
     if !text.bytes().any(is_special) {
         return Cow::Borrowed(text);
@@ -1924,6 +1948,9 @@ fn mathml_definition_head(statement: &Statement) -> String {
     match statement {
         Statement::Define { name, .. } => format!("<mi>{}</mi><mo>:=</mo>", escape_xml(name)),
         Statement::GlobalDefine { name, .. } => format!("<mi>{}</mi><mo>≡</mo>", escape_xml(name)),
+        Statement::DefineElements { target, .. } => {
+            format!("{}<mo>:=</mo>", mathml_expr(target))
+        }
         Statement::DefineFunction { name, params, .. } => {
             let params = params
                 .iter()
@@ -1976,6 +2003,7 @@ fn mathml_statement(statement: &Statement) -> String {
     let body = match statement {
         Statement::Define { expr, .. }
         | Statement::GlobalDefine { expr, .. }
+        | Statement::DefineElements { expr, .. }
         | Statement::DefineFunction { body: expr, .. } => format!(
             "<mrow>{}{}</mrow>",
             mathml_definition_head(statement),
@@ -2001,6 +2029,7 @@ fn mathml_statement(statement: &Statement) -> String {
             );
             format!("<mrow>{}{tail}</mrow>", mathml_definition_head(base))
         }
+        Statement::ShownDefinition { base, .. } => return mathml_statement(base),
         Statement::Evaluate(expr) => mathml_expr(expr),
     };
     format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"inline\">{body}</math>")
@@ -2414,6 +2443,9 @@ fn collect_rtf_colors(worksheet: &Worksheet) -> Vec<(u8, u8, u8)> {
         }
     }
     fn collect_document(document: &RichTextDocument, colors: &mut Vec<(u8, u8, u8)>) {
+        if let Some(rgb) = document.background.as_deref().and_then(parse_hex_rgb) {
+            push_unique(colors, rgb);
+        }
         for paragraph in &document.paragraphs {
             for inline in &paragraph.inlines {
                 match inline {
@@ -2490,7 +2522,7 @@ fn rtf_color_index(value: Option<&str>, colors: &[(u8, u8, u8)]) -> usize {
 
 fn rtf_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    for ch in NameLabel::strip_all(text).chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '{' => out.push_str("\\{"),
@@ -2511,6 +2543,29 @@ fn rtf_escape(text: &str) -> String {
     out
 }
 
+/// The tag of a block if links lead to it: of several blocks with the same tag
+/// only the first counts.
+fn link_target_tag<'a>(worksheet: &Worksheet, region: &'a Region) -> Option<&'a str> {
+    let tag = region.tag.as_deref()?;
+    let first = worksheet.block_with_tag(tag)?;
+    (first.id == region.id).then_some(tag)
+}
+
+/// Bookmark for a tag in a word processor, where names are at most 40 letters,
+/// digits and underscores.
+fn rtf_bookmark(tag: &str) -> String {
+    let readable: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(24)
+        .collect();
+    // FNV-1a, so that shortened or replaced names stay different.
+    let hash = tag.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    format!("tag_{readable}_{hash:08x}")
+}
+
 fn render_region_rtf(
     worksheet: &Worksheet,
     region: &Region,
@@ -2523,9 +2578,19 @@ fn render_region_rtf(
     if depth > 32 {
         return;
     }
+    if let Some(tag) = link_target_tag(worksheet, region) {
+        let name = rtf_bookmark(tag);
+        let _ = writeln!(out, "{{\\*\\bkmkstart {name}}}{{\\*\\bkmkend {name}}}");
+    }
     match &region.kind {
         RegionKind::Math(statement) => {
-            let text = statement_with_results(statement, region.id, evaluation, options);
+            let text = statement_with_results(
+                statement,
+                region.display_unit.as_deref(),
+                region.id,
+                evaluation,
+                options,
+            );
             let _ = writeln!(out, "\\pard\\plain\\f0\\fs22 {}\\par", rtf_escape(&text));
         }
         RegionKind::Text(text) => {
@@ -2606,7 +2671,6 @@ fn render_region_rtf(
                 );
             }
         }
-        RegionKind::PageBreak => out.push_str("\\page\n"),
         RegionKind::Image(image) => {
             let _ = writeln!(
                 out,
@@ -2685,9 +2749,14 @@ fn render_rich_text_rtf(
     out: &mut String,
 ) {
     let mut numbered_counter = 0usize;
+    let shading = match rtf_color_index(document.background.as_deref(), colors) {
+        index if document.background.is_some() && index > 1 => format!("\\cbpat{index}"),
+        _ => String::new(),
+    };
     for paragraph in &document.paragraphs {
         render_paragraph_rtf(
             paragraph,
+            &shading,
             evaluation,
             options,
             colors,
@@ -2699,6 +2768,7 @@ fn render_rich_text_rtf(
 
 fn render_paragraph_rtf(
     paragraph: &Paragraph,
+    shading: &str,
     _evaluation: &Evaluation,
     _options: &FormatOptions,
     colors: &[(u8, u8, u8)],
@@ -2711,15 +2781,13 @@ fn render_paragraph_rtf(
         TextAlignment::Right => "\\qr",
         TextAlignment::Justify => "\\qj",
     };
-    let size = match paragraph.style.style_name {
-        crate::NamedTextStyle::Title => 36,
-        crate::NamedTextStyle::Heading1 => 28,
-        crate::NamedTextStyle::Heading2 => 24,
-        crate::NamedTextStyle::Heading3 => 22,
-        crate::NamedTextStyle::Normal => 22,
-    };
+    let look = crate::TextStyle::built_in(paragraph.style.style_name);
+    let size = look.format.font_size.map_or(22.0, |size| size * 2.0);
     let indent = u32::from(paragraph.style.indent_level) * 360;
-    let _ = write!(out, "\\pard\\plain\\f0{align}\\fs{size}\\li{indent} ");
+    let _ = write!(
+        out,
+        "\\pard\\plain\\f0{align}\\fs{size}\\li{indent}{shading} "
+    );
     match paragraph.style.list_kind {
         ListKind::Bullet => out.push_str("\\bullet  "),
         ListKind::Numbered => {
@@ -2731,14 +2799,19 @@ fn render_paragraph_rtf(
     for inline in &paragraph.inlines {
         match inline {
             InlineNode::Run { text, style } => {
-                out.push_str(&rtf_run(text, style, colors));
+                out.push_str(&rtf_run(text, &completed(style, &look), colors));
             }
             InlineNode::Hyperlink { url, runs } => {
-                out.push_str("{\\field{\\*\\fldinst HYPERLINK \"");
-                out.push_str(&rtf_escape(url));
+                out.push_str("{\\field{\\*\\fldinst HYPERLINK ");
+                if let LinkTarget::Tag(tag) = LinkTarget::parse(url) {
+                    let _ = write!(out, "\\\\l \"{}", rtf_bookmark(&tag));
+                } else {
+                    out.push('"');
+                    out.push_str(&rtf_escape(url));
+                }
                 out.push_str("\"}{\\fldrslt ");
                 for run in runs {
-                    out.push_str(&rtf_run(&run.text, &run.style, colors));
+                    out.push_str(&rtf_run(&run.text, &completed(&run.style, &look), colors));
                 }
                 out.push_str("}}");
             }
@@ -2806,6 +2879,7 @@ fn rtf_run(text: &str, style: &TextRunStyle, colors: &[(u8, u8, u8)]) -> String 
 /// Linear text of a statement followed by its symbolic and numeric results.
 fn statement_with_results(
     statement: &Statement,
+    unit: Option<&str>,
     id: u64,
     evaluation: &Evaluation,
     options: &FormatOptions,
@@ -2829,7 +2903,7 @@ fn statement_with_results(
     if statement.shows_value() {
         match evaluation.results.get(&id) {
             Some(Ok(value)) => {
-                let _ = write!(text, " = {}", result_text(statement, value, options));
+                let _ = write!(text, " = {}", result_text(statement, unit, value, options));
             }
             Some(Err(error)) => {
                 let _ = write!(text, " (error: {error})");
@@ -2858,6 +2932,9 @@ fn statement_linear(statement: &Statement) -> String {
     match statement {
         Statement::Define { name, expr } => format!("{name} := {}", expr_linear(expr)),
         Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", expr_linear(expr)),
+        Statement::DefineElements { target, expr } => {
+            format!("{} := {}", expr_linear(target), expr_linear(expr))
+        }
         Statement::DefineFunction { name, params, body } => {
             format!("{name}({}) := {}", params.join(", "), expr_linear(body))
         }
@@ -2866,6 +2943,7 @@ fn statement_linear(statement: &Statement) -> String {
             let head = match &**base {
                 Statement::Define { name, .. } => format!("{name} := "),
                 Statement::GlobalDefine { name, .. } => format!("{name} ≡ "),
+                Statement::DefineElements { target, .. } => format!("{} := ", expr_linear(target)),
                 Statement::DefineFunction { name, params, .. } => {
                     format!("{name}({}) := ", params.join(", "))
                 }
@@ -2873,6 +2951,7 @@ fn statement_linear(statement: &Statement) -> String {
             };
             head + &symbolic_linear(base.expr(), &symbolic.keywords)
         }
+        Statement::ShownDefinition { base, .. } => statement_linear(base),
         Statement::Evaluate(expr) => expr_linear(expr),
     }
 }
@@ -3228,14 +3307,9 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .hf-right { grid-column: -2; }
 .region { position: absolute; box-sizing: border-box; padding: 2pt; }
 .region.contained { position: static; display: block; padding: 2pt 0; }
-.page-break.contained { position: static; margin: 4pt 0; }
 .math-region { font-size: 12pt; }
 .plain-text { margin: 0; font-family: Helvetica, Arial, sans-serif; font-size: 12pt; white-space: pre-wrap; }
 .rich-text p { margin: 0 0 0.35em; white-space: pre-wrap; }
-.rt-title { font-size: 22pt; font-weight: 600; }
-.rt-heading1 { font-size: 17pt; font-weight: 600; }
-.rt-heading2 { font-size: 15pt; font-weight: 600; }
-.rt-heading3 { font-size: 13pt; font-weight: 600; }
 .result { color: #1a5fb4; }
 .result.error { color: #b00020; }
 .inline-result { color: #1a5fb4; font-size: 0.85em; }
@@ -3255,13 +3329,11 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .control-region { font-size: 10pt; border: 0.5pt solid #9aa7b8; background: #f8fafc; padding: 2pt 4pt; }
 .control-label { font-weight: 600; }
 .control-value { color: #1a5fb4; }
-.page-break { position: absolute; left: 0; right: 0; top: 0; border-top: 1px dashed #b55; }
 math { font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", serif; }
 a { color: #1a5fb4; }
 @media print {
   body { background: #fff; padding: 0; }
   .page { margin: 0; box-shadow: none; }
-  .page-break { display: none; }
 }
 "#;
 

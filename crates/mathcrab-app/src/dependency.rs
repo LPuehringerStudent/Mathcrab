@@ -10,7 +10,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mathcrab_core::{Expr, Statement, function_doc, lookup_unit_info, prime_derivative_bases};
+use mathcrab_core::{
+    Expr, NameLabel, Statement, function_doc, lookup_unit_info, prime_derivative_bases,
+};
 
 /// Stable identifier for a worksheet region.
 pub type RegionId = u64;
@@ -113,6 +115,23 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
     let _ = region;
     let statement = statement.base();
     let mut symbols = StatementSymbols::default();
+    if !statement.symbolically_cleared_names().is_empty() {
+        // The values stay as they are.
+        return symbols;
+    }
+    let cleared = statement.cleared_names();
+    if !cleared.is_empty() {
+        // What follows depends on it as on a definition.
+        symbols.defines = cleared
+            .into_iter()
+            .map(|name| SymbolDef {
+                name: name.to_string(),
+                kind: SymbolKind::Variable,
+                params: Vec::new(),
+            })
+            .collect();
+        return symbols;
+    }
     let body = match statement {
         Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
             symbols.defines.push(SymbolDef {
@@ -144,12 +163,24 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
             }
             Some(expr)
         }
+        Statement::DefineElements { target, expr } => {
+            symbols
+                .defines
+                .extend(target.element_target().map(|(name, _)| SymbolDef {
+                    name: name.to_string(),
+                    kind: SymbolKind::Variable,
+                    params: Vec::new(),
+                }));
+            // The indices, and the array as it was before.
+            symbols.references = collect_references(target, &mut symbols.truncated);
+            Some(expr)
+        }
         other => Some(other.expr()),
     };
 
     if let Some(expr) = body {
         let references = collect_references(expr, &mut symbols.truncated);
-        symbols.references = references;
+        symbols.references.extend(references);
     }
 
     let defines_function = matches!(statement, Statement::DefineFunction { .. });
@@ -157,22 +188,29 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
         Statement::DefineFunction { name, .. } => Some(name.as_str()),
         _ => None,
     };
-    let params: BTreeSet<&str> = symbols.params.iter().map(String::as_str).collect();
+    let own_name = own_name.map(NameLabel::base);
+    let params: BTreeSet<&str> = symbols
+        .params
+        .iter()
+        .map(|param| NameLabel::base(param))
+        .collect();
 
     let mut free: BTreeSet<SymbolRef> = BTreeSet::new();
     let mut captured: BTreeSet<SymbolRef> = BTreeSet::new();
     let mut self_refs: BTreeSet<SymbolRef> = BTreeSet::new();
     for reference in &symbols.references {
-        if defines_function {
-            if params.contains(reference.name.as_str()) {
+        let (name, label) = NameLabel::split(&reference.name);
+        // `m` labelled as a unit is not the parameter `m`.
+        if defines_function && label.is_none_or(NameLabel::names_definition) {
+            if params.contains(name) {
                 continue;
             }
-            if let Some(own) = own_name
-                && reference.name == own
-            {
+            if own_name == Some(name) {
                 self_refs.insert(reference.clone());
                 continue;
             }
+        }
+        if defines_function {
             captured.insert(reference.clone());
         }
         free.insert(reference.clone());
@@ -288,6 +326,16 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
     references
 }
 
+/// Every name that occurs in `expressions`.
+pub(crate) fn expression_names(expressions: &[Expr]) -> BTreeSet<String> {
+    let mut truncated = false;
+    expressions
+        .iter()
+        .flat_map(|expr| collect_references(expr, &mut truncated))
+        .map(|reference| reference.name)
+        .collect()
+}
+
 /// Merge symbol summaries from multiple statements attached to one region.
 fn merge_statement_symbols(region: RegionId, statements: &[Statement]) -> StatementSymbols {
     let mut merged = StatementSymbols::default();
@@ -324,6 +372,8 @@ pub fn is_builtin_constant_or_unit(name: &str) -> bool {
             | "j"
             | "γ"
             | "Catalan"
+            | "NaN"
+            | "undefined"
             | "∞"
             | "infinity"
             | "ORIGIN"
@@ -413,17 +463,42 @@ pub fn is_builtin_function(name: &str) -> bool {
             | "stiffb"
             | "sbval"
             | "odesolve"
+            | "pdesolve"
+            | "bulstoer"
+            | "bdf"
+            | "adamsbdf"
+            | "stiffr"
+            | "statespace"
+            | "bvalfit"
+            | "jacob"
+            | "multigrid"
+            | "relax"
+            | "numol"
     )
 }
 
+/// `v[i] := …` needs no earlier `v`.
+fn starts_an_array(statements: &[Statement], name: &str) -> bool {
+    statements.iter().any(|statement| {
+        matches!(statement.base(), Statement::DefineElements { .. })
+            && statement.defined_name() == Some(name)
+    })
+}
+
 fn is_resolved_builtin(reference: &SymbolRef) -> bool {
+    let name = match NameLabel::split(&reference.name) {
+        // Only the worksheet can define what is labelled as a variable.
+        (name, Some(NameLabel::Variable)) => {
+            return matches!(name, "ORIGIN" | "TOL" | "CTOL");
+        }
+        (name, _) => name,
+    };
     match reference.kind {
-        SymbolKind::Variable => is_builtin_constant_or_unit(&reference.name),
+        SymbolKind::Variable => is_builtin_constant_or_unit(name),
         SymbolKind::Function => {
-            is_builtin_function(&reference.name)
-                || is_builtin_constant_or_unit(&reference.name)
-                || prime_derivative_bases(&reference.name)
-                    .any(|(base, _)| is_builtin_function(base))
+            is_builtin_function(name)
+                || is_builtin_constant_or_unit(name)
+                || prime_derivative_bases(name).any(|(base, _)| is_builtin_function(base))
         }
     }
 }
@@ -516,6 +591,8 @@ impl DependencyIndex {
     pub(crate) fn build_combined(regions: &[RegionInput<'_>]) -> Self {
         let mut index = Self::default();
         let mut current: BTreeMap<String, RegionId> = BTreeMap::new();
+        // The same definitions by name and label.
+        let mut labelled: BTreeMap<String, RegionId> = BTreeMap::new();
 
         for (region_id, statements, plot_expressions) in regions {
             if index.dependencies.contains_key(region_id) {
@@ -536,9 +613,17 @@ impl DependencyIndex {
 
             for reference in &symbols.free_references {
                 // An undefined `f′` is the derivative of `f`.
-                let defining_region = current.get(&reference.name).or_else(|| {
-                    prime_derivative_bases(&reference.name).find_map(|(base, _)| current.get(base))
-                });
+                let name = match NameLabel::split(&reference.name) {
+                    (base, Some(NameLabel::Function)) => base,
+                    _ => reference.name.as_str(),
+                };
+                let defining_region = current
+                    .get(&reference.name)
+                    .or_else(|| labelled.get(&reference.name))
+                    .or_else(|| current.get(name))
+                    .or_else(|| {
+                        prime_derivative_bases(name).find_map(|(base, _)| current.get(base))
+                    });
                 if let Some(defining_region) = defining_region.copied() {
                     resolved_for_region.insert(reference.name.clone(), defining_region);
                     if defining_region != *region_id {
@@ -553,7 +638,9 @@ impl DependencyIndex {
                             .or_default()
                             .insert(*region_id);
                     }
-                } else if !is_resolved_builtin(reference) {
+                } else if !is_resolved_builtin(reference)
+                    && !starts_an_array(statements, &reference.name)
+                {
                     unresolved_for_region.insert(reference.clone());
                 }
             }
@@ -566,7 +653,15 @@ impl DependencyIndex {
                         .or_default()
                         .push(*region_id);
                 }
-                current.insert(definition.name.clone(), *region_id);
+                // The engine finds a definition by its name alone and, unless
+                // it has another label, as a variable or function.
+                let (base, label) = NameLabel::split(&definition.name);
+                current.insert(base.to_string(), *region_id);
+                let label = label.unwrap_or(match definition.kind {
+                    SymbolKind::Variable => NameLabel::Variable,
+                    SymbolKind::Function => NameLabel::Function,
+                });
+                labelled.insert(label.apply(base), *region_id);
             }
             if !resolved_for_region.is_empty() {
                 index

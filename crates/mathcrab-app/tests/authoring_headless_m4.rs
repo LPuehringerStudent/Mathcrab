@@ -210,10 +210,10 @@ fn toolbar_placement_keyboard_authoring_move_resize_pages_and_undo() {
         "undo delete restores the duplicated id"
     );
 
-    // Page controls live on the Document Ribbon tab.
-    harness.get_by_label("Document").click();
+    // Page controls live on the Page Ribbon tab.
+    harness.get_by_label("Page").click();
     harness.run();
-    harness.get_by_label("Add page").click();
+    harness.get_by_label("New page").click();
     harness.run();
     assert_eq!(harness.state().page_count(), 2);
     assert_eq!(harness.state().current_page(), 1);
@@ -366,9 +366,10 @@ fn dragging_region_and_resize_handle_move_resize_with_undo_redo() {
     let moved = harness.state().document().worksheet.region(0).unwrap().pos;
     let zoom = harness.state().view_model().view.zoom();
     // Dropped regions land on the nearest grid point.
-    let snap = |value: f32| (value / GRID_PT).round() * GRID_PT;
-    let expected_x = snap(100.0 + 80.0 / zoom);
-    let expected_y = snap(100.0 + 60.0 / zoom);
+    let origin = harness.state().page_grid(0).origin;
+    let snap = |value: f32, origin: f32| origin + ((value - origin) / GRID_PT).round() * GRID_PT;
+    let expected_x = snap(100.0 + 80.0 / zoom, origin.x);
+    let expected_y = snap(100.0 + 60.0 / zoom, origin.y);
     assert!(
         (moved.x - expected_x).abs() < 0.01 && (moved.y - expected_y).abs() < 0.01,
         "drag moves region by pointer delta in document points: {moved:?}"

@@ -7,6 +7,7 @@
 
 use std::ops::Range;
 
+use mathcrab_core::NameLabel;
 use mathcrab_render::{LayoutBox, LayoutStyle};
 
 use crate::domain::MathLayout;
@@ -94,6 +95,8 @@ pub enum DrawOp {
         italic: bool,
         /// Whether the run uses a bold face.
         bold: bool,
+        /// Explicit label of the name, which decides its color.
+        label: Option<NameLabel>,
         /// Draw with 60% opacity (Mathcad Prime matrix index headings).
         muted: bool,
         /// Clockwise rotation in degrees around the box center.
@@ -209,6 +212,7 @@ pub fn math_layout_to_draw_ops(
             font_size,
             italic: false,
             bold: false,
+            label: None,
             muted: false,
             rotation_deg: 0.0,
             source: None,
@@ -260,6 +264,7 @@ fn emit_layout(node: &LayoutBox, origin: Point, depth: usize, out: &mut Vec<Draw
                 font_size,
                 italic: text.style.italic,
                 bold: text.style.bold,
+                label: text.label,
                 muted: text.muted,
                 rotation_deg: text.rotation_deg,
                 source: text.source.clone(),

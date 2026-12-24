@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use mathcrab_core::Statement;
-use mathcrab_document::{McrabError, Region, RegionKind, Worksheet, read_mcrab_path};
+use mathcrab_document::{
+    IncludeCopy, IncludeWorksheet, IncludedFile, McrabError, Region, RegionKind, Worksheet,
+    read_mcrab_path,
+};
 
 use crate::controls::control_definition;
 use crate::document_regions::table_column_statements;
@@ -31,6 +34,13 @@ pub enum IncludeStatus {
         definitions: usize,
         /// Non-fatal warnings from nested includes or skipped control bindings.
         warnings: Vec<String>,
+    },
+    /// The definitions come from the copy in the worksheet.
+    Copied {
+        /// Number of definitions in the copy.
+        definitions: usize,
+        /// How the files compare with the copy.
+        files: CopyState,
     },
     /// The include region is disabled from calculation.
     Disabled,
@@ -55,6 +65,17 @@ pub enum IncludeStatus {
     },
 }
 
+/// How the files that a copy was made from compare with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyState {
+    /// They are the same as then.
+    Current,
+    /// One of them has changed.
+    Changed,
+    /// One of them cannot be read.
+    Missing,
+}
+
 impl IncludeStatus {
     /// One-line status summary for the canvas and accessibility tree.
     pub fn summary(&self) -> String {
@@ -64,17 +85,36 @@ impl IncludeStatus {
                 definitions,
                 warnings,
             } => {
-                let mut text = format!("Included {files} file(s), {definitions} definition(s)");
+                let counted = crate::document_regions::counted;
+                let mut text = format!(
+                    "{} from {}",
+                    counted(*definitions, "definition"),
+                    counted(*files, "file")
+                );
                 if !warnings.is_empty() {
                     text.push_str(&format!(
-                        " — {} warning(s): {}",
-                        warnings.len(),
+                        ". {}: {}",
+                        counted(warnings.len(), "warning"),
                         warnings[0]
                     ));
                 }
                 text
             }
-            Self::Disabled => "Include disabled from calculation".to_string(),
+            Self::Copied { definitions, files } => {
+                let definitions = crate::document_regions::counted(*definitions, "definition");
+                match files {
+                    CopyState::Current => format!("Copy with {definitions}, up to date"),
+                    CopyState::Changed => {
+                        format!(
+                            "Outdated copy with {definitions}: the file has changed. Refresh to update"
+                        )
+                    }
+                    CopyState::Missing => {
+                        format!("Copy with {definitions}: the file cannot be found")
+                    }
+                }
+            }
+            Self::Disabled => "Skipped in the calculation".to_string(),
             Self::Missing { path, message } => {
                 format!("Include missing ({path}): {message}")
             }
@@ -100,10 +140,21 @@ impl IncludeStatus {
         )
     }
 
+    /// True if a copy is used that no longer matches the files.
+    pub fn is_outdated(&self) -> bool {
+        matches!(
+            self,
+            Self::Copied {
+                files: CopyState::Changed | CopyState::Missing,
+                ..
+            }
+        )
+    }
+
     /// Number of imported definition statements.
     pub fn definitions(&self) -> usize {
         match self {
-            Self::Loaded { definitions, .. } => *definitions,
+            Self::Loaded { definitions, .. } | Self::Copied { definitions, .. } => *definitions,
             _ => 0,
         }
     }
@@ -163,10 +214,11 @@ fn validate_include_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve one Include Worksheet region relative to `base_dir`.
+/// Resolve one Include Worksheet region relative to `base_dir`: from its copy
+/// if it has one, else from the file.
 pub fn resolve_include(
     base_dir: Option<&Path>,
-    include_path: &str,
+    include: &IncludeWorksheet,
     disabled: bool,
 ) -> IncludeResolution {
     if disabled {
@@ -175,6 +227,78 @@ pub fn resolve_include(
             definitions: Vec::new(),
         };
     }
+    let Some(copy) = &include.copy else {
+        return read_include(base_dir, &include.path).0;
+    };
+    let definitions = copy.definitions.iter();
+    IncludeResolution {
+        status: IncludeStatus::Copied {
+            definitions: copy.definitions.len(),
+            files: copy_state(base_dir, copy),
+        },
+        definitions: definitions
+            .map(|statement| (linear_source_for_statement(statement), statement.clone()))
+            .collect(),
+    }
+}
+
+/// Copy the definitions of the worksheet at `include_path`, or say why it
+/// cannot be read.
+pub fn copy_include(
+    base_dir: Option<&Path>,
+    include_path: &str,
+) -> Result<IncludeCopy, IncludeStatus> {
+    let (resolution, files) = read_include(base_dir, include_path);
+    if !resolution.status.is_loaded() {
+        return Err(resolution.status);
+    }
+    let definitions = resolution.definitions.into_iter();
+    Ok(IncludeCopy {
+        definitions: definitions.map(|(_, statement)| statement).collect(),
+        files,
+    })
+}
+
+fn copy_state(base_dir: Option<&Path>, copy: &IncludeCopy) -> CopyState {
+    let Some(base_dir) = base_dir else {
+        return CopyState::Missing;
+    };
+    let Ok(base_dir) = std::fs::canonicalize(base_dir) else {
+        return CopyState::Missing;
+    };
+    let mut state = CopyState::Current;
+    for file in &copy.files {
+        // The worksheet may come from someone else, so its paths are checked.
+        let content = validate_include_path(&file.path)
+            .ok()
+            .and_then(|()| std::fs::canonicalize(base_dir.join(&file.path)).ok())
+            .filter(|path| path.starts_with(&base_dir))
+            .and_then(|path| std::fs::read(path).ok());
+        match content {
+            None => return CopyState::Missing,
+            Some(content) if IncludedFile::new(file.path.clone(), &content) != *file => {
+                state = CopyState::Changed;
+            }
+            Some(_) => {}
+        }
+    }
+    state
+}
+
+fn read_include(
+    base_dir: Option<&Path>,
+    include_path: &str,
+) -> (IncludeResolution, Vec<IncludedFile>) {
+    let mut files = Vec::new();
+    let resolution = read_include_files(base_dir, include_path, &mut files);
+    (resolution, files)
+}
+
+fn read_include_files(
+    base_dir: Option<&Path>,
+    include_path: &str,
+    files: &mut Vec<IncludedFile>,
+) -> IncludeResolution {
     if let Err(message) = validate_include_path(include_path) {
         return IncludeResolution {
             status: IncludeStatus::Invalid {
@@ -232,7 +356,6 @@ pub fn resolve_include(
         };
     }
     let mut definitions = Vec::new();
-    let mut files = 0usize;
     let mut warnings = Vec::new();
     let mut chain = Vec::new();
     let result = collect_included_file(
@@ -241,13 +364,13 @@ pub fn resolve_include(
         &mut chain,
         0,
         &mut definitions,
-        &mut files,
+        files,
         &mut warnings,
     );
     match result {
         Ok(()) => IncludeResolution {
             status: IncludeStatus::Loaded {
-                files,
+                files: files.len(),
                 definitions: definitions.len(),
                 warnings,
             },
@@ -286,7 +409,7 @@ fn collect_included_file(
     chain: &mut Vec<PathBuf>,
     depth: usize,
     definitions: &mut Vec<(String, Statement)>,
-    files: &mut usize,
+    files: &mut Vec<IncludedFile>,
     warnings: &mut Vec<String>,
 ) -> Result<(), IncludeFailure> {
     if chain.iter().any(|entry| entry == canonical) {
@@ -308,8 +431,12 @@ fn collect_included_file(
         }
         Err(error) => return Err(IncludeFailure::Invalid(error.to_string())),
     };
+    let content = std::fs::read(canonical)
+        .map_err(|error| IncludeFailure::Missing(format!("file cannot be read: {error}")))?;
+    let relative = canonical.strip_prefix(root_dir).unwrap_or(canonical);
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    files.push(IncludedFile::new(relative, &content));
     chain.push(canonical.to_path_buf());
-    *files += 1;
     let included_dir = canonical
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -336,10 +463,10 @@ fn collect_worksheet_definitions(
     chain: &mut Vec<PathBuf>,
     depth: usize,
     definitions: &mut Vec<(String, Statement)>,
-    files: &mut usize,
+    files: &mut Vec<IncludedFile>,
     warnings: &mut Vec<String>,
 ) -> Result<(), IncludeFailure> {
-    let mut symbolic = SymbolicPass::new(true);
+    let mut symbolic = SymbolicPass::new(true, &worksheet.calculation);
     for region in worksheet.evaluation_order() {
         if region.disable_calc {
             continue;
@@ -354,6 +481,7 @@ fn collect_worksheet_definitions(
                     definitions.push((linear_source_for_statement(&statement), statement));
                 }
             }
+            RegionKind::Control(control) if control.variable.is_empty() => {}
             RegionKind::Control(control) => match control_definition(control) {
                 Ok((source, statement)) => definitions.push((source, statement)),
                 Err(error) => {
@@ -412,7 +540,6 @@ fn collect_worksheet_definitions(
             }
             RegionKind::Area(_)
             | RegionKind::SolveBlock(_)
-            | RegionKind::PageBreak
             | RegionKind::Image(_)
             | RegionKind::Plot(_)
             | RegionKind::Text(_) => {}
@@ -442,7 +569,7 @@ fn collect_include_statuses(
     out: &mut BTreeMap<u64, IncludeStatus>,
 ) {
     if let RegionKind::Include(include) = &region.kind {
-        let resolution = resolve_include(base_dir, &include.path, disabled.contains(&region.id));
+        let resolution = resolve_include(base_dir, include, disabled.contains(&region.id));
         out.insert(region.id, resolution.status);
     }
 }
@@ -473,6 +600,13 @@ mod tests {
         path
     }
 
+    fn include(path: &str) -> IncludeWorksheet {
+        IncludeWorksheet {
+            path: path.into(),
+            copy: None,
+        }
+    }
+
     fn define(name: &str, value: f64) -> Statement {
         Statement::Define {
             name: name.to_string(),
@@ -499,6 +633,7 @@ mod tests {
             Position { x: 0.0, y: 0.0 },
             RegionKind::Include(mathcrab_document::IncludeWorksheet {
                 path: "leaf.mcrab".into(),
+                copy: None,
             }),
         );
         mid.add(
@@ -507,7 +642,7 @@ mod tests {
         );
         write_ws(&dir, "mid.mcrab", &mid);
 
-        let resolution = resolve_include(Some(&dir), "mid.mcrab", false);
+        let resolution = resolve_include(Some(&dir), &include("mid.mcrab"), false);
         let IncludeStatus::Loaded {
             files, definitions, ..
         } = &resolution.status
@@ -552,10 +687,11 @@ mod tests {
             Position::default(),
             RegionKind::Include(mathcrab_document::IncludeWorksheet {
                 path: "a.mcrab".into(),
+                copy: None,
             }),
         );
         write_ws(&dir, "a.mcrab", &a);
-        let direct = resolve_include(Some(&dir), "a.mcrab", false);
+        let direct = resolve_include(Some(&dir), &include("a.mcrab"), false);
         assert!(matches!(direct.status, IncludeStatus::Cycle { .. }));
 
         let mut b = Worksheet::new("b");
@@ -563,6 +699,7 @@ mod tests {
             Position::default(),
             RegionKind::Include(mathcrab_document::IncludeWorksheet {
                 path: "c.mcrab".into(),
+                copy: None,
             }),
         );
         write_ws(&dir, "b.mcrab", &b);
@@ -571,10 +708,11 @@ mod tests {
             Position::default(),
             RegionKind::Include(mathcrab_document::IncludeWorksheet {
                 path: "b.mcrab".into(),
+                copy: None,
             }),
         );
         write_ws(&dir, "c.mcrab", &c);
-        let indirect = resolve_include(Some(&dir), "b.mcrab", false);
+        let indirect = resolve_include(Some(&dir), &include("b.mcrab"), false);
         let IncludeStatus::Cycle { chain } = &indirect.status else {
             panic!("expected cycle, got {:?}", indirect.status);
         };
@@ -586,15 +724,15 @@ mod tests {
     fn reports_missing_invalid_and_disabled_includes() {
         let dir = temp_dir("status");
         assert!(matches!(
-            resolve_include(Some(&dir), "missing.mcrab", false).status,
+            resolve_include(Some(&dir), &include("missing.mcrab"), false).status,
             IncludeStatus::Missing { .. }
         ));
         assert!(matches!(
-            resolve_include(Some(&dir), "../escape.mcrab", false).status,
+            resolve_include(Some(&dir), &include("../escape.mcrab"), false).status,
             IncludeStatus::Invalid { .. }
         ));
         assert_eq!(
-            resolve_include(Some(&dir), "anything.mcrab", true).status,
+            resolve_include(Some(&dir), &include("anything.mcrab"), true).status,
             IncludeStatus::Disabled
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -610,7 +748,7 @@ mod tests {
         write_ws(&outside, "outside.mcrab", &target);
         std::os::unix::fs::symlink(outside.join("outside.mcrab"), dir.join("escape.mcrab"))
             .unwrap();
-        let resolution = resolve_include(Some(&dir), "escape.mcrab", false);
+        let resolution = resolve_include(Some(&dir), &include("escape.mcrab"), false);
         assert!(matches!(resolution.status, IncludeStatus::Invalid { .. }));
         assert!(resolution.status.summary().contains("outside"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -625,12 +763,14 @@ mod tests {
             Position::default(),
             RegionKind::Include(mathcrab_document::IncludeWorksheet {
                 path: "missing.mcrab".into(),
+                copy: None,
             }),
         );
         let disabled_id = root.add(
             Position { x: 0.0, y: 40.0 },
             RegionKind::Include(mathcrab_document::IncludeWorksheet {
                 path: "missing.mcrab".into(),
+                copy: None,
             }),
         );
         root.region_mut(disabled_id).unwrap().disable_calc = true;
@@ -640,6 +780,45 @@ mod tests {
             Some(IncludeStatus::Missing { .. })
         ));
         assert_eq!(statuses.get(&disabled_id), Some(&IncludeStatus::Disabled));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_copy_is_used_until_it_is_made_again() {
+        let dir = temp_dir("copy");
+        let mut leaf = Worksheet::new("leaf");
+        leaf.add(Position::default(), RegionKind::Math(define("a", 2.0)));
+        write_ws(&dir, "leaf.mcrab", &leaf);
+        let mut mid = Worksheet::new("mid");
+        mid.add(
+            Position::default(),
+            RegionKind::Include(include("leaf.mcrab")),
+        );
+        write_ws(&dir, "mid.mcrab", &mid);
+
+        let mut copied = include("mid.mcrab");
+        copied.copy = Some(copy_include(Some(&dir), "mid.mcrab").unwrap());
+        let read = |copied: &IncludeWorksheet| {
+            let resolution = resolve_include(Some(&dir), copied, false);
+            let IncludeStatus::Copied { files, .. } = resolution.status else {
+                panic!("{:?}", resolution.status);
+            };
+            (files, resolution.definitions[0].1.clone())
+        };
+        assert_eq!(read(&copied), (CopyState::Current, define("a", 2.0)));
+
+        // A change in a file that the included one includes counts too.
+        let mut changed = Worksheet::new("leaf");
+        changed.add(Position::default(), RegionKind::Math(define("a", 5.0)));
+        write_ws(&dir, "leaf.mcrab", &changed);
+        assert_eq!(read(&copied), (CopyState::Changed, define("a", 2.0)));
+        copied.copy = Some(copy_include(Some(&dir), "mid.mcrab").unwrap());
+        assert_eq!(read(&copied), (CopyState::Current, define("a", 5.0)));
+
+        std::fs::remove_file(dir.join("leaf.mcrab")).unwrap();
+        assert_eq!(read(&copied), (CopyState::Missing, define("a", 5.0)));
+        std::fs::remove_file(dir.join("mid.mcrab")).unwrap();
+        assert!(copy_include(Some(&dir), "mid.mcrab").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -20,6 +20,8 @@ fn region(id: u64, pos: Position, kind: RegionKind) -> Region {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     }
 }
 
@@ -294,7 +296,7 @@ fn exports_show_symbolic_results() {
         "f(x) := x^2*sin(x)",
         "diff(f(x), x) ->",
         "x^2 - 2 -> solve, x",
-        "exp(x) + x -> solve, x",
+        "sin(x) - x -> solve, x",
     ]
     .into_iter()
     .enumerate()

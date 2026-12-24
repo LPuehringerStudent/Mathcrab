@@ -1778,6 +1778,7 @@ fn render_bridge_constants_rect_sanitization_and_unicode_width_estimate() {
 fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
     // Empty text box emits zero ops.
     let empty_text = LayoutBox::Text(Text {
+        label: None,
         text: "".into(),
         font_size: 12.0,
         style: TextStyle::NORMAL,
@@ -1790,6 +1791,7 @@ fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
 
     // Non-empty text preserves bold, italic, and source range.
     let styled_text = LayoutBox::Text(Text {
+        label: None,
         text: "λ".into(),
         font_size: 14.0,
         style: TextStyle {
@@ -1812,6 +1814,7 @@ fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
             font_size: 14.0,
             italic: true,
             bold: true,
+            label: None,
             muted: false,
             rotation_deg: 0.0,
             source: Some(3..5),
@@ -1868,6 +1871,7 @@ fn render_bridge_text_flags_source_spans_row_alignment_and_head_omission() {
 fn render_bridge_malformed_non_finite_boxes_never_panic_and_emit_finite_ops() {
     let nan_metrics = Metrics::new(Width(f32::NAN), Height(-5.0), Baseline(f32::INFINITY));
     let leaf = LayoutBox::Text(Text {
+        label: None,
         text: "a".into(),
         font_size: f32::NAN,
         style: TextStyle::NORMAL,
@@ -2550,6 +2554,9 @@ fn prefs_serialize_sanitizes_invalid_values_and_corrupt_binary_falls_back() {
         },
         reduce_motion: false,
         show_grid: true,
+        redefinition_warnings: Default::default(),
+        default_template: None,
+        language: Default::default(),
     };
     let text = serialize_preferences(&invalid);
     let parsed = parse_preferences(&text);
