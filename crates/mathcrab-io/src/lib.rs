@@ -3,7 +3,7 @@
 //! This crate implements the file-reading and file-writing functions used by
 //! Mathcad-style worksheets (`READCSV`, `WRITECSV`, `READPRN`, `WRITEPRN`,
 //! `APPENDPRN`, `READTEXT`, `WRITETEXT`, `READBIN`, `WRITEBIN`, `READEXCEL`,
-//! `WRITEEXCEL`, `READ_IMAGE`, `READRGB`, `WRITERGB`) without depending on
+//! `WRITEEXCEL`, `READFILE`, `WRITEFILE`, `READWAV`, `WRITEWAV`, `READ_IMAGE`, `READRGB`, `WRITERGB`) without depending on
 //! `mathcrab-core` GUI code or any `unsafe`.
 //!
 //! Every operation takes an explicit [`IoPolicy`] that defines the base
@@ -34,6 +34,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod binary;
 pub mod csv;
 pub mod error;
 pub mod image_io;
@@ -41,8 +42,13 @@ pub mod matrix;
 pub mod policy;
 pub mod prn_io;
 pub mod raw;
+pub mod table;
 pub mod xlsx;
 
+pub use binary::{
+    BinaryReadOptions, BinaryType, WavInfo, read_binary, read_wav, read_wav_info, write_binary,
+    write_wav,
+};
 pub use csv::{CsvReadOptions, CsvWriteOptions, EmptyCellMode, read_csv, write_csv};
 pub use error::IoError;
 pub use image_io::{
@@ -53,6 +59,7 @@ pub use matrix::{CellValue, MAX_MATRIX_CELLS, Matrix};
 pub use policy::{DEFAULT_MAX_FILE_BYTES, IoPolicy};
 pub use prn_io::{PrnWriteOptions, append_prn, read_prn, write_prn};
 pub use raw::{read_bin, read_text, write_bin, write_text};
+pub use table::{Columns, Span, TableOptions, read_table, write_table};
 pub use xlsx::{
     A1Range, ExcelSheet, MAX_EXCEL_COLS, MAX_EXCEL_RANGE_CELLS, MAX_EXCEL_ROWS, list_excel_sheets,
     read_excel, write_excel,

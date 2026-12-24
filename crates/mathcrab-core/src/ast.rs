@@ -1,5 +1,6 @@
 //! Abstract syntax tree for math regions.
 
+use crate::label::NameLabel;
 use crate::program::ProgramStep;
 
 /// Expression node in the Mathcrab AST.
@@ -614,6 +615,21 @@ impl Statement {
         }
     }
 
+    /// Names that `clear(x, y)` takes the definitions from.
+    pub fn cleared_names(&self) -> Vec<&str> {
+        let Statement::Evaluate(Expr::Call { name, args }) = self else {
+            return Vec::new();
+        };
+        if NameLabel::base(name) != "clear" {
+            return Vec::new();
+        }
+        let names = args.iter().map(|arg| match arg {
+            Expr::Ident(name) => Some(name.as_str()),
+            _ => None,
+        });
+        names.collect::<Option<_>>().unwrap_or_default()
+    }
+
     /// The symbolic evaluation of this statement, if it has one.
     pub fn symbolic(&self) -> Option<SymbolicParts<'_>> {
         match self {
@@ -648,7 +664,8 @@ impl Statement {
 
     /// Whether the statement displays a numeric value (`expr =`).
     pub fn shows_value(&self) -> bool {
-        matches!(self, Statement::Evaluate(_)) || self.chained_numeric().is_some()
+        (matches!(self, Statement::Evaluate(_)) && self.cleared_names().is_empty())
+            || self.chained_numeric().is_some()
     }
 }
 

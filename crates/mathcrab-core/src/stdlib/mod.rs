@@ -5,13 +5,17 @@
 //! core operator/linear-algebra dispatch, and [`all_function_docs`] exposes a
 //! static metadata table for the Functions browser.
 
+use std::borrow::Cow;
 use std::sync::atomic::AtomicU64;
 
 pub(crate) mod bessel;
 mod dd;
 mod finance;
 pub(crate) mod fitting;
+mod format;
+mod mixed_units;
 mod piecewise;
+pub(crate) mod points;
 mod prob;
 mod registry;
 mod signal;
@@ -19,8 +23,9 @@ pub(crate) mod special;
 mod stats;
 mod strings;
 mod trig;
-mod util;
+pub(crate) mod util;
 
+pub use mixed_units::split_mixed_unit;
 pub use registry::{FunctionCategory, FunctionDoc, all_function_docs, function_doc};
 
 use crate::error::ValueError;
@@ -57,6 +62,12 @@ pub(crate) fn dispatch(
     if let Some(result) = strings::dispatch(name, args, origin) {
         return Some(result);
     }
+    if let Some(result) = mixed_units::dispatch(original, &columns_as_vectors(args)) {
+        return Some(result);
+    }
+    if let Some(result) = points::dispatch(name, &columns_as_vectors(args)) {
+        return Some(result);
+    }
     if let Some(result) = finance::dispatch(name, args) {
         return Some(result);
     }
@@ -73,6 +84,119 @@ pub(crate) fn dispatch(
         return Some(result);
     }
     None
+}
+
+/// The arguments with every matrix of one column turned into a vector.
+pub(crate) fn columns_as_vectors(args: &[Value]) -> Cow<'_, [Value]> {
+    let is_column = |value: &Value| matches!(value, Value::Matrix(matrix) if matrix.cols == 1);
+    if !args.iter().any(is_column) {
+        return Cow::Borrowed(args);
+    }
+    let values = args.iter().map(|value| match value {
+        Value::Matrix(matrix) if matrix.cols == 1 => Value::Vector(matrix.data.clone()),
+        other => other.clone(),
+    });
+    Cow::Owned(values.collect())
+}
+
+/// Whether a function of numbers works on each element of vector arguments.
+pub(crate) fn maps_over_vectors(name: &str, args: &[Value]) -> bool {
+    // Distributions map over the first argument themselves.
+    let parameters_are_lists = || {
+        args.iter()
+            .skip(1)
+            .any(|arg| !matches!(arg, Value::Number(_)))
+    };
+    matches!(
+        name,
+        "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "sec"
+            | "csc"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "acot"
+            | "asec"
+            | "acsc"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "coth"
+            | "sech"
+            | "csch"
+            | "asinh"
+            | "acosh"
+            | "atanh"
+            | "acoth"
+            | "asech"
+            | "acsch"
+            | "sinc"
+            | "angle"
+            | "atan2"
+            | "exp"
+            | "ln"
+            | "ln0"
+            | "log"
+            | "log10"
+            | "log2"
+            | "sqrt"
+            | "cbrt"
+            | "factorial"
+            | "fact"
+            | "re"
+            | "im"
+            | "arg"
+            | "conj"
+            | "csgn"
+            | "sign"
+            | "floor"
+            | "ceil"
+            | "trunc"
+            | "round"
+            | "mod"
+            | "erf"
+            | "erfc"
+            | "Φ"
+            | "phi"
+            | "heaviside"
+            | "δ"
+            | "delta"
+            | "Γ"
+            | "gamma"
+            | "lnΓ"
+            | "lnγ"
+            | "lngamma"
+            | "psi"
+            | "ibeta"
+            | "igamma"
+            | "leg"
+            | "tcheb"
+            | "ucheb"
+            | "her"
+            | "lag"
+            | "jac"
+            | "j0"
+            | "j1"
+            | "y0"
+            | "y1"
+            | "i0"
+            | "i1"
+            | "k0"
+            | "k1"
+            | "jn"
+            | "yn"
+            | "in"
+            | "kn"
+            | "js"
+            | "ys"
+            | "ai"
+            | "bi"
+            | "dai"
+            | "dbi"
+    ) || (prob::is_distribution(name) && parameters_are_lists())
 }
 
 /// Extract a finite real scalar from a dimensionless number.

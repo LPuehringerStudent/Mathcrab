@@ -4,6 +4,7 @@ pub mod ast;
 pub mod calculus;
 pub mod error;
 pub mod eval;
+mod files;
 mod hash;
 pub mod label;
 pub mod linalg;
@@ -36,7 +37,9 @@ pub use solvers::{
     DEFAULT_CTOL, OdeMethod, SolveBlockSpec, SolveCall, SolveConstraint, SolveConstraintKind,
     SolveGuess, SolveResult,
 };
-pub use stdlib::{FunctionCategory, FunctionDoc, all_function_docs, function_doc};
+pub use stdlib::{
+    FunctionCategory, FunctionDoc, all_function_docs, function_doc, split_mixed_unit,
+};
 pub use value::{
     Complex, ComplexForm, FormatOptions, FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix,
     Number, QuantityValue, RangeValue, Value, ValueKind, format_unicode_exponents, format_value,

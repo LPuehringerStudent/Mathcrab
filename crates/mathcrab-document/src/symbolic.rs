@@ -190,7 +190,13 @@ impl SymbolicSeeds {
                 let resolved = self.resolve(statement);
                 self.define_resolved(statement, &resolved);
             }
-            Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {}
+            Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {
+                for name in statement.cleared_names() {
+                    let name = NameLabel::base(name);
+                    self.remove(name);
+                    self.defined.remove(name);
+                }
+            }
         }
     }
 }
@@ -910,6 +916,11 @@ impl<'a> Lowering<'a> {
     }
 
     fn value(&mut self, expr: &Expr) -> Result<SymbolicValue, String> {
+        if let Expr::Call { name, args } = expr
+            && let Some(value) = self.variables_call(name, args)?
+        {
+            return Ok(value);
+        }
         Ok(SymbolicValue(match expr {
             Expr::Vector(items) => Shape::List(
                 items
@@ -924,6 +935,74 @@ impl<'a> Lowering<'a> {
             ),
             other => Shape::Single(self.item(other)?),
         }))
+    }
+
+    /// Value of `getVariables(F)` or `hasVariables(F, x, y)`.
+    fn variables_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<SymbolicValue>, String> {
+        let name = meaning(name);
+        let is_list = match name {
+            "getVariables" => true,
+            "hasVariables" => false,
+            _ => return Ok(None),
+        };
+        if self.seeds.functions.contains_key(name) {
+            return Ok(None);
+        }
+        let (expr, wanted) = match args {
+            [expr, wanted @ ..] if !is_list || wanted.is_empty() => (expr, wanted),
+            _ => return Err(format!("{name} needs an expression")),
+        };
+        let wanted = wanted.iter().map(|wanted| variable(name, wanted));
+        let wanted = wanted.collect::<Result<Vec<_>, _>>()?;
+        let found = self.variables(expr)?;
+        if is_list {
+            let found = found.into_iter().map(SymbolicExpr::Symbol);
+            return Ok(Some(SymbolicValue(Shape::List(
+                found.map(Item::from).collect(),
+            ))));
+        }
+        let has = if wanted.is_empty() {
+            !found.is_empty()
+        } else {
+            wanted.iter().all(|symbol| found.contains(symbol))
+        };
+        let answer = ExactRational::integer(i128::from(has)).map_err(text)?;
+        Ok(Some(SymbolicValue::from_values(vec![SymbolicExpr::Exact(
+            answer,
+        )])))
+    }
+
+    /// Variables in the value of `expr`, or in the body of a function given by
+    /// its name.
+    fn variables(&mut self, expr: &Expr) -> Result<BTreeSet<Symbol>, String> {
+        let seeds = self.seeds;
+        let outer = self.bound.len();
+        let value = match expr {
+            Expr::Ident(name) if let Some((params, body)) = seeds.functions.get(meaning(name)) => {
+                self.bound.extend_from_slice(params);
+                self.value(body)
+            }
+            expr => self.value(expr),
+        };
+        let bound = self.bound.split_off(outer);
+        let value = value?;
+        let sides = value.items().into_iter().flat_map(|item| {
+            let rhs = item.rhs.iter().flat_map(SymbolicExpr::symbols);
+            item.lhs.symbols().into_iter().chain(rhs)
+        });
+        let is_unit = |symbol: &Symbol| {
+            let (base, label) = NameLabel::split(symbol.as_str());
+            label == Some(NameLabel::Unit)
+                || seeds.units_and_constants
+                    && !seeds.defined.contains(base)
+                    && !bound.iter().any(|name| name == base)
+                    && mathcrab_core::lookup_unit_info(base).is_some()
+        };
+        Ok(sides.filter(|symbol| !is_unit(symbol)).collect())
     }
 
     fn item(&mut self, expr: &Expr) -> Result<Item, String> {

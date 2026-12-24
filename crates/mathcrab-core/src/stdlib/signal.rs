@@ -83,6 +83,9 @@ pub(crate) fn dispatch(
         "gaussian" => builtin_window(args, WindowKind::Gaussian),
         "convol" => builtin_convol(args),
         "deconvol" => builtin_deconvol(args),
+        "convolve" => builtin_filter(args, Filter::Convolution),
+        "crosscorr" | "correlate" => builtin_filter(args, Filter::Correlation),
+        "deconvolve" => builtin_deconvolve(args),
         "movavg" => builtin_movavg(args),
         "detrend" => builtin_detrend(args),
         "hilbert" => builtin_hilbert(args),
@@ -616,6 +619,217 @@ fn builtin_convol(args: &[Value]) -> Result<Value, ValueError> {
             found: ValueKind::Matrix,
         }),
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    Convolution,
+    Correlation,
+}
+
+/// What lies outside the array a kernel is moved over.
+#[derive(Clone, Copy, PartialEq)]
+enum Boundary {
+    Zero,
+    Periodic,
+    Reflected,
+    Edge,
+}
+
+impl Boundary {
+    fn from_value(value: Option<&Value>) -> Result<Self, ValueError> {
+        match value.map_or(Ok(0), real_integer)? {
+            0 => Ok(Self::Zero),
+            1 => Ok(Self::Periodic),
+            2 => Ok(Self::Reflected),
+            3 => Ok(Self::Edge),
+            _ => Err(ValueError::InvalidArgument(
+                "valid values are 0, 1, 2, or 3".into(),
+            )),
+        }
+    }
+
+    /// The position in an array of `len` elements that stands for `index`.
+    fn position(self, index: i64, len: usize) -> Option<usize> {
+        let last = len as i64 - 1;
+        let position = match self {
+            Self::Zero if !(0..=last).contains(&index) => return None,
+            Self::Zero => index,
+            Self::Periodic => index.rem_euclid(last + 1),
+            Self::Reflected => {
+                let place = index.rem_euclid(2 * (last + 1));
+                place.min(2 * last + 1 - place)
+            }
+            Self::Edge => index.clamp(0, last),
+        };
+        usize::try_from(position).ok()
+    }
+}
+
+/// A vector or matrix as rows, columns and elements.
+fn parse_table(value: &Value) -> Result<(usize, usize, Vec<C64>), ValueError> {
+    let (shape, data) = parse_complex_array(value, false)?;
+    if data.is_empty() {
+        return Err(ValueError::InvalidArgument(
+            "input array must not be empty".into(),
+        ));
+    }
+    let (rows, cols) = shape.unwrap_or((data.len(), 1));
+    Ok((rows, cols, data))
+}
+
+/// The one-based element of the kernel that starts on the first element of
+/// the signal, as row and column.
+fn initial_overlap(
+    value: Option<&Value>,
+    rows: usize,
+    cols: usize,
+    signal_cols: usize,
+) -> Result<(usize, usize), ValueError> {
+    let (row, col) = match value {
+        None if cols == 1 => (1, 1),
+        None => ((rows - rows / 2) as i64, (cols - cols / 2) as i64),
+        Some(Value::Vector(items)) if items.len() == 2 => {
+            (real_integer(&items[0])?, real_integer(&items[1])?)
+        }
+        Some(value) => {
+            let overlap = real_integer(value)?;
+            (overlap, if signal_cols == 1 { 1 } else { overlap })
+        }
+    };
+    let within = |overlap: i64, len: usize| {
+        usize::try_from(overlap)
+            .ok()
+            .filter(|overlap| (1..=len).contains(overlap))
+            .ok_or_else(|| {
+                ValueError::InvalidArgument(
+                    "initial overlap must be less than the kernel dimensions".into(),
+                )
+            })
+    };
+    Ok((within(row, rows)?, within(col, cols)?))
+}
+
+/// `convolve` and `crosscorr`: a kernel moved over a signal or an image.
+fn builtin_filter(args: &[Value], filter: Filter) -> Result<Value, ValueError> {
+    let name = match filter {
+        Filter::Convolution => "convolve",
+        Filter::Correlation => "crosscorr",
+    };
+    if !(2..=4).contains(&args.len()) {
+        return Err(wrong_arity(name, "2, 3 or 4", args.len()));
+    }
+    let (rows, cols, signal) = parse_table(&args[0])?;
+    let (kernel_rows, kernel_cols, kernel) = parse_table(&args[1])?;
+    let boundary = Boundary::from_value(args.get(2))?;
+    let (row_overlap, col_overlap) = initial_overlap(args.get(3), kernel_rows, kernel_cols, cols)?;
+
+    if boundary == Boundary::Zero && cols == 1 && kernel_cols == 1 {
+        let mut out = full_filter(&signal, &kernel, filter);
+        out.rotate_right(row_overlap - 1);
+        return build_complex_array(None, &out);
+    }
+
+    let shift = |overlap: usize, len: usize| match filter {
+        Filter::Convolution => overlap as i64 - 1,
+        Filter::Correlation => overlap as i64 - len as i64,
+    };
+    let (row_shift, col_shift) = (
+        shift(row_overlap, kernel_rows),
+        shift(col_overlap, kernel_cols),
+    );
+    // The rows and columns of the signal under each element of the kernel.
+    let under = |at: usize, shift: i64, step: usize, len: usize| {
+        let step = step as i64;
+        let index = at as i64 + shift;
+        let index = if filter == Filter::Convolution {
+            index - step
+        } else {
+            index + step
+        };
+        boundary.position(index, len)
+    };
+    let mut out = Vec::with_capacity(signal.len());
+    for row in 0..rows {
+        for col in 0..cols {
+            let mut sum = C64::zero();
+            for kernel_row in 0..kernel_rows {
+                let Some(from_row) = under(row, row_shift, kernel_row, rows) else {
+                    continue;
+                };
+                for kernel_col in 0..kernel_cols {
+                    if let Some(from_col) = under(col, col_shift, kernel_col, cols) {
+                        let weight = kernel[kernel_row * kernel_cols + kernel_col];
+                        sum = sum.add(weight.mul(signal[from_row * cols + from_col]));
+                    }
+                }
+            }
+            out.push(sum);
+        }
+    }
+    let shape = (cols != 1).then_some((rows, cols));
+    build_complex_array(shape, &out)
+}
+
+/// Every position at which the kernel touches the signal. A correlation
+/// starts with the kernel on the first element; the positions before it follow
+/// at the end.
+fn full_filter(signal: &[C64], kernel: &[C64], filter: Filter) -> Vec<C64> {
+    let len = signal.len() + kernel.len() - 1;
+    let mut out = vec![C64::zero(); len];
+    for (i, &value) in signal.iter().enumerate() {
+        for (k, &weight) in kernel.iter().enumerate() {
+            let at = match filter {
+                Filter::Convolution => i + k,
+                Filter::Correlation if i >= k => i - k,
+                Filter::Correlation => len + i - k,
+            };
+            out[at] = out[at].add(value.mul(weight));
+        }
+    }
+    out
+}
+
+/// Undoes `convolve` by dividing the Fourier transforms.
+fn builtin_deconvolve(args: &[Value]) -> Result<Value, ValueError> {
+    let [result, kernel] = args else {
+        return Err(wrong_arity("deconvolve", "2", args.len()));
+    };
+    let (result_rows, result_cols, result) = parse_table(result)?;
+    let (kernel_rows, kernel_cols, kernel) = parse_table(kernel)?;
+    if result_cols != 1 || kernel_cols != 1 {
+        return Err(ValueError::TypeMismatch {
+            expected: "a vector",
+            found: ValueKind::Matrix,
+        });
+    }
+    if result_rows < kernel_rows {
+        return Err(ValueError::InvalidArgument(
+            "deconvolution input vector is too short".into(),
+        ));
+    }
+    let real = result.iter().chain(&kernel).all(|value| value.im == 0.0);
+    let len = result_rows + kernel_rows;
+    let transform = |mut data: Vec<C64>| {
+        data.resize(len, C64::zero());
+        dft_1d(&data, -1.0)
+    };
+    let mut quotient = transform(result)?;
+    for (value, divisor) in quotient.iter_mut().zip(transform(kernel)?) {
+        let size = divisor.abs2();
+        if size > 0.0 {
+            *value = value.mul(divisor.conj()).scale(1.0 / size);
+        }
+    }
+    let mut out = dft_1d(&quotient, 1.0)?;
+    out.truncate(result_rows - kernel_rows + 1);
+    for value in &mut out {
+        *value = value.scale(1.0 / len as f64);
+        if real {
+            value.im = 0.0;
+        }
+    }
+    build_complex_array(None, &out)
 }
 
 fn builtin_deconvol(args: &[Value]) -> Result<Value, ValueError> {

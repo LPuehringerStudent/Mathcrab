@@ -31,6 +31,64 @@ fn standard_normal(rng: &AtomicU64) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
 }
 
+/// Whether `name` is a density, probability or quantile function.
+pub(crate) fn is_distribution(name: &str) -> bool {
+    matches!(
+        name,
+        "dnorm"
+            | "pnorm"
+            | "qnorm"
+            | "dunif"
+            | "punif"
+            | "qunif"
+            | "dexp"
+            | "pexp"
+            | "qexp"
+            | "dgamma"
+            | "pgamma"
+            | "qgamma"
+            | "dbeta"
+            | "pbeta"
+            | "qbeta"
+            | "dchisq"
+            | "pchisq"
+            | "qchisq"
+            | "dt"
+            | "pt"
+            | "qt"
+            | "df"
+            | "pf"
+            | "qf"
+            | "dweibull"
+            | "pweibull"
+            | "qweibull"
+            | "dlnorm"
+            | "plnorm"
+            | "qlnorm"
+            | "dcauchy"
+            | "pcauchy"
+            | "qcauchy"
+            | "dlogis"
+            | "plogis"
+            | "qlogis"
+            | "dbinom"
+            | "pbinom"
+            | "qbinom"
+            | "dpois"
+            | "ppois"
+            | "qpois"
+            | "dgeom"
+            | "pgeom"
+            | "qgeom"
+            | "dhypergeom"
+            | "phypergeom"
+            | "qhypergeom"
+            | "dnbinom"
+            | "pnbinom"
+            | "qnbinom"
+    )
+}
+
 #[inline(never)]
 pub(crate) fn dispatch(
     name: &str,

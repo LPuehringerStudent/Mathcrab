@@ -1023,6 +1023,9 @@ impl<'a> ReadingOrder<'a> {
                     }
                 }
             }
+            for name in statement.cleared_names() {
+                functions.remove(name);
+            }
             if statement.symbolic().is_some() {
                 seeds
                     .entry(region.id)
@@ -1352,6 +1355,14 @@ fn format_region_value(
     format: &ResultFormat,
 ) -> Result<(String, Option<FormattedMatrix>), String> {
     let display_unit = display_unit.map(str::trim).filter(|unit| !unit.is_empty());
+    if let Some(unit) = display_unit
+        && let Some(split) = mathcrab_core::split_mixed_unit(value, unit)
+    {
+        return match split.map_err(|error| error.to_string())? {
+            Value::String(text) => Ok((text, None)),
+            parts => format_region_value(&parts, None, unit_system, format),
+        };
+    }
     let base_only =
         display_unit.is_none() && format.unit.format_units && !format.unit.simplify_units;
     let bare;
@@ -2027,8 +2038,9 @@ fn build_region_display(
             let display_unit = display_units.get(&region.id).map(String::as_str);
             let active_format = effective_region_result_format(worksheet, region.id, opts);
             let explicit_eval = editor
-                .map(|editor| editor.region_has_explicit_eval(region.id).unwrap_or(true))
-                .unwrap_or(true);
+                .and_then(|editor| editor.region_has_explicit_eval(region.id))
+                .unwrap_or(true)
+                && evaluating;
             let mut outcome = None;
             let mut result_matrix = None;
             let mut result_embedded = false;
