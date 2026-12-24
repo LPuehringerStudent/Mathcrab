@@ -643,6 +643,26 @@ impl Widget for MenuRow<'_> {
 }
 
 impl MenuRow<'_> {
+    /// Width the row needs. A menu whose rows differ sets the widest one as
+    /// its smallest width, so that the right edges line up.
+    pub(super) fn natural_width(&self, ui: &Ui) -> f32 {
+        let width = |text: &str, size: f32| {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), ui_font(size), Color32::BLACK)
+                .size()
+                .x
+        };
+        self.lead() + width(self.label, 13.0) + 28.0 + width(self.shortcut, 11.5) + 10.0
+    }
+
+    fn lead(&self) -> f32 {
+        if self.icon.is_some() || self.checked.is_some() {
+            32.0
+        } else {
+            10.0
+        }
+    }
+
     fn paint(self, ui: &mut Ui, width: f32) -> Response {
         let palette = palette(ui);
         let layout = |text: &str, size: f32, color: Color32| {
@@ -651,11 +671,7 @@ impl MenuRow<'_> {
         };
         let label = layout(self.label, 13.0, palette.chrome_ink);
         let shortcut = layout(self.shortcut, 11.5, palette.chrome_muted);
-        let lead = if self.icon.is_some() || self.checked.is_some() {
-            32.0
-        } else {
-            10.0
-        };
+        let lead = self.lead();
         let natural = lead + label.size().x + 28.0 + shortcut.size().x + 10.0;
         let size = Vec2::new(natural.max(width), 28.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());

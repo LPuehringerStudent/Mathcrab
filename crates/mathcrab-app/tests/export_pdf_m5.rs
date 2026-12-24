@@ -465,8 +465,7 @@ fn missing_glyphs_and_blank_regions_export_without_panicking() {
 #[test]
 fn worksheet_input_controls_export_as_labelled_pdf_cards() {
     use mathcrab_app::controls::{
-        checkbox_control, combobox_control, default_choices, radiobutton_control, slider_control,
-        textbox_control,
+        DEFAULT_CHOICES, checkbox_control, choice_control, slider_control, textbox_control,
     };
 
     let mut ws = Worksheet::new("Control export");
@@ -488,10 +487,12 @@ fn worksheet_input_controls_export_as_labelled_pdf_cards() {
     );
     ws.add(
         Position { x: 48.0, y: 116.0 },
-        RegionKind::Control(combobox_control(
+        RegionKind::Control(choice_control(
             "profile",
             "Beam profile",
-            default_choices(mathcrab_document::ComboRow::new),
+            mathcrab_document::ChoiceStyle::List,
+            None,
+            &DEFAULT_CHOICES,
             2,
         )),
     );
@@ -501,10 +502,12 @@ fn worksheet_input_controls_export_as_labelled_pdf_cards() {
     );
     ws.add(
         Position { x: 48.0, y: 196.0 },
-        RegionKind::Control(radiobutton_control(
+        RegionKind::Control(choice_control(
             "material",
             "Material",
-            default_choices(mathcrab_document::RadioOption::new),
+            mathcrab_document::ChoiceStyle::Radio,
+            None,
+            &DEFAULT_CHOICES,
             1,
         )),
     );

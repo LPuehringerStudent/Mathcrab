@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use mathcrab_core::{Expr, Statement, is_valid_identifier};
 use mathcrab_document::{
-    ComboRow, ControlKind, ControlRegion, RadioOption, RegionKind, SliderOrientation, Worksheet,
+    ChoiceStyle, ControlKind, ControlRegion, RegionKind, SliderOrientation, Worksheet,
 };
 use mathcrab_io::IoPolicy;
 
@@ -141,19 +141,20 @@ pub fn checkbox_control(
     }
 }
 
-/// Default combo-box control.
-pub fn combobox_control(
+/// Control with rows to choose from, each with one value.
+pub fn choice_control(
     variable: impl Into<String>,
     label: impl Into<String>,
-    rows: Vec<ComboRow>,
+    style: ChoiceStyle,
+    unit: Option<&str>,
+    rows: &[(&str, f64)],
     selected: usize,
 ) -> ControlRegion {
-    let selected = selected.min(rows.len().saturating_sub(1));
     ControlRegion {
         variable: variable.into(),
         label: label.into(),
         hide_name: false,
-        kind: ControlKind::ComboBox { rows, selected },
+        kind: ControlKind::choice(style, unit, rows, selected),
     }
 }
 
@@ -176,39 +177,24 @@ pub fn textbox_control(
     }
 }
 
-/// Default radio-button group.
-pub fn radiobutton_control(
-    variable: impl Into<String>,
-    label: impl Into<String>,
-    options: Vec<RadioOption>,
-    selected: usize,
-) -> ControlRegion {
-    let selected = selected.min(options.len().saturating_sub(1));
-    ControlRegion {
-        variable: variable.into(),
-        label: label.into(),
-        hide_name: false,
-        kind: ControlKind::RadioButton { options, selected },
-    }
-}
-
-/// Choices of a new drop-down or radio group, numbered from 1.
-pub fn default_choices<T>(new: impl Fn(String, f64, Option<&str>) -> T) -> Vec<T> {
-    (1..=3)
-        .map(|number| new(format!("Option {number}"), f64::from(number), None))
-        .collect()
-}
+/// Rows of a new control with choices.
+pub const DEFAULT_CHOICES: [(&str, f64); 3] =
+    [("Option 1", 1.0), ("Option 2", 2.0), ("Option 3", 3.0)];
 
 /// A control as it is inserted: without a name, a label or a unit.
 pub fn new_control(tool: InputControlTool) -> ControlRegion {
+    let choice = |style| choice_control("", "", style, None, &DEFAULT_CHOICES, 0);
     match tool {
         InputControlTool::Slider => slider_control("", "", 0.0, 100.0, 1.0, 0.0, None),
         InputControlTool::CheckBox => checkbox_control("", "", false, true),
-        InputControlTool::ComboBox => combobox_control("", "", default_choices(ComboRow::new), 0),
         InputControlTool::TextBox => textbox_control("", "", "0", None),
-        InputControlTool::RadioButton => {
-            radiobutton_control("", "", default_choices(RadioOption::new), 0)
-        }
+        InputControlTool::ComboBox => choice(ChoiceStyle::DropDown),
+        InputControlTool::ListBox => choice(ChoiceStyle::List),
+        InputControlTool::RadioButton => choice(ChoiceStyle::Radio),
+        InputControlTool::Button => ControlRegion {
+            kind: ControlKind::Button { pressed: false },
+            ..checkbox_control("", "", false, true)
+        },
     }
 }
 
@@ -233,9 +219,13 @@ pub fn control_accessible_label(control: &ControlRegion) -> String {
     let kind = match &control.kind {
         ControlKind::Slider { .. } => "slider",
         ControlKind::CheckBox { .. } => "checkbox",
-        ControlKind::ComboBox { .. } => "combobox",
+        ControlKind::Button { .. } => "button",
+        ControlKind::Choice { style, .. } => match style {
+            ChoiceStyle::DropDown => "drop-down",
+            ChoiceStyle::List => "list box",
+            ChoiceStyle::Radio => "radio group",
+        },
         ControlKind::TextBox { .. } => "text box",
-        ControlKind::RadioButton { .. } => "radio group",
     };
     format!(
         "{} {kind}: {}",
@@ -394,17 +384,18 @@ pub fn set_checkbox_checked(worksheet: &mut Worksheet, id: u64, checked: bool) -
     true
 }
 
-/// Update a combo-box control's selected row.
-pub fn set_combobox_selected(worksheet: &mut Worksheet, id: u64, selected: usize) -> bool {
+/// Choose another row of a control with choices.
+pub fn set_choice_selected(worksheet: &mut Worksheet, id: u64, selected: usize) -> bool {
     let Some(region) = worksheet.region_mut(id) else {
         return false;
     };
     let RegionKind::Control(control) = &mut region.kind else {
         return false;
     };
-    let ControlKind::ComboBox {
+    let ControlKind::Choice {
         rows,
         selected: current,
+        ..
     } = &mut control.kind
     else {
         return false;
@@ -543,13 +534,12 @@ mod tests {
         env.exec(&stmt).unwrap();
         assert_eq!(env.get("flag"), Some(&Value::Number(Number::Real(1.0))));
 
-        let combo = combobox_control(
+        let combo = choice_control(
             "area",
             "Profile",
-            vec![
-                ComboRow::new("IPE 100", 10.3, Some("cm^2")),
-                ComboRow::new("IPE 200", 28.5, Some("cm^2")),
-            ],
+            ChoiceStyle::DropDown,
+            Some("cm^2"),
+            &[("IPE 100", 10.3), ("IPE 200", 28.5)],
             1,
         );
         let (source, stmt) = control_definition(&combo).unwrap();
@@ -568,10 +558,12 @@ mod tests {
         env.exec(&stmt).unwrap();
         assert_eq!(env.get("factor"), Some(&Value::Number(Number::Real(3.5))));
 
-        let radio = radiobutton_control(
+        let radio = choice_control(
             "fy",
             "Material",
-            vec![RadioOption::new("S235", 235.0, Some("MPa"))],
+            ChoiceStyle::Radio,
+            Some("MPa"),
+            &[("S235", 235.0)],
             0,
         );
         let (source, stmt) = control_definition(&radio).unwrap();
@@ -641,11 +633,18 @@ mod tests {
         assert!(!set_checkbox_checked(&mut ws, id, true));
         assert!(set_checkbox_checked(&mut ws, id, false));
 
-        let combo = combobox_control("profile", "Profile", default_choices(ComboRow::new), 0);
+        let combo = choice_control(
+            "profile",
+            "Profile",
+            ChoiceStyle::List,
+            None,
+            &DEFAULT_CHOICES,
+            0,
+        );
         let id = ws.add(Position::default(), RegionKind::Control(combo));
-        assert!(set_combobox_selected(&mut ws, id, 2));
-        assert!(!set_combobox_selected(&mut ws, id, 99));
-        assert!(set_combobox_selected(&mut ws, id, 1));
+        assert!(set_choice_selected(&mut ws, id, 2));
+        assert!(!set_choice_selected(&mut ws, id, 99));
+        assert!(set_choice_selected(&mut ws, id, 1));
     }
 
     #[test]
@@ -720,13 +719,12 @@ mod tests {
         );
         let combo_id = ws.add(
             Position { x: 72.0, y: 132.0 },
-            RegionKind::Control(combobox_control(
+            RegionKind::Control(choice_control(
                 "profile",
                 "Profile",
-                vec![
-                    ComboRow::new("IPE 100", 10.3, None),
-                    ComboRow::new("IPE 300", 53.8, None),
-                ],
+                ChoiceStyle::DropDown,
+                None,
+                &[("IPE 100", 10.3), ("IPE 300", 53.8)],
                 0,
             )),
         );
@@ -765,7 +763,7 @@ mod tests {
         // Mutating a slider changes its generated definition and marks only
         // dependent regions pending; incremental sync updates downstream math.
         assert!(set_slider_value(&mut ws, slider_id, 60.0));
-        assert!(set_combobox_selected(&mut ws, combo_id, 1));
+        assert!(set_choice_selected(&mut ws, combo_id, 1));
         assert!(set_checkbox_checked(&mut ws, checkbox_id, false));
         let specs = region_specs(&ws, None);
         let report = engine.sync(&specs);

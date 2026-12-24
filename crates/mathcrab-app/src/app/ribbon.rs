@@ -513,9 +513,11 @@ fn insert_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         let control = |tool: InputControlTool| match tool {
             InputControlTool::Slider => (Icon::Slider, "Pick a number by dragging"),
             InputControlTool::CheckBox => (Icon::CheckBox, "Switch between two values"),
-            InputControlTool::ComboBox => (Icon::ComboBox, "Pick one row of a list"),
+            InputControlTool::ComboBox => (Icon::ComboBox, "Pick one row of a list that opens"),
+            InputControlTool::ListBox => (Icon::ListBox, "Pick one row of a visible list"),
             InputControlTool::TextBox => (Icon::TextField, "Type a value"),
             InputControlTool::RadioButton => (Icon::Radio, "Pick one of a few visible choices"),
+            InputControlTool::Button => (Icon::Button, "Calculate again with a click"),
         };
         for tools in InputControlTool::ALL.chunks(3) {
             column(ui, |ui| {

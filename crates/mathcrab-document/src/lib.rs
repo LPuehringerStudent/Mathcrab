@@ -676,8 +676,11 @@ pub struct IncludeWorksheet {
     pub path: String,
 }
 
-/// Maximum number of named rows in a ComboBox or options in a RadioButton.
+/// Maximum number of rows a control offers to choose.
 pub const MAX_CONTROL_ROWS: usize = 512;
+
+/// Maximum number of value columns of a control with choices.
+pub const MAX_CONTROL_COLUMNS: usize = 32;
 
 /// Maximum UTF-8 byte length of a control variable label.
 pub const MAX_CONTROL_LABEL_LEN: usize = 256;
@@ -714,54 +717,33 @@ impl SliderOrientation {
     }
 }
 
-/// One named row of a ComboBox control (label plus numeric value and unit).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComboRow {
-    /// Display label shown in the dropdown.
-    pub label: String,
-    /// Numeric value bound to the worksheet variable when selected.
-    pub value: f64,
-    /// Optional engineering unit multiplied onto the numeric value.
+/// How a control offers its choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChoiceStyle {
+    /// Only the chosen row is visible; a click opens the others.
+    DropDown,
+    /// Several rows are visible in a box that scrolls.
+    List,
+    /// All rows are visible with a round button each.
+    Radio,
+}
+
+/// One value column of a control with choices.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChoiceColumn {
+    /// Heading of the column, or empty.
+    pub title: String,
+    /// Optional engineering unit of every value in the column.
     pub unit: Option<String>,
 }
 
-impl ComboRow {
-    /// Construct a named row with an optional unit.
-    pub fn new(label: impl Into<String>, value: f64, unit: Option<&str>) -> Self {
-        Self {
-            label: label.into(),
-            value,
-            unit: unit
-                .map(str::trim)
-                .filter(|unit| !unit.is_empty())
-                .map(str::to_string),
-        }
-    }
-}
-
-/// One radio option in a RadioButton group.
+/// One row a control offers to choose.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RadioOption {
-    /// Display label shown beside the radio button.
+pub struct ChoiceRow {
+    /// Text shown for the row.
     pub label: String,
-    /// Numeric value bound to the worksheet variable when selected.
-    pub value: f64,
-    /// Optional engineering unit multiplied onto the numeric value.
-    pub unit: Option<String>,
-}
-
-impl RadioOption {
-    /// Construct a labelled option with an optional unit.
-    pub fn new(label: impl Into<String>, value: f64, unit: Option<&str>) -> Self {
-        Self {
-            label: label.into(),
-            value,
-            unit: unit
-                .map(str::trim)
-                .filter(|unit| !unit.is_empty())
-                .map(str::to_string),
-        }
-    }
+    /// One value for each column; `None` where nothing was entered.
+    pub values: Vec<Option<f64>>,
 }
 
 /// Interactive input-control payload bound to a worksheet variable.
@@ -796,12 +778,22 @@ pub enum ControlKind {
         /// Optional engineering unit symbol of both numbers.
         unit: Option<String>,
     },
-    /// Named dropdown with numeric values and optional units.
-    ComboBox {
-        /// Named rows offered by the dropdown.
-        rows: Vec<ComboRow>,
+    /// Drop-down, list box or radio buttons: a table to choose one row of.
+    Choice {
+        /// Presentation of the rows.
+        style: ChoiceStyle,
+        /// Value columns, at least one.
+        columns: Vec<ChoiceColumn>,
+        /// Rows, at least one.
+        rows: Vec<ChoiceRow>,
         /// Currently selected row index.
         selected: usize,
+    },
+    /// Push button. Every press switches its value between 0 and 1, so that
+    /// everything that depends on it is calculated again.
+    Button {
+        /// The value is 1.
+        pressed: bool,
     },
     /// Field to type a value into.
     TextBox {
@@ -811,13 +803,6 @@ pub enum ControlKind {
         as_text: bool,
         /// Optional engineering unit symbol.
         unit: Option<String>,
-    },
-    /// Mutually exclusive radio-button group.
-    RadioButton {
-        /// Selectable options.
-        options: Vec<RadioOption>,
-        /// Currently selected option index.
-        selected: usize,
     },
 }
 
@@ -833,6 +818,31 @@ pub struct ControlRegion {
     pub hide_name: bool,
     /// Control presentation and current value.
     pub kind: ControlKind,
+}
+
+impl ControlKind {
+    /// Choices with one value each, all in the same unit.
+    pub fn choice(
+        style: ChoiceStyle,
+        unit: Option<&str>,
+        rows: &[(&str, f64)],
+        selected: usize,
+    ) -> Self {
+        Self::Choice {
+            style,
+            columns: vec![ChoiceColumn {
+                title: String::new(),
+                unit: unit.map(str::to_string),
+            }],
+            rows: (rows.iter())
+                .map(|(label, value)| ChoiceRow {
+                    label: (*label).to_string(),
+                    values: vec![Some(*value)],
+                })
+                .collect(),
+            selected,
+        }
+    }
 }
 
 impl ControlRegion {
@@ -853,14 +863,18 @@ impl ControlRegion {
     }
 
     /// Canonical control kind token (`slider`, `checkbox`, `combobox`,
-    /// `textbox`, or `radiobutton`).
+    /// `listbox`, `radiobutton`, `button` or `textbox`).
     pub fn control_kind_name(&self) -> &'static str {
         match self.kind {
             ControlKind::Slider { .. } => "slider",
             ControlKind::CheckBox { .. } => "checkbox",
-            ControlKind::ComboBox { .. } => "combobox",
+            ControlKind::Choice { style, .. } => match style {
+                ChoiceStyle::DropDown => "combobox",
+                ChoiceStyle::List => "listbox",
+                ChoiceStyle::Radio => "radiobutton",
+            },
+            ControlKind::Button { .. } => "button",
             ControlKind::TextBox { .. } => "textbox",
-            ControlKind::RadioButton { .. } => "radiobutton",
         }
     }
 
@@ -892,7 +906,8 @@ impl ControlRegion {
                     "false".to_string()
                 }
             }
-            ControlKind::ComboBox { rows, selected } => rows
+            ControlKind::Button { pressed } => if *pressed { "1" } else { "0" }.to_string(),
+            ControlKind::Choice { rows, selected, .. } => rows
                 .get(*selected)
                 .map_or_else(|| "(none)".to_string(), |row| row.label.clone()),
             ControlKind::TextBox {
@@ -903,9 +918,6 @@ impl ControlRegion {
                 Some(unit) => format!("{text} {unit}"),
                 None => text.clone(),
             },
-            ControlKind::RadioButton { options, selected } => options
-                .get(*selected)
-                .map_or_else(|| "(none)".to_string(), |option| option.label.clone()),
         }
     }
 
@@ -951,20 +963,25 @@ impl ControlRegion {
                     )
                 }
             }
-            ControlKind::ComboBox { rows, selected } => {
+            ControlKind::Button { pressed } => {
+                numeric_expr(if *pressed { 1.0 } else { 0.0 }, None)?
+            }
+            ControlKind::Choice {
+                columns,
+                rows,
+                selected,
+                ..
+            } => {
                 let row = rows
                     .get(*selected)
-                    .ok_or_else(|| "combobox selection is out of range".to_string())?;
-                numeric_expr(row.value, row.unit.as_deref())?
+                    .ok_or_else(|| "no row is chosen".to_string())?;
+                choice_expr(columns, row)?
             }
             ControlKind::TextBox {
                 text,
                 as_text: true,
                 ..
-            } => {
-                let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
-                (Expr::String(text.clone()), format!("\"{quoted}\""))
-            }
+            } => text_expr(text),
             ControlKind::TextBox { text, unit, .. } => {
                 let trimmed = text.trim();
                 let value: f64 = trimmed
@@ -974,12 +991,6 @@ impl ControlRegion {
                     return Err("text box value must be finite".into());
                 }
                 numeric_expr(value, unit.as_deref())?
-            }
-            ControlKind::RadioButton { options, selected } => {
-                let option = options
-                    .get(*selected)
-                    .ok_or_else(|| "radio button selection is out of range".to_string())?;
-                numeric_expr(option.value, option.unit.as_deref())?
             }
         };
         let source = format!("{} := {value_text}", self.variable);
@@ -1009,6 +1020,23 @@ pub fn validate_control_unit_symbol(spec: &str) -> Result<String, String> {
     }
     let _ = unit_spec_expr(trimmed)?;
     Ok(trimmed.to_string())
+}
+
+/// `value` given in the unit `from`, expressed in the unit `to`.
+fn convert_control_value(value: f64, from: Option<&str>, to: Option<&str>) -> Result<f64, String> {
+    let ratio = Expr::Binary {
+        op: BinOp::Div,
+        lhs: Box::new(numeric_expr(value, from)?.0),
+        rhs: Box::new(numeric_expr(1.0, to)?.0),
+    };
+    match mathcrab_core::Environment::new().eval(&ratio) {
+        Ok(mathcrab_core::Value::Number(number)) if number.re().is_finite() => {
+            // Without the noise of the conversion.
+            let value = number.re();
+            Ok(format!("{value:.12e}").parse().unwrap_or(value))
+        }
+        _ => Err("the values of a column need units of the same kind".into()),
+    }
 }
 
 /// Expression for a control unit specification, for typesetting it.
@@ -1087,6 +1115,35 @@ fn unit_factor_expr(factor: &str, spec: &str) -> Result<Expr, String> {
             rhs: Box::new(Expr::Number(f64::from(exponent))),
         }),
         None => Ok(base),
+    }
+}
+
+fn text_expr(text: &str) -> (Expr, String) {
+    let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
+    (Expr::String(text.to_string()), format!("\"{quoted}\""))
+}
+
+/// Value of a chosen row: its number, a vector if there are several columns,
+/// or its text if there is one column and it is empty.
+fn choice_expr(columns: &[ChoiceColumn], row: &ChoiceRow) -> Result<(Expr, String), String> {
+    if let ([_], [None]) = (columns, row.values.as_slice()) {
+        return Ok(text_expr(&row.label));
+    }
+    let mut cells = Vec::with_capacity(columns.len());
+    let mut texts = Vec::with_capacity(columns.len());
+    for (column, value) in columns.iter().zip(&row.values) {
+        let value = value.ok_or_else(|| format!("“{}” has an empty value", row.label))?;
+        let (cell, text) = numeric_expr(value, column.unit.as_deref())?;
+        cells.push(cell);
+        texts.push(text);
+    }
+    match (cells.pop(), cells.is_empty()) {
+        (Some(cell), true) => Ok((cell, texts.concat())),
+        (Some(cell), false) => {
+            cells.push(cell);
+            Ok((Expr::Vector(cells), format!("[{}]", texts.join("; "))))
+        }
+        (None, _) => Err("the control has no value column".into()),
     }
 }
 

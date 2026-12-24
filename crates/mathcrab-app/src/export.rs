@@ -2411,7 +2411,7 @@ fn draw_control(
             budget.record_op()?;
             draw_control_shape(surface, &shape, origin);
         }
-        if let Some((text, rect)) = part.text() {
+        for (text, rect) in part.texts() {
             let left = at(Point {
                 x: rect.x + FIELD_PAD,
                 y: rect.y + rect.height / 2.0 + CONTROL_TEXT_SIZE * 0.35,
@@ -2469,6 +2469,8 @@ fn draw_control_shape(surface: &mut Surface<'_>, shape: &ControlShape, origin: P
         ControlInk::Border => rgb::Color::new(120, 124, 132),
         ControlInk::Track => rgb::Color::new(214, 214, 214),
         ControlInk::Accent => rgb::Color::new(217, 86, 15),
+        ControlInk::Chosen => rgb::Color::new(252, 220, 198),
+        ControlInk::Raised => rgb::Color::new(240, 236, 230),
     };
     let line = |ink: ControlInk, width: f32| Stroke {
         paint: color(ink).into(),
