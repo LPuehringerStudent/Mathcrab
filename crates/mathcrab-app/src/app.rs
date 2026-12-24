@@ -69,7 +69,7 @@ use crate::document_regions::{
 use crate::domain::{
     Document, EvalOutcome, REGION_PADDING, RESULT_GAP_EM, RegionDisplay, RegionDisplayKind,
     ResultPlacement, SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, display_result_layout,
-    load_document, math_lines_for, symbolic_chain_layout,
+    is_mathcad_file, is_worksheet_file, load_document, math_lines_for, symbolic_chain_layout,
 };
 use crate::editor::Template;
 use crate::error_tracing::{ErrorNavigation, ErrorTrace};
@@ -136,6 +136,7 @@ use crate::symbolic_bridge::{
     symbolic_keyword_suggestions,
 };
 use crate::system_fonts::{DEFAULT_TEXT_FAMILY, SYNTHETIC_BOLD_EM, system_fonts};
+use crate::templates::TEMPLATE_SOURCES;
 use crate::text_layout::{TextGeometry, TextMeasurer};
 use crate::view_model::{DEFAULT_PAN, RegionChromeHit, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
@@ -166,6 +167,7 @@ mod ribbon;
 mod shortcuts;
 mod small_dialogs;
 mod status_bar;
+mod templates;
 mod text_format;
 mod text_styles;
 
@@ -1208,6 +1210,8 @@ pub struct MathcrabApp {
     find_last_revision: u64,
     find_last_structure_revision: u64,
     link_dialog: Option<links::LinkDialog>,
+    new_from_template: Option<templates::NewFromTemplate>,
+    save_as_template: Option<templates::SaveAsTemplate>,
     tag_dialog: Option<links::TagDialog>,
     /// Address of the link the right-click menu was opened on.
     menu_link: Option<String>,
@@ -1359,6 +1363,8 @@ impl MathcrabApp {
             find_last_revision: u64::MAX,
             find_last_structure_revision: u64::MAX,
             link_dialog: None,
+            new_from_template: None,
+            save_as_template: None,
             tag_dialog: None,
             menu_link: None,
             text_style_dialog: None,
@@ -1409,6 +1415,11 @@ impl MathcrabApp {
         };
         app.model.view = ViewState::new(app.preferences.zoom, DEFAULT_PAN);
         app.last_sheet_revision = app.editor.revision();
+        if options.open.is_none() && app.preferences.default_template.is_some() {
+            let (document, error) = templates::fresh_document(&app.preferences);
+            app.apply_loaded_document(document);
+            app.status_error = error;
+        }
         app.workspace = WorkspaceTabs::new(app.current_tab_state());
         if let Some(dir) = &app.autosave_dir {
             app.recovery_pending = list_recovery_snapshots(dir);
@@ -1581,14 +1592,14 @@ impl MathcrabApp {
         self.finish_editing();
         self.flush_editor_journal();
         self.store_active_tab();
-        let blank = Self::blank_document(&self.preferences.page_setup);
+        let (blank, error) = templates::fresh_document(&self.preferences);
         let id = self.workspace.allocate_id();
         let state = self.build_workspace_tab(id, blank);
         self.workspace.push_tab(state.clone(), true);
         self.load_tab_state(state);
         self.ribbon_state
             .set_precision(self.document.worksheet.settings.precision as usize);
-        self.status_error = None;
+        self.status_error = error;
         self.status_notice = None;
         id
     }
@@ -1607,7 +1618,8 @@ impl MathcrabApp {
 
     fn ensure_workspace_not_empty(&mut self) {
         if self.workspace.is_empty() {
-            let blank = Self::blank_document(&self.preferences.page_setup);
+            let (blank, error) = templates::fresh_document(&self.preferences);
+            self.status_error = error;
             let id = 1;
             let state = self.build_workspace_tab(id, blank);
             self.workspace.push_tab(state.clone(), true);
@@ -2124,6 +2136,8 @@ impl MathcrabApp {
         self.workspace.cancel_pending_close();
         self.dialog_focus_pending = false;
         self.link_dialog = None;
+        self.new_from_template = None;
+        self.save_as_template = None;
         self.tag_dialog = None;
         self.text_style_dialog = None;
     }
@@ -2150,6 +2164,8 @@ impl MathcrabApp {
             || self.shortcuts_dialog_open
             || self.about_dialog_open
             || self.link_dialog.is_some()
+            || self.new_from_template.is_some()
+            || self.save_as_template.is_some()
             || self.tag_dialog.is_some()
             || self.text_style_dialog.is_some()
             || self.table_editor.is_some()
@@ -2345,6 +2361,8 @@ impl MathcrabApp {
         self.find_last_revision = u64::MAX;
         self.find_last_structure_revision = u64::MAX;
         self.link_dialog = None;
+        self.new_from_template = None;
+        self.save_as_template = None;
         self.tag_dialog = None;
         self.text_style_dialog = None;
     }
@@ -2357,10 +2375,7 @@ impl MathcrabApp {
         let path = path.as_ref();
         match load_document(path) {
             Ok(document) => {
-                let is_mcdx = path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mcdx"));
+                let is_mcdx = is_mathcad_file(path);
                 let warnings = document.warnings.clone();
                 let region_count = document.worksheet.regions().len();
                 if self.document_is_pristine_blank() {
@@ -2410,13 +2425,7 @@ impl MathcrabApp {
     /// `.mcrab` and `.mcdx` files are opened; other extensions produce a clear
     /// error and leave the current document untouched.
     pub fn drop_path(&mut self, path: &Path) {
-        let supported = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("mcrab") || extension.eq_ignore_ascii_case("mcdx")
-            });
-        if supported {
+        if is_worksheet_file(path) {
             self.open_path(path);
         } else {
             self.status_error = Some(format!(
@@ -2431,14 +2440,9 @@ impl MathcrabApp {
     /// An untouched pristine blank tab is reused; otherwise a new document tab
     /// is opened so existing work stays open.
     pub fn new_blank(&mut self) {
-        let blank = Self::blank_document(&self.preferences.page_setup);
-        if self.document_is_pristine_blank() && !self.workspace.is_empty() {
-            self.apply_loaded_document(blank);
-        } else {
-            self.open_document_in_new_tab(blank);
-        }
-        self.status_error = None;
-        self.status_notice = None;
+        let (document, error) = templates::fresh_document(&self.preferences);
+        self.show_new_document(document);
+        self.status_error = error;
     }
 
     /// Open the native file dialog and load the picked `.mcrab` or `.mcdx`
@@ -2448,7 +2452,7 @@ impl MathcrabApp {
     /// fail-closed and reports errors in the status bar.
     pub fn open_with_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Mathcrab or Mathcad worksheets", &["mcrab", "mcdx"])
+            .add_filter("Mathcrab or Mathcad worksheets", &TEMPLATE_SOURCES)
             .pick_file()
         {
             self.open_path(path);
@@ -2483,6 +2487,22 @@ impl MathcrabApp {
         self.save_to_path(path)
     }
 
+    /// The worksheet with everything that was typed, the solve block lines that
+    /// it no longer has, and the worksheet as it is written to a file.
+    fn worksheets_for_saving(
+        &mut self,
+    ) -> (
+        mathcrab_document::Worksheet,
+        Vec<u64>,
+        mathcrab_document::Worksheet,
+    ) {
+        self.flush_editor_journal();
+        let mut worksheet = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
+        let removed = crate::domain::materialize_solve_block_sources(&mut worksheet, &self.editor);
+        let written = without_empty_math(worksheet.clone(), &self.editor);
+        (worksheet, removed, written)
+    }
+
     /// Save to an explicit path atomically using canonical `.mcrab` bytes.
     ///
     /// Live math sources are parsed back into ASTs before writing (see
@@ -2491,12 +2511,7 @@ impl MathcrabApp {
     pub fn save_to_path(&mut self, path: impl AsRef<Path>) -> bool {
         let path = path.as_ref();
         let previous_path = self.document.path.clone();
-        self.flush_editor_journal();
-        let mut materialized =
-            materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
-        let removed_solve_children =
-            crate::domain::materialize_solve_block_sources(&mut materialized, &self.editor);
-        let written = without_empty_math(materialized.clone(), &self.editor);
+        let (materialized, removed_solve_children, written) = self.worksheets_for_saving();
         match save_worksheet_atomic(path, &written) {
             Ok(()) => {
                 self.document.worksheet = materialized;
@@ -6948,6 +6963,8 @@ impl MathcrabApp {
         }
         match action {
             RibbonAction::New => self.new_blank(),
+            RibbonAction::NewFromTemplate => self.open_new_from_template(),
+            RibbonAction::SaveAsTemplate => self.open_save_as_template(),
             RibbonAction::Open => {
                 self.open_with_dialog();
             }
@@ -8675,6 +8692,8 @@ impl MathcrabApp {
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.show_find_panel(ctx);
         self.show_link_dialog(ctx);
+        self.show_new_from_template(ctx);
+        self.show_save_as_template(ctx);
         self.show_tag_dialog(ctx);
         self.show_text_style_dialog(ctx);
         self.show_page_setup_dialog(ctx);
@@ -13045,8 +13064,15 @@ fn file_menu(
         ui,
         Icon::FileNew,
         "New",
-        "Create a blank worksheet using the current page setup",
+        "Create a new worksheet",
         RibbonAction::New,
+    );
+    row(
+        ui,
+        Icon::FileNew,
+        "New from template…",
+        "Choose what the new worksheet starts with",
+        RibbonAction::NewFromTemplate,
     );
     row(
         ui,
@@ -13088,9 +13114,16 @@ fn file_menu(
     row(
         ui,
         Icon::SaveAs,
-        "Save As…",
-        "Save to a new .mcrab path",
+        "Save as…",
+        "Save to a new .mcrab file",
         RibbonAction::SaveAs,
+    );
+    row(
+        ui,
+        Icon::SaveAs,
+        "Save as template…",
+        "New worksheets can then start with this one",
+        RibbonAction::SaveAsTemplate,
     );
     ui.separator();
     row(

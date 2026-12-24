@@ -3,5 +3,6 @@
   <mime-type type="application/x-mathcrab-worksheet">
     <comment>Mathcrab worksheet</comment>
     <glob pattern="*.mcrab"/>
+    <glob pattern="*.mcrabt"/>
   </mime-type>
 </mime-info>

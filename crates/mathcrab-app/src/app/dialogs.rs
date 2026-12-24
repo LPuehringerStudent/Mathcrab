@@ -182,6 +182,30 @@ pub(super) fn dialog_field(ui: &mut Ui, text: &mut String, hint: &str, width: f3
     response
 }
 
+/// Box with rows to choose from. More rows than fit in `height` scroll.
+pub(super) fn dialog_list(ui: &mut Ui, width: f32, height: f32, rows: impl FnOnce(&mut Ui)) {
+    const MARGIN: f32 = 4.0;
+    let palette = Palette::for_theme(ui.visuals().dark_mode);
+    let frame = egui::Frame::new()
+        .fill(palette.field)
+        .stroke(Stroke::new(1.0, palette.field_border))
+        .corner_radius(5.0)
+        .inner_margin(MARGIN);
+    frame.show(ui, |ui| {
+        ui.set_width(width - 2.0 * MARGIN - 2.0);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                    ui.set_min_width(ui.available_width());
+                    rows(ui);
+                });
+            });
+    });
+}
+
 /// Last row of a dialog that only shows something. Returns whether Close was
 /// clicked; `focus` puts the keyboard on it.
 pub(super) fn dialog_close(ui: &mut Ui, focus: bool) -> bool {

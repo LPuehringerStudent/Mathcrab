@@ -743,10 +743,14 @@ pub enum RibbonAction {
     New,
     /// Open an existing worksheet from disk.
     Open,
+    /// Choose the template of a new worksheet.
+    NewFromTemplate,
     /// Save the active worksheet.
     Save,
     /// Save the active worksheet to a new path.
     SaveAs,
+    /// Save the active worksheet as a template.
+    SaveAsTemplate,
     /// Export all pages of the worksheet to PDF.
     ExportPdfAll,
     /// Export only the current page to PDF.

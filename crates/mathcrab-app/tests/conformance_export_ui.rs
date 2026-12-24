@@ -2804,7 +2804,7 @@ fn toolbar_buttons_expose_roles_descriptions_and_enabled_state() {
     // File menu buttons.
     harness.get_by_label("File").click();
     harness.run();
-    for label in ["Open…", "New", "Save", "Save As…", "Export PDF…"] {
+    for label in ["Open…", "New", "Save", "Save as…", "Export PDF…"] {
         let node = harness.get_by_label(label);
         assert_eq!(
             node.accesskit_node().role(),

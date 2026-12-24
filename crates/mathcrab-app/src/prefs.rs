@@ -90,6 +90,8 @@ pub struct Preferences {
     pub show_grid: bool,
     /// Which definitions of a name that already had a meaning are marked.
     pub redefinition_warnings: RedefinitionWarnings,
+    /// Template of new worksheets, `None` for plain ones.
+    pub default_template: Option<PathBuf>,
 }
 
 impl Default for Preferences {
@@ -103,6 +105,7 @@ impl Default for Preferences {
             reduce_motion: false,
             show_grid: true,
             redefinition_warnings: RedefinitionWarnings::default(),
+            default_template: None,
         }
     }
 }
@@ -243,6 +246,11 @@ pub fn parse_preferences(text: &str) -> Preferences {
             "margin_left" => {
                 prefs.page_setup.margins.left = parse_margin(value, prefs.page_setup.margins.left);
             }
+            "default_template" => {
+                prefs.default_template = Some(unescape_value(value))
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from);
+            }
             "recent" => {
                 let decoded = unescape_value(value);
                 if !decoded.is_empty() && prefs.recent_files.len() < MAX_RECENT_FILES {
@@ -279,6 +287,11 @@ pub fn serialize_preferences(prefs: &Preferences) -> String {
         margins.bottom,
         margins.left
     );
+    if let Some(template) = &prefs.default_template {
+        out.push_str("default_template=");
+        out.push_str(&escape_value(&template.to_string_lossy()));
+        out.push('\n');
+    }
     for recent in prefs.recent_files.iter().take(MAX_RECENT_FILES) {
         out.push_str("recent=");
         out.push_str(&escape_value(&recent.to_string_lossy()));
@@ -350,6 +363,7 @@ mod tests {
             reduce_motion: true,
             show_grid: false,
             redefinition_warnings: RedefinitionWarnings::NONE,
+            default_template: Some(PathBuf::from("/tmp/Lab report.mcrabt")),
         };
         save_preferences(&path, &prefs).unwrap();
         assert_eq!(load_preferences(&path), prefs);
