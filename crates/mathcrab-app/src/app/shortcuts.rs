@@ -38,6 +38,9 @@ pub(super) enum Scope {
     Text,
 }
 
+/// Name of the key that removes blocks and, at the insertion mark, lines.
+const DELETE: &str = "Delete block or empty line below";
+
 /// What a shortcut does.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Run {
@@ -187,6 +190,7 @@ static GROUPS: LazyLock<Vec<Group>> = LazyLock::new(|| {
                     "Keyboard shortcuts",
                     run(Do::OpenShortcutsHelp),
                 ),
+                (Always, "Ctrl+P", "Print", run(Do::PrintPdf)),
                 (Blocks, "Ctrl+Shift+P", "Page setup", run(Do::OpenPageSetup)),
                 (
                     Page,
@@ -251,10 +255,11 @@ static GROUPS: LazyLock<Vec<Group>> = LazyLock::new(|| {
                     "Duplicate block",
                     run(Do::DuplicateRegion),
                 ),
-                (Page, "Del", "Delete block", Run::Built),
+                (Page, "Del", DELETE, Run::Built),
                 (Page, "Arrows", "Move the mark or block", Run::Built),
                 (Page, "Shift+Arrows", "Resize block", Run::Built),
-                (Page, "Enter", "Edit block or insert a row", Run::Built),
+                (Page, "Enter", "Edit block or insert a line", Run::Built),
+                (Page, "Backspace", "Remove empty line above", Run::Built),
                 (Always, "Esc", "Stop editing or deselect", Run::Built),
                 (Page, "Shift+F10", "Right-click menu", Run::Built),
             ],
@@ -596,7 +601,7 @@ pub(super) fn keys_for(action: &RibbonAction) -> &'static str {
         RibbonAction::Copy => named("Copy"),
         RibbonAction::Paste => named("Paste"),
         RibbonAction::SelectAll => named("Select all"),
-        RibbonAction::DeleteRegion => named("Delete block"),
+        RibbonAction::DeleteRegion | RibbonAction::RemoveLine => named(DELETE),
         RibbonAction::ZoomIn => named("Zoom in"),
         RibbonAction::ZoomOut => named("Zoom out"),
         RibbonAction::ZoomReset => named("Zoom to 100%"),
@@ -678,6 +683,7 @@ mod tests {
                 plot: true,
                 in_matrix: true,
                 grid: true,
+                empty_line: true,
             };
             for entry in context_entries(&info).into_iter().flatten() {
                 assert_eq!(entry.shortcut, keys_for(&entry.action), "{}", entry.label);

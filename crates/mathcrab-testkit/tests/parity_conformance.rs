@@ -270,6 +270,8 @@ fn conformance_worksheet() -> Worksheet {
         grid_size: GridSize::Fine,
         show_page_frame: true,
         show_hf_grid: true,
+        show_major_grid: false,
+        background: Some([0xec; 3]),
     };
     ws.page_margins = Some(PageMargins::uniform(42.0));
     ws.header_footer = HeaderFooterSet {

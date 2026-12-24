@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The Page tab has a page color for the paper on screen, in PDF and in HTML, and
+  a switch for the darker lines of the grid. Both are saved in the worksheet and
+  read from Mathcad files (#207).
+- "Add line", "Remove line" and "Close gap" on the Page tab move everything below
+  the cursor. On the empty page Enter adds a line, and Del and Backspace remove
+  the empty line below or above, never so far that blocks overlap (#207).
+- Ctrl+P prints the worksheet (#207).
 - Calculation options on the Calculate tab: approximate equality, text positions
   from ORIGIN, strict singularity and unit values in symbolic results. "Base
   units only" on the Results tab writes `5 kg·m/s²` instead of `5 N` (#206).

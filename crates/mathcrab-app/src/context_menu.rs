@@ -63,6 +63,8 @@ pub struct ContextInfo {
     pub in_matrix: bool,
     /// The page grid is shown.
     pub grid: bool,
+    /// Whether there is an empty line to remove below the insertion mark.
+    pub empty_line: bool,
 }
 
 /// One row of a menu.
@@ -219,13 +221,22 @@ fn page_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
             RibbonAction::AddPage,
         ),
     ];
+    let mut space = vec![entry(Icon::LineAdd, "Add line", "", RibbonAction::AddLine)];
+    if info.empty_line {
+        space.push(entry(
+            Icon::LineRemove,
+            "Remove line",
+            "Del",
+            RibbonAction::RemoveLine,
+        ));
+    }
     let grid = entry(
         Icon::Grid,
         either(info.grid, "Hide grid", "Show grid"),
         "",
         RibbonAction::ToggleShowGrid,
     );
-    vec![vec![PASTE], insert, page, vec![grid]]
+    vec![vec![PASTE], insert, page, space, vec![grid]]
 }
 
 fn block_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {

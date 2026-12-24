@@ -321,6 +321,50 @@ pub const TEXT_BACKGROUND_PALETTE: &[ColorSwatch] = &[
     },
 ];
 
+/// Colors of the paper. All of them are light enough for black print.
+pub const PAGE_BACKGROUND_PALETTE: &[ColorSwatch] = &[
+    ColorSwatch {
+        name: "White",
+        hex: "#ffffff",
+    },
+    ColorSwatch {
+        name: "Paper",
+        hex: "#f6faf6",
+    },
+    ColorSwatch {
+        name: "Gray",
+        hex: "#ececec",
+    },
+    ColorSwatch {
+        name: "Cream",
+        hex: "#fdf8ec",
+    },
+    ColorSwatch {
+        name: "Light Blue",
+        hex: "#eef4fb",
+    },
+    ColorSwatch {
+        name: "Light Yellow",
+        hex: "#fffbe0",
+    },
+    ColorSwatch {
+        name: "Light Orange",
+        hex: "#fef1e4",
+    },
+    ColorSwatch {
+        name: "Light Red",
+        hex: "#fdeeee",
+    },
+    ColorSwatch {
+        name: "Light Purple",
+        hex: "#f4effa",
+    },
+    ColorSwatch {
+        name: "Light Green",
+        hex: "#ecf6e8",
+    },
+];
+
 /// Built-in math constant offered in the Symbols menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConstantPaletteItem {
@@ -794,6 +838,16 @@ pub enum RibbonAction {
     SetGridSize(GridSize),
     /// Toggle the printable page frame overlay.
     TogglePageFrame,
+    /// Show or hide the darker lines of the grid.
+    ToggleMajorGrid,
+    /// Set the color of the paper, or go back to the plain page.
+    SetPageBackground(Option<[u8; 3]>),
+    /// Add an empty line at the insertion mark.
+    AddLine,
+    /// Remove one empty line below the insertion mark.
+    RemoveLine,
+    /// Remove all empty lines between the insertion mark and the next block.
+    CloseGap,
     /// Enter Header/Footer editing for the page header band.
     EditHeader,
     /// Enter Header/Footer editing for the page footer band.

@@ -535,6 +535,25 @@ icons! {
     PageAdd => [PAGE_CUT, a(Line(&[(12.0, 9.5), (12.0, 14.5)])), a(Line(&[(9.5, 12.0), (14.5, 12.0)]))],
     /// Page with a minus badge.
     PageRemove => [PAGE_CUT, a(Line(&[(9.5, 12.0), (14.5, 12.0)]))],
+    /// Lines moved apart by a new one.
+    LineAdd => [
+        i(Line(&[(2.0, 2.5), (14.0, 2.5)])), i(Line(&[(2.0, 13.5), (14.0, 13.5)])),
+        a(Line(&[(8.0, 5.0), (8.0, 11.0)])), a(Line(&[(5.0, 8.0), (11.0, 8.0)])),
+    ],
+    /// Lines with one taken out between them.
+    LineRemove => [
+        i(Line(&[(2.0, 2.5), (14.0, 2.5)])), i(Line(&[(2.0, 13.5), (14.0, 13.5)])),
+        a(Line(&[(5.0, 8.0), (11.0, 8.0)])),
+    ],
+    /// Lines pulled together.
+    CloseGap => [
+        i(Line(&[(2.0, 1.5), (14.0, 1.5)])), i(Line(&[(2.0, 14.5), (14.0, 14.5)])),
+        a(Line(&[(5.5, 4.0), (8.0, 6.5), (10.5, 4.0)])), a(Line(&[(5.5, 12.0), (8.0, 9.5), (10.5, 12.0)])),
+    ],
+    /// Sheet with a filled corner.
+    PageColor => [
+        i(Rect(2.5, 1.5, 13.5, 14.5, 1.0)), a(Line(&[(5.0, 11.5), (11.0, 11.5)])), a(Line(&[(5.0, 9.0), (11.0, 9.0)])),
+    ],
     /// Page with margins.
     PageSetup => [
         i(Rect(2.5, 1.5, 13.5, 14.5, 1.0)), a(Rect(5.0, 4.5, 11.0, 11.5, 0.0)),

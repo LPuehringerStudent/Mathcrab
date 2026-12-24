@@ -1866,3 +1866,23 @@ fn leaving_text_and_rich_text_edit_collapses_selection_before_apostrophe() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pdf_pages_have_the_paper_color() {
+    let page = |background| {
+        let mut worksheet = Worksheet::new("Paper");
+        worksheet.page_presentation.background = background;
+        let bytes = mathcrab_app::export::export_worksheet_pdf(
+            &worksheet,
+            mathcrab_app::export::PageSelection::AllPages,
+        )
+        .unwrap();
+        let streams = pdf_content_streams(&bytes);
+        let texts = streams.iter().map(|text| String::from_utf8_lossy(text));
+        texts.collect::<String>()
+    };
+    let paper = "0.99215686 0.972549 0.9254902 rg 0 0 m 612 0 l";
+    assert!(page(Some([0xfd, 0xf8, 0xec])).contains(paper));
+    // Black print is not readable on a dark page, which stays blank paper.
+    assert_eq!(page(Some([0x20; 3])), page(None));
+}

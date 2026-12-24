@@ -168,6 +168,7 @@ impl MathcrabApp {
             plot: region.is_some_and(|region| matches!(region.kind, RegionKind::Plot(_))),
             in_matrix: self.cursor_in_matrix(),
             grid: self.preferences.show_grid,
+            empty_line: self.has_empty_line_below(),
         };
         self.context_menu = Some(OpenContextMenu {
             position,

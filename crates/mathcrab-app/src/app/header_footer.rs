@@ -1198,6 +1198,8 @@ impl MathcrabApp {
             | A::InsertProgramStatement(_)
             | A::ToggleShowGrid
             | A::TogglePageFrame
+            | A::ToggleMajorGrid
+            | A::SetPageBackground(_)
             | A::SetGridSize(_)
             | A::SetPageViewMode(_)
             | A::OpenPageSetup

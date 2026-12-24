@@ -633,9 +633,9 @@ fn full_fixture() -> Vec<u8> {
   <calculationBehavior automatic-recalculation="false" strings-use-origin="true" matrix-strict-singularity-check="true" exact-boolean="true" units-in-symbolics="true" constants-in-symbolics="true" symbolic-engine="axiom" bin-oct-hex-mode="true" zero-over-zero="0"/>
   <units><customUnitSystem base-unit-system="us"><baseUnits><unit unit-name="foot" quantity-name="length"/></baseUnits><derivedUnits><unit unit-name="psi" quantity-name="pressure"/></derivedUnits></customUnitSystem><currentUnitSystem name="us"/></units>
 </calculation>"#;
-    let presentation = r#"<?xml version="1.0" encoding="utf-8"?>
+    let presentation = r##"<?xml version="1.0" encoding="utf-8"?>
 <presentation xmlns:ws="http://schemas.mathsoft.com/worksheet50" xmlns="http://schemas.ptc.com/mathcad/settings/presentation10">
-  <pageModel paper-code="A4" grid-size="Fine" orientation="Landscape" margin-type="Custom" page-margin="18,18,18,18" show-page-frame="true" show-hf-grid="true" starting-page-number="5" total-pages-offset="2" is-first-page-header-footer-different="true"/>
+  <pageModel paper-code="A4" grid-size="Fine" orientation="Landscape" margin-type="Custom" page-margin="18,18,18,18" show-page-frame="true" show-hf-grid="true" useMajorGridLines="true" page-background-color="#FFECECEC" starting-page-number="5" total-pages-offset="2" is-first-page-header-footer-different="true"/>
   <mathRendering>
     <ws:results>
       <general precision="6" show-trailing-zeros="true" radix="dec" imaginary-value="j" exponential-threshold="4" zero-threshold="20" complex-threshold="12"/>
@@ -643,7 +643,7 @@ fn full_fixture() -> Vec<u8> {
       <ws:unit format-units="false" simplify-units="false" fractional-unit-exponent="true"/>
     </ws:results>
   </mathRendering>
-</presentation>"#;
+</presentation>"##;
     let worksheet_rels = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <Relationships xmlns="{RELS_NS}">
@@ -767,6 +767,8 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert_eq!(ws.page_presentation.grid_size, GridSize::Fine);
     assert!(ws.page_presentation.show_page_frame);
     assert!(ws.page_presentation.show_hf_grid);
+    assert!(ws.page_presentation.show_major_grid);
+    assert_eq!(ws.page_presentation.background, Some([0xec; 3]));
     assert_eq!(ws.header_footer.starting_page_number, 5);
     assert_eq!(ws.header_footer.total_pages_offset, 2);
     assert!(ws.header_footer.different_first_page);

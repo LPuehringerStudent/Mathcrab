@@ -46,6 +46,8 @@ pub(super) struct RibbonView {
     pub(super) editing: bool,
     pub(super) placement: Option<RegionTool>,
     pub(super) has_selection: bool,
+    /// Whether the insertion mark waits on the page or in an area.
+    pub(super) has_crosshair: bool,
     pub(super) selected_count: usize,
     pub(super) selected_disabled: bool,
     pub(super) selected_show_border: bool,
@@ -2499,6 +2501,35 @@ fn page_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             )],
         );
     });
+    group(ui, "Space at the cursor", |ui| {
+        column(ui, |ui| {
+            for (icon, name, hint, action) in [
+                (
+                    Icon::LineAdd,
+                    "Add line",
+                    "Move everything below the cursor down by one line",
+                    RibbonAction::AddLine,
+                ),
+                (
+                    Icon::LineRemove,
+                    "Remove line",
+                    "Remove one empty line below the cursor",
+                    RibbonAction::RemoveLine,
+                ),
+                (
+                    Icon::CloseGap,
+                    "Close gap",
+                    "Remove all empty lines between the cursor and the next block",
+                    RibbonAction::CloseGap,
+                ),
+            ] {
+                let tool = Tool::new(icon, name)
+                    .min_width(100.0)
+                    .enabled(view.has_crosshair);
+                out.tool(ui, tool, hint, action);
+            }
+        });
+    });
     group(ui, "Header and footer", |ui| {
         large_tools(
             ui,
@@ -2574,6 +2605,38 @@ fn page_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
     });
 }
 
+fn page_color_menu(
+    ui: &mut egui::Ui,
+    presentation: &mathcrab_document::PagePresentation,
+    out: &mut RibbonOutput,
+) {
+    let current = presentation.background_html();
+    let tool = Tool::new(Icon::PageColor, "Page color")
+        .caption("Page\ncolor")
+        .large();
+    let hint = "Color of the paper, on screen and in print";
+    tool_menu(ui, tool, hint, |ui| {
+        ui.set_min_width(172.0);
+        menu_heading(ui, "Color of the paper");
+        let choice = color_swatch_picker(
+            ui,
+            "Page color",
+            PAGE_BACKGROUND_PALETTE,
+            "",
+            current.as_deref(),
+            "No color",
+            "The plain page",
+        );
+        if let Some(choice) = choice {
+            let color = choice
+                .as_deref()
+                .and_then(mathcrab_document::PagePresentation::parse_background);
+            out.actions.push(RibbonAction::SetPageBackground(color));
+            ui.close();
+        }
+    });
+}
+
 fn view_tools(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
     let presentation = &view.page_presentation;
     column(ui, |ui| {
@@ -2604,7 +2667,14 @@ fn view_tools(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             RibbonAction::CycleTheme,
         );
     });
+    let fine = presentation.grid_size == GridSize::Fine;
+    let next = if fine {
+        GridSize::Standard
+    } else {
+        GridSize::Fine
+    };
     column(ui, |ui| {
+        ui.add_space(TOOL_HEIGHT / 2.0);
         out.check(
             ui,
             true,
@@ -2613,12 +2683,17 @@ fn view_tools(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             "Show the grid that blocks snap to",
             RibbonAction::ToggleShowGrid,
         );
-        let fine = presentation.grid_size == GridSize::Fine;
-        let next = if fine {
-            GridSize::Standard
-        } else {
-            GridSize::Fine
-        };
+        out.check(
+            ui,
+            view.show_grid,
+            presentation.show_major_grid,
+            "Major lines",
+            "Draw every few lines of the grid darker",
+            RibbonAction::ToggleMajorGrid,
+        );
+    });
+    column(ui, |ui| {
+        ui.add_space(TOOL_HEIGHT / 2.0);
         out.check(
             ui,
             true,
@@ -2636,6 +2711,7 @@ fn view_tools(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             RibbonAction::TogglePageFrame,
         );
     });
+    page_color_menu(ui, presentation, out);
     large_tools(
         ui,
         out,
