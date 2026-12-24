@@ -80,3 +80,26 @@ fn one_column_matrices_take_one_index() {
     );
     assert!(result(&["[1, 2; 3, 4][1]"]).starts_with("error"));
 }
+
+#[test]
+fn columns_and_vectors_calculate_together() {
+    // `sort` gives a vector, and `[1; 2]` is written as a matrix.
+    for (line, expected) in [
+        ("sort([2; 1]) - [1; 1]", "[0, 1]"),
+        ("[1; 2] + sort([2; 1])", "[2, 4]"),
+        ("[1; 2]*sort([2; 1])", "5"),
+        ("sort([2; 1])*[1; 2]", "5"),
+        ("[1; 2]*[3; 4]", "11"),
+        ("[1; 2]*[3, 4; 5, 6]", "error"),
+        ("transpose([1; 2])*[3; 4]", "[11]"),
+        ("[3; 4]*transpose([1; 2])", "[3, 6; 4, 8]"),
+        ("[1; 2] + sort([3; 2; 1])", "error"),
+    ] {
+        let found = result(&[line]);
+        assert!(
+            found == expected || expected == "error" && found.starts_with("error"),
+            "{line}: {found}"
+        );
+    }
+    assert_eq!(result(&["v := sort([2; 1])", "→([1; 2]*v)"]), "[1, 4]");
+}

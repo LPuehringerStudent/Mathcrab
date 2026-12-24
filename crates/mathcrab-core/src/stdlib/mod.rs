@@ -8,15 +8,18 @@
 use std::borrow::Cow;
 use std::sync::atomic::AtomicU64;
 
+mod association;
 pub(crate) mod bessel;
 pub(crate) mod bessel_complex;
 pub(crate) mod complex;
+pub(crate) mod data_analysis;
 mod dd;
 mod finance;
 pub(crate) mod fitting;
 mod format;
 pub(crate) mod hypergeometric;
 pub(crate) mod integral_functions;
+pub(crate) mod interpolation;
 mod mixed_units;
 mod piecewise;
 pub(crate) mod points;
@@ -26,6 +29,7 @@ mod signal;
 pub(crate) mod special;
 mod stats;
 mod strings;
+mod table;
 mod trig;
 pub(crate) mod util;
 
@@ -93,6 +97,9 @@ pub(crate) fn dispatch(
         return Some(result);
     }
     if let Some(result) = stats::dispatch(original, name, args) {
+        return Some(result);
+    }
+    if let Some(result) = association::dispatch(name, args) {
         return Some(result);
     }
     if let Some(result) = prob::dispatch(name, args, rng) {

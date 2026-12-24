@@ -469,6 +469,13 @@ impl Value {
             }
             (Value::Vector(a), Value::Vector(b)) => add_sub_vectors(a, b, false),
             (Value::Matrix(a), Value::Matrix(b)) => add_sub_matrices(a, b, false),
+            // A matrix of one column is a vector as well.
+            (Value::Vector(a), Value::Matrix(b)) if b.cols == 1 => {
+                add_sub_vectors(a, &b.data, false)
+            }
+            (Value::Matrix(a), Value::Vector(b)) if a.cols == 1 => {
+                add_sub_vectors(&a.data, b, false)
+            }
             (Value::Vector(items), scalar) if is_numeric(scalar) => {
                 vector_scalar_add_sub(items, scalar, false, false)
             }
@@ -500,6 +507,13 @@ impl Value {
             (Value::Quantity(a), Value::Quantity(b)) => add_sub_quantities(a, b, true),
             (Value::Vector(a), Value::Vector(b)) => add_sub_vectors(a, b, true),
             (Value::Matrix(a), Value::Matrix(b)) => add_sub_matrices(a, b, true),
+            // A matrix of one column is a vector as well.
+            (Value::Vector(a), Value::Matrix(b)) if b.cols == 1 => {
+                add_sub_vectors(a, &b.data, true)
+            }
+            (Value::Matrix(a), Value::Vector(b)) if a.cols == 1 => {
+                add_sub_vectors(&a.data, b, true)
+            }
             (Value::Vector(items), scalar) if is_numeric(scalar) => {
                 vector_scalar_add_sub(items, scalar, true, false)
             }
@@ -551,6 +565,18 @@ impl Value {
             (scalar, Value::Vector(items)) if is_numeric(scalar) => scale_vector(items, scalar),
             (Value::Matrix(matrix), scalar) if is_numeric(scalar) => scale_matrix(matrix, scalar),
             (scalar, Value::Matrix(matrix)) if is_numeric(scalar) => scale_matrix(matrix, scalar),
+            // Two columns of the same length can only mean the dot product.
+            (Value::Matrix(a), Value::Matrix(b))
+                if a.rows > 1 && is_column(a, b.rows) && b.cols == 1 =>
+            {
+                vector_dot(&a.data, &b.data)
+            }
+            (Value::Matrix(a), Value::Vector(b)) if b.len() > 1 && is_column(a, b.len()) => {
+                vector_dot(&a.data, b)
+            }
+            (Value::Vector(a), Value::Matrix(b)) if a.len() > 1 && is_column(b, a.len()) => {
+                vector_dot(a, &b.data)
+            }
             (Value::Matrix(a), Value::Matrix(b)) => matrix_product(a, b).map(Value::Matrix),
             (Value::Matrix(a), Value::Vector(b)) => matrix_vector_product(a, b),
             (Value::Vector(a), Value::Matrix(b)) => vector_matrix_product(a, b),
@@ -602,6 +628,8 @@ impl Value {
                 divide_scalar_matrix(scalar, matrix)
             }
             (Value::Vector(a), Value::Vector(b)) => divide_vectors(a, b),
+            (Value::Vector(a), Value::Matrix(b)) if b.cols == 1 => divide_vectors(a, &b.data),
+            (Value::Matrix(a), Value::Vector(b)) if a.cols == 1 => divide_vectors(&a.data, b),
             (Value::Matrix(_), Value::Matrix(_)) => {
                 Err(type_mismatch("a scalar divisor", ValueKind::Matrix))
             }
@@ -938,6 +966,11 @@ pub(crate) fn compare_reals(op: CompareOp, a: f64, b: f64, exact: bool) -> bool 
         CompareOp::Gt => fuzzy_gt(a, b),
         CompareOp::Ge => fuzzy_ge(a, b),
     }
+}
+
+/// Whether `matrix` is a single column of `rows` elements.
+fn is_column(matrix: &Matrix, rows: usize) -> bool {
+    matrix.cols == 1 && matrix.rows == rows
 }
 
 /// Evaluate a comparison operator on two values.
