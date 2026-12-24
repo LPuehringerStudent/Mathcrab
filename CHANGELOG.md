@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Tags: "Add tag…" in the right-click menu of a block, or "Tag" on the Text tab,
+  gives it a name that links in text can lead to. Two blocks cannot have the same
+  tag, and links follow a renamed one. Tags are saved, read from Mathcad
+  worksheets, and kept as link targets in PDF, HTML and RTF files (#208).
+- Links are followed with Ctrl+click or "Open link": to web pages, to a tagged
+  block (areas around it are expanded), and to other files or a tagged block in
+  another worksheet. The link dialog lists the tagged blocks. A message says when
+  a target is missing, and links do not start programs (#208).
 - Definitions of array elements over range variables: `v[k] := k^2`,
   `M[i, j] := i + j`, single elements such as `M[4, 5] := 1`, and whole columns.
   Elements left out are 0, and later elements may use the earlier ones, as in
@@ -361,6 +369,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- HTML files no longer show the position of plain text blocks as text.
 - A vector from a function and one written as `[1; 2]` can be added, subtracted,
   multiplied and divided: `sort(v) - v` works, and `[1; 2]·[3; 4]` is the dot
   product 11.

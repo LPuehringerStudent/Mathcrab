@@ -64,6 +64,7 @@ fn region(id: u64, x: f32, y: f32, kind: RegionKind) -> Region {
         display_unit: None,
         result_format: None,
         math_format: MathFormat::default(),
+        tag: None,
     }
 }
 

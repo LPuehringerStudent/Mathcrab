@@ -444,7 +444,7 @@ impl MathcrabApp {
         if new {
             self.add_text_style(style);
         } else {
-            self.change_text_styles("edit text style", |sheet| sheet.set_text_style(style));
+            self.change_worksheet_text("edit text style", |sheet| sheet.set_text_style(style));
         }
     }
 
@@ -466,7 +466,7 @@ impl MathcrabApp {
 
     fn remove_text_style(&mut self, id: NamedTextStyle) {
         let uses = self.document.worksheet.text_style_uses(id);
-        self.change_text_styles("delete text style", |sheet| sheet.remove_text_style(id));
+        self.change_worksheet_text("delete text style", |sheet| sheet.remove_text_style(id));
         if id.custom_id().is_some() && uses > 0 {
             let text = if uses == 1 {
                 "paragraph is"
@@ -477,8 +477,13 @@ impl MathcrabApp {
         }
     }
 
-    /// Change styles together with the text that uses them.
-    fn change_text_styles(&mut self, label: &str, change: impl FnOnce(&mut Worksheet)) -> bool {
+    /// Change styles, tags or something else that text blocks refer to, together
+    /// with the text.
+    pub(super) fn change_worksheet_text(
+        &mut self,
+        label: &str,
+        change: impl FnOnce(&mut Worksheet),
+    ) -> bool {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();

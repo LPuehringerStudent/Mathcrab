@@ -17,7 +17,7 @@
 //!   `metadata` (omitted when empty). Region fields: `id`, `page`, `position`,
 //!   optional `size`, optional per-region flags/formatting (`disable_calc`,
 //!   `show_border`, `optimize`, `display_unit`, `result_format`,
-//!   `math_format`; each omitted
+//!   `math_format`, `tag`; each omitted
 //!   when at its default/absent), `kind`, then the kind payload (`statement`
 //!   for math, `text` for plain text, `rich_text` for styled rich text
 //!   (`{"background":...?,"paragraphs":[...]}` with paragraph styles, runs, hyperlinks, and
@@ -3097,6 +3097,7 @@ fn check_region_fields(
         "display_unit",
         "result_format",
         "math_format",
+        "tag",
     ];
     const COMMON_NESTED: &[&str] = &[
         "id",
@@ -3109,6 +3110,7 @@ fn check_region_fields(
         "display_unit",
         "result_format",
         "math_format",
+        "tag",
     ];
     let common = if nested { COMMON_NESTED } else { COMMON_TOP };
     let unknown = object
@@ -3250,6 +3252,14 @@ fn parse_region_body(
         None => None,
     };
     let math_format = optional_math_format(object, path)?;
+    let tag = match object.get("tag") {
+        Some(_) => {
+            let tag = require_string(object, "tag", path)?;
+            validate_tag(tag, &child_path(path, "tag"))?;
+            Some(tag.to_string())
+        }
+        None => None,
+    };
     let kind_path = child_path(path, "kind");
     let kind = require_field(object, "kind", path)?
         .as_str()
@@ -3564,7 +3574,15 @@ fn parse_region_body(
         display_unit,
         result_format,
         math_format,
+        tag,
     })
+}
+
+fn validate_tag(tag: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
+    if tag.trim().is_empty() {
+        return Err(validation(path, "expected a tag"));
+    }
+    crate::links::check_tag(tag).map_err(|error| validation(path, error.to_string()))
 }
 
 fn parse_plot_region(object: &JsonObject, path: &JsonPath<'_>) -> Result<PlotRegion, McrabError> {
@@ -7646,6 +7664,14 @@ impl CanonicalWriter {
             self.out.push_str(",\n");
             self.push_indent(field_indent);
             self.out.push_str("\"show_border\": true");
+        }
+        if let Some(tag) = &region.tag {
+            let tag_path = child_path(path, "tag");
+            validate_tag(tag, &tag_path)?;
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"tag\": ");
+            self.push_json_string(tag, &tag_path)?;
         }
         if region.optimize {
             self.out.push_str(",\n");
@@ -12229,6 +12255,7 @@ mod tests {
                 display_unit: None,
                 result_format: None,
                 math_format: MathFormat::default(),
+                tag: None,
             });
         }
         let error = to_mcrab_string(&worksheet).unwrap_err();

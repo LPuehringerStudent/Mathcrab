@@ -13,6 +13,7 @@ use mathcrab_plot::{AxisSpec, AxisStyle, Plot, PlotKind};
 
 pub mod export;
 mod json_value;
+mod links;
 mod math_format;
 pub mod mcdx;
 pub mod mcrab;
@@ -25,6 +26,7 @@ pub use export::{
     ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,
     worksheet_to_rtf_with_context,
 };
+pub use links::{LinkTarget, MAX_TAG_CHARS, TagError};
 pub use math_format::MathFormat;
 pub use mcdx::{
     ImportReport, McdxError, McdxWarning, McdxWarningKind, import_mcdx_bytes, import_mcdx_path,
@@ -1485,6 +1487,8 @@ pub struct Region {
     /// Formatting of this region's math where it differs from
     /// [`Worksheet::math_format`].
     pub math_format: MathFormat,
+    /// Name that links lead to (Mathcad `tag`), see [`Worksheet::set_tag`].
+    pub tag: Option<String>,
 }
 
 /// One math-bearing item in worksheet reading or evaluation order.
@@ -1642,6 +1646,7 @@ fn assign_nested_region_ids(kind: &mut RegionKind, next_id: &mut u64) -> Option<
         RegionKind::Area(area) => {
             for child in &mut area.children {
                 child.id = *next_id;
+                child.tag = None;
                 *next_id = next_id.checked_add(1)?;
                 assign_nested_region_ids(&mut child.kind, next_id)?;
             }
@@ -1649,6 +1654,7 @@ fn assign_nested_region_ids(kind: &mut RegionKind, next_id: &mut u64) -> Option<
         RegionKind::SolveBlock(block) => {
             for child in &mut block.children {
                 child.region.id = *next_id;
+                child.region.tag = None;
                 *next_id = next_id.checked_add(1)?;
                 assign_nested_region_ids(&mut child.region.kind, next_id)?;
             }
@@ -1776,6 +1782,7 @@ impl Worksheet {
             display_unit: None,
             result_format: None,
             math_format: MathFormat::default(),
+            tag: None,
         });
         id
     }
@@ -1885,7 +1892,8 @@ impl Worksheet {
     /// The copy preserves content kind, position, explicit size, and page,
     /// and receives a fresh monotonically allocated id. Nested area/
     /// solve-block children and inline embedded math nodes are assigned fresh
-    /// ids from the same monotonically allocated id space. Returns `None` if
+    /// ids from the same monotonically allocated id space. Tags stay with the
+    /// original. Returns `None` if
     /// no region with `id` exists or the id counter cannot allocate another id.
     pub fn duplicate_region(&mut self, id: u64) -> Option<u64> {
         let index = self.regions.iter().position(|region| region.id == id)?;
@@ -1906,6 +1914,7 @@ impl Worksheet {
             display_unit: source.display_unit,
             result_format: source.result_format,
             math_format: source.math_format,
+            tag: None,
         });
         let new_ids = self.regions.last().map(Region::ids).unwrap_or_default();
         for (old, new) in old_ids.into_iter().zip(new_ids) {
@@ -2313,6 +2322,7 @@ mod tests {
                 display_unit: None,
                 result_format: None,
                 math_format: MathFormat::default(),
+                tag: None,
             })
         );
         assert_eq!(ws.remove_region(first), None);

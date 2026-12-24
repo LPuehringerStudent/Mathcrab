@@ -880,6 +880,16 @@ pub enum RibbonAction {
     ToggleHideSymbolicLhs,
     /// Open the settings of the selected input control.
     EditControl,
+    /// Open the dialog for the tag of the selected block.
+    EditTag,
+    /// Follow the link that was right-clicked.
+    OpenLink,
+    /// Copy the address of the link that was right-clicked.
+    CopyLink,
+    /// Open the dialog for the link at the cursor, or for a new one.
+    EditLink,
+    /// Turn the link at the cursor into plain text.
+    RemoveLink,
     /// Show or hide `name :=` of the selected input control.
     ToggleControlName,
     /// Hide or show the keywords of a symbolic result.

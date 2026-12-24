@@ -27,6 +27,7 @@
 //! target path is only written atomically after the complete PDF is built in
 //! memory, so failures never leave a truncated or corrupt file.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -36,6 +37,7 @@ use krilla::Document as PdfDocument;
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::color::rgb;
+use krilla::destination::{Destination, XyzDestination};
 use krilla::embed::{AssociationKind, EmbeddedFile, MimeType};
 use krilla::error::KrillaError;
 use krilla::geom::Transform as PdfTransform;
@@ -43,11 +45,11 @@ use krilla::geom::{Path as PdfPath, PathBuilder, Point as PdfPoint, Rect as PdfR
 use krilla::image::Image as PdfImage;
 use krilla::metadata::{DateTime, Metadata};
 use krilla::num::NormalizedF32;
-use krilla::page::PageSettings;
+use krilla::page::{Page as PdfPage, PageSettings};
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use mathcrab_core::NameLabel;
-use mathcrab_document::{ControlRegion, HeaderFooterSet, Page, Worksheet};
+use mathcrab_document::{ControlRegion, HeaderFooterSet, LinkTarget, Page, Worksheet};
 use mathcrab_plot::{
     Color as PlotColor, LineStyle as PlotLineStyle, PlotDrawOp, SymbolKind as PlotSymbolKind,
     SymbolShape, TextAnchor as PlotTextAnchor, measure_text as measure_plot_text,
@@ -990,9 +992,7 @@ fn draw_rich_text_region(
                             decoration_color,
                         );
                     }
-                    if let Some(url) = url
-                        && !url.starts_with('#')
-                    {
+                    if let Some(url) = url {
                         links.push(ExportLink {
                             x,
                             y: segment_baseline - segment.font_size * 0.9,
@@ -1882,19 +1882,7 @@ fn export_pdf_from_regions_inner(
 
             surface.finish();
         }
-        for link in links {
-            if let Some(rect) =
-                PdfRect::from_xywh(link.x, link.y, link.width.max(0.1), link.height.max(0.1))
-            {
-                page_writer.add_annotation(Annotation::new_link(
-                    LinkAnnotation::new(
-                        rect,
-                        Target::Action(Action::Link(LinkAction::new(link.url))),
-                    ),
-                    Some(link.alt),
-                ));
-            }
-        }
+        add_links(&mut page_writer, links, &HashMap::new(), &HashMap::new());
         page_writer.finish();
     }
 
@@ -1918,6 +1906,9 @@ pub struct HeaderFooterExportContext {
     pub page_margins: Option<Margins>,
     /// Color of the paper, `None` to print on the plain page.
     pub page_background: Option<[u8; 3]>,
+    /// For each tag, the ids of its block and of the blocks around it, from
+    /// the inside out. Links lead to the first one that is on a page.
+    pub link_targets: HashMap<String, Vec<u64>>,
 }
 
 impl HeaderFooterExportContext {
@@ -1934,6 +1925,57 @@ impl HeaderFooterExportContext {
             image_base_dir,
             page_margins: None,
             page_background: worksheet.page_presentation.background,
+            link_targets: link_targets(worksheet),
+        }
+    }
+}
+
+/// See [`HeaderFooterExportContext::link_targets`].
+pub(crate) fn link_targets(worksheet: &Worksheet) -> HashMap<String, Vec<u64>> {
+    let mut targets = HashMap::new();
+    for (tag, region) in worksheet.tagged_blocks() {
+        let mut ids = vec![region.id];
+        let mut areas = crate::document_regions::ancestor_areas(worksheet, region.id);
+        areas.reverse();
+        ids.extend(areas);
+        ids.extend(crate::document_regions::top_level_region_id(
+            worksheet, region.id,
+        ));
+        targets.entry(tag.to_owned()).or_insert(ids);
+    }
+    targets
+}
+
+/// Where a link in the PDF leads. `None` for a block that is not exported.
+fn pdf_link_target(
+    url: String,
+    targets: &HashMap<String, Vec<u64>>,
+    places: &HashMap<u64, (usize, PdfPoint)>,
+) -> Option<Target> {
+    let LinkTarget::Tag(tag) = LinkTarget::parse(&url) else {
+        return Some(Target::Action(Action::Link(LinkAction::new(url))));
+    };
+    let mut places = targets.get(&tag)?.iter().filter_map(|id| places.get(id));
+    let &(page, point) = places.next()?;
+    let destination = XyzDestination::new(page, point);
+    Some(Target::Destination(Destination::Xyz(destination)))
+}
+
+fn add_links(
+    page: &mut PdfPage<'_>,
+    links: Vec<ExportLink>,
+    targets: &HashMap<String, Vec<u64>>,
+    places: &HashMap<u64, (usize, PdfPoint)>,
+) {
+    for link in links {
+        let rect = PdfRect::from_xywh(link.x, link.y, link.width.max(0.1), link.height.max(0.1));
+        if let Some(rect) = rect
+            && let Some(target) = pdf_link_target(link.url, targets, places)
+        {
+            page.add_annotation(Annotation::new_link(
+                LinkAnnotation::new(rect, target),
+                Some(link.alt),
+            ));
         }
     }
 }
@@ -2975,6 +3017,20 @@ pub fn export_pdf_with_presentation(
         Region(&'a RegionDisplay),
         Document(&'a DocumentRegionDisplay),
     }
+    let blocks = regions
+        .iter()
+        .map(|region| (region.id, region.page, region.pos));
+    let containers = document_regions
+        .iter()
+        .map(|region| (region.id, region.page, region.pos));
+    let places = blocks
+        .chain(containers)
+        .filter_map(|(id, page, pos)| {
+            let page = page_indices.iter().position(|&index| index == page)?;
+            let point = PdfPoint::from_xy(finite_or_zero(pos.x), finite_or_zero(pos.y));
+            Some((id, (page, point)))
+        })
+        .collect();
     let mut budget = ExportBudget::default();
     for page_index in page_indices {
         let (width, height) = match setup_dimensions {
@@ -3067,19 +3123,7 @@ pub fn export_pdf_with_presentation(
             }
             surface.finish();
         }
-        for link in links {
-            if let Some(rect) =
-                PdfRect::from_xywh(link.x, link.y, link.width.max(0.1), link.height.max(0.1))
-            {
-                page_writer.add_annotation(Annotation::new_link(
-                    LinkAnnotation::new(
-                        rect,
-                        Target::Action(Action::Link(LinkAction::new(link.url))),
-                    ),
-                    Some(link.alt),
-                ));
-            }
-        }
+        add_links(&mut page_writer, links, &context.link_targets, &places);
         page_writer.finish();
     }
     let bytes = document.finish()?;

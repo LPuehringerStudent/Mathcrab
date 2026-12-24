@@ -4303,6 +4303,18 @@ impl RichTextLayout {
         RichTextPosition::new(paragraph_index, snap(last.flat_end))
     }
 
+    /// Address of the link at a content-local point.
+    pub fn link_at(&self, point: Point) -> Option<&str> {
+        let line = self
+            .lines
+            .iter()
+            .find(|line| (line.top..=line.top + line.height).contains(&point.y))?;
+        line.segments
+            .iter()
+            .find(|segment| (segment.x..=segment.x + segment.visual_width()).contains(&point.x))?
+            .url()
+    }
+
     /// Content rectangle of a segment's line for hit-testing embedded boxes.
     pub fn embedded_math_rect_at(&self, point: Point) -> Option<(u64, Rect)> {
         for line in &self.lines {

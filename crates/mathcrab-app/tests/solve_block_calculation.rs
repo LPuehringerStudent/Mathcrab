@@ -27,6 +27,7 @@ fn block(lines: &[(SolveBlockRole, &str)]) -> SolveBlock {
                 display_unit: None,
                 result_format: None,
                 math_format: MathFormat::default(),
+                tag: None,
             },
         }
     });

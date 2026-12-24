@@ -59,6 +59,12 @@ pub struct ContextInfo {
     pub control: Option<bool>,
     /// The block is a plot.
     pub plot: bool,
+    /// Whether the block has a tag; `None` if it cannot have one.
+    pub tagged: Option<bool>,
+    /// The menu was opened on a link.
+    pub link: bool,
+    /// Text that can hold links is being edited.
+    pub linkable: bool,
     /// The math cursor is in a matrix.
     pub in_matrix: bool,
     /// The page grid is shown.
@@ -161,6 +167,38 @@ pub fn context_entries(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
     };
     groups.retain(|group| !group.is_empty());
     groups
+}
+
+fn tag_entry(tagged: Option<bool>) -> Option<ContextEntry> {
+    let label = either(tagged?, "Edit tag…", "Add tag…");
+    Some(entry(Icon::Label, label, "", RibbonAction::EditTag))
+}
+
+/// Commands for the clicked link, or for a new one in the text being edited.
+fn link_entries(info: &ContextInfo) -> Vec<ContextEntry> {
+    let mut entries = Vec::new();
+    if info.link {
+        entries.push(entry(
+            Icon::Link,
+            "Open link",
+            "Ctrl+Click",
+            RibbonAction::OpenLink,
+        ));
+        entries.push(entry(Icon::Copy, "Copy link", "", RibbonAction::CopyLink));
+    }
+    if info.linkable {
+        let label = either(info.link, "Edit link…", "Link…");
+        entries.push(entry(Icon::Link, label, "Ctrl+K", RibbonAction::EditLink));
+    }
+    if info.link && info.linkable {
+        entries.push(entry(
+            Icon::Clear,
+            "Remove link",
+            "",
+            RibbonAction::RemoveLink,
+        ));
+    }
+    entries
 }
 
 fn page_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
@@ -284,7 +322,9 @@ fn block_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
         ];
     }
     if let Some(area) = info.area {
-        return vec![edit, area_entries(area)];
+        let mut commands = area_entries(area);
+        commands.extend(tag_entry(info.tagged));
+        return vec![edit, commands];
     }
     let control = info.control.map(|hidden| {
         vec![
@@ -327,8 +367,10 @@ fn block_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
         "",
         RibbonAction::ToggleShowBorder,
     ));
+    block.extend(tag_entry(info.tagged));
     vec![
         edit,
+        link_entries(info),
         control.unwrap_or_default(),
         plot,
         info.symbolic.map(symbolic_entries).unwrap_or_default(),
@@ -383,6 +425,7 @@ fn content_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
     }
     vec![
         edit,
+        link_entries(info),
         matrix,
         info.symbolic.map(symbolic_entries).unwrap_or_default(),
     ]

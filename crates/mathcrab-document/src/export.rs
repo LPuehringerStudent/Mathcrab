@@ -33,8 +33,8 @@ use crate::richtext::{
 use crate::symbolic::{SymbolicSeeds, symbolic_result_expr};
 use crate::{
     Area, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRunContent,
-    ImageContent, ImageFormat, ImageSource, PlotRegion, Position, Region, RegionKind, Size,
-    SolveBlock, SolveBlockRole, TableData, Worksheet,
+    ImageContent, ImageFormat, ImageSource, LinkTarget, PlotRegion, Position, Region, RegionKind,
+    Size, SolveBlock, SolveBlockRole, TableData, Worksheet,
 };
 
 /// Header/footer field context for HTML and RTF export.
@@ -1045,6 +1045,9 @@ fn render_region_html_at(
     }
     let explicit = worksheet.region_size(region.id);
     let mut style_attr = String::new();
+    if let Some(tag) = link_target_tag(worksheet, region) {
+        let _ = write!(style_attr, " id=\"{}\"", escape_attr(tag));
+    }
     if !contained {
         style_attr.push_str(" style=\"");
         let mut property = |name: &str, value: f32| {
@@ -1089,7 +1092,7 @@ fn render_region_html_at(
         RegionKind::Text(text) => {
             let _ = writeln!(
                 out,
-                "<div class=\"{}\">{}<pre class=\"plain-text\">{}</pre></div>",
+                "<div class=\"{}\"{}><pre class=\"plain-text\">{}</pre></div>",
                 class("text-region"),
                 style_attr,
                 escape_html(text)
@@ -1169,7 +1172,7 @@ fn render_region_html_at(
         RegionKind::Include(include) => {
             let _ = writeln!(
                 out,
-                "<div class=\"{}\">{}Included worksheet: <code>{}</code></div>",
+                "<div class=\"{}\"{}>Included worksheet: <code>{}</code></div>",
                 class("include-region"),
                 style_attr,
                 escape_html(&include.path)
@@ -2540,6 +2543,29 @@ fn rtf_escape(text: &str) -> String {
     out
 }
 
+/// The tag of a block if links lead to it: of several blocks with the same tag
+/// only the first counts.
+fn link_target_tag<'a>(worksheet: &Worksheet, region: &'a Region) -> Option<&'a str> {
+    let tag = region.tag.as_deref()?;
+    let first = worksheet.block_with_tag(tag)?;
+    (first.id == region.id).then_some(tag)
+}
+
+/// Bookmark for a tag in a word processor, where names are at most 40 letters,
+/// digits and underscores.
+fn rtf_bookmark(tag: &str) -> String {
+    let readable: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(24)
+        .collect();
+    // FNV-1a, so that shortened or replaced names stay different.
+    let hash = tag.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    format!("tag_{readable}_{hash:08x}")
+}
+
 fn render_region_rtf(
     worksheet: &Worksheet,
     region: &Region,
@@ -2551,6 +2577,10 @@ fn render_region_rtf(
 ) {
     if depth > 32 {
         return;
+    }
+    if let Some(tag) = link_target_tag(worksheet, region) {
+        let name = rtf_bookmark(tag);
+        let _ = writeln!(out, "{{\\*\\bkmkstart {name}}}{{\\*\\bkmkend {name}}}");
     }
     match &region.kind {
         RegionKind::Math(statement) => {
@@ -2772,8 +2802,13 @@ fn render_paragraph_rtf(
                 out.push_str(&rtf_run(text, &completed(style, &look), colors));
             }
             InlineNode::Hyperlink { url, runs } => {
-                out.push_str("{\\field{\\*\\fldinst HYPERLINK \"");
-                out.push_str(&rtf_escape(url));
+                out.push_str("{\\field{\\*\\fldinst HYPERLINK ");
+                if let LinkTarget::Tag(tag) = LinkTarget::parse(url) {
+                    let _ = write!(out, "\\\\l \"{}", rtf_bookmark(&tag));
+                } else {
+                    out.push('"');
+                    out.push_str(&rtf_escape(url));
+                }
                 out.push_str("\"}{\\fldrslt ");
                 for run in runs {
                     out.push_str(&rtf_run(&run.text, &completed(&run.style, &look), colors));

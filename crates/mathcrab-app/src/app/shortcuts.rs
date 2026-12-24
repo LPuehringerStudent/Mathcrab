@@ -589,6 +589,7 @@ pub(super) fn keys_for(action: &RibbonAction) -> &'static str {
         RibbonAction::EditMath(edit) => keys_of(&Run::Math(*edit)),
         RibbonAction::InsertSymbolicEval => keys_of(&Run::Math(MathEditAction::InsertSymbolicEval)),
         RibbonAction::InsertConstant(symbol) => keys_of(&Run::Symbol(symbol)),
+        RibbonAction::EditLink => keys_of(&Run::Hyperlink),
         RibbonAction::InsertProgram => named("Program line"),
         RibbonAction::InsertProgramStatement(kind) => match kind {
             ProgramStatementKind::LocalAssign => named("Local assignment ←"),
@@ -681,12 +682,18 @@ mod tests {
                 symbolic: None,
                 control: Some(false),
                 plot: true,
+                tagged: Some(false),
+                link: true,
+                linkable: true,
                 in_matrix: true,
                 grid: true,
                 empty_line: true,
             };
             for entry in context_entries(&info).into_iter().flatten() {
-                assert_eq!(entry.shortcut, keys_for(&entry.action), "{}", entry.label);
+                // A click is not a key, so it is not in the table.
+                if entry.shortcut != "Ctrl+Click" {
+                    assert_eq!(entry.shortcut, keys_for(&entry.action), "{}", entry.label);
+                }
             }
         }
     }

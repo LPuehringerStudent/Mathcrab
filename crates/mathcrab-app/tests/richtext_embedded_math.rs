@@ -239,6 +239,7 @@ fn app_region_specs_and_evaluation_include_embedded_math_inside_collapsed_areas(
         display_unit: None,
         result_format: None,
         math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     };
     worksheet.add(
         Position { x: 0.0, y: 0.0 },

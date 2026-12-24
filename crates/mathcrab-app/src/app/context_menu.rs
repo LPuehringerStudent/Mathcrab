@@ -28,8 +28,16 @@ impl MathcrabApp {
         shaper: &EguiShaper,
     ) {
         self.cancel_placement();
+        self.menu_link = self.link_at(doc_point, shaper.painter);
         let mut target = self.region_target_at(doc_point, shaper).map(|(id, _)| id);
         if target.is_some() && self.editor.active_region() == target {
+            // The commands for the link act at the cursor.
+            if self.menu_link.is_some()
+                && let Some(place) = self.pointer_rich_position_at(doc_point)
+                && let Some(editor) = self.editor.active_rich_text_editor_mut()
+            {
+                editor.set_caret(place);
+            }
             self.open_context_menu(position, ContextTarget::Content, None);
             return;
         }
@@ -113,6 +121,9 @@ impl MathcrabApp {
                 .clamp(canvas_rect.min, canvas_rect.max)
         });
         let area = self.insertion_point().and_then(|point| point.parent_area);
+        self.menu_link = (self.editor.active_rich_text_editor())
+            .and_then(|editor| editor.hyperlink_at_caret())
+            .map(|(address, _)| address);
         self.open_context_menu(position, target, area);
     }
 
@@ -166,6 +177,9 @@ impl MathcrabApp {
                 _ => None,
             },
             plot: region.is_some_and(|region| matches!(region.kind, RegionKind::Plot(_))),
+            tagged: self.tag_target().map(|region| region.tag.is_some()),
+            link: self.menu_link.is_some() && target != ContextTarget::Page,
+            linkable: target == ContextTarget::Content && self.active_rich_text_editing(),
             in_matrix: self.cursor_in_matrix(),
             grid: self.preferences.show_grid,
             empty_line: self.has_empty_line_below(),
