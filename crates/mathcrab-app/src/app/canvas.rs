@@ -2,6 +2,7 @@
 //! crosshair and pointer placement of the math caret.
 
 use super::*;
+use crate::render_bridge::Rect;
 use crate::struct_editor::{EditCursor, NodePath};
 use crate::view_model::{
     REGION_OUTLINE_OFFSET_PX, RESIZE_HANDLE_PX, RegionChromeCandidate, RegionChromeHit,
@@ -46,6 +47,9 @@ pub(super) struct RegionDrag {
     /// New region without content, which goes back to editing after the move.
     prune_on_exit: Option<u64>,
 }
+
+/// A block and its place on the page.
+type PlacedBlock = (u64, Rect);
 
 /// Direction of a crosshair step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -988,26 +992,7 @@ impl MathcrabApp {
             return self.continue_on_next_page(point);
         }
         let spacing = self.page_grid(point.page).cell;
-        let below: Vec<u64> = self
-            .sheet
-            .layout
-            .placements
-            .values()
-            .filter(|placement| {
-                placement.page == point.page
-                    && placement.parent == point.parent_area
-                    && placement.pos.y > point.pos.y + 0.5
-            })
-            .map(|placement| placement.id)
-            .collect();
-        self.flush_editor_journal();
-        let before = self.capture_snapshot();
-        let bounds = self.sheet.bounds_map();
-        if insert_vertical_space(&mut self.document.worksheet, &below, spacing, |id| {
-            bounds.get(&id).copied().unwrap_or_default()
-        }) {
-            self.finish_structural("insert space", before);
-        }
+        self.shift_blocks_below(point, spacing, "insert space");
         let target = mathcrab_document::Position {
             x: point.pos.x,
             y: point.pos.y + spacing,
@@ -1021,6 +1006,149 @@ impl MathcrabApp {
             return true;
         }
         self.set_crosshair(InsertionPoint { page, pos, ..point });
+        true
+    }
+
+    /// Blocks on the page or in the area of the crosshair, split into the ones
+    /// that start above or beside it and the ones that start below it.
+    fn blocks_around(&self, point: InsertionPoint) -> (Vec<PlacedBlock>, Vec<PlacedBlock>) {
+        let bounds = self.sheet.bounds_map();
+        self.sheet
+            .layout
+            .placements
+            .values()
+            .filter(|at| at.page == point.page && at.parent == point.parent_area)
+            .map(|at| {
+                let size = bounds.get(&at.id).copied().unwrap_or_default();
+                (
+                    at.id,
+                    Rect::new(at.pos.x, at.pos.y, size.width, size.height),
+                )
+            })
+            .partition(|(_, block)| block.y <= point.pos.y + 0.5)
+    }
+
+    /// Move the blocks below the crosshair down, or up when `amount` is
+    /// negative.
+    fn shift_blocks_below(&mut self, point: InsertionPoint, amount: f32, label: &str) -> bool {
+        self.flush_editor_journal();
+        let (_, below) = self.blocks_around(point);
+        let below: Vec<u64> = below.into_iter().map(|(id, _)| id).collect();
+        let before = self.capture_snapshot();
+        let bounds = self.sheet.bounds_map();
+        let moved = insert_vertical_space(&mut self.document.worksheet, &below, amount, |id| {
+            bounds.get(&id).copied().unwrap_or_default()
+        });
+        if moved {
+            self.finish_structural(label, before);
+        }
+        moved
+    }
+
+    /// Whole empty rows between `point` and the blocks below it, which can be
+    /// removed without a block running into another one. `None` when there is
+    /// nothing below.
+    fn empty_rows_below(&self, point: InsertionPoint) -> Option<f32> {
+        let (above, below) = self.blocks_around(point);
+        let cell = self.page_grid(point.page).cell;
+        // Next to a block on the row of the crosshair nothing moves up, so
+        // blocks keep their order.
+        let row_taken = (above.iter()).any(|(_, block)| block.y > point.pos.y - 0.5);
+        let start = point.pos.y + if row_taken { cell } else { 0.0 };
+        let room = below
+            .iter()
+            .map(|(_, block)| {
+                let limit = above
+                    .iter()
+                    .filter(|(_, other)| {
+                        other.x < block.x + block.width && block.x < other.x + other.width
+                    })
+                    .map(|(_, other)| other.y + other.height)
+                    .fold(start, f32::max);
+                block.y - limit
+            })
+            .min_by(f32::total_cmp)?;
+        // Rounding must not hide a row that was just added.
+        Some(((room + 0.05) / cell).floor().max(0.0))
+    }
+
+    /// Whether there is an empty row below the crosshair to remove.
+    pub(super) fn has_empty_line_below(&self) -> bool {
+        self.insertion_point()
+            .and_then(|point| self.empty_rows_below(point))
+            .is_some_and(|rows| rows >= 1.0)
+    }
+
+    /// Add an empty row at the crosshair, which stays where it is.
+    pub(super) fn add_line_at_crosshair(&mut self) -> bool {
+        let Some(point) = self.insertion_point() else {
+            return false;
+        };
+        let cell = self.page_grid(point.page).cell;
+        let added = self.shift_blocks_below(point, cell, "add line");
+        if !added {
+            self.status_notice = Some(
+                if self.blocks_around(point).1.is_empty() {
+                    "There is nothing below the cursor to move"
+                } else {
+                    "There is no room left on this page"
+                }
+                .to_owned(),
+            );
+        }
+        added
+    }
+
+    /// Pull the blocks below the crosshair up by one empty row, or by all empty
+    /// rows with `all`.
+    pub(super) fn remove_space_at_crosshair(&mut self, all: bool) -> bool {
+        let Some(point) = self.insertion_point() else {
+            return false;
+        };
+        let rows = self.empty_rows_below(point).unwrap_or(0.0);
+        if rows < 1.0 {
+            self.status_notice = Some("There is no empty line to remove below the cursor".into());
+            return false;
+        }
+        let cell = self.page_grid(point.page).cell;
+        let rows = if all { rows } else { 1.0 };
+        self.shift_blocks_below(point, -rows * cell, "remove space")
+    }
+
+    /// `Backspace` on the blank canvas takes back what `Enter` did: the empty
+    /// row above the crosshair goes and the crosshair moves up.
+    pub(super) fn remove_line_above_crosshair(&mut self) -> bool {
+        let Some(point) = self.insertion_point() else {
+            return false;
+        };
+        let grid = self.page_grid(point.page);
+        let row_above = InsertionPoint {
+            pos: mathcrab_document::Position {
+                x: point.pos.x,
+                y: point.pos.y - grid.cell,
+            },
+            ..point
+        };
+        let outside = match point.parent_area {
+            Some(area) => self.sheet.layout.area_body_at(point.page, row_above.pos) != Some(area),
+            None => row_above.pos.y < grid.origin.y - 0.5,
+        };
+        let covered = self.blocks_around(row_above).0.iter().any(|(_, block)| {
+            block.y + block.height > row_above.pos.y + 0.5
+                && block.x <= point.pos.x
+                && point.pos.x < block.x + block.width
+        });
+        if outside || covered {
+            return false;
+        }
+        match self.empty_rows_below(row_above) {
+            Some(rows) if rows < 1.0 => return false,
+            Some(_) => {
+                self.shift_blocks_below(row_above, -grid.cell, "remove space");
+            }
+            None => {}
+        }
+        self.set_crosshair(row_above);
         true
     }
 

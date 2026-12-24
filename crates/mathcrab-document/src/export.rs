@@ -151,9 +151,14 @@ pub fn worksheet_to_html_with_context(worksheet: &Worksheet, context: &ExportCon
     for (page_index, page) in worksheet.pages.iter().enumerate() {
         let width = finite_positive(page.width, 612.0);
         let height = finite_positive(page.height, 792.0);
+        let paper = worksheet
+            .page_presentation
+            .background_html()
+            .map(|color| format!(";background:{color}"))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "<section class=\"page\" data-page=\"{}\" style=\"width:{:.2}pt;height:{:.2}pt\">",
+            "<section class=\"page\" data-page=\"{}\" style=\"width:{:.2}pt;height:{:.2}pt{paper}\">",
             page_index + 1,
             width,
             height

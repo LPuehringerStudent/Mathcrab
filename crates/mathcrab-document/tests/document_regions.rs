@@ -150,6 +150,8 @@ fn full_region_worksheet() -> Worksheet {
         grid_size: GridSize::Fine,
         show_page_frame: true,
         show_hf_grid: true,
+        show_major_grid: false,
+        background: Some([0xfd, 0xf8, 0xec]),
     };
 
     let first_child = worksheet.allocate_region_id().unwrap();
@@ -508,7 +510,7 @@ fn page_presentation_parsing_and_strict_errors() {
             view_mode: PageViewMode::Draft,
             grid_size: GridSize::Fine,
             show_page_frame: true,
-            show_hf_grid: false,
+            ..PagePresentation::default()
         }
     );
     assert_eq!(PageViewMode::parse("page"), Some(PageViewMode::Page));

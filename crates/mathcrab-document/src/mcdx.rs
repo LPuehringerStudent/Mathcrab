@@ -120,6 +120,9 @@ const HEADERS_PART: &str = "mathcad/headers.xml";
 /// OPC part holding multi-section footers.
 const FOOTERS_PART: &str = "mathcad/footers.xml";
 
+/// Paper color of a new worksheet in Mathcad Prime.
+const PRIME_PAPER: [u8; 3] = [0xf6, 0xfa, 0xf6];
+
 /// Upper bound on decompressed worksheet XML accepted from an archive.
 const MAX_WORKSHEET_XML_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on a decompressed `*.XamlPackage` part.
@@ -4629,6 +4632,15 @@ fn import_presentation_settings<R: Read + Seek>(
                 }
                 if let Some(value) = parse_bool_attr(child, "show-hf-grid") {
                     presentation.show_hf_grid = value;
+                }
+                presentation.show_major_grid =
+                    parse_bool_attr(child, "useMajorGridLines").unwrap_or(false);
+                if let Some(color) = attr_local(child, "page-background-color")
+                    .and_then(crate::PagePresentation::parse_background)
+                {
+                    // Prime writes its standard paper into every file. It is
+                    // the plain page, which also follows the theme here.
+                    presentation.background = Some(color).filter(|color| *color != PRIME_PAPER);
                 }
                 worksheet.page_presentation = presentation;
 

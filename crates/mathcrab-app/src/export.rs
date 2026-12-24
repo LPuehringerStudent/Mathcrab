@@ -1916,6 +1916,8 @@ pub struct HeaderFooterExportContext {
     /// Worksheet margins to use for header/footer bands; falls back to the
     /// explicit page setup margins (or the one-inch default).
     pub page_margins: Option<Margins>,
+    /// Color of the paper, `None` to print on the plain page.
+    pub page_background: Option<[u8; 3]>,
 }
 
 impl HeaderFooterExportContext {
@@ -1931,6 +1933,7 @@ impl HeaderFooterExportContext {
             saved_date,
             image_base_dir,
             page_margins: None,
+            page_background: worksheet.page_presentation.background,
         }
     }
 }
@@ -1944,6 +1947,10 @@ fn gray_fill(value: u8) -> Fill {
 }
 
 fn fill_rect_with(surface: &mut Surface<'_>, rect: Rect, value: u8) {
+    fill_rect_color(surface, rect, rgb::Color::new(value, value, value));
+}
+
+fn fill_rect_color(surface: &mut Surface<'_>, rect: Rect, color: rgb::Color) {
     let width = finite_or_zero(rect.width);
     let height = finite_or_zero(rect.height);
     if width <= 0.0 || height <= 0.0 {
@@ -1958,7 +1965,11 @@ fn fill_rect_with(surface: &mut Surface<'_>, rect: Rect, value: u8) {
     builder.line_to(x, y + height);
     builder.close();
     if let Some(path) = builder.finish() {
-        surface.set_fill(Some(gray_fill(value)));
+        surface.set_fill(Some(Fill {
+            paint: color.into(),
+            opacity: NormalizedF32::ONE,
+            rule: FillRule::NonZero,
+        }));
         surface.set_stroke(None);
         surface.draw_path(&path);
     }
@@ -2979,6 +2990,13 @@ pub fn export_pdf_with_presentation(
         let mut links = Vec::new();
         {
             let mut surface = page_writer.surface();
+            // The print is black, so a dark page stays blank paper.
+            if let Some([r, g, b]) = context.page_background.filter(|&[r, g, b]| {
+                readable_ink(&format!("#{r:02x}{g:02x}{b:02x}")) == Some([0; 3])
+            }) {
+                let paper = Rect::new(0.0, 0.0, width, height);
+                fill_rect_color(&mut surface, paper, rgb::Color::new(r, g, b));
+            }
             draw_page_header_footer(
                 &mut surface,
                 &fonts,

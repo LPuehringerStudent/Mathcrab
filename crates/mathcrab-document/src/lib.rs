@@ -454,7 +454,7 @@ impl GridSize {
 }
 
 /// Page presentation flags persisted under worksheet settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagePresentation {
     /// Page or draft view mode, default [`PageViewMode::Page`].
     pub view_mode: PageViewMode,
@@ -464,6 +464,54 @@ pub struct PagePresentation {
     pub show_page_frame: bool,
     /// Whether the header/footer layout grid is drawn, default `false`.
     pub show_hf_grid: bool,
+    /// Whether every few lines of the grid are drawn darker, default `true`.
+    pub show_major_grid: bool,
+    /// Color of the paper as red, green and blue. `None` is the plain page,
+    /// which follows the theme of the application.
+    pub background: Option<[u8; 3]>,
+}
+
+impl Default for PagePresentation {
+    fn default() -> Self {
+        Self {
+            view_mode: PageViewMode::default(),
+            grid_size: GridSize::default(),
+            show_page_frame: false,
+            show_hf_grid: false,
+            show_major_grid: true,
+            background: None,
+        }
+    }
+}
+
+impl PagePresentation {
+    /// The paper color as `#rrggbb`.
+    pub fn background_html(&self) -> Option<String> {
+        self.background
+            .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
+    }
+
+    /// Read a paper color from `#rrggbb` or `#aarrggbb`. A color that is not
+    /// fully opaque is mixed with white, like on paper.
+    pub fn parse_background(value: &str) -> Option<[u8; 3]> {
+        let hex = value.trim().strip_prefix('#')?;
+        if !hex.is_ascii() {
+            return None;
+        }
+        let (alpha, hex) = match hex.len() {
+            6 => ("ff", hex),
+            8 => hex.split_at(2),
+            _ => return None,
+        };
+        let alpha = u32::from(u8::from_str_radix(alpha, 16).ok()?);
+        let mut color = [0; 3];
+        for (index, channel) in color.iter_mut().enumerate() {
+            let value = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+            let mixed = (u32::from(value) * alpha + 255 * (255 - alpha)) / 255;
+            *channel = u8::try_from(mixed).unwrap_or(255);
+        }
+        Some(color)
+    }
 }
 
 /// Page margins stored with a worksheet, in points.

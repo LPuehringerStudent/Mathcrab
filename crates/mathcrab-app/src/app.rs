@@ -110,11 +110,11 @@ use crate::render_bridge::{
     DrawOp, Point, Rect as DocRect, layout_to_draw_ops, math_layout_to_draw_ops,
 };
 use crate::ribbon_model::{
-    CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, PLOT_BACKGROUNDS,
-    PLOT_COLORMAPS, PLOT_COLORS, PLOT_GRID_COLORS, PLOT_LEGENDS, PLOT_LINE_STYLES, PLOT_SYMBOLS,
-    PLOT_THICKNESSES, PLOT_TICK_FORMATS, PLOT_TRACE_TYPES, PlotAxis, PlotAxisEdit, RibbonAction,
-    RibbonState, RibbonTab, TEXT_BACKGROUND_PALETTE, TEXT_COLOR_PALETTE, TEXT_FONT_SIZES,
-    TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE, UnitCategory,
+    CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, PAGE_BACKGROUND_PALETTE,
+    PLOT_BACKGROUNDS, PLOT_COLORMAPS, PLOT_COLORS, PLOT_GRID_COLORS, PLOT_LEGENDS,
+    PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES, PLOT_TICK_FORMATS, PLOT_TRACE_TYPES,
+    PlotAxis, PlotAxisEdit, RibbonAction, RibbonState, RibbonTab, TEXT_BACKGROUND_PALETTE,
+    TEXT_COLOR_PALETTE, TEXT_FONT_SIZES, TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE, UnitCategory,
 };
 use crate::rich_text_editor::{
     ActiveEmbeddedMath, CurrentTextFormat, DEFAULT_RICH_TEXT_FONT_SIZE, EMBEDDED_MATH_PAD_X,
@@ -2602,6 +2602,7 @@ impl MathcrabApp {
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
             page_margins: Some(self.effective_margins()),
+            page_background: self.document.worksheet.page_presentation.background,
         }
     }
 
@@ -3857,6 +3858,26 @@ impl MathcrabApp {
         self.mutate_document("toggle page frame", |worksheet| {
             worksheet.page_presentation.show_page_frame =
                 !worksheet.page_presentation.show_page_frame;
+            true
+        })
+    }
+
+    /// Toggle the darker lines of the page grid.
+    pub fn toggle_major_grid(&mut self) -> bool {
+        self.mutate_document("toggle major grid", |worksheet| {
+            let presentation = &mut worksheet.page_presentation;
+            presentation.show_major_grid = !presentation.show_major_grid;
+            true
+        })
+    }
+
+    /// Set the color of the paper; `None` is the plain page.
+    pub fn set_page_background(&mut self, color: Option<[u8; 3]>) -> bool {
+        if self.document.worksheet.page_presentation.background == color {
+            return false;
+        }
+        self.mutate_document("set page background", |worksheet| {
+            worksheet.page_presentation.background = color;
             true
         })
     }
@@ -6654,6 +6675,7 @@ impl MathcrabApp {
             editing: self.editor.is_editing(),
             placement: self.placement,
             has_selection: selected.is_some(),
+            has_crosshair: self.insertion_point().is_some(),
             selected_count: self.selected_ids().len(),
             selected_disabled: self.selected_region_disabled(),
             selected_show_border: selected
@@ -7133,6 +7155,21 @@ impl MathcrabApp {
             }
             RibbonAction::TogglePageFrame => {
                 self.toggle_page_frame();
+            }
+            RibbonAction::ToggleMajorGrid => {
+                self.toggle_major_grid();
+            }
+            RibbonAction::SetPageBackground(color) => {
+                self.set_page_background(color);
+            }
+            RibbonAction::AddLine => {
+                self.add_line_at_crosshair();
+            }
+            RibbonAction::RemoveLine => {
+                self.remove_space_at_crosshair(false);
+            }
+            RibbonAction::CloseGap => {
+                self.remove_space_at_crosshair(true);
             }
             RibbonAction::EditHeader => {
                 self.begin_header_footer_edit(HeaderFooterBand::Header);
@@ -8608,6 +8645,12 @@ impl MathcrabApp {
             return;
         }
         match key {
+            egui::Key::Delete if self.insertion_point().is_some() => {
+                self.remove_space_at_crosshair(false);
+            }
+            egui::Key::Backspace if self.insertion_point().is_some() => {
+                self.remove_line_above_crosshair();
+            }
             egui::Key::Delete | egui::Key::Backspace => {
                 self.delete_selected_region();
             }
@@ -10154,8 +10197,9 @@ impl MathcrabApp {
         }
         self.sync_sheet_if_needed();
 
+        let page_background = self.document.worksheet.page_presentation.background;
         let dark = ui.visuals().dark_mode;
-        let palette = Palette::for_theme(dark);
+        let palette = Palette::for_page(dark, page_background);
         let painter = ui.painter_at(canvas_rect);
         let paint_shaper = EguiShaper::new(&painter, self.model.view.zoom());
         let zoom = self.model.view.zoom();
@@ -10227,6 +10271,7 @@ impl MathcrabApp {
                     &self.page_grid(page.index),
                     canvas_min,
                     palette,
+                    presentation.show_major_grid,
                 );
             }
             let margin_screen = doc_rect_to_screen(&self.model.view, content, canvas_min);
@@ -13370,6 +13415,24 @@ struct Palette {
 }
 
 impl Palette {
+    /// Colors for a page of the color `background`, with light ink on a dark
+    /// one.
+    fn for_page(dark: bool, background: Option<[u8; 3]>) -> Self {
+        let mut palette = Self::for_theme(dark);
+        let Some(color) = background else {
+            return palette;
+        };
+        let [r, g, b] = color;
+        palette.page = Color32::from_rgb(r, g, b);
+        if is_dark_color(color) {
+            palette.ink = Color32::WHITE;
+            palette.result = Color32::WHITE;
+            palette.stale_ink = Color32::from_white_alpha(140);
+            palette.caret = Color32::WHITE;
+        }
+        palette
+    }
+
     fn for_theme(dark: bool) -> Self {
         if dark {
             Self {
@@ -13503,6 +13566,11 @@ impl Palette {
     }
 }
 
+/// Whether white is easier to read on `color` than black.
+fn is_dark_color([r, g, b]: [u8; 3]) -> bool {
+    readable_ink(&format!("#{r:02x}{g:02x}{b:02x}")) == Some([255; 3])
+}
+
 /// Paint the squares of a page's grid. `page_origin` is the page's corner in
 /// stacked document coordinates; minor lines drop out when zoomed far out.
 fn paint_page_grid(
@@ -13512,6 +13580,7 @@ fn paint_page_grid(
     grid: &PageGrid,
     canvas_min: Pos2,
     palette: Palette,
+    show_major: bool,
 ) {
     let Some(step) = grid.line_step(view.zoom(), MIN_GRID_SCREEN_PX) else {
         return;
@@ -13530,7 +13599,7 @@ fn paint_page_grid(
     // The outline is always drawn, so the squares at the edges are closed.
     let lines = |count: i32| (0..=count).filter(move |index| index % step == 0 || *index == count);
     let stroke = |index: i32| {
-        let color = if index % grid.major == 0 {
+        let color = if show_major && index % grid.major == 0 {
             palette.grid_major
         } else {
             palette.grid_minor

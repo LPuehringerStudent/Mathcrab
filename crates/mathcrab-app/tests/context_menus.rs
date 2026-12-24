@@ -315,6 +315,7 @@ fn every_shortcut_in_the_menus_does_what_its_row_does() {
             plot: true,
             in_matrix: false,
             grid: true,
+            empty_line: false,
         };
         let mut checked = 0;
         for entry in context_entries(&info).into_iter().flatten() {

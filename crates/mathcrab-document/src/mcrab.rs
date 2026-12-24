@@ -2127,7 +2127,14 @@ fn parse_page_presentation(
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
-        &["view_mode", "grid_size", "show_page_frame", "show_hf_grid"],
+        &[
+            "view_mode",
+            "grid_size",
+            "show_page_frame",
+            "show_hf_grid",
+            "show_major_grid",
+            "background",
+        ],
         path,
     )?;
     let defaults = PagePresentation::default();
@@ -2161,12 +2168,32 @@ fn parse_page_presentation(
             ));
         }
     };
+    let background = match object.get("background") {
+        None => defaults.background,
+        Some(JsonValue::String(color)) => {
+            Some(PagePresentation::parse_background(color).ok_or_else(|| {
+                validation(
+                    child_path(path, "background"),
+                    format!("invalid color {color:?}"),
+                )
+            })?)
+        }
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "background"),
+                "expected a string",
+            ));
+        }
+    };
     Ok(PagePresentation {
         view_mode,
         grid_size,
         show_page_frame: optional_bool(object, "show_page_frame", path)?
             .unwrap_or(defaults.show_page_frame),
         show_hf_grid: optional_bool(object, "show_hf_grid", path)?.unwrap_or(defaults.show_hf_grid),
+        show_major_grid: optional_bool(object, "show_major_grid", path)?
+            .unwrap_or(defaults.show_major_grid),
+        background,
     })
 }
 
@@ -7126,6 +7153,17 @@ impl CanonicalWriter {
         self.push_indent(field_indent);
         self.out.push_str("\"show_hf_grid\": ");
         self.push_bool(presentation.show_hf_grid);
+        if !presentation.show_major_grid {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"show_major_grid\": false");
+        }
+        if let Some(color) = presentation.background_html() {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"background\": ");
+            self.push_json_string(&color, &child_path(path, "background"))?;
+        }
         self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
